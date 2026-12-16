@@ -178,7 +178,11 @@ enum Fate {
 }
 
 struct Checked {
+    /// Its own name: after the dot, of one attached to a record.
     name: String,
+    /// The record it is attached to, as the file writes it.
+    owner: ?String = null,
+    on_value: bool = false,
     name_at: u32,
     params: List<checked::Type>,
     result: ?checked::Type,
@@ -292,47 +296,54 @@ fn one(
     } else {
         prefix_functions = 0
     }
+    var attached = List<checker::Callee>.new()
     for d in file.decls {
         match d {
             ast::Decl.Func => {
-                if d.value.owner == null && !d.value.on_value {
-                    let fn_name: String = src.spelling(d.value.name.spelling)
-                    // An operator is no function a call names.
-                    if d.value.operator == null {
-                        functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                let fn_name: String = src.spelling(d.value.name.spelling)
+                let plain: bool = d.value.owner == null && !d.value.on_value
+                // An operator is no function a call names.
+                if plain && d.value.operator == null {
+                    functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
+                }
+                let at: ?usize = signature_at(decls, d.value.name.start)
+                if at != null {
+                    let sig: seam::SignatureRow = decls.signatures[at]
+                    var types = checker::SignatureTypes{ ret: sig.result, .. }
+                    for k, param in sig.params {
+                        types.params->push(
+                            checker::ParamType{
+                                name: param.name.clone(),
+                                type: param.type,
+                                writable: param.writable,
+                                owned: param.owned,
+                                start: d.value.params[k].name.start,
+                            },
+                        )
                     }
-                    let at: ?usize = signature_at(decls, d.value.name.start)
-                    if at != null {
-                        let sig: seam::SignatureRow = decls.signatures[at]
-                        var types = checker::SignatureTypes{ ret: sig.result, .. }
-                        for k, param in sig.params {
-                            types.params->push(
-                                checker::ParamType{
-                                    name: param.name.clone(),
-                                    type: param.type,
-                                    writable: param.writable,
-                                    owned: param.owned,
-                                    start: d.value.params[k].name.start,
-                                },
-                            )
+                    let callee = checker::Callee{
+                        slot: prefix_functions + u32(at),
+                        types: own types,
+                        short: sig.short.clone(),
+                        owner: sig.owner,
+                        on_value: sig.on_value,
+                    }
+                    let op: ?ast::Operator = sig.operator
+                    if !plain {
+                        if sig.owner != null {
+                            attached->push(own callee)
                         }
-                        let callee = checker::Callee{
-                            slot: prefix_functions + u32(at),
-                            types: own types,
-                        }
-                        let op: ?ast::Operator = sig.operator
-                        if op != null {
-                            operators->push(
-                                checker::DeclaredOperator{
-                                    op: op,
-                                    name: sig.name.clone(),
-                                    start: d.value.start,
-                                    callee: own callee,
-                                },
-                            )
-                        } else {
-                            callees->put(fn_name.clone(), own callee)
-                        }
+                    } else if op != null {
+                        operators->push(
+                            checker::DeclaredOperator{
+                                op: op,
+                                name: sig.name.clone(),
+                                start: d.value.start,
+                                callee: own callee,
+                            },
+                        )
+                    } else {
+                        callees->put(fn_name.clone(), own callee)
                     }
                 }
             }
@@ -351,6 +362,7 @@ fn one(
         value_fns: own value_fns,
         functions: own functions,
         callees: own callees,
+        attached: own attached,
         ptr_bound: own ptr_bound,
         operators: own operators,
         ..
@@ -382,11 +394,18 @@ fn one(
         let name_at: u32
         let span: checked::Span
         var name: String = ""
+        var owner: ?String = null
+        let on_value: bool
         match d {
             ast::Decl.Func => {
                 name_at = d.value.name.start
                 span = checked::Span{ start: d.value.start, end: d.value.end + 1 }
                 name = src.spelling(d.value.name.spelling).clone()
+                let written: ?ast::Name = d.value.owner
+                if written != null {
+                    owner = written.text(src).clone()
+                }
+                on_value = d.value.on_value
             }
             _ => continue
         }
@@ -434,7 +453,12 @@ fn one(
         }
         input.span = span
         input.fact_key = checked::FactKey{ ordinal: slot, .. }
-        input.name = name.clone()
+        // Messages name a function attached to a record after the record.
+        if owner != null {
+            input.name = "${owner}.${name}"
+        } else {
+            input.name = name.clone()
+        }
         input.params = params.clone()
         input.result = sig.result
         input.view = sig.view
@@ -476,6 +500,8 @@ fn one(
         checked_fns->push(
             Checked{
                 name: own name,
+                owner: own owner,
+                on_value: on_value,
                 name_at: name_at,
                 params: own params,
                 result: sig.result,
@@ -956,6 +982,8 @@ fn checked_receipt(
         }
         let decl = seam::FunctionRow{
             name: fn_.name.clone(),
+            owner: fn_.owner.clone(),
+            on_value: fn_.on_value,
             package: "root",
             path: src.name.clone(),
             loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },

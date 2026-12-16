@@ -1,12 +1,202 @@
-//! Members: a field read, `x.name`. The value it reads from is checked
-//! first, on the body's stack, with no hint; then the member is looked up
-//! on its type. A value of an integer or a `bool` has no fields, and is
-//! reported. The members of records are not ported yet: a field of any
-//! other value is outside the slice.
+//! Members: a field read, `x.name`, and a call on a value, `x.name(args)`,
+//! of a function attached to its record; and a function of the file named
+//! as a value. The value a member is read from, or a call is made on, is
+//! checked first, on the body's stack, with no hint; then the member is
+//! looked up on its type. A value of an integer or a `bool` has no fields,
+//! and a member a record lacks is reported, with the record's fields or its
+//! attached functions as the fix.
+//!
+//! The records this slice reads members of are the package's plain data
+//! that implements nothing, with fields that are integers, `bool`s or such
+//! records. A field read is an index into its record's fields; a call on a
+//! value passes the value first.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+
+/// The record of the package a value of `t` is, when this slice reads its
+/// members: its row's index.
+fn (input: BodyInput).member_index(t: checked::Type) ?u32 {
+    if input.member_layout(t) == null {
+        return null
+    }
+    return t.named_index()
+}
+
+/// Whether a read-only parameter of type `t` is passed by its address, as
+/// lowering passes a value of over 16 bytes that is no primitive: of the
+/// records this slice reads members of, one that large.
+fn (input: BodyInput).by_address(t: checked::Type) bool {
+    let layout: ?checked::Layout = input.member_layout(t)
+    return layout != null && layout.size > 16
+}
+
+/// A record on the path of a layout walk: its fields before `next` are laid
+/// out in `at`.
+struct LayoutStep {
+    row: u32,
+    next: usize,
+    at: checked::Layout,
+}
+
+/// The layout of `t` when it is a record this slice reads members of: plain
+/// data that implements nothing, each field an integer, a `bool` or such a
+/// record; null for any other type. A record is laid out after the records
+/// its fields hold, on a worklist, as records nest as deep as the source
+/// writes them. One held in itself, an error of its declaration, is none.
+fn (input: BodyInput).member_layout(t: checked::Type) ?checked::Layout {
+    if !input.plain_type(t) {
+        return null
+    }
+    let root: ?u32 = t.named_index()
+    if root == null {
+        panic("a record with no row")
+    }
+    var done = Map<u32, checked::Layout>.new()
+    var path = List<LayoutStep>.from([LayoutStep{ row: root, next: 0, at: EMPTY }])
+    for path.len() > 0 {
+        let k: usize = path.len() - 1
+        let step: LayoutStep = path[k]
+        let fields: []Field = input.types.row(step.row).fields
+        if step.next == fields.len() {
+            path->pop()
+            let laid: checked::Layout = padded(step.at)
+            if path.len() == 0 {
+                return laid
+            }
+            done->put(step.row, laid)
+            path[k - 1].at = then(path[k - 1].at, laid)
+            path[k - 1].next += 1
+            continue
+        }
+        let field: checked::Type = fields[step.next].type
+        let number: ?checked::Layout = scalar_layout(field)
+        if scalar(field) && number != null {
+            path[k].at = then(step.at, number)
+            path[k].next += 1
+            continue
+        }
+        if !input.plain_type(field) {
+            return null
+        }
+        let inner: ?u32 = field.named_index()
+        if inner == null {
+            panic("a record with no row")
+        }
+        let known: ?checked::Layout = done.get(inner)
+        if known != null {
+            path[k].at = then(step.at, known)
+            path[k].next += 1
+            continue
+        }
+        for on in path {
+            if on.row == inner {
+                return null
+            }
+        }
+        path->push(LayoutStep{ row: inner, next: 0, at: EMPTY })
+    }
+    panic("a layout walk ran past its path")
+}
+
+/// The function type row `t` is; null for any other type.
+fn (input: BodyInput).function_type(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || !input.types.is_func(t) {
+        return null
+    }
+    return i
+}
+
+/// The function attached to record `s` named `name`: its position in
+/// `input.attached`.
+fn (input: BodyInput).attached_on(s: u32, name: String) ?u32 {
+    for k, callee in input.attached {
+        if callee.owner == s && callee.short == name {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+/// The position of record `s`'s field `name`.
+fn (input: BodyInput).field_on(s: u32, name: String) ?usize {
+    for k, f in input.types.row(s).fields {
+        if f.name == name {
+            return k
+        }
+    }
+    return null
+}
+
+/// `a`, `a` and `b`, `a`, `b` and `c`: each name in backticks.
+fn names_list(names: []String) String {
+    var out = ""
+    for k, n in names {
+        if k > 0 {
+            if k + 1 == names.len() {
+                out->append(" and ")
+            } else {
+                out->append(", ")
+            }
+        }
+        out->append("`${n}`")
+    }
+    return out
+}
+
+/// The fix for a field record `s` lacks: the fields it has.
+fn (input: BodyInput).field_list(s: u32) String {
+    let r: TypeRow = input.types.row(s)
+    if r.fields.len() == 0 {
+        return "`${r.name}` has no fields"
+    }
+    var names = List<String>.new()
+    for f in r.fields {
+        names->push(f.name.clone())
+    }
+    if names.len() == 1 {
+        return "the field of `${r.name}` is ${names_list(names)}"
+    }
+    return "the fields of `${r.name}` are ${names_list(names)}"
+}
+
+/// The fix for a function record `s` lacks, called `name` on a value of it:
+/// the functions attached to it, each name once, and how to declare one.
+/// The `cleanup` of `std::Cleanup` is the compiler's to call.
+fn (input: BodyInput).attached_list(s: u32, name: String) String {
+    let r: TypeRow = input.types.row(s)
+    var names = List<String>.new()
+    for callee in input.attached {
+        if callee.owner != s || callee.short == "cleanup" || names.contains(callee.short) {
+            continue
+        }
+        names->push(callee.short.clone())
+    }
+    let value: String = value_name(r.name)
+    let decl: String = "fn (${value}: ${r.name}).${name}(…)"
+    if names.len() == 0 {
+        return "declare it, as in `${decl}`"
+    }
+    return "the functions attached to `${r.name}` are ${names_list(names)}; or declare it, as in `${decl}`"
+}
+
+/// The name a fix gives a value of the type `type_name`: its first letter,
+/// lowercase.
+fn value_name(type_name: String) String {
+    if type_name.len() == 0 {
+        return "x"
+    }
+    let first: u8 = type_name[0]
+    if first >= 'a' && first <= 'z' {
+        return String.over([first]).clone()
+    }
+    if first >= 'A' && first <= 'Z' {
+        return String.over([first + 32]).clone()
+    }
+    return "x"
+}
 
 /// `x.name`: start with the value it reads from.
 fn (w: mut BodyWorkspace)->field_start(
@@ -34,9 +224,9 @@ fn (w: mut BodyWorkspace)->field_start(
     }
 }
 
-/// The value a member is read from, as this slice reads it: a local, or a
-/// member of one. A name that is no local may name a type or a module, or
-/// be another language's, as `Math.PI`.
+/// The value a member is read from, or a call made on, as this slice reads
+/// it: a local, or a member of one. A name that is no local may name a type
+/// or a module, or be another language's, as `Math.PI`.
 fn (w: mut BodyWorkspace)->member_object(
     src: diag::Source,
     arena: ast::Arena,
@@ -58,23 +248,24 @@ fn (w: mut BodyWorkspace)->member_object(
     }
 }
 
-/// The field `node` names, of the value `v`, checked: an integer or a
-/// `bool` has none, which is reported.
+/// The field `node` names, of the value `v`, checked. One the value's
+/// record lacks is reported.
 fn (w: mut BodyWorkspace)->field_read(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     node: ast::ExprRef,
     v: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    let kind: ast::ExprKind = arena.expr(node).kind
+    let e: ast::Expr = arena.expr(node)
     let object: ast::ExprRef
     let written: ast::Name
-    match kind {
+    match e.kind {
         ast::ExprKind.Field => {
-            object = kind.object
-            written = kind.name
+            object = e.kind.object
+            written = e.kind.name
         }
         _ => panic("a field turn on something not a field")
     }
@@ -82,17 +273,333 @@ fn (w: mut BodyWorkspace)->field_read(
     if t == checked::ERR {
         return w->err(mut out)
     }
-    if !scalar(t) {
-        w.refused = "a field of a value other than an integer or a `bool`, whose members are not ported yet"
+    let name: String = written.text(src)
+    if scalar(t) {
+        diags->add(
+            src,
+            written.start,
+            "no-field",
+            "`${expr_text(src, arena, object)}` is ${diag::an(number_name(t))}, and only a struct has fields",
+            "remove `.${name}`",
+        )
+        return w->err(mut out)
+    }
+    let s: ?u32 = input.member_index(t)
+    if s == null {
+        w.refused = "a field of a value other than a record of plain data whose fields are integers, `bool`s or such records"
         return BodyError.OutsideSlice
     }
+    let k: ?usize = input.field_on(s, name)
+    if k == null {
+        try w->no_field(src, input, e, s, source_of(src, arena, object), written, mut diags)
+        return w->err(mut out)
+    }
+    let field_type: checked::Type = input.types.row(s).fields[k].type
+    if field_type == checked::ERR {
+        return w->err(mut out)
+    }
+    // Facts of a read of a part of a local are sealed by a later step of
+    // the port.
+    w.unsealed = true
+    return out->add_expr(
+        checked::Expr{
+            type: field_type,
+            kind: checked::ExprKind.Field{ object: v, index: u32(k), arm: null },
+            ..
+        },
+    )
+}
+
+/// Report the field `written`, which record `s` lacks, read from `x`: a
+/// method named without its parentheses, another function attached to the
+/// record, or a name it has nothing of.
+fn (w: mut BodyWorkspace)->no_field(
+    src: diag::Source,
+    input: BodyInput,
+    e: ast::Expr,
+    s: u32,
+    x: String,
+    written: ast::Name,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
     let name: String = written.text(src)
+    let record: String = input.types.row(s).name.clone()
+    // A geometry vector's `len` and `magnitude` are another language's.
+    if name == "len" || name == "magnitude" {
+        w.refused = "a field named as another language names a vector's length"
+        return BodyError.OutsideSlice
+    }
+    let k: ?u32 = input.attached_on(s, name)
+    if k == null {
+        diags->add(
+            src,
+            written.start,
+            "unknown-field",
+            "`${record}` has no field `${name}`",
+            input.field_list(s),
+        )
+        return
+    }
+    let callee: Callee = input.attached[usize(k)]
+    if callee.method_without_parens() {
+        let end: u32 = written.start + u32(name.len())
+        let call: String = "${src.text[usize(e.start)..<usize(end)]}()"
+        let piece = diag::Piece{ start: e.start, end: end, text: call.clone(), .. }
+        diags->add_edit(
+            src,
+            written.start,
+            "method-parens",
+            "`${name}` is a method of `${record}`, not a field: a method call needs parentheses",
+            "write `${call}`",
+            List<diag::Piece>.from([own piece]),
+        )
+        return
+    }
+    let fix: String
+    if callee.on_value {
+        fix = "call it: `${x}.${name}()`"
+    } else {
+        fix = "it is declared on the type, so call it there: `${record}.${name}(…)`"
+    }
     diags->add(
         src,
         written.start,
-        "no-field",
-        "`${expr_text(src, arena, object)}` is ${diag::an(number_name(t))}, and only a struct has fields",
-        "remove `.${name}`",
+        "not-a-field",
+        "`${name}` is a function attached to `${record}`, not a field",
+        own fix,
     )
-    return w->err(mut out)
+}
+
+/// A function on a value that a call with no arguments reads: the value
+/// read-only, nothing else taken, and a value returned.
+fn (callee: Callee).method_without_parens() bool {
+    let ret: ?checked::Type = callee.types.ret
+    if !callee.on_value || callee.types.params.len() != 1 || ret == null || ret == checked::ERR {
+        return false
+    }
+    let p: ParamType = callee.types.params[0]
+    return !p.writable && !p.owned && callee.short != "cleanup"
+}
+
+/// What a call on a value must be for this slice: written with `.`, with no
+/// type arguments, of a function the compiler doesn't write, on a value
+/// this slice reads members of.
+fn (w: mut BodyWorkspace)->method_form(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.arrow || kind.type_args != null {
+                w.refused = "a call on a value with `->` or type arguments"
+                return BodyError.OutsideSlice
+            }
+            if copy_word(kind.name.text(src)) {
+                w.refused = "a call of `copy` or `clone`"
+                return BodyError.OutsideSlice
+            }
+            try w->member_object(src, arena, kind.object)
+        }
+        _ => panic("a call on a value that is no such call")
+    }
+}
+
+/// The value a call on a value is made on, written in `node`.
+fn receiver_of(arena: ast::Arena, node: ast::ExprRef) ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => return kind.object
+        _ => panic("a call on a value that is no such call")
+    }
+}
+
+/// `x.name(args)` where its value is used: the value it is called on first.
+fn (w: mut BodyWorkspace)->method_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+) !BodyError {
+    try w->method_form(src, arena, node)
+    w.frames->push(CheckFrame.Receiver{ node: node, want: want, line: false })
+    w.frames->push(CheckFrame.Expr{ node: receiver_of(arena, node), hint: null, cond: false })
+}
+
+/// `x.name(args)` on a line of its own, in the block `scope`.
+fn (w: mut BodyWorkspace)->method_statement(
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: ScopeState,
+    node: ast::ExprRef,
+) !BodyError {
+    try w->method_form(src, arena, node)
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.frames->push(CheckFrame.Receiver{ node: node, want: null, line: true })
+    w.frames->push(CheckFrame.Expr{ node: receiver_of(arena, node), hint: null, cond: false })
+}
+
+/// The call `node` on the value `v`, checked: the function attached to the
+/// value's record by that name, which takes the value first, then the
+/// call's arguments. One the record lacks is reported, its arguments left
+/// unchecked.
+fn (w: mut BodyWorkspace)->method_on(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let written: ast::Name
+    match e.kind {
+        ast::ExprKind.MethodCall => written = e.kind.name
+        _ => panic("a call on a value that is no such call")
+    }
+    let t: checked::Type = out.expr(v).type
+    if t == checked::ERR {
+        if !line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
+    let s: ?u32 = input.member_index(t)
+    if s == null {
+        w.refused = "a call on a value other than a record of plain data whose fields are integers, `bool`s or such records"
+        return BodyError.OutsideSlice
+    }
+    let name: String = written.text(src)
+    // `format` and `hash` are the compiler's for every record.
+    if name == "format" || name == "hash" {
+        w.refused = "a call of `format` or `hash`"
+        return BodyError.OutsideSlice
+    }
+    let k: ?u32 = input.attached_on(s, name)
+    let field: ?usize = input.field_on(s, name)
+    if k == null {
+        let record: String = input.types.row(s).name.clone()
+        if field != null {
+            if input.function_type(input.types.row(s).fields[field].type) != null {
+                w.refused = "a call of a field that holds a function"
+                return BodyError.OutsideSlice
+            }
+            diags->add(
+                src,
+                written.start,
+                "not-a-function",
+                "`${name}` is a field of `${record}`, not a function",
+                "read it without parentheses: `${source_of(src, arena, receiver_of(arena, node))}.${name}`",
+            )
+        } else {
+            diags->add(
+                src,
+                written.start,
+                "unknown-function",
+                "`${record}` has no function `${name}`",
+                input.attached_list(s, name),
+            )
+        }
+        if !line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
+    let callee: Callee = input.attached[usize(k)]
+    if !callee.on_value || callee.short == "cleanup" {
+        w.refused = "a call on a value of a function declared on the type, or of `cleanup`"
+        return BodyError.OutsideSlice
+    }
+    let first: ParamType = callee.types.params[0]
+    if first.writable || first.owned {
+        w.refused = "a call on a value of a function that takes it `mut` or `own`"
+        return BodyError.OutsideSlice
+    }
+    // The value it is called on is the call's first argument.
+    w.args->push(v)
+    let target = CallRef.Attached{ k: k }
+    let start: CallStart = try w->call_target(
+        mut out,
+        src,
+        arena,
+        input,
+        node,
+        target,
+        want,
+        line,
+        mut diags,
+    )
+    try w->call_started(
+        mut out,
+        src,
+        arena,
+        base,
+        input,
+        node,
+        start,
+        want,
+        line,
+        mut value,
+        mut diags,
+    )
+}
+
+/// The function of the file `callee` named as a value, of its function type.
+fn (w: mut BodyWorkspace)->function_value(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    callee: Callee,
+) checked::ExprId!BodyError {
+    var modes = List<ParamMode>.new()
+    var args = List<checked::Type>.new()
+    for p in callee.types.params {
+        if p.writable || p.owned || !scalar(p.type) {
+            w.refused = "a function value of a function that takes other than integers and `bool`s read-only"
+            return BodyError.OutsideSlice
+        }
+        modes->push(ParamMode.Borrow)
+        args->push(p.type)
+    }
+    let ret: ?checked::Type = callee.types.ret
+    if ret != null {
+        if !scalar(ret) {
+            w.refused = "a function value of a function that returns other than an integer or a `bool`"
+            return BodyError.OutsideSlice
+        }
+        args->push(ret)
+    }
+    // The function type is the store's, as declaration collection made it;
+    // this slice makes no row.
+    let found: ?u32
+    if args.len() == 0 {
+        found = input.types.find(Made.BareFunc)
+    } else {
+        let g: ?u32 = input.types.find(
+            Made.Func{ shape: FuncShape{ modes: modes, ret: ret != null } },
+        )
+        if g == null {
+            found = null
+        } else {
+            found = input.types.find(Made.Instance{ generic: g, args: args })
+        }
+    }
+    if found == null {
+        w.refused = "a function value whose function type no declaration made"
+        return BodyError.OutsideSlice
+    }
+    // Facts of a function value are sealed by a later step of the port.
+    w.unsealed = true
+    return out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(found),
+            kind: checked::ExprKind.Func{ func: callee.slot, type_args: out->add_types([]) },
+            ..
+        },
+    )
 }

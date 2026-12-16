@@ -237,6 +237,14 @@ fn (w: mut BodyWorkspace)->expr_of(
             try w->field_start(src, arena, e)
             return null
         }
+        ast::ExprKind.MethodCall => {
+            if w.in_constant {
+                w.refused = "a call on a value in a constant"
+                return BodyError.OutsideSlice
+            }
+            try w->method_call(src, arena, e, want)
+            return null
+        }
         ast::ExprKind.PathCall => {
             if is_c_path(src, arena, e) {
                 return try w->c_value(mut out, src, arena, input, e, mut diags)
@@ -1285,18 +1293,11 @@ fn (w: mut BodyWorkspace)->check_name(
     let name: String = src.spelling(spelling)
     let found: ?usize = w.find_local(src, name)
     if found != null {
-        w.decls[found].reads += 1
-        w->use_local(src, input, found, span.start, mut diags)
-        try w->read_view(found)
-        let d: LocalDecl = w.decls[found]
-        return out->add_expr(
-            checked::Expr{
-                type: d.type,
-                kind: checked::ExprKind.Local{ local: d.local.index - w.locals_base },
-                origin: out->add_loc(w.loc(src, span.start)),
-                ..
-            },
-        )
+        if w.decls[found].callback {
+            w.refused = "a parameter of a function type read other than by a call"
+            return BodyError.OutsideSlice
+        }
+        return try w->read_local(mut out, src, input, found, span.start, mut diags)
     }
     let k: ?u32 = w.constants.find(name)
     if k != null {
@@ -1319,8 +1320,39 @@ fn (w: mut BodyWorkspace)->check_name(
         w.refused = "a constant's value naming no constant"
         return BodyError.OutsideSlice
     }
+    let callee: ?Callee = input.callees.get(name)
+    if callee != null {
+        return try w->function_value(mut out, input, callee)
+    }
+    if input.functions.get(name) != null {
+        w.refused = "a function value of a function whose signature this slice doesn't check"
+        return BodyError.OutsideSlice
+    }
     try w.unknown_name(src, name, span.start, false, mut diags)
     return w->err(mut out)
+}
+
+/// A read of the local `decl` at `at`.
+fn (w: mut BodyWorkspace)->read_local(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    w.decls[decl].reads += 1
+    w->use_local(src, input, decl, at, mut diags)
+    try w->read_view(decl)
+    let d: LocalDecl = w.decls[decl]
+    return out->add_expr(
+        checked::Expr{
+            type: d.type,
+            kind: checked::ExprKind.Local{ local: d.local.index - w.locals_base },
+            origin: out->add_loc(w.loc(src, at)),
+            ..
+        },
+    )
 }
 
 /// The value of constant `k`, worked out already, as the literal it stands for.

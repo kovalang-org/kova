@@ -16,7 +16,12 @@ import kova_selfhost::work
 
 /// What the row names besides the body: the declaration and its key.
 pub struct FunctionRow {
+    /// Its own name: after the dot, of one attached to a record.
     pub name: String,
+    /// The record it is attached to, as the language writes it.
+    pub owner: ?String = null,
+    /// Declared on a value of `owner`.
+    pub on_value: bool = false,
     /// The logical package and path, as the body key names them.
     pub package: String,
     pub path: String,
@@ -241,18 +246,25 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     // checked.Function, declaration fields first.
     e->flag(false)  // pack_flags
     // identity: an ordinary function of a package's module, or the
-    // anonymous package's;
-    // an operator's names the operator and its declared operand types.
+    // anonymous package's, or one attached to a record of that module; an
+    // operator's names the operator and its declared operand types.
     e->flag(true)
     let op: ?ast::Operator = decl.operator
-    var identity: String = "F"
-    let owner: ?String = decl.owner_package
-    if owner != null {
-        identity->append("P${owner.len()}:${owner}")
+    var place: String = ""
+    let package: ?String = decl.owner_package
+    if package != null {
+        place->append("P${package.len()}:${package}")
     } else {
-        identity->append("A")
+        place->append("A")
     }
-    identity->append("${decl.module.len()}:${decl.module}N")
+    place->append("${decl.module.len()}:${decl.module}")
+    var identity: String = "F${place}"
+    let owner: ?String = decl.owner
+    if owner != null {
+        identity->append("M${place}${owner.len()}:${owner}")
+    } else {
+        identity->append("N")
+    }
     if op != null {
         let tag: String = operator_word(op)
         identity->append("O${tag.len()}:${tag}")
@@ -262,9 +274,14 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     }
     identity->append("${decl.name.len()}:${decl.name}")
     e->text(identity)
-    e->flag(false)  // owner
+    if owner == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->text(owner)
+    }
     e->text(decl.name)
-    e->flag(false)  // on_value
+    e->flag(decl.on_value)
     e->flag(op != null)  // declared_operator
     e->flag(false)  // twin
     e->text(decl.path)
@@ -312,7 +329,7 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
         e->flag(local.read_only)
         e->flag(false)  // own
         e->word(0)  // parts
-        e->flag(false)  // callback
+        e->flag(local.callback)
         e->flag(false)  // group
         e->flag(false)  // lock
     }
@@ -676,6 +693,23 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->byte(36)
             e->call(b, node.kind.call)
         }
+        checked::ExprKind.Field => {
+            e->byte(41)
+            e->ref(Pending.Expr{ id: node.kind.object })
+            e->word(node.kind.index)
+            if node.kind.arm != null {
+                panic("a variant's field outside this row writer")
+            }
+            e->flag(false)  // arm
+        }
+        checked::ExprKind.Func => {
+            e->byte(74)
+            e->word(node.kind.func)
+            if node.kind.type_args.count != 0 {
+                panic("a generic function value outside this row writer")
+            }
+            e->word(0)  // type_args
+        }
         checked::ExprKind.StructLit => {
             e->byte(42)
             e->ref(Pending.Items{ run: node.kind.fields })
@@ -708,10 +742,10 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
     }
 }
 
-/// A call of a function by its slot: no type arguments, and not through a
-/// function value.
+/// A call of a function by its slot, or through a function value: no type
+/// arguments.
 fn (e: mut Enc)->call(b: checked::Bodies, call: checked::Call) {
-    if call.type_args.count != 0 || call.through != null {
+    if call.type_args.count != 0 {
         panic("a call outside this row writer")
     }
     e->word(call.func)
@@ -724,7 +758,13 @@ fn (e: mut Enc)->call(b: checked::Bodies, call: checked::Call) {
         e->flag(true)
         e->ref(Pending.Loc{ id: at })
     }
-    e->flag(false)  // through
+    let through: ?checked::ExprId = call.through
+    if through == null {
+        e->flag(false)
+    } else {
+        e->flag(true)
+        e->ref(Pending.Expr{ id: through })
+    }
     let result: ?checked::Type = call.facts_result
     if result == null {
         e->flag(false)

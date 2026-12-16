@@ -54,6 +54,8 @@ pub struct BodyInput {
     pub functions: Map<String, u32> = Map<String, u32>.new(),
     /// The file's functions a body can call by name, by name.
     pub callees: Map<String, Callee> = Map<String, Callee>.new(),
+    /// The file's functions attached to its records, in declaration order.
+    pub attached: List<Callee> = List<Callee>.new(),
     /// The name the file imports `std::ptr` as, where it does.
     pub ptr_bound: ?String = null,
     /// The operators the file declares, in declaration order.
@@ -120,6 +122,8 @@ struct LocalDecl {
     named: bool = false,
     /// Set for the counter of a range loop.
     counter: ?Counter = null,
+    /// A parameter of a function type, which is only called.
+    callback: bool = false,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -382,6 +386,13 @@ enum CheckFrame {
     /// A field read waiting for the value it reads from.
     Member {
         node: ast::ExprRef,
+    },
+    /// A call on a value waiting for that value; on a line of its own
+    /// (`line`), its result is dropped.
+    Receiver {
+        node: ast::ExprRef,
+        want: ?checked::Type,
+        line: bool,
     },
     /// A dereference or a call of a function of `std::ptr` waiting for its
     /// next value.
@@ -728,9 +739,11 @@ fn (w: mut BodyWorkspace)->walk(
                     w.refused = "a parameter taken `mut` or `own`"
                     return BodyError.OutsideSlice
                 }
-                // A read-only parameter of a record views what the caller owns.
-                if !input.local_type(input.params[i]) {
-                    w.refused = "a parameter of a type other than an integer, a `bool` or a record of plain data or that moves"
+                // A read-only parameter of a record views what the caller
+                // owns; one of a function type is only called.
+                let ty: checked::Type = input.params[i]
+                if !input.local_type(ty) && input.function_type(ty) == null {
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type or a record of plain data or that moves"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -880,6 +893,9 @@ fn (w: mut BodyWorkspace)->statement(
                         stmt.value,
                         mut diagnostics,
                     )
+                }
+                ast::ExprKind.MethodCall => {
+                    try w->method_statement(source, arena, scope, stmt.value)
                 }
                 ast::ExprKind.Match => {
                     try w->match_statement(source, arena, scope, stmt.value, node.kind.value)
@@ -1226,7 +1242,30 @@ fn (w: mut BodyWorkspace)->resume(
             w->alone_argument(mut out, source, arena, frame.alone, mut value, mut diagnostics)
         }
         CheckFrame.Member => {
-            value.* = try w->field_read(mut out, source, arena, frame.node, v, mut diagnostics)
+            value.* = try w->field_read(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.node,
+                v,
+                mut diagnostics,
+            )
+        }
+        CheckFrame.Receiver => {
+            try w->method_on(
+                mut out,
+                source,
+                arena,
+                base,
+                input,
+                frame.node,
+                frame.want,
+                frame.line,
+                v,
+                mut value,
+                mut diagnostics,
+            )
         }
         CheckFrame.Ret => {
             let k: ?u32 = input.view
@@ -1771,16 +1810,21 @@ fn (w: mut BodyWorkspace)->declare(
             )
         }
     }
+    // A parameter of a function type may be given an anonymous function, so
+    // it is only called.
+    let callback: bool = param && input.function_type(ty) != null
     // The parameter `in` names is the caller's value, reached by its
-    // address, so a view of it lies where that value does.
-    let in_formal: bool = param && input.view == u32(w.decls.len())
+    // address, so a view of it lies where that value does. Lowering passes
+    // a large read-only parameter by its address too, and reads it there.
+    let by_address: bool = param && (input.view == u32(w.decls.len()) || input.by_address(ty))
     let local: checked::LocalId = out->add_local(
         checked::Local{
             name: out->intern(name),
             type: ty,
             mutable: mutable,
-            by_ref: in_formal,
-            read_only: in_formal,
+            by_ref: by_address,
+            read_only: by_address,
+            callback: callback,
             ..
         },
     )
@@ -1794,6 +1838,7 @@ fn (w: mut BodyWorkspace)->declare(
             mutable: mutable,
             param: param,
             unreached: w.unreached,
+            callback: callback,
             ..
         },
     )

@@ -1,35 +1,66 @@
-//! Calls of the file's own functions by name. The callee is resolved before
-//! any argument is checked: a call of a name no function has, or with the
-//! wrong number of arguments, is reported without checking its arguments.
-//! Otherwise each argument is checked in order, as a turn on the body's
-//! stack, against its parameter's type; one that doesn't fit is reported and
-//! the rest are still checked. A call whose arguments all fit becomes a
-//! checked call of the callee's slot, with its arguments as one item run.
+//! Calls: of the file's own functions by name, of a function attached to a
+//! record, on a value of it, and of a function value a local holds. The
+//! callee is resolved before any argument is checked: a call of a name no
+//! function has, or with the wrong number of arguments, is reported without
+//! checking its arguments. Otherwise each argument is checked in order, as a
+//! turn on the body's stack, against its parameter's type; one that doesn't
+//! fit is reported and the rest are still checked. A call whose arguments all
+//! fit becomes a checked call of the callee's slot, with its arguments as one
+//! item run: the value it is called on first, for one attached to a record.
+//! A call of a function value reads the local before its arguments, and
+//! calls through that value.
 //!
 //! A call is a value, or a statement on a line of its own, which drops a
 //! result that is plain data. A call of a function that returns nothing has
 //! no value.
-//!
-//! A call of a local is a call of the function value it holds. One of an
-//! integer or a `bool` holds none: its arguments are checked alone, for
-//! their own errors, then it is reported.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
-/// A function of the file a body can call by name: its slot in the image's
-/// function space, and its signature as declaration collection published it.
+/// A function of the file a body can call: its slot in the image's function
+/// space, its signature as declaration collection published it, and, for
+/// one attached to a record, the record and its own name.
 pub struct Callee {
     pub slot: u32,
     pub types: SignatureTypes,
+    /// The name a call writes after the dot, of one attached to a record.
+    pub short: String = "",
+    /// The record it is attached to, by its declaration's index.
+    pub owner: ?u32 = null,
+    /// Declared on a value of `owner`, which it takes first.
+    pub on_value: bool = false,
+}
+
+/// What a call calls.
+enum CallRef {
+    /// The file's function the call names.
+    Named,
+    /// `input.attached[k]`, called on a value, which it takes first.
+    Attached {
+        k: u32,
+    },
+    /// The function value `value`, of the function type `func` (its row).
+    Through {
+        value: checked::ExprId,
+        func: u32,
+    },
+}
+
+/// A parameter as a call checks an argument against it.
+struct Formal {
+    type: checked::Type,
+    writable: bool,
+    owned: bool,
 }
 
 /// A call waiting for the value of its argument `next`. The checked
-/// arguments before it are on the argument stack from `base`.
+/// arguments before it, the value it is called on first, are on the
+/// argument stack from `base`.
 struct PendingCall {
     node: ast::ExprRef,
+    target: CallRef,
     next: u32,
     base: u32,
     want: ?checked::Type,
@@ -46,6 +77,7 @@ enum CallStart {
     /// It takes no argument and is checked.
     Done {
         call: checked::Call,
+        target: CallRef,
     },
     /// Its first argument is `first`, to be checked against `hint`.
     Args {
@@ -53,8 +85,8 @@ enum CallStart {
         first: ast::ExprRef,
         hint: ?checked::Type,
     },
-    /// It calls no function: its arguments, from `first`, are checked
-    /// alone, then it is reported.
+    /// It calls no function: its arguments are checked alone, for their own
+    /// errors, and then it is reported.
     Alone {
         alone: AloneArgs,
         first: ast::ExprRef,
@@ -86,12 +118,158 @@ enum AloneThen {
 /// Bytes of an argument row, a checked expression ID.
 const ARG_BYTES: usize = 4
 
-/// The written callee's text, as messages name it.
+/// The written callee's name, as messages name it: before the parentheses,
+/// of a call by name; after the dot, of one on a value.
 fn callee_text(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) String in src {
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Call => return kind.callee.text(src)
+        ast::ExprKind.MethodCall => return kind.name.text(src)
         _ => panic("a call turn on something not a call")
+    }
+}
+
+/// The arguments written in the call `node`, without the value it is called on.
+fn call_args(arena: ast::Arena, node: ast::ExprRef) []ast::ExprRef in arena {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Call => return arena.operands.get(kind.args)
+        ast::ExprKind.MethodCall => return arena.operands.get(kind.args)
+        ast::ExprKind.PathCall => return arena.operands.get(kind.args)
+        _ => panic("a call turn on something not a call")
+    }
+}
+
+/// The declared function `target` names in the call `node`; null for a
+/// call through a function value.
+fn (input: BodyInput).callee(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+) ?Callee in input {
+    match target {
+        CallRef.Named => return input.callees.get(callee_text(src, arena, node))
+        CallRef.Attached => return input.attached[usize(target.k)]
+        CallRef.Through => return null
+    }
+}
+
+/// The function type row a call through a function value calls.
+fn (input: BodyInput).through_row(target: CallRef) TypeRow in input {
+    match target {
+        CallRef.Through => return input.types.row(target.func)
+        _ => panic("a declared function's call read as a function value's")
+    }
+}
+
+/// The parameter modes of a function type row.
+fn (row: TypeRow).shape() FuncShape in row {
+    let shape: ?FuncShape = row.func
+    if shape == null {
+        panic("a function value of a type that is no function type")
+    }
+    return shape
+}
+
+/// How many parameters the callee takes, the value it is called on included.
+fn (input: BodyInput).formal_count(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+) usize {
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null {
+        return callee.types.params.len()
+    }
+    return input.through_row(target).shape().modes.len()
+}
+
+/// The callee's parameter `k`, counting the value it is called on.
+fn (input: BodyInput).formal(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+    k: usize,
+) Formal {
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null {
+        let p: ParamType = callee.types.params[k]
+        return Formal{ type: p.type, writable: p.writable, owned: p.owned }
+    }
+    let row: TypeRow = input.through_row(target)
+    let mode: ParamMode = row.shape().modes[k]
+    return Formal{
+        type: row.args[k],
+        writable: mode == ParamMode.Mut,
+        owned: mode == ParamMode.Own,
+    }
+}
+
+/// The name of the callee's parameter `k`; `_` for one a function type
+/// takes, which has none.
+fn (input: BodyInput).formal_name(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+    k: usize,
+) String {
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null {
+        return callee.types.params[k].name.clone()
+    }
+    return "_"
+}
+
+/// What the callee returns; null for nothing.
+fn (input: BodyInput).result_of(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+) ?checked::Type {
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null {
+        return callee.types.ret
+    }
+    let row: TypeRow = input.through_row(target)
+    let shape: FuncShape = row.shape()
+    if !shape.ret {
+        return null
+    }
+    return row.args[shape.modes.len()]
+}
+
+/// The callee as messages name it: the function's name, a function attached
+/// to a record after the record's, or the local that holds a function value.
+fn (input: BodyInput).call_name(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+) String {
+    match target {
+        CallRef.Attached => {
+            let callee: Callee = input.attached[usize(target.k)]
+            let owner: ?u32 = callee.owner
+            if owner == null {
+                panic("a function on a value attached to no record")
+            }
+            return "${input.types.type_name(checked::Type.of_named(owner))}.${callee.short}"
+        }
+        _ => return callee_text(src, arena, node).clone()
+    }
+}
+
+/// How many parameters before the call's first argument: the value a call
+/// on one is called on.
+fn (target: CallRef).skipped() usize {
+    match target {
+        CallRef.Attached => return 1
+        _ => return 0
     }
 }
 
@@ -107,19 +285,33 @@ fn names_no_function(name: String) bool {
     return (first >= 'A' && first <= 'Z') || first == '['
 }
 
-/// Whether the call written `node` is of a function, by its name: not a
-/// conversion or a type's name. A line of its own and a `let` keep it.
+/// Whether the call written `node` runs a function: one by its name, not a
+/// conversion or a type's name, or one on a value, but the compiler's
+/// `copy` and `clone`. A line of its own and a `let` keep it.
 fn runs_call(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) bool {
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Call => return !names_no_function(kind.callee.text(src))
+        ast::ExprKind.MethodCall => return !copy_word(kind.name.text(src))
         _ => return false
     }
 }
 
-/// Resolve the call `node` and report what is wrong before its arguments:
-/// a name no function of the file has, and an argument count that doesn't
-/// match. A callee or a call this slice doesn't check is outside it.
+/// `copy` or `clone`, which the compiler writes for every record.
+fn copy_word(name: String) bool {
+    return name == "copy" || name == "clone"
+}
+
+/// Whether a parameter or a result of type `t` passes in a call this slice
+/// checks: an integer or a `bool`, or, for a parameter, a function type.
+fn (input: BodyInput).passes(t: checked::Type, param: bool) bool {
+    return scalar(t) || (param && input.function_type(t) != null)
+}
+
+/// Resolve the call `node`, by a name, and report what is wrong before its
+/// arguments: a name no function of the file has, and an argument count
+/// that doesn't match. A call of a local is a call of the function value
+/// it holds. A callee or a call this slice doesn't check is outside it.
 fn (w: mut BodyWorkspace)->call_head(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -132,7 +324,6 @@ fn (w: mut BodyWorkspace)->call_head(
 ) CallStart!BodyError {
     let e: ast::Expr = arena.expr(node)
     let kind: ast::ExprKind = e.kind
-    let args: []ast::ExprRef
     let at: u32
     match kind {
         ast::ExprKind.Call => {
@@ -140,11 +331,11 @@ fn (w: mut BodyWorkspace)->call_head(
                 w.refused = "type arguments written at a call"
                 return BodyError.OutsideSlice
             }
-            args = arena.operands.get(kind.args)
             at = kind.callee.start
         }
         _ => panic("a call turn on something not a call")
     }
+    let args: []ast::ExprRef = call_args(arena, node)
     let name: String = callee_text(src, arena, node)
     // `Some(x)`, `Ok(x)`, conversions and a type's name are no function's.
     if names_no_function(name) || name == "Some" || name == "Ok" || name == "Err" {
@@ -154,7 +345,7 @@ fn (w: mut BodyWorkspace)->call_head(
     // A local's name is no function's: the call is of the value it holds.
     let local: ?usize = w.find_local(src, name)
     if local != null {
-        return try w->local_call(src, arena, input, node, local, line, mut diags)
+        return try w->through_head(mut out, src, arena, input, node, local, want, line, mut diags)
     }
     let found: ?Callee = input.callees.get(name)
     if found == null {
@@ -175,17 +366,47 @@ fn (w: mut BodyWorkspace)->call_head(
         diags->add(src, at, "unknown-function", "there is no function `${name}`", own fix)
         return CallStart.Failed
     }
-    let callee: Callee = found
-    let params: []ParamType = callee.types.params
-    for p in params {
-        if p.writable || !scalar(p.type) {
-            w.refused = "a call of a function with a parameter taken `mut` or of a type other than an integer or a `bool`"
+    return try w->call_target(
+        mut out,
+        src,
+        arena,
+        input,
+        node,
+        CallRef.Named,
+        want,
+        line,
+        mut diags,
+    )
+}
+
+/// Check what the callee of `target` takes and returns against the slice,
+/// then the argument count, and start the call `node`. The value a call on
+/// one is called on is on the argument stack already.
+fn (w: mut BodyWorkspace)->call_target(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    want: ?checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let args: []ast::ExprRef = call_args(arena, node)
+    let skip: usize = target.skipped()
+    let count: usize = input.formal_count(src, arena, node, target)
+    for k in skip..<count {
+        let p: Formal = input.formal(src, arena, node, target, k)
+        if p.writable || p.owned || !input.passes(p.type, true) {
+            w.refused = "a call of a function that takes a parameter `mut`, `own` or of a type other than an integer, a `bool` or a function type"
             return BodyError.OutsideSlice
         }
     }
-    let result: ?checked::Type = callee.types.ret
-    if result != null && !scalar(result) {
-        w.refused = "a call of a function whose result is not an integer or a `bool`"
+    let result: ?checked::Type = input.result_of(src, arena, node, target)
+    if result != null && !input.passes(result, false) {
+        w.refused = "a call of a function that returns a type other than an integer or a `bool`"
         return BodyError.OutsideSlice
     }
     for arg in args {
@@ -197,44 +418,79 @@ fn (w: mut BodyWorkspace)->call_head(
             _ => {}
         }
     }
-    if args.len() != params.len() {
-        // The call as a fix writes it: its name, then each parameter's.
-        var example: String = ""
-        for k, p in params {
-            if k > 0 {
-                example->append(", ")
-            }
-            if p.name == "_" {
-                example->append("…")
-            } else {
-                example->append(p.name)
+    let base: u32 = u32(w.args.len()) - u32(skip)
+    // More values than it takes, the last parameter a function type and the
+    // value in its place a name or a field: the existing compiler first
+    // reads it as a callback given its arguments beside it.
+    if args.len() + skip > count && count > skip {
+        if input.function_type(input.formal(src, arena, node, target, count - 1).type) != null {
+            match arena.expr(args[count - skip - 1].strip_parens(arena)).kind {
+                ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.PathCall => {
+                    w.refused = "a call given more values than it takes, a name or a field in the place of its last parameter, of a function type"
+                    return BodyError.OutsideSlice
+                }
+                _ => {}
             }
         }
+    }
+    if args.len() + skip != count {
+        // The call as a fix writes it: its name, then each parameter's.
+        var example: String = ""
+        for k in skip..<count {
+            if k > skip {
+                example->append(", ")
+            }
+            let p: String = input.formal_name(src, arena, node, target, k)
+            if p == "_" {
+                example->append("…")
+            } else {
+                example->append(p)
+            }
+        }
+        let n: usize = count - skip
         let values: String
-        if params.len() == 1 {
+        if n == 1 {
             values = "value"
         } else {
             values = "values"
         }
-        let head: String = src.text[usize(e.start)..<(usize(at) + name.len())]
-        diags->add(
-            src,
-            e.start,
-            "argument-count",
-            "`${name}` takes ${params.len()} ${values}, but is given ${args.len()}",
-            "write `${head}(${example})`",
-        )
+        let name: String = input.call_name(src, arena, node, target)
+        let message: String
+        let head: String
+        match e.kind {
+            ast::ExprKind.MethodCall => {
+                let takes: String
+                if n == 0 {
+                    takes = "no values"
+                } else {
+                    takes = "${n} ${values}"
+                }
+                let on: checked::Type = input.formal(src, arena, node, target, 0).type
+                message = "`${name}` takes ${takes} besides the `${input.types.type_name(on)}` it is called on, but is given ${args.len()}"
+                head = "${source_of(src, arena, e.kind.object)}.${e.kind.name.text(src)}"
+            }
+            ast::ExprKind.Call => {
+                message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
+                let end: u32 = e.kind.callee.start + u32(e.kind.callee.text(src).len())
+                head = src.text[usize(e.start)..<usize(end)]
+            }
+            _ => panic("a call turn on something not a call")
+        }
+        diags->add(src, e.start, "argument-count", own message, "write `${head}(${example})`")
+        w.args->cut(usize(base))
         return CallStart.Failed
     }
     if args.len() == 0 {
         return CallStart.Done{
-            call: w->made_call(mut out, src, callee.slot, u32(w.args.len()), e.start),
+            call: w->made_call(mut out, src, arena, input, node, target, base, e.start),
+            target: target,
         }
     }
     let pending = PendingCall{
         node: node,
+        target: target,
         next: 0,
-        base: u32(w.args.len()),
+        base: base,
         want: want,
         ok: true,
         line: line,
@@ -242,51 +498,61 @@ fn (w: mut BodyWorkspace)->call_head(
     return CallStart.Args{
         pending: pending,
         first: args[0],
-        hint: arg_hint(arena, args[0], params[0].type),
+        hint: arg_hint(arena, args[0], input.formal(src, arena, node, target, skip).type),
     }
 }
 
 /// `f(args)`, where `f` is the local `decl`: the value it holds is read
-/// before the arguments. An integer or a `bool` holds no function: the
-/// arguments are checked alone, then the call is reported. A call of a
-/// function value is outside the slice.
-fn (w: mut BodyWorkspace)->local_call(
+/// before the arguments, and called, its function type giving the
+/// parameters. A local of another type holds no function: its arguments are
+/// checked alone, then it is reported.
+fn (w: mut BodyWorkspace)->through_head(
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
     decl: usize,
+    want: ?checked::Type,
     line: bool,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
     let e: ast::Expr = arena.expr(node)
-    let kind: ast::ExprKind = e.kind
     let at: u32
-    let args: []ast::ExprRef
-    match kind {
-        ast::ExprKind.Call => {
-            at = kind.callee.start
-            args = arena.operands.get(kind.args)
-        }
+    match e.kind {
+        ast::ExprKind.Call => at = e.kind.callee.start
         _ => panic("a call turn on something not a call")
     }
-    let t: checked::Type = w.decls[decl].type
+    let v: checked::ExprId = try w->read_local(mut out, src, input, decl, at, mut diags)
+    let t: checked::Type = out.expr(v).type
+    let func: ?u32 = input.function_type(t)
+    if func != null {
+        return try w->call_target(
+            mut out,
+            src,
+            arena,
+            input,
+            node,
+            CallRef.Through{ value: v, func: func },
+            want,
+            line,
+            mut diags,
+        )
+    }
     if t != checked::ERR && !scalar(t) {
-        w.refused = "a call of a local that is no integer or `bool`, which may hold a function value"
+        w.refused = "a call of a local of a type other than an integer, a `bool` or a function type"
         return BodyError.OutsideSlice
     }
+    let args: []ast::ExprRef = call_args(arena, node)
     for arg in args {
         match arena.expr(arg).kind {
             ast::ExprKind.Give, ast::ExprKind.BorrowMut => {
-                w.refused = "an `own` or `mut` argument to a local"
+                w.refused = "an `own` or `mut` argument to a local that holds no function"
                 return BodyError.OutsideSlice
             }
             _ => {}
         }
     }
-    // The local is read, before the arguments.
-    w.decls[decl].reads += 1
-    w->use_local(src, input, decl, at, mut diags)
     let alone = AloneArgs{
         node: node,
         next: 0,
@@ -319,15 +585,9 @@ fn (w: mut BodyWorkspace)->alone_argument(
     value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) {
+    let args: []ast::ExprRef = call_args(arena, alone.node)
     var rest: AloneArgs = alone
     rest.next += 1
-    let kind: ast::ExprKind = arena.expr(alone.node).kind
-    let args: []ast::ExprRef
-    match kind {
-        ast::ExprKind.Call => args = arena.operands.get(kind.args)
-        ast::ExprKind.PathCall => args = arena.operands.get(kind.args)
-        _ => panic("a call turn on something not a call")
-    }
     if usize(rest.next) < args.len() {
         let next: ast::ExprRef = args[usize(rest.next)]
         w.frames->push(CheckFrame.Alone{ alone: rest })
@@ -357,19 +617,20 @@ fn (w: BodyWorkspace).not_callable(
     if d.type == checked::ERR {
         return
     }
+    let name: String = callee_text(src, arena, node)
     let kind: ast::ExprKind = arena.expr(node).kind
+    let at: u32
     match kind {
-        ast::ExprKind.Call => {
-            diags->add(
-                src,
-                kind.callee.start,
-                "not-a-function",
-                "`${kind.callee.text(src)}` is ${diag::an(number_name(d.type))}, not a function, so it can't be called",
-                "call a function by its name, or a local whose type is a function type, as `f` in `let f: fn(u32) u32 = double`",
-            )
-        }
+        ast::ExprKind.Call => at = kind.callee.start
         _ => panic("a call turn on something not a call")
     }
+    diags->add(
+        src,
+        at,
+        "not-a-function",
+        "`${name}` is ${diag::an(number_name(d.type))}, not a function, so it can't be called",
+        "call a function by its name, or a local whose type is a function type, as `f` in `let f: fn(u32) u32 = double`",
+    )
 }
 
 /// The hint an argument is checked against: its parameter's type, which a
@@ -383,12 +644,15 @@ fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked
     }
 }
 
-/// The checked call of `slot` with the arguments on the stack from `base`,
-/// which it takes off.
+/// The checked call of `target` with the arguments on the stack from
+/// `base`, which it takes off.
 fn (w: mut BodyWorkspace)->made_call(
     out: mut checked::Bodies,
     src: diag::Source,
-    slot: u32,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
     base: u32,
     at: u32,
 ) checked::Call {
@@ -396,7 +660,19 @@ fn (w: mut BodyWorkspace)->made_call(
     w.args->cut(usize(base))
     // Facts of a call are sealed by a later step of the port.
     w.unsealed = true
-    return checked::Call{ func: slot, args: items, loc: out->add_loc(w.loc(src, at)), .. }
+    let loc: ?checked::LocId = out->add_loc(w.loc(src, at))
+    match target {
+        CallRef.Through => {
+            return checked::Call{ func: 0, args: items, loc: loc, through: target.value, .. }
+        }
+        _ => {
+            let callee: ?Callee = input.callee(src, arena, node, target)
+            if callee == null {
+                panic("a checked call of no function")
+            }
+            return checked::Call{ func: callee.slot, args: items, loc: loc, .. }
+        }
+    }
 }
 
 /// A call as a value: of a function that returns nothing, reported.
@@ -406,22 +682,18 @@ fn (w: mut BodyWorkspace)->call_value(
     arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
+    target: CallRef,
     call: checked::Call,
     want: ?checked::Type,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    let name: String = callee_text(src, arena, node)
-    let found: ?Callee = input.callees.get(name)
-    if found == null {
-        panic("a checked call of no function")
-    }
-    let result: ?checked::Type = found.types.ret
+    let result: ?checked::Type = input.result_of(src, arena, node, target)
     if result == null {
         diags->add(
             src,
             arena.expr(node).start,
             "no-value",
-            "`${name}` returns nothing, so its call has no value",
+            "`${input.call_name(src, arena, node, target)}` returns nothing, so its call has no value",
             "call it on a line of its own",
         )
         return w->err(mut out)
@@ -431,6 +703,59 @@ fn (w: mut BodyWorkspace)->call_value(
     )
     try w->fits(out, value, want)
     return value
+}
+
+/// Continue the call whose head decided `start`, as a value (`line` false)
+/// or on a line of its own: push its first argument's turn, or finish it.
+/// The block of a call on a line is on top of the stack.
+fn (w: mut BodyWorkspace)->call_started(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    node: ast::ExprRef,
+    start: CallStart,
+    want: ?checked::Type,
+    line: bool,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    match start {
+        CallStart.Failed => {
+            if !line {
+                value.* = w->err(mut out)
+            }
+        }
+        CallStart.Done => {
+            if line {
+                w->append(base, checked::Stmt.Call{ call: start.call })
+            } else {
+                value.* = try w->call_value(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    node,
+                    start.target,
+                    start.call,
+                    want,
+                    mut diags,
+                )
+            }
+        }
+        CallStart.Args => {
+            w.frames->push(CheckFrame.Call{ call: start.pending })
+            w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
+        }
+        CallStart.Alone => w->push_alone(arena, start.alone, start.first)
+    }
+}
+
+/// Push the turn of the first argument of a call checked alone.
+fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first: ast::ExprRef) {
+    w.frames->push(CheckFrame.Alone{ alone: alone })
+    w.frames->push(CheckFrame.Expr{ node: first, hint: alone_hint(arena, first), cond: false })
 }
 
 /// Start the call `node` where its value is used. Null when its first
@@ -455,27 +780,21 @@ fn (w: mut BodyWorkspace)->call_expression(
         false,
         mut diags,
     )
-    match start {
-        CallStart.Failed => return w->err(mut out)
-        CallStart.Done => {
-            return try w->call_value(mut out, src, arena, input, node, start.call, want, mut diags)
-        }
-        CallStart.Args => {
-            w.frames->push(CheckFrame.Call{ call: start.pending })
-            w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
-            return null
-        }
-        CallStart.Alone => {
-            w->push_alone(arena, start.alone, start.first)
-            return null
-        }
-    }
-}
-
-/// Push the turn of the first argument of a call checked alone.
-fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first: ast::ExprRef) {
-    w.frames->push(CheckFrame.Alone{ alone: alone })
-    w.frames->push(CheckFrame.Expr{ node: first, hint: alone_hint(arena, first), cond: false })
+    var value: ?checked::ExprId = null
+    try w->call_started(
+        mut out,
+        src,
+        arena,
+        0,
+        input,
+        node,
+        start,
+        want,
+        false,
+        mut value,
+        mut diags,
+    )
+    return value
 }
 
 /// Start the call `node` on a line of its own, in the block `scope`. Its
@@ -490,22 +809,22 @@ fn (w: mut BodyWorkspace)->call_statement(
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     let start: CallStart = try w->call_head(mut out, src, arena, input, node, null, true, mut diags)
-    match start {
-        CallStart.Failed => w.frames->push(CheckFrame.Scope{ scope: scope })
-        CallStart.Done => {
-            w.pending->push(checked::Stmt.Call{ call: start.call })
-            w.frames->push(CheckFrame.Scope{ scope: scope })
-        }
-        CallStart.Args => {
-            w.frames->push(CheckFrame.Scope{ scope: scope })
-            w.frames->push(CheckFrame.Call{ call: start.pending })
-            w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
-        }
-        CallStart.Alone => {
-            w.frames->push(CheckFrame.Scope{ scope: scope })
-            w->push_alone(arena, start.alone, start.first)
-        }
-    }
+    let base: usize = w.frames.len()
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    var value: ?checked::ExprId = null
+    try w->call_started(
+        mut out,
+        src,
+        arena,
+        base,
+        input,
+        node,
+        start,
+        null,
+        true,
+        mut value,
+        mut diags,
+    )
 }
 
 /// Take the value `v` of the call's argument `call.next`: compare it with
@@ -521,28 +840,18 @@ fn (w: mut BodyWorkspace)->call_argument(
     value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
-    let name: String = callee_text(src, arena, call.node)
-    let found: ?Callee = input.callees.get(name)
-    if found == null {
-        panic("an argument of a call of no function")
-    }
-    let callee: Callee = found
-    let params: []ParamType = callee.types.params
     let e: ast::Expr = arena.expr(call.node)
-    let args: []ast::ExprRef
-    match e.kind {
-        ast::ExprKind.Call => args = arena.operands.get(e.kind.args)
-        _ => panic("a call turn on something not a call")
-    }
+    let args: []ast::ExprRef = call_args(arena, call.node)
+    let skip: usize = call.target.skipped()
     let k = usize(call.next)
     var rest: PendingCall = call
     let t: checked::Type = out.expr(v).type
-    let p: ParamType = params[k]
+    let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
     if t == checked::ERR {
         rest.ok = false
     } else if t != p.type {
         rest.ok = false
-        try mismatch(src, arena, e, args, params, k, name, t, mut diags)
+        try w->mismatch(src, arena, input, call, t, mut diags)
     }
     w.args->push(v)
     rest.next += 1
@@ -552,7 +861,11 @@ fn (w: mut BodyWorkspace)->call_argument(
         w.frames->push(
             CheckFrame.Expr{
                 node: next,
-                hint: arg_hint(arena, next, params[usize(rest.next)].type),
+                hint: arg_hint(
+                    arena,
+                    next,
+                    input.formal(src, arena, call.node, call.target, usize(rest.next) + skip).type,
+                ),
                 cond: false,
             },
         )
@@ -565,50 +878,78 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
         return
     }
-    let made: checked::Call = w->made_call(mut out, src, callee.slot, rest.base, e.start)
+    let made: checked::Call = w->made_call(
+        mut out,
+        src,
+        arena,
+        input,
+        call.node,
+        call.target,
+        rest.base,
+        e.start,
+    )
     if rest.line {
         w->append(base, checked::Stmt.Call{ call: made })
         return
     }
-    value.* = try w->call_value(mut out, src, arena, input, call.node, made, rest.want, mut diags)
+    value.* = try w->call_value(
+        mut out,
+        src,
+        arena,
+        input,
+        call.node,
+        call.target,
+        made,
+        rest.want,
+        mut diags,
+    )
 }
 
-/// Report argument `k`, of type `t`, which its parameter's type isn't.
-fn mismatch(
+/// Report the argument `call.next`, of type `t`, which its parameter's type
+/// isn't.
+fn (w: mut BodyWorkspace)->mismatch(
     src: diag::Source,
     arena: ast::Arena,
-    e: ast::Expr,
-    args: []ast::ExprRef,
-    params: []ParamType,
-    k: usize,
-    name: String,
+    input: BodyInput,
+    call: PendingCall,
     t: checked::Type,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
-    let p: ParamType = params[k]
+    let e: ast::Expr = arena.expr(call.node)
+    let args: []ast::ExprRef = call_args(arena, call.node)
+    let skip: usize = call.target.skipped()
+    let k = usize(call.next)
+    let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
     // Two arguments in each other's places, a number literal one of them,
     // have a fix that swaps them, which this slice doesn't write.
     if p.type.is_number() {
         for j, other in args {
-            if j == k || params[j].type != t {
+            if j == k || input.formal(src, arena, call.node, call.target, j + skip).type != t {
                 continue
             }
             match arena.expr(other.strip_parens(arena)).kind {
-                ast::ExprKind.Int => return BodyError.OutsideSlice
-                ast::ExprKind.Float => return BodyError.OutsideSlice
+                ast::ExprKind.Int, ast::ExprKind.Float => {
+                    w.refused = "a mismatched argument whose fix swaps two arguments"
+                    return BodyError.OutsideSlice
+                }
                 _ => {}
             }
         }
     }
     let arg: ast::Expr = arena.expr(args[k])
     let x: String = src.text[usize(arg.start)..<usize(arg.end)]
-    let wanted: String = try scalar_type_name(p.type)
-    let actual: String = try scalar_type_name(t)
+    if !scalar(p.type) || !scalar(t) {
+        w.refused = "a mismatched argument of a type other than an integer or a `bool`"
+        return BodyError.OutsideSlice
+    }
+    let wanted: String = number_name(p.type)
+    let actual: String = number_name(t)
+    let p_name: String = input.formal_name(src, arena, call.node, call.target, k + skip)
     let param: String
-    if p.name == "_" {
-        param = "its parameter ${k + 1}"
+    if p_name == "_" {
+        param = "its parameter ${k + skip + 1}"
     } else {
-        param = "`${p.name}`"
+        param = "`${p_name}`"
     }
     let fix: String
     if converts(t, p.type) {
@@ -628,13 +969,14 @@ fn mismatch(
     } else if p.type == checked::BOOL && t.is_number() {
         fix = "compare it, as in `${in_call(src, e, arg, "${x} != 0")}`"
     } else {
+        w.refused = "a mismatched argument with no conversion between its type and its parameter's"
         return BodyError.OutsideSlice
     }
     diags->add(
         src,
         arg.start,
         "type-mismatch",
-        "`${name}` takes ${diag::an(wanted)} for ${param}, but this is ${diag::an(actual)}",
+        "`${input.call_name(src, arena, call.node, call.target)}` takes ${diag::an(wanted)} for ${param}, but this is ${diag::an(actual)}",
         own fix,
     )
 }
@@ -689,6 +1031,16 @@ fn first_call(src: diag::Source, arena: ast::Arena, value: ast::ExprRef) ?ast::E
                     stack->push(args[i])
                 }
             }
+            ast::ExprKind.MethodCall => {
+                let args: []ast::ExprRef = arena.operands.get(kind.args)
+                var i: usize = args.len()
+                for i > 0 {
+                    i -= 1
+                    stack->push(args[i])
+                }
+                stack->push(kind.object)
+            }
+            ast::ExprKind.Field => stack->push(kind.object)
             _ => {}
         }
     }
