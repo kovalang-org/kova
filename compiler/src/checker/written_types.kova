@@ -1,8 +1,9 @@
 //! Written types: a type as the parser spells it, as `?[]Pair<u8, String>`,
 //! read into a checked type against the type table, with the errors of a type
-//! written wrong. The table (its rows, names and the instances it interns)
-//! is behind `TypeStore`; this module only reads the spelling and decides
-//! which rows it names and which instances it asks for, in Zig's order.
+//! written wrong. The table is the `TypeStore`, which owns its rows and
+//! interns the instances; the names declaration collection made are behind
+//! `NameScope`. This module only reads the spelling and decides which rows it
+//! names and which instances it asks for, in Zig's order.
 //!
 //! The reading recurses on the spelling's nesting, which the parser bounds by
 //! its type depth guard.
@@ -12,75 +13,18 @@ import std::math
 import kova_selfhost::checked
 import kova_selfhost::diag
 
-/// What a written type reads of one table row.
-pub struct RowHead {
-    /// For a generic declaration or an instance, the declaration's index.
-    pub generic: ?u32 = null,
-    /// How many type arguments it has: a declaration's own are its parameters.
-    pub arity: u32 = 0,
-    /// A type parameter.
-    pub param: bool = false,
-    /// It declares `implements std::Error`.
-    pub is_error: bool = false,
-    /// An interface, whose value only a parameter holds.
-    pub iface: bool = false,
-    /// An enum: it has variants.
-    pub is_enum: bool = false,
-    /// Declared in a file of `std`.
-    pub in_std: bool = false,
-    /// Other modules see it.
-    pub public: bool = false,
-    /// The slice declaration, `std::Slice`.
-    pub slice: bool = false,
-    /// A type alias: the type it names, as declaration collection read it.
-    pub alias: ?checked::Type = null,
-}
-
-/// The type table as written types read it, with what they read of a
-/// file's imports. Indices count the installed prefix's rows first, then the
-/// package's.
-pub interface TypeStore {
-    /// The number of rows.
-    fn (s: Self).count() u32
-    fn (s: Self).head(i: u32) RowHead
-    /// Its name as another module writes it, as `Point` or `std::Duration`.
-    fn (s: Self).name(i: u32) String
-    /// Type argument `k` of row `i`.
-    fn (s: Self).arg(i: u32, k: u32) checked::Type
+/// What a written type reads of the names declaration collection made: the
+/// declaration a name names in a file, a type alias's target, and the
+/// file's imports. Files are the package's, by position.
+pub interface NameScope {
     /// The declaration the name `text`, as file `file` writes it, names.
-    fn (s: Self).lookup(file: u32, text: String) ?u32
+    fn (n: Self).lookup(file: u32, text: String) ?u32
+    /// The type the alias declared as row `i` names; null for any other row.
+    fn (n: Self).alias(i: u32) ?checked::Type
     /// Whether file `file` imports the module `path`, as `std`.
-    fn (s: Self).imported(file: u32, path: String) bool
+    fn (n: Self).imported(file: u32, path: String) bool
     /// Where the last import of file `file` starts, if it has one.
-    fn (s: Self).last_import(file: u32) ?u32
-    /// What a value of `t` is, for `own` on a parameter.
-    fn (s: Self).plain(t: checked::Type) Plain
-    /// The instance of declaration `g` with `args`.
-    fn (s: mut Self)->instance(g: u32, args: []checked::Type) checked::Type
-    /// `Ptr<to>`, or `AnyPtr` for `VOID`.
-    fn (s: mut Self)->pointer(to: checked::Type) checked::Type
-    fn (s: mut Self)->array(n: u64, item: checked::Type) checked::Type
-    fn (s: mut Self)->slice(item: checked::Type) checked::Type
-    /// A function type: each parameter's mode, whether it returns a value,
-    /// and the parameter types, then the return type.
-    fn (s: mut Self)->function(modes: []Mode, ret: bool, args: []checked::Type) checked::Type
-}
-
-/// What a value of a type is for `own`: copied without a word (a number,
-/// `bool` or vector), plain data (copied field by field), a function value,
-/// or an owner that moves.
-pub enum Plain implements std::Equality {
-    Primitive,
-    Data,
-    Function,
-    Owner,
-}
-
-/// How a function type's parameter is passed.
-pub enum Mode implements std::Equality {
-    Borrow,
-    Mut,
-    Own,
+    fn (n: Self).last_import(file: u32) ?u32
 }
 
 /// Where a written type stands, which decides whether it can be a `T!E`.
@@ -118,11 +62,12 @@ struct Written {
 pub fn (w: WrittenType).resolve(
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let r = Written{ text: w.text.clone(), start: w.start, at: w.at, file: w.file }
-    let t: checked::Type = r.resolve(0, r.text.len(), src, scope, mut store, mut diags)
+    let t: checked::Type = r.resolve(0, r.text.len(), src, scope, names, mut store, mut diags)
     if t == checked::ERR || w.at != TypeAt.Param {
         return t
     }
@@ -130,12 +75,12 @@ pub fn (w: WrittenType).resolve(
     if !b.is_union() {
         return t
     }
-    let name: String = type_name(store, t)
+    let name: String = store.type_name(t)
     let fix: String
     if b.union_value() == checked::VOID {
         fix = "test the result before the call, and pass nothing"
     } else {
-        fix = "take ${diag::an(type_name(store, b.union_value()))}, and test the result before the call, as in `if r.error != null { … }`"
+        fix = "take ${diag::an(store.type_name(b.union_value()))}, and test the result before the call, as in `if r.error != null { … }`"
     }
     diags->add(
         src,
@@ -266,6 +211,7 @@ fn (w: Written).resolve(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -284,12 +230,12 @@ fn (w: Written).resolve(
         if bang != null {
             let value: [2]usize = unparen(w.text, a, bang)
             let err: [2]usize = unparen(w.text, bang + 1, b)
-            return w.result(a, b, value, err, src, scope, mut store, mut diags)
+            return w.result(a, b, value, err, src, scope, names, mut store, mut diags)
         }
     }
     var t: checked::Type = checked::ERR
     if starts(w.text, r, b, "fn(") {
-        t = w.func(r, b, src, scope, mut store, mut diags)
+        t = w.func(r, b, src, scope, names, mut store, mut diags)
     } else if starts(w.text, r, b, "export fn(") {
         diags->add(
             src,
@@ -301,7 +247,7 @@ fn (w: Written).resolve(
         return checked::ERR
     } else if starts(w.text, r, b, "[]") {
         let inner: [2]usize = unparen(w.text, r + 2, b)
-        let item: checked::Type = w.resolve(inner[0], inner[1], src, scope, mut store, mut diags)
+        let item: checked::Type = w.resolve(inner[0], inner[1], src, scope, names, mut store, mut diags)
         if item == checked::ERR {
             return checked::ERR
         }
@@ -317,9 +263,9 @@ fn (w: Written).resolve(
         )
         return checked::ERR
     } else if w.text[r] == '[' {
-        t = w.array(r, b, src, scope, mut store, mut diags)
+        t = w.array(r, b, src, scope, names, mut store, mut diags)
     } else if w.text[r] == '(' {
-        t = w.resolve(r + 1, b - 1, src, scope, mut store, mut diags)
+        t = w.resolve(r + 1, b - 1, src, scope, names, mut store, mut diags)
         if d > 0 && t != checked::ERR && t.is_union() {
             return w.optional_result(a, d, t, src, store, mut diags)
         }
@@ -345,7 +291,7 @@ fn (w: Written).resolve(
             )
             return checked::ERR
         }
-        let to: checked::Type = w.resolve(r + 4, b - 1, src, scope, mut store, mut diags)
+        let to: checked::Type = w.resolve(r + 4, b - 1, src, scope, names, mut store, mut diags)
         if to == checked::ERR {
             return checked::ERR
         }
@@ -385,9 +331,9 @@ fn (w: Written).resolve(
             }
         }
         if lt != null {
-            t = w.generic(r, lt, b, src, scope, mut store, mut diags)
+            t = w.generic(r, lt, b, src, scope, names, mut store, mut diags)
         } else {
-            t = w.named(r, b, [], false, src, scope, mut store, mut diags)
+            t = w.named(r, b, [], false, src, scope, names, mut store, mut diags)
         }
     }
     if t != checked::ERR && usize(t.depth()) + d > usize(checked::MAX_DEPTH) {
@@ -414,6 +360,7 @@ fn (w: Written).named(
     has_args: bool,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -442,17 +389,17 @@ fn (w: Written).named(
     if text == "String" {
         return checked::STRING
     }
-    let found: ?u32 = store.lookup(w.file, text)
+    let found: ?u32 = names.lookup(w.file, text)
     let full: String
-    if found != null && store.head(found).in_std {
-        full = store.name(found)
+    if found != null && store.row(found).src.in_std() {
+        full = store.row(found).name.clone()
     } else {
         full = text.clone()
     }
     let grants: ?String = constraint_grants(full)
     if grants != null {
         var fix: String = "write the concrete type if it is known; if two parameters must share a type, put the bound on their shared type parameter, as in `fn f<T: ${full}>(_: T, _: T)`"
-        if !store.imported(w.file, "std") {
+        if !names.imported(w.file, "std") {
             fix->append(", with `import std` at the top of the file")
         }
         diags->add(
@@ -466,9 +413,9 @@ fn (w: Written).named(
     }
     // `std::Io` without `import std`: the import is the fix, and the name
     // still reads as the type it will be.
-    if text.starts_with("std::") && !store.imported(w.file, "std") {
+    if text.starts_with("std::") && !names.imported(w.file, "std") {
         var edit = List<diag::Piece>.new()
-        edit->push(src.import_piece(store.last_import(w.file), "import std"))
+        edit->push(src.import_piece(names.last_import(w.file), "import std"))
         diags->add_edit(
             src,
             start,
@@ -482,7 +429,7 @@ fn (w: Written).named(
         unknown_type(src, start, text, args.len(), store, mut diags)
         return checked::ERR
     }
-    let alias: ?checked::Type = store.head(found).alias
+    let alias: ?checked::Type = names.alias(found)
     if alias != null && !has_args {
         return alias
     }
@@ -542,11 +489,11 @@ fn Written.with_args(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let d: RowHead = store.head(i)
+    let d: TypeRow = store.row(i)
     let given: usize = args.len()
     let params: usize
     if d.generic != null {
-        params = usize(d.arity)
+        params = d.args.len()
     } else {
         params = 0
     }
@@ -556,7 +503,7 @@ fn Written.with_args(
         }
         return store->instance(i, args)
     }
-    let d_name: String = store.name(i)
+    let d_name: String = d.name.clone()
     if params == 0 {
         diags->add_edit(
             src,
@@ -577,7 +524,7 @@ fn Written.with_args(
                 names->append(", ")
             }
         }
-        names->append("`${type_name(store, store.arg(i, u32(k)))}`")
+        names->append("`${store.type_name(d.args[k])}`")
     }
     let s: String
     if params != 1 {
@@ -609,7 +556,7 @@ fn Written.with_args(
                 fixed->append(", ")
             }
             if k < given {
-                fixed->append(type_name(store, args[k]))
+                fixed->append(store.type_name(args[k]))
             } else {
                 fixed->append("…")
             }
@@ -632,6 +579,7 @@ fn (w: Written).generic(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -682,19 +630,19 @@ fn (w: Written).generic(
         } else {
             arg_end = end
         }
-        let t: checked::Type = w.resolve(arg_start, arg_end, src, scope, mut store, mut diags)
+        let t: checked::Type = w.resolve(arg_start, arg_end, src, scope, names, mut store, mut diags)
         types->push(t)
         if t == checked::ERR {
             ok = false
         } else if t.base().is_union() {
             ok = false
             let arg: String = w.text[arg_start..<end]
-            let e: String = type_name(store, t.base().union_error())
+            let e: String = store.type_name(t.base().union_error())
             let fix: String
             if t.base().union_value() == checked::VOID {
                 fix = "give the error, `?${e}`"
             } else {
-                fix = "give the value's type, `${type_name(store, t.base().union_value())}`, or the error's, `?${e}`"
+                fix = "give the value's type, `${store.type_name(t.base().union_value())}`, or the error's, `?${e}`"
             }
             diags->add(
                 src,
@@ -703,10 +651,10 @@ fn (w: Written).generic(
                 "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
                 own fix,
             )
-        } else if is_slice(store, t) {
+        } else if store.is_slice(t) {
             ok = false
             let arg: String = w.text[arg_start..<end]
-            let item: String = type_name(store, store.arg(t.named_index() ?? 0, 0))
+            let item: String = store.type_name(store.row(t.named_index() ?? 0).args[0])
             diags->add(
                 src,
                 w.part_start(src, arg_start, end),
@@ -716,7 +664,7 @@ fn (w: Written).generic(
             )
         }
     }
-    let t: checked::Type = w.named(a, lt, types, true, src, scope, mut store, mut diags)
+    let t: checked::Type = w.named(a, lt, types, true, src, scope, names, mut store, mut diags)
     if ok {
         return t
     }
@@ -729,6 +677,7 @@ fn (w: Written).func(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -746,7 +695,7 @@ fn (w: Written).func(
             }
         }
     }
-    var modes = List<Mode>.new()
+    var modes = List<ParamMode>.new()
     var args = List<checked::Type>.new()
     var ok = true
     depth = 0
@@ -770,17 +719,17 @@ fn (w: Written).func(
         }
         var arg_start: usize = from
         from = k + 2
-        let mode: Mode
+        let mode: ParamMode
         if starts(w.text, arg_start, end, "mut ") {
-            mode = Mode.Mut
+            mode = ParamMode.Mut
             arg_start += 4
         } else if starts(w.text, arg_start, end, "own ") {
-            mode = Mode.Own
+            mode = ParamMode.Own
             arg_start += 4
         } else {
-            mode = Mode.Borrow
+            mode = ParamMode.Borrow
         }
-        let t: checked::Type = w.resolve(arg_start, end, src, scope, mut store, mut diags)
+        let t: checked::Type = w.resolve(arg_start, end, src, scope, names, mut store, mut diags)
         modes->push(mode)
         args->push(t)
         if t == checked::ERR {
@@ -794,13 +743,13 @@ fn (w: Written).func(
             if v == checked::VOID {
                 fix = "test the result before the call, and pass nothing"
             } else {
-                fix = "take ${diag::an(type_name(store, v))}, and test the result before the call"
+                fix = "take ${diag::an(store.type_name(v))}, and test the result before the call"
             }
             diags->add(
                 src,
                 w.part_start(src, arg_start, end),
                 "result-place",
-                "a parameter can't be ${diag::an(type_name(store, t))}: a value or an error is only the return type of a function or the type of a local",
+                "a parameter can't be ${diag::an(store.type_name(t))}: a value or an error is only the return type of a function or the type of a local",
                 own fix,
             )
         }
@@ -829,8 +778,8 @@ fn (w: Written).func(
             )
             args->push(checked::ERR)
         } else {
-            let r: checked::Type = w.resolve(ret_start, b, src, scope, mut store, mut diags)
-            let of: ?checked::Type = slice_in(store, r)
+            let r: checked::Type = w.resolve(ret_start, b, src, scope, names, mut store, mut diags)
+            let of: ?checked::Type = store.slice_in(r)
             if r == checked::ERR {
                 ok = false
             } else if of != null {
@@ -842,7 +791,7 @@ fn (w: Written).func(
                     at,
                     "slice-return",
                     "a function type can't return a slice, `${w.text[ret_start..<b]}`: a function returns one only inside a parameter that `in` names, and a function type names no parameters",
-                    slice_return_owner(store, r, of),
+                    store.slice_return_owner(r, of),
                 )
             }
             args->push(r)
@@ -851,7 +800,7 @@ fn (w: Written).func(
     if !ok {
         return checked::ERR
     }
-    return store->function(modes, returns, args)
+    return store->function(FuncShape{ modes: modes, ret: returns }, args)
 }
 
 fn Written.slice_of(
@@ -861,7 +810,7 @@ fn Written.slice_of(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let shown: String = type_name(store, item)
+    let shown: String = store.type_name(item)
     if item.base().is_union() {
         diags->add(
             src,
@@ -872,8 +821,8 @@ fn Written.slice_of(
         )
         return checked::ERR
     }
-    if is_slice(store, item) {
-        let of: String = type_name(store, store.arg(item.named_index() ?? 0, 0))
+    if store.is_slice(item) {
+        let of: String = store.type_name(store.row(item.named_index() ?? 0).args[0])
         diags->add(
             src,
             at,
@@ -892,6 +841,7 @@ fn (w: Written).array(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -905,7 +855,7 @@ fn (w: Written).array(
     let len_text: String = w.text[(a + 1)..<close]
     let at: u32 = w.inner_start(a)
     let inner: [2]usize = unparen(w.text, close + 1, b)
-    let item: checked::Type = w.resolve(inner[0], inner[1], src, scope, mut store, mut diags)
+    let item: checked::Type = w.resolve(inner[0], inner[1], src, scope, names, mut store, mut diags)
     let n: ?u64
     if len_text.len() > 0 && len_text[0] >= '0' && len_text[0] <= '9' {
         n = parse_length(len_text)
@@ -932,7 +882,7 @@ fn (w: Written).array(
     if item == checked::ERR {
         return checked::ERR
     }
-    let shown: String = type_name(store, item)
+    let shown: String = store.type_name(item)
     if item.base().is_union() {
         diags->add(
             src,
@@ -943,8 +893,8 @@ fn (w: Written).array(
         )
         return checked::ERR
     }
-    if is_slice(store, item) {
-        let of: String = type_name(store, store.arg(item.named_index() ?? 0, 0))
+    if store.is_slice(item) {
+        let of: String = store.type_name(store.row(item.named_index() ?? 0).args[0])
         diags->add(
             src,
             at,
@@ -986,83 +936,74 @@ fn (w: Written).optional_result(
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let v: checked::Type = t.union_value()
-    let e: String = type_name(store, t.union_error())
+    let e: String = store.type_name(t.union_error())
     let fix: String
     if v == checked::VOID {
         fix = "write `!${e}` where nothing and success are one outcome; to tell the three apart, return an enum with a variant for each"
     } else {
-        fix = "write `${w.text[a..<(a + d)]}${type_name(store, v)}!${e}`, nothing, a value or an error, whose error is tested first"
+        fix = "write `${w.text[a..<(a + d)]}${store.type_name(v)}!${e}`, nothing, a value or an error, whose error is tested first"
     }
     diags->add(
         src,
         w.inner_start(a),
         "result-place",
-        "an optional can't hold `${type_name(store, t)}`: a value or an error is only the return type of a function or the type of a local",
+        "an optional can't hold `${store.type_name(t)}`: a value or an error is only the return type of a function or the type of a local",
         own fix,
     )
     return checked::ERR
 }
 
-fn is_error(store: TypeStore, t: checked::Type) bool {
+/// Whether `t` declares `implements std::Error`.
+fn (s: TypeStore).is_error(t: checked::Type) bool {
     let i: ?u32 = t.named_index()
-    return i != null && store.head(i).is_error
-}
-
-fn is_slice(store: TypeStore, t: checked::Type) bool {
-    return slice_item(store, t) != null
+    return i != null && s.row(i).is_error
 }
 
 /// The items of `t`, a slice, or null for any other type.
-pub fn slice_item(store: TypeStore, t: checked::Type) ?checked::Type {
-    let i: ?u32 = t.named_index()
-    if i == null {
+pub fn (s: TypeStore).slice_item(t: checked::Type) ?checked::Type {
+    if !s.is_slice(t) {
         return null
     }
-    let h: RowHead = store.head(i)
-    if h.generic != null && h.generic != i && store.head(h.generic).slice {
-        return store.arg(i, 0)
-    }
-    return null
+    return s.row(t.named_index() ?? 0).args[0]
 }
 
 /// The items of the slice `t` is, or holds as `?` or as the value of a
 /// result.
-pub fn slice_in(store: TypeStore, t: checked::Type) ?checked::Type {
+pub fn (s: TypeStore).slice_in(t: checked::Type) ?checked::Type {
     if t == checked::ERR {
         return null
     }
     let b: checked::Type = t.base()
     if b.is_union() {
-        return slice_item(store, b.union_value().base())
+        return s.slice_item(b.union_value().base())
     }
-    return slice_item(store, b)
+    return s.slice_item(b)
 }
 
 /// The fix of a returned slice, `ret`, of `item`: return an owner.
-pub fn slice_return_owner(store: TypeStore, ret: checked::Type, item: checked::Type) String {
-    let name: String = type_name(store, item)
-    if is_slice(store, ret) {
+pub fn (s: TypeStore).slice_return_owner(ret: checked::Type, item: checked::Type) String {
+    let name: String = s.type_name(item)
+    if s.is_slice(ret) {
         return "return an owner, `List<${name}>`, and `.clone()` of the slice"
     }
-    if ret.is_optional() && is_slice(store, ret.item()) {
+    if ret.is_optional() && s.is_slice(ret.item()) {
         return "if the items can be cloned, return `?List<${name}>`: clone the present slice and return `null` unchanged"
     }
     return "if the items can be cloned, return `List<${name}>` in place of the slice: clone the slice itself and keep any absence or error unchanged"
 }
 
 /// The capability `t` is, as `std::Io`, or null for any other type.
-pub fn capability(store: TypeStore, t: checked::Type) ?String {
+pub fn (s: TypeStore).capability(t: checked::Type) ?String {
     let i: ?u32 = t.named_index()
     if i == null {
         return null
     }
-    let h: RowHead = store.head(i)
-    if h.param || !h.in_std {
+    let r: TypeRow = s.row(i)
+    if r.param || !r.src.in_std() {
         return null
     }
-    let name: String = store.name(i)
-    if name == "std::Io" || name == "std::Cpu" || name == "std::Capability" {
-        return name
+    if r.name == "std::Io" || r.name == "std::Cpu" || r.name == "std::Capability" {
+        return r.name.clone()
     }
     return null
 }
@@ -1075,6 +1016,7 @@ fn (w: Written).result(
     err: [2]usize,
     src: diag::Source,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -1092,7 +1034,7 @@ fn (w: Written).result(
     }
     let v: checked::Type
     if value[1] > value[0] {
-        v = w.resolve(value[0], value[1], src, scope, mut store, mut diags)
+        v = w.resolve(value[0], value[1], src, scope, names, mut store, mut diags)
     } else {
         v = checked::VOID
     }
@@ -1106,26 +1048,26 @@ fn (w: Written).result(
         )
         return checked::ERR
     }
-    let e: checked::Type = w.resolve(err[0], err[1], src, scope, mut store, mut diags)
+    let e: checked::Type = w.resolve(err[0], err[1], src, scope, names, mut store, mut diags)
     if v == checked::ERR || e == checked::ERR {
         return checked::ERR
     }
-    if !is_error(store, e) {
-        let e_name: String = type_name(store, e)
+    if !store.is_error(e) {
+        let e_name: String = store.type_name(e)
         let e_start: u32 = w.part_start(src, err[0], err[1])
         let e_index: ?u32 = e.named_index()
-        if is_error(store, v) {
+        if store.is_error(v) {
             diags->add(
                 src,
                 at,
                 "error-order",
                 "`${whole}` has the error type first: the value comes before `!`, and the error type after it",
-                "write `${type_name(store, e)}!${type_name(store, v)}`",
+                "write `${store.type_name(e)}!${store.type_name(v)}`",
             )
         } else if e_index != null {
             let i: u32 = e_index
-            let h: RowHead = store.head(i)
-            if h.iface {
+            let h: TypeRow = store.row(i)
+            if h.iface != null {
                 diags->add(
                     src,
                     e_start,
@@ -1153,12 +1095,12 @@ fn (w: Written).result(
         }
         return checked::ERR
     }
-    if is_error(store, v) {
+    if store.is_error(v) {
         diags->add(
             src,
             at,
             "error-type",
-            "`${type_name(store, v)}` is an error type, so it can't be the value before `!`",
+            "`${store.type_name(v)}` is an error type, so it can't be the value before `!`",
             "a function that fails with one error or another returns one error type that holds both: an enum with a variant for each",
         )
         return checked::ERR
@@ -1168,7 +1110,7 @@ fn (w: Written).result(
             src,
             at,
             "nested-error",
-            "the value before `!` can't be ${diag::an(type_name(store, v))} itself",
+            "the value before `!` can't be ${diag::an(store.type_name(v))} itself",
             "give one error type after `!`, with a variant for each kind of error",
         )
         return checked::ERR
@@ -1188,26 +1130,25 @@ fn unknown_type(
 ) {
     var near = Nearest{ name: text.clone(), .. }
     for t in checked::INTEGERS {
-        near->add(primitive_name(t), primitive_name(t))
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
     }
     for t in checked::FLOATS {
-        near->add(primitive_name(t), primitive_name(t))
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
     }
     near->add("bool", "bool")
     near->add("String", "String")
     var own_names = List<String>.new()
-    for k in 0..<store.count() {
-        let h: RowHead = store.head(k)
-        let declared: bool = !h.param && (h.generic == null || h.generic == k)
-        if !declared {
+    for k in 0..<store.len() {
+        let h: TypeRow = store.row(k)
+        if !h.is_decl(k) {
             continue
         }
-        let name: String = store.name(k)
-        if h.in_std {
+        let name: String = h.name
+        if h.src.in_std() {
             let root: bool = (
                 !name.contains("::") || (name.starts_with("std::") && !name[5..].contains("::"))
             )
-            if h.public && !h.slice && root {
+            if h.public && name != SLICE_DECL && root {
                 let short: String = last_name(name)
                 if is_builtin_name(short) {
                     near->add(short, short)
@@ -1217,7 +1158,7 @@ fn unknown_type(
             }
         } else if !name.contains("::") {
             near->add(name, name)
-            if !h.iface && !own_names.contains(name) {
+            if h.iface == null && !own_names.contains(name) {
                 own_names->push(name.clone())
             }
         }
@@ -1256,8 +1197,8 @@ fn unknown_type(
     diags->add(src, start, "unknown-type", own message, null)
 }
 
-fn (h: RowHead).decl_keyword() String {
-    if h.is_enum {
+fn (h: TypeRow).decl_keyword() String {
+    if h.variants != null {
         return "enum"
     }
     return "struct"
@@ -1278,113 +1219,4 @@ fn struct_example(name: String, arity: usize) String {
         params->push(u8('A' + u8(k)))
     }
     return "struct ${name}<${params}> { … }"
-}
-
-/// The spelling of a built-in type.
-pub fn primitive_name(t: checked::Type) String {
-    if t == checked::STRING {
-        return "String"
-    }
-    if t == checked::BOOL {
-        return "bool"
-    }
-    if t == checked::VOID {
-        return "void"
-    }
-    if t == checked::ERR {
-        return "err"
-    }
-    let names: [42]String = [
-        "u8",
-        "u16",
-        "u32",
-        "u64",
-        "usize",
-        "i8",
-        "i16",
-        "i32",
-        "i64",
-        "isize",
-        "f32",
-        "f64",
-        "bool",
-        "String",
-        "f32x4",
-        "f32x8",
-        "f64x2",
-        "f64x4",
-        "i8x16",
-        "i8x32",
-        "u8x16",
-        "u8x32",
-        "i16x8",
-        "i16x16",
-        "u16x8",
-        "u16x16",
-        "i32x4",
-        "i32x8",
-        "u32x4",
-        "u32x8",
-        "i64x2",
-        "i64x4",
-        "u64x2",
-        "u64x4",
-        "mask8x16",
-        "mask8x32",
-        "mask16x8",
-        "mask16x16",
-        "mask32x4",
-        "mask32x8",
-        "mask64x2",
-        "mask64x4",
-    ]
-    return names[usize(t.word())].clone()
-}
-
-/// A type as a message names it, in a file of the package's root module.
-pub fn type_name(store: TypeStore, t: checked::Type) String {
-    let b: checked::Type = t.base()
-    var name: String = ""
-    let i: ?u32 = b.named_index()
-    if i != null {
-        let h: RowHead = store.head(i)
-        if h.generic == i && h.arity > 0 {
-            var args = ""
-            for k in 0..<h.arity {
-                if k > 0 {
-                    args->append(", ")
-                }
-                args->append(type_name(store, store.arg(i, k)))
-            }
-            if h.slice {
-                name = "[]${args}"
-            } else {
-                name = "${store.name(i)}<${args}>"
-            }
-        } else {
-            name = store.name(i)
-        }
-    } else if b.is_union() {
-        let v: checked::Type = b.union_value()
-        let e: String = store.name(b.union_error().named_index() ?? 0)
-        if v == checked::VOID {
-            name = "!${e}"
-        } else {
-            name = "${type_name(store, v)}!${e}"
-        }
-        if t.is_optional() {
-            name = "(${name})"
-        }
-    } else {
-        name = primitive_name(b)
-    }
-    if !t.is_optional() {
-        return name
-    }
-    var out = ""
-    for _ in 0..<t.depth() {
-        out->append("?")
-    }
-    out->append(name)
-    return out
 }

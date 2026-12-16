@@ -1,0 +1,1347 @@
+//! The type store: the installed prefix's rows, frozen; the package's
+//! published rows; and a stack of open jobs, each a private suffix of new
+//! rows plus a journal of its edits to older ones. A row is read through the
+//! innermost job that has it. Interning probes the layers' key indexes
+//! innermost first, so the first layer to intern a key owns its row.
+//!
+//! A job writes nothing below itself. `publish` moves its suffix, journal,
+//! keys and C uses onto the layer below; `abort` drops them. Declaration
+//! collection runs with no job open and writes the published rows directly.
+
+import std
+import kova_selfhost::checked
+
+/// Where the caller is checking: a type made now is first seen there.
+pub struct Spot implements std::Equality {
+    pub src: SourceRef,
+    pub at: u32,
+}
+
+/// What a type made now is made for, when no spot is set: an instance's
+/// declaration while its fields are given, or a generic function's
+/// instance (`made_by`, its index in specialization).
+pub struct Blame implements std::Equality {
+    pub src: SourceRef,
+    pub at: u32,
+    pub made_by: ?u32 = null,
+}
+
+/// The name of the struct of `std` every slice, `[]T`, is an instance of.
+pub const SLICE_DECL: String = "std::Slice"
+
+/// A job's copy of an older row, `at`.
+struct Edited {
+    at: u32,
+    row: TypeRow,
+}
+
+struct Job {
+    start: u32,
+    rows: List<TypeRow> = List<TypeRow>.new(),
+    made: MadeIndex = MadeIndex{ .. },
+    /// Each older row this job changed, to its copy in `edited`, which
+    /// keeps the order of first change: the journal.
+    edits: Map<u32, u32> = Map<u32, u32>.new(),
+    edited: List<Edited> = List<Edited>.new(),
+    c: HeaderUses = HeaderUses{ .. },
+}
+
+/// Row `i` changed in `job`'s journal: its copy there.
+fn (job: mut Job)->journal_edit(i: u32, row: own TypeRow) {
+    let copy: ?u32 = job.edits.get(i)
+    if copy != null {
+        job.edited[usize(copy)].row = own row
+        return
+    }
+    job.edits->put(i, u32(job.edited.len()))
+    job.edited->push(Edited{ at: i, row: own row })
+}
+
+/// The open job a `begin` returned: only it may be published or aborted,
+/// and only while no job opened after it is.
+pub struct JobMark implements std::Equality {
+    depth: u32,
+    start: u32,
+}
+
+pub struct TypeStore {
+    prefix: ?Prefix = null,
+    rows: List<TypeRow> = List<TypeRow>.new(),
+    made: MadeIndex = MadeIndex{ .. },
+    jobs: List<Job> = List<Job>.new(),
+    headers: List<HeaderUse> = List<HeaderUse>.new(),
+    /// Every declaration's fields are read: an instance gets its own when
+    /// made, not at `fill_pending`.
+    pub ready: bool = false,
+    pub spot: ?Spot = null,
+    pub blame: ?Blame = null,
+    /// The source of the first row this store appends: the compiler's own
+    /// declarations name it.
+    origin: ?SourceRef = null,
+    /// The source of the first row of `std`, for the arrays' declarations.
+    std_origin: ?SourceRef = null,
+    filling: List<u32> = List<u32>.new(),
+    unsure: bool = false,
+    refill: List<u32> = List<u32>.new(),
+}
+
+fn (src: SourceRef).in_std() bool {
+    match src {
+        SourceRef.File => return false
+        _ => return true
+    }
+}
+
+pub fn TypeStore.new(prefix: own ?Prefix) TypeStore {
+    var s = TypeStore{ prefix: own prefix, .. }
+    // The package's own first row places the compiler's declarations; the
+    // prefix's first row, those of `std`.
+    if s.prefix != null && s.prefix.type_count() > 0 {
+        let first: SourceRef = s.prefix.types()[0].src
+        if first.in_std() {
+            s.std_origin = first
+        }
+    }
+    return s
+}
+
+/// Rows of the installed prefix, which nothing edits.
+pub fn (s: TypeStore).frozen_len() u32 {
+    if s.prefix == null {
+        return 0
+    }
+    return s.prefix.type_count()
+}
+
+/// Rows in every layer: the next row's index.
+pub fn (s: TypeStore).len() u32 {
+    if s.jobs.len() > 0 {
+        let top: Job = s.jobs[s.jobs.len() - 1]
+        return top.start + u32(top.rows.len())
+    }
+    return s.frozen_len() + u32(s.rows.len())
+}
+
+/// The published rows: the prefix's and the package's, no job's.
+pub fn (s: TypeStore).published_len() u32 {
+    return s.frozen_len() + u32(s.rows.len())
+}
+
+pub fn (s: TypeStore).installed() ?Prefix in s {
+    return s.prefix
+}
+
+/// Row `i` as the innermost open job sees it.
+pub fn (s: TypeStore).row(i: u32) TypeRow in s {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen && s.prefix != null {
+        return s.prefix.types()[usize(i)]
+    }
+    var k: usize = s.jobs.len()
+    for k > 0 {
+        k -= 1
+        let job: Job = s.jobs[k]
+        if i >= job.start {
+            return job.rows[usize(i - job.start)]
+        }
+        let copy: ?u32 = job.edits.get(i)
+        if copy != null {
+            return job.edited[usize(copy)].row
+        }
+    }
+    return s.rows[usize(i - frozen)]
+}
+
+pub fn (s: TypeStore).at(t: checked::Type) ?TypeRow in s {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    return s.row(i)
+}
+
+/// Adds a row in the innermost layer.
+pub fn (s: mut TypeStore)->append(row: own TypeRow) checked::Type {
+    let i: u32 = s.len()
+    if s.origin == null {
+        s.origin = row.src
+    }
+    if s.std_origin == null && row.src.in_std() {
+        s.std_origin = row.src
+    }
+    if s.jobs.len() > 0 {
+        let k: usize = s.jobs.len() - 1
+        s.jobs[k].rows->push(own row)
+    } else {
+        s.rows->push(own row)
+    }
+    return checked::Type.of_named(i)
+}
+
+/// Replaces row `i`. A row older than the innermost job changes in that
+/// job's journal; the layers below see it when the job is published.
+pub fn (s: mut TypeStore)->edit(i: u32, row: own TypeRow) {
+    let frozen: u32 = s.frozen_len()
+    if i < frozen || i >= s.len() {
+        panic("an edit of a row the installed prefix owns, or of no row")
+    }
+    if s.jobs.len() == 0 {
+        s.rows[usize(i - frozen)] = own row
+        return
+    }
+    let k: usize = s.jobs.len() - 1
+    let start: u32 = s.jobs[k].start
+    if i >= start {
+        s.jobs[k].rows[usize(i - start)] = own row
+        return
+    }
+    s.jobs[k]->journal_edit(i, own row)
+}
+
+/// Rows the innermost job changed below its own, in the order it first changed them.
+pub fn (s: TypeStore).journal() List<u32> {
+    var out = List<u32>.new()
+    if s.jobs.len() == 0 {
+        return out
+    }
+    for e in s.jobs[s.jobs.len() - 1].edited {
+        out->push(e.at)
+    }
+    return out
+}
+
+/// The row that interned `key`, in any layer.
+pub fn (s: TypeStore).find(key: Made) ?u32 {
+    let hash: u64 = key.bucket_hash()
+    var k: usize = s.jobs.len()
+    for k > 0 {
+        k -= 1
+        let hit: ?u32 = s.jobs[k].made.get(key, hash)
+        if hit != null {
+            return hit
+        }
+    }
+    let own_hit: ?u32 = s.made.get(key, hash)
+    if own_hit != null || s.prefix == null {
+        return own_hit
+    }
+    let closed: ?u32!RowError = s.prefix.made(key, hash)
+    if closed.error != null {
+        panic("the installed prefix's interning index is malformed")
+    }
+    return closed
+}
+
+fn (s: mut TypeStore)->intern(key: own Made, row: u32) {
+    let hash: u64 = key.bucket_hash()
+    if s.jobs.len() > 0 {
+        let k: usize = s.jobs.len() - 1
+        s.jobs[k].made->add(own key, hash, row)
+    } else {
+        s.made->add(own key, hash, row)
+    }
+}
+
+/// The keys the innermost layer interned, with their rows, in order.
+pub fn (s: TypeStore).interned() []MadeEntry in s {
+    if s.jobs.len() > 0 {
+        return s.jobs[s.jobs.len() - 1].made.each()
+    }
+    return s.made.each()
+}
+
+// ---- jobs ----
+
+/// Opens a job over every layer: its rows, keys, edits and C uses stay its
+/// own until `publish`.
+pub fn (s: mut TypeStore)->begin() JobMark {
+    let start: u32 = s.len()
+    if s.filling.len() > 0 {
+        panic("a job begins while an instance is being given its fields")
+    }
+    s.jobs->push(Job{ start: start, .. })
+    return JobMark{ depth: u32(s.jobs.len()), start: start }
+}
+
+fn (s: TypeStore).check_open(mark: JobMark) {
+    if u32(s.jobs.len()) != mark.depth || s.jobs[s.jobs.len() - 1].start != mark.start {
+        panic("a job ends that is not the innermost open one")
+    }
+}
+
+/// Drops the innermost job: no layer below it changes.
+pub fn (s: mut TypeStore)->abort(mark: JobMark) {
+    s.check_open(mark)
+    s.jobs->pop()
+}
+
+/// Moves the innermost job onto the layer below: its rows after that
+/// layer's, its edits over that layer's rows, its keys and its C uses.
+pub fn (s: mut TypeStore)->publish(mark: JobMark) {
+    s.check_open(mark)
+    let job: ?Job = s.jobs->pop()
+    if job == null {
+        panic("publish with no job open")
+    }
+    let frozen: u32 = s.frozen_len()
+    if s.jobs.len() == 0 {
+        if job.start != frozen + u32(s.rows.len()) {
+            panic("the published rows grew under an open job")
+        }
+        for e in job.edited {
+            s.rows[usize(e.at - frozen)] = e.row.clone()
+        }
+        s.rows->append(own job.rows)
+        (own job.made).move_into(mut s.made)
+        (own job.c).publish_onto_headers(mut s.headers)
+        return
+    }
+    let k: usize = s.jobs.len() - 1
+    let below: u32 = s.jobs[k].start
+    if job.start != below + u32(s.jobs[k].rows.len()) {
+        panic("a job's rows grew under a job opened after it")
+    }
+    for e in job.edited {
+        if e.at >= below {
+            s.jobs[k].rows[usize(e.at - below)] = e.row.clone()
+        } else {
+            s.jobs[k]->journal_edit(e.at, e.row.clone())
+        }
+    }
+    s.jobs[k].rows->append(own job.rows)
+    (own job.made).move_into(mut s.jobs[k].made)
+    (own job.c).publish_onto(mut s.jobs[k].c)
+}
+
+// ---- C uses ----
+
+/// Whether `header`'s `name` is used, and declares; null when unused.
+pub fn (s: TypeStore).c_name_use(header: u32, name: String) ?bool {
+    var k: usize = s.jobs.len()
+    for k > 0 {
+        k -= 1
+        let hit: ?bool = s.jobs[k].c.name_use(header, name)
+        if hit != null {
+            return hit
+        }
+    }
+    if usize(header) >= s.headers.len() {
+        return null
+    }
+    return s.headers[usize(header)].used.get(name)
+}
+
+/// Marks `name` of `header` used, and declaring if `declares`. A name that
+/// declares never stops.
+pub fn (s: mut TypeStore)->use_c_name(header: u32, name: String, declares: bool) {
+    let old: ?bool = s.c_name_use(header, name)
+    if old != null && (old || !declares) {
+        return
+    }
+    if s.jobs.len() == 0 {
+        for s.headers.len() <= usize(header) {
+            s.headers->push(HeaderUse{ .. })
+        }
+        s.headers[usize(header)].used->set(name, declares)
+        return
+    }
+    let below: [3]u32 = s.c_counts_below(header)
+    let k: usize = s.jobs.len() - 1
+    let u: u32 = s.jobs[k].c->usage(header, below)
+    s.jobs[k].c.layer[usize(u)].used->set(name, declares)
+}
+
+/// How many entries of `header`'s list `l` this layer sees.
+pub fn (s: TypeStore).c_count(header: u32, l: HeaderList) u32 {
+    return s.c_count_from(s.jobs.len(), header, l)
+}
+
+fn (s: TypeStore).c_count_from(depth: usize, header: u32, l: HeaderList) u32 {
+    var k: usize = depth
+    for k > 0 {
+        k -= 1
+        let n: ?u32 = s.jobs[k].c.count(header, l)
+        if n != null {
+            return n
+        }
+    }
+    if usize(header) >= s.headers.len() {
+        return 0
+    }
+    return u32(s.headers[usize(header)].list(l).len())
+}
+
+fn (s: TypeStore).c_counts_below(header: u32) [3]u32 {
+    let d: usize = s.jobs.len() - 1
+    return [
+        s.c_count_from(d, header, HeaderList.MacroFields),
+        s.c_count_from(d, header, HeaderList.Callbacks),
+        s.c_count_from(d, header, HeaderList.PointerCalls),
+    ]
+}
+
+/// Entry `k` of `header`'s list `l`, in the order checking added them.
+pub fn (s: TypeStore).c_entry(header: u32, l: HeaderList, k: u32) ObjectRef {
+    var d: usize = s.jobs.len()
+    for d > 0 {
+        d -= 1
+        let hit: ?ObjectRef = s.jobs[d].c.entry(header, l, k)
+        if hit != null {
+            return hit
+        }
+    }
+    return s.headers[usize(header)].list(l)[usize(k)]
+}
+
+/// Adds `item` to `header`'s list `l`; returns its index.
+pub fn (s: mut TypeStore)->add_c(header: u32, l: HeaderList, item: ObjectRef) u32 {
+    let n: u32 = s.c_count(header, l)
+    if s.jobs.len() == 0 {
+        for s.headers.len() <= usize(header) {
+            s.headers->push(HeaderUse{ .. })
+        }
+        s.headers[usize(header)].lists[l.index()]->push(item)
+        return n
+    }
+    let below: [3]u32 = s.c_counts_below(header)
+    let k: usize = s.jobs.len() - 1
+    let u: u32 = s.jobs[k].c->usage(header, below)
+    s.jobs[k].c.layer[usize(u)].added[l.index()]->push(item)
+    return n
+}
+
+/// The published names of `header` in first-use order.
+pub fn (s: TypeStore).c_names(header: u32) []UsedName in s {
+    if usize(header) >= s.headers.len() {
+        return []
+    }
+    return s.headers[usize(header)].used.in_order()
+}
+
+// ---- queries ----
+
+pub fn (s: TypeStore).is_open(t: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return s.is_open(b.union_value()) || s.is_open(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    return s.row(i).open
+}
+
+/// The types `t` is written with: 1 for `u32`, 2 for `Box<u32>`.
+fn (s: TypeStore).size(t: checked::Type) u32 {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return 1
+    }
+    let r: TypeRow = s.row(i)
+    var n: u32 = 1
+    if r.is_instance(i) {
+        for a in r.args {
+            n += s.size(a)
+        }
+    }
+    return n
+}
+
+fn (s: TypeStore).args_size(args: []checked::Type) u32 {
+    var n: u32 = 0
+    for a in args {
+        n += s.size(a)
+    }
+    return n
+}
+
+/// An instance of `g` being made while one of `g`'s instances is given its
+/// fields, whose type arguments are written with too many more types: the
+/// instances would nest without end.
+fn (s: TypeStore).growing(g: u32, args: []checked::Type) bool {
+    // How many more types an instance made while giving fields to one of
+    // its own declaration may be written with.
+    let most_more: u32 = 64
+    for i in s.filling {
+        let ancestor: TypeRow = s.row(i)
+        if ancestor.generic == g {
+            return s.args_size(args) >= s.args_size(ancestor.args) + most_more
+        }
+    }
+    return false
+}
+
+/// What `t`, a function type, takes and returns.
+pub fn (s: TypeStore).is_func(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    return r.func != null && r.generic != i
+}
+
+pub fn (s: TypeStore).is_slice(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if !r.is_instance(i) || r.generic == null {
+        return false
+    }
+    return s.row(r.generic).name == SLICE_DECL
+}
+
+/// The interface `t` is or holds, as `Writer` in `?Writer` or `Pair<Writer, u8>`.
+pub fn (s: TypeStore).iface_in(t: checked::Type) ?u32 {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let v: ?u32 = s.iface_in(b.union_value())
+        if v != null {
+            return v
+        }
+        return s.iface_in(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let r: TypeRow = s.row(i)
+    if r.iface != null {
+        return i
+    }
+    // A function type that takes an interface holds none: each call borrows one.
+    if r.generic == i || r.func != null {
+        return null
+    }
+    for a in r.args {
+        let k: ?u32 = s.iface_in(a)
+        if k != null {
+            return k
+        }
+    }
+    return null
+}
+
+/// A number, `bool` or function, or an optional or array of one. A C
+/// function pointer is one too, which the C record's payload decides: here
+/// a raw pointer counts as none.
+pub fn (s: TypeStore).primitive(t: checked::Type) bool {
+    let b: checked::Type = t.base()
+    if b.is_union() || b == checked::STRING {
+        return false
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return true
+    }
+    let r: TypeRow = s.row(i)
+    if r.param {
+        return r.numeric != 0 || r.lanes != null
+    }
+    if r.array != null && r.generic != i {
+        return s.primitive(r.args[0])
+    }
+    if r.pointer && r.generic != i {
+        return false
+    }
+    return r.func != null
+}
+
+/// Whether `own` on a function type's parameter of type `t` means nothing:
+/// `t` is concrete plain data, but no function type, slice or interface.
+/// Plain data that isn't a primitive is known once the fields are
+/// (`ready`). While instances are given their fields, Zig first gives those
+/// `t` holds theirs; that isn't ported, so then `own` stays.
+fn (s: TypeStore).own_means_nothing(t: checked::Type) bool {
+    if t == checked::ERR || s.is_open(t) || s.is_func(t) || s.is_slice(t) || s.iface_in(t) != null {
+        return false
+    }
+    if s.primitive(t) {
+        return true
+    }
+    if !s.ready || s.filling.len() > 0 {
+        return false
+    }
+    return s.is_plain(t)
+}
+
+/// What a walk over the types a value holds in place found.
+enum Plainness implements std::Equality {
+    Plain,
+    /// A field's type erred.
+    Unknown,
+    /// A type that holds itself, only in a module with an error.
+    Cycle,
+    Not,
+}
+
+fn (p: Plain).plainness() Plainness {
+    match p {
+        Plain.Plain => return Plainness.Plain
+        Plain.Unknown => return Plainness.Unknown
+        Plain.Cycle => return Plainness.Cycle
+        _ => return Plainness.Not
+    }
+}
+
+/// Whether a value of `t` is plain data, copied field by field with no
+/// word: the held analysis's answer where a row has it, else worked out
+/// from the fields, as the analysis does without keeping it.
+pub fn (s: TypeStore).is_plain(t: checked::Type) bool {
+    var walking = List<u32>.new()
+    return s.plain_at(t, mut walking) == Plainness.Plain
+}
+
+fn (s: TypeStore).plain_at(t: checked::Type, walking: mut List<u32>) Plainness {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let v: Plainness = s.plain_at(b.union_value(), mut walking)
+        if v == Plainness.Cycle || v == Plainness.Not {
+            return v
+        }
+        let e: Plainness = s.plain_at(b.union_error(), mut walking)
+        if e == Plainness.Plain {
+            return v
+        }
+        return e
+    }
+    if b == checked::STRING {
+        return Plainness.Not
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return Plainness.Plain
+    }
+    let held: HeldState = s.row(i).held
+    match held {
+        HeldState.Known => return held.held.plain.plainness()
+        _ => {}
+    }
+    // The installed prefix holds no type in itself.
+    if i < s.frozen_len() {
+        return s.plain_named(i, mut walking)
+    }
+    if walking.contains(i) {
+        return Plainness.Cycle
+    }
+    walking->push(i)
+    let p: Plainness = s.plain_named(i, mut walking)
+    walking->pop()
+    return p
+}
+
+fn (s: TypeStore).plain_named(i: u32, walking: mut List<u32>) Plainness {
+    let r: TypeRow = s.row(i)
+    // A type parameter may be any type, unless a numeric constraint or
+    // `std::simd`'s holds it to the numbers or the vectors.
+    if r.param {
+        if r.numeric != 0 || r.lanes != null {
+            return Plainness.Plain
+        }
+        return Plainness.Not
+    }
+    if r.drops || s.row(r.decl(i)).name == SLICE_DECL {
+        return Plainness.Not
+    }
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            if f.is_indirect {
+                return Plainness.Not
+            }
+        }
+    }
+    if s.handle(i) || s.c_owner(i) {
+        return Plainness.Not
+    }
+    var unknown = false
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            if f.type == checked::ERR {
+                unknown = true
+                continue
+            }
+            match s.plain_at(f.type, mut walking) {
+                Plainness.Plain => {}
+                Plainness.Unknown => unknown = true
+                Plainness.Cycle => return Plainness.Cycle
+                Plainness.Not => return Plainness.Not
+            }
+        }
+    }
+    if unknown {
+        return Plainness.Unknown
+    }
+    return Plainness.Plain
+}
+
+/// How many lists of fields a row has: its own, then each variant's.
+fn (r: TypeRow).lists() usize {
+    if r.variants == null {
+        return 1
+    }
+    return 1 + r.variants.len()
+}
+
+fn (r: TypeRow).list(k: usize) []Field in r {
+    if k == 0 || r.variants == null {
+        return r.fields
+    }
+    return r.variants[k - 1].fields
+}
+
+/// A struct or enum of the package that holds a raw pointer in place: it
+/// has one owner, as the C object the pointer reaches has.
+fn (s: TypeStore).handle(i: u32) bool {
+    let r: TypeRow = s.row(i)
+    if r.src.in_std() || r.exported || r.param || r.c_record != null {
+        return false
+    }
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            var met = List<u32>.new()
+            if s.holds_pointer(f.type, mut met) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+/// Whether a value of `t` holds a raw pointer in place: is one, an array of
+/// them, or an `export struct` or C struct holding one. A C function
+/// pointer, which is none, is not told apart from the others here.
+fn (s: TypeStore).holds_pointer(t: checked::Type, met: mut List<u32>) bool {
+    let i: ?u32 = t.base().named_index()
+    if i == null || met.contains(i) {
+        return false
+    }
+    met->push(i)
+    let r: TypeRow = s.row(i)
+    if r.pointer && r.generic != i {
+        return true
+    }
+    if r.array != null && r.generic != i {
+        return s.holds_pointer(r.args[0], mut met)
+    }
+    if !r.exported && r.c_record == null {
+        return false
+    }
+    for f in r.fields {
+        if s.holds_pointer(f.type, mut met) {
+            return true
+        }
+    }
+    return false
+}
+
+/// A struct or enum of the package that owns a C struct: a field written
+/// with a `c::` type, or an instance with one as a type argument.
+fn (s: TypeStore).c_owner(i: u32) bool {
+    let r: TypeRow = s.row(i)
+    if (
+        r.src.in_std()
+        || r.exported
+        || r.param
+        || r.c_record != null
+        || r.pointer
+        || r.array != null
+        || r.func != null
+        || r.iface != null
+    ) {
+        return false
+    }
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            if f.c_written != null {
+                return true
+            }
+        }
+    }
+    if r.generic == null {
+        return false
+    }
+    for a in r.args {
+        if s.names_c_record(a) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Whether `t` is or holds a C struct where it is written, as
+/// `?c::struct_stat` or `Ptr<c::FILE>`.
+fn (s: TypeStore).names_c_record(t: checked::Type) bool {
+    if t == checked::ERR {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return s.names_c_record(b.union_value()) || s.names_c_record(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    if r.c_record != null {
+        return true
+    }
+    if r.param || r.generic == null || r.generic == i {
+        return false
+    }
+    for a in r.args {
+        if s.names_c_record(a) {
+            return true
+        }
+    }
+    return false
+}
+
+// ---- names ----
+
+/// The type arguments as written between `<` and `>`: `u32, String`.
+pub fn (s: TypeStore).args_text(args: []checked::Type) String {
+    var out = List<u8>.new()
+    for k in 0..<args.len() {
+        if k > 0 {
+            out->push(44)
+            out->push(32)
+        }
+        for b in s.type_name(args[k]).bytes() {
+            out->push(b)
+        }
+    }
+    return String.from(own out)
+}
+
+/// A type's name as another module's file writes it: `??u8`, `?u8!E`, `!E`.
+pub fn (s: TypeStore).type_name(t: checked::Type) String {
+    let b: checked::Type = t.base()
+    let i: ?u32 = b.named_index()
+    let text: String
+    if i != null {
+        let r: TypeRow = s.row(i)
+        if r.generic == i && r.name == SLICE_DECL {
+            text = "[]${s.args_text(r.args)}"
+        } else if r.generic == i && r.array != null {
+            text = "${r.name}${s.args_text(r.args)}"
+        } else if r.generic == i {
+            text = "${r.name}<${s.args_text(r.args)}>"
+        } else {
+            text = r.name.clone()
+        }
+    } else if b.is_union() {
+        let v: checked::Type = b.union_value()
+        let err: String = s.row(b.union_error().named_index() ?? 0).name.clone()
+        let result: String
+        if v == checked::VOID {
+            result = "!${err}"
+        } else {
+            result = "${s.type_name(v)}!${err}"
+        }
+        if t.is_optional() {
+            text = "(${result})"
+        } else {
+            text = own result
+        }
+    } else {
+        text = builtin_name(b) ?? "err"
+    }
+    if !t.is_optional() {
+        return text
+    }
+    var out = List<u8>.new()
+    for _ in 0..<t.depth() {
+        out->push(63)
+    }
+    for c in text.bytes() {
+        out->push(c)
+    }
+    return String.from(own out)
+}
+
+/// `fn(u32, mut T) bool`.
+pub fn (s: TypeStore).function_name(shape: FuncShape, args: []checked::Type) String {
+    var out = List<u8>.new()
+    for c in "fn(".bytes() {
+        out->push(c)
+    }
+    for k in 0..<shape.modes.len() {
+        if k > 0 {
+            out->push(44)
+            out->push(32)
+        }
+        for c in shape.modes[k].word().bytes() {
+            out->push(c)
+        }
+        for c in s.type_name(args[k]).bytes() {
+            out->push(c)
+        }
+    }
+    out->push(41)
+    if shape.ret {
+        out->push(32)
+        for c in s.type_name(args[shape.modes.len()]).bytes() {
+            out->push(c)
+        }
+    }
+    return String.from(own out)
+}
+
+/// The name of the instance of `g` with `args`: `Tree<u32>`, `Ptr<Point>`,
+/// `AnyPtr`, `[]u8`, `[4]u8`, `fn(u32) bool`.
+fn (s: TypeStore).instance_name(g: u32, args: []checked::Type) String {
+    let d: TypeRow = s.row(g)
+    if d.func != null {
+        return s.function_name(d.func, args)
+    }
+    if d.pointer {
+        if args[0] == checked::VOID {
+            return "AnyPtr"
+        }
+        return "Ptr<${s.type_name(args[0])}>"
+    }
+    if d.name == SLICE_DECL {
+        return "[]${s.type_name(args[0])}"
+    }
+    if d.array != null {
+        return "[${d.array}]${s.type_name(args[0])}"
+    }
+    return "${d.name}<${s.args_text(args)}>"
+}
+
+// ---- interning ----
+
+fn (s: TypeStore).spot_seen() ?Seen {
+    if s.spot != null {
+        return Seen{ src: s.spot.src, at: s.spot.at, written: false }
+    }
+    if s.blame != null {
+        return Seen{ src: s.blame.src, at: s.blame.at, written: false }
+    }
+    return null
+}
+
+fn same_types(a: []checked::Type, b: []checked::Type) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in 0..<a.len() {
+        if a[k] != b[k] {
+            return false
+        }
+    }
+    return true
+}
+
+/// The instance of the generic struct or enum `g` with `args`. Its row is
+/// made the first time, with its declaration's identity and, once `ready`,
+/// its fields; `err` where an argument erred or the instances would nest
+/// without end.
+pub fn (s: mut TypeStore)->instance(g: u32, args: []checked::Type) checked::Type {
+    for a in args {
+        if a == checked::ERR {
+            return checked::ERR
+        }
+    }
+    if same_types(args, s.row(g).args) {
+        return checked::Type.of_named(g)
+    }
+    if s.blame != null && s.growing(g, args) {
+        return checked::ERR
+    }
+    let key = Made.Instance{ generic: g, args: List<checked::Type>.from(args) }
+    let hit: ?u32 = s.find(key)
+    if hit != null {
+        return checked::Type.of_named(hit)
+    }
+    var open = false
+    for a in args {
+        open = open || s.is_open(a)
+    }
+    let name: String = s.instance_name(g, args)
+    let d: TypeRow = s.row(g)
+    let variants: ?List<Variant>
+    if d.variants != null {
+        var vs = List<Variant>.new()
+        for v in d.variants {
+            vs->push(Variant{ name: v.name.clone(), tuple: v.tuple, .. })
+        }
+        variants = own vs
+    } else {
+        variants = null
+    }
+    let made_by: ?u32
+    if s.blame != null {
+        made_by = s.blame.made_by
+    } else {
+        made_by = null
+    }
+    let row = TypeRow{
+        name: own name,
+        src: d.src,
+        public: d.public,
+        name_start: d.name_start,
+        line: d.line,
+        in_test_file: d.in_test_file,
+        variants: own variants,
+        is_error: d.is_error,
+        generic: g,
+        args: List<checked::Type>.from(args),
+        open: open,
+        pending: true,
+        pointer: d.pointer,
+        func: d.func.clone(),
+        array: d.array,
+        made_by: made_by,
+        seen: s.spot_seen(),
+        drops: d.drops,
+        ..
+    }
+    let i: u32 = s.len()
+    s->intern(own key, i)
+    s->append(own row)
+    if s.ready {
+        s->fill(i)
+    }
+    return checked::Type.of_named(i)
+}
+
+fn TypeRow.type_param(src: SourceRef) TypeRow {
+    return TypeRow{ name: "T", src: src, param: true, open: true, .. }
+}
+
+/// The generic declaration of the raw pointers, made the first time.
+pub fn (s: mut TypeStore)->pointer_decl() u32 {
+    let hit: ?u32 = s.find(Made.Pointer)
+    if hit != null {
+        return hit
+    }
+    let g: u32 = s.len()
+    let origin: ?SourceRef = s.origin
+    if origin == null {
+        panic("a pointer type before any type")
+    }
+    s->intern(Made.Pointer, g)
+    var args = List<checked::Type>.new()
+    args->push(checked::Type.of_named(g + 1))
+    s->append(
+        TypeRow{
+            name: "*",
+            src: origin,
+            generic: g,
+            args: own args,
+            open: true,
+            pointer: true,
+            ..
+        },
+    )
+    s->append(TypeRow.type_param(origin))
+    return g
+}
+
+/// `Ptr<t>`; `AnyPtr` for `void`.
+pub fn (s: mut TypeStore)->pointer(t: checked::Type) checked::Type {
+    let g: u32 = s->pointer_decl()
+    return s->instance(g, [t])
+}
+
+/// The generic declaration of the arrays of `n` items, made the first
+/// time: one type parameter and one field of it, `items`.
+pub fn (s: mut TypeStore)->array_decl(n: u64) u32 {
+    let key = Made.Array{ len: n }
+    let hit: ?u32 = s.find(key)
+    if hit != null {
+        return hit
+    }
+    let g: u32 = s.len()
+    let origin: ?SourceRef = s.std_origin
+    if origin == null {
+        panic("an array type before any type of std")
+    }
+    s->intern(own key, g)
+    let param: checked::Type = checked::Type.of_named(g + 1)
+    var fields = List<Field>.new()
+    fields->push(Field{ name: "items", start: 0, type: param, .. })
+    var args = List<checked::Type>.new()
+    args->push(param)
+    s->append(
+        TypeRow{
+            name: "[${n}]",
+            src: origin,
+            fields: own fields,
+            generic: g,
+            args: own args,
+            open: true,
+            array: n,
+            ..
+        },
+    )
+    s->append(TypeRow.type_param(origin))
+    return g
+}
+
+/// `[]t`, an instance of `std::Slice`.
+pub fn (s: mut TypeStore)->slice(t: checked::Type) checked::Type {
+    let g: ?u32 = s.std_decl(SLICE_DECL)
+    if g == null {
+        panic("a slice type before `std::Slice` is declared")
+    }
+    return s->instance(g, [t])
+}
+
+/// The declaration of `std` named `name`, as `std::Slice`: through the
+/// installed prefix's names, else among the published rows.
+fn (s: TypeStore).std_decl(name: String) ?u32 {
+    if s.prefix != null {
+        let found: ?u32!RowError = s.prefix.name(PrefixSection.TypeByName, name)
+        if found.error != null {
+            panic("a closed name index of the installed prefix is malformed")
+        }
+        return found
+    }
+    for i in 0..<s.published_len() {
+        let r: TypeRow = s.row(i)
+        if r.is_decl(i) && r.src.in_std() && r.name == name {
+            return i
+        }
+    }
+    return null
+}
+
+/// `[n]t`.
+pub fn (s: mut TypeStore)->array(n: u64, t: checked::Type) checked::Type {
+    let g: u32 = s->array_decl(n)
+    return s->instance(g, [t])
+}
+
+/// The generic declaration of the function types of `shape`, made the
+/// first time, with a type parameter per parameter and result.
+pub fn (s: mut TypeStore)->function_decl(shape: FuncShape) u32 {
+    let key = Made.Func{ shape: shape.clone() }
+    let hit: ?u32 = s.find(key)
+    if hit != null {
+        return hit
+    }
+    let g: u32 = s.len()
+    let origin: ?SourceRef = s.origin
+    if origin == null {
+        panic("a function type before any type")
+    }
+    s->intern(own key, g)
+    var n: u32 = u32(shape.modes.len())
+    if shape.ret {
+        n += 1
+    }
+    var params = List<checked::Type>.new()
+    for k in 0..<n {
+        params->push(checked::Type.of_named(g + 1 + k))
+    }
+    s->append(
+        TypeRow{
+            name: "fn",
+            src: origin,
+            generic: g,
+            args: own params,
+            open: true,
+            func: shape.clone(),
+            ..
+        },
+    )
+    for _ in 0..<n {
+        s->append(TypeRow.type_param(origin))
+    }
+    return g
+}
+
+/// The function type of `given` with `args`, the parameters' types then the
+/// result's. `own` on a parameter whose type it means nothing for is dropped.
+pub fn (s: mut TypeStore)->function(given: FuncShape, args: []checked::Type) checked::Type {
+    var modes = List<ParamMode>.new()
+    for k in 0..<given.modes.len() {
+        let m: ParamMode = given.modes[k]
+        if m == ParamMode.Own && s.own_means_nothing(args[k]) {
+            modes->push(ParamMode.Borrow)
+        } else {
+            modes->push(m)
+        }
+    }
+    let shape = FuncShape{ modes: own modes, ret: given.ret }
+    if args.len() > 0 {
+        let g: u32 = s->function_decl(shape)
+        return s->instance(g, args)
+    }
+    let hit: ?u32 = s.find(Made.BareFunc)
+    if hit != null {
+        return checked::Type.of_named(hit)
+    }
+    let g: u32 = s.len()
+    let origin: ?SourceRef = s.origin
+    if origin == null {
+        panic("a function type before any type")
+    }
+    s->intern(Made.BareFunc, g)
+    return s->append(TypeRow{ name: "fn()", src: origin, func: own shape, .. })
+}
+
+// ---- fields ----
+
+/// Gives instance `i` its fields and its variants' fields: its
+/// declaration's, each type parameter replaced by its type argument.
+pub fn (s: mut TypeStore)->fill(i: u32) {
+    var r: TypeRow = s.row(i).clone()
+    r.pending = false
+    s->edit(i, own r)
+    s.filling->push(i)
+    let outer: bool = s.unsure
+    s.unsure = false
+    s->give_fields(i)
+    s.filling->pop()
+    var done: TypeRow = s.row(i).clone()
+    done.settled = true
+    s->edit(i, own done)
+    if s.unsure {
+        s.refill->push(i)
+    }
+    s.unsure = outer
+    // A field's function modes never change whether a type is plain data,
+    // so once nothing is being filled, the fields given again are final.
+    if s.filling.len() == 0 {
+        var next: ?u32 = s.refill->pop()
+        for next != null {
+            s->give_fields(next)
+            next = s.refill->pop()
+        }
+    }
+}
+
+fn (s: mut TypeStore)->give_fields(i: u32) {
+    let generic: ?u32 = s.row(i).generic
+    if generic == null {
+        panic("fields given to a type that is no instance")
+    }
+    let g: u32 = generic
+    let d: TypeRow = s.row(g).clone()
+    let to: List<checked::Type> = s.row(i).args.clone()
+    let outer: ?Blame = s.blame
+    if outer == null {
+        s.blame = Blame{ src: d.src, at: d.name_start, .. }
+    }
+    let fields: List<Field> = s->subst_fields(d.fields, d.args, to)
+    let variants: ?List<Variant>
+    if d.variants != null {
+        var vs = List<Variant>.new()
+        for v in d.variants {
+            let vf: List<Field> = s->subst_fields(v.fields, d.args, to)
+            vs->push(Variant{ name: v.name.clone(), fields: own vf, tuple: v.tuple })
+        }
+        variants = own vs
+    } else {
+        variants = null
+    }
+    var r: TypeRow = s.row(i).clone()
+    r.fields = own fields
+    if variants != null {
+        r.variants = own variants
+    }
+    s->edit(i, own r)
+    s.blame = outer
+}
+
+/// Gives every instance made before the declarations' fields were read,
+/// from row `first` on, its own.
+pub fn (s: mut TypeStore)->fill_pending(first: u32) {
+    s.ready = true
+    for i in first..<s.len() {
+        var r: TypeRow = s.row(i).clone()
+        if r.c_record == null {
+            r.settled = !r.pending && !r.param
+            s->edit(i, own r)
+        }
+    }
+    var i: u32 = first
+    for i < s.len() {
+        if s.row(i).pending {
+            s->fill(i)
+        }
+        i += 1
+    }
+}
+
+fn (s: mut TypeStore)->subst_fields(
+    fields: []Field,
+    from: []checked::Type,
+    to: []checked::Type,
+) List<Field> {
+    var out = List<Field>.new()
+    for f in fields {
+        var copy: Field = f.clone()
+        copy.type = s->subst(f.type, from, to)
+        out->push(own copy)
+    }
+    return out
+}
+
+/// `t` with each type parameter of `from` replaced by the type of `to` in
+/// its place; `err` past the optional depth a type may have.
+pub fn (s: mut TypeStore)->subst(
+    t: checked::Type,
+    from: []checked::Type,
+    to: []checked::Type,
+) checked::Type {
+    if t == checked::ERR {
+        return checked::ERR
+    }
+    if from.len() == 0 || !s.is_open(t) {
+        return t
+    }
+    let b: checked::Type = t.base()
+    var r: checked::Type = checked::ERR
+    if b.is_union() {
+        let v: checked::Type = s->subst(b.union_value(), from, to)
+        let e: checked::Type = s->subst(b.union_error(), from, to)
+        r = v.error_union(e)
+    } else {
+        let named: ?u32 = b.named_index()
+        if named == null {
+            panic("an open type that names no row")
+        }
+        let i: u32 = named
+        let info: TypeRow = s.row(i).clone()
+        if info.param {
+            r = b
+            for k in 0..<from.len() {
+                if from[k] == b {
+                    r = to[k]
+                    break
+                }
+            }
+        } else {
+            var args = List<checked::Type>.new()
+            for a in info.args {
+                args->push(s->subst(a, from, to))
+            }
+            if info.func != null {
+                r = s->function(info.func, args)
+            } else {
+                r = s->instance(info.generic ?? i, args)
+            }
+        }
+    }
+    if r != checked::ERR && u32(r.depth()) + u32(t.depth()) > u32(checked::MAX_DEPTH) {
+        return checked::ERR
+    }
+    for _ in 0..<t.depth() {
+        r = r.optional()
+    }
+    return r
+}

@@ -3,6 +3,7 @@
 //! fields a body check consumes are decoded; each row's check is verified.
 
 import kova_selfhost::checked
+import kova_selfhost::checker
 
 const UNIT: String = "driver.front_fixture.Unit"
 const PENDING: String = "ast.Fn.Pending"
@@ -44,7 +45,7 @@ fn copy(bytes: []u8) String {
 pub fn read_front(bytes: own String) Front!WireError {
     let f: Fixture = try Fixture.open(own bytes, "KSF\x03")
     var out = Front{ .. }
-    let unit_key: u64 = kind(UNIT)
+    let unit_key: u64 = checker::row_kind(UNIT)
     for i in 0..<try f.rows(UNITS) {
         let row: []u8 = try f.row(UNITS, unit_key, i)
         var c = Cursor{ .. }
@@ -59,7 +60,7 @@ pub fn read_front(bytes: own String) Front!WireError {
         }
         out.sources->push(SourceRow{ name: copy(name), text: copy(text), line_starts: own starts })
     }
-    let pending_key: u64 = kind(PENDING)
+    let pending_key: u64 = checker::row_kind(PENDING)
     for i in 0..<f.object_count() {
         let body: ?[]u8 = try f.object(i, pending_key)
         if body != null {
@@ -72,10 +73,12 @@ pub fn read_front(bytes: own String) Front!WireError {
     return out
 }
 
-/// A file's scope: its logical name and module path.
+/// A file's scope: its logical name and module path, and what it imports
+/// (`encode_scope` writes it).
 pub struct ScopeRow {
     pub name: String,
     pub module: String,
+    pub scope: checker::FileScope,
 }
 
 pub struct ParamRow {
@@ -83,15 +86,21 @@ pub struct ParamRow {
     pub type: checked::Type,
     pub writable: bool,
     pub owned: bool,
+    /// Where its name is written; null for one the compiler adds.
+    pub start: ?u32 = null,
 }
 
 /// A local signature, as declaration collection published it.
 pub struct SignatureRow {
     pub name: String,
+    /// The recorded file's position; when not `in_file`, the source object's ordinal.
     pub file: u32,
+    pub in_file: bool = true,
     pub name_start: u32,
     pub params: List<ParamRow>,
     pub result: ?checked::Type,
+    /// Where the result type is written.
+    pub result_at: ?u32 = null,
 }
 
 pub struct Declarations {
@@ -104,15 +113,32 @@ pub struct Declarations {
 pub fn read_declarations(bytes: own String) Declarations!WireError {
     let f: Fixture = try Fixture.open(own bytes, "KSD\x03")
     var out = Declarations{ .. }
-    let scope_key: u64 = kind(SCOPE)
+    let scope_key: u64 = checker::row_kind(SCOPE)
     for i in 0..<try f.rows(0) {
         let row: []u8 = try f.row(0, scope_key, i)
         var c = Cursor{ .. }
         let name: []u8 = try c->text(row)
         let module: []u8 = try c->text(row)
-        out.scopes->push(ScopeRow{ name: copy(name), module: copy(module) })
+        var scope = checker::FileScope{ is_test_file: false, .. }
+        for _ in 0..<try c->word(row) {
+            scope.imports->push(try c->maybe_u32(row))
+        }
+        for _ in 0..<try c->word(row) {
+            let bind: ?[]u8 = try c->maybe_text(row)
+            if bind != null {
+                scope.binds->push(copy(bind))
+            } else {
+                scope.binds->push(null)
+            }
+        }
+        scope.c_import = try c->maybe_u32(row)
+        scope.is_test_file = try c->flag(row)
+        if c.at != row.len() {
+            return WireError.BadFixture
+        }
+        out.scopes->push(ScopeRow{ name: copy(name), module: copy(module), scope: own scope })
     }
-    let sig_key: u64 = kind(SIGNATURE)
+    let sig_key: u64 = checker::row_kind(SIGNATURE)
     for i in 0..<try f.rows(1) {
         let row: []u8 = try f.row(1, sig_key, i)
         var c = Cursor{ .. }
@@ -129,9 +155,11 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
         try c->flag(row)  // on_value
         try c->flag(row)  // misdeclared
         try c->flag(row)  // shape_error
-        // src: tag 0 (bound) and the file's position; a local signature's
-        // source is always one of the recorded files.
-        if try c->int(row, 1) != 0 {
+        // src: tag 0 for a recorded file, by position; tag 1 for a source
+        // the fixture carries as an object, as a function the compiler
+        // writes from a type of `std` has.
+        let src_tag: u64 = try c->int(row, 1)
+        if src_tag > 1 {
             return WireError.BadFixture
         }
         let file: u32 = try c->word(row)
@@ -144,8 +172,16 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
             let ty = checked::Type.of_word(try c->wide(row))
             let is_mut: bool = try c->flag(row)
             let is_own: bool = try c->flag(row)
-            try c->maybe_u32(row)  // start
-            params->push(ParamRow{ name: copy(pname), type: ty, writable: is_mut, owned: is_own })
+            let start: ?u32 = try c->maybe_u32(row)
+            params->push(
+                ParamRow{
+                    name: copy(pname),
+                    type: ty,
+                    writable: is_mut,
+                    owned: is_own,
+                    start: start,
+                },
+            )
         }
         let result: ?checked::Type
         if try c->flag(row) {
@@ -153,17 +189,20 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
         } else {
             result = null
         }
+        let result_at: ?u32 = try c->maybe_u32(row)
         out.signatures->push(
             SignatureRow{
                 name: copy(name),
                 file: file,
+                in_file: src_tag == 0,
                 name_start: name_start,
                 params: own params,
                 result: result,
+                result_at: result_at,
             },
         )
     }
-    let type_key: u64 = kind(TYPE_INFO)
+    let type_key: u64 = checker::row_kind(TYPE_INFO)
     for i in 0..<try f.rows(2) {
         let row: []u8 = try f.row(2, type_key, i)
         var c = Cursor{ .. }
@@ -183,7 +222,7 @@ const IMAGE: String = "driver.core_fixture.Image"
 
 /// KSC section 1, after the options.
 pub fn (f: Fixture).image_row() ImageRow!WireError {
-    let row: []u8 = try f.row(1, kind(IMAGE), 0)
+    let row: []u8 = try f.row(1, checker::row_kind(IMAGE), 0)
     var c = Cursor{ .. }
     for _ in 0..<try c->word(row) {
         try c->text(row)  // std link name
@@ -212,7 +251,7 @@ const OPTIONS: String = "driver.core_fixture.Options"
 /// Section 0 of `KSC`: machine, action, admission, route, optimisation
 /// policy, then the planning flags.
 pub fn (f: Fixture).options_row() OptionsRow!WireError {
-    let row: []u8 = try f.row(0, kind(OPTIONS), 0)
+    let row: []u8 = try f.row(0, checker::row_kind(OPTIONS), 0)
     var c = Cursor{ .. }
     try c->int(row, 3)  // machine: arch, os, libc
     try c->int(row, 1)  // action

@@ -1,0 +1,202 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const FILE: SourceRef = SourceRef.File{ index: 0 }
+// The first row of `std` places the compiler's arrays.
+const STD: SourceRef = SourceRef.Std{ index: 0 }
+
+/// `T` at 0 and `struct Box<T> { value: ?T }` at 1, published.
+fn boxed() TypeStore {
+    var s = TypeStore.new(null)
+    let param: checked::Type = s->append(
+        TypeRow{ name: "T", src: STD, name_start: 9, param: true, open: true, .. },
+    )
+    var box_fields = List<Field>.new()
+    box_fields->push(Field{ name: "value", start: 13, type: param.optional(), .. })
+    var args = List<checked::Type>.new()
+    args->push(param)
+    s->append(
+        TypeRow{
+            name: "Box",
+            src: FILE,
+            name_start: 7,
+            fields: own box_fields,
+            generic: 1,
+            args: own args,
+            open: true,
+            ..
+        },
+    )
+    s.ready = true
+    return s
+}
+
+fn key(args: []checked::Type) Made {
+    return Made.Instance{ generic: 1, args: List<checked::Type>.from(args) }
+}
+
+test "an aborted job publishes no row, key or source location" {
+    var s: TypeStore = boxed()
+    s.spot = Spot{ src: SourceRef.File{ index: 3 }, at: 40 }
+    let trial: JobMark = s->begin()
+    let box_u8: checked::Type = s->instance(1, [checked::TYPE_U8])
+    let list: checked::Type = s->array(4, checked::TYPE_U8)
+    testing::expect(box_u8 == checked::Type.of_named(2))
+    testing::expect(s.find(key([checked::TYPE_U8])) == 2)
+    s->abort(trial)
+    testing::expect(s.len() == 2)
+    testing::expect(s.find(key([checked::TYPE_U8])) == null)
+    testing::expect(s.find(Made.Array{ len: 4 }) == null)
+    testing::expect(list.named_index() != null)
+
+    s.spot = Spot{ src: FILE, at: 7 }
+    let real: JobMark = s->begin()
+    testing::expect(s->instance(1, [checked::TYPE_U8]) == box_u8)
+    s->publish(real)
+    let made: TypeRow = s.row(2)
+    testing::expect(made.name == "Box<u8>")
+    testing::expect(made.seen == Seen{ src: FILE, at: 7, written: false })
+    testing::expect(made.fields.len() == 1 && made.fields[0].type == checked::TYPE_U8.optional())
+    testing::expect(!made.open && made.settled && !made.pending)
+    testing::expect(s.find(key([checked::TYPE_U8])) == 2)
+}
+
+test "the first layer to intern a key owns its row" {
+    var s: TypeStore = boxed()
+    let outer: JobMark = s->begin()
+    let first: checked::Type = s->instance(1, [checked::TYPE_U32])
+    let inner: JobMark = s->begin()
+    testing::expect(s->instance(1, [checked::TYPE_U32]) == first)
+    let mine: checked::Type = s->instance(1, [checked::BOOL])
+    s->publish(inner)
+    testing::expect(s->instance(1, [checked::BOOL]) == mine)
+    s->publish(outer)
+    testing::expect(s.len() == 4)
+    testing::expect(s->instance(1, [checked::TYPE_U32]) == first)
+    testing::expect(s->instance(1, [checked::BOOL]) == mine)
+    // The declaration is its own instance.
+    testing::expect(s->instance(1, [checked::Type.of_named(0)]) == checked::Type.of_named(1))
+    testing::expect(s->instance(1, [checked::ERR]) == checked::ERR)
+}
+
+test "a job's edits to older rows stay in its journal until it publishes" {
+    var s: TypeStore = boxed()
+    let job: JobMark = s->begin()
+    var row: TypeRow = s.row(1).clone()
+    row.drops = true
+    s->edit(1, own row)
+    testing::expect(s.row(1).drops)
+    testing::expect(s.journal().len() == 1 && s.journal()[0] == 1)
+    let inner: JobMark = s->begin()
+    var again: TypeRow = s.row(1).clone()
+    again.is_error = true
+    s->edit(1, own again)
+    s->abort(inner)
+    testing::expect(s.row(1).drops && !s.row(1).is_error)
+    s->abort(job)
+    testing::expect(!s.row(1).drops)
+
+    let kept: JobMark = s->begin()
+    let nested: JobMark = s->begin()
+    var row2: TypeRow = s.row(0).clone()
+    row2.constraint_error = true
+    s->edit(0, own row2)
+    s->publish(nested)
+    testing::expect(s.journal().len() == 1 && s.journal()[0] == 0)
+    s->publish(kept)
+    testing::expect(s.row(0).constraint_error)
+    testing::expect(s.journal().len() == 0)
+}
+
+test "function, pointer and array types are interned once per shape" {
+    var s: TypeStore = boxed()
+    var modes = List<ParamMode>.new()
+    modes->push(ParamMode.Mut)
+    modes->push(ParamMode.Own)
+    let shape = FuncShape{ modes: own modes, ret: true }
+    let f: checked::Type = s->function(shape, [checked::TYPE_U32, checked::TYPE_U8, checked::BOOL])
+    // `own` on a number means nothing: the type a program writes.
+    testing::expect(s.type_name(f) == "fn(mut u32, u8) bool")
+    let p: checked::Type = s->pointer(checked::VOID)
+    testing::expect(s.type_name(p) == "AnyPtr")
+    let a: checked::Type = s->array(3, p.optional())
+    testing::expect(s.type_name(a) == "[3]?AnyPtr")
+    let n: u32 = s.len()
+    testing::expect(s->function(shape, [checked::TYPE_U32, checked::TYPE_U8, checked::BOOL]) == f)
+    testing::expect(s->pointer(checked::VOID) == p && s->array(3, p.optional()) == a)
+    testing::expect(s.len() == n)
+    testing::expect(
+        s->function(FuncShape{ modes: List<ParamMode>.new(), ret: false }, [])
+        == checked::Type.of_named(n),
+    )
+}
+
+test "C names keep first-use order: new names last, an upgrade in place" {
+    var s: TypeStore = boxed()
+    s->use_c_name(0, "a", false)
+    s->use_c_name(0, "b", false)
+    s->add_c(0, HeaderList.Callbacks, ObjectRef{ id: 10 })
+    let trial: JobMark = s->begin()
+    s->use_c_name(0, "c", true)
+    testing::expect(s->add_c(0, HeaderList.Callbacks, ObjectRef{ id: 11 }) == 1)
+    testing::expect(s.c_count(0, HeaderList.Callbacks) == 2)
+    s->abort(trial)
+    testing::expect(s.c_name_use(0, "c") == null)
+    testing::expect(s.c_count(0, HeaderList.Callbacks) == 1)
+
+    let job: JobMark = s->begin()
+    s->use_c_name(0, "c", false)
+    s->use_c_name(0, "a", true)
+    testing::expect(s.c_name_use(0, "a") == true)
+    testing::expect(s->add_c(0, HeaderList.Callbacks, ObjectRef{ id: 12 }) == 1)
+    testing::expect(s.c_entry(0, HeaderList.Callbacks, 0) == ObjectRef{ id: 10 })
+    testing::expect(s.c_entry(0, HeaderList.Callbacks, 1) == ObjectRef{ id: 12 })
+    s->publish(job)
+    // A declaring name never stops declaring.
+    s->use_c_name(0, "a", false)
+    let names: []UsedName = s.c_names(0)
+    testing::expect(names.len() == 3)
+    testing::expect(names[0] == UsedName{ name: "a", declares: true })
+    testing::expect(names[1] == UsedName{ name: "b", declares: false })
+    testing::expect(names[2] == UsedName{ name: "c", declares: false })
+    testing::expect(s.c_count(0, HeaderList.Callbacks) == 2)
+}
+
+/// An empty file of module `module`.
+fn unit(module: String, root: bool) Unit {
+    var src = diag::Source.init("${module}.kova", "")
+    src.module = module.clone()
+    src.root = root
+    let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    return Unit{ src: own src, file: own file, .. }
+}
+
+test "a written type's module is found through the file's own imports first" {
+    let units: List<Unit> = List<Unit>.from([unit("shop", true), unit("shop::old::http", false)])
+    let modules = Modules.of(["std::testing"], units)
+    testing::expect(
+        modules.find("shop::old::http") == 4
+        && modules.find("http") == 4
+        && modules.find("testing") == 2,
+    )
+    var file = FileScope{ is_test_file: false, .. }
+    for _ in modules.paths {
+        file.imports->push(null)
+        file.binds->push(null)
+    }
+    // Two imports bind `t`: the first written wins.
+    file.imports[2] = 30
+    file.binds[2] = "t"
+    file.imports[4] = 12
+    file.binds[4] = "t"
+    testing::expect(file.lookup(modules, "t") == 4)
+    testing::expect(file.lookup(modules, "testing") == 2)
+    var names = Names.over(PrefixSection.TypeByName)
+    testing::expect(names->claim(null, "shop::old::http::Page", 7) == null)
+    testing::expect(names->claim(null, "shop::old::http::Page", 9) == 7)
+    let src: diag::Source = units[0].src
+    testing::expect(names.type_index(null, modules, src, file, "t::Page") == 7)
+    testing::expect(names.type_index(null, modules, src, file, "Page") == null)
+}

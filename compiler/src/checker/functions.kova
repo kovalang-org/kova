@@ -35,6 +35,7 @@ pub fn signature_types(
     src: diag::Source,
     file: u32,
     scope: []Scoped,
+    names: NameScope,
     is_main: bool,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
@@ -57,7 +58,7 @@ pub fn signature_types(
                 start: p.type_name.start,
                 at: TypeAt.Param,
                 file: file,
-            }.resolve(src, scope, mut store, mut dropped)
+            }.resolve(src, scope, names, mut store, mut dropped)
         } else if shared {
             t = out.params[k - 1].type
         } else {
@@ -70,7 +71,7 @@ pub fn signature_types(
                 start: p.type_name.start,
                 at: TypeAt.Param,
                 file: file,
-            }.resolve(src, scope, mut store, mut diags)
+            }.resolve(src, scope, names, mut store, mut diags)
         }
         var row = ParamType{
             name: src.spelling(p.name.spelling).clone(),
@@ -88,7 +89,7 @@ pub fn signature_types(
         let name: String = src.spelling(p.name.spelling)
         // A capability's own value never changes: what I/O changes is the
         // world outside it, and it is borrowed only for the call.
-        if mode != null && !(k == 0 && f.on_value) && capability(store, t) != null {
+        if mode != null && !(k == 0 && f.on_value) && store.capability(t) != null {
             let what: String
             if mode.kind == ast::ModeKind.Mut {
                 what = "`${name}` is taken with `mut`: its own value never changes, and what a call changes through it is the world outside the program"
@@ -158,7 +159,7 @@ pub fn signature_types(
                 start: ret_start,
                 at: TypeAt.Ret,
                 file: file,
-            }.resolve(src, scope, mut store, mut diags)
+            }.resolve(src, scope, names, mut store, mut diags)
         }
     }
     slice_return(f, src, out, store, mut diags)
@@ -189,19 +190,19 @@ fn own_plain(
     diags: mut diag::DiagnosticList,
     row: mut ParamType,
 ) {
-    if store.plain(t) == Plain.Function {
+    if store.is_func(t) {
         row.owned = true
         return
     }
-    let item: ?checked::Type = slice_item(store, t)
+    let item: ?checked::Type = store.slice_item(t)
     if item != null {
-        let plain: Plain = store.plain(item)
-        if plain == Plain.Owner {
+        let primitive: bool = store.primitive(item)
+        if !primitive && !store.is_plain(item) {
             row.owned = true
             return
         }
         let what: String
-        if plain == Plain.Primitive {
+        if primitive {
             what = "copied without a word"
         } else {
             what = "plain data"
@@ -211,17 +212,17 @@ fn own_plain(
             at,
             "own-plain",
             "`own` means nothing on ${diag::an(text)}, whose items are ${what}: a borrow of them can be copied for nothing",
-            "remove it, `${name}: ${text}`; to keep the items, copy them in the body: `${name}.clone()` is a `List<${type_name(store, item)}>` of them",
+            "remove it, `${name}: ${text}`; to keep the items, copy them in the body: `${name}.clone()` is a `List<${store.type_name(item)}>` of them",
         )
         return
     }
-    let plain: Plain = store.plain(t)
-    if plain == Plain.Owner {
+    let primitive: bool = store.primitive(t)
+    if !primitive && !store.is_plain(t) {
         row.owned = true
         return
     }
     let what: String
-    if plain == Plain.Primitive {
+    if primitive {
         what = "which is copied without a word"
     } else {
         what = "which is plain data: a borrow of it can be copied for nothing"
@@ -249,7 +250,7 @@ fn slice_return(
     if ret == null || r == null || f.view != null {
         return
     }
-    let of: ?checked::Type = slice_in(store, ret)
+    let of: ?checked::Type = store.slice_in(ret)
     if of == null {
         return
     }
@@ -259,12 +260,12 @@ fn slice_return(
         let t: checked::Type = sig.params[k].type
         let mode: ?ast::Mode = p.mode
         let taken: bool = mode != null && mode.kind == ast::ModeKind.Own
-        if (t == checked::STRING || holds_items(store, t)) && !taken {
+        if (t == checked::STRING || store.holds_items(t)) && !taken {
             borrowed = src.spelling(p.name.spelling).clone()
             break
         }
     }
-    let owner_fix: String = slice_return_owner(store, ret, of)
+    let owner_fix: String = store.slice_return_owner(ret, of)
     let fix: String
     let lies_in: ?String = borrowed
     if lies_in != null {
@@ -297,18 +298,17 @@ fn shown_name(f: ast::Fn, src: diag::Source) String {
 }
 
 /// Whether `t` is a `List` or a slice.
-fn holds_items(store: TypeStore, t: checked::Type) bool {
+fn (s: TypeStore).holds_items(t: checked::Type) bool {
     let i: ?u32 = t.named_index()
     if i == null {
         return false
     }
-    let g: ?u32 = store.head(i).generic
-    return (
-        g != null
-        && g != i
-        && store.head(g).in_std
-        && (store.head(g).slice || store.name(g) == "std::List")
-    )
+    let g: ?u32 = s.row(i).generic
+    if g == null || g == i {
+        return false
+    }
+    let d: TypeRow = s.row(g)
+    return d.src.in_std() && (d.name == SLICE_DECL || d.name == "std::List")
 }
 
 /// `fn name(…)`, the header as a fix writes it without its return type.

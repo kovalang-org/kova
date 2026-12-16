@@ -1,6 +1,6 @@
 //! Field types of declared structs and enums, read from their written types,
 //! and of instances, by putting each type argument in place of its type
-//! parameter.
+//! parameter (`TypeStore.subst`).
 
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -36,6 +36,7 @@ fn field_types(
     src: diag::Source,
     file: u32,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) List<FieldType> {
@@ -48,7 +49,7 @@ fn field_types(
             at: TypeAt.Field,
             file: file,
         }
-        let t: checked::Type = written.resolve(src, scope, mut store, mut diags)
+        let t: checked::Type = written.resolve(src, scope, names, mut store, mut diags)
         out->push(
             FieldType{
                 name: src.spelling(f.name.spelling).clone(),
@@ -70,11 +71,12 @@ pub fn struct_types(
     src: diag::Source,
     file: u32,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) DeclaredTypes {
     return DeclaredTypes{
-        fields: field_types(s.fields, src, file, scope, mut store, mut diags),
+        fields: field_types(s.fields, src, file, scope, names, mut store, mut diags),
         variants: null,
     }
 }
@@ -85,6 +87,7 @@ pub fn enum_types(
     src: diag::Source,
     file: u32,
     scope: []Scoped,
+    names: NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) DeclaredTypes {
@@ -94,73 +97,12 @@ pub fn enum_types(
             VariantTypes{
                 name: src.spelling(v.name.spelling).clone(),
                 start: v.name.start,
-                fields: field_types(v.fields, src, file, scope, mut store, mut diags),
+                fields: field_types(v.fields, src, file, scope, names, mut store, mut diags),
                 tuple: v.tuple,
             },
         )
     }
     return DeclaredTypes{ fields: List<FieldType>.new(), variants: own variants }
-}
-
-/// `t` with each of `params` replaced by the argument at its position.
-pub fn substitute(
-    t: checked::Type,
-    params: []checked::Type,
-    args: []checked::Type,
-    store: mut TypeStore,
-) checked::Type {
-    if t == checked::ERR {
-        return t
-    }
-    let b: checked::Type = t.base()
-    var out: checked::Type = checked::ERR
-    if b.is_union() {
-        let v: checked::Type = substitute(b.union_value(), params, args, mut store)
-        let e: checked::Type = substitute(b.union_error(), params, args, mut store)
-        out = v.error_union(e)
-    } else {
-        out = substitute_named(b, params, args, mut store)
-    }
-    if out == checked::ERR {
-        return out
-    }
-    for _ in 0..<t.depth() {
-        out = out.optional()
-    }
-    return out
-}
-
-fn substitute_named(
-    b: checked::Type,
-    params: []checked::Type,
-    args: []checked::Type,
-    store: mut TypeStore,
-) checked::Type {
-    for k, p in params {
-        if p == b {
-            return args[k]
-        }
-    }
-    let i: ?u32 = b.named_index()
-    if i == null {
-        return b
-    }
-    let h: RowHead = store.head(i)
-    if h.generic == null || h.arity == 0 {
-        return b
-    }
-    var given = List<checked::Type>.new()
-    var changed = false
-    for k in 0..<h.arity {
-        let a: checked::Type = store.arg(i, k)
-        let s: checked::Type = substitute(a, params, args, mut store)
-        changed = changed || s != a
-        given->push(s)
-    }
-    if !changed {
-        return b
-    }
-    return store->instance(h.generic, given)
 }
 
 /// The fields of an instance of a declaration that holds `fields`, whose type
@@ -178,7 +120,7 @@ pub fn fill_fields(
             FieldType{
                 name: f.name.clone(),
                 start: f.start,
-                type: substitute(f.type, params, args, mut store),
+                type: store->subst(f.type, params, args),
                 default: f.default,
                 public: f.public,
                 held_elsewhere: f.held_elsewhere,
