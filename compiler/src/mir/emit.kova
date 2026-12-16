@@ -1,0 +1,2568 @@
+//! x86-64 fragments: lay out a body's frame from its allocation and encode
+//! its instructions and the allocation's edits.
+//!
+//! Jumps are written long and shortened once the body is encoded, then
+//! innermost loops' tops are padded; both move every code offset taken
+//! so far (addresses, jump tables' anchors, fixups, the PC table's
+//! entries). The emitter's columns are reused from body to body.
+
+import std
+import kova_selfhost::abi
+import kova_selfhost::core
+import kova_selfhost::image
+
+/// A body whose frame is past the target's displacements, or whose jump
+/// table spans more than 32 bits of code: the existing compiler's refusals.
+pub enum EmitError implements std::Error, std::Equality {
+    FrameLimit,
+    Unsupported,
+}
+
+const X86_XMM0: u8 = 16
+const X86_XMM1: u8 = 17
+
+const CODE_ALIGNMENT: u64 = 16
+const MAX_LARGER_LOOP_PADDING: usize = 7
+/// The instruction fetch line: a loop's straight run that fits one is kept
+/// inside one, and its body starts on one.
+const FETCH_LINE: u64 = 64
+const PAGE: i32 = 4096
+const SYSV_STACK_ALIGNMENT: u64 = 16
+
+const JUMP_LONG: u8 = 0
+const JUMP_SHORT: u8 = 1
+const JUMP_GONE: u8 = 2
+
+fn x86_reg(r: u8) abi::X86Reg {
+    return abi::X86Reg.of(r)
+}
+
+fn is_xmm(r: u8) bool {
+    return r >= 16
+}
+
+fn xmm_of(r: u8) abi::Xmm {
+    return abi::Xmm.of(r - 16)
+}
+
+fn width_of(bits: u32) abi::X86Width {
+    match bits {
+        8 => return abi::X86Width.Byte
+        16 => return abi::X86Width.Word
+        32 => return abi::X86Width.Dword
+        _ => return abi::X86Width.Qword
+    }
+}
+
+fn (w: FloatWidth).float_of() abi::X86Float {
+    if w == FloatWidth.Single {
+        return abi::X86Float.Single
+    }
+    return abi::X86Float.Double
+}
+
+fn lane_float_width(ty: Lane) abi::X86Float {
+    if ty == core::Lane.F32 {
+        return abi::X86Float.Single
+    }
+    return abi::X86Float.Double
+}
+
+fn signed_lane(ty: Lane) bool {
+    match ty {
+        Lane.Int => return ty.signed
+        _ => return false
+    }
+}
+
+fn (op: Alu).x86_alu() abi::X86Alu {
+    match op {
+        Alu.Add => return abi::X86Alu.Add
+        Alu.Sub => return abi::X86Alu.Sub
+        Alu.BitAnd => return abi::X86Alu.And
+        Alu.BitOr => return abi::X86Alu.Or
+        Alu.BitXor => return abi::X86Alu.Xor
+    }
+}
+
+fn (op: Shift).x86_shift() abi::X86Shift {
+    match op {
+        Shift.Left => return abi::X86Shift.Left
+        Shift.Right => return abi::X86Shift.Right
+        Shift.ArithmeticRight => return abi::X86Shift.ArithmeticRight
+        Shift.RotateLeft => return abi::X86Shift.RotateLeft
+        Shift.RotateRight => return abi::X86Shift.RotateRight
+    }
+}
+
+fn (op: Shift).rotates() bool {
+    return op == Shift.RotateLeft || op == Shift.RotateRight
+}
+
+fn (op: FloatOp).x86_float_op() abi::X86FloatAlu {
+    match op {
+        FloatOp.Add => return abi::X86FloatAlu.Add
+        FloatOp.Sub => return abi::X86FloatAlu.Sub
+        FloatOp.Mul => return abi::X86FloatAlu.Mul
+        FloatOp.Div => return abi::X86FloatAlu.Div
+    }
+}
+
+/// The encoder's condition: the same numbering, `Unordered` the parity.
+fn (c: Cond).x86_cond() abi::X86Condition {
+    match c {
+        Cond.Overflow => return abi::X86Condition.Overflow
+        Cond.NotOverflow => return abi::X86Condition.NotOverflow
+        Cond.Below => return abi::X86Condition.Below
+        Cond.AboveEqual => return abi::X86Condition.AboveEqual
+        Cond.Equal => return abi::X86Condition.Equal
+        Cond.NotEqual => return abi::X86Condition.NotEqual
+        Cond.BelowEqual => return abi::X86Condition.BelowEqual
+        Cond.Above => return abi::X86Condition.Above
+        Cond.Unordered => return abi::X86Condition.Parity
+        Cond.Ordered => return abi::X86Condition.NotParity
+        Cond.Less => return abi::X86Condition.Less
+        Cond.GreaterEqual => return abi::X86Condition.GreaterEqual
+        Cond.LessEqual => return abi::X86Condition.LessEqual
+        Cond.Greater => return abi::X86Condition.Greater
+    }
+}
+
+/// x86-64 conditions come in complement pairs.
+fn x86_negated(c: abi::X86Condition) abi::X86Condition {
+    match c {
+        abi::X86Condition.Overflow => return abi::X86Condition.NotOverflow
+        abi::X86Condition.NotOverflow => return abi::X86Condition.Overflow
+        abi::X86Condition.Below => return abi::X86Condition.AboveEqual
+        abi::X86Condition.AboveEqual => return abi::X86Condition.Below
+        abi::X86Condition.Equal => return abi::X86Condition.NotEqual
+        abi::X86Condition.NotEqual => return abi::X86Condition.Equal
+        abi::X86Condition.BelowEqual => return abi::X86Condition.Above
+        abi::X86Condition.Above => return abi::X86Condition.BelowEqual
+        abi::X86Condition.Parity => return abi::X86Condition.NotParity
+        abi::X86Condition.NotParity => return abi::X86Condition.Parity
+        abi::X86Condition.Less => return abi::X86Condition.GreaterEqual
+        abi::X86Condition.GreaterEqual => return abi::X86Condition.Less
+        abi::X86Condition.LessEqual => return abi::X86Condition.Greater
+        abi::X86Condition.Greater => return abi::X86Condition.LessEqual
+    }
+}
+
+/// Flags to jump on; `unordered`, when set, overrides the condition where
+/// the parity flag says a float compare was unordered.
+struct Condition {
+    cond: abi::X86Condition,
+    unordered: ?bool,
+}
+
+/// A jump written in its long form, which `shorten` may shorten: to a
+/// block (`block`), or to an offset in the body's code (`block` is `NONE`,
+/// a jump inside one instruction's sequence).
+struct Jump {
+    /// The displacement's offset: a rel32 field, or a rel8 one once short.
+    at: usize,
+    block: u32,
+    target: usize,
+    form: u8,
+}
+
+/// A jump's instruction: `0f 8x rel32` or `e9 rel32`, to `7x rel8` or
+/// `eb rel8`.
+struct Rel {
+    start: usize,
+    end: usize,
+    target: usize,
+    long: usize,
+}
+
+struct Pad {
+    first: u32,
+    at: usize,
+    bytes: usize,
+}
+
+/// A preserved register the body writes, in its fixed word below `rbp`.
+struct SavedReg {
+    reg: u8,
+    offset: i32,
+}
+
+/// The x86-64 fragment emitter: its encoder, frame layout and columns,
+/// reused from body to body.
+pub struct Emitter {
+    /// Check each body's allocation (`Allocator.check`) before emitting it.
+    pub check: bool,
+    e: abi::X86Encoder,
+    s: Sections,
+    frame: Frame,
+    jumps: List<Jump>,
+    rels: List<Rel>,
+    reached: List<bool>,
+    tops: List<usize>,
+    most: List<usize>,
+    ends_before: List<usize>,
+    padding: List<usize>,
+    saved: List<usize>,
+    pads: List<Pad>,
+    addresses: List<usize>,
+    slot_offsets: List<i32>,
+    saves: List<SavedReg>,
+    pic: bool,
+    hosted: bool,
+    spill_base: i32,
+    retain: Retain,
+}
+
+pub fn Emitter.new() Emitter {
+    return Emitter{
+        check: false,
+        e: abi::X86Encoder.new(),
+        s: Sections.new(),
+        frame: Frame.new(),
+        jumps: List<Jump>.new(),
+        rels: List<Rel>.new(),
+        reached: List<bool>.new(),
+        tops: List<usize>.new(),
+        most: List<usize>.new(),
+        ends_before: List<usize>.new(),
+        padding: List<usize>.new(),
+        saved: List<usize>.new(),
+        pads: List<Pad>.new(),
+        addresses: List<usize>.new(),
+        slot_offsets: List<i32>.new(),
+        saves: List<SavedReg>.new(),
+        pic: false,
+        hosted: false,
+        spill_base: 0,
+        retain: Retain{ .. },
+    }
+}
+
+/// Done with the last body. Columns keep the room of the largest body so
+/// far; when every column together holds more than `WORKSPACE_BYTES`, as
+/// the allocator's workspaces measure it (`Retain`), the emitter starts
+/// over with empty ones, so one large body does not pin its peak for the
+/// rest of the compilation.
+pub fn (w: mut Emitter)->end_body() {
+    w.retain->start(false)
+    keep_pushed(mut w.e.code, 1, 0, mut w.retain)
+    w.s->retain(mut w.retain)
+    w.frame->retain(mut w.retain)
+    keep_pushed(mut w.jumps, 32, 0, mut w.retain)
+    keep_pushed(mut w.rels, 32, 0, mut w.retain)
+    keep(mut w.reached, 1, mut w.retain)
+    keep_pushed(mut w.tops, 8, 0, mut w.retain)
+    keep_pushed(mut w.most, 8, 0, mut w.retain)
+    keep(mut w.ends_before, 8, mut w.retain)
+    keep(mut w.padding, 8, mut w.retain)
+    keep(mut w.saved, 8, mut w.retain)
+    keep_pushed(mut w.pads, 24, 0, mut w.retain)
+    keep(mut w.addresses, 8, mut w.retain)
+    keep(mut w.slot_offsets, 4, mut w.retain)
+    keep_pushed(mut w.saves, 8, 0, mut w.retain)
+    if w.retain.bytes > WORKSPACE_BYTES {
+        let check: bool = w.check
+        w.* = Emitter.new()
+        w.check = check
+    }
+}
+
+fn trace_linked(t: core::Trace) bool {
+    match t {
+        core::Trace.Linked => return true
+        _ => return false
+    }
+}
+
+fn trace_none(t: core::Trace) bool {
+    match t {
+        core::Trace.None => return true
+        _ => return false
+    }
+}
+
+/// Allocate `m`'s registers in `mode` with `x`, lay out its frame and
+/// append its fragment to `out`, naming the constants it reads in `pool`.
+/// Returns the fragment's index in `out`.
+pub fn (w: mut Emitter)->x86_fragment(
+    g: core::Graph,
+    p: core::Payloads,
+    m: Func,
+    x: mut Allocator,
+    mode: Mode,
+    scope: []u8,
+    spelling: []u8,
+    exported: bool,
+    b: core::Bindings,
+    pool: mut Constants,
+    out: mut image::Packet<image::Image>,
+) u32!EmitError {
+    w.frame->read_slots(g, m)
+    let slots: usize = w.frame.shapes.len()
+    var protected = false
+    for s in w.frame.shapes {
+        if s.slab {
+            protected = true
+        }
+    }
+    let reserved: u64
+    if protected {
+        reserved = 1 << u64(X86_R15)
+    } else {
+        reserved = 0
+    }
+    let outcome: Outcome = x->allocate(m, reserved, mode)
+    if w.check {
+        // A retreat is full mode failing on its own assignment: a bug,
+        // which a release compiler survives in fast mode and a checked one
+        // reports.
+        if outcome == Outcome.Retreat {
+            panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: full mode retreated")
+        }
+        let checked: !AllocationFault = x.check(m)
+        if checked.error != null {
+            panic("internal compiler error: core allocation in ${String.over(scope)}:${String.over(spelling)}: ${checked.error.name()}")
+        }
+    }
+    // Fixed area below the saved registers: AddressSanitizer's r15 in its
+    // reserved save slot, argument saves at -48..-88, then floating
+    // argument saves below that area.
+    var size: i32 = 40
+    if protected {
+        size = 96
+    }
+    let sse_save_base: i32 = size
+    if protected {
+        size += i32(m.sse_inputs) * 8
+    }
+    // SysV starts a frame at a multiple of 16. A slot or outgoing C record
+    // aligned past that realigns the frame base; a word below the fixed
+    // area keeps the caller's frame for stack parameters and the return.
+    var alignment: u64 = u64(m.outgoing_alignment)
+    var slab_alignment: u64 = SYSV_STACK_ALIGNMENT
+    for s in w.frame.shapes {
+        if s.slab {
+            if u64(s.alignment) > slab_alignment {
+                slab_alignment = u64(s.alignment)
+            }
+        } else if u64(s.alignment) > alignment {
+            alignment = u64(s.alignment)
+        }
+    }
+    // A body C calls realigns at 16 too: some C callers only guarantee a word.
+    let caller_frame: ?i32
+    if alignment > SYSV_STACK_ALIGNMENT || m.c_entry {
+        size += 8
+        caller_frame = -size
+    } else {
+        caller_frame = null
+    }
+    let laid: ?FrameError = w.frame->layout(m, x, u64(size), mode).error
+    if laid != null {
+        panic("internal compiler error: core frame layout in ${String.over(scope)}:${String.over(spelling)}: a bounded home is used outside its extent")
+    }
+    if frame_offset(w.frame.slab) == null {
+        return EmitError.FrameLimit
+    }
+    let top: u64 = align_up(
+        w.frame.spill_base + u64(w.frame.spill_count) * 8 + u64(m.outgoing),
+        u64(m.outgoing_alignment),
+    )
+    let frame_size: ?i32 = frame_offset(top)
+    if frame_size == null || frame_offset(w.frame.spill_base) == null {
+        return EmitError.FrameLimit
+    }
+    size = frame_size
+    // A position is below rbp, at the area's top; a slab slot above r15,
+    // at the slab's base.
+    fit(mut w.slot_offsets, slots, 0)
+    for k in 0..<slots {
+        let at: ?i32 = frame_offset(w.frame.positions[k])
+        if at == null {
+            return EmitError.FrameLimit
+        }
+        if w.frame.shapes[k].slab {
+            w.slot_offsets[k] = at
+        } else {
+            w.slot_offsets[k] = -at
+        }
+    }
+    w.spill_base = i32(w.frame.spill_base)
+    w.pic = b.pic
+    w.hosted = b.hosted
+    // The preserved registers the body writes, each in its fixed word.
+    w.saves->clear()
+    let preserved: [5]u8 = [X86_RBX, X86_R12, X86_R13, X86_R14, X86_R15]
+    for k in 0..<5 {
+        if (x.scan.written & (1 << u64(preserved[k]))) != 0 {
+            w.saves->push(SavedReg{ reg: preserved[k], offset: -8 * i32(k + 1) })
+        }
+    }
+    w.e.code->clear()
+    w.e.write_mask = abi::X86_UNRESTRICTED
+    w.jumps->clear()
+    w.s->start(trace_linked(m.trace))
+    // A release body that touches no stack, saves nothing and calls nothing
+    // but a panic needs no frame on its common path, as Go's and Clang's
+    // non-leaf frame-pointer rules leave a leaf: a panic path makes the
+    // frame before its call, so the chain a trace walks is the same.
+    let frameless: bool = (
+        mode == Mode.Full
+        && !protected
+        && caller_frame == null
+        && m.sanitize == core::Sanitizer.None
+        && trace_none(m.trace)
+        && slots == 0
+        && w.frame.spill_count == 0
+        && m.outgoing == 0
+        && w.saves.len() == 0
+        && m.leaf()
+    )
+    if !frameless {
+        if caller_frame != null {
+            w->enter_realigned(size, alignment, caller_frame)
+        } else {
+            w->enter(size)
+        }
+    }
+    for k in 0..<w.saves.len() {
+        let save: SavedReg = w.saves[k]
+        w.e->frame(false, x86_reg(save.reg), save.offset)
+    }
+    // The frame setup leaves the caller's PC at [rbp+8], realigned or not.
+    if m.sanitize == core::Sanitizer.Thread {
+        w->thread_hook(mut out, "kova_tsan_enter", true)
+    }
+    if protected {
+        w.e->frame(false, x86_reg(X86_R15), -40)
+        w->save_inputs(false, sse_save_base, m.sse_inputs)
+        w.e->imm(x86_reg(X86_RDI), w.frame.slab)
+        w.e->imm(x86_reg(X86_RSI), slab_alignment)
+        w->call_runtime(mut out, "kova_asan_frame_enter")
+        w.e->mov(x86_reg(X86_R15), x86_reg(X86_RAX))
+        w->save_inputs(true, sse_save_base, m.sse_inputs)
+    }
+    let ni: usize = m.insts.len()
+    fit(mut w.addresses, ni, 0)
+    for n in 0..<ni {
+        let i: Inst = m.insts[n]
+        let point: Point = x.scan.points[n]
+        w.addresses[n] = w.e.code.len()
+        if i.dst != null && point.def == NO_PREG {
+            w->edits(m, x, point.after)
+            continue
+        }
+        w->edits(m, x, point.before)
+        // A jump's argument transfer is its own after-edits, emitted before it.
+        let jump: bool = i.op.jumps()
+        if jump {
+            w->edits(m, x, point.after)
+        }
+        var mask: u64 = i.clobbers
+        let dst: u8
+        if point.def != NO_PREG {
+            mask |= 1 << u64(point.def)
+            dst = point.def
+        } else {
+            dst = X86_RAX
+        }
+        w.e.write_mask = mask
+        let src: []u8 = x.scan.uses[usize(i.src.start)..<i.src.end()]
+        try w->inst(
+            p,
+            m,
+            i,
+            u32(n + 1),
+            dst,
+            src,
+            frameless,
+            protected,
+            caller_frame,
+            b,
+            mut pool,
+            mut out,
+        )
+        let d: ?Operand = i.dst
+        if d != null && !is_xmm(dst) && !m.canonical_result(i) {
+            let ty: Lane = m.types[usize(d.value.index)]
+            w.e->canonical(x86_reg(dst), width_of(u32(lane_bytes(ty)) * 8), signed_lane(ty))
+        }
+        w.e.write_mask = abi::X86_UNRESTRICTED
+        if !jump {
+            w->edits(m, x, point.after)
+        }
+    }
+    let loops: []LoopAlign = x.inner_loops()
+    w->shorten(m, loops)
+    let body_alignment: u64 = w->pad_loops(loops)
+    if !w.s->patch_tables(m, w.addresses) {
+        return EmitError.Unsupported
+    }
+    for j in w.jumps {
+        if j.form == JUMP_GONE {
+            continue
+        }
+        let dest: usize = w.jump_target(m, j)
+        if j.form == JUMP_SHORT {
+            let delta: ?i8 = i8.checked(i64(dest) - i64(j.at + 1))
+            if delta == null {
+                panic("core: short branch displacement")
+            }
+            w.e.code[j.at] = u8.wrap(delta)
+        } else if abi::x86_patch_relative(mut w.e.code, j.at, u64(dest)).error != null {
+            panic("core: branch displacement")
+        }
+    }
+    let name: image::Name = named(mut out, scope, spelling)
+    let pc: ?[16]u8
+    if !trace_none(m.trace) {
+        pc = w.s->pc_row(p, w.e.code.len(), m.trace, abi::X86Fixup.Rel32.tag())
+    } else {
+        pc = null
+    }
+    return w.s->finish(mut out, w.e.code, body_alignment, name, exported, pc)
+}
+
+fn (op: Op).jumps() bool {
+    match op {
+        Op.Jump => return true
+        _ => return false
+    }
+}
+
+fn (w: Emitter).jump_target(m: Func, j: Jump) usize {
+    if j.block != NONE {
+        return w.addresses[usize(m.blocks[usize(j.block)])]
+    }
+    return j.target
+}
+
+/// SysV frame entry: the call pushed a return address; `push rbp` gives a
+/// 16-byte-aligned stack, and a frame length that is a multiple of 16
+/// keeps every call below aligned.
+fn (w: mut Emitter)->enter(frame_len: i32) {
+    w.e->bytes([0x55, 0x48, 0x89, 0xe5])
+    w->reserve_and_probe(frame_len)
+}
+
+/// Keep the original frame address for stack arguments and the return,
+/// and put a frame-pointer link and return PC at the aligned base as well,
+/// outside the homes, so frame-pointer backtraces can cross this frame.
+fn (w: mut Emitter)->enter_realigned(frame_len: i32, alignment: u64, caller_frame: i32) {
+    let mask: i32 = -i32(alignment)
+    w.e->bytes([0x55])
+    w.e->mov(x86_reg(X86_RAX), x86_reg(X86_RSP))
+    if alignment <= u64(PAGE) {
+        w.e->reserve_frame(16)
+        w.e->probe_stack()
+        w.e->alu_imm(abi::X86Alu.And, x86_reg(X86_RSP), mask, abi::X86Width.Qword)
+        w.e->probe_stack()
+    } else {
+        // The alignment gap can itself span guard pages. Touch each page on
+        // the way to the aligned base, without moving below it.
+        w.e->lea(x86_reg(X86_R11), x86_reg(X86_RSP), -16)
+        w.e->alu_imm(abi::X86Alu.And, x86_reg(X86_R11), mask, abi::X86Width.Qword)
+        let back_to: usize = w.e.code.len()
+        w.e->lea(x86_reg(X86_R10), x86_reg(X86_RSP), -PAGE)
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_R10), x86_reg(X86_R11), abi::X86Width.Qword)
+        let tail: usize = w.e->jcc(abi::X86Condition.Below)
+        w.e->mov(x86_reg(X86_RSP), x86_reg(X86_R10))
+        w.e->probe_stack()
+        let back: usize = w.e->relative(false)
+        patch(mut w.e, back, back_to)
+        patch(mut w.e, tail, w.e.code.len())
+        w.e->mov(x86_reg(X86_RSP), x86_reg(X86_R11))
+        w.e->probe_stack()
+    }
+    w.e->mov(x86_reg(X86_RBP), x86_reg(X86_RSP))
+    w.e->memory(true, x86_reg(X86_R10), x86_reg(X86_RAX), 0)
+    w.e->frame(false, x86_reg(X86_R10), 0)
+    w.e->memory(true, x86_reg(X86_R10), x86_reg(X86_RAX), 8)
+    w.e->frame(false, x86_reg(X86_R10), 8)
+    w->reserve_and_probe(frame_len)
+    w.e->frame(false, x86_reg(X86_RAX), caller_frame)
+}
+
+fn patch(e: mut abi::X86Encoder, at: usize, target: usize) {
+    if abi::x86_patch_relative(mut e.code, at, u64(target)).error != null {
+        panic("core: branch displacement")
+    }
+}
+
+/// Linux x86-64 has 4 KiB base pages. The return address and saved rbp
+/// already touch the current page; no step crosses a guard page.
+fn (w: mut Emitter)->reserve_and_probe(frame_len: i32) {
+    if frame_len < PAGE {
+        w.e->reserve_frame(frame_len)
+        return
+    }
+    let full_pages: i32 = frame_len & ~(PAGE - 1)
+    if full_pages == PAGE {
+        w.e->reserve_frame(PAGE)
+        w.e->probe_stack()
+    } else {
+        w.e->lea(x86_reg(X86_R11), x86_reg(X86_RSP), -full_pages)
+        let back_to: usize = w.e.code.len()
+        w.e->reserve_frame(PAGE)
+        w.e->probe_stack()
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RSP), x86_reg(X86_R11), abi::X86Width.Qword)
+        let back: usize = w.e->jcc(abi::X86Condition.NotEqual)
+        patch(mut w.e, back, back_to)
+    }
+    let tail: i32 = frame_len - full_pages
+    if tail != 0 {
+        w.e->reserve_frame(tail)
+        w.e->probe_stack()
+    }
+}
+
+/// ThreadSanitizer's frame thunks keep every register but r11 and take at
+/// most the caller's PC: the frame's own registers are still live. Two
+/// pushes keep the stack's 16-byte alignment for the call.
+fn (w: mut Emitter)->thread_hook(out: mut image::Packet<image::Image>, name: String, caller: bool) {
+    w.e->bytes([0x57, 0x41, 0x53])
+    if caller {
+        w.e->frame(true, x86_reg(X86_RDI), 8)
+    }
+    w->call_runtime(mut out, name)
+    w.e->bytes([0x41, 0x5b, 0x5f])
+}
+
+fn (w: mut Emitter)->save_inputs(load: bool, sse_base: i32, sse_count: u8) {
+    let args: [6]u8 = [X86_RDI, X86_RSI, X86_RDX, X86_RCX, X86_R8, X86_R9]
+    for k in 0..<6 {
+        w.e->frame(load, x86_reg(args[k]), -48 - 8 * i32(k))
+    }
+    for k in 0..<usize(sse_count) {
+        w.e->float_memory(
+            load,
+            abi::X86Float.Double,
+            abi::Xmm.of(u8(k)),
+            x86_reg(X86_RBP),
+            -sse_base - 8 - 8 * i32(k),
+        )
+    }
+}
+
+fn (w: Emitter).spill_offset(slot: u32) i32 {
+    return -w.spill_base - (i32(w.frame.spill[usize(slot)]) + 1) * 8
+}
+
+fn (w: mut Emitter)->frame_word(load: bool, reg: u8, offset: i32) {
+    if is_xmm(reg) {
+        w.e->float_memory(load, abi::X86Float.Double, xmm_of(reg), x86_reg(X86_RBP), offset)
+    } else {
+        w.e->frame(load, x86_reg(reg), offset)
+    }
+}
+
+fn (w: mut Emitter)->edits(m: Func, x: Allocator, run: Span) {
+    for k in usize(run.start)..<usize(run.end()) {
+        let e: Edit = x.scan.edits[k]
+        w->edit(m, e)
+    }
+}
+
+/// One allocation edit. Edits can fall between a compare and its flags'
+/// readers: every encoding preserves the flags.
+fn (w: mut Emitter)->edit(m: Func, e: Edit) {
+    match e.kind {
+        EditKind.Move => {
+            let to: u8 = e.a
+            let from = u8(e.data)
+            if is_xmm(to) && is_xmm(from) {
+                w.e->float_copy(xmm_of(to), xmm_of(from))
+            } else if is_xmm(to) {
+                w.e->float_move(
+                    abi::X86Float.Double,
+                    xmm_of(to),
+                    x86_reg(from),
+                    abi::XmmDirection.IntoXmm,
+                )
+            } else if is_xmm(from) {
+                w.e->float_move(
+                    abi::X86Float.Double,
+                    xmm_of(from),
+                    x86_reg(to),
+                    abi::XmmDirection.OutOfXmm,
+                )
+            } else {
+                w.e->mov(x86_reg(to), x86_reg(from))
+            }
+        }
+        EditKind.Reload => w->frame_word(true, e.a, w.spill_offset(e.data))
+        EditKind.Spill, EditKind.Save, EditKind.Argument => {
+            w->frame_word(false, e.a, w.spill_offset(e.data))
+        }
+        EditKind.Swap => {
+            let other = u8(e.data)
+            if is_xmm(e.a) {
+                w.e->float_xor(xmm_of(e.a), xmm_of(other))
+                w.e->float_xor(xmm_of(other), xmm_of(e.a))
+                w.e->float_xor(xmm_of(e.a), xmm_of(other))
+            } else {
+                w.e->exchange(x86_reg(e.a), x86_reg(other))
+            }
+        }
+        EditKind.Remat => {
+            let i: Inst = m.insts[usize(e.data)]
+            w->materialize(i.op, e.a, m.dst_lane(i))
+        }
+    }
+}
+
+/// A constant, already extended to its type `ty`, or a slot address, at
+/// its instruction or recomputed at a use.
+fn (w: mut Emitter)->materialize(op: Op, to: u8, ty: Lane) {
+    match op {
+        Op.Imm => w.e->imm(x86_reg(to), lane_extend(ty, op.bits))
+        Op.Address => {
+            let k = usize(op.slot.index)
+            let base: u8
+            if w.frame.shapes[k].slab {
+                base = X86_R15
+            } else {
+                base = X86_RBP
+            }
+            w.e->lea(x86_reg(to), x86_reg(base), w.slot_offsets[k])
+        }
+        _ => panic("only a constant or an address is recomputed")
+    }
+}
+
+/// A C record's parts between their registers and the record's home at
+/// `base`, in whole words; x87's `long double` its ten bytes.
+fn (w: mut Emitter)->record(m: Func, load: bool, parts: abi::Span, base: u8) {
+    for part in m.parts[usize(parts.start)..<(usize(parts.start) + usize(parts.count))] {
+        let off = i32(part.offset)
+        match part.loc {
+            abi::Loc.InReg => {
+                let r: abi::Reg = part.loc.reg
+                match r {
+                    abi::Reg.X87 => w.e->x87_memory(load, x86_reg(base), off)
+                    abi::Reg.Gpr => w.e->memory(load, abi::X86Reg.of(r.n), x86_reg(base), off)
+                    abi::Reg.Fpr => {
+                        let fw: abi::X86Float
+                        if part.size <= 4 {
+                            fw = abi::X86Float.Single
+                        } else {
+                            fw = abi::X86Float.Double
+                        }
+                        w.e->float_memory(load, fw, abi::Xmm.of(r.n), x86_reg(base), off)
+                    }
+                }
+            }
+            abi::Loc.Stack => panic("a C record's part in registers is in one")
+        }
+    }
+}
+
+fn (w: mut Emitter)->call_name(name: image::Name, plt: bool) {
+    let n: u32 = w.s->import_name(name)
+    var kind: u16 = abi::X86Fixup.Rel32.tag()
+    if plt {
+        kind = abi::X86Fixup.Plt32.tag()
+    }
+    let at: usize = w.e->relative(true)
+    w.s->fixup(at, n, kind, -4)
+    w->called()
+}
+
+fn (w: mut Emitter)->call_runtime(out: mut image::Packet<image::Image>, spelling: []u8) {
+    w->call_name(named(mut out, "runtime", spelling), w.pic)
+}
+
+/// The call just encoded returns to the code's end: its line in the table.
+fn (w: mut Emitter)->called() {
+    w.s.calls->called(w.e.code.len())
+}
+
+/// The address of the body's own data, which is in its image wherever it
+/// is loaded: seven bytes relative to the instruction.
+fn (w: mut Emitter)->data_address(reg: u8, n: u32) {
+    let at: usize = w.e->rip_address(x86_reg(reg), false)
+    w.s->fixup(at, n, abi::X86Fixup.Rel32.tag(), -4)
+}
+
+fn (w: mut Emitter)->text(reg: u8, text: []u8) {
+    let n: u32 = w.s->text(text)
+    w->data_address(reg, n)
+}
+
+/// Writes a site's text to the data and its address to `reg`; returns its
+/// offset in the data.
+fn (w: mut Emitter)->location(p: core::Payloads, reg: u8, site: SiteId) u32 {
+    let at: u32 = w.s->site_text(p, site)
+    let n: u32 = w.s->data_symbol(usize(at), w.s.data.len() - usize(at))
+    w->data_address(reg, n)
+    return at
+}
+
+fn (w: mut Emitter)->symbol_address(reg: u8, n: u32) {
+    if w.pic {
+        let at: usize = w.e->rip_address(x86_reg(reg), false)
+        w.s->fixup(at, n, abi::X86Fixup.Rel32.tag(), -4)
+    } else {
+        let at: usize = w.e->address(x86_reg(reg))
+        w.s->fixup(at, n, abi::X86Fixup.Abs64.tag(), 0)
+    }
+}
+
+fn (w: mut Emitter)->code_address(reg: u8, name: image::Name) {
+    let n: u32 = w.s->import_name(name)
+    w->symbol_address(reg, n)
+}
+
+/// Position-independent code reads another module's function address from
+/// the GOT.
+fn (w: mut Emitter)->foreign_address(reg: u8, name: image::Name) {
+    if !w.pic {
+        w->code_address(reg, name)
+        return
+    }
+    let n: u32 = w.s->import_name(name)
+    let at: usize = w.e->rip_address(x86_reg(reg), true)
+    w.s->fixup(at, n, abi::X86Fixup.GotPc32.tag(), -4)
+}
+
+/// The runtime's hash seed, a load of its word: the runtime is linked into
+/// a written program, and an image in memory reaches its shared object by
+/// rel32, as its calls do.
+fn (w: mut Emitter)->hash_seed(out: mut image::Packet<image::Image>, reg: u8) {
+    let n: u32 = w.s->import_name(named(mut out, "runtime", image::HASH_SEED_SPELLING))
+    let at: usize = w.e->rip_address(x86_reg(reg), true)
+    w.s->fixup(at, n, abi::X86Fixup.Rel32.tag(), -4)
+}
+
+fn binding_name(
+    out: mut image::Packet<image::Image>,
+    b: core::Bindings,
+    space: core::BindingSpace,
+    k: u32,
+) image::Name {
+    let n: core::BindingName = b.name(space, k)
+    return named(mut out, b.text_of(n.scope), b.text_of(n.spelling))
+}
+
+fn (w: mut Emitter)->jump(to: BlockId, cond: ?abi::X86Condition) {
+    let at: usize
+    if cond != null {
+        at = w.e->jcc(cond)
+    } else {
+        at = w.e->relative(false)
+    }
+    w.jumps->push(Jump{ at: at, block: to.index, target: 0, form: JUMP_LONG })
+}
+
+/// A conditional jump forward inside one instruction's sequence, to where
+/// `land` is called with what this returns.
+fn (w: mut Emitter)->local(cond: abi::X86Condition) usize {
+    let at: usize = w.e->jcc(cond)
+    w.jumps->push(Jump{ at: at, block: NONE, target: 0, form: JUMP_LONG })
+    return w.jumps.len() - 1
+}
+
+fn (w: mut Emitter)->land(k: usize) {
+    w.jumps[k].target = w.e.code.len()
+}
+
+fn (w: mut Emitter)->jump_on(to: BlockId, flags: Condition, inverted: bool) {
+    var cond: abi::X86Condition = flags.cond
+    if inverted {
+        cond = x86_negated(cond)
+    }
+    var skip: ?usize = null
+    if flags.unordered != null {
+        let truth: bool = flags.unordered
+        if truth == inverted {
+            skip = w->local(abi::X86Condition.Parity)
+        } else {
+            w->jump(to, abi::X86Condition.Parity)
+        }
+    }
+    w->jump(to, cond)
+    if skip != null {
+        w->land(skip)
+    }
+}
+
+/// The address of memory operand `mem` whose registers are `regs`: its
+/// base, unless it is a slot, then its index.
+fn (w: Emitter).operand_address(mem: Memory, regs: []u8) abi::X86Address {
+    if mem.slot != null {
+        return abi::X86Address{
+            base: x86_reg(X86_RBP),
+            displacement: mem.offset + w.slot_offsets[usize(mem.slot.index)],
+            ..
+        }
+    }
+    if mem.index_shift != null {
+        return abi::X86Address{
+            base: x86_reg(regs[0]),
+            index: x86_reg(regs[1]),
+            shift: mem.index_shift,
+            displacement: mem.offset,
+        }
+    }
+    return abi::X86Address{ base: x86_reg(regs[0]), displacement: mem.offset, .. }
+}
+
+fn (mem: Memory).mem_width() abi::X86Width {
+    return width_of(u32(lane_bytes(mem.ty)) * 8)
+}
+
+fn (w: mut Emitter)->compare(m: Func, cmp: Compare, src: []u8) {
+    if cmp.mem != null {
+        // At the operands' own width: both sides are canonical, so it
+        // orders as theirs.
+        let mem: Memory = m.memories[usize(cmp.mem)]
+        if cmp.imm != null {
+            w.e->alu_memory_imm(
+                abi::X86Alu.Compare,
+                w.operand_address(mem, src),
+                mem.mem_width(),
+                cmp.imm,
+            )
+            return
+        }
+        w.e->alu_from_memory(
+            abi::X86Alu.Compare,
+            x86_reg(src[0]),
+            w.operand_address(mem, src[1..]),
+            mem.mem_width(),
+        )
+        return
+    }
+    let lhs: abi::X86Reg = x86_reg(src[0])
+    if cmp.imm != null {
+        let rhs: i32 = cmp.imm
+        if rhs == 0 && (cmp.cond == Cond.Equal || cmp.cond == Cond.NotEqual) {
+            w.e->alu(abi::X86Alu.Test, lhs, lhs, abi::X86Width.Qword)
+        } else {
+            w.e->alu_imm(abi::X86Alu.Compare, lhs, rhs, abi::X86Width.Qword)
+        }
+    } else {
+        w.e->alu(abi::X86Alu.Compare, lhs, x86_reg(src[1]), abi::X86Width.Qword)
+    }
+}
+
+fn (w: mut Emitter)->float_literal(width: abi::X86Float, bits: u64, reg: abi::Xmm, load: bool) {
+    let size: u32
+    if width == abi::X86Float.Single {
+        size = 4
+    } else {
+        size = 8
+    }
+    let n: u32 = w.s->literal(bits, size)
+    let at: usize = w.e->float_rip(width, reg, load)
+    w.s->fixup(at, n, abi::X86Fixup.Rel32.tag(), -4)
+}
+
+fn (w: mut Emitter)->float_flags(m: Func, cmp: FloatCompare, src: []u8) Condition {
+    let width: abi::X86Float = cmp.width.float_of()
+    if cmp.literal != null {
+        w->float_literal(width, m.compare_literals[usize(cmp.literal)], xmm_of(src[0]), false)
+    } else {
+        let lhs: usize
+        if cmp.reversed() {
+            lhs = 1
+        } else {
+            lhs = 0
+        }
+        w.e->float_compare(width, xmm_of(src[lhs]), xmm_of(src[1 - lhs]))
+    }
+    // Unordered sets CF, ZF and PF. Above and above-equal already reject
+    // it (CF=1); equality and inequality need the parity flag as well.
+    match cmp.op {
+        core::Comparison.Eq => return Condition{ cond: abi::X86Condition.Equal, unordered: false }
+        core::Comparison.Ne => return Condition{ cond: abi::X86Condition.NotEqual, unordered: true }
+        core::Comparison.Lt, core::Comparison.Gt => {
+            return Condition{ cond: abi::X86Condition.Above, unordered: null }
+        }
+        core::Comparison.Le, core::Comparison.Ge => {
+            return Condition{ cond: abi::X86Condition.AboveEqual, unordered: null }
+        }
+    }
+}
+
+fn (w: mut Emitter)->float_compare(m: Func, cmp: FloatCompare, src: []u8) {
+    let flags: Condition = w->float_flags(m, cmp, src)
+    w.e->set(flags.cond, x86_reg(X86_RAX))
+    if flags.unordered != null {
+        let truth: bool = flags.unordered
+        if truth {
+            w.e->set(abi::X86Condition.Parity, x86_reg(X86_RCX))
+            w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        } else {
+            w.e->set(abi::X86Condition.NotParity, x86_reg(X86_RCX))
+            w.e->alu(abi::X86Alu.And, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        }
+    }
+}
+
+/// `value`'s bits in `xmm1`, through `rcx`.
+fn (w: mut Emitter)->double(bits: u64) {
+    w.e->imm(x86_reg(X86_RCX), bits)
+    w.e->float_move(
+        abi::X86Float.Double,
+        xmm_of(X86_XMM1),
+        x86_reg(X86_RCX),
+        abi::XmmDirection.IntoXmm,
+    )
+}
+
+fn (w: mut Emitter)->divide(remainder: bool, signed: bool, wraps: bool) {
+    // MIN % -1 is zero, not a fault; IDIV would trap at the full width. An
+    // unchecked MIN / -1 wraps: the quotient by -1 is the negation.
+    if signed && (remainder || wraps) {
+        w.e->alu_imm(abi::X86Alu.Compare, x86_reg(X86_RCX), -1, abi::X86Width.Qword)
+        let regular: usize = w.e->jcc(abi::X86Condition.NotEqual)
+        if remainder {
+            w.e->alu(abi::X86Alu.Xor, x86_reg(X86_RAX), x86_reg(X86_RAX), abi::X86Width.Qword)
+        } else {
+            w.e->neg(x86_reg(X86_RAX))
+        }
+        let end: usize = w.e->relative(false)
+        patch(mut w.e, regular, w.e.code.len())
+        w.e->divide(x86_reg(X86_RCX), true)
+        if remainder {
+            w.e->mov(x86_reg(X86_RAX), x86_reg(X86_RDX))
+        }
+        patch(mut w.e, end, w.e.code.len())
+    } else {
+        w.e->divide(x86_reg(X86_RCX), signed)
+        if remainder {
+            w.e->mov(x86_reg(X86_RAX), x86_reg(X86_RDX))
+        }
+    }
+}
+
+fn (w: mut Emitter)->int_to_float(width: abi::X86Float, wide: bool, dst: abi::Xmm) {
+    if !wide {
+        // Legacy SSE preserves the high lanes; break the false dependency
+        // on the previous scalar value of this register.
+        w.e->float_xor(dst, dst)
+        w.e->int_to_float(width, dst, x86_reg(X86_RAX))
+        return
+    }
+    // The SSE conversion takes a signed operand. Halve the upper unsigned
+    // range with a sticky low bit, round once, then double the exact result.
+    w.e->alu(abi::X86Alu.Test, x86_reg(X86_RAX), x86_reg(X86_RAX), abi::X86Width.Qword)
+    let low: usize = w.e->jcc(abi::X86Condition.GreaterEqual)
+    w.e->mov(x86_reg(X86_RCX), x86_reg(X86_RAX))
+    w.e->alu_imm(abi::X86Alu.And, x86_reg(X86_RCX), 1, abi::X86Width.Qword)
+    w.e->shr_one(x86_reg(X86_RAX))
+    w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+    w.e->int_to_float(width, dst, x86_reg(X86_RAX))
+    w.e->float_alu(width, abi::X86FloatAlu.Add, dst, dst)
+    let end: usize = w.e->relative(false)
+    patch(mut w.e, low, w.e.code.len())
+    w.e->int_to_float(width, dst, x86_reg(X86_RAX))
+    patch(mut w.e, end, w.e.code.len())
+}
+
+fn (w: mut Emitter)->float_to_int(width: abi::X86Float, wide: bool) {
+    let x0: abi::Xmm = xmm_of(X86_XMM0)
+    let x1: abi::Xmm = xmm_of(X86_XMM1)
+    if !wide {
+        w.e->float_to_int(width, x86_reg(X86_RAX), x0)
+        return
+    }
+    // The core guard proves the truncated value is in [0, 2^64).
+    if width == abi::X86Float.Double {
+        w->double(0x43e0_0000_0000_0000)
+    } else {
+        w.e->imm(x86_reg(X86_RCX), 0x5f00_0000)
+        w.e->float_move(abi::X86Float.Single, x1, x86_reg(X86_RCX), abi::XmmDirection.IntoXmm)
+    }
+    w.e->float_compare(width, x0, x1)
+    let low: usize = w.e->jcc(abi::X86Condition.Below)
+    w.e->float_alu(width, abi::X86FloatAlu.Sub, x0, x1)
+    w.e->float_to_int(width, x86_reg(X86_RAX), x0)
+    w.e->imm(x86_reg(X86_RCX), 1 << 63)
+    w.e->alu(abi::X86Alu.Or, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+    let end: usize = w.e->relative(false)
+    patch(mut w.e, low, w.e.code.len())
+    w.e->float_to_int(width, x86_reg(X86_RAX), x0)
+    patch(mut w.e, end, w.e.code.len())
+}
+
+/// 2^n as an f64's bits.
+fn power_of_two(n: u32) u64 {
+    return u64(1023 + n) << 52
+}
+
+/// An integer lane's least value's bits, sign-extended.
+fn (int: IntLane).int_min_bits() u64 {
+    if !int.signed {
+        return 0
+    }
+    return u64.MAX << u64(int.bits - 1)
+}
+
+fn (int: IntLane).int_max_bits() u64 {
+    if int.signed {
+        return (1 << u64(int.bits - 1)) - 1
+    }
+    if int.bits == 64 {
+        return u64.MAX
+    }
+    return (1 << u64(int.bits)) - 1
+}
+
+/// The exponent of an integer lane's largest value plus one.
+fn (int: IntLane).int_max_exponent() u32 {
+    if int.signed {
+        return u32(int.bits) - 1
+    }
+    return u32(int.bits)
+}
+
+fn (w: mut Emitter)->conversion_exit(from: Lane, to: Lane, failure: BlockId) {
+    if to == core::Lane.F32 {
+        // Fail where rounds_to_infinity <= |bits| < infinity, unsigned:
+        // doubling drops the sign, then one subtraction tests the range.
+        let rounds: u64 = 0x47ef_ffff_f000_0000
+        let infinity: u64 = 0x7ff0_0000_0000_0000
+        w.e->mov(x86_reg(X86_RCX), x86_reg(X86_RAX))
+        w.e->alu(abi::X86Alu.Add, x86_reg(X86_RCX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        w.e->imm(x86_reg(X86_RDX), rounds << 1)
+        w.e->alu(abi::X86Alu.Sub, x86_reg(X86_RCX), x86_reg(X86_RDX), abi::X86Width.Qword)
+        w.e->imm(x86_reg(X86_RDX), (infinity - rounds) << 1)
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RCX), x86_reg(X86_RDX), abi::X86Width.Qword)
+        w->jump(failure, abi::X86Condition.Below)
+        return
+    }
+    let int: IntLane = int_of(to)
+    if from == core::Lane.F32 || from == core::Lane.F64 {
+        let x0: abi::Xmm = xmm_of(X86_XMM0)
+        let x1: abi::Xmm = xmm_of(X86_XMM1)
+        let width: abi::X86Float
+        if from == core::Lane.F32 {
+            width = abi::X86Float.Single
+        } else {
+            width = abi::X86Float.Double
+        }
+        w.e->float_move(width, x0, x86_reg(X86_RAX), abi::XmmDirection.IntoXmm)
+        if width == abi::X86Float.Single {
+            w.e->float_convert(abi::X86Float.Single, x0, x0)
+        }
+        // The truncated integer must fit, not the fractional input. At
+        // i64.MIN no representable fraction is immediately below the least.
+        let inclusive: bool = int.signed && int.bits == 64
+        let upper: f64 = f64.from_bits(power_of_two(int.int_max_exponent()))
+        var lower: f64 = -1.0
+        if int.signed {
+            lower = -f64.from_bits(power_of_two(u32(int.bits) - 1))
+            if !inclusive {
+                lower -= 1.0
+            }
+        }
+        w->double(f64.to_bits(lower))
+        w.e->float_compare(abi::X86Float.Double, x0, x1)
+        // Below also takes NaN.
+        if inclusive {
+            w->jump(failure, abi::X86Condition.Below)
+        } else {
+            w->jump(failure, abi::X86Condition.BelowEqual)
+        }
+        w->double(f64.to_bits(upper))
+        w.e->float_compare(abi::X86Float.Double, x0, x1)
+        w->jump(failure, abi::X86Condition.AboveEqual)
+        return
+    }
+    let source: IntLane = int_of(from)
+    // The source's least value is below the target's: a signed source into
+    // an unsigned target, or into a narrower signed one.
+    if source.signed && (!int.signed || source.bits > int.bits) {
+        w.e->imm(x86_reg(X86_RCX), int.int_min_bits())
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        w->jump(failure, abi::X86Condition.Less)
+    }
+    if source.int_max_exponent() > int.int_max_exponent() {
+        w.e->imm(x86_reg(X86_RCX), int.int_max_bits())
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        if source.signed {
+            w->jump(failure, abi::X86Condition.Greater)
+        } else {
+            w->jump(failure, abi::X86Condition.Above)
+        }
+    }
+}
+
+fn (w: mut Emitter)->overflow(kind: core::Arithmetic, int: IntLane, failure: BlockId) {
+    if kind == core::Arithmetic.Div {
+        w.e->alu_imm(abi::X86Alu.Compare, x86_reg(X86_RCX), -1, abi::X86Width.Qword)
+        let ok: usize = w->local(abi::X86Condition.NotEqual)
+        w.e->imm(x86_reg(X86_RCX), int.int_min_bits())
+        w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+        w->jump(failure, abi::X86Condition.Equal)
+        w->land(ok)
+        return
+    }
+    if int.bits == 64 && !int.signed && kind == core::Arithmetic.Mul {
+        w.e->mul_wide(x86_reg(X86_RCX), false)
+        w.e->alu(abi::X86Alu.Test, x86_reg(X86_RDX), x86_reg(X86_RDX), abi::X86Width.Qword)
+        w->jump(failure, abi::X86Condition.NotEqual)
+        return
+    }
+    // Byte IMUL has an implicit accumulator, and two-address IMUL's
+    // overflow flag is signed. Compare the full product to its lane.
+    if kind != core::Arithmetic.Mul || int.bits >= 64 {
+        panic("an overflow check of a narrow multiply")
+    }
+    w.e->mul(x86_reg(X86_RAX), x86_reg(X86_RCX), abi::X86Width.Qword)
+    w.e->mov(x86_reg(X86_RDX), x86_reg(X86_RAX))
+    w.e->canonical(x86_reg(X86_RAX), width_of(u32(int.bits)), int.signed)
+    w.e->alu(abi::X86Alu.Compare, x86_reg(X86_RAX), x86_reg(X86_RDX), abi::X86Width.Qword)
+    w->jump(failure, abi::X86Condition.NotEqual)
+}
+
+fn (w: mut Emitter)->switch_compare(lhs: u8, bits: u64) {
+    let imm: ?i32 = i32.checked(i64.wrap(bits))
+    if imm != null {
+        w.e->alu_imm(abi::X86Alu.Compare, x86_reg(lhs), imm, abi::X86Width.Qword)
+        return
+    }
+    w.e->imm(x86_reg(X86_R11), bits)
+    w.e->alu(abi::X86Alu.Compare, x86_reg(lhs), x86_reg(X86_R11), abi::X86Width.Qword)
+}
+
+/// A binary search over the cases, at most three compares at a leaf.
+fn (w: mut Emitter)->search(
+    m: Func,
+    sw: Switch,
+    lhs: u8,
+    start: usize,
+    end: usize,
+    fallthrough: bool,
+) {
+    if end - start <= 3 {
+        for k in start..<end {
+            let c: SwitchCase = m.switch_cases[k]
+            w->switch_compare(lhs, c.bits)
+            w->jump(c.to, abi::X86Condition.Equal)
+        }
+        if !fallthrough {
+            w->jump(sw.default, null)
+        }
+        return
+    }
+    let mid: usize = start + (end - start) / 2
+    let c: SwitchCase = m.switch_cases[mid]
+    w->switch_compare(lhs, c.bits)
+    w->jump(c.to, abi::X86Condition.Equal)
+    let cond: abi::X86Condition
+    if sw.signed {
+        cond = abi::X86Condition.Greater
+    } else {
+        cond = abi::X86Condition.Above
+    }
+    let right: usize = w->local(cond)
+    w->search(m, sw, lhs, start, mid, false)
+    w->land(right)
+    w->search(m, sw, lhs, mid + 1, end, fallthrough)
+}
+
+/// The key less the first case's, unless every key of a bit test is below 64.
+fn (m: Func).origin(sw: Switch) u64 {
+    let first: u64 = m.switch_cases[usize(sw.cases.start)].bits
+    let last: u64 = m.switch_cases[sw.cases.end() - 1].bits
+    match sw.dispatch {
+        Dispatch.Bits => {
+            if first < 64 && last < 64 {
+                return 0
+            }
+        }
+        _ => {}
+    }
+    return first
+}
+
+fn (w: mut Emitter)->dispatch(m: Func, sw: Switch, src: []u8, next: u32) {
+    let fallthrough: bool = m.blocks[usize(sw.default.index)] == next
+    let index: u8 = src[0]
+    match sw.dispatch {
+        Dispatch.Search => {
+            // A wide key compares through r11, so the key moves out of it.
+            let key: u8
+            if index == X86_R11 {
+                key = X86_R10
+                w.e->mov(x86_reg(X86_R10), x86_reg(X86_R11))
+            } else {
+                key = index
+            }
+            w->search(m, sw, key, usize(sw.cases.start), sw.cases.end(), fallthrough)
+            return
+        }
+        _ => {}
+    }
+    // Range-check the index (the key less `origin`) unsigned.
+    let last: u64 = m.switch_cases[sw.cases.end() - 1].bits
+    w.e->alu_imm(
+        abi::X86Alu.Compare,
+        x86_reg(index),
+        i32.wrap(last -% m.origin(sw)),
+        abi::X86Width.Qword,
+    )
+    w->jump(sw.default, abi::X86Condition.Above)
+    match sw.dispatch {
+        Dispatch.Bits => {
+            let masks: Run<SwitchMask> = sw.dispatch.masks
+            var k: usize = 1
+            for mask in m.switch_masks[usize(masks.start)..<masks.end()] {
+                // One key is one compare.
+                if population(mask.bits) == 1 {
+                    w.e->alu_imm(
+                        abi::X86Alu.Compare,
+                        x86_reg(index),
+                        i32(low_bit(mask.bits)),
+                        abi::X86Width.Qword,
+                    )
+                    w->jump(mask.to, abi::X86Condition.Equal)
+                    continue
+                }
+                w.e->bit_test(x86_reg(src[k]), x86_reg(index))
+                w->jump(mask.to, abi::X86Condition.Below)
+                k += 1
+            }
+            if !fallthrough {
+                w->jump(sw.default, null)
+            }
+        }
+        Dispatch.Table => {
+            let targets: Run<BlockId> = sw.dispatch.targets
+            // The table's address and the entry take the two scratch
+            // registers the index isn't in.
+            let at: u8
+            let entry: u8
+            if index == X86_R11 {
+                at = X86_R10
+                entry = X86_R11
+            } else {
+                at = X86_R11
+                entry = X86_R10
+            }
+            let offset: usize = w.s->reserve_table(usize(targets.count))
+            let n: u32 = w.s->data_symbol(offset, usize(targets.count) * 4)
+            w->data_address(at, n)
+            w.e->lane_address(
+                true,
+                x86_reg(entry),
+                abi::X86Address{
+                    base: x86_reg(at),
+                    index: x86_reg(index),
+                    shift: 2,
+                    displacement: 0,
+                },
+                abi::X86Width.Dword,
+                true,
+            )
+            let anchor: usize = w.e.code.len()
+            let lea: usize = w.e->rip_address(x86_reg(at), false)
+            patch(mut w.e, lea, anchor)
+            w.e->alu(abi::X86Alu.Add, x86_reg(entry), x86_reg(at), abi::X86Width.Qword)
+            w.e->jump_register(x86_reg(entry))
+            w.s.tables->push(JumpTable{ offset: offset, anchor: anchor, targets: targets })
+        }
+        Dispatch.Search => {}
+    }
+}
+
+/// The width an integer operation writes: a `u32` result in the 32-bit
+/// form, which clears the upper half as its canonical form needs; any
+/// other in 64 bits.
+fn (m: Func).lane_bits(i: Inst) abi::X86Width {
+    let ty: Lane = m.dst_lane(i)
+    if lane_bytes(ty) == 4 && !signed_lane(ty) {
+        return abi::X86Width.Dword
+    }
+    return abi::X86Width.Qword
+}
+
+fn (m: Func).dst_lane(i: Inst) Lane {
+    let d: ?Operand = i.dst
+    if d == null {
+        panic("an instruction's result lane, of one without a result")
+    }
+    return m.types[usize(d.value.index)]
+}
+
+/// Whether instruction `i` leaves its result canonical already (known
+/// extension), so that no extension follows it.
+fn (m: Func).canonical_result(i: Inst) bool {
+    // The operation first: most say without the type.
+    match i.op {
+        // Written extended, or read so.
+        Op.Imm,
+        Op.SetSite,
+        Op.Compare,
+        Op.Load,
+        Op.StackParameter,
+        Op.ExitOverflow,
+        Op.ExitAlu,
+        Op.ByteSwap => return true
+        // A private body's caller and callee keep their values canonical.
+        Op.Parameter => return !m.c_entry
+        Op.Call, Op.CallPart => return true
+        // Canonical in, canonical out.
+        Op.ScalarSelect => return true
+        Op.Alu => {
+            if i.op.kind == Alu.BitAnd || i.op.kind == Alu.BitOr || i.op.kind == Alu.BitXor {
+                return true
+            }
+        }
+        Op.AluImm, Op.Mul, Op.AluMem, Op.Shift, Op.ShiftImm, Op.Canonical => {}
+        _ => return lane_bytes(m.dst_lane(i)) == 8
+    }
+    let ty: Lane = m.dst_lane(i)
+    match ty {
+        Lane.Int => {}
+        _ => return lane_bytes(ty) == 8
+    }
+    let int: IntLane = int_of(ty)
+    if int.bits == 64 {
+        return true
+    }
+    let unsigned: bool = !int.signed
+    let u32_form: bool = unsigned && int.bits == 32
+    let op: Op = i.op
+    match op {
+        Op.Alu => return u32_form
+        // An immediate is the literal's own bits, the canonical value of an
+        // unsigned one only.
+        Op.AluImm => {
+            let bitwise: bool = (
+                op.kind == Alu.BitAnd || op.kind == Alu.BitOr || op.kind == Alu.BitXor
+            )
+            return (unsigned && bitwise) || u32_form
+        }
+        Op.Mul => return u32_form
+        // At the type's width: the bits above an unsigned operand's stay
+        // clear; a signed one's are its first operand's.
+        Op.AluMem => return unsigned
+        // Bits shifted in as the type's extension, or a 32-bit rotate's write.
+        Op.Shift => return op.kind.shift_canonical(unsigned, u32_form)
+        Op.ShiftImm => return op.kind.shift_canonical(unsigned, u32_form)
+        // A conversion that keeps the bits only copies a canonical value.
+        Op.Canonical => return same_bits(m.types[usize(m.uses(i)[0].value.index)], op.lane)
+        _ => panic("a canonical result's operation")
+    }
+}
+
+fn (kind: Shift).shift_canonical(unsigned: bool, u32_form: bool) bool {
+    match kind {
+        Shift.Right => return unsigned
+        Shift.ArithmeticRight => return !unsigned
+        Shift.RotateLeft, Shift.RotateRight => return u32_form
+        Shift.Left => return false
+    }
+}
+
+/// The stored value's register and the address's registers of a load or
+/// a store: a store's value comes first unless it stores a constant.
+fn (mem: Memory).address_regs(src: []u8) []u8 in src {
+    var address: usize = 0
+    if mem.slot == null {
+        address += 1
+    }
+    if mem.index_shift != null {
+        address += 1
+    }
+    return src[(src.len() - address)..<src.len()]
+}
+
+/// One selected instruction's code.
+fn (w: mut Emitter)->inst(
+    p: core::Payloads,
+    m: Func,
+    i: Inst,
+    next: u32,
+    dst: u8,
+    src: []u8,
+    frameless: bool,
+    protected: bool,
+    caller_frame: ?i32,
+    b: core::Bindings,
+    pool: mut Constants,
+    out: mut image::Packet<image::Image>,
+) !EmitError {
+    let op: Op = i.op
+    match op {
+        // A stack parameter is read into a GPR, a float's bits too
+        // (selection moves them across), at its own size and widened by
+        // its sign: the rest of its slot is the caller's to leave undefined.
+        Op.StackParameter => {
+            let ty: Lane = m.dst_lane(i)
+            let base: u8
+            if caller_frame != null {
+                w.e->frame(true, x86_reg(dst), caller_frame)
+                base = dst
+            } else {
+                base = X86_RBP
+            }
+            let disp: i32 = 16 + i32(op.offset)
+            if lane_bytes(ty) == 8 {
+                w.e->memory(true, x86_reg(dst), x86_reg(base), disp)
+            } else {
+                w.e->lane_memory(
+                    true,
+                    x86_reg(dst),
+                    x86_reg(base),
+                    disp,
+                    width_of(u32(lane_bytes(ty)) * 8),
+                    signed_lane(ty),
+                )
+            }
+        }
+        Op.StackRecord => {
+            if caller_frame != null {
+                w.e->frame(true, x86_reg(dst), caller_frame)
+                w.e->lea(x86_reg(dst), x86_reg(dst), 16 + i32(op.offset))
+            } else {
+                w.e->lea(x86_reg(dst), x86_reg(X86_RBP), 16 + i32(op.offset))
+            }
+        }
+        Op.StackArg => {
+            if is_xmm(src[0]) {
+                w.e->float_memory(
+                    false,
+                    abi::X86Float.Double,
+                    xmm_of(src[0]),
+                    x86_reg(X86_RSP),
+                    i32(op.offset),
+                )
+            } else {
+                w.e->memory(false, x86_reg(src[0]), x86_reg(X86_RSP), i32(op.offset))
+            }
+        }
+        Op.StackCopy => {
+            // Exactly the record's bytes are read; the eightbyte's rest is
+            // padding.
+            var off: u32 = 0
+            for off < op.bytes {
+                let left: u32 = op.bytes - off
+                let width: u32
+                if left >= 8 {
+                    width = 8
+                } else if left >= 4 {
+                    width = 4
+                } else if left >= 2 {
+                    width = 2
+                } else {
+                    width = 1
+                }
+                w.e->lane_memory(
+                    true,
+                    x86_reg(X86_RAX),
+                    x86_reg(src[0]),
+                    i32(off),
+                    width_of(width * 8),
+                    false,
+                )
+                w.e->lane_memory(
+                    false,
+                    x86_reg(X86_RAX),
+                    x86_reg(X86_RSP),
+                    i32(op.offset + off),
+                    width_of(width * 8),
+                    false,
+                )
+                off += width
+            }
+        }
+        Op.Copy => {
+            if op.bytes % 16 != 0 {
+                panic("an inline copy of whole vectors")
+            }
+            for pass in 0..<2 {
+                for k in 0..<usize(op.bytes / 16) {
+                    var base: u8 = src[0]
+                    if pass == 0 {
+                        base = src[1]
+                    }
+                    w.e->vector_memory(pass == 0, abi::Xmm.of(u8(k)), x86_reg(base), i32(k * 16))
+                }
+            }
+        }
+        // One zeroed XMM register, stored 16 bytes at a time or, under 16,
+        // a word at a time; a shorter last part by a store that ends at the
+        // last byte.
+        Op.Zero => {
+            let x0: abi::Xmm = xmm_of(X86_XMM0)
+            w.e->float_xor(x0, x0)
+            let width: u32
+            if op.bytes >= 16 {
+                width = 16
+            } else {
+                width = 8
+            }
+            var off: u32 = 0
+            for off < op.bytes {
+                var at: u32 = off
+                if op.bytes - width < at {
+                    at = op.bytes - width
+                }
+                if width == 16 {
+                    w.e->vector_memory(false, x0, x86_reg(src[0]), i32(at))
+                } else {
+                    w.e->float_memory(false, abi::X86Float.Double, x0, x86_reg(src[0]), i32(at))
+                }
+                off += width
+            }
+        }
+        Op.Div => w->divide(op.remainder, op.signed, op.wraps)
+        // A rotate is of its type's width: the bits above it would rotate in.
+        Op.Shift => {
+            if op.kind.rotates() {
+                let bits = u32(int_of(m.dst_lane(i)).bits)
+                w.e->shift(op.kind.x86_shift(), x86_reg(X86_RAX), width_of(bits), null)
+            } else {
+                w.e->shift(op.kind.x86_shift(), x86_reg(X86_RAX), abi::X86Width.Qword, null)
+            }
+        }
+        Op.ShiftImm => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            if op.kind.rotates() {
+                let bits = u32(int_of(m.dst_lane(i)).bits)
+                w.e->shift(op.kind.x86_shift(), x86_reg(dst), width_of(bits), op.count)
+            } else {
+                w.e->shift(op.kind.x86_shift(), x86_reg(dst), abi::X86Width.Qword, op.count)
+            }
+        }
+        Op.ExitNonzero => {
+            w.e->alu(abi::X86Alu.Test, x86_reg(src[0]), x86_reg(src[0]), abi::X86Width.Qword)
+            w->jump(op.failure, abi::X86Condition.Equal)
+        }
+        Op.ExitConversion => w->conversion_exit(op.from, op.to, op.failure)
+        Op.ExitLimit => {
+            let bound: ?i32 = i32.checked(op.bound)
+            if bound != null {
+                w.e->alu_imm(abi::X86Alu.Compare, x86_reg(src[0]), bound, abi::X86Width.Qword)
+            } else {
+                w.e->imm(x86_reg(X86_RCX), op.bound)
+                w.e->alu(
+                    abi::X86Alu.Compare,
+                    x86_reg(X86_RAX),
+                    x86_reg(X86_RCX),
+                    abi::X86Width.Qword,
+                )
+            }
+            w->jump(op.failure, abi::X86Condition.Above)
+        }
+        Op.Parameter, Op.CallPart => {}
+        Op.Imm, Op.Address => w->materialize(op, dst, m.dst_lane(i))
+        Op.Lifetime => {
+            let k = usize(op.slot.index)
+            let shape: SlotShape = w.frame.shapes[k]
+            if !shape.bounded {
+                w.e->lea(x86_reg(X86_RDI), x86_reg(X86_R15), w.slot_offsets[k])
+                w.e->imm(x86_reg(X86_RSI), align_up(u64(at_least_one(shape.size)), 8))
+                w.e->imm(x86_reg(X86_RDX), u64(op.live))
+                w->call_runtime(mut out, "kova_asan_lifetime")
+            }
+        }
+        Op.SanitizerAccess => {
+            let size: ?u8 = op.size
+            if size != null {
+                w.e->imm(x86_reg(X86_RSI), u64(size))
+            }
+            let hook: String
+            if m.sanitize == core::Sanitizer.Address && op.write {
+                hook = "kova_asan_write"
+            } else if m.sanitize == core::Sanitizer.Address {
+                hook = "kova_asan_read"
+            } else if op.write {
+                hook = "kova_tsan_write"
+            } else {
+                hook = "kova_tsan_read"
+            }
+            w->call_runtime(mut out, hook)
+        }
+        Op.Lea => {
+            w.e->lea_address(
+                x86_reg(dst),
+                abi::X86Address{
+                    base: x86_reg(src[0]),
+                    index: x86_reg(src[1]),
+                    shift: op.shift,
+                    displacement: 0,
+                },
+            )
+        }
+        Op.LeaDisp => {
+            if op.disp == 0 {
+                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            } else {
+                w.e->lea(x86_reg(dst), x86_reg(src[0]), op.disp)
+            }
+        }
+        Op.AluShifted => panic("shifted operands are arm64's")
+        Op.Load => {
+            let mem: Memory = op.mem
+            let address: abi::X86Address = w.operand_address(mem, mem.address_regs(src))
+            if is_xmm(dst) {
+                w.e->float_address(true, lane_float_width(mem.ty), xmm_of(dst), address)
+            } else {
+                w.e->lane_address(true, x86_reg(dst), address, mem.mem_width(), signed_lane(mem.ty))
+            }
+        }
+        Op.Store => {
+            let mem: Memory = op.mem
+            let regs: []u8 = mem.address_regs(src)
+            let address: abi::X86Address = w.operand_address(mem, regs)
+            if regs.len() == src.len() {
+                // A constant the instruction writes.
+                w.e->store_imm(address, mem.mem_width(), mem.imm)
+            } else if is_xmm(src[0]) {
+                w.e->float_address(false, lane_float_width(mem.ty), xmm_of(src[0]), address)
+            } else {
+                w.e->lane_address(
+                    false,
+                    x86_reg(src[0]),
+                    address,
+                    mem.mem_width(),
+                    signed_lane(mem.ty),
+                )
+            }
+        }
+        // A bitcast between banks moves the bits across.
+        Op.Canonical => {
+            if is_xmm(dst) && is_xmm(src[0]) {
+                w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
+            } else if is_xmm(dst) {
+                w.e->float_move(
+                    lane_float_width(op.lane),
+                    xmm_of(dst),
+                    x86_reg(src[0]),
+                    abi::XmmDirection.IntoXmm,
+                )
+            } else if is_xmm(src[0]) {
+                let from: Lane = m.types[usize(m.uses(i)[0].value.index)]
+                w.e->float_move(
+                    lane_float_width(from),
+                    xmm_of(src[0]),
+                    x86_reg(dst),
+                    abi::XmmDirection.OutOfXmm,
+                )
+            } else {
+                w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            }
+        }
+        Op.Alu => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            w.e->alu(op.kind.x86_alu(), x86_reg(dst), x86_reg(src[1]), m.lane_bits(i))
+        }
+        Op.AluMem => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            let mem: Memory = m.memories[usize(op.mem)]
+            w.e->alu_from_memory(
+                op.kind.x86_alu(),
+                x86_reg(dst),
+                w.operand_address(mem, src[1..]),
+                mem.mem_width(),
+            )
+        }
+        Op.AluRmw => {
+            let mem: Memory = m.memories[usize(op.mem)]
+            let imm: ?i32 = op.imm
+            if imm != null {
+                w.e->alu_memory_imm(
+                    op.kind.x86_alu(),
+                    w.operand_address(mem, src),
+                    mem.mem_width(),
+                    imm,
+                )
+            } else {
+                w.e->alu_to_memory(
+                    op.kind.x86_alu(),
+                    x86_reg(src[0]),
+                    w.operand_address(mem, src[1..]),
+                    mem.mem_width(),
+                )
+            }
+        }
+        Op.AluImm => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            // x86-64's rules give only a sign-extended imm32.
+            w.e->alu_imm(op.kind.x86_alu(), x86_reg(dst), i32(op.value), m.lane_bits(i))
+        }
+        Op.Mul => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            w.e->mul(x86_reg(dst), x86_reg(src[1]), m.lane_bits(i))
+        }
+        // A power of two in the register it multiplies is a shift: a cycle,
+        // not three.
+        Op.MulImm => {
+            if dst == src[0] && op.value > 0 && is_pow2(u64(op.value)) {
+                w.e->shift(
+                    abi::X86Shift.Left,
+                    x86_reg(dst),
+                    abi::X86Width.Qword,
+                    low_bit(u64(op.value)),
+                )
+            } else {
+                w.e->mul_imm(x86_reg(dst), x86_reg(src[0]), op.value)
+            }
+        }
+        Op.FloatConst => {
+            if op.bits == 0 {
+                w.e->float_xor(xmm_of(dst), xmm_of(dst))
+            } else {
+                w->float_literal(lane_float_width(m.dst_lane(i)), op.bits, xmm_of(dst), true)
+            }
+        }
+        Op.FloatSqrt => {
+            w.e->float_alu(op.width.float_of(), abi::X86FloatAlu.Sqrt, xmm_of(dst), xmm_of(src[0]))
+        }
+        Op.ByteSwap => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            w.e->byte_swap(x86_reg(dst), op.bits == 64)
+            if op.bits == 16 {
+                w.e->shift(abi::X86Shift.Right, x86_reg(dst), abi::X86Width.Qword, 16)
+            }
+        }
+        Op.FloatAlu => {
+            w.e->float_copy(xmm_of(dst), xmm_of(src[0]))
+            let other: u8
+            if src.len() != 1 {
+                other = src[1]
+            } else {
+                other = dst
+            }
+            w.e->float_alu(op.width.float_of(), op.kind.x86_float_op(), xmm_of(dst), xmm_of(other))
+        }
+        Op.FloatCompare => w->float_compare(m, op.cmp, src)
+        Op.FloatConvert => w.e->float_convert(op.from.float_of(), xmm_of(dst), xmm_of(src[0]))
+        Op.IntToFloat => w->int_to_float(op.width.float_of(), op.wide, xmm_of(dst))
+        Op.FloatToInt => w->float_to_int(op.width.float_of(), op.wide)
+        Op.Compare => {
+            if !op.cmp.again {
+                w->compare(m, op.cmp, src)
+            }
+            if i.dst != null {
+                w.e->set(op.cmp.cond.x86_cond(), x86_reg(dst))
+            }
+        }
+        Op.SetSite => {
+            let at: u32 = w->location(p, dst, op.site)
+            w.s.calls->note(p.site(op.site), at)
+        }
+        Op.NoteSite => {
+            let at: u32 = w.s->site_text(p, op.site)
+            w.s.calls->note(p.site(op.site), at)
+        }
+        Op.NoteAccess => {
+            let at: u32 = w.s->site_text(p, op.site)
+            w.s.calls->access(w.e.code.len(), at)
+        }
+        Op.Call => {
+            let name: image::Name
+            match op.code {
+                Code.Entry => {
+                    name = binding_name(mut out, b, core::BindingSpace.Private, op.code.ordinal)
+                }
+                Code.Closure => {
+                    name = binding_name(mut out, b, core::BindingSpace.Closures, op.code.ordinal)
+                }
+                Code.Outline => {
+                    name = binding_name(mut out, b, core::BindingSpace.Outlines, op.code.ordinal)
+                }
+            }
+            w->call_name(name, false)
+        }
+        Op.DataAddr => w->text(dst, p.data(op.bytes))
+        // A constant's storage is the image's, laid out once whatever reads it.
+        Op.StaticAddr => w->code_address(dst, pool->name(p, op.data, mut out))
+        Op.RuntimeCall => {
+            let entry: RuntimeEntry = runtime_entry(op.callee, b.hosted)
+            if entry.c {
+                w->call_name(named(mut out, "C", entry.spelling), w.pic)
+            } else {
+                w->call_runtime(mut out, entry.spelling)
+            }
+        }
+        Op.HashSeed => w->hash_seed(mut out, dst)
+        Op.ForeignCall => {
+            let callee: image::Name = binding_name(
+                mut out,
+                b,
+                core::BindingSpace.Imports,
+                op.callee,
+            )
+            if w.pic {
+                w->call_name(callee, true)
+            } else {
+                // Shipped std C also runs in hosted images, where the DSO
+                // need not be within rel32 range and there is no system PLT.
+                w->code_address(X86_R11, callee)
+                w.e->call_register(x86_reg(X86_R11))
+                w->called()
+            }
+            let record: ?Run<abi::Part> = op.record
+            if record != null {
+                w->record(m, false, abi::Span{ start: record.start, count: record.count }, src[0])
+            }
+        }
+        Op.SymAddr => {
+            w->code_address(dst, binding_name(mut out, b, core::BindingSpace.Callbacks, op.ordinal))
+        }
+        Op.ImportAddr => {
+            w->foreign_address(
+                dst,
+                binding_name(mut out, b, core::BindingSpace.Imports, op.ordinal),
+            )
+        }
+        Op.WitnessAddr => {
+            w->code_address(dst, binding_name(mut out, b, core::BindingSpace.Witnesses, op.ordinal))
+        }
+        Op.ClosureAddr => {
+            w->code_address(dst, binding_name(mut out, b, core::BindingSpace.Closures, op.ordinal))
+        }
+        Op.EntryAddr => {
+            w->code_address(dst, binding_name(mut out, b, core::BindingSpace.Private, op.ordinal))
+        }
+        Op.OutlineAddr => {
+            w->code_address(dst, binding_name(mut out, b, core::BindingSpace.Outlines, op.ordinal))
+        }
+        Op.CallIndirect => {
+            w.e->call_register(x86_reg(X86_R11))
+            w->called()
+            let record: ?Run<abi::Part> = op.record
+            if record != null {
+                w->record(m, false, abi::Span{ start: record.start, count: record.count }, src[0])
+            }
+        }
+        // No zero register: both arms are operands.
+        Op.ScalarSelect => {
+            let cond: ?Cond = op.select.cond
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            if cond == null {
+                w.e->alu(abi::X86Alu.Test, x86_reg(src[2]), x86_reg(src[2]), abi::X86Width.Qword)
+                w.e->cmov(abi::X86Condition.NotEqual, x86_reg(dst), x86_reg(src[1]))
+            } else {
+                w.e->cmov(cond.x86_cond(), x86_reg(dst), x86_reg(src[1]))
+            }
+        }
+        Op.Jump => {
+            if m.blocks[usize(op.to.index)] != next {
+                w->jump(op.to, null)
+            }
+        }
+        Op.Branch => {
+            let cmp: ?BranchCompare = op.cmp
+            var flags = Condition{ cond: abi::X86Condition.NotEqual, unordered: null }
+            if cmp != null {
+                match cmp {
+                    BranchCompare.Int => {
+                        w->compare(m, cmp.cmp, src)
+                        flags = Condition{ cond: cmp.cmp.cond.x86_cond(), unordered: null }
+                    }
+                    BranchCompare.Float => flags = w->float_flags(m, cmp.cmp, src)
+                }
+            } else {
+                w.e->alu(abi::X86Alu.Test, x86_reg(src[0]), x86_reg(src[0]), abi::X86Width.Qword)
+            }
+            let inverted: bool = m.blocks[usize(op.yes.index)] == next
+            if inverted {
+                w->jump_on(op.no, flags, true)
+            } else {
+                w->jump_on(op.yes, flags, false)
+                if m.blocks[usize(op.no.index)] != next {
+                    w->jump(op.no, null)
+                }
+            }
+        }
+        Op.Switch => w->dispatch(m, m.switches[usize(op.id)], src, next)
+        Op.ExitBounds => {
+            let k: ?u32 = op.mem
+            if k != null {
+                let mem: Memory = m.memories[usize(k)]
+                w.e->alu_from_memory(
+                    abi::X86Alu.Compare,
+                    x86_reg(src[0]),
+                    w.operand_address(mem, src[1..]),
+                    mem.mem_width(),
+                )
+            } else {
+                w.e->alu(abi::X86Alu.Compare, x86_reg(src[0]), x86_reg(src[1]), abi::X86Width.Qword)
+            }
+            w->jump(op.failure, abi::X86Condition.AboveEqual)
+        }
+        Op.ExitByteOrder => {
+            w.e->alu_imm(abi::X86Alu.Compare, x86_reg(src[0]), i32(op.width), abi::X86Width.Qword)
+            w->jump(op.failure, abi::X86Condition.NotEqual)
+        }
+        Op.ExitSlice => {
+            var next_use: usize = 1
+            if op.end {
+                w.e->alu(
+                    abi::X86Alu.Compare,
+                    x86_reg(src[next_use]),
+                    x86_reg(src[0]),
+                    abi::X86Width.Qword,
+                )
+                if op.inclusive {
+                    w->jump(op.failure, abi::X86Condition.AboveEqual)
+                } else {
+                    w->jump(op.failure, abi::X86Condition.Above)
+                }
+                next_use += 1
+            }
+            if op.start {
+                w.e->alu(
+                    abi::X86Alu.Compare,
+                    x86_reg(src[next_use]),
+                    x86_reg(src[next_use + 1]),
+                    abi::X86Width.Qword,
+                )
+                w->jump(op.failure, abi::X86Condition.Above)
+            }
+        }
+        Op.ExitAlu => {
+            w.e->mov(x86_reg(dst), x86_reg(src[0]))
+            let int: IntLane = op.int
+            if op.kind == core::Arithmetic.Mul {
+                w.e->mul(x86_reg(dst), x86_reg(src[1]), width_of(u32(int.bits)))
+            } else {
+                let alu: abi::X86Alu
+                if op.kind == core::Arithmetic.Add {
+                    alu = abi::X86Alu.Add
+                } else {
+                    alu = abi::X86Alu.Sub
+                }
+                let imm: ?i32 = op.imm
+                if imm != null {
+                    w.e->alu_imm(alu, x86_reg(dst), imm, width_of(u32(int.bits)))
+                } else {
+                    w.e->alu(alu, x86_reg(dst), x86_reg(src[1]), width_of(u32(int.bits)))
+                }
+            }
+            if int.signed {
+                w->jump(op.failure, abi::X86Condition.Overflow)
+            } else {
+                w->jump(op.failure, abi::X86Condition.Below)
+            }
+            // A 32-bit ALU write already zero-extends to 64 bits.
+            if int.bits != 32 || int.signed {
+                w.e->canonical(x86_reg(dst), width_of(u32(int.bits)), int.signed)
+            }
+        }
+        Op.ExitOverflow => w->overflow(op.kind, op.int, op.failure)
+        Op.Panic => {
+            if frameless {
+                w.e.write_mask = abi::X86_UNRESTRICTED
+                w->enter(0)
+            }
+            let row: core::PanicRow = p.panic_payload(op.payload)
+            let site: core::Site = p.site(row.site)
+            let reason: core::PanicReason = row.reason
+            match reason {
+                core::PanicReason.Message => {
+                    w->text(X86_RDI, p.data(reason.text))
+                    if !site.inherited {
+                        w->location(p, X86_RSI, row.site)
+                    }
+                    w->call_runtime(mut out, "kova_panic")
+                }
+                core::PanicReason.InlineMessage => {
+                    w->text(X86_RDI, p.data(reason.text))
+                    w->location(p, X86_RSI, row.site)
+                    w->text(X86_RDX, p.data(reason.name))
+                    // The suspended caller's line is that of the inlined call.
+                    w.s.calls.next = w->location(p, X86_RCX, reason.caller)
+                    w->call_runtime(mut out, "kova_inline_panic")
+                }
+                core::PanicReason.Dynamic => {
+                    if !site.inherited {
+                        w->location(p, X86_RSI, row.site)
+                    }
+                    w->call_runtime(mut out, "kova_panic")
+                }
+                core::PanicReason.Index => {
+                    if !site.inherited {
+                        w->location(p, X86_RDX, row.site)
+                    }
+                    w->call_runtime(mut out, "kova_index_fail")
+                }
+                core::PanicReason.ByteOrder => {
+                    w.e->imm(x86_reg(X86_RDI), u64(reason.width))
+                    if !site.inherited {
+                        w->location(p, X86_RDX, row.site)
+                    }
+                    w->call_runtime(mut out, "kova_endian_length")
+                }
+                core::PanicReason.Slice => {
+                    let s: core::SliceCheck = reason.bounds
+                    if s.start == null {
+                        w.e->imm(x86_reg(X86_RSI), 0)
+                    }
+                    if s.end == null {
+                        w.e->imm(x86_reg(X86_RDX), 0)
+                    }
+                    var flags: u64 = 0
+                    if s.start != null {
+                        flags |= 1
+                    }
+                    if s.end != null {
+                        flags |= 2
+                    }
+                    if s.inclusive {
+                        flags |= 4
+                    }
+                    w.e->imm(x86_reg(X86_RCX), flags)
+                    if !site.inherited {
+                        w->location(p, X86_R8, row.site)
+                    }
+                    w->call_runtime(mut out, "kova_native_slice_fail")
+                }
+            }
+            w.e->trap()
+        }
+        Op.Ret => {
+            w.e.write_mask = abi::X86_UNRESTRICTED
+            let result: u8
+            if src.len() != 0 {
+                result = src[0]
+            } else {
+                result = X86_RAX
+            }
+            if protected {
+                w->frame_word(false, result, -48)
+                w.e->mov(x86_reg(X86_RDI), x86_reg(X86_R15))
+                w->call_runtime(mut out, "kova_asan_frame_leave")
+                w->frame_word(true, result, -48)
+                w.e->frame(true, x86_reg(X86_R15), -40)
+            }
+            if m.sanitize == core::Sanitizer.Thread {
+                w->thread_hook(mut out, "kova_tsan_exit", false)
+            }
+            let record: ?Run<abi::Part> = op.record
+            if record != null {
+                w->record(m, true, abi::Span{ start: record.start, count: record.count }, result)
+            }
+            for k in 0..<w.saves.len() {
+                let save: SavedReg = w.saves[k]
+                w.e->frame(true, x86_reg(save.reg), save.offset)
+            }
+            if frameless {
+                w.e->bytes([0xc3])
+            } else if caller_frame != null {
+                w.e->frame(true, x86_reg(X86_RSP), caller_frame)
+                w.e->bytes([0x5d, 0xc3])
+            } else {
+                w.e->bytes([0xc9, 0xc3])
+            }
+        }
+    }
+}
+
+fn (x: Allocator).inner_loops() []LoopAlign in x {
+    if x.outcome != Outcome.Full {
+        return x.live.cfg.loops[0..<0]
+    }
+    return x.live.cfg.loops
+}
+
+/// How many of `rels`, in code order, end at or before `off`.
+fn ends_before(rels: []Rel, off: usize) usize {
+    var lo: usize = 0
+    var hi: usize = rels.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if rels[mid].end <= off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+/// The jump of `rels`, in code order, that starts at `off`, if one does.
+fn starts_at(rels: []Rel, off: usize) ?usize {
+    var lo: usize = 0
+    var hi: usize = rels.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if rels[mid].start < off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < rels.len() && rels[lo].start == off {
+        return lo
+    }
+    return null
+}
+
+/// How many of `tops`, in code order, are before `off`.
+fn tops_before(tops: []usize, off: usize) usize {
+    var lo: usize = 0
+    var hi: usize = tops.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if tops[mid] < off {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+/// An offset in code order moved by the bytes the jumps before it saved:
+/// a cursor over the jumps, restarted when an offset goes back.
+fn moved_by(rels: []Rel, cut: []usize, k: mut usize, off: usize) usize {
+    if k != 0 && rels[k - 1].end > off {
+        k.* = 0
+    }
+    for k < rels.len() && rels[k].end <= off {
+        k.* += 1
+    }
+    return off - cut[k]
+}
+
+/// Writes in two bytes each jump whose target a signed 8-bit displacement
+/// reaches, as assemblers relax branches. Every jump starts short; one out
+/// of reach grows, and the layout is measured again until none grows, so
+/// the loop ends. Loop padding comes later (`pad_loops`) and only moves
+/// targets apart: a jump counts the most padding each loop top between it
+/// and its target may take, so it stays in reach. A jump to its own end
+/// goes, as blocks that write no code put it there, and a branch's
+/// `jcc L; jmp M; L:` is `j!cc M`. Moves every code offset taken so far.
+fn (w: mut Emitter)->shorten(m: Func, loops: []LoopAlign) {
+    let n: usize = w.jumps.len()
+    if n == 0 {
+        return
+    }
+    w.rels->clear()
+    for k in 0..<n {
+        let j: Jump = w.jumps[k]
+        let long: usize
+        if w.e.code[j.at - 1] == 0xe9 {
+            long = 5
+        } else {
+            long = 6
+        }
+        let target: usize = w.jump_target(m, j)
+        w.rels->push(Rel{ start: j.at + 4 - long, end: j.at + 4, target: target, long: long })
+        w.jumps[k].form = JUMP_SHORT
+    }
+    // A jump to a jump goes where that one goes, through at most a few.
+    for k in 0..<n {
+        var hops: usize = 0
+        for hops < 4 {
+            let found: ?usize = starts_at(w.rels, w.rels[k].target)
+            if found == null {
+                break
+            }
+            let o: Rel = w.rels[found]
+            if w.e.code[o.start] != 0xe9 || o.target == o.start {
+                break
+            }
+            w.rels[k].target = o.target
+            w.jumps[k].block = w.jumps[found].block
+            w.jumps[k].target = w.jumps[found].target
+            hops += 1
+        }
+    }
+    // A jump something else reaches stays: one a table dispatches to (the
+    // table doesn't follow it), or one a jump still targets.
+    fit(mut w.reached, n, false)
+    paint(mut w.reached[0..<n], false)
+    for t in w.s.tables {
+        for target in m.switch_table[usize(t.targets.start)..<t.targets.end()] {
+            let at: usize = w.addresses[usize(m.blocks[usize(target.index)])]
+            let found: ?usize = starts_at(w.rels, at)
+            if found != null {
+                w.reached[found] = true
+            }
+        }
+    }
+    for k in 0..<n {
+        let found: ?usize = starts_at(w.rels, w.rels[k].target)
+        if found != null {
+            w.reached[found] = true
+        }
+    }
+    for k in 0..<n {
+        let r: Rel = w.rels[k]
+        if r.target == r.end {
+            w.jumps[k].form = JUMP_GONE
+        } else if (
+            k != 0
+            && r.long == 5
+            && !w.reached[k]
+            && w.jumps[k - 1].form != JUMP_GONE
+            && w.rels[k - 1].long == 6
+            && w.rels[k - 1].end == r.start
+            && w.rels[k - 1].target == r.end
+        ) {
+            let opcode: usize = w.rels[k - 1].start + 1
+            w.e.code[opcode] ^= 1
+            w.rels[k - 1].target = r.target
+            w.jumps[k - 1].block = w.jumps[k].block
+            w.jumps[k - 1].target = w.jumps[k].target
+            w.jumps[k].form = JUMP_GONE
+        }
+    }
+    // The most padding a loop top may take, summed in code order.
+    w.tops->clear()
+    w.most->clear()
+    w.most->push(0)
+    for l in loops {
+        w.tops->push(w.addresses[usize(l.first)])
+        let pad: usize
+        if l.run_end != NONE {
+            pad = usize(FETCH_LINE) - 1
+        } else if l.skip == Skip.Short {
+            pad = MAX_LARGER_LOOP_PADDING
+        } else if l.skip == Skip.Full {
+            pad = usize(CODE_ALIGNMENT) - 1
+        } else {
+            pad = 0
+        }
+        w.most->push(w.most[w.most.len() - 1] + pad)
+    }
+    // Fixed by the layout before: how many jumps end at or before each
+    // target, and the most padding between each jump and its target.
+    fit(mut w.ends_before, n, 0)
+    fit(mut w.padding, n, 0)
+    for k in 0..<n {
+        let r: Rel = w.rels[k]
+        w.ends_before[k] = ends_before(w.rels, r.target)
+        var lo: usize = r.start
+        var hi: usize = r.target
+        if hi < lo {
+            lo = r.target
+            hi = r.start
+        }
+        // Padding at the nearer end moves the jump and its target alike.
+        w.padding[k] = w.most[tops_before(w.tops, hi + 1)] - w.most[tops_before(w.tops, lo + 1)]
+    }
+    // Bytes saved by the short jumps ending at or before each jump's end.
+    fit(mut w.saved, n + 1, 0)
+    for {
+        w.saved[0] = 0
+        for k in 0..<n {
+            let cut: usize
+            if w.jumps[k].form == JUMP_SHORT {
+                cut = w.rels[k].long - 2
+            } else if w.jumps[k].form == JUMP_GONE {
+                cut = w.rels[k].long
+            } else {
+                cut = 0
+            }
+            w.saved[k + 1] = w.saved[k] + cut
+        }
+        var grew = false
+        for k in 0..<n {
+            if w.jumps[k].form != JUMP_SHORT {
+                continue
+            }
+            let r: Rel = w.rels[k]
+            // The jumps before this one end at or before its start.
+            let start: usize = r.start - w.saved[k]
+            let target: usize = r.target - w.saved[w.ends_before[k]]
+            let delta: i64 = i64(target) - i64(start + 2)
+            var far: i64 = delta - i64(w.padding[k])
+            if delta >= 0 {
+                far = delta + i64(w.padding[k])
+            }
+            if far < -128 || far > 127 {
+                w.jumps[k].form = JUMP_LONG
+                grew = true
+            }
+        }
+        if !grew {
+            break
+        }
+    }
+    if w.saved[n] == 0 {
+        return
+    }
+    // In place: every byte moves down, never past one not yet moved.
+    var to: usize = 0
+    var from: usize = 0
+    for k in 0..<n {
+        let r: Rel = w.rels[k]
+        if w.jumps[k].form == JUMP_LONG {
+            w.jumps[k].at -= w.saved[ends_before(w.rels, w.jumps[k].at)]
+            continue
+        }
+        for at in from..<r.start {
+            w.e.code[to + at - from] = w.e.code[at]
+        }
+        to += r.start - from
+        from = r.end
+        if w.jumps[k].form == JUMP_GONE {
+            continue
+        }
+        if r.long == 5 {
+            w.e.code[to] = 0xeb
+        } else {
+            w.e.code[to] = 0x70 | (w.e.code[r.start + 1] & 0x0f)
+        }
+        w.jumps[k].at = to + 1
+        to += 2
+    }
+    let len: usize = w.e.code.len()
+    for at in from..<len {
+        w.e.code[to + at - from] = w.e.code[at]
+    }
+    w.e.code->keep_first(to + len - from)
+    // Offsets in code order move by a cursor over the jumps; the rest by a
+    // search.
+    for k in 0..<n {
+        if w.jumps[k].block == NONE {
+            let off: usize = w.jumps[k].target
+            w.jumps[k].target = off - w.saved[ends_before(w.rels, off)]
+        }
+    }
+    var cursor: usize = 0
+    for k in 0..<m.insts.len() {
+        w.addresses[k] = moved_by(w.rels, w.saved, mut cursor, w.addresses[k])
+    }
+    cursor = 0
+    for k in 0..<w.s.tables.len() {
+        w.s.tables[k].anchor = moved_by(w.rels, w.saved, mut cursor, w.s.tables[k].anchor)
+    }
+    cursor = 0
+    for k in 0..<w.s.fixups.len() {
+        if w.s.fixups[k].section == 0 {
+            w.s.fixups[k].offset = u64(
+                moved_by(w.rels, w.saved, mut cursor, usize(w.s.fixups[k].offset))
+            )
+        }
+    }
+    cursor = 0
+    for k in 0..<w.s.calls.list.len() {
+        w.s.calls.list[k].offset = u32(
+            moved_by(w.rels, w.saved, mut cursor, usize(w.s.calls.list[k].offset))
+        )
+    }
+    cursor = 0
+    for k in 0..<w.s.calls.accesses.len() {
+        let off = usize(w.s.calls.accesses[k].offset)
+        w.s.calls.accesses[k].offset = u32(moved_by(w.rels, w.saved, mut cursor, off))
+    }
+}
+
+/// An offset at a loop top is past the padding when it starts something
+/// there, before it when it ends something there.
+fn padded(pads: []Pad, off: usize, starts: bool) usize {
+    var by: usize = 0
+    for pad in pads {
+        if pad.at > off || (pad.at == off && !starts) {
+            break
+        }
+        by += pad.bytes
+    }
+    return off + by
+}
+
+/// Pads the loops' tops once the body is encoded, so that each straight
+/// run's length is known: a top is aligned to 16 bytes within its skip,
+/// and a run that fits a fetch line but would cross one starts the next.
+/// Moves every code offset taken so far past the padding before it, and
+/// returns the body's alignment: a fetch line if it holds such a run, so
+/// that the lines it counts are the machine's.
+fn (w: mut Emitter)->pad_loops(loops: []LoopAlign) u64 {
+    let line = usize(FETCH_LINE)
+    w.pads->clear()
+    var fits = false
+    var shift: usize = 0
+    for l in loops {
+        let at: usize = w.addresses[usize(l.first)]
+        let top: usize = at + shift
+        var pad: usize = 0
+        if l.skip != Skip.None {
+            let skip: usize = usize(align_up(u64(top), CODE_ALIGNMENT)) - top
+            if l.skip == Skip.Full || skip <= MAX_LARGER_LOOP_PADDING {
+                pad = skip
+            }
+        }
+        if l.run_end != NONE {
+            var end: usize = w.e.code.len()
+            if usize(l.run_end) < w.addresses.len() {
+                end = w.addresses[usize(l.run_end)]
+            }
+            if end - at <= line {
+                fits = true
+                if (top + pad) % line + (end - at) > line {
+                    pad = usize(align_up(u64(top), FETCH_LINE)) - top
+                }
+            }
+        }
+        if pad == 0 {
+            continue
+        }
+        w.pads->push(Pad{ first: l.first, at: at, bytes: pad })
+        shift += pad
+    }
+    if shift == 0 {
+        if fits {
+            return FETCH_LINE
+        }
+        return CODE_ALIGNMENT
+    }
+    var from: usize = w.e.code.len()
+    for _ in 0..<shift {
+        w.e.code->push(0)
+    }
+    var to: usize = w.e.code.len()
+    var k: usize = w.pads.len()
+    for k != 0 {
+        k -= 1
+        let pad: Pad = w.pads[k]
+        let tail: usize = from - pad.at
+        var b: usize = tail
+        for b != 0 {
+            b -= 1
+            w.e.code[to - tail + b] = w.e.code[pad.at + b]
+        }
+        to -= tail
+        abi::x86_nops(mut w.e.code[(to - pad.bytes)..<to])
+        to -= pad.bytes
+        from = pad.at
+    }
+    // An instruction at a top moves past its padding; one that encodes
+    // nothing before it stays.
+    var next: usize = 0
+    shift = 0
+    for i in 0..<w.addresses.len() {
+        for next < w.pads.len() && usize(w.pads[next].first) <= i {
+            shift += w.pads[next].bytes
+            next += 1
+        }
+        w.addresses[i] += shift
+    }
+    for j in 0..<w.jumps.len() {
+        w.jumps[j].at = padded(w.pads, w.jumps[j].at, true)
+        if w.jumps[j].block == NONE {
+            w.jumps[j].target = padded(w.pads, w.jumps[j].target, true)
+        }
+    }
+    for t in 0..<w.s.tables.len() {
+        w.s.tables[t].anchor = padded(w.pads, w.s.tables[t].anchor, true)
+    }
+    for f in 0..<w.s.fixups.len() {
+        if w.s.fixups[f].section == 0 {
+            w.s.fixups[f].offset = u64(padded(w.pads, usize(w.s.fixups[f].offset), true))
+        }
+    }
+    for c in 0..<w.s.calls.list.len() {
+        w.s.calls.list[c].offset = u32(padded(w.pads, usize(w.s.calls.list[c].offset), false))
+    }
+    for c in 0..<w.s.calls.accesses.len() {
+        w.s.calls.accesses[c].offset = u32(
+            padded(w.pads, usize(w.s.calls.accesses[c].offset), true)
+        )
+    }
+    if fits {
+        return FETCH_LINE
+    }
+    return CODE_ALIGNMENT
+}

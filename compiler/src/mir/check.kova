@@ -1,0 +1,448 @@
+//! The allocation checker: replays a body's allocation plan over its
+//! control flow and refuses a plan whose registers don't hold what each
+//! instruction reads. Register states flow along every edge (exits
+//! included) to a fixed point; a jump renames each argument to its
+//! parameter. A spill slot holds only its own value: a reload is checked
+//! against the slot's one write. Development checks run it on every body.
+
+import std
+import kova_selfhost::abi
+import kova_selfhost::core
+
+pub enum AllocationFault implements std::Error, std::Equality {
+    UnwrittenSpill,
+    InvalidSpill,
+    WrongArgument,
+    WrongOperand,
+    WrongResult,
+    MissingCompareFlags,
+}
+
+pub fn (f: AllocationFault).name() String {
+    match f {
+        AllocationFault.UnwrittenSpill => return "UnwrittenSpill"
+        AllocationFault.InvalidSpill => return "InvalidSpill"
+        AllocationFault.WrongArgument => return "WrongArgument"
+        AllocationFault.WrongOperand => return "WrongOperand"
+        AllocationFault.WrongResult => return "WrongResult"
+        AllocationFault.MissingCompareFlags => return "MissingCompareFlags"
+    }
+}
+
+/// What a register holds between a call and the definition of a later
+/// lane of its result.
+const CALL_LANE: u32 = u32.MAX - 1
+
+/// A spill slot's one write: at instruction `inst`, its after-edit `edit`;
+/// `entry`: a parameter's slot, written by each jump to its block.
+struct SpillWrite {
+    inst: u32,
+    edit: u32,
+    entry: bool,
+}
+
+const NO_WRITE: SpillWrite = SpillWrite{ inst: NONE, edit: 0, entry: false }
+
+/// Registers' values; `NONE` for unknown.
+struct Regs {
+    of: [64]u32,
+}
+
+fn unknown_regs() Regs {
+    return Regs{ of: [64]u32.filled(NONE) }
+}
+
+/// The checker's flow: each block's merged entry state and a work queue.
+struct RegFlow {
+    states: List<?Regs>,
+    queued: List<bool>,
+    queue: List<u32>,
+}
+
+fn (f: mut RegFlow)->into(k: u32, regs: Regs) {
+    let at = usize(k)
+    var changed = false
+    let old: ?Regs = f.states[at]
+    if old != null {
+        var merged: Regs = old
+        for r in 0..<64 {
+            if merged.of[r] != NONE && merged.of[r] != regs.of[r] {
+                merged.of[r] = NONE
+                changed = true
+            }
+        }
+        f.states[at] = merged
+    } else {
+        f.states[at] = regs
+        changed = true
+    }
+    if changed && !f.queued[at] {
+        f.queued[at] = true
+        f.queue->push(k)
+    }
+}
+
+fn (m: Func).param_run(i: Inst) Span {
+    match i.op {
+        Op.Jump => {
+            let run: core::Run<ValueId> = m.params[usize(i.op.to.index)]
+            return Span{ start: run.start, size: run.count }
+        }
+        _ => return NO_SPAN
+    }
+}
+
+/// Whether the plan of the body `x` allocated last keeps every value where
+/// `m`'s instructions read it.
+pub fn (x: Allocator).check(m: Func) !AllocationFault {
+    let s: Scan = x.scan
+    let slots: []u32 = s.slots
+    var written = List<SpillWrite>.filled(slots.len(), NO_WRITE)
+    var param_block = List<u32>.filled(m.types.len(), NONE)
+    for b in 0..<m.params.len() {
+        let run: core::Run<ValueId> = m.params[b]
+        for v in usize(run.start)..<run.end() {
+            param_block[v] = u32(b)
+        }
+    }
+    for j in 0..<slots.len() {
+        let v = usize(slots[j])
+        if v < param_block.len() && param_block[v] != NONE {
+            let first: u32 = m.blocks[usize(param_block[v])]
+            if first == NO_START {
+                return AllocationFault.InvalidSpill
+            }
+            written[j] = SpillWrite{ inst: first, edit: 0, entry: true }
+        }
+    }
+    // MIR block layout is not execution order. Index writes at the owning
+    // definition, then check local edit order and replay the writes.
+    let env: abi::RegEnv = m.env()
+    var flags_block: u32 = NONE
+    for at in 0..<m.insts.len() {
+        let i: Inst = m.insts[at]
+        let q: Point = s.points[at]
+        // Only the compare, arm and select chain carries flags between
+        // instructions. Its producer is emitted in this block; only
+        // deferred materializations and allocation edits, both preserving
+        // flags, come between it and the readers.
+        let emitted: bool = i.dst == null || q.def != NO_PREG
+        let op: Op = i.op
+        match op {
+            Op.Compare => {
+                if !op.cmp.again {
+                    flags_block = NONE
+                    if emitted {
+                        flags_block = i.block.index
+                    }
+                } else if emitted && flags_block != i.block.index {
+                    return AllocationFault.MissingCompareFlags
+                }
+            }
+            Op.ScalarSelect => {
+                if emitted && op.select.cond != null && flags_block != i.block.index {
+                    return AllocationFault.MissingCompareFlags
+                }
+                flags_block = NONE
+            }
+            Op.Imm, Op.FloatConst, Op.Address, Op.Lea, Op.LeaDisp => {}
+            Op.ShiftImm => {
+                if !env.deferred_alu_preserves_flags {
+                    flags_block = NONE
+                }
+            }
+            Op.AluImm => {
+                if op.kind != Alu.BitXor || !env.deferred_alu_preserves_flags {
+                    flags_block = NONE
+                }
+            }
+            _ => flags_block = NONE
+        }
+        for j in usize(q.after.start)..<usize(q.after.end()) {
+            let e: Edit = s.edits[j]
+            if e.kind != EditKind.Spill {
+                continue
+            }
+            let slot = usize(e.data)
+            let d: ?Operand = i.dst
+            if (
+                d == null
+                || q.def == NO_PREG
+                || slot >= written.len()
+                || written[slot].inst != NONE
+                || slots[slot] != d.value.index
+            ) {
+                return AllocationFault.InvalidSpill
+            }
+            written[slot] = SpillWrite{ inst: u32(at), edit: u32(j), entry: false }
+        }
+    }
+    var c = Cfg.new()
+    c->build(x.input, x.body)
+    let n: usize = c.ids.len()
+    var flow = RegFlow{
+        states: List<?Regs>.filled(n, null),
+        queued: List<bool>.filled(n, false),
+        queue: List<u32>.new(),
+    }
+    if n != 0 {
+        flow.states[0] = unknown_regs()
+        flow.queued[0] = true
+        flow.queue->push(0)
+    }
+    // The slots saved so far in the block being replayed.
+    var saved = List<u32>.new()
+    var head: usize = 0
+    for head < flow.queue.len() {
+        let k = usize(flow.queue[head])
+        head += 1
+        flow.queued[k] = false
+        let entry: ?Regs = flow.states[k]
+        var regs: Regs = entry ?? unknown_regs()
+        saved->clear()
+        for at in usize(c.first[k])..<usize(c.end[k]) {
+            let i: Inst = m.insts[at]
+            let q: Point = s.points[at]
+            var passed: u32 = 0
+            if i.dst != null && q.def == NO_PREG {
+                try x.check_edits(m, mut regs, written, mut saved, at, q.after, true, mut passed)
+                continue
+            }
+            try x.check_edits(m, mut regs, written, mut saved, at, q.before, false, mut passed)
+            let inputs: []u8 = s.uses[usize(i.src.start)..<i.src.end()]
+            let params: Span = m.param_run(i)
+            let operands: []Operand = m.uses(i)
+            for j in 0..<operands.len() {
+                let u: Operand = operands[j]
+                if passes_itself(s.homes, params, u.value.index, j) {
+                    continue
+                }
+                let r: u8 = inputs[j]
+                let fixed: ?Preg = u.fixed
+                if (
+                    (fixed != null && fixed.n != r)
+                    || r == NO_PREG
+                    || regs.of[usize(r)] != u.value.index
+                ) {
+                    return AllocationFault.WrongOperand
+                }
+            }
+            var clobbers: u64 = i.clobbers
+            for clobbers != 0 {
+                regs.of[usize(low_bit(clobbers))] = NONE
+                clobbers &= clobbers - 1
+            }
+            // A call's later result lanes stay in their registers until each
+            // is defined there: no edit may write one before.
+            var part: usize = at + 1
+            for part < usize(c.end[k]) && m.insts[part].op.is_call_part() {
+                let d: ?Operand = m.insts[part].dst
+                regs.of[usize(fixed_of(d))] = CALL_LANE
+                part += 1
+            }
+            if i.op.is_call_part() && regs.of[usize(fixed_of(i.dst))] != CALL_LANE {
+                return AllocationFault.WrongResult
+            }
+            let exit: ?BlockId = i.op.exit_target()
+            if q.def != NO_PREG {
+                let r: u8 = q.def
+                let d: ?Operand = i.dst
+                if d == null {
+                    return AllocationFault.WrongResult
+                }
+                let fixed: ?Preg = d.fixed
+                if fixed != null && fixed.n != r {
+                    return AllocationFault.WrongResult
+                }
+                if m.reuses_first(i.op) && r != inputs[0] {
+                    for other in inputs[1..] {
+                        if other == r {
+                            return AllocationFault.WrongResult
+                        }
+                    }
+                }
+                regs.of[usize(r)] = NONE
+                if exit != null {
+                    flow->into(c.index[usize(exit.index)], regs)
+                }
+                regs.of[usize(r)] = d.value.index
+            } else if exit != null {
+                flow->into(c.index[usize(exit.index)], regs)
+            }
+            try x.check_edits(m, mut regs, written, mut saved, at, q.after, true, mut passed)
+            let op: Op = i.op
+            match op {
+                Op.Jump => {
+                    // Each parameter in its home holds its argument; then it
+                    // is the parameter.
+                    for p in 0..<usize(params.size) {
+                        let h: ParamHome = s.homes[usize(params.start) + p]
+                        if h.kind == HomeKind.Slot {
+                            if (
+                                (passed & (1 << u32(p))) == 0
+                                && !passes_itself(s.homes, params, operands[p].value.index, p)
+                            ) {
+                                return AllocationFault.InvalidSpill
+                            }
+                        } else if (
+                            h.kind == HomeKind.Reg
+                            && regs.of[usize(h.data)] != operands[p].value.index
+                        ) {
+                            return AllocationFault.WrongArgument
+                        }
+                    }
+                    for p in 0..<usize(params.size) {
+                        let h: ParamHome = s.homes[usize(params.start) + p]
+                        if h.kind == HomeKind.Reg {
+                            regs.of[usize(h.data)] = params.start + u32(p)
+                        }
+                    }
+                    flow->into(c.index[usize(op.to.index)], regs)
+                }
+                Op.Branch => {
+                    flow->into(c.index[usize(op.yes.index)], regs)
+                    flow->into(c.index[usize(op.no.index)], regs)
+                }
+                Op.Switch => {
+                    let sw: Switch = m.switches[usize(op.id)]
+                    for case in m.switch_cases[usize(sw.cases.start)..<sw.cases.end()] {
+                        flow->into(c.index[usize(case.to.index)], regs)
+                    }
+                    flow->into(c.index[usize(sw.default.index)], regs)
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn (op: Op).is_call_part() bool {
+    match op {
+        Op.CallPart => return true
+        _ => return false
+    }
+}
+
+fn fixed_of(d: ?Operand) u8 {
+    if d == null || d.fixed == null {
+        panic("a call's later lane is defined in its fixed register")
+    }
+    return d.fixed.n
+}
+
+fn contains(xs: []u32, x: u32) bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    return false
+}
+
+/// `passed`: the parameters of a jump whose argument edits stored them.
+/// `saved`: the slots a save earlier in the block wrote.
+fn (x: Allocator).check_edits(
+    m: Func,
+    regs: mut Regs,
+    written: []SpillWrite,
+    saved: mut List<u32>,
+    at: usize,
+    run: Span,
+    after: bool,
+    passed: mut u32,
+) !AllocationFault {
+    let s: Scan = x.scan
+    let inst: Inst = m.insts[at]
+    for j in usize(run.start)..<usize(run.end()) {
+        let e: Edit = s.edits[j]
+        let a = usize(e.a)
+        match e.kind {
+            EditKind.Move => regs.of[a] = regs.of[usize(e.data)]
+            EditKind.Swap => {
+                let other: u32 = regs.of[usize(e.data)]
+                regs.of[usize(e.data)] = regs.of[a]
+                regs.of[a] = other
+            }
+            EditKind.Remat => {
+                if usize(e.data) >= m.insts.len() {
+                    return AllocationFault.InvalidSpill
+                }
+                let source: Inst = m.insts[usize(e.data)]
+                let d: ?Operand = source.dst
+                if d == null || d.fixed != null || !source.op.rematerializable() {
+                    return AllocationFault.InvalidSpill
+                }
+                regs.of[a] = d.value.index
+            }
+            EditKind.Reload => {
+                let slot = usize(e.data)
+                if slot >= written.len() {
+                    return AllocationFault.InvalidSpill
+                }
+                // A slot holds only its own value: once saved, the rest of
+                // the block reads it.
+                if !contains(saved, e.data) {
+                    let write: SpillWrite = written[slot]
+                    if write.inst == NONE {
+                        return AllocationFault.UnwrittenSpill
+                    }
+                    let w = usize(write.inst)
+                    if (
+                        !write.entry
+                        && m.insts[w].block == inst.block
+                        && (w > at || (w == at && (!after || usize(write.edit) >= j)))
+                    ) {
+                        return AllocationFault.UnwrittenSpill
+                    }
+                }
+                regs.of[a] = s.slots[slot]
+            }
+            EditKind.Spill => {
+                let slot = usize(e.data)
+                if !after || slot >= s.slots.len() || regs.of[a] != s.slots[slot] {
+                    return AllocationFault.InvalidSpill
+                }
+            }
+            EditKind.Save => {
+                let slot = usize(e.data)
+                if after || slot >= s.slots.len() || regs.of[a] != s.slots[slot] {
+                    return AllocationFault.InvalidSpill
+                }
+                saved->push(e.data)
+            }
+            EditKind.Argument => {
+                let slot = usize(e.data)
+                if !after || slot >= s.slots.len() {
+                    return AllocationFault.InvalidSpill
+                }
+                if !inst.op.jumps() {
+                    return AllocationFault.InvalidSpill
+                }
+                let params: Span = m.param_run(inst)
+                let param: u32 = s.slots[slot]
+                if param < params.start || param >= params.end() {
+                    return AllocationFault.InvalidSpill
+                }
+                let k: u32 = param - params.start
+                let once: u32 = 1 << k
+                let h: ParamHome = s.homes[usize(param)]
+                if (
+                    (passed & once) != 0
+                    || h.kind != HomeKind.Slot
+                    || h.data != e.data
+                    || regs.of[a] != m.uses(inst)[usize(k)].value.index
+                ) {
+                    return AllocationFault.InvalidSpill
+                }
+                passed.* |= once
+            }
+        }
+    }
+}
+
+fn (op: Op).rematerializable() bool {
+    match op {
+        Op.Imm, Op.Address => return true
+        _ => return false
+    }
+}

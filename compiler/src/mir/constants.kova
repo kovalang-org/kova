@@ -1,0 +1,164 @@
+//! The image's read-only objects, one fragment each, named by every body
+//! that reads one: a constant read in many bodies, inlined or specialised
+//! into others, is laid out once. An object's name spells a digest of its
+//! contents, not the order bodies named objects in, so a body's fragment is
+//! the same bytes whatever other bodies the image holds, and independent
+//! pools (the compiler's, a std pack's) agree on names.
+
+import std::hex
+import kova_selfhost::core
+import kova_selfhost::image
+import kova_selfhost::store
+
+const CONSTANT_SCOPE: String = "core constant"
+
+/// A pointer-sized slot of an object holding a text's address.
+struct ConstantText {
+    offset: u32,
+    bytes: core::Run<u8>,
+}
+
+/// An object: its bytes and texts in the pool's own storage, and its name
+/// in the image.
+struct ConstantObject {
+    bytes: core::Run<u8>,
+    alignment: u32,
+    texts: core::Run<ConstantText>,
+    name: image::Name,
+}
+
+pub struct Constants {
+    /// The machine's fixup of an address in a pointer-sized slot.
+    pointer: u16,
+    bytes: List<u8>,
+    texts: List<ConstantText>,
+    objects: List<ConstantObject>,
+    /// Objects by their name's spelling.
+    spelled: Map<String, u32>,
+}
+
+pub fn Constants.new(pointer: u16) Constants {
+    return Constants{
+        pointer: pointer,
+        bytes: List<u8>.new(),
+        texts: List<ConstantText>.new(),
+        objects: List<ConstantObject>.new(),
+        spelled: Map<String, u32>.new(),
+    }
+}
+
+/// The existing compiler's content key: its store's framed BLAKE3 key of
+/// the build key (zero), domain and schema, then each part framed by its
+/// length, so raw data cannot pass for an offset and a text.
+fn add_framed(h: mut store::Blake3, bytes: []u8) {
+    h->update(u64.to_little_endian(u64(bytes.len())))
+    h->update(bytes)
+}
+
+fn spelling_of(p: core::Payloads, s: core::StaticRow) String {
+    var h = store::Blake3.new()
+    add_framed(mut h, "kova store/v1")
+    add_framed(mut h, [32]u8.filled(0))
+    add_framed(mut h, CONSTANT_SCOPE)
+    add_framed(mut h, "1")
+    add_framed(mut h, u32.to_little_endian(s.alignment))
+    add_framed(mut h, p.data(s.bytes))
+    for t in p.static_texts(s.texts) {
+        add_framed(mut h, u32.to_little_endian(t.offset))
+        add_framed(mut h, p.data(t.bytes))
+    }
+    let digest: [32]u8 = h.digest()
+    return hex::encode(digest)
+}
+
+/// The name of the object holding static `id`'s contents; a new object
+/// keeps a copy and makes its name in `out`.
+pub fn (c: mut Constants)->name(
+    p: core::Payloads,
+    id: StaticId,
+    out: mut image::Packet<image::Image>,
+) image::Name {
+    let s: core::StaticRow = p.static_data(id)
+    let spelling: String = spelling_of(p, s)
+    let found: ?u32 = c.spelled.get(spelling)
+    if found != null {
+        return c.objects[usize(found)].name
+    }
+    let at = u32(c.bytes.len())
+    c.bytes->append(p.data(s.bytes))
+    let first = u32(c.texts.len())
+    for t in p.static_texts(s.texts) {
+        let from = u32(c.bytes.len())
+        c.bytes->append(p.data(t.bytes))
+        c.texts->push(
+            ConstantText{
+                offset: t.offset,
+                bytes: core::Run<u8>{ start: from, count: t.bytes.count },
+            },
+        )
+    }
+    let name: image::Name = named(mut out, CONSTANT_SCOPE, spelling)
+    c.objects->push(
+        ConstantObject{
+            bytes: core::Run<u8>{ start: at, count: s.bytes.count },
+            alignment: s.alignment,
+            texts: core::Run<ConstantText>{ start: first, count: u32(c.texts.len()) - first },
+            name: name,
+        },
+    )
+    c.spelled->put(own spelling, u32(c.objects.len() - 1))
+    return name
+}
+
+/// Each object's fragment, in the order bodies first named them: its bytes,
+/// then each text NUL-terminated, its slot holding the text's address.
+pub fn (c: Constants).fragments(out: mut image::Packet<image::Image>) {
+    var bytes = List<u8>.new()
+    var symbols = List<image::Symbol>.new()
+    var fixups = List<image::Fixup>.new()
+    for o in c.objects {
+        bytes->clear()
+        symbols->clear()
+        fixups->clear()
+        bytes->append(c.bytes[usize(o.bytes.start)..<o.bytes.end()])
+        let own_size: usize = bytes.len()
+        symbols->push(
+            image::Symbol{
+                linkage: image::Linkage.Global{
+                    definition: image::Definition{
+                        name: o.name,
+                        range: image::Range{ section: 0, offset: 0, size: u64(own_size) },
+                    },
+                },
+                ..
+            },
+        )
+        for t in c.texts[usize(o.texts.start)..<o.texts.end()] {
+            let at: usize = bytes.len()
+            bytes->append(c.bytes[usize(t.bytes.start)..<t.bytes.end()])
+            bytes->push(0)
+            symbols->push(local_symbol(0, at, usize(t.bytes.count) + 1))
+            fixups->push(
+                image::Fixup{
+                    section: 0,
+                    offset: u64(t.offset),
+                    symbol: u32(symbols.len() - 1),
+                    kind: c.pointer,
+                    addend: 0,
+                },
+            )
+        }
+        // Even an empty array needs an address: a byte of storage gives
+        // Mach-O an atom to name, without changing the symbol's size.
+        if bytes.len() == 0 {
+            bytes->push(0)
+        }
+        let section = image::Section{
+            permissions: image::Permissions.ReadOnly,
+            alignment_log: log2(u64(o.alignment)),
+            bytes: image_bytes(mut out, bytes),
+            ..
+        }
+        add_fragment(mut out, [section], symbols, fixups)
+    }
+}

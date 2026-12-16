@@ -1,0 +1,368 @@
+//! Selects, allocates and emits each recorded post-Opt graph of a `KSM`
+//! selection fixture and compares the emitted fragment with the recording,
+//! byte for byte, then with the image's ordered fragments (`KFR`) beside it.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::image
+import kova_selfhost::mir
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// The first differing byte of two runs, or null when they are equal.
+fn first_difference(want: []u8, got: []u8) ?usize {
+    var at: usize = 0
+    for at < want.len() && at < got.len() && want[at] == got[at] {
+        at += 1
+    }
+    if at == want.len() && at == got.len() {
+        return null
+    }
+    return at
+}
+
+/// `fragments-I.kfr` beside `mir-I-N.ksm`.
+fn fragments_path(path: String) ?String {
+    let bytes: []u8 = path
+    var slash: usize = 0
+    for k in 0..<bytes.len() {
+        if bytes[k] == 47 {
+            slash = k + 1
+        }
+    }
+    let name: []u8 = bytes[slash..]
+    if name.len() < 9 || name[0] != 109 || name[1] != 105 || name[2] != 114 || name[3] != 45 {
+        return null
+    }
+    var end: usize = 4
+    for end < name.len() && name[end] != 45 {
+        end += 1
+    }
+    let dir = String.over(bytes[0..<slash])
+    let index = String.over(name[4..<end])
+    return "${dir}fragments-${index}.kfr"
+}
+
+const OP_NAMES: [66]String = [
+    "Parameter",
+    "CallPart",
+    "StackParameter",
+    "StackRecord",
+    "StackArg",
+    "StackCopy",
+    "Copy",
+    "Zero",
+    "Div",
+    "Shift",
+    "ShiftImm",
+    "ExitNonzero",
+    "ExitConversion",
+    "ExitLimit",
+    "ExitByteOrder",
+    "Imm",
+    "Address",
+    "Lifetime",
+    "SanitizerAccess",
+    "Lea",
+    "LeaDisp",
+    "Load",
+    "Store",
+    "Canonical",
+    "Alu",
+    "AluImm",
+    "AluShifted",
+    "AluMem",
+    "AluRmw",
+    "Mul",
+    "MulImm",
+    "FloatConst",
+    "FloatSqrt",
+    "ByteSwap",
+    "FloatAlu",
+    "FloatCompare",
+    "FloatConvert",
+    "IntToFloat",
+    "FloatToInt",
+    "Compare",
+    "SetSite",
+    "NoteSite",
+    "NoteAccess",
+    "Call",
+    "ForeignCall",
+    "RuntimeCall",
+    "HashSeed",
+    "DataAddr",
+    "StaticAddr",
+    "SymAddr",
+    "ImportAddr",
+    "WitnessAddr",
+    "OutlineAddr",
+    "ClosureAddr",
+    "EntryAddr",
+    "CallIndirect",
+    "ScalarSelect",
+    "Jump",
+    "Branch",
+    "Switch",
+    "ExitBounds",
+    "ExitSlice",
+    "ExitAlu",
+    "ExitOverflow",
+    "Panic",
+    "Ret",
+]
+
+/// The selected operation's variant, as an index into `OP_NAMES`.
+fn op_index(op: mir::Op) usize {
+    match op {
+        mir::Op.Parameter => return 0
+        mir::Op.CallPart => return 1
+        mir::Op.StackParameter => return 2
+        mir::Op.StackRecord => return 3
+        mir::Op.StackArg => return 4
+        mir::Op.StackCopy => return 5
+        mir::Op.Copy => return 6
+        mir::Op.Zero => return 7
+        mir::Op.Div => return 8
+        mir::Op.Shift => return 9
+        mir::Op.ShiftImm => return 10
+        mir::Op.ExitNonzero => return 11
+        mir::Op.ExitConversion => return 12
+        mir::Op.ExitLimit => return 13
+        mir::Op.ExitByteOrder => return 14
+        mir::Op.Imm => return 15
+        mir::Op.Address => return 16
+        mir::Op.Lifetime => return 17
+        mir::Op.SanitizerAccess => return 18
+        mir::Op.Lea => return 19
+        mir::Op.LeaDisp => return 20
+        mir::Op.Load => return 21
+        mir::Op.Store => return 22
+        mir::Op.Canonical => return 23
+        mir::Op.Alu => return 24
+        mir::Op.AluImm => return 25
+        mir::Op.AluShifted => return 26
+        mir::Op.AluMem => return 27
+        mir::Op.AluRmw => return 28
+        mir::Op.Mul => return 29
+        mir::Op.MulImm => return 30
+        mir::Op.FloatConst => return 31
+        mir::Op.FloatSqrt => return 32
+        mir::Op.ByteSwap => return 33
+        mir::Op.FloatAlu => return 34
+        mir::Op.FloatCompare => return 35
+        mir::Op.FloatConvert => return 36
+        mir::Op.IntToFloat => return 37
+        mir::Op.FloatToInt => return 38
+        mir::Op.Compare => return 39
+        mir::Op.SetSite => return 40
+        mir::Op.NoteSite => return 41
+        mir::Op.NoteAccess => return 42
+        mir::Op.Call => return 43
+        mir::Op.ForeignCall => return 44
+        mir::Op.RuntimeCall => return 45
+        mir::Op.HashSeed => return 46
+        mir::Op.DataAddr => return 47
+        mir::Op.StaticAddr => return 48
+        mir::Op.SymAddr => return 49
+        mir::Op.ImportAddr => return 50
+        mir::Op.WitnessAddr => return 51
+        mir::Op.OutlineAddr => return 52
+        mir::Op.ClosureAddr => return 53
+        mir::Op.EntryAddr => return 54
+        mir::Op.CallIndirect => return 55
+        mir::Op.ScalarSelect => return 56
+        mir::Op.Jump => return 57
+        mir::Op.Branch => return 58
+        mir::Op.Switch => return 59
+        mir::Op.ExitBounds => return 60
+        mir::Op.ExitSlice => return 61
+        mir::Op.ExitAlu => return 62
+        mir::Op.ExitOverflow => return 63
+        mir::Op.Panic => return 64
+        mir::Op.Ret => return 65
+    }
+}
+
+struct Counts {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+/// `emit_slice receipt FILE.ksm...`: one line per witness, the operations
+/// the witnesses exercised, then the counts of expected, matched, skipped
+/// and unmatched witnesses and of the image fragment rows they reach; fails
+/// if a witness or a produced row is unmatched.
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || args[1] != "receipt" {
+        panic("usage: emit_slice receipt FILE.ksm...")
+    }
+    var fixture = core::BackendFixture.new()
+    var selector = mir::Selector.new()
+    var func = mir::Func.new()
+    var allocator = mir::Allocator.new()
+    var emitter = mir::Emitter.new()
+    emitter.check = true
+    var bodies = Counts{ .. }
+    var seen = [66]usize.filled(0)
+    var rows = Counts{ .. }
+    for k in 2..<args.len() {
+        let path: String = args[k]
+        bodies.expected += 1
+        let read: ?core::FixtureError = fixture->read(try load(path, io)).error
+        if read != null {
+            panic("invalid selection fixture ${path}")
+        }
+        if fixture.arch != 0 {
+            bodies.skipped += 1
+            try stdout::print("${path}: SKIPPED (arm64 emission is not ported)\n", io)
+            continue
+        }
+        let options = mir::Options.of(
+            fixture.release,
+            fixture.direct_code,
+            fixture.schedule_float,
+            fixture.read_seed,
+        )
+        selector->select(
+            fixture.g,
+            fixture.payloads,
+            fixture.shapes,
+            fixture.entry,
+            fixture.emitted[0..<fixture.emitted.len()],
+            mir::Isa.X8664,
+            options,
+            mut func,
+        )
+        let mode: mir::Mode
+        if fixture.release {
+            mode = mir::Mode.Full
+        } else {
+            mode = mir::Mode.Fast
+        }
+        // The image's x86-64 pointer fixup: `abs64`.
+        var pool = mir::Constants.new(1)
+        var out = image::Packet<image::Image>.new(image::Image.new())
+        let emitted: u32!mir::EmitError = emitter->x86_fragment(
+            fixture.g,
+            fixture.payloads,
+            func,
+            mut allocator,
+            mode,
+            fixture.text(fixture.scope),
+            fixture.text(fixture.spelling),
+            fixture.visibility == 2,
+            fixture.bindings,
+            mut pool,
+            mut out,
+        )
+        allocator->end_body()
+        emitter->end_body()
+        if emitted.error != null {
+            bodies.unmatched += 1
+            try stdout::print("${path}: fragment REFUSED\n", io)
+            continue
+        }
+        for i in func.insts {
+            seen[op_index(i.op)] += 1
+        }
+        let encoded: List<u8>!image::WireError = image::encode_fragment(out, emitted)
+        if encoded.error != null {
+            panic("an emitted fragment does not encode")
+        }
+        let want: []u8 = fixture.fragment_bytes()
+        let differs: ?usize = first_difference(want, encoded)
+        if differs == null {
+            bodies.matched += 1
+        } else {
+            bodies.unmatched += 1
+        }
+        let constants_from = u32(out.rows.fragments().len())
+        pool.fragments(mut out)
+        let produced: usize = out.rows.fragments().len()
+        // The image's ordered fragments: the witness's and its constants'
+        // rows are the port's; the rest have no recorded graph here.
+        var found: usize = 0
+        let total: usize
+        let kfr: ?String = fragments_path(path)
+        if kfr == null {
+            total = 0
+        } else {
+            let text: String = try load(kfr, io)
+            var all = List<u8>.new()
+            all->append(text)
+            let run: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+                own all,
+                4,
+            )
+            if run.error != null {
+                panic("invalid fragment list ${kfr}")
+            }
+            total = run.rows.fragments().len()
+            for f in 0..<produced {
+                let mine: List<u8>!image::WireError = image::encode_fragment(out, u32(f))
+                if mine.error != null {
+                    panic("an emitted fragment does not encode")
+                }
+                var hit = false
+                for r in 0..<total {
+                    let theirs: List<u8>!image::WireError = image::encode_fragment(run, u32(r))
+                    if theirs.error == null && first_difference(theirs, mine) == null {
+                        hit = true
+                        break
+                    }
+                }
+                if hit {
+                    found += 1
+                }
+            }
+            rows.expected += total
+            rows.matched += found
+            rows.unmatched += produced - found
+            rows.skipped += total - found
+        }
+        let detail = "${String.over(fixture.text(fixture.spelling))}: ${func.insts.len()} instructions, ${want.len()} bytes; ${produced - usize(constants_from)} constants; ${found} of ${produced} produced rows in ${total} image rows"
+        if differs == null {
+            try stdout::print("${path}: fragment equal (${detail})\n", io)
+        } else {
+            try stdout::print(
+                "${path}: fragment UNMATCHED at byte ${differs} of ${want.len()} (emitted ${encoded.len()}; ${detail})\n",
+                io,
+            )
+        }
+    }
+    var covered = ""
+    var missing = ""
+    for k in 0..<seen.len() {
+        if seen[k] != 0 {
+            covered->append(" ${OP_NAMES[k]}=${seen[k]}")
+        } else {
+            missing->append(" ${OP_NAMES[k]}")
+        }
+    }
+    try stdout::print("operations:${covered}\nnot emitted:${missing}\n", io)
+    try stdout::print(
+        "bodies: expected ${bodies.expected}, matched ${bodies.matched}, skipped ${bodies.skipped}, unmatched ${bodies.unmatched}\n",
+        io,
+    )
+    try stdout::print(
+        "image rows: expected ${rows.expected}, matched ${rows.matched}, skipped (no recorded graph) ${rows.skipped}, unmatched ${rows.unmatched}\n",
+        io,
+    )
+    if bodies.unmatched != 0 || rows.unmatched != 0 {
+        panic("receipt differs: ${bodies.unmatched} bodies and ${rows.unmatched} image rows unmatched")
+    }
+}

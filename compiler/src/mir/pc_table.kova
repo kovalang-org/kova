@@ -1,0 +1,186 @@
+//! A body's row of the development PC table (`struct kova_pc_func` in the
+//! runtime's trace header), the same on every target: the calls it makes,
+//! each return offset with its line, and under the checking heap its
+//! raw-pointer accesses, each start offset with its line, gathered while
+//! encoding, then written beside the code as the fragment's third section.
+
+import kova_selfhost::core
+import kova_selfhost::image
+
+/// No line: before a body's first, or a field of a relative offset that
+/// would name itself.
+const NO_LINE: u32 = u32.MAX
+/// A row's flags: the walk ends at a frame that returns into this body; its
+/// details list raw-pointer accesses after its calls.
+const PC_STOP: u32 = 1
+const PC_WITH_ACCESSES: u32 = 2
+
+/// One entry: a code offset and the data offset of its line's text.
+struct PcEntry {
+    offset: u32,
+    line: u32,
+}
+
+/// The body's calls, when they go into its PC table: each call's return
+/// offset and its line, the latest line in emission order unless `next`
+/// names the call's own; and its raw-pointer accesses.
+struct Calls {
+    on: bool,
+    list: List<PcEntry>,
+    accesses: List<PcEntry>,
+    site: u32,
+    next: ?u32,
+}
+
+fn Calls.new() Calls {
+    return Calls{
+        on: false,
+        list: List<PcEntry>.new(),
+        accesses: List<PcEntry>.new(),
+        site: NO_LINE,
+        next: null,
+    }
+}
+
+fn (c: mut Calls)->start(on: bool) {
+    c.on = on
+    c.list->clear()
+    c.accesses->clear()
+    c.site = NO_LINE
+    c.next = null
+}
+
+/// The call just encoded returns to `ret`: its line in the table.
+fn (c: mut Calls)->called(ret: usize) {
+    if c.on {
+        c.list->push(PcEntry{ offset: u32(ret), line: c.next ?? c.site })
+    }
+    c.next = null
+}
+
+/// A raw-pointer access whose code starts at `start`, its line at `at` in
+/// the data.
+fn (c: mut Calls)->access(start: usize, at: u32) {
+    if c.on {
+        c.accesses->push(PcEntry{ offset: u32(start), line: at })
+    }
+}
+
+/// A call's line, at `at` in the data: a call that records its line in the
+/// frame also names the line of every call after it without its own.
+fn (c: mut Calls)->note(site: core::Site, at: u32) {
+    if !site.inherited && !site.relayed && !site.untraced && site.line != 0 {
+        c.site = at
+    }
+    if !site.inherited && site.line != 0 {
+        c.next = at
+    }
+}
+
+fn put_at(data: mut []u8, at: usize, word: u32) {
+    let bytes: [4]u8 = u32.to_little_endian(word)
+    data[at..<(at + 4)] = bytes[0..<4]
+}
+
+fn relative(to: u32, from: u32) u32 {
+    return u32.wrap(i64(to) - i64(from))
+}
+
+/// The row, section 2: the code's start and the row's details in the data,
+/// each relative to its own field, the code's size and flags. The details
+/// (`struct kova_pc_info`): the name (none for `std`), the count of calls,
+/// then per call its return offset and its line; with accesses, then their
+/// count, then per access its start offset and its line; each text relative
+/// to its own field. A stop row has no details.
+fn (s: mut Sections)->pc_row(
+    p: core::Payloads,
+    code_size: usize,
+    trace: core::Trace,
+    rel32: u16,
+) [16]u8 {
+    var row = [16]u8.filled(0)
+    let accesses: usize = s.calls.accesses.len()
+    var flags: u32 = 0
+    var linked: bool = false
+    var name: ?core::Run<u8> = null
+    match trace {
+        core::Trace.Stop => flags = PC_STOP
+        core::Trace.Linked => {
+            linked = true
+            name = trace.name
+        }
+        core::Trace.None => {}
+    }
+    if accesses != 0 {
+        flags |= PC_WITH_ACCESSES
+    }
+    put_at(mut row[0..<16], 4, u32(code_size))
+    put_at(mut row[0..<16], 12, flags)
+    s.symbols->push(local_symbol(0, 0, 0))
+    s.fixups->push(
+        image::Fixup{
+            section: 2,
+            offset: 0,
+            symbol: u32(s.symbols.len() - 1),
+            kind: rel32,
+            addend: 0,
+        },
+    )
+    if !linked {
+        return row
+    }
+    let name_at: ?u32
+    if name != null {
+        name_at = u32(s.data.len())
+        s.data->append(p.data(name))
+        s.data->push(0)
+    } else {
+        name_at = null
+    }
+    for s.data.len() % 4 != 0 {
+        s.data->push(0)
+    }
+    if s.data_alignment < 4 {
+        s.data_alignment = 4
+    }
+    let info = u32(s.data.len())
+    let after_calls: usize = 8 + 8 * s.calls.list.len()
+    var size: usize = after_calls
+    if accesses != 0 {
+        size += 4 + 8 * accesses
+    }
+    for _ in 0..<size {
+        s.data->push(0)
+    }
+    if name_at != null {
+        put_at(mut s.data, usize(info), relative(name_at, info))
+    }
+    entries(mut s.data, info + 4, s.calls.list)
+    if accesses != 0 {
+        entries(mut s.data, info + u32(after_calls), s.calls.accesses)
+    }
+    s.symbols->push(local_symbol(1, usize(info), size))
+    s.fixups->push(
+        image::Fixup{
+            section: 2,
+            offset: 8,
+            symbol: u32(s.symbols.len() - 1),
+            kind: rel32,
+            addend: 0,
+        },
+    )
+    return row
+}
+
+/// At `at` in `data`, the count of `list`, then per entry its offset and
+/// its line, the text relative to its own field.
+fn entries(data: mut []u8, at: u32, list: []PcEntry) {
+    put_at(mut data, usize(at), u32(list.len()))
+    for k in 0..<list.len() {
+        let entry: u32 = at + 4 + 8 * u32(k)
+        put_at(mut data, usize(entry), list[k].offset)
+        if list[k].line != NO_LINE {
+            put_at(mut data, usize(entry + 4), relative(list[k].line, entry + 4))
+        }
+    }
+}

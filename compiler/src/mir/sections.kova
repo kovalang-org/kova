@@ -1,0 +1,240 @@
+//! What a body's code writes beside it, the same on every target: its
+//! read-only data (section 1), the symbols its fixups name, the fixups, its
+//! PC table's calls (`pc_table.kova`) and its jump tables
+//! (`jump_table.kova`). Symbol 0 is the body's own, written last. The
+//! workspace is reused from body to body; names are the image's.
+
+import kova_selfhost::core
+import kova_selfhost::image
+
+struct Sections {
+    data: List<u8>,
+    data_alignment: u32,
+    symbols: List<image::Symbol>,
+    fixups: List<image::Fixup>,
+    calls: Calls,
+    tables: List<JumpTable>,
+    /// Pooled float literals by bits: their data symbols.
+    singles: Map<u64, u32>,
+    doubles: Map<u64, u32>,
+}
+
+fn Sections.new() Sections {
+    return Sections{
+        data: List<u8>.new(),
+        data_alignment: 1,
+        symbols: List<image::Symbol>.new(),
+        fixups: List<image::Fixup>.new(),
+        calls: Calls.new(),
+        tables: List<JumpTable>.new(),
+        singles: Map<u64, u32>.new(),
+        doubles: Map<u64, u32>.new(),
+    }
+}
+
+/// Measure the columns (the float literal maps go with them when the
+/// emitter starts over).
+fn (s: mut Sections)->retain(r: mut Retain) {
+    keep_pushed(mut s.data, 1, 0, mut r)
+    keep_pushed(mut s.symbols, 88, 0, mut r)
+    keep_pushed(mut s.fixups, 32, 0, mut r)
+    keep_pushed(mut s.calls.list, 8, 0, mut r)
+    keep_pushed(mut s.calls.accesses, 8, 0, mut r)
+    keep_pushed(mut s.tables, 24, 0, mut r)
+}
+
+fn local_symbol(section: u32, offset: usize, size: usize) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Local{
+            range: image::Range{ section: section, offset: u64(offset), size: u64(size) },
+        },
+        ..
+    }
+}
+
+/// Start a body: symbol 0 waits for the body's own name.
+fn (s: mut Sections)->start(trace: bool) {
+    s.data->clear()
+    s.data_alignment = 1
+    s.symbols->clear()
+    s.fixups->clear()
+    s.calls->start(trace)
+    s.tables->clear()
+    s.singles->clear()
+    s.doubles->clear()
+    s.symbols->push(local_symbol(0, 0, 0))
+}
+
+/// A name of the image's, made where its bytes are the image's.
+fn named(out: mut image::Packet<image::Image>, scope: []u8, spelling: []u8) image::Name {
+    let n: image::Name!image::WireError = out->name(scope, spelling)
+    if n.error != null {
+        panic("an image name holds a NUL byte or is past the image's size")
+    }
+    return n
+}
+
+fn (s: mut Sections)->import_name(name: image::Name) u32 {
+    let n = u32(s.symbols.len())
+    s.symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: name }, .. })
+    return n
+}
+
+fn (s: mut Sections)->fixup(offset: usize, symbol: u32, kind: u16, addend: i64) {
+    s.fixups->push(
+        image::Fixup{ section: 0, offset: u64(offset), symbol: symbol, kind: kind, addend: addend },
+    )
+}
+
+/// A local symbol for `size` bytes of the data at `offset`.
+fn (s: mut Sections)->data_symbol(offset: usize, size: usize) u32 {
+    let n = u32(s.symbols.len())
+    s.symbols->push(local_symbol(1, offset, size))
+    return n
+}
+
+/// `text` and a NUL, as a data symbol.
+fn (s: mut Sections)->text(text: []u8) u32 {
+    let n: u32 = s->data_symbol(s.data.len(), text.len() + 1)
+    s.data->append(text)
+    s.data->push(0)
+    return n
+}
+
+/// Writes a site's text to the data, at the offset it returns.
+fn (s: mut Sections)->site_text(p: core::Payloads, id: SiteId) u32 {
+    let at = u32(s.data.len())
+    let site: core::Site = p.site(id)
+    s.data->append(p.data(site.file))
+    if site.line != 0 {
+        let place: String = ":${site.line}:${site.col}"
+        s.data->append(place)
+    }
+    s.data->push(0)
+    return at
+}
+
+/// `bytes` at `alignment` in the data, as a data symbol.
+fn (s: mut Sections)->aligned(bytes: []u8, alignment: u32) u32 {
+    if alignment > s.data_alignment {
+        s.data_alignment = alignment
+    }
+    let offset = usize(align_up(u64(s.data.len()), u64(alignment)))
+    for s.data.len() < offset {
+        s.data->push(0)
+    }
+    s.data->append(bytes)
+    return s->data_symbol(offset, bytes.len())
+}
+
+/// A pooled float literal's data symbol, `width` bytes wide.
+fn (s: mut Sections)->literal(bits: u64, width: u32) u32 {
+    let found: ?u32
+    if width == 4 {
+        found = s.singles.get(bits)
+    } else {
+        found = s.doubles.get(bits)
+    }
+    if found != null {
+        return found
+    }
+    let bytes: [8]u8 = u64.to_little_endian(bits)
+    let n: u32 = s->aligned(bytes[0..<usize(width)], width)
+    if width == 4 {
+        s.singles->put(bits, n)
+    } else {
+        s.doubles->put(bits, n)
+    }
+    return n
+}
+
+fn log2(x: u64) u8 {
+    var n: u8 = 0
+    for (u64(1) << u64(n)) < x {
+        n += 1
+    }
+    return n
+}
+
+/// The body's fragment in `out`: code, data, and the PC table when the
+/// body has one, with its own symbol `name` (exported if `exported`).
+fn (s: mut Sections)->finish(
+    out: mut image::Packet<image::Image>,
+    code: []u8,
+    code_alignment: u64,
+    name: image::Name,
+    exported: bool,
+    pc: ?[16]u8,
+) u32 {
+    let definition = image::Definition{
+        name: name,
+        range: image::Range{ section: 0, offset: 0, size: u64(code.len()) },
+    }
+    if exported {
+        s.symbols[0] = image::Symbol{
+            linkage: image::Linkage.Exported{ definition: definition },
+            ..
+        }
+    } else {
+        s.symbols[0] = image::Symbol{ linkage: image::Linkage.Global{ definition: definition }, .. }
+    }
+    var sections = List<image::Section>.new()
+    sections->push(
+        image::Section{
+            permissions: image::Permissions.Code,
+            alignment_log: log2(code_alignment),
+            bytes: image_bytes(mut out, code),
+            ..
+        },
+    )
+    sections->push(
+        image::Section{
+            permissions: image::Permissions.ReadOnly,
+            alignment_log: log2(u64(s.data_alignment)),
+            bytes: image_bytes(mut out, s.data),
+            ..
+        },
+    )
+    if pc != null {
+        let row: [16]u8 = pc
+        sections->push(
+            image::Section{
+                permissions: image::Permissions.ReadOnly,
+                alignment_log: 2,
+                bytes: image_bytes(mut out, row[0..<16]),
+                pc_table: true,
+                ..
+            },
+        )
+    }
+    return add_fragment(mut out, sections, s.symbols, s.fixups)
+}
+
+/// `bytes` appended to the image's.
+fn image_bytes(out: mut image::Packet<image::Image>, bytes: []u8) image::Span {
+    let added: image::Span!image::WireError = out->append_bytes(bytes)
+    if added.error != null {
+        panic("a fragment's bytes past the image's size")
+    }
+    return added
+}
+
+/// A fragment of `out`'s from its rows.
+fn add_fragment(
+    out: mut image::Packet<image::Image>,
+    sections: []image::Section,
+    symbols: []image::Symbol,
+    fixups: []image::Fixup,
+) u32 {
+    let added: u32!image::WireError = out.rows->append_fragment(
+        sections,
+        symbols,
+        fixups,
+        [],
+        false,
+    )
+    if added.error != null {
+        panic("a fragment past the image's size")
+    }
+    return added
+}

@@ -1,0 +1,1014 @@
+//! Physical stack homes. A home's place is a position in the frame's area:
+//! its lowest byte's distance down from the area's top, which each target
+//! maps to a base register and displacement (x86-64: negative from `rbp`;
+//! arm64: positive from `x29`, under the frame record). Logical slots and
+//! the allocator's spill slots stay distinct through allocation; layout
+//! maps spill slots to physical ones (`Frame.spill`).
+//!
+//! Full mode without a sanitizer shares bytes between homes whose lives in
+//! the instruction order are disjoint and witnessed inside one block, and
+//! between bounded homes, live only between their `lifetime` markers, whose
+//! envelopes are disjoint. Other homes, parameters and sanitizer slabs keep
+//! their own bytes.
+
+import std
+import kova_selfhost::core
+
+/// A slot as layout reads it: the graph's, or a C entry's record home.
+struct SlotShape {
+    size: u32,
+    alignment: u32,
+    /// In the AddressSanitizer slab (`Func.in_slab`).
+    slab: bool,
+    bounded: bool,
+    temporary_flag: bool,
+}
+
+/// A home's possible life, by instruction: `first..=last`, defined in
+/// `block`; pinned homes share nothing.
+struct Life {
+    first: u32,
+    last: u32,
+    block: u32,
+    pinned: bool,
+}
+
+const NO_LIFE: Life = Life{ first: u32.MAX, last: 0, block: 0, pinned: false }
+
+fn (life: mut Life)->record(block: u32, at: u32, initializes: bool) {
+    if life.pinned {
+        return
+    }
+    if life.first == u32.MAX {
+        life.first = at
+        life.block = block
+        life.pinned = !initializes
+    }
+    life.last = at
+    life.pinned = life.pinned || life.block != block
+}
+
+/// A bounded slot may be live at `at`.
+fn (life: mut Life)->cover(at: u32) {
+    if at < life.first {
+        life.first = at
+    }
+    if at > life.last {
+        life.last = at
+    }
+}
+
+fn (life: Life).shareable() bool {
+    return !life.pinned && life.first <= life.last
+}
+
+/// Bounded homes' states on a path, a bit each: possibly live, possibly
+/// ended.
+struct Flow {
+    live: u64,
+    dead: u64,
+}
+
+const NO_FLOW: Flow = Flow{ live: 0, dead: 0 }
+
+/// Where an address came from: the bounded slot's bit, or `NONE`; guarded
+/// when a cleanup flag may hold it.
+struct Origin {
+    bit: u32,
+    guarded: bool,
+}
+
+const NO_ORIGIN: Origin = Origin{ bit: NONE, guarded: false }
+
+/// A nonfatal exit's edge: the transfer of its block up to the exit, a run
+/// of `Frame.side_flows`.
+struct Side {
+    from: u32,
+    to: u32,
+    flows: u32,
+}
+
+struct PoolHome {
+    end: u64,
+    size: u32,
+    first: u32,
+    last: u32,
+}
+
+/// Homes placed down from `end`; a shareable one reuses one of the last
+/// 16 homes whose envelope it misses, a bounded scan even for a straight
+/// run of thousands.
+struct Pool {
+    homes: [16]PoolHome,
+    count: usize,
+    next: usize,
+    end: u64,
+}
+
+fn Pool.at(end: u64) Pool {
+    return Pool{
+        homes: [16]PoolHome.filled(PoolHome{ end: 0, size: 0, first: 0, last: 0 }),
+        count: 0,
+        next: 0,
+        end: end,
+    }
+}
+
+fn align_up(x: u64, alignment: u64) u64 {
+    if alignment <= 1 {
+        return x
+    }
+    return (x + alignment - 1) & ~(alignment - 1)
+}
+
+fn (pool: mut Pool)->place(size: u32, alignment: u32, life: Life) u64 {
+    if life.shareable() {
+        for k in 0..<pool.count {
+            let home: PoolHome = pool.homes[k]
+            if size > home.size || (home.end & (u64(alignment) - 1)) != 0 {
+                continue
+            }
+            // All edits of an instruction share its point. Keep the union's
+            // envelope, not a list of holes to search or split.
+            if life.first <= home.last && life.last >= home.first {
+                continue
+            }
+            if life.first < home.first {
+                pool.homes[k].first = life.first
+            }
+            if life.last > home.last {
+                pool.homes[k].last = life.last
+            }
+            return home.end
+        }
+    }
+    pool.end = align_up(pool.end + u64(size), u64(alignment))
+    if life.shareable() {
+        pool.homes[pool.next] = PoolHome{
+            end: pool.end,
+            size: size,
+            first: life.first,
+            last: life.last,
+        }
+        pool.next = (pool.next + 1) % 16
+        if pool.count < 16 {
+            pool.count += 1
+        }
+    }
+    return pool.end
+}
+
+struct Range {
+    start: u64,
+    end: u64,
+    last: u32,
+}
+
+/// Bounded homes swept in lifetime order: an expired wide home (or several
+/// narrow ones) gives its whole byte range back. At most 16 ranges stay
+/// active, ordered by offset; past that they merge into one.
+struct Ranges {
+    active: [16]Range,
+    len: usize,
+    floor: u64,
+    peak: u64,
+}
+
+fn Ranges.at(floor: u64) Ranges {
+    return Ranges{
+        active: [16]Range.filled(Range{ start: 0, end: 0, last: 0 }),
+        len: 0,
+        floor: floor,
+        peak: floor,
+    }
+}
+
+fn (r: mut Ranges)->place(size: u32, alignment: u32, life: Life) u64 {
+    var len: usize = 0
+    for k in 0..<r.len {
+        let range: Range = r.active[k]
+        if range.last < life.first {
+            continue
+        }
+        r.active[len] = range
+        len += 1
+    }
+    if len == 16 {
+        // Bound the scan without losing reuse after this group dies.
+        var last: u32 = 0
+        for range in r.active {
+            if range.last > last {
+                last = range.last
+            }
+        }
+        r.active[0] = Range{ start: r.floor, end: r.peak, last: last }
+        len = 1
+    }
+    var end: u64 = align_up(r.floor + u64(size), u64(alignment))
+    var i: usize = 0
+    for i < len && end > r.active[i].start {
+        end = align_up(r.active[i].end + u64(size), u64(alignment))
+        i += 1
+    }
+    var k: usize = len
+    for k > i {
+        r.active[k] = r.active[k - 1]
+        k -= 1
+    }
+    r.active[i] = Range{ start: end - u64(size), end: end, last: life.last }
+    r.len = len + 1
+    if end > r.peak {
+        r.peak = end
+    }
+    return end
+}
+
+/// A frame layout's result and its workspace, reused from body to body.
+struct Frame {
+    shapes: List<SlotShape>,
+    /// By slot: in the frame's area, its position; in the slab, its offset
+    /// up from the slab's base.
+    positions: List<u64>,
+    /// Spill slot `k` is at position `spill_base + 8 * (spill[k] + 1)`.
+    spill_base: u64,
+    spill_count: usize,
+    spill: List<u32>,
+    /// The slab's bytes.
+    slab: u64,
+    lives: List<Life>,
+    /// Shared homes to sweep: first instruction above, slot below.
+    extents: List<u64>,
+    bit: List<u32>,
+    owner: List<u32>,
+    incoming: List<Flow>,
+    transfer: List<Flow>,
+    root: List<Origin>,
+    flag: List<Origin>,
+    sides: List<Side>,
+    side_flows: List<Flow>,
+    rpo: List<u32>,
+    live: List<Flow>,
+    defined: List<bool>,
+    cfg: Cfg,
+}
+
+fn Frame.new() Frame {
+    return Frame{
+        shapes: List<SlotShape>.new(),
+        positions: List<u64>.new(),
+        spill_base: 0,
+        spill_count: 0,
+        spill: List<u32>.new(),
+        slab: 0,
+        lives: List<Life>.new(),
+        extents: List<u64>.new(),
+        bit: List<u32>.new(),
+        owner: List<u32>.new(),
+        incoming: List<Flow>.new(),
+        transfer: List<Flow>.new(),
+        root: List<Origin>.new(),
+        flag: List<Origin>.new(),
+        sides: List<Side>.new(),
+        side_flows: List<Flow>.new(),
+        rpo: List<u32>.new(),
+        live: List<Flow>.new(),
+        defined: List<bool>.new(),
+        cfg: Cfg.new(),
+    }
+}
+
+/// Measure the layout's columns, its own control flow's included.
+fn (f: mut Frame)->retain(r: mut Retain) {
+    keep_pushed(mut f.shapes, 12, 0, mut r)
+    keep(mut f.positions, 8, mut r)
+    keep(mut f.spill, 4, mut r)
+    keep(mut f.lives, 16, mut r)
+    keep_pushed(mut f.extents, 8, 0, mut r)
+    keep(mut f.bit, 4, mut r)
+    keep_pushed(mut f.owner, 4, 0, mut r)
+    keep(mut f.incoming, 16, mut r)
+    keep(mut f.transfer, 16, mut r)
+    keep(mut f.root, 8, mut r)
+    keep(mut f.flag, 8, mut r)
+    keep_pushed(mut f.sides, 12, 0, mut r)
+    keep_pushed(mut f.side_flows, 16, 0, mut r)
+    keep_pushed(mut f.rpo, 4, 0, mut r)
+    keep_pushed(mut f.live, 16, 0, mut r)
+    keep(mut f.defined, 1, mut r)
+    f.cfg->retain(mut r)
+}
+
+/// A bounded home used outside its extent: an internal compiler error.
+pub enum FrameError implements std::Error, std::Equality {
+    OutsideExtent,
+}
+
+/// Read each slot's shape: the graph's slots, then `m`'s record homes.
+fn (f: mut Frame)->read_slots(g: core::Graph, m: Func) {
+    f.shapes->clear()
+    for s in g.slot_rows() {
+        f.shapes->push(
+            SlotShape{
+                size: s.size,
+                alignment: s.alignment,
+                slab: m.in_slab(s.exposed),
+                bounded: s.bounded,
+                temporary_flag: s.temporary_flag,
+            },
+        )
+    }
+    for h in m.homes {
+        f.shapes->push(
+            SlotShape{
+                size: h.size,
+                alignment: h.alignment,
+                slab: false,
+                bounded: false,
+                temporary_flag: false,
+            },
+        )
+    }
+}
+
+fn at_least_one(size: u32) u32 {
+    if size == 0 {
+        return 1
+    }
+    return size
+}
+
+/// Place every slot and spill slot below `start`, the bytes the target
+/// keeps at the area's top. `read_slots` ran for `m`.
+fn (f: mut Frame)->layout(m: Func, x: Allocator, start: u64, mode: Mode) !FrameError {
+    let slots: usize = f.shapes.len()
+    let spills: usize = x.scan.slots.len()
+    fit(mut f.positions, slots, 0)
+    fit(mut f.spill, spills, 0)
+    for k in 0..<spills {
+        f.spill[k] = u32(k)
+    }
+    // Development does not pay for another walk over the instructions, and
+    // sanitizer builds keep their own frame and slab layout.
+    if mode == Mode.Full && m.sanitize == core::Sanitizer.None && (slots > 1 || spills > 1) {
+        return try f->pack(m, x, start)
+    }
+    var slab: u64 = 0
+    var frame: u64 = start
+    for k in 0..<slots {
+        let s: SlotShape = f.shapes[k]
+        if s.slab {
+            slab = align_up(slab, u64(s.alignment))
+            f.positions[k] = slab
+            slab += align_up(u64(at_least_one(s.size)), 8)
+        } else {
+            // An empty value needs an address, but its graph slot has no bytes.
+            frame = align_up(frame + u64(at_least_one(s.size)), u64(s.alignment))
+            f.positions[k] = frame
+        }
+    }
+    f.spill_base = align_up(frame, 8)
+    f.spill_count = spills
+    f.slab = slab
+}
+
+fn (f: mut Frame)->pack(m: Func, x: Allocator, start: u64) !FrameError {
+    let slots: usize = f.shapes.len()
+    let spills: usize = x.scan.slots.len()
+    fit(mut f.lives, slots + spills, NO_LIFE)
+    paint(mut f.lives[0..<(slots + spills)], NO_LIFE)
+    try f->bounded(m, x)
+    for n in 0..<m.insts.len() {
+        let i: Inst = m.insts[n]
+        let at = u32(n)
+        let point: Point = x.scan.points[n]
+        let op: Op = i.op
+        match op {
+            Op.Address => {
+                let k = usize(op.slot.index)
+                if point.def != NO_PREG && !f.shapes[k].bounded {
+                    f.lives[k].pinned = true
+                }
+            }
+            Op.Lifetime => {
+                let k = usize(op.slot.index)
+                if !f.shapes[k].bounded {
+                    f.lives[k].pinned = true
+                }
+            }
+            Op.Store => f->record_access(i, at, op.mem)
+            Op.Load => f->record_access(i, at, op.mem)
+            _ => {
+                // A load another instruction reads in place.
+                let mem: ?Memory = m.memory_read(op)
+                if mem != null && mem.slot != null {
+                    let k = usize(mem.slot.index)
+                    if !f.shapes[k].bounded {
+                        f.lives[k]->record(i.block.index, at, false)
+                    }
+                }
+            }
+        }
+        for edits in [point.before, point.after] {
+            for e in x.scan.edits[usize(edits.start)..<usize(edits.end())] {
+                f->record_edit(m, i.block.index, at, e)
+            }
+        }
+    }
+    // A parameter's slot holds it across blocks, written by jumps.
+    for v in 0..<m.types.len() {
+        let h: ParamHome = x.scan.homes[v]
+        if h.kind == HomeKind.Slot {
+            f.lives[slots + usize(h.data)].pinned = true
+        }
+    }
+    var range_layout = false
+    for k in 0..<slots {
+        if f.shapes[k].bounded && f.lives[k].shareable() {
+            range_layout = true
+        }
+    }
+    var pool = Pool.at(start)
+    f.extents->clear()
+    for k in 0..<slots {
+        let life: Life = f.lives[k]
+        if range_layout && life.shareable() {
+            f.extents->push((u64(life.first) << 32) | u64(k))
+        } else {
+            let s: SlotShape = f.shapes[k]
+            f.positions[k] = pool->place(at_least_one(s.size), s.alignment, life)
+        }
+    }
+    // Sweep in lifetime order (first instruction, then slot), so an
+    // expiring wide home (or several narrow ones) makes its whole byte range
+    // available again.
+    f.extents->sort()
+    var ranges = Ranges.at(pool.end)
+    for key in f.extents {
+        let k = usize(key & 0xffff_ffff)
+        let s: SlotShape = f.shapes[k]
+        f.positions[k] = ranges->place(at_least_one(s.size), s.alignment, f.lives[k])
+    }
+    // Keep the spill report's offsets for actual allocator traffic.
+    let spill_base: u64 = align_up(ranges.peak, 8)
+    var spill_pool = Pool.at(spill_base)
+    for j in 0..<spills {
+        let end: u64 = spill_pool->place(8, 8, f.lives[slots + j])
+        f.spill[j] = u32((end - spill_base) / 8 - 1)
+    }
+    f.spill_base = spill_base
+    f.spill_count = usize((spill_pool.end - spill_base) / 8)
+    f.slab = 0
+}
+
+/// A load or a store of a slot that is not bounded: a whole write first
+/// means a loop revisit cannot read bytes left by an earlier visit; a
+/// partial write is not a kill.
+fn (f: mut Frame)->record_access(i: Inst, at: u32, mem: Memory) {
+    if mem.slot == null {
+        return
+    }
+    let k = usize(mem.slot.index)
+    if f.shapes[k].bounded {
+        return
+    }
+    let initializes: bool = (
+        i.op.is_store() && mem.offset == 0 && u32(lane_bytes(mem.ty)) == f.shapes[k].size
+    )
+    f.lives[k]->record(i.block.index, at, initializes)
+}
+
+fn (f: mut Frame)->record_edit(m: Func, block: u32, at: u32, e: Edit) {
+    let slots: usize = f.shapes.len()
+    match e.kind {
+        EditKind.Spill, EditKind.Save => f.lives[slots + usize(e.data)]->record(block, at, true)
+        EditKind.Reload => f.lives[slots + usize(e.data)]->record(block, at, false)
+        EditKind.Argument => f.lives[slots + usize(e.data)].pinned = true
+        // The original address instruction need not have emitted any code.
+        EditKind.Remat => {
+            let op: Op = m.insts[usize(e.data)].op
+            match op {
+                Op.Address => {
+                    let k = usize(op.slot.index)
+                    if !f.shapes[k].bounded {
+                        f.lives[k].pinned = true
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A store's or load's slot is a cleanup flag holding an address.
+fn (f: Frame).flag_slot(mem: Memory) bool {
+    if mem.slot == null {
+        return false
+    }
+    return (
+        mem.offset == 0
+        && mem.ty == core::Lane.Ptr
+        && f.shapes[usize(mem.slot.index)].temporary_flag
+    )
+}
+
+/// The stored value of a store, if it stores a register.
+fn (op: Op).stored_value(uses: []Operand) ?ValueId {
+    match op {
+        Op.Store => {
+            let mem: Memory = op.mem
+            var address: usize = 0
+            if mem.slot == null {
+                address += 1
+            }
+            if mem.index_shift != null {
+                address += 1
+            }
+            if uses.len() > address {
+                return uses[0].value
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn (f: mut Frame)->pin(o: Origin) {
+    if o.bit != NONE {
+        f.lives[usize(f.owner[usize(o.bit)])].pinned = true
+    }
+}
+
+fn is_live(live: []Flow, k: u32) bool {
+    let mask: u64 = 1 << u64(k % 64)
+    let word: Flow = live[usize(k / 64)]
+    return (word.dead & mask) == 0 && (word.live & mask) != 0
+}
+
+/// Begin (`on`) or end bounded home `k`'s life, if it is one.
+fn mark(live: mut []Flow, k: u32, on: bool) {
+    if k == NONE {
+        return
+    }
+    let mask: u64 = 1 << u64(k % 64)
+    let w = usize(k / 64)
+    if on {
+        live[w].live |= mask
+        live[w].dead &= ~mask
+    } else {
+        live[w].live &= ~mask
+        live[w].dead |= mask
+    }
+}
+
+/// Each slot that may be live at `at` interferes, even if some incoming
+/// path already ended its lifetime.
+fn (f: mut Frame)->cover(at: u32) {
+    for w in 0..<f.live.len() {
+        var rest: u64 = f.live[w].live
+        for rest != 0 {
+            let k: usize = w * 64 + usize(low_bit(rest))
+            f.lives[usize(f.owner[k])]->cover(at)
+            rest &= rest - 1
+        }
+    }
+}
+
+fn (f: mut Frame)->propagate(m: Func, i: Inst) {
+    match i.op {
+        Op.Canonical => {
+            if i.op.lane != core::Lane.Ptr {
+                return
+            }
+        }
+        _ => {}
+    }
+    let d: ?Operand = i.dst
+    if d == null {
+        return
+    }
+    f.root[usize(d.value.index)] = f.root[usize(m.uses(i)[0].value.index)]
+}
+
+fn (f: mut Frame)->check_uses(uses: []Operand, ordered: mut bool) !FrameError {
+    for o in uses {
+        let v = usize(o.value.index)
+        if !f.defined[v] {
+            ordered.* = false
+        }
+        let origin: Origin = f.root[v]
+        if origin.bit == NONE || is_live(f.live, origin.bit) {
+            continue
+        }
+        // Where a cleanup flag can be null, the control flow alone does not
+        // tell whether this instruction receives an address at all.
+        if origin.guarded {
+            f->pin(origin)
+        } else {
+            return FrameError.OutsideExtent
+        }
+    }
+}
+
+/// The envelope of each bounded slot: the instructions at which it may be
+/// live, after its begin marker on some path and before its end. A forward
+/// union over terminators and nonfatal side exits; a panic reads only the
+/// values it reports and does not unwind, so a fatal exit never extends an
+/// envelope. Every access to a bounded home, direct or through an address
+/// derived from it, must lie where it is live on every incoming path; one
+/// outside is `OutsideExtent`. An address crossing an opaque boundary pins
+/// its home, as does a flag cell whose state depends on the path, and an
+/// out-of-order definition pins every bounded home.
+fn (f: mut Frame)->bounded(m: Func, x: Allocator) !FrameError {
+    let slots: usize = f.shapes.len()
+    var count: u32 = 0
+    for s in f.shapes {
+        if s.bounded {
+            count += 1
+        }
+    }
+    // A lone bounded home stays fixed; no bounded peer can reuse it.
+    if count < 2 {
+        return
+    }
+    fit(mut f.bit, slots, NONE)
+    f.owner->clear()
+    for k in 0..<slots {
+        if f.shapes[k].bounded {
+            f.bit[k] = u32(f.owner.len())
+            f.owner->push(u32(k))
+        } else {
+            f.bit[k] = NONE
+        }
+    }
+    // Full mode's control flow, or one of its own.
+    let full: bool = x.outcome == Outcome.Full
+    if !full {
+        f.cfg->build(x.input, x.body)
+        f.cfg->order(false)
+    }
+    let words = usize((count + 63) / 64)
+    let n: usize
+    if full {
+        n = x.live.cfg.ids.len()
+    } else {
+        n = f.cfg.ids.len()
+    }
+    fit(mut f.incoming, n * words, NO_FLOW)
+    paint(mut f.incoming[0..<(n * words)], NO_FLOW)
+    fit(mut f.transfer, n * words, NO_FLOW)
+    paint(mut f.transfer[0..<(n * words)], NO_FLOW)
+    // No slot is live on arrival at the entry. No other block is seeded:
+    // the two unions track possible states.
+    for w in 0..<words {
+        f.incoming[w] = Flow{ live: 0, dead: u64.MAX }
+    }
+    fit(mut f.root, m.types.len(), NO_ORIGIN)
+    paint(mut f.root[0..<m.types.len()], NO_ORIGIN)
+    fit(mut f.flag, slots, NO_ORIGIN)
+    paint(mut f.flag[0..<slots], NO_ORIGIN)
+    f.sides->clear()
+    f.side_flows->clear()
+    // Definitions before their uses: the layout need not run in that order
+    // (a rotated loop's body comes before its header); reverse postorder does.
+    f.rpo->clear()
+    if full {
+        let post: []u32 = x.live.cfg.post
+        var k: usize = post.len()
+        for k > 0 {
+            k -= 1
+            f.rpo->push(post[k])
+        }
+    } else {
+        var k: usize = f.cfg.post.len()
+        for k > 0 {
+            k -= 1
+            f.rpo->push(f.cfg.post[k])
+        }
+    }
+    for r in 0..<f.rpo.len() {
+        let k = usize(f.rpo[r])
+        let first: usize
+        let end: usize
+        if full {
+            first = usize(x.live.cfg.first[k])
+            end = usize(x.live.cfg.end[k])
+        } else {
+            first = usize(f.cfg.first[k])
+            end = usize(f.cfg.end[k])
+        }
+        for at in first..<end {
+            let i: Inst = m.insts[at]
+            match i.op {
+                Op.Lifetime => {
+                    let bit: u32 = f.bit[usize(i.op.slot.index)]
+                    mark(mut f.transfer[(k * words)..<((k + 1) * words)], bit, i.op.live)
+                }
+                Op.Address => {
+                    let d: ?Operand = i.dst
+                    if d != null {
+                        f.root[usize(d.value.index)] = Origin{
+                            bit: f.bit[usize(i.op.slot.index)],
+                            guarded: false,
+                        }
+                    }
+                }
+                Op.Lea, Op.LeaDisp, Op.Canonical => f->propagate(m, i)
+                // A store of a constant has no value operand.
+                Op.Store => {
+                    let mem: Memory = i.op.mem
+                    let stored: ?ValueId = i.op.stored_value(m.uses(i))
+                    if f.flag_slot(mem) && stored != null && mem.slot != null {
+                        let origin: Origin = f.root[usize(stored.index)]
+                        if origin.bit != NONE {
+                            let s = usize(mem.slot.index)
+                            let cell: Origin = f.flag[s]
+                            if cell.bit != NONE && cell.bit != origin.bit {
+                                f->pin(cell)
+                                f->pin(origin)
+                            } else {
+                                f.flag[s] = Origin{ bit: origin.bit, guarded: true }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let exit: ?BlockId = i.op.exit_target()
+                    if exit != null {
+                        let target: u32 = f.block_index(x, full, exit)
+                        if !m.insts[usize(f.first_of(x, full, usize(target)))].op.is_panic() {
+                            // The rest of this block runs only on success. Keep
+                            // the transfer here for the failure successor.
+                            let at_flows = u32(f.side_flows.len())
+                            for w in 0..<words {
+                                f.side_flows->push(f.transfer[k * words + w])
+                            }
+                            f.sides->push(Side{ from: u32(k), to: target, flows: at_flows })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for e in x.scan.edits {
+        if e.kind == EditKind.Remat {
+            match m.insts[usize(e.data)].op {
+                Op.Address => {
+                    let source: Op = m.insts[usize(e.data)].op
+                    match source {
+                        Op.Address => {
+                            let cell: Origin = f.flag[usize(source.slot.index)]
+                            f->pin(cell)
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var changed = true
+    for changed {
+        changed = false
+        for k in 0..<n {
+            let run: [2]usize = f.targets_of(x, full, k)
+            for j in run[0]..<run[1] {
+                let to = usize(f.successor(x, full, j))
+                if f->merge_from(to * words, k * words, k * words, false, words) {
+                    changed = true
+                }
+            }
+        }
+        for j in 0..<f.sides.len() {
+            let side: Side = f.sides[j]
+            if f->merge_from(
+                usize(side.to) * words,
+                usize(side.from) * words,
+                usize(side.flows),
+                true,
+                words,
+            ) {
+                changed = true
+            }
+        }
+    }
+    fit(mut f.live, words, NO_FLOW)
+    f.live->keep_first(words)
+    fit(mut f.defined, m.types.len(), false)
+    paint(mut f.defined[0..<m.types.len()], false)
+    var ordered = true
+    for r in 0..<f.rpo.len() {
+        let k = usize(f.rpo[r])
+        for w in 0..<words {
+            f.live[w] = f.incoming[k * words + w]
+        }
+        // Panic side exits are checked at their branch, not in the cold
+        // report block laid out beyond all normal code.
+        if (f.live[0].live | f.live[0].dead) == 0 {
+            continue
+        }
+        let first: usize
+        let end: usize
+        let id: usize
+        if full {
+            first = usize(x.live.cfg.first[k])
+            end = usize(x.live.cfg.end[k])
+            id = usize(x.live.cfg.ids[k])
+        } else {
+            first = usize(f.cfg.first[k])
+            end = usize(f.cfg.end[k])
+            id = usize(f.cfg.ids[k])
+        }
+        f->cover(u32(first))
+        if id < m.params.len() {
+            let params: core::Run<ValueId> = m.params[id]
+            for v in usize(params.start)..<params.end() {
+                f.defined[v] = true
+            }
+        }
+        for at in first..<end {
+            let i: Inst = m.insts[at]
+            let uses: []Operand = m.uses(i)
+            try f->check_uses(uses, mut ordered)
+            let exit: ?BlockId = i.op.exit_target()
+            if exit != null {
+                let target: u32 = f.block_index(x, full, exit)
+                let report: Inst = m.insts[usize(f.first_of(x, full, usize(target)))]
+                if report.op.is_panic() {
+                    try f->check_uses(m.uses(report), mut ordered)
+                }
+            }
+            let op: Op = i.op
+            match op {
+                Op.Lifetime => {
+                    let bit: u32 = f.bit[usize(op.slot.index)]
+                    if bit != NONE {
+                        f.lives[usize(op.slot.index)]->cover(u32(at))
+                        mark(mut f.live, bit, op.live)
+                    }
+                }
+                Op.Load => try f->walk_access(i, op.mem, uses)
+                Op.Store => try f->walk_access(i, op.mem, uses)
+                Op.Address => {
+                    if x.scan.points[at].def != NO_PREG {
+                        let cell: Origin = f.flag[usize(op.slot.index)]
+                        f->pin(cell)
+                    }
+                }
+                Op.Canonical => {
+                    if op.lane != core::Lane.Ptr {
+                        let origin: Origin = f.root[usize(uses[0].value.index)]
+                        f->pin(origin)
+                    } else {
+                        f->propagate(m, i)
+                    }
+                }
+                Op.Lea, Op.LeaDisp => f->propagate(m, i)
+                Op.Jump, Op.Ret, Op.ForeignCall, Op.CallIndirect, Op.StackArg, Op.ScalarSelect => {
+                    for o in uses {
+                        let origin: Origin = f.root[usize(o.value.index)]
+                        f->pin(origin)
+                    }
+                }
+                _ => {
+                    // A load another instruction reads in place: no result
+                    // holds what it read, so a flag slot it reads keeps its
+                    // bytes.
+                    let mem: ?Memory = m.memory_read(op)
+                    if mem != null && mem.slot != null {
+                        let s = usize(mem.slot.index)
+                        if f.bit[s] != NONE && !is_live(f.live, f.bit[s]) {
+                            return FrameError.OutsideExtent
+                        }
+                        let cell: Origin = f.flag[s]
+                        f->pin(cell)
+                    }
+                }
+            }
+            let d: ?Operand = i.dst
+            if d != null {
+                f.defined[usize(d.value.index)] = true
+            }
+        }
+        f->cover(u32(end - 1))
+    }
+    if !ordered {
+        for s in f.owner {
+            f.lives[usize(s)].pinned = true
+        }
+    }
+}
+
+/// A load's or a store's slot must be live where it is bounded; a flag
+/// cell's address flows into what a load of it defines, and a stored
+/// address that isn't its flag cell's own pins its home.
+fn (f: mut Frame)->walk_access(i: Inst, mem: Memory, uses: []Operand) !FrameError {
+    let cell: Origin
+    if mem.slot != null {
+        let s = usize(mem.slot.index)
+        if f.bit[s] != NONE && !is_live(f.live, f.bit[s]) {
+            return FrameError.OutsideExtent
+        }
+        cell = f.flag[s]
+    } else {
+        cell = NO_ORIGIN
+    }
+    if cell.bit != NONE {
+        if !f.flag_slot(mem) {
+            f->pin(cell)
+        }
+        let d: ?Operand = i.dst
+        if d != null {
+            f.root[usize(d.value.index)] = cell
+        }
+    }
+    // A load and a store of a constant have no value operand.
+    let stored: ?ValueId = i.op.stored_value(uses)
+    if stored != null {
+        let origin: Origin = f.root[usize(stored.index)]
+        if !f.flag_slot(mem) || cell.bit != origin.bit {
+            f->pin(origin)
+        }
+    }
+}
+
+/// Block `k`'s terminator targets: a run of the control flow's successors.
+fn (f: Frame).targets_of(x: Allocator, full: bool, k: usize) [2]usize {
+    if full {
+        return [usize(x.live.cfg.term_start[k]), usize(x.live.cfg.succ_start[k + 1])]
+    }
+    return [usize(f.cfg.term_start[k]), usize(f.cfg.succ_start[k + 1])]
+}
+
+fn (f: Frame).successor(x: Allocator, full: bool, j: usize) u32 {
+    if full {
+        return x.live.cfg.succ[j]
+    }
+    return f.cfg.succ[j]
+}
+
+/// `incoming[into..]` merges `incoming[from..]` through the transfer at
+/// `change` (`side`: of `side_flows`).
+fn (f: mut Frame)->merge_from(
+    into: usize,
+    from: usize,
+    change: usize,
+    side: bool,
+    words: usize,
+) bool {
+    if (f.incoming[from].live | f.incoming[from].dead) == 0 {
+        return false
+    }
+    var changed = false
+    for w in 0..<words {
+        let dest: Flow = f.incoming[into + w]
+        let entry: Flow = f.incoming[from + w]
+        let writes: Flow
+        if side {
+            writes = f.side_flows[change + w]
+        } else {
+            writes = f.transfer[change + w]
+        }
+        let live: u64 = dest.live | writes.live | (entry.live & ~writes.dead)
+        let dead: u64 = dest.dead | writes.dead | (entry.dead & ~writes.live)
+        if live == dest.live && dead == dest.dead {
+            continue
+        }
+        f.incoming[into + w] = Flow{ live: live, dead: dead }
+        changed = true
+    }
+    return changed
+}
+
+fn (f: Frame).block_index(x: Allocator, full: bool, b: BlockId) u32 {
+    if full {
+        return x.live.cfg.index[usize(b.index)]
+    }
+    return f.cfg.index[usize(b.index)]
+}
+
+fn (f: Frame).first_of(x: Allocator, full: bool, k: usize) u32 {
+    if full {
+        return x.live.cfg.first[k]
+    }
+    return f.cfg.first[k]
+}
+
+/// A frame or slab offset must fit the target's signed displacement.
+fn frame_offset(bytes: u64) ?i32 {
+    return i32.checked(bytes)
+}
+
+fn (op: Op).is_panic() bool {
+    match op {
+        Op.Panic => return true
+        _ => return false
+    }
+}
+
+fn (op: Op).is_store() bool {
+    match op {
+        Op.Store => return true
+        _ => return false
+    }
+}
