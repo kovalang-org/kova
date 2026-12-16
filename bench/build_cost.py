@@ -27,6 +27,7 @@ from build_scale.gen import write_package
 from shared_host import SHARED_HOST
 
 SIZES = {'10k': 10_000, '30k': 30_000, '100k': 100_000}
+RELEASE_COMPILE_CAP_PERCENT = 15
 ONLY = (*SIZES, 'llm_server', 'http_tls')
 METRICS = ('cpu_us', 'peak_kib', 'max_rss_kib', 'wall_ns')
 WIDTHS = (1, 4, 8, 12)
@@ -495,7 +496,9 @@ def report(data, previous):
                     if 'physical_lines' in row:
                         scale[cache, name] = cpu
                     if {'clang'} & (row['lanes'].keys() | row['errors'].keys() | cached.keys()):
-                        verdict = 'not measured' if cpu is None or not clang else 'pass' if 4 * cpu <= clang else 'over budget'
+                        verdict = 'not measured'
+                        if cpu is not None and clang:
+                            verdict = 'pass' if 100 * cpu <= RELEASE_COMPILE_CAP_PERCENT * clang else 'over budget'
                         budget.append((inputs.marked(name, row.get('source_changed')), cache, ratio(cpu, clang), verdict))
         alias = ', '.join(f'`{key}`' for key in row['actions'])
         omitted = '; '.join(f'{inputs.lane_name(lane)}: {reason}' for lane, reason in row['excluded'].items())
@@ -514,10 +517,11 @@ def report(data, previous):
             *(['## Release compile instrument', 'Separate cold builds, without spill recording; not on the build-cost clock.',
                table('Workload,Lane,Compile instructions:u', compile_)] if compile_ else []),
             *(['## Release compile budget',
-               'Pass means native CPU ≤ ¼ of Kova via C\'s, before rounding: its captured Clang `-O2` compile and link '
-               'steps, replayed. The edit rebuilds the app translation unit and relinks; the earlier back end\'s C '
-               'emission is not on its clock.',
-               table('Workload,Cache,Kova / Kova via C CPU,Verdict', budget)] if budget else []),
+               f'Pass means native CPU ≤ {RELEASE_COMPILE_CAP_PERCENT}% of Kova via C\'s, before rounding: '
+               'its captured Clang `-O2` compile and link steps, replayed. The edit rebuilds the app translation unit '
+               'and relinks; the earlier back end\'s C emission is not on its clock.',
+               table(f'Workload,Cache,Kova / Kova via C CPU,Verdict (≤ {RELEASE_COMPILE_CAP_PERCENT}%)', budget)]
+              if budget else []),
             *(['## Build scaling', 'Serial release CPU at 100k must not exceed either linear projection '
                '(10× 10k and 3⅓× 30k). This tests the generated series, not arbitrary source.',
                table('Cache,100k / 10k,100k / 30k,Verdict', linear)] if linear else []),

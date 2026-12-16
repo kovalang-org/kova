@@ -241,10 +241,12 @@ class BuildCostTest(unittest.TestCase):
         def series(**cpu):
             return [dict(samples=[dict(lane=lane, cache=cache, round=0, cpu_us=v, peak_kib=v * 1024,
                                        max_rss_kib=v * 128, wall_ns=v * 1000)
-                                  for lane, v in cpu.items() for cache in ('cold', 'edit')])]
+                                  for lane, times in cpu.items()
+                                  for cache, v in zip(('cold', 'edit'), times, strict=True)])]
 
-        results = {n: {'release': {'1': series(native=cpu)}} for n, cpu in zip(cost.SIZES, (20, 40, 100), strict=True)}
-        results['map'] = {'release': {'1': series(native=900, clang=4000)}}
+        results = {n: {'release': {'1': series(native=(cpu, cpu))}}
+                   for n, cpu in zip(cost.SIZES, (20, 40, 100), strict=True)}
+        results['map'] = {'release': {'1': series(native=(600, 450), clang=(4000, 3000))}}
         rows = {n: dict(lanes={'native': {'hashes': {}, 'edit': ['m', 'a', 'b']}}, actions=[], errors={}, excluded={})
                 for n in results}
         rows['map']['lanes']['clang'] = deepcopy(rows['map']['lanes']['native'])
@@ -253,22 +255,25 @@ class BuildCostTest(unittest.TestCase):
         data = dict(mode='quiet', config=dict(smoke=False, build_reps=1), build_method={}, build_results=results,
                     prepare=dict(tools={}, build_rows=rows))
         past = deepcopy(data)
-        past['build_results']['map']['release']['1'][0]['samples'][0]['cpu_us'] = 1000
+        past['build_results']['map']['release']['1'][0]['samples'][0]['cpu_us'] = 750
         tables, notes = cost.report(data, past)
-        self.assertIn('0.225×', tables['map'][1])
+        self.assertIn('0.150×', tables['map'][1])
         rows['map']['source_changed'] = 'source changed since capture: main.kova (why)'
         labelled, labelled_notes = cost.report(data, past)
         self.assertEqual(labelled['map'][:2], ['### map build', rows['map']['source_changed']])
-        self.assertIn('| map (source edited after its Kova via C capture) | cold | 0.225× | pass |', '\n'.join(labelled_notes))
+        self.assertIn('| map (source edited after its Kova via C capture) | cold | 0.150× | pass |', '\n'.join(labelled_notes))
         del rows['map']['source_changed']
         summary = '\n'.join(notes)
-        self.assertIn('| map | cold | 0.225× | pass |', summary)
+        self.assertIn('| Workload | Cache | Kova / Kova via C CPU | Verdict (≤ 15%) |', summary)
+        self.assertIn('| map | cold | 0.150× | pass |', summary)
+        self.assertIn('| map | edit | 0.150× | pass |', summary)
         self.assertIn('| cold | 5.000× | 2.500× | pass |', summary)
-        self.assertIn('| map | native | release | cold | 1 | -10.00% | +0.00% | +0.00% | +0.00% |', summary)
-        results['map']['release']['1'][0]['samples'][1]['cpu_us'] = 1001
+        self.assertIn('| map | native | release | cold | 1 | -20.00% | +0.00% | +0.00% | +0.00% |', summary)
+        # The edit exceeds the cap by 1 µs but still displays as 0.150×.
+        results['map']['release']['1'][0]['samples'][1]['cpu_us'] = 451
         results['100k']['release']['1'][0]['samples'][1]['cpu_us'] = 150
         summary = '\n'.join(cost.report(data, {})[1])
-        self.assertIn('| map | edit | 0.250× | over budget |', summary)
+        self.assertIn('| map | edit | 0.150× | over budget |', summary)
         self.assertIn('| edit | 7.500× | 3.750× | above linear |', summary)
         past['prepare']['build_rows']['map']['lanes']['native']['edit'] = ['m', 'a', 'c']
         self.assertIn('not comparable', '\n'.join(cost.report(data, past)[1]))

@@ -87,7 +87,7 @@ class ReferencesTest(unittest.TestCase):
         tables, notes = cost.report(data, {})
         self.assertIn('| Kova via C (cached 2026-12-01) | release | cold | 1 | 1 | 0.500 [0.500, 0.500] | 0.200× |',
                       '\n'.join(tables['map']))
-        self.assertIn('| map | cold | 0.200× | pass |', '\n'.join(notes))
+        self.assertIn('| map | cold | 0.200× | over budget |', '\n'.join(notes))
 
 
 if __name__ == '__main__':

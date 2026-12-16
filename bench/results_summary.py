@@ -252,8 +252,10 @@ def render(data, targets=None):
         'packages the program uses. Edit builds rebuild after a one-line change. The dev tier is `kova build`, '
         '`go build -gcflags=\'-N -l\'` and `cargo build`; release is `kova build --release`, `go build` and '
         '`cargo build --release`. Kova via C builds in release only and replays the captured Clang compile and link '
-        'steps; the time the earlier back end took to emit the C is not counted. Group peak is the peak memory of the '
-        'build\'s whole process group, page cache charged to it included; K is the number of concurrent builds. Rows with no runtime figures are built only'
+        'steps; the time the earlier back end took to emit the C is not counted. For each serial release build row '
+        f'with a Kova via C measurement, Kova CPU must be at most {build_cost.RELEASE_COMPILE_CAP_PERCENT}% of that '
+        'lane\'s CPU before rounding. Group peak is the peak memory of the build\'s whole process group, page cache '
+        'charged to it included; K is the number of concurrent builds. Rows with no runtime figures are built only'
         + (f'; {", ".join(generated)} are generated Kova packages of that many lines' if generated else '') + '.',
         table('Workload,Tier,Cache,K,Kova CPU (ms),Kova group peak (MiB),CPU / Kova via C,CPU / Go,CPU / Rust',
               compilation),
