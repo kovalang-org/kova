@@ -676,6 +676,10 @@ const Compile = struct {
             // In the translation's arena, which outlives the body's passes.
             const out = try g.a.create(G.Graph);
             out.* = (try Transport.rewrite(g.a, g, b.logical)) orelse return translated orelse k.verify(g, null);
+            if (comptime @import("build_options").graph_kernel) {
+                const recorder = @import("opt/kernel_trace.zig");
+                if (recorder.active) |t| t.noteTransport(g, b.logical, out);
+            }
             // A rebuilt entry keeps no projection identities, as after a pass.
             const transformed = try k.verifyWith(out, if (g.shape.transport != null) "transport" else null, b.shapes);
             k.observe("translated", if (translated != null) "verified" else "unchecked", g);

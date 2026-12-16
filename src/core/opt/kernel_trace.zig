@@ -1,4 +1,4 @@
-//! Observe Simplify's decided terms/edits and the graphs it actually emits.
+//! Observe the inputs and outputs of selected core graph rewrites.
 const std = @import("std");
 const G = @import("../graph.zig");
 const Rebuild = @import("rebuild.zig");
@@ -7,6 +7,7 @@ const A = std.mem.Allocator;
 
 // Leave the generic KOVA_INTERNAL_* test-cache exclusion untouched.
 pub const env_name = "KOVA_GRAPH_KERNEL_TAPE";
+pub const mode_env = "KOVA_GRAPH_KERNEL_MODE";
 pub threadlocal var active: ?*Trace = null;
 
 pub const Trace = struct {
@@ -14,21 +15,32 @@ pub const Trace = struct {
     output: wire.Tape,
     failed: bool = false,
 
-    pub fn init(a: A) Trace {
-        var t: Trace = .{ .input = .{ .a = a }, .output = .{ .a = a } };
-        t.input.word(wire.magic) catch {
-            t.failed = true;
-        };
-        t.input.node(@as(G.Op, .{ .convert = @fromBackingInt(0) })) catch {
-            t.failed = true;
-        };
-        t.input.node(@as(G.Op, .{ .numeric_convert = .{ .value = @fromBackingInt(0) } })) catch {
-            t.failed = true;
-        };
-        t.input.lane(.{ .int = .{ .bits = 64, .signed = true } }) catch {
+    transport: bool,
+
+    pub fn init(a: A, transport: bool) Trace {
+        var t: Trace = .{ .input = .{ .a = a }, .output = .{ .a = a }, .transport = transport };
+        t.header() catch {
             t.failed = true;
         };
         return t;
+    }
+
+    fn header(t: *Trace) A.Error!void {
+        const input = &t.input;
+        if (t.transport) {
+            try input.word(wire.transport_magic);
+            const Tag = std.meta.Tag(G.Op);
+            for ([_]Tag{ .call, .iconst, .ptr_add, .load, .store, .call_lane }) |tag| {
+                try input.word(@backingInt(tag));
+            }
+            try input.lane(G.word);
+            try input.lane(.ptr);
+        } else {
+            try input.word(wire.magic);
+            try input.node(@as(G.Op, .{ .convert = @fromBackingInt(0) }));
+            try input.node(@as(G.Op, .{ .numeric_convert = .{ .value = @fromBackingInt(0) } }));
+            try input.lane(.{ .int = .{ .bits = 64, .signed = true } });
+        }
     }
 
     pub fn deinit(t: *Trace) void {
@@ -37,7 +49,7 @@ pub const Trace = struct {
     }
 
     pub noinline fn note(t: *Trace, g: *const G.Graph, terms: []const ?G.Term, join: bool, lay: Rebuild.Layout, acts: []const Rebuild.Action, ops: []const G.Op, discharged: []const bool, moved: []const Rebuild.Moved, out: *const G.Graph) void {
-        if (t.failed) return;
+        if (t.failed or t.transport) return;
         t.record(g, terms, join, lay, acts, ops, discharged, moved, out) catch {
             t.failed = true;
         };
@@ -74,6 +86,58 @@ pub const Trace = struct {
         }
         try wire.layout(&t.output, lay);
         try wire.graph(&t.output, out, &.{});
+    }
+
+    pub noinline fn noteTransport(t: *Trace, g: *const G.Graph, shapes: []const G.Shape, out: *const G.Graph) void {
+        if (t.failed or !t.transport or g.shape.transport != null) return;
+        t.recordTransport(g, shapes, out) catch {
+            t.failed = true;
+        };
+    }
+
+    fn recordTransport(t: *Trace, g: *const G.Graph, shapes: []const G.Shape, out: *const G.Graph) A.Error!void {
+        var plans: std.AutoArrayHashMapUnmanaged(u32, *const G.Transport) = .empty;
+        defer plans.deinit(t.input.a);
+        var shape_count: u32 = 0;
+        var ordinary = false;
+        for (g.blocks.items) |b| {
+            if (b.term == null) continue;
+            for (g.insts.items[b.start..][0..b.count]) |*i| if (i.op == .call) {
+                const id = @backingInt(i.op.call.callee);
+                if (shapes[id].transport) |plan| {
+                    try plans.put(t.input.a, id, plan);
+                } else ordinary = true;
+            };
+        }
+        if (plans.count() == 0 or !ordinary) return;
+        // The dispatch scans the whole instruction column, including rows
+        // outside the terminated blocks. Size the reconstructed shape table
+        // for every direct call; its query stops at the first transported one.
+        for (g.insts.items) |*i| if (i.op == .call) {
+            const id = @backingInt(i.op.call.callee);
+            shape_count = @max(shape_count, id + 1);
+            if (shapes[id].transport) |plan| try plans.put(t.input.a, id, plan);
+        };
+        const input = &t.input;
+        try input.word(1);
+        try wire.graph(input, g, &.{});
+        try input.word(shape_count);
+        try input.len(plans.count());
+        for (plans.keys(), plans.values()) |id, plan| {
+            try input.word(id);
+            try leaves(input, plan.result);
+            try input.len(plan.params.len);
+            for (plan.params) |home| try leaves(input, home);
+        }
+        try wire.graph(&t.output, out, &.{});
+    }
+
+    fn leaves(input: *wire.Tape, home: ?G.Leaves) A.Error!void {
+        try input.word(if (home) |p| p.len else 0);
+        if (home) |p| for (p.lanes()) |part| {
+            try input.word(part.offset);
+            try input.lane(part.ty);
+        };
     }
 
     pub fn write(t: *Trace, io: std.Io, path: []const u8) !void {

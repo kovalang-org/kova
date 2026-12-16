@@ -44,7 +44,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`facts_census.zig`](facts_census.zig) — Opt-in integrity checks and retained-storage accounting for exported facts.
 - [`facts_obligations.zig`](facts_obligations.zig) — Qualification-only ownership inventory.
 - [`format.zig`](format.zig) — The formatter.
-- [`graph_kernel.zig`](graph_kernel.zig) — Standalone driver for the recorded Simplify graph kernel.
+- [`graph_kernel.zig`](graph_kernel.zig) — Standalone driver for the recorded core graph kernels.
 - [`instances.zig`](instances.zig) — Visit a checked body for specialization: resolve its types, calls and tables.
 - [`io_backend.zig`](io_backend.zig) — Choose the runtime's real-I/O backend for a checked executable.
 - [`io_failure.zig`](io_failure.zig) — A failed read or write of a file, as `kova` reports it: the operation, the path and a fix (design/tooling.md, Tooling).
@@ -253,8 +253,8 @@ See [README](README.md) for the pipeline and entry points.
 - [`hoist_invariants.zig`](core/opt/hoist_invariants.zig) — Hoist fixed scalar reads and their IEEE arithmetic out of a natural loop.
 - [`inline.zig`](core/opt/inline.zig) — Splice a batch selected against the frozen caller.
 - [`inline_test.zig`](core/opt/inline_test.zig) — Graph fixtures for splice policy and invariants that program output alone cannot distinguish from leaving the call in place.
-- [`kernel_trace.zig`](core/opt/kernel_trace.zig) — Observe Simplify's decided terms/edits and the graphs it actually emits.
-- [`kernel_wire.zig`](core/opt/kernel_wire.zig) — Private, little-endian fixture wire for the Simplify layout/rebuild pilot.
+- [`kernel_trace.zig`](core/opt/kernel_trace.zig) — Observe the inputs and outputs of selected core graph rewrites.
+- [`kernel_wire.zig`](core/opt/kernel_wire.zig) — Private, little-endian fixture wire for the graph replay pilots.
 - [`lanes.zig`](core/opt/lanes.zig) — Bytes of a scalar value as another scalar: a part of a wider integer read out, or written in.
 - [`leading_guard.zig`](core/opt/leading_guard.zig) — A large callee's cheap entry paths.
 - [`lookup_table.zig`](core/opt/lookup_table.zig) — Switch to table: a body whose every path returns constants chosen by one input key, as a `match` on an enum whose arms return literal records or scalars, reads its result from a read-only table instead.

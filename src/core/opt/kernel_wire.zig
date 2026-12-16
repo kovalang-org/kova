@@ -1,10 +1,11 @@
-//! Private, little-endian fixture wire for the Simplify layout/rebuild pilot.
+//! Private, little-endian fixture wire for the graph replay pilots.
 //! Node rows separate references the kernel rewrites from immutable metadata.
 const std = @import("std");
 const G = @import("../graph.zig");
 const A = std.mem.Allocator;
 
 pub const magic: u32 = 0x31474b53; // SKG1
+pub const transport_magic: u32 = 0x31544743; // CGT1
 pub const none: u32 = std.math.maxInt(u32);
 
 pub const Tape = struct {

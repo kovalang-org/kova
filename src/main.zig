@@ -259,7 +259,7 @@ fn runGraphRecordingCli(arena: Allocator, io: Io, env: *std.process.Environ.Map,
         if (enable_checker_kernel) return runRecordingCli(arena, io, env, stdout, stderr, args);
         return runCli(arena, io, env, stdout, stderr, args);
     };
-    var graph_trace: recorder.Trace = .init(std.heap.page_allocator);
+    var graph_trace: recorder.Trace = .init(std.heap.page_allocator, std.mem.eql(u8, env.get(recorder.mode_env) orelse "", "transport"));
     defer graph_trace.deinit();
     recorder.active = &graph_trace;
     defer recorder.active = null;
