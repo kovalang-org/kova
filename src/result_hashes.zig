@@ -2,7 +2,12 @@
 //! `check MODULE FILE NAME KEY HASH DIAGS REWRITES`: diagnostics, with places and fixes,
 //! and pending rewrites. `frag FORM SYMBOL KEY HASH CODE DATA FIXUPS PC`: code, data
 //! (locations included), symbols and fixups by name, and PC-table rows. Results are
-//! BLAKE3 truncated to 64 bits. `cpu NS FUNCTIONS` times pass-1 fingerprints and keys.
+//! BLAKE3 truncated to 64 bits. `frag-order IMAGE FORM ORDINAL HASH` binds every
+//! native fragment's combined payload hash to its zero-based position in the
+//! completed emission list, before linking or selecting a hosted test's image.
+//! It includes emitted runtime adapters but not runtime objects added by the linker.
+//! Emission lists are numbered from one. Neither number is part of a cache key.
+//! `cpu NS FUNCTIONS` times pass-1 fingerprints and keys.
 //! `global WARNING` records diagnostics recomputed across bodies, never replayed.
 //! `contain READS OUTSIDE` reports the optional declaration-read audit.
 //! `world KIND SUMMARIES FRAGMENTS`: a package world (exact, carried or new) and its
@@ -43,7 +48,8 @@ pub const State = struct {
     // Compare results, not the keys of two different declaration tables.
     prefix_diff: bool = false,
     body_hit: bool = false,
-    diff_image: ?usize = null,
+    qualify_images: bool = false,
+    emitted_images: usize = 0,
     only: bool = false,
     reads: u64 = 0,
     outside: u64 = 0,
@@ -823,16 +829,13 @@ fn keyOf(keys: *const fp.Keys, recipes: *image.NameMap(fp.Body), image_key: *?st
     return k.finish();
 }
 
-pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !void {
-    const s = active orelse return;
-    const form = imageForm(p);
+pub fn noteFragments(s: *State, p: *const plan.Plan, fragments: []const image.Fragment) !void {
     if (!s.dumping) return;
+    const form = imageForm(p);
     // One build can emit the root and several cmd/ programs. Qualify the
     // differential's symbols before sorting mixes those images together.
-    const prefix = if (s.diff_image) |*i| blk: {
-        i.* += 1;
-        break :blk try std.fmt.allocPrint(s.a, "{d}:", .{i.*});
-    } else "";
+    s.emitted_images += 1;
+    const prefix = if (s.qualify_images) try std.fmt.allocPrint(s.a, "{d}:", .{s.emitted_images}) else "";
     if (s.prefix_diff) {
         try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "image\t{s}{s}\trelease={} system={} own-file={} handoffs={d} raw-pointers={}", .{ prefix, form, p.release, p.system_link, p.own_file, p.handoff_entries, p.test_raw_pointers }));
         for (p.roots, 0..) |root, i| {
@@ -847,22 +850,15 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
             for (header.names) |name| try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "c\t{s}{s}\t{s}", .{ prefix, header.shown, name }));
         }
     }
-    for (fragments) |f| {
-        const own = for (f.symbols) |sym| switch (sym.linkage) {
-            .global, .exported => |d| break d.name,
-            else => {},
-        } else continue;
-        const key = if (f.from_pack or s.prefix_diff) null else fragmentKey(s, p, own);
-        if (key == null and !f.from_pack and !s.all_fragments) continue;
-        const l = if (key) |k| try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k }) else try std.fmt.allocPrint(s.a, "{s}|{s}\t{s}:{s}:{s}|{s}", .{ own.scope, own.spelling, if (f.from_pack) "pack" else "raw", form, own.scope, own.spelling });
+    for (fragments, 0..) |f, ordinal| {
         var code: Blake3 = .init(.{});
         var data: Blake3 = .init(.{});
         var pc: Blake3 = .init(.{});
         var fix: Blake3 = .init(.{});
         for (f.sections) |sec| {
             const h = if (sec.pc_table) &pc else if (sec.permissions == .code) &code else &data;
-            var head: [32]u8 = undefined;
-            h.update(try std.fmt.bufPrint(&head, "{t}|{d}|{d}|{t}|", .{ sec.permissions, sec.alignment.toByteUnits(), sec.zero_fill, sec.storage }));
+            var head: [96]u8 = undefined;
+            h.update(std.fmt.bufPrint(&head, "{t}|{d}|{d}|{t}|", .{ sec.permissions, sec.alignment.toByteUnits(), sec.zero_fill, sec.storage }) catch unreachable);
             h.update(sec.bytes);
         }
         for (f.symbols) |sym| hashSymbol(&fix, sym);
@@ -880,8 +876,67 @@ pub fn noteFragments(p: *const plan.Plan, fragments: []const image.Fragment) !vo
         all.update(&hd);
         all.update(&hf);
         all.update(&hp);
-        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, prefix, l, &digest(&all), &hc, &hd, &hf, &hp }));
+        const payload = digest(&all);
+        // Record the position before filtering out unkeyed or unnamed fragments.
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag-order\t{d}\t{s}\t{d}\t{x}", .{ s.emitted_images, form, ordinal, &payload }));
+
+        const own = for (f.symbols) |sym| switch (sym.linkage) {
+            .global, .exported => |d| break d.name,
+            else => {},
+        } else continue;
+        const key = if (f.from_pack or s.prefix_diff) null else fragmentKey(s, p, own);
+        if (key == null and !f.from_pack and !s.all_fragments) continue;
+        const l = if (key) |k| try std.fmt.allocPrint(s.a, "{s}|{s}\t{x}", .{ own.scope, own.spelling, &k }) else try std.fmt.allocPrint(s.a, "{s}|{s}\t{s}:{s}:{s}|{s}", .{ own.scope, own.spelling, if (f.from_pack) "pack" else "raw", form, own.scope, own.spelling });
+        try s.lines.append(s.a, try std.fmt.allocPrint(s.a, "frag\t{s}\t{s}{s}\t{x}\t{x}\t{x}\t{x}\t{x}", .{ form, prefix, l, &payload, &hc, &hd, &hf, &hp }));
     }
+}
+
+test "sorted fragment payload rows agree after a swap but order receipts differ" {
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const p: plan.Plan = .{
+        .a = a,
+        .module = .{ .types = .{}, .functions = .{}, .tests = &.{} },
+        .convention = .sysv,
+        .roots = &.{},
+        .checked_heap = false,
+        .system_link = false,
+        .hosted_program = true,
+        .optimise = .release,
+    };
+    const first: image.Fragment = .{
+        .from_pack = true,
+        .sections = &.{.{ .permissions = .code, .bytes = "body" }},
+        .symbols = &.{.{ .linkage = .{ .global = .{ .name = .init("", "first"), .range = .{ .section = 0, .size = 4 } } } }},
+    };
+    var second = first;
+    second.symbols = &.{.{ .linkage = .{ .global = .{ .name = .init("", "second"), .range = .{ .section = 0, .size = 4 } } } }};
+    const helper: image.Fragment = .{ .sections = &.{.{ .permissions = .code, .bytes = "helper" }}, .symbols = &.{} };
+    var left: State = .{ .a = a, .dumping = true };
+    var right = left;
+    try noteFragments(&left, &p, &.{ first, second, helper });
+    try noteFragments(&right, &p, &.{ second, helper, first });
+    for ([_]*State{ &left, &right }) |s| {
+        try std.testing.expectEqual(5, s.lines.items.len);
+        std.mem.sort([]const u8, s.lines.items, {}, less);
+    }
+    for (left.lines.items[0..2], right.lines.items[0..2]) |lhs, rhs| {
+        try std.testing.expect(std.mem.startsWith(u8, lhs, "frag\t"));
+        try std.testing.expectEqualStrings(lhs, rhs);
+    }
+    const prefix = "frag-order\t1\thosted\t";
+    for (left.lines.items[2..], right.lines.items[2..], 0..) |lhs, rhs, ordinal| {
+        const slot = try std.fmt.allocPrint(a, "{s}{d}\t", .{ prefix, ordinal });
+        try std.testing.expect(std.mem.startsWith(u8, lhs, slot));
+        try std.testing.expect(std.mem.startsWith(u8, rhs, slot));
+        try std.testing.expect(!std.mem.eql(u8, lhs, rhs));
+    }
+    // The unnamed helper moved from 2 to 1: the payload stayed the same.
+    try std.testing.expectEqualStrings(left.lines.items[4][prefix.len + 2 ..], right.lines.items[3][prefix.len + 2 ..]);
+
+    try noteFragments(&left, &p, &.{helper});
+    try std.testing.expect(std.mem.startsWith(u8, left.lines.items[5], "frag-order\t2\thosted\t0\t"));
 }
 
 fn hashSymbol(h: *Blake3, sym: image.Symbol) void {

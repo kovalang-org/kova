@@ -298,7 +298,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
                 }
                 const hashes = @import("../result_hashes.zig");
                 if (hashes.active) |dump| {
-                    try hashes.noteFragments(&p, f);
+                    try hashes.noteFragments(dump, &p, f);
                     // Stop at the fragments: the dump's alone, as nothing is linked or run.
                     if (dump.only) return 0;
                 }

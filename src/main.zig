@@ -263,7 +263,7 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         .dumping = path != null,
         .all_fragments = env.contains("KOVA_INTERNAL_RESULT_HASHES_ALL"),
         .prefix_diff = env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF"),
-        .diff_image = if (env.contains("KOVA_INTERNAL_STD_PACK_DIFF") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF")) 0 else null,
+        .qualify_images = env.contains("KOVA_INTERNAL_STD_PACK_DIFF") or env.contains("KOVA_INTERNAL_STD_PREFIX_DIFF"),
         .only = path != null and std.mem.eql(u8, env.get(hashes.only_env) orelse "", "1"),
         .contain = !isCheckBatch(args) and std.mem.eql(u8, env.get("KOVA_INTERNAL_CONTAIN") orelse "", "1"),
     };
@@ -636,6 +636,7 @@ pub fn run(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
 
 test {
     _ = @import("scratch_arena.zig");
+    _ = @import("result_hashes.zig");
     _ = @import("thread_owner.zig");
     _ = @import("driver/std_units.zig");
     _ = @import("std_prefix_image.zig");
