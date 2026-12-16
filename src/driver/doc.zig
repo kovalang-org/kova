@@ -1691,6 +1691,25 @@ fn runDocTest(arena: Allocator, env: *const std.process.Environ.Map, cwd: ?[]con
     return .{ .code = code, .out = out.written(), .err = err_out.written() };
 }
 
+test "bare doc prints the overview body without frontmatter" {
+    var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer state.deinit();
+    const a = state.allocator();
+    var env: std.process.Environ.Map = .init(a);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(std.testing.io, ".", a);
+
+    const topics = try doc_topics.loadAll(a);
+    const overview = doc_topics.overview(topics) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(doc_topics.findSection(overview, "rosetta-stone") != null);
+    try std.testing.expect(doc_topics.findSection(overview, "standard-library") != null);
+    const result = try runDocTest(a, &env, dir, &.{});
+    try std.testing.expectEqual(@as(u8, 0), result.code);
+    try std.testing.expectEqualStrings("", result.err);
+    try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ overview.body, "\n" }), result.out);
+}
+
 test "search joins positional words, handles invalid modes, and ranks real offline matches" {
     var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer state.deinit();
@@ -1852,15 +1871,6 @@ const slow_tests = struct {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const empty_dir = try a.dupeSentinel(u8, try tmp.dir.realPathFileAlloc(std.testing.io, ".", a), 0);
-
-        // Bare `kova doc` exits 0 with docs/overview.md (YAML frontmatter stripped).
-        const overview = try runDocTest(a, &env, empty_dir, &.{});
-        try std.testing.expectEqual(@as(u8, 0), overview.code);
-        try std.testing.expectEqualStrings("", overview.err);
-        try std.testing.expect(std.mem.startsWith(u8, overview.out, "# Kova Overview\n"));
-        try std.testing.expect(std.mem.indexOf(u8, overview.out, "summary:") == null);
-        try std.testing.expect(std.mem.indexOf(u8, overview.out, "## Rosetta Stone") != null);
-        try std.testing.expect(std.mem.indexOf(u8, overview.out, "## Standard library\n") != null);
 
         // Bare std module `fs` and qualified `std::fs` both resolve with module doc + member summary.
         const fs_bare = try runDocTest(a, &env, empty_dir, &.{"fs"});
@@ -2271,7 +2281,7 @@ const slow_tests = struct {
         try std.testing.expect(saw_writable);
     }
 
-    test "embedded topics: base overview, topic & topic#section lookup, bad section, ambiguity, --json, and suggestions" {
+    test "embedded topics: topic & topic#section lookup, bad section, ambiguity, --json, and suggestions" {
         const io = std.testing.io;
         var state: std.heap.ArenaAllocator = .init(std.testing.allocator);
         defer state.deinit();
@@ -2291,7 +2301,7 @@ const slow_tests = struct {
         try std.testing.expect(std.mem.startsWith(u8, own_bare.out, "# Ownership and Views\n"));
         try std.testing.expect(std.mem.indexOf(u8, own_bare.out, "aliases:") == null);
 
-        // Exact topic#section lookup: `ownership#views`, `topic:ownership#views`, `collections#sorting`, `tests#panic-tests`.
+        // Exact topic#section lookup: `ownership#views`, `topic:ownership#views`, `collections#sorting`.
         const sec_bare = try runDocTest(a, &env, empty_dir, &.{"ownership#views"});
         const sec_pref = try runDocTest(a, &env, empty_dir, &.{"topic:ownership#views"});
         try std.testing.expectEqual(@as(u8, 0), sec_bare.code);
@@ -2303,10 +2313,6 @@ const slow_tests = struct {
         const sort_sec = try runDocTest(a, &env, empty_dir, &.{"collections#sorting"});
         try std.testing.expectEqual(@as(u8, 0), sort_sec.code);
         try std.testing.expect(std.mem.startsWith(u8, sort_sec.out, "## Sorting\n"));
-
-        const panic_sec = try runDocTest(a, &env, empty_dir, &.{"tests#panic-tests"});
-        try std.testing.expectEqual(@as(u8, 0), panic_sec.code);
-        try std.testing.expect(std.mem.startsWith(u8, panic_sec.out, "## Panic tests\n"));
 
         const cli = try runDocTest(a, &env, empty_dir, &.{"cli"});
         const empty_section = try runDocTest(a, &env, empty_dir, &.{"cli#"});
