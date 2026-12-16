@@ -115,28 +115,7 @@ pub const Dump = struct {
         };
         try d.lanes.append(d.a, lane);
         var snapshot: Blake3 = .init(.{});
-        var i = table.written.start;
-        var j: u31 = 0;
-        for (units) |unit| {
-            const src = unit.src;
-            const file = try File.logical(src, d.a, table.list.packages);
-            bytes(&snapshot, file.package);
-            bytes(&snapshot, file.path);
-            bytes(&snapshot, src.text);
-            for (unit.file.decls) |decl| switch (decl) {
-                .func => |f| {
-                    const root: Root = .{ .ordinal = @intCast(i) };
-                    i += 1;
-                    const origin = try Origin.function(src, d.a, f, table.sigAt(root.ordinal).*, file);
-                    try lane.expect(root, origin, if (f.bodyless) .bodyless else if (f.body_incomplete) .incomplete else .deferred);
-                },
-                .@"test" => |t| {
-                    try lane.expect(.{ .ordinal = j, .test_ = true }, .{ .file = file, .span = bounded(src, t.start, t.end), .role = .test_body }, if (t.body_incomplete) .incomplete else .deferred);
-                    j += 1;
-                },
-                else => {},
-            };
-        }
+        try lane.seed(table, units, &snapshot);
         lane.snapshot = digest(&snapshot);
         return lane;
     }
@@ -187,7 +166,8 @@ fn less(_: void, x: []const u8, y: []const u8) bool {
 
 pub const Lane = struct {
     a: A,
-    mode: []const u8,
+    mode: []const u8 = "",
+    keys_only: bool = false,
     snapshot: Digest = undefined,
     duplicates: usize = 0,
     unkeyed: usize = 0,
@@ -221,8 +201,36 @@ pub const Lane = struct {
         }
     }
 
+    fn seed(lane: *Lane, table: *const tables.Table, units: []const checker.Unit, snapshot: ?*Blake3) Error!void {
+        var i = table.written.start;
+        var j: u31 = 0;
+        for (units) |unit| {
+            const src = unit.src;
+            const file = try File.logical(src, lane.a, table.list.packages);
+            if (snapshot) |h| {
+                bytes(h, file.package);
+                bytes(h, file.path);
+                bytes(h, src.text);
+            }
+            for (unit.file.decls) |decl| switch (decl) {
+                .func => |f| {
+                    const root: Root = .{ .ordinal = @intCast(i) };
+                    i += 1;
+                    const o = try Origin.function(src, lane.a, f, table.sigAt(root.ordinal).*, file);
+                    try lane.expect(root, o, if (f.bodyless) .bodyless else if (f.body_incomplete) .incomplete else .deferred);
+                },
+                .@"test" => |t| {
+                    try lane.expect(.{ .ordinal = j, .test_ = true }, .{ .file = file, .span = bounded(src, t.start, t.end), .role = .test_body }, if (t.body_incomplete) .incomplete else .deferred);
+                    j += 1;
+                },
+                else => {},
+            };
+        }
+    }
+
     fn expect(l: *Lane, root: Root, o: Origin, initial: Status) Error!void {
         try l.origins.put(l.a, @bitCast(root), o);
+        if (l.keys_only) return;
         const key = try o.key(l.a, null);
         const slot = try l.rows.getOrPut(l.a, key);
         if (slot.found_existing) {
@@ -384,6 +392,96 @@ pub const Lane = struct {
             const child: F.BodyKey = .{ .root = local.root, .lexical = &frame };
             try l.tree(table, nested, arguments, kind, .{ .body = anon.body, .witnesses = b.witnesses }, l.closure_edits.get(child), child);
         };
+    }
+};
+
+/// A source key is borrowed by the graph recorder without turning on body
+/// receipts (or any check, fact-export or cache option). The symbolic identity's
+/// address is a private join, preserved when a test is wrapped as a function.
+pub var core_keys: ?*CoreKeys = null;
+
+pub const CoreKeys = struct {
+    a: A,
+    bodies: std.AutoHashMapUnmanaged([*]const u8, Key) = .empty,
+    files: std.StringHashMapUnmanaged(File) = .empty,
+    snapshot: Digest = @splat(0),
+    failed: bool = false,
+
+    pub const Key = struct {
+        origin: Origin,
+        arguments: ?[]const u8,
+        text: []const u8,
+
+        pub fn closure(k: Key, a: A, siblings: []const C.Anon, i: usize) Error!Key {
+            const o = try k.origin.nested(a, siblings[0..i], siblings[i].span);
+            return .{ .origin = o, .arguments = k.arguments, .text = try o.key(a, k.arguments) };
+        }
+    };
+
+    pub fn file(k: *const CoreKeys, name: []const u8) File {
+        return k.files.get(name) orelse .{ .package = "external", .path = if (std.fs.path.isAbsolute(name)) std.fs.path.basename(name) else name };
+    }
+
+    pub fn capture(k: *CoreKeys, table: *const tables.Table, units: []const checker.Unit, module: *const C.Module, library_ids: []const u32, instances: anytype) Error!void {
+        // The next checked program can reuse the last one's addresses.
+        k.bodies.clearRetainingCapacity();
+        k.files.clearRetainingCapacity();
+        // Key extraction is not a dependency read of any audited body.
+        const reads = C.Reads.current;
+        C.Reads.current = null;
+        defer C.Reads.current = reads;
+        var scratch: @import("../scratch_arena.zig") = .{};
+        defer scratch.deinit();
+        var lane: Lane = .{ .a = scratch.allocator(), .keys_only = true };
+        var snapshot: Blake3 = .init(.{});
+        try lane.seed(table, units, &snapshot);
+        k.snapshot = digest(&snapshot);
+        for (units) |u| try k.addFile(u.src, table.list.packages);
+        // Unedited installed stubs are never reached. Do not decode them just
+        // to discover that they have no body in this image.
+        const first = module.firstLocal();
+        const locals = module.localFunctions();
+        for (locals[0 .. table.sigCount() - first], first..) |f, i| {
+            try k.addReached(&lane, table, f, @intCast(i));
+        }
+        for (library_ids, module.libraryFunctions()) |i, f| {
+            try k.addReached(&lane, table, f, i);
+        }
+        for (instances) |inst| {
+            const f = module.functionAt(inst.index);
+            if (!f.reached or f.identity == null) continue;
+            try k.addFunction(&lane, table, f.identity.?, inst.func, inst.args);
+        }
+        // Tests can be filtered or reordered later. At publication there is
+        // still one test slot per declaration.
+        for (module.tests, 0..) |t, i| if (t.identity) |id| {
+            const o = (try lane.origin(table, .{ .ordinal = @intCast(i), .test_ = true })) orelse continue;
+            try k.put(id, o, null);
+        };
+    }
+
+    fn addReached(k: *CoreKeys, lane: *Lane, table: *const tables.Table, f: C.Function, i: u32) Error!void {
+        if (!f.reached or f.generic) return;
+        if (f.identity) |id| try k.addFunction(lane, table, id, i, null);
+    }
+
+    fn addFile(k: *CoreKeys, src: *const diag.Source, packages: tables.PackageRows) Error!void {
+        const slot = try k.files.getOrPut(k.a, src.name);
+        if (!slot.found_existing) slot.value_ptr.* = try File.logical(src, k.a, packages);
+    }
+
+    fn addFunction(k: *CoreKeys, lane: *Lane, table: *const tables.Table, id: []const u8, i: u32, args: ?[]const C.Type) Error!void {
+        const sig = table.sigAt(i);
+        try k.addFile(sig.src, table.list.packages);
+        const o = (try lane.origin(table, .{ .ordinal = @intCast(i) })) orelse return;
+        try k.put(id, o, if (args) |as| try typeArguments(k.a, table, as) else null);
+    }
+
+    fn put(k: *CoreKeys, id: []const u8, origin: Origin, args: ?[]const u8) Error!void {
+        var o = origin;
+        o.file.package = try k.a.dupe(u8, o.file.package);
+        o.lexical = try k.a.dupe(u8, o.lexical);
+        try k.bodies.put(k.a, id.ptr, .{ .origin = o, .arguments = args, .text = try o.key(k.a, args) });
     }
 };
 

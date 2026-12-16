@@ -25,6 +25,11 @@ ALLOWED = {
         'inline for (@typeInfo(Rows).@"struct".field_names) |field| @field(r, field).deinit(a);': 1,
         'inline for (@typeInfo(Rows).@"struct".field_names) |field| @field(g, field) = @field(r, field);': 1,
     }),
+    'core/graph_receipt.zig': collections.Counter({
+        # Serialize graph and plan rows, not checked expression tags.
+        'try writeValue(w, @field(value, field));': 1,
+        '.@"struct" => |info| inline for (info.field_names) |name| e.add(field, @field(value, name)),': 1,
+    }),
     'core/mir.zig': collections.Counter({
         # Only the fields of MIR Rows, not checked expressions.
         'const list = &@field(r, field);': 1,

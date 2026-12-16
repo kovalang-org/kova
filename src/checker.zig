@@ -1317,6 +1317,11 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
             while (follower) |f| : (follower = f.shadow) f.graph.table = &dump.cache.?.table;
         }
     }
+    if (@import("checker/body_receipt.zig").core_keys) |keys| {
+        keys.capture(table, units, &module, functions.changed.keys(), made.instances) catch {
+            keys.failed = true;
+        };
+    }
     lowerBorrows(module);
     return module;
 }

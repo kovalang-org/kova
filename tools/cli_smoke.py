@@ -11,6 +11,7 @@ import sys
 import check_docs
 from checked_bodies import differences, read
 import core_check
+import core_graphs
 from kova_output import build_output_flags, built_targets, replay_commands, test_report
 from no_core_dumps import no_core_dumps
 
@@ -161,8 +162,10 @@ def dump_test_cache(kova, work, env):
     all_fragments = {'KOVA_INTERNAL_RESULT_HASHES_ALL': '1'}
     prefix = {'KOVA_INTERNAL_STD_PREFIX_DIFF': '1'}
     pack = {'KOVA_INTERNAL_STD_PACK_DIFF': '1'}
+    graph_path = work / 'pass-graphs.tsv'
+    graphs = {'KOVA_INTERNAL_CORE_GRAPHS': str(graph_path)}
     switches = (results, receipts, all_fragments, {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'},
-                dict(results, **all_fragments), dict(results, **prefix), dict(results, **pack))
+                dict(results, **all_fragments), dict(results, **prefix), dict(results, **pack), graphs)
     for extra in switches:
         for name in extra:
             options.pop(name, None)
@@ -178,6 +181,9 @@ def dump_test_cache(kova, work, env):
         for i, extra in enumerate(switches):
             result = invoke(f'pass-{i}', extra)
             assert (result.returncode, result.stdout, result.stderr) == (plain.returncode, plain.stdout, plain.stderr), (plain, result)
+        # Pass reuse happens after the image has been assembled from cached fragments.
+        assert core_graphs.read(graph_path.read_bytes())
+        graph_path.unlink()
 
 
 def checked_bodies(kova, work, env):
@@ -350,6 +356,116 @@ fn main() {
     read(dump.read_bytes())
 
 
+def core_graph_receipts(kova, work, env):
+    work.mkdir()
+    source = work / 'splice.kova'
+    original = """fn first(a: u32, b: u32) u32 {
+    return a ^ b
+}
+
+fn second(a: u32, b: u32) u32 {
+    return a | b
+}
+
+fn main() {
+    if first(1, 2) == 32 || second(3, 4) == 32 {
+        panic("unexpected result")
+    }
+}
+"""
+    env = dict(env, SOURCE_DATE_EPOCH='946684800')
+    command = [kova, 'build', '--release', '--no-cache', '--out-dir=out', source.name]
+
+    def build(label=None, text=original, opt='simplify.fold,inline,promote'):
+        source.write_text(text)
+        settings = dict(env, KOVA_INTERNAL_OPT=opt)
+        path = work / f'{label}.tsv'
+        if label:
+            settings['KOVA_INTERNAL_CORE_GRAPHS'] = str(path)
+        result = subprocess.run(command, cwd=work, env=settings, capture_output=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        return (path.read_bytes() if label else None,
+                (result.returncode, result.stdout, result.stderr, (work / 'out/splice').read_bytes()))
+
+    base, output = build('base')
+    same, again = build('same')
+    assert output == again == build()[1], 'recording changed the command result'
+    assert core_graphs.differences(base, same) == []
+
+    for label, changed in (('opcode', original.replace('a ^ b', 'a & b')),
+                           ('operand order', original.replace('a ^ b', 'b ^ a'))):
+        receipt, _ = build(label, changed)
+        diff = core_graphs.differences(base, receipt)
+        assert any('splice.kova[0,' in d and 'stage pre-opt: ops:' in d for d in diff), diff
+
+    receipt, _ = build('constant-bits', original.replace('first(1, 2)', 'first(7, 2)'))
+    diff = core_graphs.differences(base, receipt)
+    assert any('stage pre-opt: constants:' in d for d in diff), diff
+
+    receipt, _ = build('no-fold', opt='simplify.dead,inline,promote')
+    diff = core_graphs.differences(base, receipt)
+    assert not any('stage pre-opt:' in d for d in diff), diff
+    assert any('stage simplify-after-promote: ops:' in d for d in diff), diff
+
+    # Same admissions, in the wrong order; the graph rows still match.
+    rows = base.decode('ascii').splitlines()
+    x, y, *_ = [i for i, row in enumerate(rows) if row.startswith('inline-admission\t') and '"admitted"' in row]
+    a, b = rows[x].split('\t', 3), rows[y].split('\t', 3)
+    a[-1], b[-1] = b[-1], a[-1]
+    rows[x], rows[y] = '\t'.join(a), '\t'.join(b)
+    diff = core_graphs.differences(base, ('\n'.join(rows) + '\n').encode('ascii'))
+    assert len(diff) == 1 and 'tape' in diff[0] and 'inline-admission' in diff[0], diff
+
+    # Swap the two returned operands. After simplify removes the return
+    # copies, the operations agree but the blocks return different values.
+    branch = """fn choice(a: bool, b: u32, c: u32) u32 {
+    if a {
+        return %s
+    }
+    return %s
+}
+
+fn main() {
+    if choice(false, 3, 4) == 0 {
+        panic("unexpected result")
+    }
+}
+"""
+    left, _ = build('return-left', branch % ('b', 'c'), opt='simplify')
+    right, _ = build('return-right', branch % ('c', 'b'), opt='simplify')
+    diff = core_graphs.differences(left, right)
+    assert any('splice.kova[0,' in d and 'stage simplify: blocks:' in d for d in diff), diff
+
+    # Compare equivalent cold and warm caches, including their admission stats.
+    cached = dict(env, KOVA_CACHE='1', KOVA_CACHE_VERIFY='0', KOVA_INTERNAL_CACHE_STATS='1')
+    source.write_text(original)
+    build_dev = [kova, 'build', '--out-dir=out', source.name]
+    results = {}
+    cold_graphs = None
+    for observer in ('off', 'on'):
+        settings = dict(cached, XDG_CACHE_HOME=str(work / f'cache-{observer}'))
+        for state, hits in (('cold', 0), ('warm', 3)):
+            dump = work / f'{state}.tsv'
+            if observer == 'on':
+                settings['KOVA_INTERNAL_CORE_GRAPHS'] = str(dump)
+            result = subprocess.run(build_dev, cwd=work, env=settings, capture_output=True, timeout=30)
+            assert result.returncode == 0 and f'fragments {hits} hit {3 - hits} written'.encode() in result.stderr, result
+            observed = (result.stdout, result.stderr, (work / 'out/splice').read_bytes())
+            if observer == 'off':
+                results[state] = observed
+            else:
+                assert results[state] == observed, f'recording changed the {state} build'
+                _, graphs, tape, _ = core_graphs.read(dump.read_bytes())[0]
+                assert sum(row[0] == 'fragment-hit' for row in tape) == hits, tape
+                # The written startup wrapper is not cached. Only it should
+                # still lower; the three source bodies must stay cached.
+                if state == 'cold':
+                    cold_graphs = {key: row for key, row in graphs.items() if key[0] == '-'}
+                    assert cold_graphs and len(cold_graphs) < len(graphs), graphs
+                else:
+                    assert graphs == cold_graphs, 'warm fragment hits must not force source lowering'
+
+
 def main(kova, work):
     no_core_dumps()
     work.mkdir()
@@ -371,7 +487,8 @@ def main(kova, work):
     checked_bodies(kova, work, env)
     dump_cache_controls(kova, work, env)
     dump_test_cache(kova, work, env)
-    print('CLI smoke: difftest, core, bench, checked heap, docs, soundness, acceptance, checked bodies and result dumps passed', flush=True)
+    core_graph_receipts(kova, work / 'core-graphs', env)
+    print('CLI smoke: core graphs, checked bodies, result dumps, difftest, core, bench, checked heap, docs, soundness and acceptance passed', flush=True)
 
 
 if __name__ == '__main__':

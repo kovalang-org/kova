@@ -1224,6 +1224,7 @@ pub const Plan = struct {
             const types = p.module.typeDecls();
             const stored = V.layout(types, ty);
             slot.value_ptr.* = if (stored) |l| try @import("constant.zig").object(p.a, types, if (l == .address) l.address else ty, x) else null;
+            if (@import("graph_receipt.zig").active) |receipt| receipt.constant(ty, slot.value_ptr.*, types);
         }
         return slot.value_ptr.*;
     }

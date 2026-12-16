@@ -277,6 +277,18 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     p.trace = layouts.error_traces;
     p.release = r.release;
     p.checks = r.checks;
+    const graphs = @import("graph_receipt.zig");
+    var graph_scratch: @import("../scratch_arena.zig") = undefined;
+    var graph_lane: graphs.Lane = undefined;
+    const recording = graphs.active != null;
+    if (graphs.active) |d| {
+        graph_scratch = .{};
+        graph_lane.start(d, graph_scratch.allocator(), &p, r.target, r.action, if (r.llvm_ir != null) "llvm" else if (p.hosted()) "hosted" else if (p.system_link) "system" else "written");
+    }
+    defer if (recording) {
+        graph_lane.stop();
+        graph_scratch.deinit();
+    };
     var scratch: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
@@ -343,6 +355,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         }
     }
     if (p.gaps.items.len != 0) {
+        if (graphs.lane) |l| l.gap(p.gaps.items[0], p.module.typeDecls());
         try writeGap(stderr, &p, p.gaps.items[0], r.target);
         return 1;
     }

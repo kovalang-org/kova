@@ -298,11 +298,11 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
         var receipt: checked_bodies.Dump = .{ .a = arena };
         checked_bodies.active = &receipt;
         defer checked_bodies.active = null;
-        const result = runReported(arena, io, env, out, err_out, args);
+        const result = runWithCoreGraphs(arena, io, env, out, err_out, args, batch);
         // A failed observation must not replace the command's result.
         receipt.write(io, dest) catch {};
         break :observe result;
-    } else runReported(arena, io, env, out, err_out, args);
+    } else runWithCoreGraphs(arena, io, env, out, err_out, args, batch);
     if (path) |dest| dump.write(io, dest) catch {
         // Only dump-only mode makes the dump itself the command's result.
         if (dump.only) {
@@ -328,6 +328,30 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     }
     err_out.flush() catch return 1;
     return code;
+}
+
+inline fn runWithCoreGraphs(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer, args: []const [:0]const u8, batch: bool) u8 {
+    if (!batch) if (env.get(@import("core/graph_receipt.zig").env_name)) |path| {
+        return recordCoreGraphs(arena, io, env, out, err_out, args, path);
+    };
+    return runReported(arena, io, env, out, err_out, args);
+}
+
+noinline fn recordCoreGraphs(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer, args: []const [:0]const u8, path: []const u8) u8 {
+    // Publish only a complete file at a new path, never overwrite a build
+    // output or change the command's exit status if the receipt fails.
+    var file = Io.Dir.cwd().createFileAtomic(io, path, .{}) catch return runReported(arena, io, env, out, err_out, args);
+    defer file.deinit(io);
+    var scratch: @import("scratch_arena.zig") = .{};
+    defer scratch.deinit();
+    var buf: [16384]u8 = undefined;
+    var stream = file.file.writerStreaming(io, &buf);
+    var receipt: @import("core/graph_receipt.zig").Dump = .{ .w = &stream.interface, .keys = .{ .a = scratch.allocator() } };
+    receipt.start();
+    const result = runReported(arena, io, env, out, err_out, args);
+    receipt.stop() catch return result;
+    file.link(io) catch {};
+    return result;
 }
 
 /// `run`, and the error that ends it, if any, written where its command reports: a file it

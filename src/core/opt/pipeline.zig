@@ -3,6 +3,7 @@
 //! output. A pass that decides no edit hands its input and index on.
 const std = @import("std");
 const G = @import("../graph.zig");
+const Receipts = @import("../graph_receipt.zig");
 const Ix = @import("../index.zig");
 const Image = @import("../../native/image.zig");
 const ElfNames = @import("../../native/elf_names.zig");
@@ -239,7 +240,11 @@ pub const Driver = struct {
         var slot_bytes: u64 = 0;
         for (g.slots.items) |s| {
             slot_bytes += Variant.slotCost(s);
-            if (slot_bytes >= std.math.maxInt(i32) - 16 * 1024 * 1024) return ix;
+            if (slot_bytes >= std.math.maxInt(i32) - 16 * 1024 * 1024) {
+                if (Receipts.lane) |l| l.event("optimizer-declined", .{ checker.name, slot_bytes });
+                if (comptime @hasDecl(@TypeOf(checker), "skips")) checker.skips(d.config, g);
+                return ix;
+            }
         }
         work.reset();
         var current = g;
@@ -255,22 +260,32 @@ pub const Driver = struct {
         for (std.enums.values(Pass)) |pass| {
             if (pass == .@"forward-snapshots") snapshots = interprocedural and CallAccess.hasSnapshot(current);
             if (!d.config.passes.contains(pass)) continue;
-            switch (pass) {
-                .specialise => if (!interprocedural) continue,
-                .@"inline" => if (@TypeOf(resolver) == void) continue,
-                .@"promote-after-inline" => if (!spliced and !forwarded) continue,
-                .@"simplify-after-promote" => if (!promoted and !spliced and !forwarded) continue,
-                .memory => if (!Memory.hasCandidate(current, d.config.memory_all)) continue,
-                .switches => if (!Switches.hasCandidate(current)) continue,
-                .select => if (index == null and !Select.hasCandidate(current, d.config.select_reductions)) continue,
+            const skip = switch (pass) {
+                .specialise => !interprocedural,
+                .@"inline" => @TypeOf(resolver) == void,
+                .@"promote-after-inline" => !spliced and !forwarded,
+                .@"simplify-after-promote" => !promoted and !spliced and !forwarded,
+                .memory => !Memory.hasCandidate(current, d.config.memory_all),
+                .switches => !Switches.hasCandidate(current),
+                .select => index == null and !Select.hasCandidate(current, d.config.select_reductions),
                 // Copies a splice brings in were placed in their own body.
-                .@"forward-snapshots", .@"path-leaves" => if (!snapshots) continue,
-                .@"combine-loads" => if (!CombineLoads.hasCandidate(current)) continue,
-                .@"hoist-invariants" => if (!Hoist.hasCandidate(current)) continue,
+                .@"forward-snapshots", .@"path-leaves" => !snapshots,
+                .@"combine-loads" => !CombineLoads.hasCandidate(current),
+                .@"hoist-invariants" => !Hoist.hasCandidate(current),
                 // Whether the body returns through a hidden home comes from the image.
-                .@"lookup-table" => if (!interprocedural or !LookupTable.hasCandidate(current)) continue,
-                else => {},
+                .@"lookup-table" => !interprocedural or !LookupTable.hasCandidate(current),
+                else => false,
+            };
+            if (skip) {
+                if (comptime @hasDecl(@TypeOf(checker), "observe")) checker.observe(@tagName(pass), "skipped", current);
+                continue;
             }
+            const recording_inline = if (pass == .@"inline") Receipts.lane else null;
+            const caller = if (recording_inline) |l| l.caller else null;
+            if (recording_inline) |l| l.caller = checker.name;
+            defer if (recording_inline) |l| {
+                l.caller = caller;
+            };
             const total = d.totals.getPtr(pass);
             const start = if (d.config.report) now() else 0;
             const nested_start = if (interprocedural) resolver.nested_ns else 0;
@@ -316,6 +331,7 @@ pub const Driver = struct {
                 const nested = if (interprocedural) resolver.nested_ns - nested_start else 0;
                 total.ns += now() - start - nested;
             }
+            if (comptime @hasDecl(@TypeOf(checker), "observe")) checker.observe(@tagName(pass), if (out != null) "edited" else "unchanged", current);
         }
         if (unverified) |pass| return checker.verify(current, @tagName(pass));
         return index.?;

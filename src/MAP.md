@@ -210,6 +210,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`fragment_cache.zig`](core/fragment_cache.zig) — Development fragments use the loader's wire format.
 - [`frame.zig`](core/frame.zig) — Physical stack homes.
 - [`graph.zig`](core/graph.zig) — Typed core graph.
+- [`graph_receipt.zig`](core/graph_receipt.zig) — Read-only graph and demand observations.
 - [`handoff.zig`](core/handoff.zig) — Entries around a `#c(blocks)` body in an image that may run on epoll workers.
 - [`heap_check.zig`](core/heap_check.zig) — The checked std heap recipes reject NaN before acquiring an item or run.
 - [`index.zig`](core/index.zig) — One index of a frozen core graph, shared by the verifier and the optimiser's passes: definitions, predecessors, reverse postorder and dominator intervals; `analyse` adds use counts, loop headers and closed slots.

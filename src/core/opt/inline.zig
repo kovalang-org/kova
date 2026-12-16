@@ -4,6 +4,7 @@
 //! an actual for a formal revealed code at this site.
 const std = @import("std");
 const G = @import("../graph.zig");
+const Receipts = @import("../graph_receipt.zig");
 const Ix = @import("../index.zig");
 const R = @import("rebuild.zig");
 const Verify = @import("../verify.zig");
@@ -144,8 +145,13 @@ pub fn operators(a: A, strings: A, ix: *const Ix.Index, variants: *const Operato
             const v = variants.get(inst.op.call.callee) orelse continue;
             const call = Call.at(inst.op, ix).?;
             counts.calls += 1;
-            if (!fitsArguments(v, call.args, &inputs)) continue;
-            if (!budget.claim(v, call.site, counts)) {
+            if (!fitsArguments(v, call.args, &inputs)) {
+                if (Receipts.lane) |l| l.admission(.{ b, pos }, call.target, v, "arguments", .{});
+                continue;
+            }
+            const claimed = budget.claim(v, call.site, counts);
+            if (Receipts.lane) |l| l.admission(.{ b, pos }, call.target, v, if (claimed) "admitted" else "budget", budget);
+            if (!claimed) {
                 counts.growth += 1;
                 continue;
             }
@@ -212,13 +218,17 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
             const call = Call.at(inst.op, ix) orelse continue;
             counts.calls += 1;
             if (comptime @hasDecl(@TypeOf(resolver.*), "spliceOnce")) resolver.spliceOnce(alone and hot);
-            const callee = (try candidate(call, &original, resolver)) orelse continue;
+            const callee = (try candidate(call, &original, resolver)) orelse {
+                if (Receipts.lane) |l| l.admission(.{ b, at }, call.target, null, "candidate", .{});
+                continue;
+            };
             const price = Price.of(callee, call, &homes);
             const small = price.small(callee);
             const spliced_once = alone and hot and once(resolver, call, callee);
             const class: Class = if (price.insts <= 0 and callee.slot_bytes == 0) .shrinks else if (hot) .hot else .cold;
             if (!small and !spliced_once and !(price.large(callee) and (hot or (wrapper and b == .entry) or try self.admits(a, ix, resolver, call)))) {
                 counts.placement += 1;
+                if (Receipts.lane) |l| l.admission(.{ b, at }, call.target, callee, "placement", price.insts);
                 continue;
             }
             if (keeps and hot and !small and !spliced_once) try doubtful.append(a, @intCast(sites.items.len));
@@ -246,10 +256,13 @@ pub fn run(a: A, strings: A, g: *const G.Graph, ix: *const Ix.Index, resolver: a
         // has nothing to keep.
         if (site.class == .keep and insts <= V.large_ops and blocks <= V.large_blocks and (insts + site.growth > V.large_ops or grown > V.large_blocks)) {
             counts.placement += 1;
+            if (Receipts.lane) |l| l.admission(.{ site.cut.block, site.cut.inst }, site.cut.call.target, v, "placement", .{ site.class, site.rank, site.growth });
             continue;
         }
         const heat: Heat = .{ .rank = &rank, .block = site.cut.block, .hot = site.cut.hot and site.class != .keep };
-        if (!try claimRelease(&budget, resolver, v, site.cut.call.site, site.growth, heat, counts)) {
+        const claimed = try claimRelease(&budget, resolver, v, site.cut.call.site, site.growth, heat, counts);
+        if (Receipts.lane) |l| l.admission(.{ site.cut.block, site.cut.inst }, site.cut.call.target, v, if (claimed) "admitted" else "budget", .{ site.class, site.rank, site.growth, budget });
+        if (!claimed) {
             counts.growth += 1;
             continue;
         }
@@ -489,15 +502,21 @@ fn candidate(call: Call, inputs: *const Inputs, resolver: anytype) !?*const V.Va
     return callee;
 }
 
-fn admit(call: Call, large: bool, heat: Heat, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
+fn admit(call: Call, where: anytype, large: bool, heat: Heat, inputs: *const Inputs, resolver: anytype, budget: *Budget, counts: *Counts) !?*const V.Variant {
     counts.calls += 1;
-    const callee = (try candidate(call, inputs, resolver)) orelse return null;
+    const callee = (try candidate(call, inputs, resolver)) orelse {
+        if (Receipts.lane) |l| l.admission(where, call.target, null, "candidate", .{});
+        return null;
+    };
     const price = Price.of(callee, call, null);
     if (!price.small(callee) and !(large and price.large(callee))) {
+        if (Receipts.lane) |l| l.admission(where, call.target, callee, "placement", price.insts);
         counts.placement += 1;
         return null;
     }
-    if (!try claimRelease(budget, resolver, callee, call.site, price.insts, heat, counts)) {
+    const claimed = try claimRelease(budget, resolver, callee, call.site, price.insts, heat, counts);
+    if (Receipts.lane) |l| l.admission(where, call.target, callee, if (claimed) "admitted" else "budget", .{ price.insts, budget.* });
+    if (!claimed) {
         counts.growth += 1;
         return null;
     }
@@ -587,7 +606,7 @@ fn reconsider(a: A, cut: *Cut, outer: *const Inputs, resolver: anytype, budget: 
                 else => continue,
             };
             const heat: Heat = .{ .rank = &rank, .block = b, .hot = hot };
-            const callee = (try admit(call, hot or (wrapper and b == .entry), heat, &inputs, resolver, budget, counts)) orelse continue;
+            const callee = (try admit(call, .{ cut.inst, depth, b, pos }, hot or (wrapper and b == .entry), heat, &inputs, resolver, budget, counts)) orelse continue;
             try children.append(a, .{ .block = b, .inst = @intCast(pos), .variant = callee, .call = call, .hot = hot });
             counts.spliced += 1;
         }

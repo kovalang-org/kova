@@ -304,6 +304,11 @@ fn holds(types: Infos, t: Type, h: Type) bool {
     return false;
 }
 
+const MonoRoot = struct { loc: C.Loc, func: u32, args: []const Type, caller: ?[]const u8, from: ?u32 = null };
+// `parent` indexes the enclosing specialization, including implicit calls
+// through a type that specialization introduced.
+const Made = struct { func: u32, args: []const Type, index: u32, parent: ?u32, via: ?Types.Route, root: ?MonoRoot };
+
 /// Makes the instance of each generic function that a body calls, for its type arguments,
 /// and makes each call name its instance (see `instances.zig`). The bodies of the functions
 /// the tests and `main` reach and of the tests go first, so each instance one of them calls
@@ -319,7 +324,7 @@ pub fn instantiate(arena: Allocator, table: *const Table, functions: *C.Function
     return instantiateMode(false, arena, table, functions, tests, every, emit, unchecked, std_roots);
 }
 
-const Instantiated = struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool };
+const Instantiated = struct { tables: []const C.Table, fns: []const TypeFns, used: std.AutoHashMapUnmanaged(u32, void), thunks: []const C.Thunk, hashes: bool, instances: []const Made };
 
 // Select the recording walk once. The normal walk has neither a recorder field
 // nor a branch on it at each type substitution, call or nested body.
@@ -394,10 +399,6 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
         args_of: ?C.Loc = null,
         resolution: if (observe) ?*Receipt.Resolution else void = if (observe) null else {},
 
-        /// `parent`: index in `made` of the enclosing specialization, including
-        /// implicit calls through a type that specialization introduced.
-        const Made = struct { func: u32, args: []const Type, index: u32, parent: ?u32, via: ?Types.Route, root: ?Root };
-
         // Named calls are checked by endlessCalls. A cycle it cannot see
         // must return through a constraint, table or implicit operation.
         // Compare that operation's own arguments, not arbitrary types in
@@ -420,7 +421,7 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
         /// makes can't be. Null for an instance made for no call written, as an `==`'s. An
         /// instance made for the table of a value passed to a call is made for that call.
         /// `from`: the index of the function the call is in.
-        const Root = struct { loc: C.Loc, func: u32, args: []const Type, caller: ?[]const u8, from: ?u32 = null };
+        const Root = MonoRoot;
 
         pub fn ty(m: *@This(), t: Type) !Type {
             const out = try m.table.list.subst(t, m.from, m.to);
@@ -1458,7 +1459,7 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
         m.checking = false;
         try m.marks.validate(&m, tests, test_edges);
     }
-    return .{ .tables = m.tables.items[0..live.tables], .fns = fns.items[0..live.fns], .used = live.used, .thunks = m.thunks.items, .hashes = m.hashes };
+    return .{ .tables = m.tables.items[0..live.tables], .fns = fns.items[0..live.fns], .used = live.used, .thunks = m.thunks.items, .hashes = m.hashes, .instances = m.made.items };
 }
 
 /// The parameters a type's use declares on an attachment or an operator operand.

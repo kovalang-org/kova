@@ -4,6 +4,7 @@ const target = @import("../native/machine.zig");
 const image = @import("../native/image.zig");
 const plan = @import("plan.zig");
 const G = @import("graph.zig");
+const Receipt = @import("graph_receipt.zig");
 const V = @import("values.zig");
 const Drop = @import("drop.zig");
 const Clone = @import("clone.zig");
@@ -161,6 +162,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
     } else &.{};
     var bindings: Bindings.Set = .{ .logical = logical, .private = names[0..base], .imports = imports, .callbacks = callbacks, .witnesses = witnesses, .outlines = outlines, .closures = closures, .shapes = shapes[0..base], .import_shapes = import_shapes, .pic = p.system_link, .hosted = p.hosted() };
     const ctx: Compile = .{ .p = p, .optimiser = if (optimiser.config.on()) &optimiser else null, .work = &work, .bindings = &bindings, .operators = &operators };
+    if (Receipt.lane) |l| l.bindings(bindings, p.module.typeDecls());
     const ordered = if (p.release and (specialise or p.optimise.passes.contains(.@"inline"))) try Demand(@TypeOf(sink)).init(a, ctx, sink, names, shapes) else null;
     defer if (ordered) |d| d.deinit();
     var scratch: Scratch = .{};
@@ -191,11 +193,9 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
             };
             try g.effect(.{ .call = .{ .callee = entry, .args = args, .site = loc } });
             g.end(.{ .ret = null });
-            if (p.hostedTests()) {
-                try ctx.body(sink, &g, plan.testName(p, i), .test_entry);
-            } else {
-                try ctx.body(sink, &g, try @import("../native/symbols.zig").writtenTest(a, i), .link_visible);
-            }
+            const name = if (p.hostedTests()) plan.testName(p, i) else try @import("../native/symbols.zig").writtenTest(a, i);
+            if (Receipt.lane) |l| l.derived(name, jobs[@backingInt(entry)].name, "test-entry");
+            try ctx.body(sink, &g, name, if (p.hostedTests()) .test_entry else .link_visible);
         }
         if (p.testImage()) {
             // One image serves every root; its `main` selects one by index.
@@ -237,7 +237,10 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         defer rows.recycle(&g);
         const checker: Compile.Checker = .{ .c = ctx, .name = job.name };
         const ix = try checker.verify(&g, null);
-        if (try operator_store.keepOperator(&ix)) |variant| try operators.put(a, entry, variant);
+        checker.observe("pre-opt", "verified", ix.g);
+        const kept = try operator_store.keepOperator(&ix);
+        if (Receipt.lane) |l| l.keptVariant(job.name, "operator", kept, .{ operator_store.units, operator_store.bytes });
+        if (kept) |variant| try operators.put(a, entry, variant);
         if (!try reuse(sink, job.name)) try sink.body(&g, job.name, .private, bindings, p);
     }
     for (p.exports.items) |ex| {
@@ -362,6 +365,7 @@ pub fn bodies(a: A, p: *const plan.Plan, sink: anytype) !void {
         for (slots[0..witness.methods.len], witness.methods) |*n, method| n.* = if (method) |m| m.name else null;
         for (slots[witness.methods.len..][0..witness.bases.len], witness.bases) |*n, witness_base| n.* = witnesses[@backingInt(p.witness_index.get(witness_base).?)];
         for (slots[witness.methods.len + witness.bases.len ..], witness.display) |*n, i| n.* = names[p.displayBase() + i];
+        if (Receipt.lane) |l| l.witness(witness.name, slots);
         if (!try reuse(sink, witness.name)) try sink.witness(p, witness.name, slots);
         for (witness.methods) |method| if (method) |m| {
             if (try reuse(sink, m.name)) continue;
@@ -625,11 +629,18 @@ const Compile = struct {
         // audit, allocation check and trace-line rule stay Debug/-Dverify-lowered.
         const checker: Checker = .{ .c = c, .name = name };
         const ix = try checker.transported(g);
+        checker.observe("pre-opt", "verified", ix.g);
         const out = if (c.optimiser) |o| out: {
             if (!o.config.dev_operators) break :out (try o.run(c.work, ix, checker, {})).g;
-            if (c.p.operators.items.len == 0) break :out g;
+            if (c.p.operators.items.len == 0) {
+                checker.skips(o.config, ix.g);
+                break :out g;
+            }
             if (try @import("../result_hashes.zig").noteOperators(c.p, name, g) and try reuse(sink, name)) return;
-            if (!Inline.hasOperatorCandidate(g, c.operators)) break :out g;
+            if (!Inline.hasOperatorCandidate(g, c.operators)) {
+                checker.skips(o.config, ix.g);
+                break :out g;
+            }
             break :out (try o.run(c.work, ix, checker, c.operators)).g;
         } else ix.g;
         try sink.body(out, name, visibility, c.bindings.*, c.p);
@@ -638,6 +649,17 @@ const Compile = struct {
     const Checker = struct {
         c: Compile,
         name: image.Name,
+
+        pub inline fn observe(k: Checker, stage: []const u8, status: []const u8, g: *const G.Graph) void {
+            if (Receipt.lane) |l| l.observe(k.name, stage, status, g, k.c.p.module.typeDecls());
+        }
+
+        pub inline fn skips(k: Checker, config: Opt.Config, g: *const G.Graph) void {
+            if (Receipt.lane) |l| {
+                var passes = config.passes.iterator();
+                while (passes.next()) |pass| l.observe(k.name, @tagName(pass), "skipped", g, k.c.p.module.typeDecls());
+            }
+        }
 
         pub fn verify(k: Checker, g: *const G.Graph, pass: ?[]const u8) !@import("index.zig").Index {
             return k.verifyWith(g, pass, k.c.bindings.shapes);
@@ -655,7 +677,10 @@ const Compile = struct {
             const out = try g.a.create(G.Graph);
             out.* = (try Transport.rewrite(g.a, g, b.logical)) orelse return translated orelse k.verify(g, null);
             // A rebuilt entry keeps no projection identities, as after a pass.
-            return k.verifyWith(out, if (g.shape.transport != null) "transport" else null, b.shapes);
+            const transformed = try k.verifyWith(out, if (g.shape.transport != null) "transport" else null, b.shapes);
+            k.observe("translated", if (translated != null) "verified" else "unchecked", g);
+            k.observe("transport", "verified", out);
+            return transformed;
         }
 
         fn verifyWith(k: Checker, g: *const G.Graph, pass: ?[]const u8, shapes: []const G.Shape) !@import("index.zig").Index {
@@ -773,9 +798,13 @@ fn Demand(comptime Sink: type) type {
                 defer if (d.ctx.p.optimise.report) {
                     r.nested_ns += Opt.now() - start;
                 };
-                d.once = r.once;
+                const once_request = r.once;
+                d.once = once_request;
                 r.once = false;
-                return d.build(callee);
+                if (Receipt.lane) |l| l.event("resolve", .{ r.target, callee, once_request });
+                const result = try d.build(callee);
+                if (Receipt.lane) |l| l.event("resolved", .{ r.target, callee, l.variantId(result) });
+                return result;
             }
 
             /// The next callee resolved is for a call that splices it at
@@ -851,8 +880,14 @@ fn Demand(comptime Sink: type) type {
                 const d = r.demand;
                 const e = @backingInt(key.callee);
                 if (d.states[e] == .unbuilt or d.states[e] == .deferred) _ = try r.resolve(.{ .entry = key.callee });
-                if (std.mem.indexOfScalar(G.Value, d.eligible[e], key.lane) == null) return null;
-                const ordinal = d.copies.claim(key) orelse return null;
+                if (std.mem.indexOfScalar(G.Value, d.eligible[e], key.lane) == null) {
+                    if (Receipt.lane) |l| l.event("copy-declined", .{ r.target, key, "ineligible"[0..] });
+                    return null;
+                }
+                const ordinal = d.copies.claim(key) orelse {
+                    if (Receipt.lane) |l| l.event("copy-declined", .{ r.target, key, "limit"[0..] });
+                    return null;
+                };
                 const id = d.copyId(ordinal);
                 const at = @backingInt(id);
                 const bindings = d.ctx.bindings;
@@ -863,7 +898,11 @@ fn Demand(comptime Sink: type) type {
                     bindings.private = d.names[0 .. at + 1];
                     bindings.shapes = d.shapes[0 .. at + 1];
                     bindings.copies = d.names[d.base .. at + 1];
-                }
+                    if (Receipt.lane) |l| {
+                        l.copy(d.names[at], original, ordinal);
+                        l.event("copy-created", .{ r.target, key, id, ordinal });
+                    }
+                } else if (Receipt.lane) |l| l.event("copy-reused", .{ r.target, key, id, ordinal });
                 return id;
             }
         };
@@ -932,6 +971,7 @@ fn Demand(comptime Sink: type) type {
             }
             const checker: Compile.Checker = .{ .c = d.ctx, .name = name };
             const ix = try checker.transported(&g);
+            checker.observe("pre-opt", "verified", ix.g);
             var resolve: Resolver = .{ .demand = d, .target = callee };
             var out = try d.ctx.optimiser.?.run(&level.passes, ix, checker, &resolve);
             const result_home = callee == .entry and resolve.resultHome(callee.entry);
@@ -947,6 +987,7 @@ fn Demand(comptime Sink: type) type {
             else
                 null;
             const variant = whole orelse guard;
+            if (Receipt.lane) |l| l.keptVariant(name, if (whole != null) "whole" else if (guard != null) "leading-guard" else if (splices) "declined" else "out-of-line", variant, .{ callee, out.g.insts.items.len, out.rpo.len, d.store.units, d.store.bytes, d.store.once_units, d.store.capped });
             if (p.optimise.report) {
                 var buf: [256]u8 = undefined;
                 const stderr = std.debug.lockStderr(&buf);
@@ -969,6 +1010,7 @@ fn Demand(comptime Sink: type) type {
             const facts = p.module.functionAt(entry.function).body.facts orelse return null;
             const graph = (try LeadingGuard.build(a, ix, callee.entry, facts, p.module.typeDecls())) orelse return null;
             const verified = try checker.verify(&graph, "leading guard");
+            checker.observe("leading-guard", "verified", &graph);
             return d.store.keep(&verified);
         }
     };
@@ -1078,10 +1120,14 @@ fn box(g: *G.Graph, extent: V.Extent, at: G.Value) !G.Value {
 
 fn reuse(sink: anytype, name: image.Name) !bool {
     if (@TypeOf(sink) != *Native) return false;
-    if (sink.std_link) |*lib| if (try lib.request(sink.a, name)) return true;
+    if (sink.std_link) |*lib| if (try lib.request(sink.a, name)) {
+        if (Receipt.lane) |l| l.event("packed", name);
+        return true;
+    };
     const cache = if (sink.cache) |*c| c else return false;
     const f = try cache.lookup(name, &sink.constants, sink.out.items.len) orelse return false;
     try sink.out.append(sink.a, try checked(cache.plan, f, name, &sink.planned));
+    if (Receipt.lane) |l| l.event("fragment-hit", name);
     return true;
 }
 
@@ -1123,6 +1169,7 @@ const Native = struct {
     pub fn hold(n: *Native, g: *const G.Graph, name: image.Name, bindings: Bindings.Set) !void {
         try n.held.append(n.a, .{ .g = g, .name = name, .bindings = bindings, .at = n.out.items.len });
         try n.out.append(n.a, vacant);
+        if (Receipt.lane) |l| l.event("held", .{ name, n.out.items.len - 1 });
     }
 
     /// Direct drops need no cleanup bodies. Follow actual imports in both
@@ -1152,6 +1199,7 @@ const Native = struct {
                 g.a = scratch.allocator();
                 n.out.items[h.at] = try n.fragment(&g, h.name, .private, h.bindings, ctx.p);
                 emitted += 1;
+                if (Receipt.lane) |l| l.event("held-emitted", .{ h.name, h.at });
                 break :body n.out.items[h.at];
             } else cleanup: {
                 const ordinal = i - held.len;
@@ -1166,6 +1214,9 @@ const Native = struct {
             };
         }
         if (held.len == 0) return;
+        if (Receipt.lane) |l| for (held) |h| {
+            if (n.out.items[h.at].symbols.len == 0) l.event("held-dropped", .{ h.name, h.at });
+        };
         // The development cache tracks pending writes and wire digests by
         // position. Only release images can compact the fragment list.
         std.debug.assert(n.cache == null);
@@ -1185,6 +1236,7 @@ const Native = struct {
 
     fn fragment(n: *Native, built: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !image.Fragment {
         const g = if (p.optimise.unroll) try unrolled(built, name, bindings, p.optimise.report) else built;
+        if (p.optimise.unroll) if (Receipt.lane) |l| l.observe(name, "unroll", if (g == built) "unchanged" else "edited", g, p.module.typeDecls());
         const selected = try Mir.selectWithRows(g, .{
             .rules = switch (n.target.arch) {
                 .x86_64 => &@import("../native/x86_64/env.zig").rules,

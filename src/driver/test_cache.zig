@@ -366,6 +366,7 @@ fn reportOnly(name: []const u8) bool {
         hashes.prefix_diff_env,
         hashes.pack_diff_env,
         @import("../checker/body_receipt.zig").env_name,
+        @import("../core/graph_receipt.zig").env_name,
         "KOVA_INTERNAL_CACHE_STATS",
         "KOVA_INTERNAL_SPAN_STATS",
         "KOVA_INTERNAL_STD_PACK_STATS",
