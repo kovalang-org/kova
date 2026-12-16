@@ -1,0 +1,1205 @@
+//! Mach-O executable writer for arm64 macOS: what Kova's linker writes for a
+//! pure program, as `elf.kova` writes a static Linux one, from the same
+//! layout. `libSystem` is a shared library on macOS, never linked
+//! statically: each name no input defines but a C name outside `kova_` is
+//! imported from it by `dyld`.
+//!
+//! The file: `__PAGEZERO` (the low 4 GiB, unmapped), then `__TEXT` (the
+//! headers, read-only data, the PC table's rows, the code, then a stub per
+//! imported function that code calls), `__DATA_CONST` (data holding
+//! pointers, read-only once `dyld` has written them, and a GOT slot per
+//! import), `__DATA` (thread-local descriptors, data, `__mod_init_func`, the
+//! thread-local template, then zero-filled data) and `__LINKEDIT`, each
+//! starting a 16 KiB page. Its entry is C's `main`, which `dyld` calls
+//! (`LC_MAIN`), a body the compiler generates. A pointer `dyld` must slide or
+//! bind is in a chain of its page (`LC_DYLD_CHAINED_FIXUPS`,
+//! `DYLD_CHAINED_PTR_64_OFFSET`), the format Apple's linker writes for this
+//! deployment target. A thread-local's descriptor names `_tlv_bootstrap`,
+//! which `dyld` replaces, and its offset in the template; code reaching a
+//! descriptor or a symbol the image defines computes its address (`adrp` +
+//! `add`) rather than loading it from a slot. The file is signed ad hoc as
+//! Apple's linker signs one (a code directory of SHA-256 hashes of each
+//! 4 KiB page, `linker-signed`), as an arm64 Mac runs no unsigned code; its
+//! UUID is a hash of the rest, so the same inputs write the same bytes on
+//! every host.
+
+import std::crypto
+import kova_selfhost::abi
+import kova_selfhost::image
+import kova_selfhost::target
+
+const MACHO_BASE: u64 = 0x1_0000_0000
+const MACHO_PAGE: u64 = 16384
+/// `adrp x16, slot@PAGE; ldr x16, [x16, slot@PAGEOFF]; br x16`.
+const STUB_CODE: [3]u32 = [0x9000_0010, 0xf940_0210, 0xd61f_0200]
+const STUB_SIZE: u64 = 12
+const NO_STUB: u32 = u32.MAX
+const DYLD_PATH: String = "/usr/lib/dyld"
+const LIBSYSTEM_PATH: String = "/usr/lib/libSystem.B.dylib"
+/// The most sections the file has: `sections` writes no more.
+const MAX_SECTIONS: usize = 12
+const HEADER_SIZE: u64 = 32
+const SEGMENT_COMMAND_SIZE: u64 = 72
+const SECTION_SIZE: u64 = 80
+
+const S_REGULAR: u32 = 0x0
+const S_ZEROFILL: u32 = 0x1
+const S_NON_LAZY_SYMBOL_POINTERS: u32 = 0x6
+const S_SYMBOL_STUBS: u32 = 0x8
+const S_MOD_INIT_FUNC_POINTERS: u32 = 0x9
+const S_THREAD_LOCAL_REGULAR: u32 = 0x11
+const S_THREAD_LOCAL_ZEROFILL: u32 = 0x12
+const S_THREAD_LOCAL_VARIABLES: u32 = 0x13
+const S_CODE: u32 = 0x8000_0400  // pure instructions, some instructions
+const SG_READ_ONLY: u32 = 0x10
+const LC_REQ_DYLD: u32 = 0x8000_0000
+const LC_SEGMENT_64: u32 = 0x19
+const LC_SYMTAB: u32 = 0x2
+const LC_DYSYMTAB: u32 = 0xb
+const LC_LOAD_DYLIB: u32 = 0xc
+const LC_LOAD_DYLINKER: u32 = 0xe
+const LC_UUID: u32 = 0x1b
+const LC_CODE_SIGNATURE: u32 = 0x1d
+const LC_BUILD_VERSION: u32 = 0x32
+const N_EXT: u8 = 0x1
+const N_ABS: u8 = 0x2
+const N_SECT: u8 = 0xe
+const N_WEAK_REF: u16 = 0x40
+
+/// The segments of the file Kova's linker writes for macOS, its base, and
+/// how it lays them out: each starting a page of the file, read-only data
+/// holding pointers kept apart, thread-local offsets from the template's
+/// start, and names no input defines imported from `libSystem`.
+pub fn macho_format() Format {
+    var segments = List<SegmentSpec>.new()
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.ReadOnly, Class.Code]), .. })
+    segments->push(SegmentSpec{ classes: List<Class>.from([Class.Relro]), optional: true })
+    segments->push(
+        SegmentSpec{
+            classes: List<Class>.from([Class.ThreadDescriptors, Class.Writable]),
+            optional: true,
+        },
+    )
+    return Format{
+        segments: own segments,
+        base: MACHO_BASE,
+        whole_pages: true,
+        relro: true,
+        tls: TlsModel.Template,
+        imports: true,
+    }
+}
+
+/// The oldest macOS Kova supports, `xxxx.yy.zz` in nibbles: the OS and SDK
+/// version of every Mach-O file Kova writes.
+fn min_os() u32 {
+    var parts: [3]u32 = [0, 0, 0]
+    var k: usize = 0
+    for b in target::MACOS_MIN.bytes() {
+        if b == '.' {
+            k += 1
+        } else if k < 3 {
+            parts[k] = parts[k] * 10 + u32(b - '0')
+        }
+    }
+    return (parts[0] << 16) | (parts[1] << 8) | parts[2]
+}
+
+/// A pointer `dyld` writes, at an offset of a segment: the image's own
+/// address less the base (a rebase), or an import plus a small addend.
+struct MachoPointer {
+    segment: usize,
+    at: u64,
+    bind: bool,
+    target: u64,
+    imported: u32,
+    addend: u8,
+}
+
+/// Mach-O's say over the fixups `fill` applies: pointers `dyld` slides or
+/// binds go into chains, calls and addresses of imports through their stubs
+/// and loads through their GOT slots.
+pub struct MachoFixups implements FixupWriter {
+    pointers: List<MachoPointer> = List<MachoPointer>.new(),
+    /// Each import's stub, `NO_STUB` if no code calls it or takes its address.
+    stubs: List<u32> = List<u32>.new(),
+}
+
+/// The import a fixup names, where it names no definition.
+fn (lay: Layout).import_of(b: Bound, ref: SymbolRef) ?u32 {
+    let name: u32 = b.symbol_name(ref.object, ref.symbol)
+    if name == NO_NAME {
+        return null
+    }
+    return lay.import_index.get(name)
+}
+
+fn (lay: Layout).reserve_address(c: Class) u64 {
+    return lay.segments[lay.segment_index(c) ?? 0].addr + lay.reserved[c.index()].offset
+}
+
+fn (lay: Layout).slot_address(slot: u32) u64 {
+    return lay.reserve_address(Class.Relro) + 8 * u64(slot)
+}
+
+/// Whether a fixup of `kind` naming an import reaches it through its stub: a
+/// call, or code taking its address.
+fn takes_stub(kind: abi::ArmFixup) bool {
+    return (
+        kind == abi::ArmFixup.Call26
+        || kind == abi::ArmFixup.AdrPrelPgHi21
+        || kind == abi::ArmFixup.AddAbsLo12Nc
+    )
+}
+
+fn (w: mut MachoFixups)->pointer(
+    field: Field,
+    bind: bool,
+    target: u64,
+    imported: u32,
+    addend: u8,
+) !LinkError {
+    // `dyld` writes no pointer into `__TEXT`, which it maps read-only.
+    if field.place % 8 != 0 || field.segment == 0 {
+        return LinkError.UnsupportedFixup
+    }
+    w.pointers->push(
+        MachoPointer{
+            segment: field.segment,
+            at: field.at,
+            bind: bind,
+            target: target,
+            imported: imported,
+            addend: addend,
+        },
+    )
+}
+
+pub fn (w: mut MachoFixups)->fixup(
+    lay: Layout,
+    l: Link,
+    b: Bound,
+    field: Field,
+) FixupAction!LinkError {
+    let kind: ?abi::ArmFixup = abi::ArmFixup.from_tag(field.rel.kind)
+    if kind == null {
+        return LinkError.UnsupportedFixup
+    }
+    let imported: ?u32
+    match field.value {
+        Value.Undefined, Value.WeakZero => imported = lay.import_of(b, field.ref)
+        _ => imported = null
+    }
+    match kind {
+        abi::ArmFixup.Abs64 => {
+            if imported != null {
+                let addend: ?u8 = u8.checked(field.rel.addend)
+                if addend == null {
+                    return LinkError.UnsupportedFixup
+                }
+                try w->pointer(field, true, 0, imported, addend)
+                return FixupAction.Leave
+            }
+            let t: RelocationTarget = lay.relocation_target(l, b, field.value, field.rel)
+            match t.binding {
+                // A descriptor's offset in the template, which nothing slides.
+                abi::FileBinding.ThreadOffset => {
+                    return FixupAction.Word{ value: u64.wrap(t.binding.offset +% t.addend) }
+                }
+                abi::FileBinding.WeakZero => return FixupAction.Word{ value: u64.wrap(t.addend) }
+                abi::FileBinding.Address => {
+                    match field.value {
+                        Value.Absolute => {
+                            return FixupAction.Word{
+                                value: t.binding.address +% u64.wrap(t.addend),
+                            }
+                        }
+                        _ => {}
+                    }
+                    // The image's own address less the base, which `dyld`
+                    // slides: at most 36 bits.
+                    let at: i64 = i64.wrap(t.binding.address - MACHO_BASE) +% t.addend
+                    if t.binding.address < MACHO_BASE || at < 0 || at >= (i64(1) << 36) {
+                        return LinkError.UnsupportedFixup
+                    }
+                    try w->pointer(field, false, u64(at), 0, 0)
+                    return FixupAction.Leave
+                }
+            }
+        }
+        // A pointer the image's own address doesn't fit: nothing slides one.
+        abi::ArmFixup.Abs32 => {
+            if imported != null {
+                return LinkError.UnsupportedFixup
+            }
+            match field.value {
+                Value.Section => return LinkError.UnsupportedFixup
+                _ => return FixupAction.Arch
+            }
+        }
+        abi::ArmFixup.GotLoadPage21,
+        abi::ArmFixup.GotLoadPageoff12,
+        abi::ArmFixup.TlvpLoadPage21,
+        abi::ArmFixup.TlvpLoadPageoff12 => {
+            let page_half: bool = (
+                kind == abi::ArmFixup.GotLoadPage21 || kind == abi::ArmFixup.TlvpLoadPage21
+            )
+            if imported != null {
+                if (
+                    kind == abi::ArmFixup.TlvpLoadPage21
+                    || kind == abi::ArmFixup.TlvpLoadPageoff12
+                    || field.rel.addend != 0
+                ) {
+                    return LinkError.UnsupportedFixup
+                }
+                let slot = abi::FileBinding.Address{ address: lay.slot_address(imported) }
+                if page_half {
+                    return FixupAction.Encode{
+                        kind: abi::ArmFixup.AdrPrelPgHi21.tag(),
+                        binding: slot,
+                        addend: 0,
+                        instruction: null,
+                    }
+                }
+                return FixupAction.Encode{
+                    kind: abi::ArmFixup.Ldst64AbsLo12Nc.tag(),
+                    binding: slot,
+                    addend: 0,
+                    instruction: null,
+                }
+            }
+            match field.value {
+                Value.WeakZero, Value.Undefined => return LinkError.UnsupportedFixup
+                _ => {}
+            }
+            // The image's own: its address, computed rather than loaded.
+            let t: RelocationTarget = lay.relocation_target(l, b, field.value, field.rel)
+            match t.binding {
+                abi::FileBinding.Address => {}
+                _ => return LinkError.UnsupportedFixup
+            }
+            if page_half {
+                return FixupAction.Encode{
+                    kind: abi::ArmFixup.AdrPrelPgHi21.tag(),
+                    binding: t.binding,
+                    addend: t.addend,
+                    instruction: null,
+                }
+            }
+            let relaxed: ?u32 = abi::arm_relax_got_load(field.word)
+            if relaxed == null {
+                return LinkError.UnsupportedFixup
+            }
+            return FixupAction.Encode{
+                kind: abi::ArmFixup.AddAbsLo12Nc.tag(),
+                binding: t.binding,
+                addend: t.addend,
+                instruction: relaxed,
+            }
+        }
+        _ => {
+            if imported == null {
+                return FixupAction.Arch
+            }
+            // A call, or an address taken, of a function of `libSystem`: its
+            // stub's. A load from an import's page, or a distance to it, has
+            // no stub to stand for it.
+            if !takes_stub(kind) || field.rel.addend != 0 || w.stubs[usize(imported)] == NO_STUB {
+                return LinkError.UnsupportedFixup
+            }
+            let stub: u64 = (
+                lay.reserve_address(Class.Code) + STUB_SIZE * u64(w.stubs[usize(imported)])
+            )
+            return FixupAction.Encode{
+                kind: field.rel.kind,
+                binding: abi::FileBinding.Address{ address: stub },
+                addend: 0,
+                instruction: null,
+            }
+        }
+    }
+}
+
+/// A section of the file, a range of a segment its header names.
+struct MachoSection {
+    segment: usize,
+    name: String,
+    start: u64,
+    end: u64,
+    flags: u32 = S_REGULAR,
+    /// The first entry of the indirect symbol table for a stub or GOT
+    /// section.
+    indirect_first: u32 = 0,
+    stub_size: u32 = 0,
+}
+
+fn add_section(
+    outs: mut List<MachoSection>,
+    segment: usize,
+    name: own String,
+    start: u64,
+    end: u64,
+    flags: u32,
+) {
+    if start >= end {
+        return
+    }
+    outs->push(
+        MachoSection{ segment: segment, name: own name, start: start, end: end, flags: flags, .. },
+    )
+}
+
+/// The sections, each a non-empty range of its segment, in address order.
+fn (lay: Layout).macho_sections(stubs: u32) List<MachoSection>!LinkError {
+    var outs = List<MachoSection>.new()
+    let ro: ClassRange = lay.ranges[Class.ReadOnly.index()]
+    let pc_start: ?u64 = lay.boundary(Boundary.PcStart)
+    add_section(mut outs, 0, "__const", ro.start, pc_start ?? ro.end, S_REGULAR)
+    if pc_start != null {
+        add_section(
+            mut outs,
+            0,
+            "__kova_pc",
+            pc_start,
+            lay.boundary(Boundary.PcEnd) ?? 0,
+            S_REGULAR,
+        )
+    }
+    let code: ClassRange = lay.ranges[Class.Code.index()]
+    let stubs_at: u64 = lay.reserved[Class.Code.index()].offset
+    let code_end: u64
+    if stubs != 0 {
+        code_end = stubs_at
+    } else {
+        code_end = code.end
+    }
+    add_section(mut outs, 0, "__text", code.start, code_end, S_CODE)
+    if stubs != 0 {
+        add_section(
+            mut outs,
+            0,
+            "__stubs",
+            stubs_at,
+            stubs_at + STUB_SIZE * u64(stubs),
+            S_SYMBOL_STUBS | S_CODE,
+        )
+        let last: usize = outs.len() - 1
+        outs[last].stub_size = u32(STUB_SIZE)
+    }
+    if lay.segments[1].present {
+        let got: Reserve = lay.reserved[Class.Relro.index()]
+        let relro: ClassRange = lay.ranges[Class.Relro.index()]
+        let const_end: u64
+        if got.size != 0 {
+            const_end = got.offset
+        } else {
+            const_end = relro.end
+        }
+        add_section(mut outs, 1, "__const", relro.start, const_end, S_REGULAR)
+        add_section(
+            mut outs,
+            1,
+            "__got",
+            got.offset,
+            got.offset + got.size,
+            S_NON_LAZY_SYMBOL_POINTERS,
+        )
+        if got.size != 0 {
+            let last: usize = outs.len() - 1
+            outs[last].indirect_first = stubs
+        }
+    }
+    if lay.segments[2].present {
+        let seg_size: u64 = lay.segments[2].size
+        let descriptors: ClassRange = lay.ranges[Class.ThreadDescriptors.index()]
+        add_section(
+            mut outs,
+            2,
+            "__thread_vars",
+            descriptors.start,
+            descriptors.end,
+            S_THREAD_LOCAL_VARIABLES,
+        )
+        let data: ClassRange = lay.ranges[Class.Writable.index()]
+        add_section(mut outs, 2, "__data", data.start, data.end, S_REGULAR)
+        let init_start: ?u64 = lay.boundary(Boundary.InitStart)
+        if init_start != null {
+            add_section(
+                mut outs,
+                2,
+                "__mod_init_func",
+                init_start,
+                lay.boundary(Boundary.InitEnd) ?? 0,
+                S_MOD_INIT_FUNC_POINTERS,
+            )
+        }
+        // No `__mod_term_func`.
+        if lay.boundary(Boundary.FiniStart) != null {
+            return LinkError.InvalidImage
+        }
+        var bss: u64 = lay.segments[2].backed
+        let tls: ?Tls = lay.tls
+        if tls != null {
+            add_section(
+                mut outs,
+                2,
+                "__thread_data",
+                tls.offset,
+                tls.offset + tls.backed,
+                S_THREAD_LOCAL_REGULAR,
+            )
+            add_section(
+                mut outs,
+                2,
+                "__thread_bss",
+                tls.offset + tls.backed,
+                tls.offset + tls.size,
+                S_THREAD_LOCAL_ZEROFILL,
+            )
+            bss = tls.offset + tls.size
+        }
+        add_section(mut outs, 2, "__bss", bss, seg_size, S_ZEROFILL)
+    }
+    if outs.len() > MAX_SECTIONS {
+        return LinkError.InvalidImage
+    }
+    return outs
+}
+
+/// The ordinal of the section holding `address`, for a symbol; where one
+/// section ends as the next starts, the next.
+fn (lay: Layout).ordinal(outs: []MachoSection, address: u64) u8 {
+    var found: u8 = 0
+    for n, o in outs {
+        let addr: u64 = lay.segments[o.segment].addr
+        if address >= addr + o.start && address <= addr + o.end {
+            found = u8(n + 1)
+        }
+    }
+    return found
+}
+
+fn pad_align(out: mut List<u8>, alignment: u64) {
+    for u64(out.len()) % alignment != 0 {
+        out->push(0)
+    }
+}
+
+fn set32(out: mut List<u8>, at: usize, x: u64) {
+    out[at..<(at + 4)] = u32.to_little_endian(u32(x))
+}
+
+/// An import's name as Mach-O spells it: a C name with its `_`.
+fn (b: Bound).import_name(name: u32, out: mut List<u8>) !LinkError {
+    let scope = String.over(b.names.scope(name))
+    if scope == "C" {
+        out->push('_')
+        out->append(b.names.spelling(name))
+        return
+    }
+    if scope == MACHO_SCOPE {
+        out->append(b.names.spelling(name))
+        return
+    }
+    // `libSystem` defines C names alone.
+    return LinkError.InvalidImage
+}
+
+fn (lay: Layout).present_segments() u64 {
+    var n: u64 = 0
+    for seg in lay.segments {
+        if seg.present {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// `LC_DYLD_CHAINED_FIXUPS`'s data: the pointers of each page in a chain
+/// from its first, written into the segments' bytes.
+fn (lay: mut Layout)->chain(b: Bound, pointers: []MachoPointer) List<u8>!LinkError {
+    var out = List<u8>.new()
+    // Header, then the segments' starts: every segment command's,
+    // `__PAGEZERO` and `__LINKEDIT` included.
+    let segments: u64 = 2 + lay.present_segments()
+    let starts_offset: usize = 32
+    pad_to(mut out, u64(starts_offset))
+    push32(mut out, segments)
+    let infos: usize = out.len()
+    pad_to(mut out, u64(infos) + 4 * segments)
+    var ordinal: usize = 1  // after `__PAGEZERO`
+    for k in 0..<lay.segments.len() {
+        if !lay.segments[k].present {
+            continue
+        }
+        let this: usize = ordinal
+        ordinal += 1
+        var first: usize = pointers.len()
+        for i, p in pointers {
+            if p.segment == k {
+                first = i
+                break
+            }
+        }
+        if first == pointers.len() {
+            continue
+        }
+        pad_align(mut out, 8)
+        set32(mut out, infos + 4 * this, u64(out.len() - starts_offset))
+        // `dyld` maps page_count pages from the file for page-in linking,
+        // even those with no chain. Counting zero-fill pages maps
+        // `__LINKEDIT` over `__bss`.
+        let backed: u64 = lay.segments[k].backed
+        let pages: u64 = (backed + MACHO_PAGE - 1) / MACHO_PAGE
+        if pages > 0xffff {
+            return LinkError.InvalidImage
+        }
+        push32(mut out, 22 + 2 * pages)
+        push16(mut out, MACHO_PAGE)
+        push16(mut out, 6)  // DYLD_CHAINED_PTR_64_OFFSET
+        push64(mut out, lay.segments[k].addr - MACHO_BASE)
+        push32(mut out, 0)
+        push16(mut out, pages)
+        let page_starts: usize = out.len()
+        for _ in 0..<pages {
+            push16(mut out, 0xffff)
+        }
+        var i: usize = first
+        for i < pointers.len() && pointers[i].segment == k {
+            let p: MachoPointer = pointers[i]
+            if p.at + 8 > backed {
+                return LinkError.InvalidImage
+            }
+            let n: u64 = p.at / MACHO_PAGE
+            let more: bool = i + 1 < pointers.len() && pointers[i + 1].segment == k
+            let next: u64
+            if more && pointers[i + 1].at / MACHO_PAGE == n {
+                next = (pointers[i + 1].at - p.at) / 4
+            } else {
+                next = 0
+            }
+            if i == first || pointers[i - 1].at / MACHO_PAGE != n {
+                let at: usize = page_starts + 2 * usize(n)
+                out[at..<(at + 2)] = u16.to_little_endian(u16(p.at % MACHO_PAGE))
+            }
+            if more && pointers[i + 1].at < p.at + 8 {
+                return LinkError.InvalidImage
+            }
+            let value: u64
+            if p.bind {
+                value = u64(p.imported) | (u64(p.addend) << 24) | (next << 51) | (u64(1) << 63)
+            } else {
+                value = p.target | (next << 51)
+            }
+            let f = usize(p.at)
+            lay.segments[k].bytes[f..<(f + 8)] = u64.to_little_endian(value)
+            i += 1
+        }
+    }
+    pad_align(mut out, 4)
+    let imports: usize = lay.imports.len()
+    let imports_offset: usize = out.len()
+    pad_to(mut out, u64(imports_offset + 4 * imports))
+    let symbols_offset: usize = out.len()
+    var names = List<u8>.new()
+    for i, entry in lay.imports {
+        let at: usize = names.len()
+        if at >= (1 << 23) {
+            return LinkError.InvalidImage
+        }
+        set32(mut out, imports_offset + 4 * i, 1 | (u64(entry.weak) << 8) | (u64(at) << 9))
+        try b.import_name(entry.name, mut names)
+        names->push(0)
+    }
+    out->append(own names)
+    pad_align(mut out, 8)
+    let header: [7]u64 = [
+        0,
+        u64(starts_offset),
+        u64(imports_offset),
+        u64(symbols_offset),
+        u64(imports),
+        1,
+        0,
+    ]
+    for i, x in header {
+        set32(mut out, 4 * i, x)
+    }
+    return out
+}
+
+/// The symbol table, as Mach-O's: each a local, a program having no exports.
+struct MachoSymbols {
+    nlists: List<u8> = List<u8>.new(),
+    count: u32 = 0,
+    strings: List<u8> = List<u8>.new(),
+}
+
+/// The names start with a space, as Apple's linker writes them: 0 names none.
+fn (t: mut MachoSymbols)->start() {
+    if t.strings.len() == 0 {
+        t.strings->append(" \x00")
+    }
+}
+
+fn (t: mut MachoSymbols)->nlist(strx: u64, kind: u8, sect: u8, desc: u64, value: u64) {
+    push32(mut t.nlists, strx)
+    t.nlists->push(kind)
+    t.nlists->push(sect)
+    push16(mut t.nlists, desc)
+    push64(mut t.nlists, value)
+    t.count += 1
+}
+
+fn (t: mut MachoSymbols)->add(lay: Layout, l: Link, outs: []MachoSection, sym: TableSymbol) {
+    t->start()
+    let strx = u64(t.strings.len())
+    l.spell(sym.name, true, mut t.strings)
+    t.strings->push(0)
+    match sym.at {
+        TablePlace.Placed => {
+            t->nlist(strx, N_SECT, lay.ordinal(outs, sym.at.address), 0, sym.at.address)
+        }
+        TablePlace.Absolute => t->nlist(strx, N_ABS, 0, 0, sym.at.value)
+    }
+}
+
+fn fixed16(out: mut List<u8>, name: []u8) {
+    out->append(name)
+    for _ in name.len()..<16 {
+        out->push(0)
+    }
+}
+
+/// A load command: 32-bit words after its kind and size, then a string, if
+/// any, padded to 8 bytes.
+fn command(out: mut List<u8>, count: mut u32, cmd: u32, words: []u32, string: ?String) {
+    count.* += 1
+    let start: usize = out.len()
+    var size: u64 = 8 + 4 * u64(words.len())
+    if string != null {
+        size = (size + u64(string.len()) + 1 + 7) & ~u64(7)
+    }
+    push32(mut out, u64(cmd))
+    push32(mut out, size)
+    for x in words {
+        push32(mut out, u64(x))
+    }
+    if string != null {
+        out->append(string)
+    }
+    pad_to(mut out, u64(start) + size)
+}
+
+fn segment_command(
+    out: mut List<u8>,
+    count: mut u32,
+    name: String,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    prot: u32,
+    flags: u32,
+    sections: []u8,
+    nsects: usize,
+) {
+    count.* += 1
+    push32(mut out, u64(LC_SEGMENT_64))
+    push32(mut out, SEGMENT_COMMAND_SIZE + SECTION_SIZE * u64(nsects))
+    fixed16(mut out, name)
+    push64(mut out, vmaddr)
+    push64(mut out, vmsize)
+    push64(mut out, fileoff)
+    push64(mut out, filesize)
+    push32(mut out, u64(prot))
+    push32(mut out, u64(prot))
+    push32(mut out, u64(nsects))
+    push32(mut out, u64(flags))
+    out->append(sections)
+}
+
+/// The bytes of the load commands with `sections` section headers.
+fn commands_size(sections: u64) u64 {
+    let dylinker: u64 = (12 + u64(DYLD_PATH.len()) + 1 + 7) & ~u64(7)
+    let dylib: u64 = (24 + u64(LIBSYSTEM_PATH.len()) + 1 + 7) & ~u64(7)
+    // `__PAGEZERO`, three segments of the layout's, `__LINKEDIT`; the
+    // chained fixups and the signature; the symbol tables; the dynamic
+    // linker, UUID, build version, entry and `libSystem`.
+    return (
+        5 * SEGMENT_COMMAND_SIZE
+        + sections * SECTION_SIZE
+        + 16 * 2
+        + 24
+        + 80
+        + dylinker
+        + 24
+        + 24
+        + 24
+        + dylib
+    )
+}
+
+/// How many zero bits end `x`: 64 for zero.
+fn trailing_zero_bits(x: u64) u64 {
+    var n: u64 = 0
+    for n < 64 && ((x >> n) & 1) == 0 {
+        n += 1
+    }
+    return n
+}
+
+fn ceil_div(n: u64, d: u64) u64 {
+    return (n + d - 1) / d
+}
+
+/// The signature's size for `code` bytes hashed: a super blob holding one
+/// code directory.
+fn signature_size(code: u64, identifier: []u8) u64 {
+    return 12 + 8 + 88 + u64(identifier.len()) + 1 + 32 * ceil_div(code, 4096)
+}
+
+fn be32(out: mut List<u8>, x: u64) {
+    out->append(u32.to_big_endian(u32(x)))
+}
+
+fn be64(out: mut List<u8>, x: u64) {
+    out->append(u64.to_big_endian(x))
+}
+
+/// An ad-hoc signature of `code`, as Apple's linker writes one: a code
+/// directory (version 0x20400) of each 4 KiB page's SHA-256, flagged ad hoc
+/// and linker-signed, whose executable segment is the first `text` bytes,
+/// the main binary's.
+fn sign(code: []u8, size: u64, identifier: []u8, text: u64) List<u8> {
+    let pages: u64 = ceil_div(u64(code.len()), 4096)
+    let directory: u64 = 88 + u64(identifier.len()) + 1 + 32 * pages
+    var out = List<u8>.new()
+    // The super blob, its one index entry, then the code directory.
+    for x in [0xfade_0cc0, size, 1, 0, 20] {
+        be32(mut out, x)
+    }
+    let fields: [9]u64 = [
+        0xfade_0c02,
+        directory,
+        0x20400,  // supports an executable segment
+        0x2 | 0x20000,  // ad hoc, linker-signed
+        88 + u64(identifier.len()) + 1,  // the hashes
+        88,  // the identifier
+        0,  // special slots
+        pages,
+        u64(code.len()),
+    ]
+    for x in fields {
+        be32(mut out, x)
+    }
+    out->append([32, 2, 0, 12])  // SHA-256, 4 KiB pages
+    for _ in 0..<4 {
+        be32(mut out, 0)  // spare, scatter, team, spare
+    }
+    for x in [0, 0, text, 1] {
+        be64(mut out, x)  // code limit, executable segment base, limit, main binary
+    }
+    out->append(identifier)
+    out->push(0)
+    var at: usize = 0
+    for at < code.len() {
+        var end: usize = at + 4096
+        if end > code.len() {
+            end = code.len()
+        }
+        let hash: [32]u8 = crypto::sha256(code[at..<end])
+        out->append(hash)
+        at += 4096
+    }
+    return out
+}
+
+/// The executable of `l`'s program for macOS, named `identifier` in its
+/// signature, with a table of its symbols where `symbols` asks for one; or
+/// the issue that declines it, or the fault in its inputs.
+pub fn (l: mut Link)->write_macho(
+    rows: mut Placement,
+    identifier: []u8,
+    symbols: bool,
+) List<u8>!LinkError {
+    var linked: Linked = try l->keep(macho_format(), mut rows)
+    if linked.layout.arch != target::Arch.Arm64 {
+        return LinkError.InvalidImage
+    }
+    let tls: ?Tls = linked.layout.tls
+    // `dyld` allocates the block.
+    if tls != null && tls.alignment > 16 {
+        return LinkError.UnsupportedStorage
+    }
+    // A stub for each import code calls or takes the address of; a GOT slot
+    // for each.
+    var w = MachoFixups{ .. }
+    for _ in linked.layout.imports {
+        w.stubs->push(NO_STUB)
+    }
+    var stubs: u32 = 0
+    for fi in 0..<linked.bound.objects.len() {
+        let o: ObjectRef = linked.bound.objects[fi].object
+        let fixups: []image::Fixup = l.fixups(o)
+        for si in 0..<l.sections(o).len() {
+            let p: Placed = linked.layout.placed(u32(fi), u32(si))
+            if !p.live {
+                continue
+            }
+            var ri: u32 = p.first_fixup
+            for ri != NO_FIXUP {
+                let rel: image::Fixup = fixups[usize(ri)]
+                ri = linked.layout.next_fixup(u32(fi), ri)
+                let i: ?u32 = linked.layout.import_of(
+                    linked.bound,
+                    SymbolRef{ object: u32(fi), symbol: rel.symbol },
+                )
+                if i == null {
+                    continue
+                }
+                let kind: ?abi::ArmFixup = abi::ArmFixup.from_tag(rel.kind)
+                if kind == null {
+                    return LinkError.UnsupportedFixup
+                }
+                if takes_stub(kind) && w.stubs[usize(i)] == NO_STUB {
+                    w.stubs[usize(i)] = stubs
+                    stubs += 1
+                }
+            }
+        }
+    }
+    let imports: u64 = u64(linked.layout.imports.len())
+    linked.layout.reserved[Class.Code.index()] = Reserve{
+        size: STUB_SIZE * u64(stubs),
+        alignment: 4,
+        ..
+    }
+    linked.layout.reserved[Class.Relro.index()] = Reserve{ size: 8 * imports, alignment: 8, .. }
+    let room: u64 = commands_size(u64(MAX_SECTIONS))
+    try linked.layout->arrange(l, linked.bound, HEADER_SIZE + room)
+    let code_range: ClassRange = linked.layout.ranges[Class.Code.index()]
+    let code: u64 = code_range.end - code_range.start
+    if code > BRANCH_SPAN {
+        return LinkError.BranchRange{ size: code }
+    }
+    linked.layout->allocate()
+    try linked.layout->fill(l, linked.bound, mut w)
+    rows->placed(l, linked.bound, linked.layout)
+    let text: usize = linked.layout.segment_index(Class.Code) ?? 0
+    let stubs_at: u64 = linked.layout.reserved[Class.Code.index()].offset
+    for i, n in w.stubs {
+        if n == NO_STUB {
+            continue
+        }
+        let at = usize(stubs_at + STUB_SIZE * u64(n))
+        for k, stub_word in STUB_CODE {
+            linked.layout.segments[text].bytes[(at + 4 * k)..<(
+                at + 4 * k + 4
+            )] = u32.to_little_endian(stub_word)
+        }
+        let place: u64 = linked.layout.segments[text].addr + u64(at)
+        let got = abi::FileBinding.Address{ address: linked.layout.slot_address(u32(i)) }
+        if (
+            abi::ArmFixup.AdrPrelPgHi21.apply_file(
+                    mut linked.layout.segments[text].bytes[at..<(at + 4)],
+                    place,
+                    got,
+                    0,
+                ).error
+                != null
+            || abi::ArmFixup.Ldst64AbsLo12Nc.apply_file(
+                    mut linked.layout.segments[text].bytes[(at + 4)..<(at + 8)],
+                    place + 4,
+                    got,
+                    0,
+                ).error
+                != null
+        ) {
+            return LinkError.UnsupportedFixup
+        }
+    }
+    let relro: usize = linked.layout.segment_index(Class.Relro) ?? 0
+    let got_at: u64 = linked.layout.reserved[Class.Relro.index()].offset
+    for i in 0..<linked.layout.imports.len() {
+        w.pointers->push(
+            MachoPointer{
+                segment: relro,
+                at: got_at + 8 * u64(i),
+                bind: true,
+                target: 0,
+                imported: u32(i),
+                addend: 0,
+            },
+        )
+    }
+    w.pointers->sort_by(fn(x: MachoPointer, y: MachoPointer) bool {
+        if x.segment != y.segment {
+            return x.segment < y.segment
+        }
+        return x.at < y.at
+    })
+    let outs: List<MachoSection> = try linked.layout.macho_sections(stubs)
+    let fixups: List<u8> = try linked.layout->chain(linked.bound, w.pointers)
+    let entry: abi::FileBinding = linked.layout.address(l, linked.bound, linked.entry)
+    let entry_address: u64
+    match entry {
+        abi::FileBinding.Address => entry_address = entry.address
+        _ => return LinkError.InvalidImage
+    }
+    var table = MachoSymbols{ .. }
+    if symbols {
+        for sym in try linked.layout.table_symbols(l, linked.bound) {
+            table->add(linked.layout, l, outs, sym)
+        }
+    }
+    return try linked.layout.assemble(
+        linked.bound,
+        fixups,
+        mut table,
+        entry_address,
+        stubs,
+        w.stubs,
+        outs,
+        identifier,
+        room,
+    )
+}
+
+/// The file: the headers, each segment's bytes at its offset, then
+/// `__LINKEDIT`: the chained fixups, the symbols (locals, then the imports),
+/// the indirect symbols (each stub's, then each GOT slot's), their names and
+/// the signature.
+fn (lay: Layout).assemble(
+    b: Bound,
+    fixups: []u8,
+    table: mut MachoSymbols,
+    entry: u64,
+    nstubs: u32,
+    stub_of: []u32,
+    outs: []MachoSection,
+    identifier: []u8,
+    room: u64,
+) List<u8>!LinkError {
+    var last: usize = 0
+    for k, seg in lay.segments {
+        if seg.present {
+            last = k
+        }
+    }
+    let linkedit_file: u64 = try align_up(
+        lay.segments[last].file + lay.segments[last].backed,
+        MACHO_PAGE,
+    )
+    let linkedit_addr: u64 = try align_up(
+        lay.segments[last].addr + lay.segments[last].size,
+        MACHO_PAGE,
+    )
+    var link = List<u8>.from(fixups)
+    pad_align(mut link, 8)
+    let symoff = u64(link.len())
+    let nlocal: u32 = table.count
+    table->start()
+    for wanted in lay.imports {
+        let strx = u64(table.strings.len())
+        var desc: u64 = 1 << 8
+        if wanted.weak {
+            desc |= u64(N_WEAK_REF)
+        }
+        table->nlist(strx, N_EXT, 0, desc, 0)
+        try b.import_name(wanted.name, mut table.strings)
+        table.strings->push(0)
+    }
+    let nlists: []u8 = table.nlists
+    link->append(nlists)
+    let indirect_at = u64(link.len())
+    var order = List<u32>.filled(usize(nstubs), 0)
+    for i, s in stub_of {
+        if s != NO_STUB {
+            order[usize(s)] = u32(i)
+        }
+    }
+    for i in order {
+        push32(mut link, u64(nlocal + i))
+    }
+    for i in 0..<lay.imports.len() {
+        push32(mut link, u64(nlocal) + u64(i))
+    }
+    let stroff = u64(link.len())
+    let strings: []u8 = table.strings
+    link->append(strings)
+    pad_align(mut link, 16)
+    let signature_at: u64 = linkedit_file + u64(link.len())
+    let signature: u64 = signature_size(signature_at, identifier)
+
+    // The headers.
+    var head = List<u8>.new()
+    var ncmds: u32 = 0
+    pad_to(mut head, HEADER_SIZE)
+    segment_command(mut head, mut ncmds, "__PAGEZERO", 0, MACHO_BASE, 0, 0, 0, 0, [], 0)
+    let names: [3]String = ["__TEXT", "__DATA_CONST", "__DATA"]
+    for k, seg in lay.segments {
+        if !seg.present {
+            continue
+        }
+        var sections = List<u8>.new()
+        var nsects: usize = 0
+        for o in outs {
+            if o.segment != k {
+                continue
+            }
+            nsects += 1
+            let zero: bool = o.flags == S_ZEROFILL || o.flags == S_THREAD_LOCAL_ZEROFILL
+            let addr: u64 = seg.addr + o.start
+            fixed16(mut sections, o.name)
+            fixed16(mut sections, names[k])
+            push64(mut sections, addr)
+            push64(mut sections, o.end - o.start)
+            if zero {
+                push32(mut sections, 0)
+            } else {
+                push32(mut sections, seg.file + o.start)
+            }
+            var alignment: u64 = trailing_zero_bits(addr)
+            let segment_log: u64 = trailing_zero_bits(seg.alignment)
+            if segment_log < alignment {
+                alignment = segment_log
+            }
+            push32(mut sections, alignment)
+            push32(mut sections, 0)
+            push32(mut sections, 0)
+            push32(mut sections, u64(o.flags))
+            push32(mut sections, u64(o.indirect_first))
+            push32(mut sections, u64(o.stub_size))
+            push32(mut sections, 0)
+        }
+        var prot: u32 = 3
+        var flags: u32 = 0
+        if k == 0 {
+            prot = 5
+        } else if k == 1 {
+            flags = SG_READ_ONLY
+        }
+        segment_command(
+            mut head,
+            mut ncmds,
+            names[k],
+            seg.addr,
+            try align_up(seg.size, MACHO_PAGE),
+            seg.file,
+            try align_up(seg.backed, MACHO_PAGE),
+            prot,
+            flags,
+            sections,
+            nsects,
+        )
+    }
+    let linkedit_size: u64 = u64(link.len()) + signature
+    segment_command(
+        mut head,
+        mut ncmds,
+        "__LINKEDIT",
+        linkedit_addr,
+        try align_up(linkedit_size, MACHO_PAGE),
+        linkedit_file,
+        linkedit_size,
+        1,
+        0,
+        [],
+        0,
+    )
+    command(mut head, mut ncmds, 0x34 | LC_REQ_DYLD, [u32(linkedit_file), u32(fixups.len())], null)
+    command(
+        mut head,
+        mut ncmds,
+        LC_SYMTAB,
+        [
+            u32(linkedit_file + symoff),
+            table.count,
+            u32(linkedit_file + stroff),
+            u32(table.strings.len()),
+        ],
+        null,
+    )
+    let n_imports = u32(lay.imports.len())
+    command(
+        mut head,
+        mut ncmds,
+        LC_DYSYMTAB,
+        [
+            0,
+            nlocal,
+            nlocal,
+            0,
+            nlocal,
+            n_imports,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            u32(linkedit_file + indirect_at),
+            nstubs + n_imports,
+            0,
+            0,
+            0,
+            0,
+        ],
+        null,
+    )
+    command(mut head, mut ncmds, LC_LOAD_DYLINKER, [12], DYLD_PATH)
+    let uuid_at: usize = head.len() + 8
+    command(mut head, mut ncmds, LC_UUID, [0, 0, 0, 0], null)
+    let os: u32 = min_os()
+    command(mut head, mut ncmds, LC_BUILD_VERSION, [1, os, os, 0], null)  // macOS
+    let entry_off: u64 = entry - MACHO_BASE
+    command(
+        mut head,
+        mut ncmds,
+        0x28 | LC_REQ_DYLD,
+        [u32(entry_off & 0xffff_ffff), u32(entry_off >> 32), 0, 0],
+        null,
+    )
+    // `libSystem`, compatible from 1.0, as Apple's SDK names it.
+    command(mut head, mut ncmds, LC_LOAD_DYLIB, [24, 2, 0x10000, 0x10000], LIBSYSTEM_PATH)
+    command(mut head, mut ncmds, LC_CODE_SIGNATURE, [u32(signature_at), u32(signature)], null)
+    let commands = u64(head.len()) - HEADER_SIZE
+    if commands > room {
+        return LinkError.InvalidImage
+    }
+    var flags: u32 = 0x1 | 0x4 | 0x80 | 0x20_0000  // no undefineds, dyld, two-level, PIE
+    for o in outs {
+        if o.flags == S_THREAD_LOCAL_VARIABLES {
+            flags |= 0x80_0000  // has thread-local descriptors
+        }
+    }
+    let header: [8]u64 = [0xfeed_facf, 0x0100_000c, 0, 2, u64(ncmds), commands, u64(flags), 0]
+    for i, x in header {
+        set32(mut head, 4 * i, x)
+    }
+
+    // The file: each segment's bytes at its offset, the headers over the
+    // first's start.
+    var bytes = List<u8>.new()
+    for seg in lay.segments {
+        if seg.present && seg.backed != 0 {
+            pad_to(mut bytes, seg.file)
+            let file: []u8 = seg.bytes
+            bytes->append(file[0..<usize(seg.backed)])
+        }
+    }
+    pad_to(mut bytes, linkedit_file)
+    bytes->append(own link)
+    bytes[0..<head.len()] = head
+    // The UUID: a hash of everything it doesn't cover, a version 4 UUID's
+    // bits set.
+    var uuid: [32]u8 = crypto::sha256(bytes)
+    uuid[6] = (uuid[6] & 0x0f) | 0x40
+    uuid[8] = (uuid[8] & 0x3f) | 0x80
+    bytes[uuid_at..<(uuid_at + 16)] = uuid[0..<16]
+    let text: u64 = try align_up(lay.segments[0].backed, MACHO_PAGE)
+    let signed: List<u8> = sign(bytes, signature, identifier, text)
+    bytes->append(own signed)
+    return bytes
+}

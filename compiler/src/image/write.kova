@@ -138,49 +138,97 @@ fn (out: mut Writer)->rows(
     try out->records(symbols.len(), SYMBOL_ROW)
     try out->records(fixups.len(), FIXUP_ROW)
     for s in sections {
-        let permissions: u8
-        match s.permissions {
-            Permissions.Code => permissions = 0
-            Permissions.ReadOnly => permissions = 1
-            Permissions.Writable => permissions = 2
-        }
-        out.bytes->push(permissions)
-        out.bytes->push(u8(s.storage == Storage.ThreadLocal))
-        out.bytes->push(u8(s.pc_table))
-        out.bytes->push(s.alignment_log)
-        out.bytes->append(u64.to_little_endian(s.zero_fill))
-        try out->chunk(data, s.bytes)
+        try out->section_row(data, s)
     }
     for s in symbols {
-        out.bytes->push(u8(s.storage == Storage.ThreadLocal))
-        match s.linkage {
-            Linkage.Local => {
-                out.bytes->push(0)
-                out->put_range(s.linkage.range)
-            }
-            Linkage.Global => {
-                out.bytes->push(1)
-                try out->name(data, s.linkage.definition.name)
-                out->put_range(s.linkage.definition.range)
-            }
-            Linkage.Exported => {
-                out.bytes->push(2)
-                try out->name(data, s.linkage.definition.name)
-                out->put_range(s.linkage.definition.range)
-            }
-            Linkage.Imported => {
-                out.bytes->push(3)
-                try out->name(data, s.linkage.name)
-            }
-        }
+        try out->symbol_row(data, s)
     }
     for r in fixups {
-        out.bytes->append(u32.to_little_endian(r.section))
-        out.bytes->append(u32.to_little_endian(r.symbol))
-        out.bytes->append(u64.to_little_endian(r.offset))
-        out.bytes->append(u16.to_little_endian(r.kind))
-        out.bytes->append(i64.to_little_endian(r.addend))
+        out->fixup_row(r)
     }
+}
+
+fn (out: mut Writer)->section_row(data: []u8, s: Section) !WireError {
+    let permissions: u8
+    match s.permissions {
+        Permissions.Code => permissions = 0
+        Permissions.ReadOnly => permissions = 1
+        Permissions.Writable => permissions = 2
+    }
+    out.bytes->push(permissions)
+    out.bytes->push(u8(s.storage == Storage.ThreadLocal))
+    out.bytes->push(u8(s.pc_table))
+    out.bytes->push(s.alignment_log)
+    out.bytes->append(u64.to_little_endian(s.zero_fill))
+    try out->chunk(data, s.bytes)
+}
+
+fn (out: mut Writer)->symbol_row(data: []u8, s: Symbol) !WireError {
+    out.bytes->push(u8(s.storage == Storage.ThreadLocal))
+    match s.linkage {
+        Linkage.Local => {
+            out.bytes->push(0)
+            out->put_range(s.linkage.range)
+        }
+        Linkage.Global => {
+            out.bytes->push(1)
+            try out->name(data, s.linkage.definition.name)
+            out->put_range(s.linkage.definition.range)
+        }
+        Linkage.Exported => {
+            out.bytes->push(2)
+            try out->name(data, s.linkage.definition.name)
+            out->put_range(s.linkage.definition.range)
+        }
+        Linkage.Imported => {
+            out.bytes->push(3)
+            try out->name(data, s.linkage.name)
+        }
+    }
+}
+
+fn (out: mut Writer)->fixup_row(r: Fixup) {
+    out.bytes->append(u32.to_little_endian(r.section))
+    out.bytes->append(u32.to_little_endian(r.symbol))
+    out.bytes->append(u64.to_little_endian(r.offset))
+    out.bytes->append(u16.to_little_endian(r.kind))
+    out.bytes->append(i64.to_little_endian(r.addend))
+}
+
+/// Single rows of the wire, appended to `out` whole or not at all, their
+/// bytes and names in `data`: a format that stores rows one by one (the installed runtime
+/// index) and reads them with `RowReader`.
+pub fn put_section_row(out: mut List<u8>, data: []u8, s: Section) !WireError {
+    var w = Writer{ .. }
+    try w->section_row(data, s)
+    out->append(own w.bytes)
+}
+
+pub fn put_symbol_row(out: mut List<u8>, data: []u8, s: Symbol) !WireError {
+    var w = Writer{ .. }
+    try w->symbol_row(data, s)
+    out->append(own w.bytes)
+}
+
+pub fn put_fixup_row(out: mut List<u8>, r: Fixup) {
+    var w = Writer{ .. }
+    w->fixup_row(r)
+    out->append(own w.bytes)
+}
+
+/// A name of `scope` and `spelling` as `RowReader.name` reads it: its scope,
+/// its spelling and its hash.
+pub fn put_name_row(out: mut List<u8>, scope: []u8, spelling: []u8) !WireError {
+    var data = List<u8>.from(scope)
+    data->append(spelling)
+    let name = Name{
+        scope: Span{ start: 0, len: u32(scope.len()) },
+        spelling: Span{ start: u32(scope.len()), len: u32(spelling.len()) },
+        hash: spelling_hash(spelling),
+    }
+    var w = Writer{ .. }
+    try w->name(data, name)
+    out->append(own w.bytes)
 }
 
 fn (out: mut Writer)->launch(data: []u8, launch: Test) !WireError {

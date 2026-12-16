@@ -1,0 +1,937 @@
+//! The static link specialized to the installed runtime's first archive
+//! member: the install's index of it, one bit per section in link order. A
+//! program takes the union of its imports' closures, then the ordinary file
+//! writer links just those records with its own code.
+//!
+//! The index: its magic and the compiler's digest, the file's size and where
+//! the checking heap's part starts (none on macOS); then each part: the
+//! installed inputs it was made from (path and size), the mask of the
+//! sections every link keeps, the imports the runtime answers in name order,
+//! each with whether it pulls the first member and the mask of what it
+//! reaches, then the objects in binding order. An object is a record a link
+//! can skip in parts: its groups, its sections, its symbols each by section,
+//! its fixups in runs by section, each section, symbol and fixup in the image
+//! wire beside its file-link metadata.
+
+import std
+import std::fs
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::store
+import kova_selfhost::target
+
+const INDEX_MAGIC: String = "KOVARIX\x03"
+const INDEX_ABSENT: u32 = u32.MAX
+/// A fixup in the image wire: section, symbol, offset, kind and addend.
+const WIRE_FIXUP_SIZE: usize = 26
+
+/// An installed input of the index, as the link would read it now.
+pub struct IndexInput {
+    pub path: String,
+    pub size: u64,
+    /// Whether it changed after the index was installed: its modification or
+    /// status change time is later than the index's.
+    pub newer: bool,
+}
+
+/// Reads the index's fields, in bytes the caller keeps.
+struct IndexReader {
+    at: usize,
+}
+
+fn (r: mut IndexReader)->take(data: []u8, n: usize) usize!LinkError {
+    if r.at > data.len() || n > data.len() - r.at {
+        return LinkError.InvalidObject
+    }
+    let at: usize = r.at
+    r.at += n
+    return at
+}
+
+fn (r: mut IndexReader)->int32(data: []u8) u32!LinkError {
+    let at: usize = try r->take(data, 4)
+    return u32.from_little_endian(data[at..<(at + 4)])
+}
+
+fn (r: mut IndexReader)->int64(data: []u8) u64!LinkError {
+    let at: usize = try r->take(data, 8)
+    return u64.from_little_endian(data[at..<(at + 8)])
+}
+
+/// A counted run of bytes: where it starts, its length.
+fn (r: mut IndexReader)->run(data: []u8) [2]usize!LinkError {
+    let n = usize(try r->int32(data))
+    return [try r->take(data, n), n]
+}
+
+/// Byte order of two names, scope then spelling.
+fn name_order(scope: []u8, spelling: []u8, other_scope: []u8, other_spelling: []u8) i32 {
+    let first: i32 = byte_order(scope, other_scope)
+    if first != 0 {
+        return first
+    }
+    return byte_order(spelling, other_spelling)
+}
+
+/// The runtime's objects the index at `path` under `bin` keeps for a program
+/// of `face`, linked with the inputs at `inputs` (paths under `bin` in
+/// binding order); null where the index doesn't answer for them (missing,
+/// stale, another compiler's, an import it doesn't know or one that pulls
+/// nothing), which the link binds from the archives instead.
+pub fn load_index(
+    bin: String,
+    path: String,
+    inputs: []String,
+    checked: bool,
+    compiler: [32]u8,
+    face: Interface,
+    io: std::Io,
+) ?Source {
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
+    if opened.error != null {
+        return null
+    }
+    var file: fs::FileReader = own opened
+    let stamp: fs::FileSnapshot!std::IoError = file.snapshot(io)
+    if stamp.error != null || stamp.size == 0 || stamp.size > u64(0xffff_ffff) {
+        return null
+    }
+    let read: String!std::IoError = file->read_all(usize(stamp.size), io)
+    if read.error != null {
+        return null
+    }
+    var stamps = List<IndexInput>.new()
+    for installed in inputs {
+        let input: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${installed}", io)
+        if input.error != null {
+            return null
+        }
+        let s: fs::FileSnapshot!std::IoError = input.snapshot(io)
+        if s.error != null {
+            return null
+        }
+        stamps->push(
+            IndexInput{
+                path: installed.clone(),
+                size: s.size,
+                newer: s.mtime > stamp.mtime || s.ctime > stamp.ctime,
+            },
+        )
+    }
+    let selected: ?Source!LinkError = select_index(
+        List<u8>.from(read),
+        stamps,
+        checked,
+        compiler,
+        face,
+    )
+    if selected.error != null {
+        return null
+    }
+    return selected
+}
+
+/// The objects the index `bytes` keeps for `face` (see `load_index`), as one
+/// source whose rows name the index's bytes in place.
+pub fn select_index(
+    bytes: own List<u8>,
+    inputs: []IndexInput,
+    checked: bool,
+    compiler: [32]u8,
+    face: Interface,
+) ?Source!LinkError {
+    if (
+        face.defines.len() != 1
+        || String.over(face.names.scope(face.defines[0])) != "C"
+        || String.over(face.names.spelling(face.defines[0])) != "main"
+    ) {
+        return null
+    }
+    let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+        image::Image.new(),
+        own bytes,
+    )
+    if packet.error != null {
+        return null
+    }
+    var source = Source.of(own packet)
+    let data: []u8 = source.packet.pool()
+    var r = IndexReader{ at: 0 }
+    let magic: usize = try r->take(data, INDEX_MAGIC.len())
+    let digest: usize = try r->take(data, 32)
+    let mine: []u8 = compiler
+    if (
+        String.over(data[magic..<(magic + INDEX_MAGIC.len())]) != INDEX_MAGIC
+        || data[digest..<(digest + 32)] != mine
+    ) {
+        return null
+    }
+    if usize(try r->int32(data)) != data.len() {
+        return null
+    }
+    let second = usize(try r->int32(data))
+    if second > data.len() {
+        return null
+    }
+    if checked && second != 0 {
+        r.at = second
+    }
+    for input in inputs {
+        let recorded: [2]usize = try r->run(data)
+        let path: []u8 = input.path
+        if data[recorded[0]..<(recorded[0] + recorded[1])] != path {
+            return null
+        }
+        if input.size != try r->int64(data) || input.newer {
+            return null
+        }
+    }
+    let count = usize(try r->int32(data))
+    let mask_at: usize = try r->take(data, (count + 7) / 8)
+    var mask = List<u8>.from(data[mask_at..<(mask_at + (count + 7) / 8)])
+    let n = usize(try r->int32(data))
+    let offsets: usize = try r->take(data, 4 * n)
+    var pulls = false
+    for id in face.imports {
+        let scope: []u8 = face.names.scope(id)
+        let spelling: []u8 = face.names.spelling(id)
+        var lo: usize = 0
+        var hi: usize = n
+        var found = false
+        for lo < hi {
+            let i: usize = lo + (hi - lo) / 2
+            let at = usize(u32.from_little_endian(data[(offsets + 4 * i)..<(offsets + 4 * i + 4)]))
+            if at >= data.len() {
+                return LinkError.InvalidObject
+            }
+            var entry = image::RowReader.at(at)
+            let key: image::Name!image::WireError = entry->name(data)
+            if key.error != null {
+                return LinkError.InvalidObject
+            }
+            let order: i32 = name_order(
+                key.scope.view(data),
+                key.spelling.view(data),
+                scope,
+                spelling,
+            )
+            if order < 0 {
+                lo = i + 1
+            } else if order > 0 {
+                hi = i
+            } else {
+                var e = IndexReader{ at: entry.end() }
+                let root: usize = try e->take(data, 1)
+                pulls = pulls || data[root] != 0
+                let bits: usize = try e->take(data, mask.len())
+                for k in 0..<mask.len() {
+                    mask[k] |= data[bits + k]
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            return null
+        }
+    }
+    if !pulls {
+        return null
+    }
+    let start = usize(try r->int32(data))
+    if start > data.len() {
+        return LinkError.InvalidObject
+    }
+    r.at = start
+    let objects = usize(try r->int32(data))
+    let order: usize = try r->take(data, 4 * objects)
+    var records = List<[2]usize>.new()
+    for k in 0..<objects {
+        let at = usize(u32.from_little_endian(data[(order + 4 * k)..<(order + 4 * k + 4)]))
+        if at >= data.len() {
+            return LinkError.InvalidObject
+        }
+        var record = IndexReader{ at: at }
+        records->push(try record->run(data))
+    }
+    // The mask's first bit is the stand-in's section, which no object holds.
+    var base: usize = 1
+    for body in records {
+        base = try source->read_index_object(body[0], body[0] + body[1], mask, base)
+    }
+    if base != count {
+        return LinkError.InvalidObject
+    }
+    return source
+}
+
+fn masked(mask: []u8, i: usize) bool {
+    return (mask[i / 8] & (u8(1) << u8(i % 8))) != 0
+}
+
+/// Reads the object record from `at` to `end` of the source's pool, keeping
+/// what `mask` keeps of its sections from bit `base` on, and appends it as
+/// the next fragment; returns the first bit after its sections.
+fn (source: mut Source)->read_index_object(
+    at: usize,
+    end: usize,
+    mask: []u8,
+    base: usize,
+) usize!LinkError {
+    let data: []u8 = source.packet.pool()[0..<end]
+    var r = IndexReader{ at: at }
+    var groups = List<image::Span>.new()
+    let group_count = usize(try r->int32(data))
+    for _ in 0..<group_count {
+        let g: [2]usize = try r->run(data)
+        groups->push(image::Span{ start: u32(g[0]), len: u32(g[1]) })
+    }
+    let ns = usize(try r->int32(data))
+    if base + ns > mask.len() * 8 {
+        return LinkError.InvalidObject
+    }
+    var section_map = List<u32>.new()
+    var sections = List<image::Section>.new()
+    var section_metas = List<SectionMeta>.new()
+    for i in 0..<ns {
+        let row: [2]usize = try r->run(data)
+        if !masked(mask, base + i) {
+            section_map->push(INDEX_ABSENT)
+            continue
+        }
+        section_map->push(u32(sections.len()))
+        var rows = image::RowReader.at(row[0])
+        let s: image::Section!image::WireError = rows->section(data)
+        if s.error != null {
+            return LinkError.InvalidObject
+        }
+        sections->push(s)
+        var meta = Reader{ at: rows.end() }
+        section_metas->push(try meta->section(data))
+        if meta.at != row[0] + row[1] {
+            return LinkError.InvalidObject
+        }
+    }
+    let ny = usize(try r->int32(data))
+    var symbol_map = List<u32>.new()
+    var symbols = List<image::Symbol>.new()
+    var symbol_metas = List<SymbolMeta>.new()
+    for _ in 0..<ny {
+        let section: u32 = try r->int32(data)
+        let row: [2]usize = try r->run(data)
+        if section != INDEX_ABSENT {
+            if usize(section) >= ns {
+                return LinkError.InvalidObject
+            }
+            if section_map[usize(section)] == INDEX_ABSENT {
+                symbol_map->push(INDEX_ABSENT)
+                continue
+            }
+        }
+        symbol_map->push(u32(symbols.len()))
+        var rows = image::RowReader.at(row[0])
+        let read: image::Symbol!image::WireError = rows->symbol(data)
+        if read.error != null {
+            return LinkError.InvalidObject
+        }
+        var sym: image::Symbol = read
+        var meta = Reader{ at: rows.end() }
+        symbol_metas->push(try meta->symbol(data))
+        if meta.at != row[0] + row[1] {
+            return LinkError.InvalidObject
+        }
+        if section != INDEX_ABSENT {
+            let kept: u32 = section_map[usize(section)]
+            match sym.linkage {
+                image::Linkage.Local => sym.linkage.range.section = kept
+                image::Linkage.Global => sym.linkage.definition.range.section = kept
+                image::Linkage.Exported => sym.linkage.definition.range.section = kept
+                image::Linkage.Imported => return LinkError.InvalidObject
+            }
+        }
+        symbols->push(sym)
+    }
+    var left = usize(try r->int32(data))
+    var fixups = List<image::Fixup>.new()
+    for left != 0 {
+        let section = usize(try r->int32(data))
+        let len = usize(try r->int32(data))
+        if len == 0 || len > left || section >= ns {
+            return LinkError.InvalidObject
+        }
+        left -= len
+        let rows_at: usize = try r->take(data, WIRE_FIXUP_SIZE * len)
+        if section_map[section] == INDEX_ABSENT {
+            continue
+        }
+        var rows = image::RowReader.at(rows_at)
+        for _ in 0..<len {
+            let read: image::Fixup!image::WireError = rows->fixup(data)
+            if read.error != null {
+                return LinkError.InvalidObject
+            }
+            var rel: image::Fixup = read
+            rel.section = section_map[section]
+            if usize(rel.symbol) >= ny || symbol_map[usize(rel.symbol)] == INDEX_ABSENT {
+                return LinkError.InvalidObject
+            }
+            rel.symbol = symbol_map[usize(rel.symbol)]
+            fixups->push(rel)
+        }
+    }
+    if r.at != end {
+        return LinkError.InvalidObject
+    }
+    let inlined = List<[32]u8>.new()
+    let added: u32!image::WireError = source.packet.rows->append_fragment(
+        sections,
+        symbols,
+        fixups,
+        inlined,
+        false,
+    )
+    if added.error != null {
+        return LinkError.InvalidObject
+    }
+    source->push_meta(section_metas, symbol_metas, groups, null)
+    return base + ns
+}
+
+/// Every object of `s`, encoded as `decode` reads them: what a store keeps
+/// of the runtime's part of a link, and what a recorded link holds.
+pub fn (s: Source).encode_objects() List<u8>!LinkError {
+    var out = List<u8>.new()
+    out->append(MAGIC)
+    let im: image::Image = s.packet.rows
+    let fragments: []image::Fragment = im.fragments()
+    put_count(mut out, fragments.len())
+    let pool: []u8 = s.packet.pool()
+    for fi in 0..<fragments.len() {
+        if s.meta(u32(fi)).refused != null {
+            return LinkError.UnsupportedObject
+        }
+        let wire: List<u8>!image::WireError = image::encode_fragment(s.packet, u32(fi))
+        if wire.error != null {
+            return LinkError.InvalidObject
+        }
+        out->append(own wire)
+        let run: ObjectMeta = s.meta(u32(fi))
+        put_count(mut out, usize(run.sections.len))
+        for k in 0..<usize(run.sections.len) {
+            write_section(mut out, s.section_metas[usize(run.sections.start) + k])
+        }
+        put_count(mut out, usize(run.symbols.len))
+        for k in 0..<usize(run.symbols.len) {
+            write_symbol(mut out, pool, s.symbol_metas[usize(run.symbols.start) + k])
+        }
+        put_count(mut out, usize(run.groups.len))
+        for k in 0..<usize(run.groups.len) {
+            let g: image::Span = s.groups[usize(run.groups.start) + k]
+            put_count(mut out, usize(g.len))
+            out->append(g.view(pool))
+        }
+    }
+    return out
+}
+
+/// Adds `i` to a store key: each list's length, then each name's scope and
+/// spelling, each length-framed.
+pub fn (i: Interface).add_to(key: mut store::KeyBuilder) {
+    key->add(u64.to_little_endian(u64(i.imports.len())))
+    for id in i.imports {
+        key->add(i.names.scope(id))
+        key->add(i.names.spelling(id))
+    }
+    key->add(u64.to_little_endian(u64(i.defines.len())))
+    for id in i.defines {
+        key->add(i.names.scope(id))
+        key->add(i.names.spelling(id))
+    }
+}
+
+/// The whole of an installed file under `bin`.
+fn read_installed(bin: String, path: String, io: std::Io) List<u8>!LinkError {
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open("${bin}/${path}", io)
+    if opened.error != null {
+        return LinkError.InvalidObject
+    }
+    var file: fs::FileReader = own opened
+    let read: String!std::IoError = file->read_all(usize(u32.MAX), io)
+    if read.error != null {
+        return LinkError.InvalidObject
+    }
+    return List<u8>.from(read)
+}
+
+/// The index of the runtime bundle under `bin` that executables for `m`
+/// with the runtime of `mode` on `backend` link, for the compiler
+/// `compiler`: what the install writes beside the bundle. On Linux a second
+/// part answers for the checking heap.
+pub fn make_index(
+    bin: String,
+    m: Machine,
+    mode: host::Runtime,
+    backend: host::IoBackend,
+    compiler: [32]u8,
+    io: std::Io,
+) List<u8>!LinkError {
+    var out = List<u8>.new()
+    out->append(INDEX_MAGIC)
+    out->append(compiler)
+    // The file's size, and where the checking heap's part starts (none on
+    // macOS).
+    let header: usize = out.len()
+    pad_to(mut out, u64(header + 8))
+    // The two Linux heaps pull many byte-identical objects, the runtime
+    // itself included: their encodings are shared, never their binding
+    // order or section masks.
+    var pool = Map<String, u32>.new()
+    for checked in [false, true] {
+        if checked && m.target.os == target::Os.Macos {
+            break
+        }
+        if checked {
+            set32(mut out, header + 4, u64(out.len()))
+        }
+        try write_heap(bin, m, mode, backend, checked, mut pool, mut out, io)
+    }
+    set32(mut out, header, u64(out.len()))
+    return out
+}
+
+/// The names a program may bind the runtime's first member by, with whether
+/// each pulls it.
+struct HeapNames {
+    names: Names = Names{ .. },
+    roots: List<bool> = List<bool>.new(),
+}
+
+fn (h: mut HeapNames)->put(scope: []u8, spelling: []u8, root: bool) {
+    let id: u32 = h.names->intern(scope, spelling)
+    if usize(id) == h.roots.len() {
+        h.roots->push(root)
+    } else {
+        h.roots[usize(id)] = root
+    }
+}
+
+fn (h: HeapNames).has(scope: []u8, spelling: []u8) bool {
+    return h.names.find(scope, spelling) != null
+}
+
+/// A program importing any of the first member's definitions pulls it
+/// before any other archive member. At that point every one of its other
+/// definitions has been published, and every strong import of the member is
+/// already needed. Asking for any subset of those names up front therefore
+/// changes neither the objects extracted nor their order. An additional C
+/// definition or a pull from another archive (such as std's C) can change
+/// the binding: those interfaces are left to the general path.
+fn write_heap(
+    bin: String,
+    m: Machine,
+    mode: host::Runtime,
+    backend: host::IoBackend,
+    checked: bool,
+    pool: mut Map<String, u32>,
+    out: mut List<u8>,
+    io: std::Io,
+) !LinkError {
+    let paths: List<String> = m.static_inputs(mode, backend, checked)
+    var sizes = List<u64>.new()
+    var archives = List<List<u8>>.new()
+    // The start file, encoded as `decode` reads it: musl's on Linux, none on
+    // macOS.
+    var crt = List<u8>.new()
+    let crt_count: u32
+    for k, path in paths {
+        let bytes: List<u8> = try read_installed(bin, path, io)
+        sizes->push(u64(bytes.len()))
+        if k == 0 && m.target.os != target::Os.Macos {
+            let n: usize = bytes.len()
+            let packet: image::Packet<image::Image>!image::WireError = image::Packet<image::Image>.over(
+                image::Image.new(),
+                own bytes,
+            )
+            if packet.error != null {
+                return LinkError.InvalidObject
+            }
+            var start = Link.new(m)
+            let id: u32 = start->add_source(Source.of(own packet))
+            let scope: image::Span!image::WireError = start.sources[usize(id)].packet->append_bytes(
+                "C",
+            )
+            if scope.error != null {
+                return LinkError.InvalidObject
+            }
+            try start->read_elf(id, scope, 0, n)
+            if start.start_symbol(ObjectRef{ source: id, fragment: 0 }) == null {
+                return LinkError.InvalidObject
+            }
+            crt = try start.sources[usize(id)].encode_objects()
+        } else {
+            archives->push(own bytes)
+        }
+    }
+    if m.target.os == target::Os.Macos {
+        crt->append(MAGIC)
+        put_count(mut crt, 0)
+        crt_count = 0
+    } else {
+        crt_count = 1
+    }
+    // The first member's definitions pull it; its strong imports, the
+    // policy's synthetic names and the C functions generated code calls
+    // directly are names a program may bind too.
+    var probe = Link.new(m)
+    var copies = List<List<u8>>.new()
+    for a in archives {
+        copies->push(a.clone())
+    }
+    try probe->add_archives(own copies)
+    if probe.archives.len() == 0 || probe.archives[0].index.len() == 0 {
+        return LinkError.InvalidObject
+    }
+    let first: u64 = probe.archives[0].index[0].member
+    let fragment: u32 = try probe->read_member(0, first)
+    let runtime = ObjectRef{ source: probe.archives[0].source, fragment: fragment }
+    var heap = HeapNames{ .. }
+    for entry in probe.archives[0].index {
+        if entry.member != first {
+            break
+        }
+        let spelling: []u8 = probe.bytes(runtime, entry.spelling)
+        if entry.c_name {
+            heap->put("C", spelling, true)
+        } else {
+            heap->put(MACHO_SCOPE, spelling, true)
+        }
+    }
+    for si, sym in probe.symbols(runtime) {
+        let meta: SymbolMeta = probe.symbol_meta(runtime, u32(si))
+        if meta.weak || meta.value != SymbolValue.Regular {
+            continue
+        }
+        match sym.linkage {
+            image::Linkage.Imported => {
+                let scope: []u8 = probe.bytes(runtime, sym.linkage.name.scope)
+                let spelling: []u8 = probe.bytes(runtime, sym.linkage.name.spelling)
+                if spelling.len() != 0 && !heap.has(scope, spelling) {
+                    heap->put(scope, spelling, false)
+                }
+            }
+            _ => {}
+        }
+    }
+    for s in m.synthetic() {
+        heap->put(s.scope, s.spelling, false)
+    }
+    // Generated code can call these directly even where the runtime's C
+    // compiler emitted only a checked variant. A `libSystem` import pulls
+    // no member.
+    for spelling in ["memmove", "memset", "memcmp"] {
+        if !m.importable("C", spelling) || heap.has("C", spelling) {
+            continue
+        }
+        var defined = false
+        for archive in probe.archives {
+            for entry in archive.index {
+                if (
+                    entry.c_name
+                    && String.over(probe.source(archive.source).packet.bytes(entry.spelling))
+                        == spelling
+                ) {
+                    defined = true
+                }
+            }
+        }
+        if !defined {
+            heap->put("C", spelling, false)
+        }
+    }
+    var imports = List<u32>.new()
+    for id in 0..<heap.names.len() {
+        imports->push(u32(id))
+    }
+    let names: Names = heap.names
+    imports->sort_by(fn(a: u32, b: u32) bool {
+        return names.before(a, b)
+    })
+    var face_names: Names = heap.names.clone()
+    let main: u32 = face_names->intern("C", "main")
+    let face = Interface{
+        names: own face_names,
+        imports: own imports,
+        defines: List<u32>.from([main]),
+    }
+    var rows = Placement.off()
+    let reduced: ?List<u8> = try m.reduced(own crt, own archives, face, mut rows)
+    if reduced == null {
+        return LinkError.InvalidObject
+    }
+    var l = Link.new(m)
+    let stub: u32 = l->add_source(try m.stub_source(face))
+    l->add_objects(stub)
+    let objects: u32 = l->add_source(try decode(own reduced))
+    l->add_objects(objects)
+    let b: Bound = try l->bind(mut rows)
+    // The capability to pull the first member must not depend on a name
+    // from another member or one the start file already supplies.
+    for i, id in face.imports {
+        if !heap.roots[usize(id)] {
+            continue
+        }
+        let def: Value = b.resolve(l, SymbolRef{ object: 0, symbol: u32(1 + i) })
+        match def {
+            Value.Section => {
+                if def.at.object != 1 + crt_count {
+                    return LinkError.InvalidObject
+                }
+            }
+            _ => return LinkError.InvalidObject
+        }
+    }
+    var graph = try IndexGraph.of(l, b)
+    for k, path in paths {
+        put_count(mut out, path.len())
+        out->append(path)
+        out->append(u64.to_little_endian(sizes[k]))
+    }
+    put_count(mut out, graph.nodes)
+    graph->mask(0, mut out)
+    put_count(mut out, face.imports.len())
+    let offsets: usize = out.len()
+    pad_to(mut out, u64(offsets + 4 * (face.imports.len() + 1)))
+    for i, id in face.imports {
+        set32(mut out, offsets + 4 * i, u64(out.len()))
+        if (
+            image::put_name_row(mut out, face.names.scope(id), face.names.spelling(id)).error
+            != null
+        ) {
+            return LinkError.InvalidObject
+        }
+        out->push(u8(heap.roots[usize(id)]))
+        let to: ?usize = graph.destination(l, b, 0, u32(1 + i))
+        graph->mask(to ?? 0, mut out)
+    }
+    set32(mut out, offsets + 4 * face.imports.len(), u64(out.len()))
+    let count: usize = b.objects.len() - 1
+    put_count(mut out, count)
+    let order: usize = out.len()
+    pad_to(mut out, u64(order + 4 * count))
+    for fi in 1..<b.objects.len() {
+        let record: List<u8> = try l.index_record(b.objects[fi].object)
+        let key = String.from(own record)
+        let seen: ?u32 = pool.get(key)
+        let at: u32
+        if seen != null {
+            at = seen
+        } else {
+            at = u32(out.len())
+            let bytes: []u8 = key
+            put_count(mut out, bytes.len())
+            out->append(bytes)
+            pool->put(own key, at)
+        }
+        set32(mut out, order + 4 * (fi - 1), u64(at))
+    }
+}
+
+/// An object as the index stores it: a record a link can skip in parts.
+/// Each section and symbol is length-delimited; consecutive fixups of one
+/// section are a run, keeping even a reader's non-section order. Imports
+/// and absolutes have no section and stay in every cut.
+fn (l: Link).index_record(o: ObjectRef) List<u8>!LinkError {
+    var out = List<u8>.new()
+    let data: []u8 = l.source(o.source).packet.pool()
+    let groups: []image::Span = l.groups(o)
+    put_count(mut out, groups.len())
+    for g in groups {
+        put_count(mut out, usize(g.len))
+        out->append(g.view(data))
+    }
+    let sections: []image::Section = l.sections(o)
+    put_count(mut out, sections.len())
+    for si, s in sections {
+        let at: usize = out.len()
+        put_count(mut out, 0)
+        if image::put_section_row(mut out, data, s).error != null {
+            return LinkError.InvalidObject
+        }
+        write_section(mut out, l.section_meta(o, u32(si)))
+        set32(mut out, at, u64(out.len() - at - 4))
+    }
+    let symbols: []image::Symbol = l.symbols(o)
+    put_count(mut out, symbols.len())
+    for si, s in symbols {
+        let r: ?image::Range = s.range()
+        if r != null {
+            put_count(mut out, usize(r.section))
+        } else {
+            out->append(u32.to_little_endian(INDEX_ABSENT))
+        }
+        let at: usize = out.len()
+        put_count(mut out, 0)
+        if image::put_symbol_row(mut out, data, s).error != null {
+            return LinkError.InvalidObject
+        }
+        write_symbol(mut out, data, l.symbol_meta(o, u32(si)))
+        set32(mut out, at, u64(out.len() - at - 4))
+    }
+    let fixups: []image::Fixup = l.fixups(o)
+    put_count(mut out, fixups.len())
+    var i: usize = 0
+    for i < fixups.len() {
+        let start: usize = i
+        let section: u32 = fixups[i].section
+        for i < fixups.len() && fixups[i].section == section {
+            i += 1
+        }
+        put_count(mut out, usize(section))
+        put_count(mut out, i - start)
+        for rel in fixups[start..<i] {
+            image::put_fixup_row(mut out, rel)
+        }
+    }
+    return out
+}
+
+/// What each section of the bound runtime reaches, node zero (the stand-in)
+/// reaching the unconditional roots. Groups and multiply-defined names stay
+/// whole; the final link still selects groups, binds weak names, collects
+/// garbage and merges strings, as on any closure.
+struct IndexGraph {
+    /// Each object's first node.
+    base: List<usize>,
+    nodes: usize,
+    /// Edges by their source node: `starts[n]..<starts[n + 1]` of `to`.
+    starts: List<usize>,
+    to: List<usize>,
+    seen: List<u8>,
+    queue: List<usize>,
+}
+
+fn (g: IndexGraph).destination(l: Link, b: Bound, object: u32, symbol: u32) ?usize {
+    let v: Value = b.resolve(l, SymbolRef{ object: object, symbol: symbol })
+    match v {
+        Value.Section => {
+            let r: image::Range = l.range_of(b.objects[usize(v.at.object)].object, v.at.symbol)
+            return g.base[usize(v.at.object)] + usize(r.section)
+        }
+        _ => return null
+    }
+}
+
+fn IndexGraph.of(l: Link, b: Bound) IndexGraph!LinkError {
+    var g = IndexGraph{
+        base: List<usize>.new(),
+        nodes: 0,
+        starts: List<usize>.new(),
+        to: List<usize>.new(),
+        seen: List<u8>.new(),
+        queue: List<usize>.new(),
+    }
+    for member in b.objects {
+        g.base->push(g.nodes)
+        g.nodes += l.sections(member.object).len()
+    }
+    var from = List<usize>.new()
+    var to = List<usize>.new()
+    // The node of the section defining each name, as binding last saw it.
+    var definitions = Map<u32, usize>.new()
+    for fi in 1..<b.objects.len() {
+        let o: ObjectRef = b.objects[fi].object
+        let base: usize = g.base[fi]
+        let start: ?u32 = l.start_symbol(o)
+        if start != null {
+            let entry: ?usize = g.destination(l, b, u32(fi), start)
+            if entry == null {
+                return LinkError.InvalidObject
+            }
+            from->push(0)
+            to->push(entry)
+        }
+        for si in 0..<l.sections(o).len() {
+            let meta: SectionMeta = l.section_meta(o, u32(si))
+            if meta.retain || meta.array != null || meta.group != null {
+                from->push(0)
+                to->push(base + si)
+            }
+        }
+        let symbols: []image::Symbol = l.symbols(o)
+        for si, sym in symbols {
+            let name: ?u32 = l.defined_name(b, u32(fi), u32(si))
+            if name == null {
+                continue
+            }
+            let r: ?image::Range = sym.range()
+            let section: usize
+            if r != null {
+                section = base + usize(r.section)
+            } else {
+                section = 0
+            }
+            let previous: ?usize = definitions.get(name)
+            definitions->put(name, section)
+            if previous != null {
+                from->append([0, 0])
+                to->append([previous, section])
+            }
+        }
+        for rel in l.fixups(o) {
+            let node: usize = base + usize(rel.section)
+            // The referenced symbol itself as well as its winning
+            // definition.
+            let r: ?image::Range = symbols[usize(rel.symbol)].range()
+            if r != null {
+                from->push(node)
+                to->push(base + usize(r.section))
+            }
+            let dest: ?usize = g.destination(l, b, u32(fi), rel.symbol)
+            if dest != null {
+                from->push(node)
+                to->push(dest)
+            }
+        }
+    }
+    var counts = List<usize>.filled(g.nodes + 1, 0)
+    for f in from {
+        counts[f + 1] += 1
+    }
+    for n in 0..<g.nodes {
+        counts[n + 1] += counts[n]
+    }
+    g.to = List<usize>.filled(to.len(), 0)
+    var next: List<usize> = counts.clone()
+    for k, f in from {
+        g.to[next[f]] = to[k]
+        next[f] += 1
+    }
+    g.starts = own counts
+    g.seen = List<u8>.filled((g.nodes + 7) / 8, 0)
+    return g
+}
+
+/// Appends the mask of the nodes `root` reaches, itself included.
+fn (g: mut IndexGraph)->mask(root: usize, out: mut List<u8>) {
+    for k in 0..<g.seen.len() {
+        g.seen[k] = 0
+    }
+    g.queue->clear()
+    g.queue->push(root)
+    g.seen[root / 8] |= u8(1) << u8(root % 8)
+    var i: usize = 0
+    for i < g.queue.len() {
+        let n: usize = g.queue[i]
+        i += 1
+        for e in g.starts[n]..<g.starts[n + 1] {
+            let t: usize = g.to[e]
+            if (g.seen[t / 8] & (u8(1) << u8(t % 8))) != 0 {
+                continue
+            }
+            g.seen[t / 8] |= u8(1) << u8(t % 8)
+            g.queue->push(t)
+        }
+    }
+    let bits: []u8 = g.seen
+    out->append(bits)
+}

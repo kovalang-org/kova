@@ -6,7 +6,7 @@ The receipt replays each recorded written link (`link-I.ksl`, and `archive-I.ksl
 - each written segment's bytes, past the file headers, with the recorded executable (`../plain/product-I`);
 - an archive walk's reduced runtime objects, byte for byte, with the ones the recorded final link took (`link-I.ksl`'s second run).
 
-An archive fixture also runs two broken copies through both linkers, the port's and the recording compiler's `--internal-replay-link`, and compares how each ends: without its archives (an undefined name: both decline the link) and with every index entry naming a member past its archive's end (both refuse the object). A Mach-O link is skipped, counted by its rows: the Mach-O member reader and writer format are not ported.
+An archive fixture also runs two broken copies through both linkers, the port's and the recording compiler's `--internal-replay-link`, and compares how each ends: without its archives (an undefined name: both decline the link) and with every index entry naming a member past its archive's end (both refuse the object). A Mach-O link is skipped, counted by its rows: its placement is checked by its written executable's bytes, [the written files receipt](../link_write/README.md).
 
 `receipt` prints one line per fixture and per control, then the counts of expected, matched, skipped and unmatched rows and controls, and fails if any is unmatched. From the repository root, with a host install and its C reader archive:
 

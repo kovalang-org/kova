@@ -1,0 +1,482 @@
+//! Writes the objects and executables of recorded links and compares each
+//! with the file the build wrote, byte for byte.
+//!
+//! `link-I.ksl` and `archive-I.ksl`: the executable Kova's linker writes,
+//! compared with the build's `plain/product-I`. An archive walk first reduces
+//! the runtime's archives to the objects the program's names keep.
+//!
+//! `system-I.ksx`: the relocatable object of a system C link, compared with
+//! `system-I.o` beside it.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::checker
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::seam
+import kova_selfhost::target
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// The first differing byte of two runs, or null when they are equal.
+fn first_difference(want: []u8, got: []u8) ?usize {
+    var at: usize = 0
+    for at < want.len() && at < got.len() && want[at] == got[at] {
+        at += 1
+    }
+    if at == want.len() && at == got.len() {
+        return null
+    }
+    return at
+}
+
+/// `path` without its last `strip` bytes, then `suffix`.
+fn beside(path: String, strip: usize, suffix: String) String {
+    let bytes: []u8 = path
+    let stem = String.over(bytes[0..<(bytes.len() - strip)])
+    return "${stem}${suffix}"
+}
+
+fn ends_with(path: String, suffix: String) bool {
+    let bytes: []u8 = path
+    let tail: []u8 = suffix
+    return bytes.len() >= tail.len() && bytes[(bytes.len() - tail.len())..] == tail
+}
+
+struct Counts {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+/// A `KSX` fixture's object: its target, then its fragments as one image-wire
+/// run and the C namespace's renames.
+fn system_object(f: seam::Fixture) List<u8>!seam::WireError {
+    let request: []u8 = try f.row(0, checker::row_kind("driver.system_fixture.Request"), 0)
+    if request.len() != 5 {
+        return seam::WireError.BadFixture
+    }
+    let arch: target::Arch
+    match request[0] {
+        0 => arch = target::Arch.X8664
+        1 => arch = target::Arch.Arm64
+        _ => return seam::WireError.BadFixture
+    }
+    // Only Linux's system link is recorded: a Mach-O object has no fixture.
+    if request[1] != 0 {
+        return seam::WireError.Unsupported
+    }
+    if try f.rows(1) != 1 {
+        return seam::WireError.BadFixture
+    }
+    var c = seam::Cursor{ .. }
+    let row: []u8 = try f.row(1, checker::row_kind("[]const u8"), 0)
+    let run: []u8 = try c->text(row)
+    var names = link::ObjectNames.new()
+    for i in 0..<try f.rows(2) {
+        let alias: []u8 = try f.row(2, checker::row_kind("driver.system_fixture.Alias"), i)
+        var a = seam::Cursor{ .. }
+        let name = String.over(try a->text(alias)).clone()
+        let to = String.over(try a->text(alias)).clone()
+        names->alias(own name, own to)
+    }
+    let fragments: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        List<u8>.from(run),
+        0,
+    )
+    if fragments.error != null {
+        return seam::WireError.BadFixture
+    }
+    let written: List<u8>!link::ObjectError = link::write_elf_object(fragments, arch, names)
+    if written.error != null {
+        return seam::WireError.Unsupported
+    }
+    return written
+}
+
+/// A `KSL` fixture's link: the machine, whether the runtime's archives are
+/// reduced first, the generated fragments and runtime objects (two runs),
+/// then the archives in input order.
+struct Ksl {
+    machine: link::Machine,
+    /// The program's name, which a Mach-O signature holds.
+    identifier: List<u8>,
+    symbols: bool,
+    reduce: bool,
+    generated: List<u8>,
+    runtime: List<u8>,
+    archives: List<List<u8>>,
+}
+
+fn machine_of(arch: u8, os: u8, libc: u8) ?link::Machine {
+    let a: target::Arch
+    match arch {
+        0 => a = target::Arch.X8664
+        1 => a = target::Arch.Arm64
+        _ => return null
+    }
+    let o: target::Os
+    match os {
+        0 => o = target::Os.Linux
+        1 => o = target::Os.Macos
+        _ => return null
+    }
+    let c: target::Libc
+    match libc {
+        0 => c = target::Libc.Gnu
+        1 => c = target::Libc.Musl
+        2 => c = target::Libc.System
+        _ => return null
+    }
+    return link::Machine{ target: target::Target{ arch: a, os: o }, libc: c }
+}
+
+fn read_ksl(f: seam::Fixture) Ksl!seam::WireError {
+    if f.section_count() < 3 || try f.rows(0) != 1 || try f.rows(1) != 2 {
+        return seam::WireError.BadFixture
+    }
+    let row: []u8 = try f.row(0, checker::row_kind("driver.link_fixture.Request"), 0)
+    if row.len() < 3 {
+        return seam::WireError.BadFixture
+    }
+    let machine: ?link::Machine = machine_of(row[0], row[1], row[2])
+    if machine == null {
+        return seam::WireError.BadFixture
+    }
+    var c = seam::Cursor{ at: 3 }
+    let identifier = List<u8>.from(try c->text(row))
+    let symbols: bool = try c->flag(row)
+    let reduce: bool = try c->flag(row)
+    let key: u64 = checker::row_kind("[]const u8")
+    var g = seam::Cursor{ .. }
+    let generated = List<u8>.from(try g->text(try f.row(1, key, 0)))
+    var r = seam::Cursor{ .. }
+    let runtime = List<u8>.from(try r->text(try f.row(1, key, 1)))
+    var archives = List<List<u8>>.new()
+    for i in 0..<try f.rows(2) {
+        var a = seam::Cursor{ .. }
+        archives->push(List<u8>.from(try a->text(try f.row(2, key, i))))
+    }
+    return Ksl{
+        machine: machine,
+        identifier: own identifier,
+        symbols: symbols,
+        reduce: reduce,
+        generated: own generated,
+        runtime: own runtime,
+        archives: own archives,
+    }
+}
+
+/// The executable of a recorded link, as the existing replay writes it.
+fn (k: own Ksl).executable() List<u8>!link::LinkError {
+    let generated: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        own k.generated,
+        0,
+    )
+    if generated.error != null {
+        return link::LinkError.InvalidImage
+    }
+    var rows = link::Placement.off()
+    var runtime: List<u8> = own k.runtime
+    var archives: List<List<u8>> = own k.archives
+    if k.reduce {
+        let face = link::Interface.of(k.machine, generated)
+        var copies = List<List<u8>>.new()
+        for a in archives {
+            copies->push(a.clone())
+        }
+        let reduced: ?List<u8> = k.machine.derive(runtime.clone(), own copies, face, mut rows)
+        if reduced != null {
+            runtime = own reduced
+            archives = List<List<u8>>.new()
+        }
+    }
+    let objects: link::Source = try link::decode(own runtime)
+    var l: link::Link = try link::Link.program(k.machine, own generated, own objects, own archives)
+    if k.machine.target.os == target::Os.Macos {
+        return try l->write_macho(mut rows, k.identifier, k.symbols)
+    }
+    return try l->write_elf(mut rows, k.symbols)
+}
+
+/// Whether the link at `path` took the archives (an install without the
+/// runtime's indexes): its capture has an archive walk beside it.
+fn archive_walk(path: String, io: std::Io) bool {
+    let bytes: []u8 = path
+    var slash: usize = bytes.len()
+    for slash > 0 && bytes[slash - 1] != '/' {
+        slash -= 1
+    }
+    let dir = String.over(bytes[0..<slash])
+    let index = String.over(bytes[(slash + 5)..<(bytes.len() - 4)])
+    let walk: ?fs::Stat!std::IoError = fs::stat("${dir}archive-${index}.ksl", io)
+    return walk.error == null && walk != null
+}
+
+/// The installed index whose objects for the link's names are the
+/// recorded runtime's, by its path under `bin`; null if none. The recording
+/// doesn't say the runtime's mode or backend: each index is tried. The
+/// compiler's digest is the index's own, as the build that installed it
+/// wrote it.
+fn (k: Ksl).indexed(bin: String, io: std::Io) ?String {
+    let generated: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        k.generated.clone(),
+        0,
+    )
+    if generated.error != null {
+        return null
+    }
+    let face = link::Interface.of(k.machine, generated)
+    for mode in [host::Runtime.Dev, host::Runtime.Release] {
+        for backend in [host::IoBackend.Auto, host::IoBackend.Threads] {
+            let path: String = host::runtime_index(k.machine.target, mode, backend)
+            let read: String!std::IoError = load("${bin}/${path}", io)
+            if read.error != null {
+                continue
+            }
+            let bytes: []u8 = read
+            if bytes.len() < 40 {
+                continue
+            }
+            var digest = [32]u8.filled(0)
+            for i in 0..<32 {
+                digest[i] = bytes[8 + i]
+            }
+            let inputs: List<String> = k.machine.static_inputs(mode, backend, false)
+            let source: ?link::Source = link::load_index(bin, path, inputs, false, digest, face, io)
+            if source == null {
+                continue
+            }
+            let encoded: List<u8>!link::LinkError = source.encode_objects()
+            if encoded.error == null && first_difference(k.runtime, encoded) == null {
+                return path
+            }
+        }
+    }
+    return null
+}
+
+/// `dir/one/link-I.ksl` (or `archive-I.ksl`)'s product: `dir/plain/product-I`.
+fn product_of(path: String) ?String {
+    let bytes: []u8 = path
+    var slash: usize = bytes.len()
+    var seen: usize = 0
+    for slash > 0 && seen < 2 {
+        slash -= 1
+        if bytes[slash] == '/' {
+            seen += 1
+        }
+    }
+    if seen != 2 {
+        return null
+    }
+    var dash: usize = bytes.len()
+    for dash > 0 && bytes[dash - 1] != '-' {
+        dash -= 1
+    }
+    let dir = String.over(bytes[0..<(slash + 1)])
+    let index = String.over(bytes[dash..<(bytes.len() - 4)])
+    return "${dir}plain/product-${index}"
+}
+
+/// Writes each runtime index the install at `bin` carries again from the
+/// bundle beside it and compares it with the installed file; returns the
+/// counts.
+fn indexes_made(bin: String, io: std::Io) Counts!std::IoError {
+    var c = Counts{ .. }
+    let machines: [3]link::Machine = [
+        link::X86_64_LINUX_MUSL,
+        link::ARM64_LINUX_MUSL,
+        link::Machine{ target: target::MACOS_ARM64, libc: target::Libc.System },
+    ]
+    for m in machines {
+        for mode in [host::Runtime.Dev, host::Runtime.Release] {
+            for backend in [host::IoBackend.Auto, host::IoBackend.Threads] {
+                // macOS's runtime is on threads alone.
+                if m.target.os == target::Os.Macos && backend == host::IoBackend.Auto {
+                    continue
+                }
+                let path: String = host::runtime_index(m.target, mode, backend)
+                c.expected += 1
+                let read: String!std::IoError = load("${bin}/${path}", io)
+                if read.error != null {
+                    c.skipped += 1
+                    try stdout::print("${path}: SKIPPED (not installed)\n", io)
+                    continue
+                }
+                let want: []u8 = read
+                var digest = [32]u8.filled(0)
+                for i in 0..<32 {
+                    digest[i] = want[8 + i]
+                }
+                let made: List<u8>!link::LinkError = link::make_index(
+                    bin,
+                    m,
+                    mode,
+                    backend,
+                    digest,
+                    io,
+                )
+                if made.error != null {
+                    c.unmatched += 1
+                    try stdout::print("${path}: index REFUSED (${made.error})\n", io)
+                    continue
+                }
+                let differs: ?usize = first_difference(want, made)
+                if differs == null {
+                    c.matched += 1
+                    try stdout::print("${path}: index equal (${want.len()} bytes)\n", io)
+                } else {
+                    c.unmatched += 1
+                    try stdout::print(
+                        "${path}: index UNMATCHED at byte ${differs} of ${want.len()} (wrote ${made.len()})\n",
+                        io,
+                    )
+                }
+            }
+        }
+    }
+    return c
+}
+
+/// `link_write receipt FILE...`: one line per recorded object, then the
+/// counts of expected, matched, skipped and unmatched files; fails if one is
+/// unmatched.
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 5 || args[1] != "receipt" || args[2] != "--bin" {
+        panic("usage: link_write receipt --bin BIN FILE...")
+    }
+    let bin: String = args[3]
+    var objects = Counts{ .. }
+    var images = Counts{ .. }
+    var indexes = Counts{ .. }
+    for k in 4..<args.len() {
+        let path: String = args[k]
+        if ends_with(path, ".ksl") {
+            images.expected += 1
+            let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
+                try load(path, io),
+                "KSL\x01",
+            )
+            if opened.error != null {
+                panic("invalid link fixture ${path}")
+            }
+            let read: Ksl!seam::WireError = read_ksl(opened)
+            if read.error != null {
+                panic("invalid link fixture ${path}")
+            }
+            if !read.reduce && !ends_with(beside(path, 6, ""), "/one/link") {
+                panic("not a recorded link: ${path}")
+            }
+            if !read.reduce && !archive_walk(path, io) {
+                // The runtime's objects of a link with the installed index
+                // are what the index keeps for the program's names.
+                indexes.expected += 1
+                let matched: ?String = read.indexed(bin, io)
+                if matched == null {
+                    indexes.unmatched += 1
+                    try stdout::print(
+                        "${path}: runtime objects UNMATCHED by every installed index\n",
+                        io,
+                    )
+                } else {
+                    indexes.matched += 1
+                    try stdout::print("${path}: runtime objects equal (${matched})\n", io)
+                }
+            }
+            let product: ?String = product_of(path)
+            if product == null {
+                panic("no product beside ${path}")
+            }
+            let want: String = try load(product, io)
+            let got: List<u8>!link::LinkError = (own read).executable()
+            if got.error != null {
+                images.unmatched += 1
+                try stdout::print("${path}: executable REFUSED (${got.error})\n", io)
+                continue
+            }
+            let differs: ?usize = first_difference(want, got)
+            if differs == null {
+                images.matched += 1
+                try stdout::print("${path}: executable equal (${got.len()} bytes)\n", io)
+            } else {
+                images.unmatched += 1
+                try stdout::print(
+                    "${path}: executable UNMATCHED at byte ${differs} of ${want.len()} (wrote ${got.len()})\n",
+                    io,
+                )
+            }
+            continue
+        }
+        if !ends_with(path, ".ksx") {
+            panic("not a recorded link: ${path}")
+        }
+        objects.expected += 1
+        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
+            try load(path, io),
+            "KSX\x01",
+        )
+        if opened.error != null {
+            panic("invalid system link fixture ${path}")
+        }
+        let want: String = try load(beside(path, 4, ".o"), io)
+        let got: List<u8>!seam::WireError = system_object(opened)
+        if got.error != null {
+            if got.error == seam::WireError.Unsupported {
+                objects.unmatched += 1
+                try stdout::print("${path}: object REFUSED\n", io)
+                continue
+            }
+            panic("invalid system link fixture ${path}")
+        }
+        let differs: ?usize = first_difference(want, got)
+        if differs == null {
+            objects.matched += 1
+            try stdout::print("${path}: object equal (${got.len()} bytes)\n", io)
+        } else {
+            objects.unmatched += 1
+            try stdout::print(
+                "${path}: object UNMATCHED at byte ${differs} of ${want.len()} (wrote ${got.len()})\n",
+                io,
+            )
+        }
+    }
+    try stdout::print(
+        "objects: expected ${objects.expected}, matched ${objects.matched}, skipped ${objects.skipped}, unmatched ${objects.unmatched}\n",
+        io,
+    )
+    let made: Counts = try indexes_made(bin, io)
+    try stdout::print(
+        "runtime indexes: expected ${made.expected}, matched ${made.matched}, skipped ${made.skipped}, unmatched ${made.unmatched}\n",
+        io,
+    )
+    try stdout::print(
+        "indexed runtimes: expected ${indexes.expected}, matched ${indexes.matched}, skipped ${indexes.skipped}, unmatched ${indexes.unmatched}\n",
+        io,
+    )
+    try stdout::print(
+        "executables: expected ${images.expected}, matched ${images.matched}, skipped ${images.skipped}, unmatched ${images.unmatched}\n",
+        io,
+    )
+    if (
+        objects.unmatched != 0
+        || images.unmatched != 0
+        || indexes.unmatched != 0
+        || made.unmatched != 0
+    ) {
+        panic("receipt differs: ${objects.unmatched + images.unmatched + indexes.unmatched + made.unmatched} rows unmatched")
+    }
+}

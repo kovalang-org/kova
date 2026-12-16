@@ -1017,9 +1017,58 @@ pub struct RelocationTarget {
     pub addend: i64,
 }
 
-/// Copies each live section into its segment and applies its fixups by the
-/// architecture's encoding of the bound address.
-pub fn (lay: mut Layout)->fill(l: Link, b: Bound) !LinkError {
+/// One fixup, as `fill` hands it to a writer: where its field is (its
+/// segment, its offset there and its address), what it names and binds to,
+/// and the field's first word as the section's bytes have it.
+pub struct Field {
+    pub segment: usize,
+    pub at: u64,
+    pub place: u64,
+    pub ref: SymbolRef,
+    pub value: Value,
+    pub rel: image::Fixup,
+    pub word: u32,
+}
+
+/// What a writer makes of a fixup.
+pub enum FixupAction {
+    /// The architecture's encoding of the bound address.
+    Arch,
+    /// The field as the section's bytes have it: the writer writes it later
+    /// (a pointer `dyld` slides or binds).
+    Leave,
+    /// An eight-byte little-endian word.
+    Word {
+        value: u64,
+    },
+    /// `binding` plus `addend` as `kind` encodes it, after `instruction`, if
+    /// any, replaces the field's first word.
+    Encode {
+        kind: u16,
+        binding: abi::FileBinding,
+        addend: i64,
+        instruction: ?u32,
+    },
+}
+
+/// A file writer's own say over the fixups `fill` applies, where its format
+/// needs one (Mach-O's pointers that `dyld` slides, calls through stubs).
+pub interface FixupWriter {
+    fn (w: mut Self)->fixup(lay: Layout, l: Link, b: Bound, field: Field) FixupAction!LinkError
+}
+
+/// The writer of a format that applies every fixup as the architecture
+/// encodes it: ELF's.
+pub struct ArchFixups implements FixupWriter {}
+
+pub fn (_: mut ArchFixups)->fixup(_: Layout, _: Link, _: Bound, _: Field) FixupAction!LinkError {
+    return FixupAction.Arch
+}
+
+/// Copies each live section into its segment and applies its fixups: as
+/// `writer` says where it has its own say, else by the architecture's
+/// encoding of the bound address.
+pub fn (lay: mut Layout)->fill(l: Link, b: Bound, writer: mut FixupWriter) !LinkError {
     for fi in 0..<b.objects.len() {
         let o: ObjectRef = b.objects[fi].object
         let sections: []image::Section = l.sections(o)
@@ -1051,18 +1100,68 @@ pub fn (lay: mut Layout)->fill(l: Link, b: Bound) !LinkError {
                 if width == null {
                     return LinkError.UnsupportedFixup
                 }
-                let value: Value = b.resolve(l, SymbolRef{ object: u32(fi), symbol: rel.symbol })
-                let t: RelocationTarget = lay.relocation_target(l, b, value, rel)
+                let ref = SymbolRef{ object: u32(fi), symbol: rel.symbol }
+                let value: Value = b.resolve(l, ref)
                 let place: u64 = lay.segments[k].addr + field
                 let f = usize(field)
+                let w = usize(width)
+                let first: u32
+                if w >= 4 {
+                    first = u32.from_little_endian(lay.segments[k].bytes[f..<(f + 4)])
+                } else {
+                    first = 0
+                }
+                let said: FixupAction = try writer->fixup(
+                    lay,
+                    l,
+                    b,
+                    Field{
+                        segment: k,
+                        at: field,
+                        place: place,
+                        ref: ref,
+                        value: value,
+                        rel: rel,
+                        word: first,
+                    },
+                )
+                let kind: u16
+                let binding: abi::FileBinding
+                let addend: i64
+                match said {
+                    FixupAction.Leave => continue
+                    FixupAction.Word => {
+                        if w < 8 {
+                            return LinkError.UnsupportedFixup
+                        }
+                        lay.segments[k].bytes[f..<(f + 8)] = u64.to_little_endian(said.value)
+                        continue
+                    }
+                    FixupAction.Arch => {
+                        let t: RelocationTarget = lay.relocation_target(l, b, value, rel)
+                        kind = rel.kind
+                        binding = t.binding
+                        addend = t.addend
+                    }
+                    FixupAction.Encode => {
+                        if said.instruction != null {
+                            lay.segments[k].bytes[f..<(f + 4)] = u32.to_little_endian(
+                                said.instruction,
+                            )
+                        }
+                        kind = said.kind
+                        binding = said.binding
+                        addend = said.addend
+                    }
+                }
                 if (
                     apply(
                         lay.arch,
-                        mut lay.segments[k].bytes[f..<(f + usize(width))],
+                        mut lay.segments[k].bytes[f..<(f + w)],
                         place,
-                        t.binding,
-                        t.addend,
-                        rel.kind,
+                        binding,
+                        addend,
+                        kind,
                     ).error
                     != null
                 ) {
@@ -1119,7 +1218,8 @@ pub fn (l: mut Link)->place_elf(rows: mut Placement) Linked!LinkError {
         return LinkError.BranchRange{ size: code }
     }
     linked.layout->allocate()
-    try linked.layout->fill(l, linked.bound)
+    var arch = ArchFixups{}
+    try linked.layout->fill(l, linked.bound, mut arch)
     rows->placed(l, linked.bound, linked.layout)
     return linked
 }

@@ -1,0 +1,458 @@
+//! Static Linux ELF executable writer, for x86-64 and arm64: the file Kova's
+//! linker writes around the layout every writer shares. The layout owns no
+//! ELF structure, and this writer never resolves a name through the
+//! compiler's process.
+//!
+//! The file: its header, a load per present segment (the headers and
+//! read-only data, the code, then writable data), a TLS header where there
+//! is a template and the stack's; then each segment's file bytes at its
+//! offset. Loads use disjoint virtual pages; their file ranges need not start
+//! on new pages. With a table of symbols, a section table follows the loads:
+//! one section per kind of load range (`.rodata`, `.text`, `.data`,
+//! `.tdata`, `.tbss`, `.bss`, the writable ones only where there are
+//! some), the symbols, their names and the sections'. These describe the
+//! layout; they take no part in placement, reachability or fixups.
+
+import kova_selfhost::abi
+import kova_selfhost::target
+
+const PROGRAM_HEADER_SIZE: u64 = 56
+const PT_LOAD: u32 = 1
+const PT_TLS: u32 = 7
+const PT_GNU_STACK: u32 = 0x6474_e551
+const PF_X: u32 = 1
+const PF_W: u32 = 2
+const PF_R: u32 = 4
+const SHN_ABS: u16 = 0xfff1
+
+/// A section header of the table after the loads.
+struct ElfSection {
+    name: u32 = 0,
+    kind: u32 = 0,
+    flags: u64 = 0,
+    address: u64 = 0,
+    offset: u64 = 0,
+    size: u64 = 0,
+    link: u32 = 0,
+    info: u32 = 0,
+    alignment: u64 = 0,
+    entry_size: u64 = 0,
+}
+
+/// An entry of `.symtab`.
+struct ElfSymbol {
+    name: u32,
+    info: u8,
+    section: u16,
+    value: u64,
+    size: u64,
+}
+
+/// The section table a build with symbols ends with.
+struct DebugTable {
+    sections: List<ElfSection> = List<ElfSection>.new(),
+    locals: List<ElfSymbol> = List<ElfSymbol>.new(),
+    globals: List<ElfSymbol> = List<ElfSymbol>.new(),
+    names: List<u8> = List<u8>.new(),
+    section_names: List<u8> = List<u8>.new(),
+    /// Where the symbols start: past the loads' file bytes, aligned.
+    offset: u64 = 0,
+    shoff: u64 = 0,
+    shstrndx: u16 = 0,
+    // Each kind of load range's section, by its index.
+    rodata: u16 = 0,
+    text: u16 = 0,
+    data: u16 = 0,
+    bss: u16 = 0,
+    tdata: u16 = 0,
+    tbss: u16 = 0,
+}
+
+fn (d: mut DebugTable)->section(name: String, header: ElfSection) u16!LinkError {
+    var h: ElfSection = header
+    let at: ?u32 = u32.checked(d.section_names.len())
+    if at == null {
+        return LinkError.InvalidImage
+    }
+    h.name = at
+    d.section_names->append(name)
+    d.section_names->push(0)
+    let index = u16(d.sections.len())
+    d.sections->push(h)
+    return index
+}
+
+fn lowest_bit(x: u64) u64 {
+    if x == 0 {
+        return u64(1) << 63
+    }
+    return x & (~x + 1)
+}
+
+/// The section of a segment's bytes `start` to `end`: an aggregate range,
+/// whose alignment is limited by its actual start (`.rodata` follows the
+/// headers, `.tbss` follows `.tdata`).
+fn (d: mut DebugTable)->load_section(
+    name: String,
+    seg: Segment,
+    start: u64,
+    end: u64,
+    kind: u32,
+    flags: u64,
+) u16!LinkError {
+    var alignment: u64 = seg.alignment
+    let natural: u64 = lowest_bit(seg.addr + start)
+    if natural < alignment {
+        alignment = natural
+    }
+    return try d->section(
+        name,
+        ElfSection{
+            kind: kind,
+            flags: flags,
+            address: seg.addr + start,
+            offset: seg.file + start,
+            size: end - start,
+            alignment: alignment,
+            ..
+        },
+    )
+}
+
+/// The table of `l`'s symbols, after file bytes that end at `end`.
+fn (lay: Layout).debug_table(l: Link, b: Bound, end: u64) DebugTable!LinkError {
+    var d = DebugTable{ offset: align_forward(end, 8), .. }
+    d.sections->push(ElfSection{ .. })
+    d.locals->push(ElfSymbol{ name: 0, info: 0, section: 0, value: 0, size: 0 })
+    d.names->push(0)
+    d.section_names->push(0)
+    let segments: []Segment = lay.segments
+    d.rodata = try d->load_section(
+        ".rodata",
+        segments[0],
+        lay.headers,
+        segments[0].size,
+        SHT_PROGBITS,
+        SHF_ALLOC,
+    )
+    d.text = try d->load_section(
+        ".text",
+        segments[1],
+        0,
+        segments[1].size,
+        SHT_PROGBITS,
+        SHF_ALLOC | SHF_EXECINSTR,
+    )
+    let rw_flags: u64 = SHF_ALLOC | SHF_WRITE
+    let tls_flags: u64 = rw_flags | SHF_TLS
+    if segments[2].present {
+        let rw: Segment = segments[2]
+        let tls: ?Tls = lay.tls
+        var data_end: u64 = rw.backed
+        var bss_start: u64 = rw.backed
+        if tls != null {
+            if tls.offset < data_end {
+                data_end = tls.offset
+            }
+        }
+        d.data = try d->load_section(".data", rw, 0, data_end, SHT_PROGBITS, rw_flags)
+        if tls != null {
+            let backed_end: u64 = tls.offset + tls.backed
+            d.tdata = try d->load_section(
+                ".tdata",
+                rw,
+                tls.offset,
+                backed_end,
+                SHT_PROGBITS,
+                tls_flags,
+            )
+            d.tbss = try d->load_section(
+                ".tbss",
+                rw,
+                backed_end,
+                tls.offset + tls.size,
+                SHT_NOBITS,
+                tls_flags,
+            )
+            bss_start = tls.offset + tls.size
+        }
+        d.bss = try d->load_section(".bss", rw, bss_start, rw.size, SHT_NOBITS, rw_flags)
+    }
+    for sym in try lay.table_symbols(l, b) {
+        try d->add_symbol(l, sym)
+    }
+    let count = u64(d.locals.len() + d.globals.len())
+    let section_end: u64 = d.offset + count * SYMBOL_SIZE
+    let strings_end: u64 = section_end + u64(d.names.len())
+    let locals: ?u32 = u32.checked(d.locals.len())
+    if locals == null {
+        return LinkError.InvalidImage
+    }
+    let strtab_index = u32(d.sections.len() + 1)
+    try d->section(
+        ".symtab",
+        ElfSection{
+            kind: SHT_SYMTAB,
+            offset: d.offset,
+            size: section_end - d.offset,
+            link: strtab_index,
+            info: locals,
+            alignment: 8,
+            entry_size: SYMBOL_SIZE,
+            ..
+        },
+    )
+    let strtab = ElfSection{
+        kind: SHT_STRTAB,
+        offset: section_end,
+        size: u64(d.names.len()),
+        alignment: 1,
+        ..
+    }
+    try d->section(".strtab", strtab)
+    var shstrtab: ElfSection = strtab
+    shstrtab.offset = strings_end
+    d.shstrndx = try d->section(".shstrtab", shstrtab)
+    d.sections[usize(d.shstrndx)].size = u64(d.section_names.len())
+    d.shoff = align_forward(strings_end + u64(d.section_names.len()), 8)
+    return d
+}
+
+fn (d: mut DebugTable)->add_symbol(l: Link, sym: TableSymbol) !LinkError {
+    var section: u16 = SHN_ABS
+    let value: u64
+    match sym.at {
+        TablePlace.Placed => {
+            match sym.at.class {
+                Class.ReadOnly => section = d.rodata
+                Class.Code => section = d.text
+                Class.Writable => {
+                    if sym.at.thread && sym.at.zero_fill {
+                        section = d.tbss
+                    } else if sym.at.thread {
+                        section = d.tdata
+                    } else if sym.at.zero_fill {
+                        section = d.bss
+                    } else {
+                        section = d.data
+                    }
+                }
+                _ => return LinkError.InvalidImage
+            }
+            if sym.at.thread {
+                value = sym.at.thread_offset
+            } else {
+                value = sym.at.address
+            }
+        }
+        TablePlace.Absolute => value = sym.at.value
+    }
+    let at: ?u32 = u32.checked(d.names.len())
+    if at == null {
+        return LinkError.InvalidImage
+    }
+    l.spell(sym.name, false, mut d.names)
+    d.names->push(0)
+    let kind: u8
+    match sym.kind {
+        DebugKind.Unspecified => kind = 0
+        DebugKind.Object => kind = 1
+        DebugKind.Function => kind = 2
+        DebugKind.Tls => kind = 6
+    }
+    let bind: u8
+    if sym.local {
+        bind = 0
+    } else if sym.weak {
+        bind = 2
+    } else {
+        bind = 1
+    }
+    let row = ElfSymbol{
+        name: at,
+        info: (bind << 4) | kind,
+        section: section,
+        value: value,
+        size: sym.size,
+    }
+    if sym.local {
+        d.locals->push(row)
+    } else {
+        d.globals->push(row)
+    }
+}
+
+fn put_symbol(out: mut List<u8>, s: ElfSymbol) {
+    push32(mut out, u64(s.name))
+    out->push(s.info)
+    out->push(0)
+    push16(mut out, u64(s.section))
+    push64(mut out, s.value)
+    push64(mut out, s.size)
+}
+
+/// The table's bytes, after the loads' file bytes.
+fn (d: DebugTable).write(out: mut List<u8>) {
+    pad_to(mut out, d.offset)
+    for s in d.locals {
+        put_symbol(mut out, s)
+    }
+    for s in d.globals {
+        put_symbol(mut out, s)
+    }
+    let names: []u8 = d.names
+    out->append(names)
+    let section_names: []u8 = d.section_names
+    out->append(section_names)
+    pad_to(mut out, d.shoff)
+    for h in d.sections {
+        push32(mut out, u64(h.name))
+        push32(mut out, u64(h.kind))
+        push64(mut out, h.flags)
+        push64(mut out, h.address)
+        push64(mut out, h.offset)
+        push64(mut out, h.size)
+        push32(mut out, u64(h.link))
+        push32(mut out, u64(h.info))
+        push64(mut out, h.alignment)
+        push64(mut out, h.entry_size)
+    }
+}
+
+fn program_header(
+    out: mut List<u8>,
+    kind: u32,
+    flags: u32,
+    offset: u64,
+    address: u64,
+    file_size: u64,
+    memory_size: u64,
+    alignment: u64,
+) {
+    push32(mut out, u64(kind))
+    push32(mut out, u64(flags))
+    push64(mut out, offset)
+    push64(mut out, address)
+    push64(mut out, address)
+    push64(mut out, file_size)
+    push64(mut out, memory_size)
+    push64(mut out, alignment)
+}
+
+/// The static executable of `l`'s program, laid out, bound and filled as
+/// every writer's link is (`place_elf`), with a table of its symbols where
+/// `symbols` asks for one; or the issue that declines it, or the fault in
+/// its inputs.
+pub fn (l: mut Link)->write_elf(rows: mut Placement, symbols: bool) List<u8>!LinkError {
+    let linked: Linked = try l->place_elf(mut rows)
+    let segments: []Segment = linked.layout.segments
+    // The segment of writable data is optional; the others are always there.
+    let loads: usize
+    if segments[2].present {
+        loads = 3
+    } else {
+        loads = 2
+    }
+    // `place_elf` counted the headers it placed the sections after: the
+    // file header, the loads, a TLS header where there is a template and the
+    // stack's.
+    let headers: u64 = linked.layout.headers
+    let phnum: u64 = (headers - EHDR_SIZE) / PROGRAM_HEADER_SIZE
+    let entry: abi::FileBinding = linked.layout.address(l, linked.bound, linked.entry)
+    let entry_address: u64
+    match entry {
+        abi::FileBinding.Address => entry_address = entry.address
+        _ => return LinkError.InvalidImage
+    }
+    var end: u64 = headers
+    for k in 0..<loads {
+        if segments[k].backed != 0 {
+            end = segments[k].file + segments[k].backed
+        }
+    }
+    let table: ?DebugTable
+    if symbols {
+        table = try linked.layout.debug_table(l, linked.bound, end)
+    } else {
+        table = null
+    }
+    var out = List<u8>.new()
+    out->append([0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    push16(mut out, 2)  // ET_EXEC
+    if linked.layout.arch == target::Arch.Arm64 {
+        push16(mut out, 183)
+    } else {
+        push16(mut out, 62)
+    }
+    push32(mut out, 1)
+    push64(mut out, entry_address)
+    push64(mut out, EHDR_SIZE)
+    if table != null {
+        push64(mut out, table.shoff)
+    } else {
+        push64(mut out, 0)
+    }
+    push32(mut out, 0)
+    push16(mut out, EHDR_SIZE)
+    push16(mut out, PROGRAM_HEADER_SIZE)
+    push16(mut out, phnum)
+    if table != null {
+        push16(mut out, SHDR_SIZE)
+        push16(mut out, u64(table.sections.len()))
+        push16(mut out, u64(table.shstrndx))
+    } else {
+        push16(mut out, 0)
+        push16(mut out, 0)
+        push16(mut out, 0)
+    }
+    for k in 0..<loads {
+        let seg: Segment = segments[k]
+        var flags: u32 = PF_R
+        if k == 1 {
+            flags |= PF_X
+        } else if k == 2 {
+            flags |= PF_W
+        }
+        var alignment: u64 = linked.layout.page
+        if seg.alignment > alignment {
+            alignment = seg.alignment
+        }
+        program_header(mut out, PT_LOAD, flags, seg.file, seg.addr, seg.backed, seg.size, alignment)
+    }
+    let tls: ?Tls = linked.layout.tls
+    if tls != null {
+        let rw: Segment = segments[2]
+        program_header(
+            mut out,
+            PT_TLS,
+            PF_R,
+            rw.file + tls.offset,
+            rw.addr + tls.offset,
+            tls.backed,
+            tls.size,
+            tls.alignment,
+        )
+    }
+    program_header(mut out, PT_GNU_STACK, PF_R | PF_W, 0, 0, 0, 0, 16)
+    if u64(out.len()) != headers {
+        return LinkError.InvalidImage
+    }
+    for k in 0..<loads {
+        let seg: Segment = segments[k]
+        if seg.backed == 0 {
+            continue
+        }
+        let skip: u64
+        if k == 0 {
+            skip = headers
+        } else {
+            skip = 0
+        }
+        pad_to(mut out, seg.file + skip)
+        out->append(seg.bytes[usize(skip)..])
+    }
+    if table != null {
+        table.write(mut out)
+    }
+    return out
+}

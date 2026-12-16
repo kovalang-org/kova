@@ -1,0 +1,249 @@
+//! The symbols a written file's table names, from a placed and filled
+//! layout: locals first by input, then each binding's definition, where the
+//! layout put it. A global another definition overrode, and a symbol of a
+//! dead section, are left out. Each writer spells and encodes them its own
+//! way (`elf.kova`, `macho.kova`).
+
+import kova_selfhost::image
+
+/// How a table names a symbol.
+pub enum TableName {
+    /// An input object's own spelling, as its format wrote it.
+    Raw {
+        object: ObjectRef,
+        span: image::Span,
+    },
+    Named {
+        object: ObjectRef,
+        name: image::Name,
+    },
+    /// A generated body's helper: the body's name, its role and its symbol.
+    Helper {
+        object: ObjectRef,
+        parent: image::Name,
+        role: image::Span,
+        symbol: u32,
+    },
+    Anonymous {
+        object: ObjectRef,
+        role: image::Span,
+        fragment: u32,
+        symbol: u32,
+    },
+}
+
+/// Where a symbol a table names is.
+pub enum TablePlace {
+    Placed {
+        class: Class,
+        address: u64,
+        zero_fill: bool,
+        /// A thread-local's offset in the template.
+        thread: bool,
+        thread_offset: u64,
+    },
+    Absolute {
+        value: u64,
+    },
+}
+
+pub struct TableSymbol {
+    pub name: TableName,
+    pub local: bool,
+    pub weak: bool,
+    pub kind: DebugKind,
+    pub size: u64 = 0,
+    pub at: TablePlace,
+}
+
+fn definition_name(sym: image::Symbol) ?image::Name {
+    match sym.linkage {
+        image::Linkage.Global => return sym.linkage.definition.name
+        image::Linkage.Exported => return sym.linkage.definition.name
+        _ => return null
+    }
+}
+
+/// Where a symbol `size` bytes long at `offset` of merged strings lands, or
+/// null when a piece it covers was dropped: a kept symbol must describe a
+/// contiguous run of live pieces.
+fn symbol_offset(items: []Piece, offset: u64, size: u64) ?u64 {
+    let first: usize = containing(items, offset)
+    if first == items.len() || items[first].output == NO_OUTPUT {
+        return null
+    }
+    if size != 0 {
+        let last: usize = containing(items, offset + size - 1)
+        for i in first..<(last + 1) {
+            if items[i].output == NO_OUTPUT {
+                return null
+            }
+        }
+    }
+    return translate(items, offset)
+}
+
+/// Each symbol a table of the image's symbols names, in order.
+pub fn (lay: Layout).table_symbols(l: Link, b: Bound) List<TableSymbol>!LinkError {
+    var out = List<TableSymbol>.new()
+    for fi, member in b.objects {
+        let o: ObjectRef = member.object
+        let symbols: []image::Symbol = l.symbols(o)
+        let sections: []image::Section = l.sections(o)
+        // Generated fragments put the body before its local helpers.
+        let parent: ?image::Name
+        if fi < usize(b.generated) && symbols.len() != 0 {
+            parent = definition_name(symbols[0])
+        } else {
+            parent = null
+        }
+        for si, sym in symbols {
+            let props: SymbolMeta = l.symbol_meta(o, u32(si))
+            let name: ?image::Name = definition_name(sym)
+            var imported_unnamed = false
+            match sym.linkage {
+                image::Linkage.Imported => imported_unnamed = sym.linkage.name.spelling.len == 0
+                _ => {}
+            }
+            var local: bool = props.debug != null && imported_unnamed
+            match sym.linkage {
+                image::Linkage.Local => local = true
+                _ => {}
+            }
+            if props.debug == null && name == null && sym.local_code == null {
+                continue
+            }
+            var kind: DebugKind = props.debug ?? DebugKind.Unspecified
+            let at: TablePlace
+            var size: u64 = 0
+            let ref = SymbolRef{ object: u32(fi), symbol: u32(si) }
+            let range: ?image::Range = sym.range()
+            if range != null {
+                let p: Placed = lay.placed(u32(fi), range.section)
+                if !p.live {
+                    continue
+                }
+                if !local && b.resolve(l, ref) != Value.Section{ at: ref } {
+                    continue
+                }
+                let s: image::Section = sections[usize(range.section)]
+                size = range.size
+                let code: ?image::LocalCode = sym.local_code
+                if code != null && code.size != null {
+                    size = code.size
+                }
+                let within: u64
+                let pieces: ?Pieces = p.strings
+                if pieces != null {
+                    let moved: ?u64 = symbol_offset(pieces.of(lay.pieces), range.offset, size)
+                    if moved == null {
+                        continue
+                    }
+                    within = moved
+                } else {
+                    within = range.offset
+                }
+                if props.debug == null {
+                    if s.permissions == image::Permissions.Code {
+                        kind = DebugKind.Function
+                    } else {
+                        kind = DebugKind.Object
+                    }
+                }
+                let thread: bool = s.storage == image::Storage.ThreadLocal
+                let tls: ?Tls = lay.tls
+                let thread_offset: u64
+                if !thread {
+                    thread_offset = 0
+                } else if tls != null {
+                    thread_offset = p.offset + within - tls.offset
+                } else {
+                    return LinkError.InvalidImage
+                }
+                at = TablePlace.Placed{
+                    class: p.class,
+                    address: lay.section_address(p, within),
+                    zero_fill: p.backed == 0,
+                    thread: thread,
+                    thread_offset: thread_offset,
+                }
+            } else {
+                match props.value {
+                    SymbolValue.Absolute => {
+                        let v: u64 = props.value.value
+                        if !local && b.resolve(l, ref) != Value.Absolute{ value: v } {
+                            continue
+                        }
+                        at = TablePlace.Absolute{ value: v }
+                    }
+                    _ => continue
+                }
+            }
+            let shown: TableName
+            let helper: ?image::LocalCode = sym.local_code
+            if props.debug != null {
+                shown = TableName.Raw{ object: o, span: props.debug_name }
+            } else if name != null {
+                shown = TableName.Named{ object: o, name: name }
+            } else if helper == null {
+                continue
+            } else if parent != null {
+                shown = TableName.Helper{
+                    object: o,
+                    parent: parent,
+                    role: helper.role,
+                    symbol: u32(si),
+                }
+            } else {
+                shown = TableName.Anonymous{
+                    object: o,
+                    role: helper.role,
+                    fragment: u32(fi),
+                    symbol: u32(si),
+                }
+            }
+            out->push(
+                TableSymbol{
+                    name: shown,
+                    local: local,
+                    weak: props.weak,
+                    kind: kind,
+                    size: size,
+                    at: at,
+                },
+            )
+        }
+    }
+    return out
+}
+
+/// Appends `name` as a table spells it: an input's own spelling, or a
+/// qualified name's ELF display name (`macho` spells a C name with its `_`
+/// and a Mach-O input's name as it is).
+pub fn (l: Link).spell(name: TableName, macho: bool, out: mut List<u8>) {
+    match name {
+        TableName.Raw => out->append(l.bytes(name.object, name.span))
+        TableName.Named => {
+            let source: Source = l.source(name.object.source)
+            let scope: []u8 = source.packet.bytes(name.name.scope)
+            if macho && String.over(scope) == "C" {
+                out->push('_')
+                out->append(source.packet.bytes(name.name.spelling))
+            } else if macho && String.over(scope) == MACHO_SCOPE {
+                out->append(source.packet.bytes(name.name.spelling))
+            } else {
+                out->append(source.packet.elf_name(name.name))
+            }
+        }
+        TableName.Helper => {
+            let source: Source = l.source(name.object.source)
+            out->append(source.packet.elf_name(name.parent))
+            let role = String.over(source.packet.bytes(name.role))
+            out->append("$${role}.${name.symbol}")
+        }
+        TableName.Anonymous => {
+            let role = String.over(l.bytes(name.object, name.role))
+            out->append("${role}.${name.fragment}.${name.symbol}")
+        }
+    }
+}

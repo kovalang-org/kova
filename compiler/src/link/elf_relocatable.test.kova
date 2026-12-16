@@ -1,0 +1,250 @@
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::image
+import kova_selfhost::target
+
+fn object_word(b: []u8, at: usize) u32 {
+    return u32.from_little_endian(b[at..<(at + 4)])
+}
+
+fn object_wide(b: []u8, at: usize) u64 {
+    return u64.from_little_endian(b[at..<(at + 8)])
+}
+
+/// The bytes of the section named `name` of an ELF object, by its header.
+fn object_section(b: []u8, name: String) []u8 in b {
+    let shoff = usize(object_wide(b, 40))
+    let count = usize(u16.from_little_endian(b[60..<62]))
+    let names_index = usize(u16.from_little_endian(b[62..<64]))
+    let names = usize(object_wide(b, shoff + 64 * names_index + 24))
+    for i in 0..<count {
+        let h: usize = shoff + 64 * i
+        var end: usize = names + usize(object_word(b, h))
+        let start: usize = end
+        for b[end] != 0 {
+            end += 1
+        }
+        if String.over(b[start..<end]) == name {
+            let at = usize(object_wide(b, h + 24))
+            return b[at..<(at + usize(object_wide(b, h + 32)))]
+        }
+    }
+    return b[0..<0]
+}
+
+fn c_name(p: mut image::Packet<image::Image>, spelling: String) image::Name {
+    let made: image::Name!image::WireError = p->name("C", spelling)
+    if made.error != null {
+        panic("a name doesn't fit the packet")
+    }
+    return made
+}
+
+fn arm_code(words: []u32) List<u8> {
+    var out = List<u8>.new()
+    for w in words {
+        out->append(u32.to_little_endian(w))
+    }
+    return out
+}
+
+/// `adrp x0, free; add x0, x0; adrp x1, own; add x1, x1; adrp x2, main;
+/// add x2, x2; bl free; ret`, `main` exported and also declared as a C
+/// import, as a shared library's object may.
+fn got_body(load: bool) image::Packet<image::Image> {
+    let code: [8]u32 = [
+        0x9000_0000,
+        0x9100_0000,
+        0x9000_0021,
+        0x9100_0421,
+        0x9000_0002,
+        0x9100_0042,
+        0x9400_0000,
+        0xd65f_03c0,
+    ]
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let bytes: image::Span!image::WireError = p->append_bytes(arm_code(code))
+    if bytes.error != null {
+        panic("the bytes don't fit the packet")
+    }
+    let main: image::Name = c_name(mut p, "main")
+    let free: image::Name = c_name(mut p, "free")
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, alignment_log: 2, bytes: bytes, .. },
+    ])
+    let symbols = List<image::Symbol>.from([
+        image::Symbol{
+            linkage: image::Linkage.Exported{
+                definition: image::Definition{
+                    name: main,
+                    range: image::Range{ section: 0, size: 32, .. },
+                },
+            },
+            ..
+        },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: free }, .. },
+        image::Symbol{
+            linkage: image::Linkage.Local{ range: image::Range{ section: 0, offset: 28, size: 4 } },
+            ..
+        },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: main }, .. },
+    ])
+    var fixups = List<image::Fixup>.new()
+    if load {
+        // A load from another object's data: its `adrp` would name the GOT
+        // slot.
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: 0,
+                symbol: 1,
+                kind: abi::ArmFixup.AdrPrelPgHi21.tag(),
+                ..
+            },
+        )
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: 4,
+                symbol: 1,
+                kind: abi::ArmFixup.Ldst64AbsLo12Nc.tag(),
+                ..
+            },
+        )
+    } else {
+        let at: [7]u64 = [0, 4, 8, 12, 16, 20, 24]
+        let symbol: [7]u32 = [1, 1, 2, 2, 3, 3, 1]
+        let kinds: [7]abi::ArmFixup = [
+            abi::ArmFixup.AdrPrelPgHi21,
+            abi::ArmFixup.AddAbsLo12Nc,
+            abi::ArmFixup.AdrPrelPgHi21,
+            abi::ArmFixup.AddAbsLo12Nc,
+            abi::ArmFixup.AdrPrelPgHi21,
+            abi::ArmFixup.AddAbsLo12Nc,
+            abi::ArmFixup.Call26,
+        ]
+        for k in 0..<7 {
+            fixups->push(
+                image::Fixup{
+                    section: 0,
+                    offset: at[k],
+                    symbol: symbol[k],
+                    kind: kinds[k].tag(),
+                    ..
+                },
+            )
+        }
+    }
+    let inlined = List<[32]u8>.new()
+    testing::expect(
+        p.rows->append_fragment(sections, symbols, fixups, inlined, false).error == null,
+    )
+    return p
+}
+
+test "arm64 code takes the address of a C import from its GOT slot, one the object defines too" {
+    let written: List<u8>!ObjectError = write_elf_object(
+        got_body(false),
+        target::Arch.Arm64,
+        ObjectNames.new(),
+    )
+    if written.error != null {
+        panic("the object is refused")
+    }
+    let bytes: []u8 = written
+    let rela: []u8 = object_section(bytes, ".rela.text")
+    var types = List<u32>.new()
+    for k in 0..<(rela.len() / 24) {
+        types->push(object_word(rela, 24 * k + 8))
+    }
+    // ADR_GOT_PAGE, LD64_GOT_LO12_NC, ADR_PREL_PG_HI21, ADD_ABS_LO12_NC,
+    // ADR_GOT_PAGE, LD64_GOT_LO12_NC, CALL26.
+    testing::expect(types == List<u32>.from([311, 312, 275, 277, 311, 312, 283]))
+    // `add x0, x0, #0` became `ldr x0, [x0]`, and x2's too; the rest is as
+    // written.
+    let want: [8]u32 = [
+        0x9000_0000,
+        0xf940_0000,
+        0x9000_0021,
+        0x9100_0421,
+        0x9000_0002,
+        0xf940_0042,
+        0x9400_0000,
+        0xd65f_03c0,
+    ]
+    testing::expect(object_section(bytes, ".text") == arm_code(want)[0..])
+    let refused: List<u8>!ObjectError = write_elf_object(
+        got_body(true),
+        target::Arch.Arm64,
+        ObjectNames.new(),
+    )
+    testing::expect(refused.error == ObjectError.Unsupported)
+}
+
+fn nameless_fragment(global: ?image::Linkage) image::Packet<image::Image> {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let bytes: image::Span!image::WireError = p->append_bytes([u8(0xc3)])  // ret
+    if bytes.error != null {
+        panic("the bytes don't fit the packet")
+    }
+    let nameless: image::Name = c_name(mut p, "")
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, bytes: bytes, .. },
+    ])
+    var symbols = List<image::Symbol>.from([
+        image::Symbol{
+            linkage: image::Linkage.Local{ range: image::Range{ section: 0, size: 1, .. } },
+            ..
+        },
+    ])
+    if global != null {
+        match global {
+            image::Linkage.Imported => {
+                symbols->push(
+                    image::Symbol{ linkage: image::Linkage.Imported{ name: nameless }, .. },
+                )
+            }
+            _ => {
+                symbols->push(
+                    image::Symbol{
+                        linkage: image::Linkage.Global{
+                            definition: image::Definition{
+                                name: nameless,
+                                range: image::Range{ section: 0, size: 1, .. },
+                            },
+                        },
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    let fixups = List<image::Fixup>.new()
+    let inlined = List<[32]u8>.new()
+    testing::expect(
+        p.rows->append_fragment(sections, symbols, fixups, inlined, false).error == null,
+    )
+    return p
+}
+
+test "a global without a name is refused, a local without one is written" {
+    let local: List<u8>!ObjectError = write_elf_object(
+        nameless_fragment(null),
+        target::Arch.X8664,
+        ObjectNames.new(),
+    )
+    testing::expect(local.error == null)
+    let range = image::Range{ section: 0, size: 1, .. }
+    let name = image::Name{ scope: image::Span{ .. }, spelling: image::Span{ .. }, hash: 0 }
+    for global in [
+        image::Linkage.Imported{ name: name },
+        image::Linkage.Global{ definition: image::Definition{ name: name, range: range } },
+    ] {
+        let refused: List<u8>!ObjectError = write_elf_object(
+            nameless_fragment(global),
+            target::Arch.X8664,
+            ObjectNames.new(),
+        )
+        testing::expect(refused.error == ObjectError.InvalidImage)
+    }
+}

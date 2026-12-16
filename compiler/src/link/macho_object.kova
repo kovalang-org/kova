@@ -1,0 +1,827 @@
+//! Reader for the arm64 Mach-O relocatable files (`MH_OBJECT`) in a macOS
+//! install's archives, as Zig's Clang writes them: file-format numbers stop
+//! here, and binding sees image rows and their metadata.
+//!
+//! A section split by its symbols (`MH_SUBSECTIONS_VIA_SYMBOLS`) is one
+//! image section per piece from a symbol to the next, as Apple's linker
+//! splits it into atoms, so the static linker keeps a function or a variable
+//! alone, as it keeps an ELF object's sections; a symbol marked
+//! `N_ALT_ENTRY` starts none. Strings (`__cstring`) are one section whose
+//! strings the linker keeps one by one; literals of 4, 8 or 16 bytes one
+//! section each. Unwind tables (`__compact_unwind`, `__eh_frame`) and debug
+//! sections are left out: a written program unwinds nothing, and its traces
+//! walk frame pointers. A C name loses Mach-O's `_` (`_kova_alloc` binds as
+//! C's `kova_alloc`); another symbol name, as `section$start$…`, keeps its
+//! spelling under the scope `Mach-O`. Section bytes and names stay where
+//! they are in the source.
+
+import kova_selfhost::abi
+import kova_selfhost::image
+
+const MH_MAGIC_64: u32 = 0xfeed_facf
+const MH_OBJECT: u32 = 0x1
+const MH_SUBSECTIONS_VIA_SYMBOLS: u32 = 0x2000
+const CPU_TYPE_ARM64: u32 = 0x0100_000c
+const SECTION_TYPE: u32 = 0xff
+const S_ATTR_DEBUG: u32 = 0x0200_0000
+const S_ATTR_NO_DEAD_STRIP: u32 = 0x1000_0000
+const S_ATTR_INSTRUCTIONS: u32 = 0x8000_0400
+const S_CSTRING_LITERALS: u32 = 0x2
+const N_STAB: u8 = 0xe0
+const N_TYPE: u8 = 0x0e
+const N_DEF_WEAK: u16 = 0x80
+const N_DESC_NO_DEAD_STRIP: u16 = 0x20
+/// `N_ALT_ENTRY`: a symbol inside another's code or data, which starts no
+/// piece of its own.
+const N_ALT_ENTRY: u16 = 0x200
+
+const RELOC_NAMES: [11]String = [
+    "ARM64_RELOC_UNSIGNED",
+    "ARM64_RELOC_SUBTRACTOR",
+    "ARM64_RELOC_BRANCH26",
+    "ARM64_RELOC_PAGE21",
+    "ARM64_RELOC_PAGEOFF12",
+    "ARM64_RELOC_GOT_LOAD_PAGE21",
+    "ARM64_RELOC_GOT_LOAD_PAGEOFF12",
+    "ARM64_RELOC_POINTER_TO_GOT",
+    "ARM64_RELOC_TLVP_LOAD_PAGE21",
+    "ARM64_RELOC_TLVP_LOAD_PAGEOFF12",
+    "ARM64_RELOC_ADDEND",
+]
+
+fn mo16(b: []u8, at: usize) u16 {
+    return u16.from_little_endian(b[at..<(at + 2)])
+}
+
+fn mo32(b: []u8, at: usize) u32 {
+    return u32.from_little_endian(b[at..<(at + 4)])
+}
+
+fn mo64(b: []u8, at: usize) u64 {
+    return u64.from_little_endian(b[at..<(at + 8)])
+}
+
+/// Where `size` bytes at `off` of `file` start, if they are all in it.
+fn macho_block(file: []u8, off: u64, size: u64) usize!LinkError {
+    let n = u64(file.len())
+    if off > n || size > n - off {
+        return LinkError.InvalidObject
+    }
+    return usize(off)
+}
+
+/// A section header, by offsets into the file.
+struct MachoInput {
+    sectname: [2]usize,
+    segname: [2]usize,
+    addr: u64,
+    size: u64,
+    offset: u32,
+    alignment: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+    /// Its pieces' starts, a run of the reader's column; none for a
+    /// section left out.
+    starts_at: usize = 0,
+    starts_len: usize = 0,
+    /// The image section of its first piece, if it is kept.
+    first: ?u32 = null,
+}
+
+struct MachoNlist {
+    strx: u32,
+    kind: u8,
+    sect: u8,
+    desc: u16,
+    value: u64,
+}
+
+/// A NUL-ended run's end in `file`, from `at`.
+fn cstring_end(file: []u8, at: usize, end: usize) usize {
+    var i: usize = at
+    for i < end && file[i] != 0 {
+        i += 1
+    }
+    return i
+}
+
+fn (s: MachoInput).kind() u32 {
+    return s.flags & SECTION_TYPE
+}
+
+fn (s: MachoInput).named(file: []u8, segname: String, sectname: String) bool {
+    return (
+        String.over(file[s.segname[0]..<s.segname[1]]) == segname
+        && String.over(file[s.sectname[0]..<s.sectname[1]]) == sectname
+    )
+}
+
+/// The piece holding byte `offset`, as an index into its starts. The end
+/// counts as the last's.
+fn piece_of(starts: []u64, offset: u64) usize {
+    var lo: usize = 0
+    var hi: usize = starts.len()
+    for hi - lo > 1 {
+        let mid: usize = lo + (hi - lo) / 2
+        if starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn piece_end(starts: []u64, size: u64, i: usize) u64 {
+    if i + 1 < starts.len() {
+        return starts[i + 1]
+    }
+    return size
+}
+
+/// A 64-bit Mach-O file's sections and symbol table, each command, table
+/// and section header checked against the file.
+struct MachoParsed {
+    flags: u32,
+    cpu: u32,
+    filetype: u32,
+    sections: List<MachoInput> = List<MachoInput>.new(),
+    nlists: List<MachoNlist> = List<MachoNlist>.new(),
+    strings: usize = 0,
+    strings_len: usize = 0,
+}
+
+fn parse_macho(file: []u8) MachoParsed!LinkError {
+    let header: usize = try macho_block(file, 0, 32)
+    if mo32(file, header) != MH_MAGIC_64 {
+        return LinkError.InvalidObject
+    }
+    var out = MachoParsed{ flags: mo32(file, 24), cpu: mo32(file, 4), filetype: mo32(file, 12), .. }
+    let ncmds: u32 = mo32(file, 16)
+    let commands: usize = try macho_block(file, 32, u64(mo32(file, 20)))
+    let commands_end: usize = commands + usize(mo32(file, 20))
+    var at: usize = commands
+    var symtab: ?usize = null
+    for _ in 0..<ncmds {
+        if commands_end - at < 8 {
+            return LinkError.InvalidObject
+        }
+        let size = usize(mo32(file, at + 4))
+        // A 64-bit file's commands are each a multiple of 8 bytes.
+        if size < 8 || size % 8 != 0 || size > commands_end - at {
+            return LinkError.InvalidObject
+        }
+        match mo32(file, at) {
+            0x19 => {
+                if size < 72 {
+                    return LinkError.InvalidObject
+                }
+                let nsects = usize(mo32(file, at + 64))
+                if nsects * 80 > size - 72 {
+                    return LinkError.InvalidObject
+                }
+                for k in 0..<nsects {
+                    let s: usize = at + 72 + 80 * k
+                    let size64: u64 = mo64(file, s + 40)
+                    out.sections->push(
+                        MachoInput{
+                            sectname: [s, cstring_end(file, s, s + 16)],
+                            segname: [s + 16, cstring_end(file, s + 16, s + 32)],
+                            addr: mo64(file, s + 32),
+                            size: size64,
+                            offset: mo32(file, s + 48),
+                            alignment: mo32(file, s + 52),
+                            reloff: mo32(file, s + 56),
+                            nreloc: mo32(file, s + 60),
+                            flags: mo32(file, s + 64),
+                            ..
+                        },
+                    )
+                }
+            }
+            0x2 => {
+                if size < 24 {
+                    return LinkError.InvalidObject
+                }
+                symtab = at
+            }
+            _ => {}
+        }
+        at += size
+    }
+    if symtab == null {
+        return out
+    }
+    let st: usize = symtab
+    out.strings = try macho_block(file, u64(mo32(file, st + 16)), u64(mo32(file, st + 20)))
+    out.strings_len = usize(mo32(file, st + 20))
+    let nsyms = usize(mo32(file, st + 12))
+    let symbols: usize = try macho_block(file, u64(mo32(file, st + 8)), u64(nsyms) * 16)
+    for i in 0..<nsyms {
+        let b: usize = symbols + 16 * i
+        out.nlists->push(
+            MachoNlist{
+                strx: mo32(file, b),
+                kind: file[b + 4],
+                sect: file[b + 5],
+                desc: mo16(file, b + 6),
+                value: mo64(file, b + 8),
+            },
+        )
+    }
+    return out
+}
+
+/// One object's rows before they join its source: spans name the source's
+/// bytes.
+struct MachoRows {
+    sections: List<image::Section> = List<image::Section>.new(),
+    section_metas: List<SectionMeta> = List<SectionMeta>.new(),
+    symbols: List<image::Symbol> = List<image::Symbol>.new(),
+    symbol_metas: List<SymbolMeta> = List<SymbolMeta>.new(),
+    fixups: List<image::Fixup> = List<image::Fixup>.new(),
+    refused: ?String = null,
+}
+
+/// Reads the Mach-O object of `size` bytes at `base` of `source`, whose
+/// `c_scope` spells `C` and `macho_scope` `Mach-O`, and appends it as the
+/// source's next fragment.
+pub fn (l: mut Link)->read_macho(
+    source: u32,
+    c_scope: image::Span,
+    macho_scope: image::Span,
+    base: usize,
+    size: usize,
+) u32!LinkError {
+    let pool: []u8 = l.sources[usize(source)].packet.pool()
+    let rows: MachoRows = try macho_rows(pool[base..<(base + size)], base, c_scope, macho_scope)
+    let src: mut Source = mut l.sources[usize(source)]
+    let refused: ?image::Span
+    if rows.refused != null {
+        let made: image::Span!image::WireError = src.packet->append_bytes(rows.refused)
+        if made.error != null {
+            return LinkError.InvalidObject
+        }
+        refused = made
+    } else {
+        refused = null
+    }
+    let inlined = List<[32]u8>.new()
+    let added: u32!image::WireError = src.packet.rows->append_fragment(
+        rows.sections,
+        rows.symbols,
+        rows.fixups,
+        inlined,
+        false,
+    )
+    if added.error != null {
+        return LinkError.InvalidObject
+    }
+    let groups = List<image::Span>.new()
+    src->push_meta(rows.section_metas, rows.symbol_metas, groups, refused)
+    return added
+}
+
+fn sorted_unique(xs: mut List<u64>, from: usize) {
+    // Insertion sort of the run from `from`: a section's symbols are few.
+    for i in (from + 1)..<xs.len() {
+        var j: usize = i
+        for j > from && xs[j - 1] > xs[j] {
+            let t: u64 = xs[j - 1]
+            xs[j - 1] = xs[j]
+            xs[j] = t
+            j -= 1
+        }
+    }
+    var kept: usize = from
+    for i in from..<xs.len() {
+        if kept == from || xs[kept - 1] != xs[i] {
+            xs[kept] = xs[i]
+            kept += 1
+        }
+    }
+    xs->keep_first(kept)
+}
+
+/// A symbol name's binding: a C name without its `_`, else Mach-O's own.
+fn macho_name(
+    file: []u8,
+    base: usize,
+    at: usize,
+    end: usize,
+    c_scope: image::Span,
+    macho_scope: image::Span,
+) image::Name {
+    if end > at && file[at] == '_' {
+        return image::Name{
+            scope: c_scope,
+            spelling: image::Span{ start: u32(base + at + 1), len: u32(end - at - 1) },
+            hash: image::spelling_hash(file[(at + 1)..<end]),
+        }
+    }
+    return image::Name{
+        scope: macho_scope,
+        spelling: image::Span{ start: u32(base + at), len: u32(end - at) },
+        hash: image::spelling_hash(file[at..<end]),
+    }
+}
+
+fn macho_rows(
+    file: []u8,
+    base: usize,
+    c_scope: image::Span,
+    macho_scope: image::Span,
+) MachoRows!LinkError {
+    var parsed: MachoParsed = try parse_macho(file)
+    if parsed.cpu != CPU_TYPE_ARM64 || parsed.filetype != MH_OBJECT {
+        return LinkError.InvalidObject
+    }
+    let subsections: bool = (parsed.flags & MH_SUBSECTIONS_VIA_SYMBOLS) != 0
+    var out = MachoRows{ .. }
+    var starts = List<u64>.new()
+    // Each kept section's pieces: from its start and each symbol in it.
+    for ordinal in 0..<parsed.sections.len() {
+        let s: MachoInput = parsed.sections[ordinal]
+        let kind: u32 = s.kind()
+        if (
+            s.size == 0
+            || (s.flags & S_ATTR_DEBUG) != 0
+            || String.over(file[s.segname[0]..<s.segname[1]]) == "__LD"
+            || s.named(file, "__TEXT", "__eh_frame")
+        ) {
+            continue
+        }
+        let zero: bool = kind == 0x1 || kind == 0x12
+        // Any other kind is refused, split or not: its contents mean more
+        // than their bytes.
+        let splittable: bool
+        match kind {
+            // Regular, zero-fill and thread-local data, and thread-local
+            // descriptors.
+            0x0, 0x1, 0x11, 0x12, 0x13 => splittable = true
+            // Strings, literals of 4, 8 and 16 bytes, initializers.
+            0x2, 0x3, 0x4, 0xe, 0x9 => splittable = false
+            _ => return LinkError.UnsupportedObject
+        }
+        let split: bool = subsections && splittable
+        if s.alignment > 15 {
+            return LinkError.InvalidObject
+        }
+        let from: usize = starts.len()
+        starts->push(0)
+        if split {
+            for n in parsed.nlists {
+                if (
+                    (n.kind & N_STAB) != 0
+                    || (n.kind & N_TYPE) != 0xe
+                    || usize(n.sect) != ordinal + 1
+                    || (n.desc & N_ALT_ENTRY) != 0
+                ) {
+                    continue
+                }
+                if n.value < s.addr || n.value - s.addr > s.size {
+                    return LinkError.InvalidObject
+                }
+                let offset: u64 = n.value - s.addr
+                if offset != 0 && offset != s.size {
+                    starts->push(offset)
+                }
+            }
+        }
+        sorted_unique(mut starts, from)
+        parsed.sections[ordinal].starts_at = from
+        parsed.sections[ordinal].starts_len = starts.len() - from
+        parsed.sections[ordinal].first = u32(out.sections.len())
+        let code: bool = (s.flags & S_ATTR_INSTRUCTIONS) != 0
+        let thread_local: bool = kind == 0x11 || kind == 0x12
+        let descriptors: bool = kind == 0x13
+        let segname = String.over(file[s.segname[0]..<s.segname[1]])
+        let read_only: bool = (
+            segname == "__TEXT" || segname == "__DATA_CONST" || s.named(file, "__DATA", "__const")
+        )
+        if code && (zero || thread_local || descriptors || segname != "__TEXT") {
+            return LinkError.UnsupportedObject
+        }
+        let bytes_at: usize
+        if zero {
+            bytes_at = 0
+        } else {
+            bytes_at = try macho_block(file, u64(s.offset), s.size)
+        }
+        let these: []u64 = starts[from..]
+        for i, start in these {
+            let end: u64 = piece_end(these, s.size, i)
+            let section_alignment: u64 = u64(1) << u64(s.alignment)
+            // A piece keeps the alignment its offset in the section had, up
+            // to the section's.
+            var alignment: u64 = section_alignment
+            if start != 0 {
+                let natural: u64 = start & (~start + 1)
+                if natural < alignment {
+                    alignment = natural
+                }
+            }
+            // `dyld` writes a descriptor's pointer, whatever the object's
+            // alignment says.
+            if descriptors && alignment < 8 {
+                alignment = 8
+            }
+            var log: u8 = 0
+            for (u64(1) << u64(log)) < alignment {
+                log += 1
+            }
+            let permissions: image::Permissions
+            if code {
+                permissions = image::Permissions.Code
+            } else if read_only && !thread_local && !descriptors {
+                permissions = image::Permissions.ReadOnly
+            } else {
+                permissions = image::Permissions.Writable
+            }
+            let storage: image::Storage
+            if thread_local {
+                storage = image::Storage.ThreadLocal
+            } else {
+                storage = image::Storage.Ordinary
+            }
+            if zero {
+                out.sections->push(
+                    image::Section{
+                        permissions: permissions,
+                        alignment_log: log,
+                        zero_fill: end - start,
+                        storage: storage,
+                        ..
+                    },
+                )
+            } else {
+                out.sections->push(
+                    image::Section{
+                        permissions: permissions,
+                        alignment_log: log,
+                        bytes: image::Span{
+                            start: u32(base + bytes_at + usize(start)),
+                            len: u32(end - start),
+                        },
+                        storage: storage,
+                        ..
+                    },
+                )
+            }
+            if kind == 0x9 && (read_only || s.size % 8 != 0) {
+                return LinkError.InvalidObject
+            }
+            var meta = SectionMeta{
+                thread_descriptors: descriptors,
+                retain: (s.flags & S_ATTR_NO_DEAD_STRIP) != 0,
+                ..
+            }
+            if kind == 0x9 {
+                meta.array = ArrayKind.Init
+            }
+            if kind == S_CSTRING_LITERALS {
+                meta.string_unit = 1
+            }
+            out.section_metas->push(meta)
+        }
+    }
+
+    // A symbol for each nlist entry, in order, so a relocation's index is its
+    // own; then one per piece a relocation names by its section, made when
+    // first needed.
+    let strings: usize = parsed.strings
+    let strings_end: usize = parsed.strings + parsed.strings_len
+    for n in parsed.nlists {
+        if usize(n.strx) >= parsed.strings_len {
+            return LinkError.InvalidObject
+        }
+        let at: usize = strings + usize(n.strx)
+        let end: usize = cstring_end(file, at, strings_end)
+        if end == strings_end {
+            return LinkError.InvalidObject
+        }
+        var sym = image::Symbol{
+            linkage: image::Linkage.Imported{
+                name: image::Name{
+                    scope: c_scope,
+                    spelling: image::Span{ start: u32(base + at), len: 0 },
+                    hash: image::spelling_hash([]),
+                },
+            },
+            ..
+        }
+        var prop = SymbolMeta{ value: SymbolValue.Omitted, .. }
+        let external: bool = (n.kind & 0x1) != 0
+        if (n.kind & N_STAB) == 0 {
+            match n.kind & N_TYPE {
+                0x0 => {
+                    if external {
+                        // A common symbol.
+                        if n.value != 0 {
+                            return LinkError.UnsupportedObject
+                        }
+                        sym.linkage = image::Linkage.Imported{
+                            name: macho_name(file, base, at, end, c_scope, macho_scope),
+                        }
+                        prop = SymbolMeta{ weak: (n.desc & 0x40) != 0, .. }
+                    }
+                }
+                0x2 => {
+                    if external {
+                        sym.linkage = image::Linkage.Imported{
+                            name: macho_name(file, base, at, end, c_scope, macho_scope),
+                        }
+                    }
+                    prop.value = SymbolValue.Absolute{ value: n.value }
+                }
+                0xe => {
+                    if n.sect == 0 || usize(n.sect) > parsed.sections.len() {
+                        return LinkError.InvalidObject
+                    }
+                    let s: MachoInput = parsed.sections[usize(n.sect) - 1]
+                    if s.first != null {
+                        if n.value < s.addr || n.value - s.addr > s.size {
+                            return LinkError.InvalidObject
+                        }
+                        let offset: u64 = n.value - s.addr
+                        let these: []u64 = starts[s.starts_at..<(s.starts_at + s.starts_len)]
+                        let i: usize = piece_of(these, offset)
+                        let start: u64 = these[i]
+                        let index: u32 = s.first + u32(i)
+                        // A string's symbol has no size: the linker keeps the
+                        // string it points to.
+                        let size: u64
+                        if s.kind() == S_CSTRING_LITERALS {
+                            size = 0
+                        } else {
+                            size = piece_end(these, s.size, i) - offset
+                        }
+                        let r = image::Range{ section: index, offset: offset - start, size: size }
+                        // Kept whether or not anything reaches it
+                        // (`__attribute__((used))`).
+                        if (n.desc & N_DESC_NO_DEAD_STRIP) != 0 {
+                            out.section_metas[usize(index)].retain = true
+                        }
+                        sym.storage = out.sections[usize(index)].storage
+                        if external {
+                            sym.linkage = image::Linkage.Global{
+                                definition: image::Definition{
+                                    name: macho_name(file, base, at, end, c_scope, macho_scope),
+                                    range: r,
+                                },
+                            }
+                        } else {
+                            sym.linkage = image::Linkage.Local{ range: r }
+                        }
+                        prop = SymbolMeta{ weak: (n.desc & N_DEF_WEAK) != 0, .. }
+                        // `l…` and `L…` are the assembler's own labels, which
+                        // no table shows.
+                        let private: bool = end == at || file[at] == 'l' || file[at] == 'L'
+                        if !private {
+                            if sym.storage == image::Storage.ThreadLocal {
+                                prop.debug = DebugKind.Tls
+                            } else if (
+                                out.sections[usize(index)].permissions == image::Permissions.Code
+                            ) {
+                                prop.debug = DebugKind.Function
+                            } else {
+                                prop.debug = DebugKind.Object
+                            }
+                            prop.debug_name = image::Span{
+                                start: u32(base + at),
+                                len: u32(end - at),
+                            }
+                        }
+                    }
+                }
+                // N_INDR, N_PBUD
+                _ => return LinkError.UnsupportedObject
+            }
+        }
+        out.symbols->push(sym)
+        out.symbol_metas->push(prop)
+    }
+
+    var anchors = List<u32>.filled(out.sections.len(), u32.MAX)
+    for s in parsed.sections {
+        if s.first == null {
+            continue
+        }
+        let first: u32 = s.first
+        let these: []u64 = starts[s.starts_at..<(s.starts_at + s.starts_len)]
+        let entries: usize = try macho_block(file, u64(s.reloff), u64(s.nreloc) * 8)
+        var addend: ?i64 = null
+        var subtrahend: ?u32 = null
+        for k in 0..<usize(s.nreloc) {
+            let address: u32 = mo32(file, entries + 8 * k)
+            let info: u32 = mo32(file, entries + 8 * k + 4)
+            let symbolnum: u32 = info & 0xff_ffff
+            let pcrel: bool = ((info >> 24) & 1) == 1
+            let length: u32 = (info >> 25) & 3
+            let external: bool = ((info >> 27) & 1) == 1
+            let kind: u32 = info >> 28
+            if kind > 10 {
+                return LinkError.UnsupportedObject
+            }
+            // Scattered.
+            if (address & 0x8000_0000) != 0 {
+                return LinkError.UnsupportedObject
+            }
+            if kind == 10 {
+                // ARM64_RELOC_ADDEND: a signed 24-bit addend.
+                addend = (i64(symbolnum) << 40) >> 40
+                continue
+            }
+            if kind == 1 {
+                // ARM64_RELOC_SUBTRACTOR
+                if !external || usize(symbolnum) >= out.symbols.len() {
+                    return LinkError.InvalidObject
+                }
+                subtrahend = symbolnum
+                continue
+            }
+            let pending_addend: ?i64 = addend
+            let pending_subtrahend: ?u32 = subtrahend
+            addend = null
+            subtrahend = null
+            let width: u64
+            if length == 3 {
+                width = 8
+            } else {
+                width = 4
+            }
+            if length < 2 || u64(address) > s.size || width > s.size - u64(address) {
+                return LinkError.InvalidObject
+            }
+            let i: usize = piece_of(these, u64(address))
+            let section: u32 = first + u32(i)
+            let offset: u64 = u64(address) - these[i]
+            if width > piece_end(these, s.size, i) - u64(address) {
+                return LinkError.InvalidObject
+            }
+            let field_at: usize = (
+                usize(out.sections[usize(section)].bytes.start) - base + usize(offset)
+            )
+            let field_len = usize(out.sections[usize(section)].bytes.len)
+            let instruction: u32
+            if field_len >= usize(offset) + 4 {
+                instruction = mo32(file, field_at)
+            } else {
+                instruction = 0
+            }
+            var fix = image::Fixup{
+                section: section,
+                offset: offset,
+                symbol: symbolnum,
+                kind: 0,
+                addend: pending_addend ?? 0,
+            }
+            if !external {
+                // A pointer whose bytes hold the target's address, in the
+                // section numbered.
+                if (
+                    kind != 0
+                    || length != 3
+                    || symbolnum == 0
+                    || usize(symbolnum) > parsed.sections.len()
+                ) {
+                    if out.refused == null {
+                        out.refused = "${RELOC_NAMES[usize(kind)]} by section"
+                    }
+                    continue
+                }
+                let into: MachoInput = parsed.sections[usize(symbolnum) - 1]
+                if into.first == null {
+                    return LinkError.UnsupportedObject
+                }
+                let target: u64 = mo64(file, field_at)
+                if target < into.addr || target - into.addr > into.size {
+                    return LinkError.InvalidObject
+                }
+                let target_offset: u64 = target - into.addr
+                let into_starts: []u64 = starts[into.starts_at..<(into.starts_at + into.starts_len)]
+                let p: usize = piece_of(into_starts, target_offset)
+                let anchor: usize = usize(into.first) + p
+                if anchors[anchor] == u32.MAX {
+                    anchors[anchor] = u32(out.symbols.len())
+                    out.symbols->push(
+                        image::Symbol{
+                            linkage: image::Linkage.Local{
+                                range: image::Range{ section: u32(anchor), offset: 0, size: 0 },
+                            },
+                            storage: out.sections[anchor].storage,
+                            ..
+                        },
+                    )
+                    out.symbol_metas->push(SymbolMeta{ .. })
+                }
+                fix.symbol = anchors[anchor]
+                fix.addend = i64(target_offset - into_starts[p])
+                fix.kind = abi::ArmFixup.Abs64.tag()
+                out.fixups->push(fix)
+                continue
+            }
+            if usize(symbolnum) >= parsed.nlists.len() {
+                return LinkError.InvalidObject
+            }
+            var mapped: ?abi::ArmFixup = null
+            match kind {
+                0 => {
+                    if pcrel || pending_addend != null {
+                        return LinkError.InvalidObject
+                    }
+                    let value: i64
+                    if length == 3 {
+                        value = i64.wrap(mo64(file, field_at))
+                    } else {
+                        value = i64(i32.wrap(mo32(file, field_at)))
+                    }
+                    fix.addend = value
+                    if pending_subtrahend == null {
+                        if length == 3 {
+                            mapped = abi::ArmFixup.Abs64
+                        } else {
+                            mapped = abi::ArmFixup.Abs32
+                        }
+                    } else {
+                        // `A - B + value`, with B in the field's own piece:
+                        // the field's distance from A.
+                        let r: ?image::Range = out.symbols[usize(pending_subtrahend)].range()
+                        if r != null && r.section == section {
+                            fix.addend = value + i64(offset) - i64(r.offset)
+                            if length == 3 {
+                                mapped = abi::ArmFixup.Prel64
+                            } else {
+                                mapped = abi::ArmFixup.Prel32
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    if (instruction & 0x7c00_0000) == 0x1400_0000 {
+                        mapped = abi::ArmFixup.Call26
+                    }
+                }
+                3 => {
+                    if (instruction & 0x9f00_0000) == 0x9000_0000 {
+                        mapped = abi::ArmFixup.AdrPrelPgHi21
+                    }
+                }
+                4 => mapped = abi::arm_page_offset(instruction)
+                5 => {
+                    if (instruction & 0x9f00_0000) == 0x9000_0000 {
+                        mapped = abi::ArmFixup.GotLoadPage21
+                    }
+                }
+                6 => {
+                    if abi::arm_relax_got_load(instruction) != null {
+                        mapped = abi::ArmFixup.GotLoadPageoff12
+                    }
+                }
+                8 => {
+                    if (instruction & 0x9f00_0000) == 0x9000_0000 {
+                        mapped = abi::ArmFixup.TlvpLoadPage21
+                    }
+                }
+                9 => {
+                    if abi::arm_relax_got_load(instruction) != null {
+                        mapped = abi::ArmFixup.TlvpLoadPageoff12
+                    }
+                }
+                _ => {}
+            }
+            if mapped == null {
+                // Refused when the object is linked, by name.
+                if out.refused == null {
+                    if pending_subtrahend != null {
+                        out.refused = "ARM64_RELOC_SUBTRACTOR"
+                    } else {
+                        out.refused = RELOC_NAMES[usize(kind)].clone()
+                    }
+                }
+                continue
+            }
+            let m: abi::ArmFixup = mapped
+            fix.kind = m.tag()
+            if (
+                m != abi::ArmFixup.Abs64
+                && m != abi::ArmFixup.Abs32
+                && m != abi::ArmFixup.Prel32
+                && m != abi::ArmFixup.Prel64
+            ) {
+                if !pcrel && (kind == 2 || kind == 3) {
+                    return LinkError.InvalidObject
+                }
+                if out.sections[usize(section)].permissions != image::Permissions.Code {
+                    return LinkError.UnsupportedObject
+                }
+            }
+            out.fixups->push(fix)
+        }
+        if addend != null || subtrahend != null {
+            return LinkError.InvalidObject
+        }
+    }
+    return out
+}

@@ -1,0 +1,409 @@
+import std
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::image
+
+/// Code that exits with 42: the second byte of `answer` plus the word 4 KiB
+/// past `data`.
+fn answer_code() List<u8> {
+    var code = List<u8>.new()
+    code->append([u8(0x0f), 0xb6, 0x3d, 0, 0, 0, 0])  // movzx edi, byte [rip + answer + 1]
+    code->append([u8(0x03), 0x3d, 0, 0, 0, 0])  // add edi, dword [rip + data + 4096]
+    code->append([u8(0xb8), 60, 0, 0, 0])  // mov eax, SYS_exit
+    code->append([u8(0x0f), 0x05])  // syscall
+    return code
+}
+
+/// How a test spoils the code's fragment of the answer program.
+enum Flaw implements std::Equality {
+    Sound,
+    /// The code's symbol runs a byte past its section.
+    LongSymbol,
+    /// The second field, four bytes wide, starts three bytes before the
+    /// code's end.
+    LateField,
+}
+
+fn packet_bytes(p: mut image::Packet<image::Image>, bytes: []u8) image::Span {
+    let s: image::Span!image::WireError = p->append_bytes(bytes)
+    if s.error != null {
+        panic("the bytes don't fit the packet")
+    }
+    return s
+}
+
+fn push_fragment(
+    p: mut image::Packet<image::Image>,
+    sections: []image::Section,
+    symbols: []image::Symbol,
+    fixups: []image::Fixup,
+) {
+    let inlined = List<[32]u8>.new()
+    if p.rows->append_fragment(sections, symbols, fixups, inlined, false).error != null {
+        panic("a test fragment doesn't fit")
+    }
+}
+
+fn local_symbol(section: u32, offset: u64, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Local{
+            range: image::Range{ section: section, offset: offset, size: size },
+        },
+        ..
+    }
+}
+
+fn code_fixup(offset: u64, symbol: u32, kind: u16, addend: i64) image::Fixup {
+    return image::Fixup{ section: 0, offset: offset, symbol: symbol, kind: kind, addend: addend }
+}
+
+/// The answer program: the code, which imports the C names `answer` and
+/// `data`, then `definitions` copies of the fragment that defines
+/// them: `answer`'s three read-only bytes and `data`, a byte then 8 KiB of
+/// zero fill aligned to 8 KiB, whose word at 1 points at `answer + 2`.
+fn answer_program(definitions: usize, flaw: Flaw) image::Packet<image::Image> {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let instructions: List<u8> = answer_code()
+    let code: image::Span = packet_bytes(mut p, instructions)
+    let answer: image::Name = c_name(mut p, "answer")
+    let data: image::Name = c_name(mut p, "data")
+    var code_size = u64(instructions.len())
+    if flaw == Flaw.LongSymbol {
+        code_size += 1
+    }
+    let data_field: u64
+    if flaw == Flaw.LateField {
+        data_field = u64(instructions.len()) - 3
+    } else {
+        data_field = 9
+    }
+    let rel32: u16 = abi::X86Fixup.Rel32.tag()
+    push_fragment(
+        mut p,
+        [image::Section{ permissions: image::Permissions.Code, alignment_log: 4, bytes: code, .. }],
+        [
+            local_symbol(0, 0, code_size),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: answer }, .. },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: data }, .. },
+        ],
+        [code_fixup(3, 1, rel32, -3), code_fixup(data_field, 2, rel32, 4096 - 4)],
+    )
+    let answer_bytes: image::Span = packet_bytes(mut p, [u8(0), 42, 0])
+    let data_bytes: image::Span = packet_bytes(mut p, [u8(0xa5)])
+    for _ in 0..<definitions {
+        push_fragment(
+            mut p,
+            [
+                image::Section{ permissions: image::Permissions.ReadOnly, bytes: answer_bytes, .. },
+                image::Section{
+                    permissions: image::Permissions.Writable,
+                    alignment_log: 13,
+                    bytes: data_bytes,
+                    zero_fill: 8192,
+                    ..
+                },
+            ],
+            [
+                image::Symbol{
+                    linkage: image::Linkage.Exported{
+                        definition: image::Definition{
+                            name: answer,
+                            range: image::Range{ section: 0, size: 3, .. },
+                        },
+                    },
+                    ..
+                },
+                image::Symbol{
+                    linkage: image::Linkage.Global{
+                        definition: image::Definition{
+                            name: data,
+                            range: image::Range{ section: 1, size: 8193, .. },
+                        },
+                    },
+                    ..
+                },
+            ],
+            [
+                image::Fixup{
+                    section: 1,
+                    offset: 1,
+                    symbol: 0,
+                    kind: abi::X86Fixup.Abs64.tag(),
+                    addend: 2,
+                },
+            ],
+        )
+    }
+    return p
+}
+
+/// The executable of `p`'s fragments as generated code, entered at the first
+/// fragment's first symbol.
+fn (m: Machine).generated_elf(
+    p: own image::Packet<image::Image>,
+    symbols: bool,
+) List<u8>!LinkError {
+    var l = Link.new(m)
+    let s: u32 = l->add_source(Source.of(own p))
+    l->add_generated(s)
+    var rows = Placement.off()
+    return try l->write_elf(mut rows, symbols)
+}
+
+fn half(b: []u8, at: usize) usize {
+    return usize(u16.from_little_endian(b[at..<(at + 2)]))
+}
+
+/// Where the program header of `kind` starts, the first of them.
+fn program_header_of(b: []u8, kind: u32) usize {
+    let phoff = usize(object_wide(b, 32))
+    for i in 0..<half(b, 56) {
+        let at: usize = phoff + i * usize(PROGRAM_HEADER_SIZE)
+        if object_word(b, at) == kind {
+            return at
+        }
+    }
+    panic("no program header of the kind")
+}
+
+test "ELF link issues name the unresolved or duplicate binding without writing" {
+    let unresolved: List<u8>!LinkError = X86_64_LINUX_MUSL.generated_elf(
+        answer_program(0, Flaw.Sound),
+        false,
+    )
+    testing::expect(unresolved.error == LinkError.UndefinedSymbol{ scope: "C", spelling: "answer" })
+    let duplicate: List<u8>!LinkError = X86_64_LINUX_MUSL.generated_elf(
+        answer_program(2, Flaw.Sound),
+        false,
+    )
+    testing::expect(duplicate.error == LinkError.DuplicateSymbol{ scope: "C", spelling: "answer" })
+}
+
+test "ELF rejects a symbol or fixup that crosses its section boundary before writing" {
+    // Sections have no input addresses to overlap or misalign: the writer
+    // places them. A range that reaches past its own section would reach
+    // padding or another section if only its segment's bounds were checked.
+    for flaw in [Flaw.LongSymbol, Flaw.LateField] {
+        let written: List<u8>!LinkError = X86_64_LINUX_MUSL.generated_elf(
+            answer_program(1, flaw),
+            false,
+        )
+        testing::expect(written.error == LinkError.InvalidImage)
+    }
+}
+
+test "ELF symbols name loaded addresses without moving load bytes" {
+    let plain: List<u8> = try X86_64_LINUX_MUSL.generated_elf(answer_program(1, Flaw.Sound), false)
+    let named: List<u8> = try X86_64_LINUX_MUSL.generated_elf(answer_program(1, Flaw.Sound), true)
+    testing::expect(plain.len() == 0x2009)
+    // Only the section table's offset, count and names index differ in the
+    // header; every load byte stays where it was.
+    testing::expect(named[0..<40] == plain[0..<40])
+    testing::expect(named[48..<58] == plain[48..<58])
+    testing::expect(named[64..<plain.len()] == plain[64..])
+    let shoff = usize(object_wide(named, 40))
+    let shnum: usize = half(named, 60)
+    testing::expect(named.len() == shoff + shnum * usize(SHDR_SIZE))
+    // `.symtab` is followed by `.strtab` and `.shstrtab`.
+    let table: usize = shoff + (shnum - 3) * usize(SHDR_SIZE)
+    testing::expect(object_word(named, table + 4) == SHT_SYMTAB)
+    testing::expect(usize(object_word(named, table + 40)) == shnum - 2)
+    // The null symbol is the only local: the code's own symbol has no name.
+    testing::expect(object_word(named, table + 44) == 1)
+    let symbols = usize(object_wide(named, table + 24))
+    let strings: usize = symbols + usize(object_wide(named, table + 32))
+    let answer: usize = symbols + usize(SYMBOL_SIZE)
+    testing::expect(object_wide(named, answer + 8) == 0x400120)
+    let at: usize = strings + usize(object_word(named, answer))
+    testing::expect(String.over(named[at..<(at + 7)]) == "answer\x00")
+}
+
+/// An object of 16 bytes of code that reads the C names `optional` (weak:
+/// an absolute word less one, then a PC-relative one) and `optional_tls`
+/// (weak, thread-local, plus 8), and a read-only section nothing reaches
+/// unless `missing_live` that names the strong `missing`.
+fn weak_object(missing_live: bool) Source {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = packet_bytes(mut p, [16]u8.filled(0))
+    let optional: image::Name = c_name(mut p, "optional")
+    let optional_tls: image::Name = c_name(mut p, "optional_tls")
+    let missing: image::Name = c_name(mut p, "missing")
+    let missing_section: u32
+    if missing_live {
+        missing_section = 0
+    } else {
+        missing_section = 1
+    }
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{ permissions: image::Permissions.ReadOnly, zero_fill: 8192, .. },
+        ],
+        [
+            local_symbol(0, 0, 16),
+            image::Symbol{ linkage: image::Linkage.Imported{ name: optional }, .. },
+            image::Symbol{
+                linkage: image::Linkage.Imported{ name: optional_tls },
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+            image::Symbol{ linkage: image::Linkage.Imported{ name: missing }, .. },
+        ],
+        [
+            code_fixup(0, 1, abi::X86Fixup.Abs64.tag(), -1),
+            code_fixup(8, 1, abi::X86Fixup.Rel32.tag(), -4),
+            code_fixup(12, 2, abi::X86Fixup.ThreadPointer32.tag(), 8),
+            image::Fixup{
+                section: missing_section,
+                offset: 0,
+                symbol: 3,
+                kind: abi::X86Fixup.Abs64.tag(),
+                ..
+            },
+        ],
+    )
+    var source = Source.of(own p)
+    let weak = SymbolMeta{ weak: true, .. }
+    source->push_meta(
+        [SectionMeta{ .. }, SectionMeta{ .. }],
+        [SymbolMeta{ .. }, weak, weak, SymbolMeta{ .. }],
+        [],
+        null,
+    )
+    return source
+}
+
+fn (source: own Source).object_elf() List<u8>!LinkError {
+    var l = Link.new(X86_64_LINUX_MUSL)
+    let s: u32 = l->add_source(own source)
+    l->add_objects(s)
+    l->set_entry(SymbolRef{ object: 0, symbol: 0 })
+    var rows = Placement.off()
+    return try l->write_elf(mut rows, false)
+}
+
+test "only live strong references are diagnosed, and weak relocations use zero plus addend" {
+    let bytes: List<u8> = try weak_object(false).object_elf()
+    testing::expect(bytes.len() == 0xf8)
+    // -1; -4 less the field's address, 0x4010f0; 8.
+    testing::expect(
+        bytes[0xe8..]
+        == [u8(0xff), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x0c, 0xef, 0xbf, 0xff, 8, 0, 0, 0],
+    )
+    let live: List<u8>!LinkError = weak_object(true).object_elf()
+    testing::expect(live.error == LinkError.UndefinedSymbol{ scope: "C", spelling: "missing" })
+}
+
+test "a live empty aligned TLS section still has a template address" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = packet_bytes(mut p, [4]u8.filled(0))
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 6,
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+        ],
+        [
+            local_symbol(0, 0, 4),
+            image::Symbol{
+                linkage: image::Linkage.Local{ range: image::Range{ section: 1, size: 0, .. } },
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+        ],
+        [code_fixup(0, 1, abi::X86Fixup.ThreadPointer32.tag(), 0)],
+    )
+    let bytes: List<u8> = try X86_64_LINUX_MUSL.generated_elf(own p, false)
+    let tls: usize = program_header_of(bytes, PT_TLS)
+    testing::expect(tls == 64 + 56 * 3)
+    // An address in the writable load, though the template is empty.
+    let rw: usize = 64 + 56 * 2
+    let address: u64 = object_wide(bytes, tls + 16)
+    let start: u64 = object_wide(bytes, rw + 16)
+    testing::expect(
+        start != 0 && start <= address && address <= start + object_wide(bytes, rw + 40),
+    )
+    testing::expect(object_wide(bytes, tls + 40) == 0)
+    testing::expect(object_wide(bytes, tls + 48) == 64)
+    // The code follows the five program headers; its field is the variable's
+    // offset from the thread pointer, at the template's aligned end.
+    testing::expect(object_word(bytes, 0x158) == 0)
+}
+
+test "arm64 thread-locals follow the thread pointer's control block, as the pinned Zig's linker puts them" {
+    // `zig cc -target aarch64-linux-musl -nostdlib -static` of
+    //   add x0, x0, :tprel_hi12:t; add x0, x0, :tprel_lo12_nc:t
+    //   .section .tbss,"awT",@nobits; .p2align 5; .skip 8; t: .skip 8
+    // wrote 91400000 9100a000 (t 40 bytes past the thread pointer: 16
+    // aligned to 32, plus 8) and a TLS template of 16 bytes, none in the
+    // file, aligned to 32.
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    var words = List<u8>.new()
+    words->append(u32.to_little_endian(0x9140_0000))
+    words->append(u32.to_little_endian(0x9100_0000))
+    let code: image::Span = packet_bytes(mut p, words)
+    push_fragment(
+        mut p,
+        [
+            image::Section{ permissions: image::Permissions.Code, bytes: code, .. },
+            image::Section{
+                permissions: image::Permissions.Writable,
+                alignment_log: 5,
+                zero_fill: 16,
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+        ],
+        [
+            local_symbol(0, 0, 8),
+            image::Symbol{
+                linkage: image::Linkage.Local{
+                    range: image::Range{ section: 1, offset: 8, size: 8 },
+                },
+                storage: image::Storage.ThreadLocal,
+                ..
+            },
+        ],
+        [
+            code_fixup(0, 1, abi::ArmFixup.TlsleAddTprelHi12.tag(), 0),
+            code_fixup(4, 1, abi::ArmFixup.TlsleAddTprelLo12Nc.tag(), 0),
+        ],
+    )
+    let bytes: List<u8> = try ARM64_LINUX_MUSL.generated_elf(own p, false)
+    let tls: usize = program_header_of(bytes, PT_TLS)
+    testing::expect(object_wide(bytes, tls + 32) == 0)
+    testing::expect(object_wide(bytes, tls + 40) == 16)
+    testing::expect(object_wide(bytes, tls + 48) == 32)
+    // The second load is the code's, entered at its start.
+    let text: usize = usize(object_wide(bytes, 32)) + usize(PROGRAM_HEADER_SIZE)
+    testing::expect(object_wide(bytes, text + 16) == object_wide(bytes, 24))
+    let at = usize(object_wide(bytes, text + 8))
+    testing::expect(object_word(bytes, at) == 0x9140_0000)
+    testing::expect(object_word(bytes, at + 4) == 0x9100_a000)
+}
+
+test "an arm64 image whose code a direct branch can't span is refused before it is written" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let code: image::Span = packet_bytes(mut p, [4]u8.filled(0))
+    push_fragment(
+        mut p,
+        [
+            image::Section{
+                permissions: image::Permissions.Code,
+                bytes: code,
+                zero_fill: BRANCH_SPAN,
+                ..
+            },
+        ],
+        [local_symbol(0, 0, 4)],
+        [],
+    )
+    let written: List<u8>!LinkError = ARM64_LINUX_MUSL.generated_elf(own p, false)
+    testing::expect(written.error == LinkError.BranchRange{ size: BRANCH_SPAN + 4 })
+}
