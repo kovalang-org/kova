@@ -1,0 +1,626 @@
+//! Verdicts and malformed controls over a graph-row fixture. A verdict is
+//! the verifier's answer for one recorded frame; a control is a recorded
+//! frame with one rule broken, written as a fixture of its own so that both
+//! verifiers can read the same bytes.
+
+import std
+import std::fs
+import std::stdout
+
+fn read_file(path: String, io: std::Io) List<u8>!ReplayError {
+    let input: fs::FileReader!std::IoError = fs::FileReader.open(path, io)
+    if input.error != null {
+        return ReplayError.Io{ cause: input.error }
+    }
+    let length: fs::Stat!std::IoError = input.stat(io)
+    if length.error != null {
+        return ReplayError.Io{ cause: length.error }
+    }
+    var bytes = List<u8>.filled(usize(length.size), 0)
+    let read: !std::IoError = input.read_exact_at(0, mut bytes[0..<bytes.len()], io)
+    if read.error != null {
+        return ReplayError.Io{ cause: read.error }
+    }
+    if bytes.len() < 8 || bytes[0..<4] != [67, 71, 73, 51] {
+        return ReplayError.InvalidFixture
+    }
+    return bytes
+}
+
+fn write_file(path: String, bytes: []u8, io: std::Io) !ReplayError {
+    let opened: fs::FileWriter!std::IoError = fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    if opened.error != null {
+        return ReplayError.Io{ cause: opened.error }
+    }
+    var output: fs::FileWriter = own opened
+    let wrote: !std::IoError = output->write(bytes, io)
+    if wrote.error != null {
+        return ReplayError.Io{ cause: wrote.error }
+    }
+}
+
+fn say(text: String, io: std::Io) !ReplayError {
+    let printed: !std::IoError = stdout::print(text, io)
+    if printed.error != null {
+        return ReplayError.Io{ cause: printed.error }
+    }
+}
+
+/// One frame's join key and graph rows.
+struct FrameSpan {
+    lane: u32,
+    ordinal: u32,
+    start: usize,
+    end: usize,
+}
+
+fn frames(bytes: []u8) List<FrameSpan>!ReplayError {
+    var out = List<FrameSpan>.new()
+    var r = Reader{ at: 4 }
+    for {
+        if bytes.len() - r.at < 4 {
+            return ReplayError.InvalidFixture
+        }
+        let count = usize(r->word(bytes))
+        if count == 0 {
+            if r.at != bytes.len() {
+                return ReplayError.InvalidFixture
+            }
+            return out
+        }
+        if count < 16 || count > bytes.len() - r.at {
+            return ReplayError.InvalidFixture
+        }
+        let next: usize = r.at + count
+        let lane: u32 = r->word(bytes)
+        let ordinal: u32 = r->word(bytes)
+        let kind: u32 = r->word(bytes)
+        let size = usize(r->word(bytes))
+        if size > next - r.at || kind > 2 {
+            return ReplayError.InvalidFixture
+        }
+        // Only a pre-opt frame (kind 0) has a verified graph.
+        if kind == 0 {
+            out->push(FrameSpan{ lane: lane, ordinal: ordinal, start: r.at, end: r.at + size })
+        }
+        r.at = next
+    }
+}
+
+/// Print each frame's verdict: accepted, or the first fault as the existing
+/// verifier words it after the body's name.
+pub fn print_verdicts(path: String, io: std::Io) !ReplayError {
+    let bytes: List<u8> = try read_file(path, io)
+    var f = Fixture{ .. }
+    var accepted: u32 = 0
+    var refused: u32 = 0
+    for frame in try frames(bytes[0..<bytes.len()]) {
+        f->read(bytes[frame.start..<frame.end])
+        let verified: !Fault = f.g.verify(
+            f.payloads,
+            f.sig,
+            f.results[0..<f.results.len()],
+            f.inputs,
+            f.layouts,
+            mut f.ix,
+        )
+        var line: String = "${frame.lane} ${frame.ordinal}: "
+        if verified.error == null {
+            accepted += 1
+            line->append("accepted")
+        } else {
+            refused += 1
+            line->append(verified.error.describe(f.g, f.payloads, f.inputs.rules))
+        }
+        line->append("\n")
+        try say(line, io)
+    }
+    let summary: String = "${accepted} accepted, ${refused} refused\n"
+    try say(summary, io)
+}
+
+/// Write `frame`'s header and the graph rows of `f`, without index rows.
+fn (f: Fixture).frame_bytes(lane: u32, ordinal: u32) List<u8> {
+    var w = Writer{ .. }
+    w.bytes->append([67, 71, 73, 51])
+    w->word(0)
+    w->word(lane)
+    w->word(ordinal)
+    w->word(0)
+    w->word(0)
+    w->graph(f.g, f.payloads, f)
+    w->patch(20, w.bytes.len() - 24)
+    w->patch(4, w.bytes.len() - 8)
+    w->word(0)
+    return w.bytes
+}
+
+/// A rule a control breaks. Each control is the first recorded frame (with
+/// no array receipt, whose layouts only the recording answers) that has
+/// the operation the rule is about.
+enum Control implements std::Equality {
+    EntryOrdinal,
+    ClosureOrdinal,
+    CallbackOrdinal,
+    ImportAddress,
+    CallCallee,
+    CallArity,
+    CallResult,
+    RuntimeArity,
+    ForeignArity,
+    IndirectResult,
+    CallLaneIndex,
+    TraceLine,
+    DivisionUnchecked,
+    GuardWithoutCheck,
+    GuardPredicate,
+    GuardOperands,
+    OverflowUnchecked,
+    ConversionUnchecked,
+    ItemStride,
+    ItemTwice,
+    ItemGuard,
+    ItemLoadWide,
+    CopyPastSlot,
+    InlineMessageSite,
+}
+
+const CONTROLS: [24]Control = [
+    Control.EntryOrdinal,
+    Control.ClosureOrdinal,
+    Control.CallbackOrdinal,
+    Control.ImportAddress,
+    Control.CallCallee,
+    Control.CallArity,
+    Control.CallResult,
+    Control.RuntimeArity,
+    Control.ForeignArity,
+    Control.IndirectResult,
+    Control.CallLaneIndex,
+    Control.TraceLine,
+    Control.DivisionUnchecked,
+    Control.GuardWithoutCheck,
+    Control.GuardPredicate,
+    Control.GuardOperands,
+    Control.OverflowUnchecked,
+    Control.ConversionUnchecked,
+    Control.ItemStride,
+    Control.ItemTwice,
+    Control.ItemGuard,
+    Control.ItemLoadWide,
+    Control.CopyPastSlot,
+    Control.InlineMessageSite,
+]
+
+fn (c: Control).name() String {
+    match c {
+        Control.EntryOrdinal => return "entry-ordinal"
+        Control.ClosureOrdinal => return "closure-ordinal"
+        Control.CallbackOrdinal => return "callback-ordinal"
+        Control.ImportAddress => return "import-address"
+        Control.CallCallee => return "call-callee"
+        Control.CallArity => return "call-arity"
+        Control.CallResult => return "call-result"
+        Control.RuntimeArity => return "runtime-arity"
+        Control.ForeignArity => return "foreign-arity"
+        Control.IndirectResult => return "indirect-result"
+        Control.CallLaneIndex => return "call-lane-index"
+        Control.TraceLine => return "trace-line"
+        Control.DivisionUnchecked => return "division-unchecked"
+        Control.GuardWithoutCheck => return "guard-without-check"
+        Control.GuardPredicate => return "guard-predicate"
+        Control.GuardOperands => return "guard-operands"
+        Control.OverflowUnchecked => return "overflow-unchecked"
+        Control.ConversionUnchecked => return "conversion-unchecked"
+        Control.ItemStride => return "item-stride"
+        Control.ItemTwice => return "item-twice"
+        Control.ItemGuard => return "item-guard"
+        Control.ItemLoadWide => return "item-load-wide"
+        Control.CopyPastSlot => return "copy-past-slot"
+        Control.InlineMessageSite => return "inline-message-site"
+    }
+}
+
+fn (lane: Lane).other_lane() Lane {
+    if lane == Lane.F64 {
+        return Lane.F32
+    }
+    return Lane.F64
+}
+
+fn (f: Fixture).has_array_receipt() bool {
+    for item in f.g.item_rows() {
+        match item.backing {
+            Backing.Array => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// A block whose terminator is not a check, for a guard that names none.
+fn (f: Fixture).plain_block() ?BlockId {
+    for i, b in f.g.block_rows() {
+        let term: ?Term = b.term
+        match term {
+            Term.Check => {}
+            null => {}
+            _ => return BlockId{ index: u32(i) }
+        }
+    }
+    return null
+}
+
+/// A check block whose predicate is not a `Fits` and whose success edge
+/// dominates `user`, so that only the predicate is wrong.
+fn (f: Fixture).other_check(user: ?Def) ?BlockId {
+    if user == null {
+        return null
+    }
+    for i, b in f.g.block_rows() {
+        let term: ?Term = b.term
+        match term {
+            Term.Check => {
+                let pred: Predicate = f.payloads.check(term.pred)
+                match pred {
+                    Predicate.Fits => {}
+                    _ => {
+                        if f.ix.dominates(term.success, user.block) {
+                            return BlockId{ index: u32(i) }
+                        }
+                    }
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return null
+}
+
+/// Drop a call's last argument.
+fn (f: mut Fixture)->shorten(id: CallId) bool {
+    let call: CallRow = f.payloads.call(id)
+    if call.args.count == 0 {
+        return false
+    }
+    f.payloads.calls[usize(id.index)].args.count -= 1
+    return true
+}
+
+/// Apply `c` to the first instruction or receipt it fits; false if none.
+fn (f: mut Fixture)->mutate(c: Control) bool {
+    let live: usize = f.g.live_insts
+    if c == Control.ItemStride || c == Control.ItemTwice || c == Control.ItemGuard {
+        if f.g.items.len() == 0 {
+            return false
+        }
+        match c {
+            Control.ItemStride => f.g.items[0].stride += 8
+            Control.ItemTwice => {
+                let first: ItemBounds = f.g.items[0]
+                f.g.items->push(first)
+            }
+            _ => {
+                let plain: ?BlockId = f.plain_block()
+                if plain == null {
+                    return false
+                }
+                f.g.items[0].guard = plain
+            }
+        }
+        return true
+    }
+    if c == Control.InlineMessageSite {
+        for b in f.g.block_rows() {
+            let term: ?Term = b.term
+            match term {
+                Term.Panic => {
+                    let row: PanicRow = f.payloads.panic_payload(term.payload)
+                    match row.reason {
+                        PanicReason.InlineMessage => {
+                            f.payloads.sites[usize(row.site.index)].inherited = true
+                            return true
+                        }
+                        _ => {}
+                    }
+                }
+                null, _ => {}
+            }
+        }
+        return false
+    }
+    for n in 0..<live {
+        let row: Inst = f.g.insts[n]
+        let op: Op = row.op
+        match c {
+            Control.EntryOrdinal => {
+                match op {
+                    Op.EntryAddr => {
+                        f.g.insts[n].op = Op.EntryAddr{ ordinal: f.inputs.entry_count }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.ClosureOrdinal => {
+                match op {
+                    Op.ClosureAddr => {
+                        f.g.insts[n].op = Op.ClosureAddr{ ordinal: f.inputs.closures }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.CallbackOrdinal => {
+                match op {
+                    Op.SymAddr => {
+                        f.g.insts[n].op = Op.SymAddr{ ordinal: f.inputs.callbacks }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.ImportAddress => {
+                match op {
+                    Op.ImportAddr => {
+                        f.g.insts[n].op = Op.ImportAddr{ ordinal: f.inputs.import_count }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.CallCallee => {
+                match op {
+                    Op.Call => {
+                        f.payloads.calls[usize(op.call.index)].callee = f.inputs.entry_count
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.CallArity => {
+                match op {
+                    Op.Call => {
+                        if f->shorten(op.call) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.CallResult => {
+                match op {
+                    Op.Call => {
+                        if row.result != null {
+                            let lane: Lane = f.g.lane(row.result)
+                            f.g.lanes[usize(row.result.index)] = lane.other_lane()
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.RuntimeArity => {
+                match op {
+                    Op.RuntimeCall => {
+                        if f->shorten(op.call) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.ForeignArity => {
+                match op {
+                    Op.ForeignCall => {
+                        if f->shorten(op.call) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.IndirectResult => {
+                match op {
+                    Op.CallIndirect => {
+                        if row.result != null {
+                            let lane: Lane = f.g.lane(row.result)
+                            f.g.lanes[usize(row.result.index)] = lane.other_lane()
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.CallLaneIndex => {
+                match op {
+                    Op.CallLane => {
+                        f.g.insts[n].op = Op.CallLane{ call: op.call, lane: 200 }
+                        return true
+                    }
+                    _ => {}
+                }
+            }
+            Control.TraceLine => {
+                if f.inputs.rules.trace_lines && f.g.trace_named() {
+                    match op {
+                        Op.Call => {
+                            let site: ?SiteId = f.payloads.call(op.call).site
+                            if site != null {
+                                f.payloads.sites[usize(site.index)].line = 0
+                                return true
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Control.DivisionUnchecked, Control.OverflowUnchecked => {
+                match op {
+                    Op.Arithmetic => {
+                        if op.kind == Arithmetic.Div || op.kind == Arithmetic.Rem {
+                            if c == Control.DivisionUnchecked && op.checked_at != null {
+                                f.g.insts[n].op = Op.Arithmetic{
+                                    kind: op.kind,
+                                    pair: op.pair,
+                                    checked_at: null,
+                                    overflow_at: op.overflow_at,
+                                }
+                                return true
+                            }
+                            if c == Control.OverflowUnchecked && op.overflow_at != null {
+                                f.g.insts[n].op = Op.Arithmetic{
+                                    kind: op.kind,
+                                    pair: op.pair,
+                                    checked_at: op.checked_at,
+                                    overflow_at: null,
+                                }
+                                return true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.GuardWithoutCheck, Control.GuardPredicate, Control.GuardOperands => {
+                match op {
+                    Op.Arithmetic => {
+                        let fits: bool = (
+                            op.kind == Arithmetic.Add
+                            || op.kind == Arithmetic.Sub
+                            || op.kind == Arithmetic.Mul
+                        )
+                        if fits && op.checked_at != null {
+                            var at: ?BlockId = op.checked_at
+                            var pair: [2]ValueId = op.pair
+                            match c {
+                                Control.GuardWithoutCheck => at = f.plain_block()
+                                Control.GuardPredicate => {
+                                    if row.result != null {
+                                        at = f.other_check(f.ix.definition(row.result))
+                                    } else {
+                                        at = null
+                                    }
+                                }
+                                _ => pair = [op.pair[1], op.pair[0]]
+                            }
+                            if at != null && (c != Control.GuardOperands || pair[0] != pair[1]) {
+                                f.g.insts[n].op = Op.Arithmetic{
+                                    kind: op.kind,
+                                    pair: pair,
+                                    checked_at: at,
+                                    overflow_at: op.overflow_at,
+                                }
+                                return true
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.ConversionUnchecked => {
+                match op {
+                    Op.NumericConvert => {
+                        if op.checked_at != null {
+                            f.g.insts[n].op = Op.NumericConvert{ value: op.value, checked_at: null }
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.ItemLoadWide => {
+                match op {
+                    Op.Load => {
+                        var narrow = false
+                        for item in f.g.item_rows() {
+                            narrow = narrow || (item.pointer == op.pointer && item.stride < 8)
+                        }
+                        if row.result != null && narrow {
+                            f.g.lanes[usize(row.result.index)] = WORD
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Control.CopyPastSlot => {
+                match op {
+                    Op.MemCopy => {
+                        let dest: ?Op = f.g.op_of(f.ix, op.dest)
+                        match dest {
+                            Op.SlotAddr => {
+                                let size: u32 = f.g.slots[usize(dest.slot.index)].size
+                                f.g.insts[n].op = Op.MemCopy{
+                                    dest: op.dest,
+                                    source: op.source,
+                                    bytes: size + 1,
+                                    snapshot: op.snapshot,
+                                }
+                                return true
+                            }
+                            null, _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Write one control fixture per rule into `dir`, named by the rule, from
+/// the first fitting frame of each fixture in `sources`, in order. Prints
+/// each control written and each rule no frame fits.
+pub fn write_controls(sources: []String, dir: String, io: std::Io) !ReplayError {
+    var f = Fixture{ .. }
+    for c in CONTROLS {
+        var done = false
+        for source in sources {
+            if done {
+                break
+            }
+            let bytes: List<u8> = try read_file(source, io)
+            for frame in try frames(bytes[0..<bytes.len()]) {
+                f->read(bytes[frame.start..<frame.end])
+                if f.has_array_receipt() {
+                    continue
+                }
+                // Index the recorded graph, for rules that read definitions.
+                let ok: !Fault = f.g.verify(
+                    f.payloads,
+                    f.sig,
+                    f.results[0..<f.results.len()],
+                    f.inputs,
+                    f.layouts,
+                    mut f.ix,
+                )
+                if ok.error != null {
+                    return ReplayError.Graph{
+                        lane: frame.lane,
+                        ordinal: frame.ordinal,
+                        cause: ok.error,
+                    }
+                }
+                if !f->mutate(c) {
+                    continue
+                }
+                let out: List<u8> = f.frame_bytes(frame.lane, frame.ordinal)
+                let name: String = c.name()
+                let path: String = "${dir}/${name}.cgi"
+                try write_file(path, out[0..<out.len()], io)
+                let note: String = "${name}: ${source} frame ${frame.lane} ${frame.ordinal}\n"
+                try say(note, io)
+                done = true
+                break
+            }
+        }
+        if !done {
+            let name: String = c.name()
+            let note: String = "${name}: no frame has the operation\n"
+            try say(note, io)
+        }
+    }
+}

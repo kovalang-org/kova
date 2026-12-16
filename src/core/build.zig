@@ -657,7 +657,7 @@ const Compile = struct {
         }
 
         inline fn preOpt(k: Checker, ix: *const @import("index.zig").Index) void {
-            if (Receipt.lane) |l| l.preOpt(k.name, ix, k.c.p.module.typeDecls());
+            if (Receipt.lane) |l| l.preOpt(k.name, ix, k.c.p.module.typeDecls(), k.c.bindings);
         }
 
         pub inline fn skips(k: Checker, config: OptPolicy.Config, g: *const G.Graph) void {
@@ -698,6 +698,7 @@ const Compile = struct {
             const b = k.c.bindings;
             v.after_pass = pass;
             defer v.after_pass = null;
+            if (Receipt.lane) |l| l.verifying(shapes, pass != null);
             return v.indexed(k.name, g, shapes, b.import_shapes, b.callbacks.len, b.outlines.len, b.closures.len, b.witnesses.len) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidBounds => v.fail("item access outside its bounds witness"),

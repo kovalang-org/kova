@@ -13,6 +13,7 @@ const Name = Image.Name;
 const Hash = std.crypto.hash.Blake3;
 const Digest = [16]u8;
 const Body = struct { key: []const u8, variant: []const u8 };
+const Inputs = @import("verifier_inputs.zig");
 
 pub const env_name = "KOVA_INTERNAL_CORE_GRAPHS";
 pub const rows_env_name = "KOVA_INTERNAL_CORE_GRAPH_ROWS";
@@ -71,6 +72,9 @@ pub const Lane = struct {
     variants: std.AutoHashMapUnmanaged(*const anyopaque, usize) = .empty,
     caller: ?Name = null,
     rows: usize = 0,
+    /// The entry shapes and pass of the latest verification, which the next
+    /// pre-opt frame records as its verifier's inputs.
+    verified: struct { shapes: []const G.Shape = &.{}, pass: bool = false } = .{},
 
     pub fn start(l: *Lane, d: *Dump, a: A) void {
         l.* = .{ .d = d, .a = a, .number = d.images };
@@ -131,15 +135,19 @@ pub const Lane = struct {
         l.digestEvent("witness-slots", .{name}, slots, .{});
     }
 
-    pub fn preOpt(l: *Lane, name: Name, ix: *const Ix.Index, types: C.Decls) void {
-        l.observeWith(name, "pre-opt", "verified", ix.g, ix, types);
+    pub fn verifying(l: *Lane, shapes: []const G.Shape, pass: bool) void {
+        l.verified = .{ .shapes = shapes, .pass = pass };
+    }
+
+    pub fn preOpt(l: *Lane, name: Name, ix: *const Ix.Index, types: C.Decls, set: *const Inputs.Bindings) void {
+        l.observeWith(name, "pre-opt", "verified", ix.g, .{ .ix = ix, .shapes = l.verified.shapes, .pass = l.verified.pass, .bindings = set }, types);
     }
 
     pub fn observe(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, types: C.Decls) void {
         l.observeWith(name, stage, status, g, null, types);
     }
 
-    fn observeWith(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, ix: ?*const Ix.Index, types: C.Decls) void {
+    fn observeWith(l: *Lane, name: Name, stage: []const u8, status: []const u8, g: *const G.Graph, verified: ?Inputs.Of, types: C.Decls) void {
         if (l.d.failed) return;
         const ordinal = l.rows;
         const reads = C.Reads.current;
@@ -153,7 +161,7 @@ pub const Lane = struct {
         // part: the graph is the body's previous frame's, and only the
         // receipt row says which pass kept it.
         const kept = std.mem.eql(u8, status, "unchanged") or std.mem.eql(u8, status, "skipped");
-        if (l.d.raw) |raw| raw.graph(l.number, ordinal, if (kept) null else g, ix) catch {
+        if (l.d.raw) |raw| raw.graph(l.number, ordinal, if (kept) null else g, verified) catch {
             raw.failed = true;
         };
     }
@@ -389,11 +397,12 @@ pub const RawRows = struct {
     tape: RowTape,
     failed: bool = false,
 
-    pub const magic = "CGI2";
+    pub const magic = "CGI3";
     /// The lane header's frame, which has no tape ordinal.
     pub const lane_ordinal = std.math.maxInt(u32);
     pub const Kind = enum(u32) {
-        /// A `pre-opt` graph and its verified index.
+        /// A `pre-opt` graph with its verifier's inputs, and its verified
+        /// index.
         verified,
         /// A graph at a later stage, without an index; an empty part if
         /// the stage is `unchanged` or `skipped`.
@@ -414,9 +423,9 @@ pub const RawRows = struct {
         try r.w.flush();
     }
 
-    fn graph(r: *RawRows, lane_number: usize, ordinal: usize, graph_rows: ?*const G.Graph, ix: ?*const Ix.Index) !void {
+    fn graph(r: *RawRows, lane_number: usize, ordinal: usize, graph_rows: ?*const G.Graph, verified: ?Inputs.Of) !void {
         if (r.failed) return;
-        const t = try r.begin(lane_number, ordinal, if (ix != null) .verified else .graph);
+        const t = try r.begin(lane_number, ordinal, if (verified != null) .verified else .graph);
         const g = graph_rows orelse return r.end();
         try t.len(g.shape.inputs());
         try t.flat(.{ g.shape.result, g.shape.results, g.shape, g.sanitize, g.trace, g.checks, g.compact_copies, g.snapshot_copies });
@@ -426,8 +435,9 @@ pub const RawRows = struct {
             if (g.projections.get(@fromBackingInt(@intCast(i)))) |x| try t.flat(.{ @as(u32, @intCast(i)), x });
         };
         try t.flat(g.access_lines.items);
+        if (verified) |v| try Inputs.write(t, v);
         t.patch(16, t.bytes.items.len - 20);
-        if (ix) |x| try t.flat(.{ x.defs, x.pred_start, x.pred_list, x.rpo, x.rank, x.idom, x.dom });
+        if (verified) |v| try t.flat(.{ v.ix.defs, v.ix.pred_start, v.ix.pred_list, v.ix.rpo, v.ix.rank, v.ix.idom, v.ix.dom });
         try r.end();
     }
 

@@ -18,17 +18,19 @@ The ordered tape records roots and call edges, image entries, constants and reci
 
 ## Replaying graph and index rows
 
-Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI2` fixture holds the receipt's neutral rows: what each digest in the TSV stands for, in a form another implementation can write byte for byte. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
+Set `KOVA_INTERNAL_CORE_GRAPH_ROWS` alongside `KOVA_INTERNAL_CORE_GRAPHS` to a second new file. The optional `CGI3` fixture holds the receipt's neutral rows: what each digest in the TSV stands for, in a form another implementation can write byte for byte. It does not request a second verifier run. Use a cold build; the recorder never fills a cache or pack omission.
 
-After the four bytes `CGI2` come frames, then a zero word. Each frame is little-endian `u32` words: the size of the rest of the frame, the lane, the receipt ordinal, the kind, the size of the part, then the part and, for kind 0 only, the index rows. The lane and ordinal join the frame to its TSV row; the lane header's frame has ordinal `0xffffffff`. Frames follow the TSV's row order.
+After the four bytes `CGI3` come frames, then a zero word. Each frame is little-endian `u32` words: the size of the rest of the frame, the lane, the receipt ordinal, the kind, the size of the part, then the part and, for kind 0 only, the index rows. The lane and ordinal join the frame to its TSV row; the lane header's frame has ordinal `0xffffffff`. Frames follow the TSV's row order.
 
 | Kind | TSV row | Part |
 |---|---|---|
-| 0 | `graph` at stage `pre-opt` | the graph rows, then the index rows: the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows |
+| 0 | `graph` at stage `pre-opt` | the graph rows and the verifier's inputs, then the index rows: the actual Zig definition/predecessor/RPO/rank/immediate-dominator/interval rows |
 | 1 | `graph` at any later stage | the graph rows; empty for an `unchanged` or `skipped` stage, whose graph is the same body's previous frame's |
 | 2 | the lane header, and every tape row whose last field is a digest | that digest's value |
 
-Graph rows are the typed graph rows and payloads, source/effect sites and the prototype fields. Values use the same flat form: fields in declaration order, integers as one word (two for wider ones, low first), enums and union tags by ordinal, optionals and booleans as a word, slices counted, a link name as its scope and spelling. Type and file references are the slots and file rows of the checked image the build read, as in the graph rows. The kind-2 rows are, with their values:
+Graph rows are the typed graph rows and payloads, source/effect sites and the prototype fields. Values use the same flat form: fields in declaration order, integers as one word (two for wider ones, low first), enums and union tags by ordinal, optionals and booleans as a word, slices counted, a link name as its scope and spelling. Type and file references are the slots and file rows of the checked image the build read, as in the graph rows. The verifier's inputs end a kind-0 part: whether this compiler applies the trace-line rule (development and `-Dverify-lowered` builds) and whether it verified the graph as a pass's output (transport); Plan's entry, import, callback, outline, closure and witness counts; the prototypes of the entries, imports and runtime functions the graph calls, each once, in first-call order; and the checked layout answers its array receipts read: each member step from a slot's stored type, and the array the last type holds. With them a frame is verified without the plan or the checked types.
+
+The kind-2 rows are, with their values:
 
 | Row | Value |
 |---|---|
@@ -57,4 +59,14 @@ zig-out/bin/kova build --release --out-dir="$out/replay" compiler/pilots/core_gr
 python3 -B tools/core_graphs.py --rows-for "$out/zig.tsv" "$out/zig.cgi" "$out/kova.cgi"
 ```
 
-The replay reads one body at a time, decodes into the reusable Kova owner, verifies local shape and SSA uses, and writes fresh graph and index rows. The prototype encodings are length-delimited opaque inputs in this replay: ABI interpretation, semantic verification and executable emission are outside it. The replay passes frames of kinds 1 and 2 through unchanged. The comparator requires a frame for every graph row and lane header and names the body and stage, column family (graph, index or value), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.
+The replay reads one body at a time, decodes into the reusable Kova owner, verifies it with the recorded inputs as the existing verifier does, and writes fresh graph and index rows. It stops at the first refused graph. The prototype encodings are written back as recorded. The replay passes frames of kinds 1 and 2 through unchanged. The comparator requires a frame for every graph row and lane header and names the body and stage, column family (graph, index or value), and byte of the first difference. This developer fixture is not a supported or untrusted-input format.
+
+### Verdicts and malformed controls
+
+`core_graph_rows verdicts FIXTURE` prints each kind-0 frame's verdict: `accepted`, or the first fault in the existing verifier's words (reason, pass, then the item receipt or the block and operation, with its source site). `core_graph_rows controls DIR FIXTURE...` writes one fixture per verifier rule into `DIR`: the first frame, in the order given, that has the operation the rule is about, with that rule broken. It skips frames with an array receipt, since only the recording answers their layouts. `kova --internal-verify-graph-rows FIXTURE` decodes each kind-0 frame into the existing compiler's graph and verifies it with the frame's inputs; a refusal stops it with the verifier's report, as a build would, and it skips frames with an array receipt. `tools/selfhost/graph_controls.py` runs both verifiers on each control and compares the verdicts:
+
+```sh
+mkdir "$out/controls"
+"$out/replay/core_graph_rows" controls "$out/controls" "$out/zig.cgi"
+python3 -B tools/selfhost/graph_controls.py zig-out/bin/kova "$out/replay/core_graph_rows" "$out"/controls/*.cgi
+```

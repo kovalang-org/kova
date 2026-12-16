@@ -1,18 +1,51 @@
-//! Graph-local checks: row/handle bounds, SSA availability, lane rules and
-//! terminator contracts. The semantic verifier handles ABI/binding agreement,
-//! descriptor/effect checks and guard proofs.
+//! Verification of a frozen graph: row/handle bounds, SSA availability, lane
+//! rules and terminator contracts; item receipts, guard proofs, access
+//! extents and trace sites; and, given Plan's bindings, call shapes and
+//! binding ordinals. Every rule runs at its position in one ordered walk, so
+//! the first fault is the existing verifier's: index rows, then item
+//! receipts in order, then each block's instructions and terminator.
 
-/// On success `ix` indexes this version of `g`. Do not use it after a failure
-/// or after changing graph rows. Checked/ABI callers supply the entry shape.
-/// The combined verifier must interleave semantic rules in Zig order: descriptor
-/// receipts after indexing, then named-site, binding/ABI, access and guard
-/// checks at their points in the row walk. A whole local walk followed by a
-/// whole semantic walk would report the wrong first fault.
+import std
+import kova_selfhost::abi
+
+/// Verify `g` with Plan's bindings, the call-site prototypes, the rules of
+/// this compiler and the checked layouts of typed slots. On success `ix`
+/// indexes this version of `g`. Do not use it after a failure or after
+/// changing graph rows.
+pub fn (g: Graph).verify(
+    p: Payloads,
+    sig: Signature,
+    results: []Lane,
+    inputs: VerifyInputs,
+    layouts: Layouts,
+    ix: mut Index,
+) !Fault {
+    try g.walk(p, sig, results, inputs, layouts, true, mut ix)
+}
+
+/// `verify` for a producer without Plan's bindings: a call, a runtime call,
+/// a binding address and an array receipt's layout are checked only for
+/// their local shape. Every other rule applies.
 pub fn (g: Graph).verify_local(p: Payloads, sig: Signature, results: []Lane, ix: mut Index) !Fault {
+    let inputs = VerifyInputs{ .. }
+    try g.walk(p, sig, results, inputs, NoLayouts{}, false, mut ix)
+}
+
+fn (g: Graph).walk(
+    p: Payloads,
+    sig: Signature,
+    results: []Lane,
+    inputs: VerifyInputs,
+    layouts: Layouts,
+    bound: bool,
+    ix: mut Index,
+) !Fault {
     let bad: ?Fault = ix->build(g, p, sig.inputs)
     if bad != null {
         return bad
     }
+    try ix->check_items(g, p, inputs, layouts, bound)
+    let named: bool = inputs.rules.trace_lines && g.trace_named()
     for i, b in g.block_rows() {
         let id = BlockId{ index: u32(i) }
         let term: ?Term = b.term
@@ -25,10 +58,24 @@ pub fn (g: Graph).verify_local(p: Payloads, sig: Signature, results: []Lane, ix:
         }
         for n in usize(b.insts.start)..<b.insts.end() {
             at.order = u32(n - usize(b.insts.start)) + 1
-            try g.verify_inst(p, ix, at, g.insts[n])
+            try g.verify_inst(p, ix, at, g.insts[n], inputs, named, bound)
         }
         at.order = b.insts.count + 1
         try g.verify_term(p, ix, at, term, sig, results)
+    }
+}
+
+fn (g: Graph).traced() bool {
+    match g.trace {
+        Trace.None => return false
+        _ => return true
+    }
+}
+
+fn (g: Graph).trace_named() bool {
+    match g.trace {
+        Trace.Linked => return g.trace.name != null
+        _ => return false
     }
 }
 
@@ -59,6 +106,24 @@ fn (g: Graph).pair_lane(ix: Index, at: Fault, pair: [2]ValueId) Lane!Fault {
     return first
 }
 
+/// The operation defining `value`, if an instruction defines it.
+fn (g: Graph).op_of(ix: Index, value: ValueId) ?Op {
+    let id: ?InstId = ix.defining_inst(g, value)
+    if id == null {
+        return null
+    }
+    return g.inst(id).op
+}
+
+/// The literal bits of an `Iconst` value.
+fn (g: Graph).const_of(ix: Index, value: ValueId) ?u64 {
+    let op: ?Op = g.op_of(ix, value)
+    match op {
+        Op.Iconst => return op.bits
+        null, _ => return null
+    }
+}
+
 fn (lane: Lane).is_float() bool {
     return lane == Lane.F32 || lane == Lane.F64
 }
@@ -70,14 +135,40 @@ fn (lane: Lane).int_or_bool() bool {
     }
 }
 
-fn (lane: Lane).fits_store() bool {
+fn (lane: Lane).bytes() u32 {
     match lane {
-        Lane.Int => return lane.bits / 8 <= 8
-        _ => return true
+        Lane.Bool => return 1
+        Lane.Int => return u32(lane.bits) / 8
+        Lane.F32 => return 4
+        Lane.Ptr, Lane.F64 => return 8
     }
 }
 
-fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
+/// C's default argument promotions, for a variadic call's extra lanes.
+fn (lane: Lane).promoted() Lane {
+    let int = Lane.Int{ bits: 32, signed: true }
+    match lane {
+        Lane.Bool => return int
+        Lane.Int => {
+            if lane.bits < 32 {
+                return int
+            }
+            return lane
+        }
+        Lane.F32 => return Lane.F64
+        Lane.Ptr, Lane.F64 => return lane
+    }
+}
+
+fn (g: Graph).verify_inst(
+    p: Payloads,
+    ix: Index,
+    at: Fault,
+    row: Inst,
+    inputs: VerifyInputs,
+    named: bool,
+    bound: bool,
+) !Fault {
     let out: ?Lane
     if row.result != null {
         out = g.lane(row.result)
@@ -96,7 +187,16 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
         }
         out = null
     }
-    // The semantic named-frame site check goes here, before opcode checks.
+    // A named frame of a development trace shows the line of the call it
+    // is in: a checked compiler stops at a call without one.
+    if named {
+        match row.op {
+            Op.Call => try p.names_line(at, row.op.call)
+            Op.CallIndirect => try p.names_line(at, row.op.call)
+            Op.ForeignCall => try p.names_line(at, row.op.call)
+            _ => {}
+        }
+    }
     match row.op {
         Op.Iconst => {
             if out == null || !out.int_or_bool() {
@@ -123,75 +223,160 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
             }
         }
         Op.Load => {
-            if out == null || try g.use_lane(ix, at, row.op.pointer) != Lane.Ptr {
+            if out == null {
                 return at
             }
+            try g.access(ix, at, row.op.pointer, out.bytes())
         }
         Op.Store => {
             let value: Lane = try g.use_lane(ix, at, row.op.value)
-            if (
-                out != null
-                || !value.fits_store()
-                || try g.use_lane(ix, at, row.op.pointer) != Lane.Ptr
-            ) {
+            if out != null || value.bytes() > 8 {
                 return at
             }
+            try g.access(ix, at, row.op.pointer, value.bytes())
         }
         Op.MemCopy => {
-            if (
-                out != null
-                || try g.use_lane(ix, at, row.op.dest) != Lane.Ptr
-                || try g.use_lane(ix, at, row.op.source) != Lane.Ptr
-            ) {
+            if out != null {
                 return at
             }
+            try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
+            try g.bulk_range(ix, at, row.op.source, row.op.bytes)
         }
         Op.MemFill => {
-            if (
-                out != null
-                || try g.use_lane(ix, at, row.op.byte) != STATUS
-                || try g.use_lane(ix, at, row.op.dest) != Lane.Ptr
-            ) {
+            if out != null || try g.use_lane(ix, at, row.op.byte) != STATUS {
                 return at
             }
+            try g.bulk_range(ix, at, row.op.dest, row.op.bytes)
         }
-        Op.SymAddr,
-        Op.ImportAddr,
-        Op.WitnessAddr,
-        Op.OutlineAddr,
-        Op.ClosureAddr,
-        Op.EntryAddr,
+        Op.SymAddr => try at.address(out, row.op.ordinal, inputs.callbacks, bound)
+        Op.ImportAddr => try at.address(out, row.op.ordinal, inputs.import_count, bound)
+        Op.WitnessAddr => try at.address(out, row.op.ordinal, inputs.witnesses, bound)
+        Op.OutlineAddr => try at.address(out, row.op.ordinal, inputs.outlines, bound)
+        Op.ClosureAddr => try at.address(out, row.op.ordinal, inputs.closures, bound)
+        Op.EntryAddr => try at.address(out, row.op.ordinal, inputs.entry_count, bound)
         Op.Pnull => {
             if out != Lane.Ptr {
                 return at
             }
         }
         Op.CallIndirect => {
-            if try g.use_lane(ix, at, row.op.code) != Lane.Ptr {
+            if usize(row.op.call.index) >= p.calls.len() {
                 return at
             }
-            try g.verify_call(p, ix, at, row.op.call)
+            let call: CallRow = p.call(row.op.call)
+            let code: Lane = try g.use_lane(ix, at, row.op.code)
+            if !bound {
+                if code != Lane.Ptr {
+                    return at
+                }
+                try g.verify_call(p, ix, at, row.op.call)
+                return
+            }
+            let proto: ?u32 = call.prototype
+            if proto == null || usize(proto) >= inputs.prototypes.len() {
+                return at
+            }
+            let shape: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
+            if code != Lane.Ptr || shape.result != out {
+                return at
+            }
+            try g.arguments(p, ix, at, inputs.shapes, shape, call.args)
         }
-        Op.Call => try g.verify_call(p, ix, at, row.op.call)
-        Op.ForeignCall => try g.verify_call(p, ix, at, row.op.call)
-        Op.RuntimeCall => try g.verify_call(p, ix, at, row.op.call)
+        Op.Call => {
+            if !bound {
+                try g.verify_call(p, ix, at, row.op.call)
+                return
+            }
+            let call: CallRow = p.call(row.op.call)
+            let shape: ?u32 = inputs.entries.get(call.callee)
+            if call.callee >= inputs.entry_count || shape == null {
+                return at
+            }
+            let entry: Shape = inputs.shapes.shape(shape)
+            let wanted: []Lane = inputs.shapes.param_lanes(entry)
+            if entry.result != out || wanted.len() != usize(call.args.count) {
+                return at
+            }
+            for k, arg in p.values(call.args) {
+                if try g.use_lane(ix, at, arg) != wanted[k] {
+                    return at
+                }
+            }
+        }
+        Op.ForeignCall => {
+            if !bound {
+                try g.verify_call(p, ix, at, row.op.call)
+                return
+            }
+            let call: CallRow = p.call(row.op.call)
+            let imported: ?u32 = inputs.imports.get(call.callee)
+            let proto: ?u32 = call.prototype
+            if (
+                call.callee >= inputs.import_count
+                || imported == null
+                || proto == null
+                || usize(proto) >= inputs.prototypes.len()
+            ) {
+                return at
+            }
+            let shape: Shape = inputs.shapes.shape(imported)
+            let site: Shape = inputs.shapes.shape(inputs.prototypes[usize(proto)])
+            if (
+                !shape.foreign
+                || !site.foreign
+                || shape.result != out
+                || !inputs.shapes.same_lanes(shape, site)
+            ) {
+                return at
+            }
+            try g.arguments(p, ix, at, inputs.shapes, shape, call.args)
+        }
+        Op.RuntimeCall => {
+            if !bound {
+                try g.verify_call(p, ix, at, row.op.call)
+                return
+            }
+            let call: CallRow = p.call(row.op.call)
+            let id: ?u32 = inputs.runtime.get(call.callee)
+            if id == null {
+                return at
+            }
+            let shape: Shape = inputs.shapes.shape(id)
+            let wanted: []Lane = inputs.shapes.param_lanes(shape)
+            if wanted.len() != usize(call.args.count) || shape.result != out {
+                return at
+            }
+            for k, arg in p.values(call.args) {
+                if try g.use_lane(ix, at, arg) != wanted[k] {
+                    return at
+                }
+            }
+        }
         Op.CallLane => {
             try g.use_lane(ix, at, row.op.call)
-            let def: ?InstId = ix.defining_inst(g, row.op.call)
             let no_call = Fault{
                 kind: FaultKind.CallLaneWithoutCall,
                 block: at.block,
                 order: at.order,
             }
-            if def == null {
-                return no_call
-            }
-            match g.inst(def).op {
-                Op.Call => {}
-                _ => return no_call
+            let def: ?Op = g.op_of(ix, row.op.call)
+            let callee: u32
+            match def {
+                Op.Call => callee = p.call(def.call).callee
+                null, _ => return no_call
             }
             if row.op.lane == 0 {
                 return at
+            }
+            if bound {
+                let shape: ?u32 = inputs.entries.get(callee)
+                if shape == null {
+                    return at
+                }
+                let lanes: []Lane = inputs.shapes.result_lanes(inputs.shapes.shape(shape))
+                if usize(row.op.lane) > lanes.len() || lanes[usize(row.op.lane) - 1] != out {
+                    return at
+                }
             }
         }
         Op.Select => {
@@ -261,10 +446,9 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
         }
         Op.NumericConvert => {
             let from: Lane = try g.use_lane(ix, at, row.op.value)
-            if out == null || !g.block_ref(row.op.checked_at) {
+            if out == null {
                 return at
             }
-            // Lane legality comes before semantic guard policy and proof.
             match out {
                 Lane.Int => {
                     if !from.is_float() && !from.int_or_bool() {
@@ -283,6 +467,27 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
                     }
                 }
                 _ => return at
+            }
+            // Unchecked only where it can't fail, or with checks off.
+            let needed: bool = out.needs_conversion_check(from)
+            let checked_at: ?BlockId = row.op.checked_at
+            if checked_at == null {
+                if g.checked && needed {
+                    return at
+                }
+                return
+            }
+            if !needed {
+                return at
+            }
+            let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.Conversion)
+            match proof {
+                Predicate.Conversion => {
+                    if proof.value != row.op.value || proof.to != out {
+                        return at
+                    }
+                }
+                _ => panic("a guard of the wrong predicate")
             }
         }
         Op.Bitcast => {
@@ -312,24 +517,16 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
             }
         }
         Op.Arithmetic => {
-            let ty: Lane = try g.pair_lane(ix, at, row.op.pair)
-            if out != ty || !g.block_ref(row.op.checked_at) || !g.block_ref(row.op.overflow_at) {
-                return at
-            }
-            match ty {
-                // Integer guard policy and proofs follow this lane check.
-                Lane.Int => {}
-                Lane.F32, Lane.F64 => {
-                    if row.op.checked_at != null || row.op.overflow_at != null {
-                        return at
-                    }
-                    match row.op.kind {
-                        Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul, Arithmetic.Div => {}
-                        _ => return at
-                    }
-                }
-                _ => return at
-            }
+            try g.verify_arithmetic(
+                p,
+                ix,
+                at,
+                out,
+                row.op.kind,
+                row.op.pair,
+                row.op.checked_at,
+                row.op.overflow_at,
+            )
         }
         Op.Compare => {
             if out != Lane.Bool {
@@ -343,8 +540,331 @@ fn (g: Graph).verify_inst(p: Payloads, ix: Index, at: Fault, row: Inst) !Fault {
     }
 }
 
-fn (g: Graph).block_ref(at: ?BlockId) bool {
-    return at == null || (usize(at.index) < g.blocks.len() && g.basic(at).term != null)
+/// A binding's address: a pointer, and given Plan's bindings, an ordinal
+/// within its table.
+fn (at: Fault).address(out: ?Lane, ordinal: u32, count: u32, bound: bool) !Fault {
+    if out != Lane.Ptr || (bound && ordinal >= count) {
+        return at
+    }
+}
+
+fn (g: Graph).verify_arithmetic(
+    p: Payloads,
+    ix: Index,
+    at: Fault,
+    out: ?Lane,
+    kind: Arithmetic,
+    pair: [2]ValueId,
+    checked_at: ?BlockId,
+    overflow_at: ?BlockId,
+) !Fault {
+    let ty: Lane = try g.pair_lane(ix, at, pair)
+    if out != ty {
+        return at
+    }
+    let bits: u8
+    let signed: bool
+    match ty {
+        Lane.F32, Lane.F64 => {
+            if checked_at != null || overflow_at != null {
+                return at
+            }
+            match kind {
+                Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul, Arithmetic.Div => {}
+                _ => return at
+            }
+            return
+        }
+        Lane.Int => {
+            bits = ty.bits
+            signed = ty.signed
+        }
+        _ => return at
+    }
+    var guarded = false
+    match kind {
+        Arithmetic.Div, Arithmetic.Rem, Arithmetic.Shl, Arithmetic.Shr => guarded = true
+        _ => {}
+    }
+    if guarded && checked_at == null && g.checked {
+        return at
+    }
+    if checked_at != null {
+        match kind {
+            Arithmetic.Div, Arithmetic.Rem => {
+                let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.Nonzero)
+                if proof.guarded_value() != pair[1] {
+                    return at
+                }
+            }
+            Arithmetic.Shl, Arithmetic.Shr => {
+                let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.UnsignedLimit)
+                match proof {
+                    Predicate.UnsignedLimit => {
+                        if proof.value != pair[1] || proof.bound != u64(bits) - 1 {
+                            return at
+                        }
+                    }
+                    _ => panic("a guard of the wrong predicate")
+                }
+            }
+            Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul => {
+                let proof: Predicate = try g.guard(p, ix, at, checked_at, GuardKind.Fits)
+                match proof {
+                    Predicate.Fits => {
+                        if proof.kind != kind || proof.pair != pair {
+                            return at
+                        }
+                    }
+                    _ => panic("a guard of the wrong predicate")
+                }
+            }
+            _ => return at
+        }
+    }
+    let signed_div: bool = kind == Arithmetic.Div && signed
+    if overflow_at == null {
+        if signed_div && g.checked {
+            return at
+        }
+        return
+    }
+    if !signed_div {
+        return at
+    }
+    let proof: Predicate = try g.guard(p, ix, at, overflow_at, GuardKind.Fits)
+    match proof {
+        Predicate.Fits => {
+            if proof.kind != Arithmetic.Div || proof.pair != pair || checked_at == null {
+                return at
+            }
+        }
+        _ => panic("a guard of the wrong predicate")
+    }
+    let first: ?CheckAt = g.check_at(p, checked_at)
+    if first == null || !ix.dominates(first.success, overflow_at) {
+        return at
+    }
+}
+
+enum GuardKind implements std::Equality {
+    Fits,
+    Nonzero,
+    Conversion,
+    UnsignedLimit,
+}
+
+fn (pred: Predicate).guard_kind() ?GuardKind {
+    match pred {
+        Predicate.Fits => return GuardKind.Fits
+        Predicate.Nonzero => return GuardKind.Nonzero
+        Predicate.Conversion => return GuardKind.Conversion
+        Predicate.UnsignedLimit => return GuardKind.UnsignedLimit
+        _ => return null
+    }
+}
+
+fn (pred: Predicate).guarded_value() ?ValueId {
+    match pred {
+        Predicate.Nonzero => return pred.value
+        _ => return null
+    }
+}
+
+/// A block's check terminator, as a guard or a receipt names it.
+struct CheckAt {
+    pred: Predicate,
+    success: BlockId,
+    fatal: bool,
+}
+
+fn (g: Graph).check_at(p: Payloads, at: BlockId) ?CheckAt {
+    if usize(at.index) >= g.blocks.len() {
+        return null
+    }
+    let term: ?Term = g.basic(at).term
+    match term {
+        Term.Check => {
+            if usize(term.pred.index) >= p.checks.len() {
+                return null
+            }
+            return CheckAt{ pred: p.check(term.pred), success: term.success, fatal: term.fatal }
+        }
+        null, _ => return null
+    }
+}
+
+/// The predicate of the check at `at`, which must dominate the use.
+fn (g: Graph).guard(
+    p: Payloads,
+    ix: Index,
+    at: Fault,
+    block: BlockId,
+    kind: GuardKind,
+) Predicate!Fault {
+    let c: ?CheckAt = g.check_at(p, block)
+    if c == null {
+        return Fault{ kind: FaultKind.GuardWithoutCheck, block: at.block, order: at.order }
+    }
+    let here: ?BlockId = at.block
+    if here == null || !ix.dominates(c.success, here) {
+        return at
+    }
+    if c.pred.guard_kind() != kind {
+        return Fault{ kind: FaultKind.GuardPredicate, block: at.block, order: at.order }
+    }
+    return c.pred
+}
+
+/// A pointer to `bytes` bytes: within its item when a receipt certifies it.
+fn (g: Graph).access(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
+    if try g.use_lane(ix, at, pointer) != Lane.Ptr {
+        return at
+    }
+    let size: ?u32 = ix.receipts.item_bytes(pointer)
+    if size != null && bytes > size {
+        return Fault{ kind: FaultKind.InvalidBounds, block: at.block, order: at.order }
+    }
+}
+
+/// Exact known ranges only: a checked item, or a slot at a constant offset.
+/// No provenance through calls, loads or dynamic offsets.
+fn (g: Graph).bulk_range(ix: Index, at: Fault, pointer: ValueId, bytes: u32) !Fault {
+    if try g.use_lane(ix, at, pointer) != Lane.Ptr {
+        return at
+    }
+    if bytes == 0 {
+        return
+    }
+    var current: ValueId = pointer
+    var offset: u64 = 0
+    let want = u64(bytes)
+    for ix.definition(current) != null {
+        let size: ?u32 = ix.receipts.item_bytes(current)
+        if size != null {
+            if offset > u64(size) || want > u64(size) - offset {
+                return at
+            }
+            return
+        }
+        let op: ?Op = g.op_of(ix, current)
+        match op {
+            Op.SlotAddr => {
+                if usize(op.slot.index) >= g.slots.len() {
+                    return
+                }
+                let extent = u64(g.slots[usize(op.slot.index)].size)
+                if offset > extent || want > extent - offset {
+                    return at
+                }
+                return
+            }
+            Op.PtrAdd => {
+                let step: ?u64 = g.const_of(ix, op.pair[1])
+                if step == null {
+                    return
+                }
+                offset = offset +% step
+                current = op.pair[0]
+            }
+            null, _ => return
+        }
+    }
+}
+
+/// A record result's destination, the declared lanes, then for a C
+/// prototype's `...` only promoted lanes. A record is a `Ptr` lane.
+fn (g: Graph).arguments(
+    p: Payloads,
+    ix: Index,
+    at: Fault,
+    s: Prototypes,
+    shape: Shape,
+    args: Run<ValueId>,
+) !Fault {
+    let params: []Lane = s.param_lanes(shape)
+    let records: ?Run<?abi::Value> = shape.records
+    if records != null {
+        if !shape.foreign || records.count > u32(params.len()) {
+            return at
+        }
+        for k in 0..<usize(records.count) {
+            let x: ?abi::Value = s.record_at(shape, k)
+            if (
+                x != null
+                && (params[k] != Lane.Ptr || !x.record || x.size == 0 || !power_of_two(x.alignment))
+            ) {
+                return at
+            }
+        }
+        let r: ?abi::Value = shape.record_result
+        if r != null && (shape.result != Lane.Ptr || !r.record || r.size == 0) {
+            return at
+        }
+    }
+    let all: []ValueId = p.values(args)
+    let hidden: usize = shape.hidden()
+    if all.len() < hidden {
+        return at
+    }
+    for dest in all[0..<hidden] {
+        if try g.use_lane(ix, at, dest) != Lane.Ptr {
+            return at
+        }
+    }
+    let rest: []ValueId = all[hidden..]
+    if shape.variadic {
+        if !shape.foreign || rest.len() < params.len() {
+            return at
+        }
+    } else if rest.len() != params.len() {
+        return at
+    }
+    for k, wanted in params {
+        if try g.use_lane(ix, at, rest[k]) != wanted {
+            return at
+        }
+    }
+    for arg in rest[params.len()..] {
+        let ty: Lane = try g.use_lane(ix, at, arg)
+        if ty != ty.promoted() {
+            return at
+        }
+    }
+}
+
+fn power_of_two(x: u32) bool {
+    return x != 0 && (x & (x - 1)) == 0
+}
+
+fn (s: Prototypes).same_record(x: ?abi::Value, y: ?abi::Value) bool {
+    if x == null || y == null {
+        return x == null && y == null
+    }
+    return (
+        x.size == y.size
+        && x.alignment == y.alignment
+        && x.record == y.record
+        && x.natural() == y.natural()
+        && s.leaves[usize(x.leaves.start)..<x.leaves.end()]
+            == s.leaves[usize(y.leaves.start)..<y.leaves.end()]
+    )
+}
+
+/// The import's prototype and the call's agree lane for lane and record for
+/// record.
+fn (s: Prototypes).same_lanes(x: Shape, y: Shape) bool {
+    let xs: []Lane = s.param_lanes(x)
+    let ys: []Lane = s.param_lanes(y)
+    if x.result != y.result || xs.len() != ys.len() || x.variadic != y.variadic {
+        return false
+    }
+    for k, lane in xs {
+        if lane != ys[k] || !s.same_record(s.record_at(x, k), s.record_at(y, k)) {
+            return false
+        }
+    }
+    return s.same_record(x.record_result, y.record_result)
 }
 
 fn (from: Lane).valid_bitcast(to: Lane) bool {
@@ -363,6 +883,23 @@ fn (p: Payloads).valid_site(id: SiteId) bool {
     return usize(id.index) < p.sites.len() && p.site(id).file.within(p.bytes.rows.len())
 }
 
+/// A call's return address has its own line: a site of the caller's
+/// source, not one it inherits, and not a whole file.
+fn (p: Payloads).names_line(at: Fault, id: CallId) !Fault {
+    let unnamed = Fault{ kind: FaultKind.UnnamedCallLine, block: at.block, order: at.order }
+    if usize(id.index) >= p.calls.len() {
+        return unnamed
+    }
+    let site: ?SiteId = p.call(id).site
+    if site == null || !p.valid_site(site) {
+        return unnamed
+    }
+    let row: Site = p.site(site)
+    if row.inherited || row.line == 0 {
+        return unnamed
+    }
+}
+
 fn (g: Graph).verify_call(p: Payloads, ix: Index, at: Fault, id: CallId) !Fault {
     if usize(id.index) >= p.calls.len() {
         return at
@@ -371,8 +908,6 @@ fn (g: Graph).verify_call(p: Payloads, ix: Index, at: Fault, id: CallId) !Fault 
     if !call.args.within(p.operands.rows.len()) || (call.site != null && !p.valid_site(call.site)) {
         return at
     }
-    // Where Zig checks the callee ABI before walking args, do that here,
-    // not after all the local uses have passed.
     for arg in p.values(call.args) {
         try g.use_lane(ix, at, arg)
     }
@@ -488,6 +1023,14 @@ fn (g: Graph).verify_term(
                         || !payload.reason.name.within(p.bytes.rows.len())
                         || !p.valid_site(payload.reason.caller)
                     ) {
+                        return at
+                    }
+                    // An inlined frame's message names its caller's line.
+                    if !g.traced() || p.site(payload.site).inherited {
+                        return at
+                    }
+                    let caller: Site = p.site(payload.reason.caller)
+                    if caller.inherited || caller.relayed || caller.untraced || caller.line == 0 {
                         return at
                     }
                 }
@@ -695,4 +1238,132 @@ fn (g: Graph).verify_byte_order(ix: Index, at: Fault, count: ValueId, width: u8)
     if try g.use_lane(ix, at, count) != WORD || (width != 2 && width != 4 && width != 8) {
         return at
     }
+}
+
+fn (op: Op).tag() String {
+    match op {
+        Op.Iconst => return "iconst"
+        Op.Fconst => return "fconst"
+        Op.SlotAddr => return "slot_addr"
+        Op.PtrAdd => return "ptr_add"
+        Op.Load => return "load"
+        Op.Store => return "store"
+        Op.MemCopy => return "mem_copy"
+        Op.MemFill => return "mem_fill"
+        Op.SymAddr => return "sym_addr"
+        Op.ImportAddr => return "import_addr"
+        Op.WitnessAddr => return "witness_addr"
+        Op.OutlineAddr => return "outline_addr"
+        Op.ClosureAddr => return "closure_addr"
+        Op.EntryAddr => return "entry_addr"
+        Op.CallIndirect => return "call_indirect"
+        Op.Pnull => return "pnull"
+        Op.Select => return "select"
+        Op.DataAddr => return "data_addr"
+        Op.StaticAddr => return "static_addr"
+        Op.Lifetime => return "lifetime"
+        Op.RuntimeCall => return "runtime_call"
+        Op.ForeignCall => return "foreign_call"
+        Op.Call => return "call"
+        Op.CallLane => return "call_lane"
+        Op.Convert => return "convert"
+        Op.NumericConvert => return "numeric_convert"
+        Op.Bitcast => return "bitcast"
+        Op.FloatSqrt => return "float_sqrt"
+        Op.ByteSwap => return "byte_swap"
+        Op.Arithmetic => return "arithmetic"
+        Op.Compare => return "compare"
+    }
+}
+
+fn (term: Term).tag() String {
+    match term {
+        Term.Jump => return "jump"
+        Term.Branch => return "branch"
+        Term.Switch => return "switch_"
+        Term.Check => return "check"
+        Term.Ret => return "ret"
+        Term.RetLanes => return "ret_lanes"
+        Term.Panic => return "panic"
+    }
+}
+
+fn (p: Payloads).panic_site(term: ?Term) ?SiteId {
+    match term {
+        Term.Panic => {
+            if usize(term.payload.index) < p.panics.len() {
+                return p.panic_payload(term.payload).site
+            }
+            return null
+        }
+        null, _ => return null
+    }
+}
+
+fn (p: Payloads).call_site(op: Op) ?SiteId {
+    let id: CallId
+    match op {
+        Op.Call => id = op.call
+        Op.CallIndirect => id = op.call
+        Op.ForeignCall => id = op.call
+        _ => return null
+    }
+    if usize(id.index) >= p.calls.len() {
+        return null
+    }
+    return p.call(id).site
+}
+
+/// The fault in the existing verifier's words, after the body's name: its
+/// reason, the pass it followed, and the item receipt, or the block and
+/// operation or terminator, with the source site the operation carries.
+pub fn (f: Fault).describe(g: Graph, p: Payloads, rules: Rules) String {
+    var out: String = f.kind.reason()
+    if rules.after_pass {
+        out->append(" after transport")
+    }
+    let block: ?BlockId = f.block
+    if block == null {
+        if f.order == 0 {
+            out->append(", control flow")
+        } else {
+            out->append(", item bounds witness ${f.order - 1}")
+        }
+        return out
+    }
+    out->append(", block ${block.index}")
+    let b: Basic = g.basic(block)
+    let term: ?Term = b.term
+    if term == null || f.order == 0 {
+        return out
+    }
+    let site: ?SiteId
+    if f.order > b.insts.count {
+        out->append(" terminator (")
+        out->append(term.tag())
+        out->append(")")
+        match term {
+            Term.Check => {
+                if usize(term.failure.index) < g.blocks.len() {
+                    site = p.panic_site(g.basic(term.failure).term)
+                } else {
+                    site = null
+                }
+            }
+            _ => site = p.panic_site(term)
+        }
+    } else {
+        let op: Op = g.insts[usize(b.insts.start) + usize(f.order) - 1].op
+        out->append(" instruction ${f.order} (")
+        out->append(op.tag())
+        out->append(")")
+        site = p.call_site(op)
+    }
+    if site != null && p.valid_site(site) {
+        let row: Site = p.site(site)
+        out->append(" at ")
+        out->append(String.over(p.data(row.file)))
+        out->append(":${row.line}:${row.col}")
+    }
+    return out
 }

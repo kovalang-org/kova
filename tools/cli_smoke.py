@@ -453,9 +453,9 @@ fn main() {
     try:
         core_graphs.row_differences(base, raw, raw[:-1])
     except ValueError as err:
-        assert 'incomplete CGI2' in str(err), err
+        assert 'incomplete CGI3' in str(err), err
     else:
-        raise AssertionError('truncated CGI2 receipt accepted')
+        raise AssertionError('truncated CGI3 receipt accepted')
 
     for label, changed in (('opcode', original.replace('a ^ b', 'a & b')),
                            ('operand order', original.replace('a ^ b', 'b ^ a'))):

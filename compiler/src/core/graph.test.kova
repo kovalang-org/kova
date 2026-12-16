@@ -314,8 +314,12 @@ test "fixture writes rows from the graph and regenerates the index" {
     var first = Fixture{ .. }
     first.g = Graph.loop_graph(mut first.payloads)
     first.sig = loop_sig()
-    let abi: Run<u8> = first.abi_bytes->add([1, 2, 3])
+    // An entry shape with no lanes: params, result, results, transport,
+    // foreign, variadic and records, each empty or absent.
+    let abi: Run<u8> = first.abi_bytes->add([28]u8.filled(0))
     first.prototypes->push(abi)
+    // No rules, binding counts, called prototypes or layout answers.
+    first.section->append([48]u8.filled(0))
     try first.g.verify_local(first.payloads, first.sig, [], mut first.ix)
     var bytes = Writer{ .. }
     bytes->graph(first.g, first.payloads, first)
@@ -483,4 +487,88 @@ test "call rewrite shares untouched runs and matches Zig graph and index bytes" 
         at = end
     }
     testing::expect(at == encoded.len())
+}
+
+test "bindings, guards and item receipts refuse in the existing verifier's order" {
+    var g = Graph.new()
+    var ix = Index.new()
+    var p = Payloads.new()
+    g->start([WORD, Lane.Ptr])
+    let index = ValueId{ index: 0 }
+    let items = ValueId{ index: 1 }
+    let four: ValueId = g->emit(WORD, Op.Iconst{ bits: 4 })
+    g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: 0 })
+    let ok: BlockId = g->block([])
+    let failed: BlockId = g->block([])
+    let check: CheckId = p->add_check(Predicate.Index{ pair: [index, four] })
+    g->end(Term.Check{ pred: check, success: ok, failure: failed, fatal: true })
+    g->begin(failed)
+    let site: SiteId = p->add_site(
+        Site{
+            file: Run<u8>{ .. },
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let reason = PanicReason.Index{ pair: [index, four] }
+    g->end(Term.Panic{ payload: p->add_panic(PanicRow{ site: site, reason: reason }) })
+    g->begin(ok)
+    let offset: ValueId = g->emit(
+        WORD,
+        Op.Arithmetic{
+            kind: Arithmetic.Mul,
+            pair: [index, four],
+            checked_at: null,
+            overflow_at: null,
+        },
+    )
+    let item: ValueId = g->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, offset] })
+    let narrow: ValueId = g->emit(Lane.Int{ bits: 32, signed: false }, Op.Load{ pointer: item })
+    g->end(Term.Ret{ value: null })
+    g->add_item(
+        ItemBounds{
+            pointer: item,
+            guard: ENTRY,
+            stride: 4,
+            backing: Backing.Lanes{ items: items, count: four },
+        },
+    )
+    let sig = Signature{ inputs: 2, .. }
+    var inputs = VerifyInputs{ .. }
+    inputs.entry_count = 1
+    try g.verify(p, sig, [], inputs, NoLayouts{}, mut ix)
+    testing::expect(ix.receipts.item_bytes(item) == 4)
+    // A wider load through the item reaches past its stride.
+    g.lanes[usize(narrow.index)] = WORD
+    let wide = Fault{ kind: FaultKind.InvalidBounds, block: ok, order: 3 }
+    testing::expect(g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error == wide)
+    // A receipt whose guard is no check fails before any block.
+    g.items[0].guard = ok
+    let receipt = Fault{ kind: FaultKind.InvalidBounds, order: 1, .. }
+    testing::expect(g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error == receipt)
+    testing::expect(
+        receipt.describe(g, p, inputs.rules)
+        == "item access outside its bounds witness, item bounds witness 0",
+    )
+    // An entry ordinal past Plan's table, which the local check can't see.
+    g.items->clear()
+    inputs.entry_count = 0
+    let entry = Fault{ block: ENTRY, order: 2, .. }
+    testing::expect(g.verify(p, sig, [], inputs, NoLayouts{}, mut ix).error == entry)
+    testing::expect(
+        entry.describe(g, p, inputs.rules) == "invalid graph, block 0 instruction 2 (entry_addr)",
+    )
+    try g.verify_local(p, sig, [], mut ix)
+    // A division guard that names no check.
+    g.insts[2].op = Op.Arithmetic{
+        kind: Arithmetic.Div,
+        pair: [index, four],
+        checked_at: ok,
+        overflow_at: null,
+    }
+    let guard = Fault{ kind: FaultKind.GuardWithoutCheck, block: ok, order: 1 }
+    testing::expect(g.verify_local(p, sig, [], mut ix).error == guard)
 }

@@ -234,6 +234,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`translate.zig`](core/translate.zig) — Translate checked computations once.
 - [`transport.zig`](core/transport.zig) — Small values in registers (src/design/core-lowering.md): in an unsanitized release image, the homes a private prototype's plan names travel as lanes.
 - [`values.zig`](core/values.zig) — Realize admitted layouts and transport typed values at use sites.
+- [`verifier_inputs.zig`](core/verifier_inputs.zig) — The verifier's inputs a graph-row fixture records after each pre-opt frame's graph rows, and the existing verifier run over a fixture's frames with them (`--internal-verify-graph-rows`).
 - [`verify.zig`](core/verify.zig) — Verify lane definitions, control flow, and the scalar and fixed-array witnesses.
 - [`walk.zig`](core/walk.zig) — Recursive value recipes.
 - [`witness.zig`](core/witness.zig) — Typed interface pairs, erased receiver adapters and immutable witness tables.

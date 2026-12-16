@@ -420,6 +420,22 @@ fn failEdit(name: image.Name, ix: *const Index, b: G.Block, order: ?u32, reason:
     fail(reason);
 }
 
+/// Whether calls in a named frame of a development trace must name a line.
+pub const trace_lines = checked;
+
+/// The type stored `offset` bytes into storage of `parent`, as an item
+/// receipt's base walk reads it; null where that names no unique member.
+pub fn projectedLayout(types: V.Types, parent: F.ValueTypeId, offset: u32, projection: ?G.Projection) ?F.ValueTypeId {
+    return Verifier.projectedType(types, parent, offset, projection);
+}
+
+/// The array that storage of `ty` holds at its address, an optional's
+/// payload included: its item count and stride.
+pub fn arrayLayout(types: V.Types, ty: F.ValueTypeId) ?[2]u32 {
+    const layout = V.layout(types, Verifier.inlinePayload(types, ty)) orelse return null;
+    return if (layout == .array) .{ layout.array.count, layout.array.item.size } else null;
+}
+
 /// Whether an array receipt whose base is `slot` verifies against its stored
 /// layout: a rewrite that moves a receipt onto a slot asks this first.
 pub fn slotHoldsArray(g: *const G.Graph, slot: G.Slot, len: u32, stride: u32) bool {

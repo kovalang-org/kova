@@ -1,0 +1,127 @@
+//! The verifier inputs a graph-row frame records after its graph rows: the
+//! rules, Plan's binding counts, the prototypes the graph calls and the
+//! checked layout answers its array receipts read.
+
+/// A layout step as the recording answered it.
+struct LayoutStep {
+    parent: TypeKey,
+    offset: u32,
+    part: ?Projection,
+    stored: ?TypeKey,
+}
+
+struct ArrayAnswer {
+    ty: TypeKey,
+    array: ?ArrayLayout,
+}
+
+/// Layout answers recorded with a frame. A question it has no answer for
+/// is outside what the recorded verifier read, so it panics.
+pub struct RecordedLayouts implements Layouts {
+    steps: List<LayoutStep> = List<LayoutStep>.new(),
+    arrays: List<ArrayAnswer> = List<ArrayAnswer>.new(),
+}
+
+pub fn (l: mut RecordedLayouts)->reset() {
+    reset_column(mut l.steps, 48)
+    reset_column(mut l.arrays, 32)
+}
+
+fn same_part(x: ?Projection, y: ?Projection) bool {
+    if x == null || y == null {
+        return x == null && y == null
+    }
+    match x {
+        Projection.Field => {
+            match y {
+                Projection.Field => return x.index == y.index && x.arm == y.arm
+                _ => return false
+            }
+        }
+        Projection.ResultArm => {
+            match y {
+                Projection.ResultArm => return x.ok == y.ok
+                _ => return false
+            }
+        }
+    }
+}
+
+pub fn (l: RecordedLayouts).projected(parent: TypeKey, offset: u32, part: ?Projection) ?TypeKey {
+    for step in l.steps {
+        if step.parent == parent && step.offset == offset && same_part(step.part, part) {
+            return step.stored
+        }
+    }
+    panic("a layout step outside the recorded answers")
+}
+
+pub fn (l: RecordedLayouts).array(ty: TypeKey) ?ArrayLayout {
+    for answer in l.arrays {
+        if answer.ty == ty {
+            return answer.array
+        }
+    }
+    panic("an array layout outside the recorded answers")
+}
+
+fn (r: mut Reader)->type_key(bytes: []u8) TypeKey {
+    let source: u64 = r->wide(bytes)
+    return TypeKey{ source: source, mode: u8(r->word(bytes)) }
+}
+
+/// Read the verifier section that ends a frame's graph rows.
+fn (f: mut Fixture)->read_inputs(bytes: []u8, r: mut Reader) {
+    let flags: u32 = r->word(bytes)
+    f.inputs.rules = Rules{ trace_lines: (flags & 1) != 0, after_pass: (flags & 2) != 0 }
+    f.inputs.entry_count = r->word(bytes)
+    f.inputs.import_count = r->word(bytes)
+    f.inputs.callbacks = r->word(bytes)
+    f.inputs.outlines = r->word(bytes)
+    f.inputs.closures = r->word(bytes)
+    f.inputs.witnesses = r->word(bytes)
+    for space in 0..<3 {
+        let count: u32 = r->word(bytes)
+        for _ in 0..<count {
+            let ordinal: u32 = r->word(bytes)
+            let shape: u32 = r->shape(bytes, mut f.inputs.shapes, true)
+            match space {
+                0 => f.inputs.entries->put(ordinal, shape)
+                1 => f.inputs.imports->put(ordinal, shape)
+                _ => f.inputs.runtime->put(ordinal, shape)
+            }
+        }
+    }
+    let steps: u32 = r->word(bytes)
+    for _ in 0..<steps {
+        let parent: TypeKey = r->type_key(bytes)
+        let offset: u32 = r->word(bytes)
+        let part: ?Projection
+        if r->flag(bytes) {
+            part = r->projection(bytes)
+        } else {
+            part = null
+        }
+        let stored: ?TypeKey
+        if r->flag(bytes) {
+            stored = r->type_key(bytes)
+        } else {
+            stored = null
+        }
+        f.layouts.steps->push(
+            LayoutStep{ parent: parent, offset: offset, part: part, stored: stored },
+        )
+    }
+    let arrays: u32 = r->word(bytes)
+    for _ in 0..<arrays {
+        let ty: TypeKey = r->type_key(bytes)
+        let array: ?ArrayLayout
+        if r->flag(bytes) {
+            let count: u32 = r->word(bytes)
+            array = ArrayLayout{ count: count, stride: r->word(bytes) }
+        } else {
+            array = null
+        }
+        f.layouts.arrays->push(ArrayAnswer{ ty: ty, array: array })
+    }
+}

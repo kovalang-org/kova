@@ -136,7 +136,7 @@ The Zig replay commands above are the reference reader for each file.
 
 ## Neutral rows
 
-One recorder writes them: the core graph receipt (`src/core/graph_receipt.zig`), whose `graphs.tsv` rows the seam harness captures with `graphs.rows` beside them (`KOVA_INTERNAL_CORE_GRAPH_ROWS`; format: [Comparing core graphs](../core_graphs.md), `CGI2`). A row is joined by its lane and receipt ordinal, never by a symbol or an address. A TSV field that is neutral is compared as text; a digest is compared through the `graphs.rows` frame at the same lane and ordinal. Each row's fields are in the writer's own call; the TSV row kind names it.
+One recorder writes them: the core graph receipt (`src/core/graph_receipt.zig`), whose `graphs.tsv` rows the seam harness captures with `graphs.rows` beside them (`KOVA_INTERNAL_CORE_GRAPH_ROWS`; format: [Comparing core graphs](../core_graphs.md), `CGI3`). A row is joined by its lane and receipt ordinal, never by a symbol or an address. A TSV field that is neutral is compared as text; a digest is compared through the `graphs.rows` frame at the same lane and ordinal. Each row's fields are in the writer's own call; the TSV row kind names it.
 
 | Boundary | Rows | Packet input |
 |---|---|---|
