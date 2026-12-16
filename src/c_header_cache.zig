@@ -6,6 +6,7 @@ const arena_backing = @import("arena_backing.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const header = @import("c_header.zig");
+const Table = @import("c_header_table.zig").Table;
 const Target = @import("target.zig").Target;
 const cache = @import("store.zig");
 const closure = @import("c_include_closure.zig");
@@ -14,7 +15,7 @@ const build = @import("cache_options").compiler;
 const schema = "5";
 const limit = cache.max_payload;
 
-pub fn read(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8) !header.Table {
+pub fn read(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8) !Table {
     const result = try readWithStatus(arena, io, env, target, path, text, names);
     if (env.get("KOVA_TRACE_C_HEADER")) |v| if (std.mem.eql(u8, v, "1")) {
         std.debug.print("c.h table {s}: {s}\n", .{ if (result.hit) "hit" else "miss (Aro)", path });
@@ -22,7 +23,7 @@ pub fn read(arena: Allocator, io: Io, env: *const std.process.Environ.Map, targe
     return result.table;
 }
 
-const Result = struct { table: header.Table, hit: bool = false };
+const Result = struct { table: Table, hit: bool = false };
 
 fn readWithStatus(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: Target, path: []const u8, text: ?[]const u8, names: []const []const u8) !Result {
     var scratch: std.heap.ArenaAllocator = .init(arena_backing.allocator);
@@ -116,7 +117,7 @@ const Context = struct {
     }
 };
 
-const Observation = closure.Observation;
+const Observation = wire.Observation;
 const fileDigest = closure.fileDigest;
 const validate = closure.validate;
 const Manifest = struct { table_key: cache.Key, observations: []Observation };
@@ -127,11 +128,11 @@ fn hash(bytes: []const u8) cache.Key {
     return digest;
 }
 
-fn load(arena: Allocator, temp: Allocator, s: cache.Store, key: cache.Key, root: []const u8, refresh: ?cache.Key, target: Target) ?header.Table {
+fn load(arena: Allocator, temp: Allocator, s: cache.Store, key: cache.Key, root: []const u8, refresh: ?cache.Key, target: Target) ?Table {
     const bytes = s.get(temp, key, limit) orelse return null;
     var decoder = wire.Decoder.init(temp, bytes, root);
     const m = decoder.read(Manifest, 0) catch return null;
-    if (decoder.rest.len != 0 or m.observations.len > closure.max_inputs) return null;
+    if (decoder.rest.len != 0 or m.observations.len > wire.max_inputs) return null;
     if (!(validate(s.io, temp, root, m.observations, refresh != null) catch false)) return null;
     const blob = s.get(temp, m.table_key, limit) orelse return null;
     const table = wire.readTable(arena, root, blob, target) catch return null;
@@ -145,7 +146,7 @@ fn save(s: cache.Store, c: Context, rooted_key: cache.Key, path: []const u8, tex
     const receipt = try wire.readReceipt(temp, encoded.receiptBytes());
     const trace = receipt.trace orelse return;
     const observations = trace.observations;
-    if (observations.len > closure.max_inputs or !c.profile.eql(receipt.profile)) return;
+    if (observations.len > wire.max_inputs or !c.profile.eql(receipt.profile)) return;
     const portable = c.portable and trace.portable;
     const primary = if (text) |t| hash(t) else digest: {
         const wanted = wire.Path.from(root, path);

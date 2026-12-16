@@ -22,10 +22,11 @@ const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const temp = @import("host/temp.zig");
-const deps = @import("deps.zig");
+const store = @import("store.zig");
 const c_tools = @import("c_tools.zig");
 const c_cache = @import("c_cache.zig");
 const quota = @import("cache_quota.zig");
+const wire = @import("c_header_wire.zig");
 const closure = @import("c_include_closure.zig");
 const include_trace = @import("host/c_include_trace.zig");
 const host = @import("host/target.zig");
@@ -91,7 +92,7 @@ pub const Objects = struct {
     identities: objects_text.Identities = .{},
 
     pub fn init(arena: Allocator, io: Io, env: *const std.process.Environ.Map, build: *BuildDir) Objects {
-        return .{ .env = env, .cache = deps.cacheDir(arena, io, env, "obj") catch null, .build = build, .cap = quota.bytes(env, .objects) };
+        return .{ .env = env, .cache = store.cacheDir(arena, io, env, "obj") catch null, .build = build, .cap = quota.bytes(env, .objects) };
     }
 
     /// The object of `s`, compiled with `argv`, the C compiler's words and flags (no
@@ -246,7 +247,7 @@ pub const Objects = struct {
             if (generated) |g| if (std.mem.eql(u8, p, g)) continue;
             const file = try Io.Dir.cwd().openFile(io, p, .{});
             defer file.close(io);
-            const stamp = closure.Stamp.of(try file.stat(io)) orelse return error.Unobserved;
+            const stamp = wire.Stamp.of(try file.stat(io)) orelse return error.Unobserved;
             for (observations) |obs| {
                 if (obs.source) |src| if (std.meta.eql(stamp, src.stamp)) break;
             } else return error.Unobserved;
@@ -259,7 +260,7 @@ pub const Objects = struct {
         }
         // Don't publish under the hash of a primary source replaced before the driver read it.
         if (primary) |p| {
-            const now = closure.Stamp.of(try Io.Dir.cwd().statFile(io, p.path, .{})) orelse return error.FileChanged;
+            const now = wire.Stamp.of(try Io.Dir.cwd().statFile(io, p.path, .{})) orelse return error.FileChanged;
             if (!std.meta.eql(now, p.stamp)) return error.FileChanged;
         }
         if (!try closure.validate(io, a, cwd, observations, false)) return error.FileChanged;
@@ -325,12 +326,12 @@ pub fn sourcePath(a: Allocator, cwd: []const u8, s: Source, path: []const u8) ![
 
 const Primary = struct {
     path: []const u8,
-    stamp: closure.Stamp,
+    stamp: wire.Stamp,
     digest: [32]u8,
 
     fn open(a: Allocator, io: Io, cwd: []const u8, s: Source) !Primary {
         const path = try primaryPath(a, cwd, s);
-        const stamp = closure.Stamp.of(try Io.Dir.cwd().statFile(io, path, .{})) orelse return error.NotAFile;
+        const stamp = wire.Stamp.of(try Io.Dir.cwd().statFile(io, path, .{})) orelse return error.NotAFile;
         return .{ .path = path, .stamp = stamp, .digest = try closure.fileDigest(io, path, stamp) };
     }
 };

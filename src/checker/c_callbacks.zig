@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const Type = C.Type;
 const CType = c_header.CType;
 const FnType = c_header.FnType;
@@ -41,7 +41,7 @@ const fn_pointers = @import("fn_pointers.zig");
 /// The type of C function type `ft` of header `h`, named in `src`: made the first time, one
 /// for each spelling, as a C struct that isn't built, whose `?*` is the function pointer
 /// (see the file's header).
-pub fn fnType(ts: *Types, h: *c_header.Header, ft: *const FnType, src: *const diag.Source) error{OutOfMemory}!Type {
+pub fn fnType(ts: *Types, h: *C.Header, ft: *const FnType, src: *const diag.Source) error{OutOfMemory}!Type {
     // Two that C says are one are one (`fn_pointers.one`).
     for (ts.c_fns.items) |i| {
         const r = ts.typeAt(i).c_record.?;

@@ -18,7 +18,7 @@ const temp = @import("../host/temp.zig");
 const cflags = @import("../cflags.zig");
 const c_tools = @import("../c_tools.zig");
 const objects = @import("../objects.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const targets = @import("../target.zig");
 const host = @import("../host/target.zig");
 const c_side = @import("../c_side.zig");
@@ -57,7 +57,7 @@ pub const NativeRuntime = union(enum) {
 /// host such a header is an error.
 pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map, target: targets.Target, path: []const u8, units: []checker.Unit, packages: package.PackageRows, diags: *diag.List, skip: bool) ![]const Headerless {
     var skipped: std.ArrayList(Headerless) = .empty;
-    var headers: std.ArrayList(*c_header.Header) = .empty;
+    var headers: std.ArrayList(*C.Header) = .empty;
     var owners: std.ArrayList(*const package.Package) = .empty;
     for (units) |*unit| {
         if (!importsC(unit.file)) continue;
@@ -65,12 +65,12 @@ pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map
         const k = std.mem.indexOfScalar(*const package.Package, owners.items, pkg) orelse k: {
             const dir = if (pkg.dir.len > 0) pkg.dir else path;
             const rel = try std.fs.path.join(arena, &.{ dir, "c.h" });
-            const h = try arena.create(c_header.Header);
+            const h = try arena.create(C.Header);
             h.* = .{
                 .prefix = pkg.name,
                 .path = Io.Dir.cwd().realPathFileAlloc(io, rel, arena) catch rel,
                 .shown = if (pkg.dep) try std.fmt.allocPrint(arena, "{s}@{s}/c.h", .{ pkg.name, pkg.version }) else "c.h",
-                .dep = if (pkg.dep) pkg else null,
+                .dep = if (pkg.dep) unit.src.package else null,
                 .table = null,
             };
             try headers.append(arena, h);
@@ -85,7 +85,7 @@ pub fn readHeaders(arena: Allocator, io: Io, env: *const std.process.Environ.Map
         // The names after `c::`, in every file that imports `c`.
         var names: std.ArrayList([]const u8) = .empty;
         for (units) |unit| if (unit.c == h) try lexer.cNames(arena, unit.src.text, &names);
-        h.table = try c_header.readCached(arena, io, env, target, h.path, null, names.items);
+        h.table = try @import("../c_header_cache.zig").read(arena, io, env, target, h.path, null, names.items);
         if (skip and !target.eql(host.target)) if (h.table.?.missingSystemHeader()) |include| {
             try skipped.append(arena, .{ .header = h, .include = include });
             continue;
@@ -142,7 +142,7 @@ pub fn writeIoNote(out: *Io.Writer, eligibility: @import("../io_backend.zig").El
 
 /// A package's `c.h` that includes a system header, `include`, the machine has none of for
 /// the target.
-pub const Headerless = struct { header: *const c_header.Header, include: []const u8 };
+pub const Headerless = struct { header: *const C.Header, include: []const u8 };
 
 /// What a check for a target without the system headers `skipped` need leaves out: each
 /// module a file of which imports `c` of one of them, and each module that imports one left
@@ -451,7 +451,7 @@ fn otherTargetError(arena: Allocator, compiler: []const u8) ![]const u8 {
 /// with `argv` (`cflags.Build`'s `sources` and `sides`). Return the namespace, the objects to link and what each defines
 /// (`Defining`, in the same order); null on failure, reported on `out`. A target mismatch
 /// takes precedence over errors from headers for the wrong target.
-pub fn packageObjects(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, c: package.CBuild, compiler: []const u8, argv: []const []const u8, for_sources: []const []const u8, cache: *objects.Objects) !?struct { CNamespace, []const []const u8, []const Defining } {
+pub fn packageObjects(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, packages: package.PackageRows, c: package.CBuild, compiler: []const u8, argv: []const []const u8, for_sources: []const []const u8, cache: *objects.Objects) !?struct { CNamespace, []const []const u8, []const Defining } {
     var reserved = try CNamespace.Reserved.of(arena, module);
     if (module.c_headers.len == 0 and c.sources.len == 0) return .{ try reserved.finish(arena), &.{}, &.{} };
     var report: Io.Writer.Allocating = .init(arena);
@@ -481,7 +481,7 @@ pub fn packageObjects(arena: Allocator, io: Io, out: *Io.Writer, module: C.Modul
             if (expanded.term.success()) try reserved.addPreprocessed(arena, expanded.stdout);
         }
         const ns = try reserved.finish(arena);
-        if (try checkSides(arena, io, &report.writer, module, argv, cache, ns)) |sides| {
+        if (try checkSides(arena, io, &report.writer, module, packages, argv, cache, ns)) |sides| {
             const paths = try std.mem.concat(arena, []const u8, &.{ sources, try arena.alloc([]const u8, sides.len) });
             for (sides, paths[sources.len..]) |side, *p| {
                 p.* = side.path;
@@ -624,9 +624,9 @@ const SideObject = struct { path: []const u8, header: C.CHeader };
 /// the C compiler's own errors, its paths as messages write them, then `c-header` at the
 /// first `import c` of it. A header's errors are written before the next header is checked,
 /// so each `c-header` is under its C's errors.
-fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, argv: []const []const u8, cache: *objects.Objects, ns: CNamespace) !?[]const SideObject {
+fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, packages: package.PackageRows, argv: []const []const u8, cache: *objects.Objects, ns: CNamespace) !?[]const SideObject {
     var diags: diag.List = .{ .arena = arena };
-    if (try symbolClashes(arena, &diags, module)) {
+    if (try symbolClashes(arena, &diags, module, packages)) {
         try diag.render(out, diags.items.items);
         return null;
     }
@@ -685,7 +685,7 @@ fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, argv:
             const relative = try std.mem.replaceOwned(u8, arena, text, try std.mem.concat(arena, u8, &.{ "./", link_dir }), link_dir);
             const stable = try std.mem.replaceOwned(u8, arena, relative, link_dir, d.as);
             try out.writeAll(try std.mem.replaceOwned(u8, arena, stable, try std.mem.concat(arena, u8, &.{ d.dir, "/" }), d.as));
-            const fix = if (h.dep) |dep|
+            const fix = if (packages.get(h.dep)) |dep|
                 try diags.print("`{s}` is its author's C: {s}", .{ h.shown, try dep.anotherVersion(arena) })
             else
                 "correct the C at the lines above: kova's reader, Aro, reads it with no error where it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__`, or holds what only the C compiler acts on, as `#pragma GCC poison`; if it does neither, kova's reader misses an error, and " ++ bug_report.report ++ ", with `c.h`";

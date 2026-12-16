@@ -4,7 +4,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const checker = @import("../checker.zig");
 const C = @import("../checked.zig");
-const Header = @import("../c_header.zig").Header;
+const Header = @import("../checked.zig").Header;
 const tables = @import("tables.zig");
 const Types = @import("types.zig").Types;
 
@@ -53,7 +53,7 @@ pub const Template = struct {
         }
         // Specialization shares unchanged slices. ABI lowering writes locals
         // even when no substitution was necessary, including inside anons.
-        const root: @import("../facts.zig").BodyKey.Root = .{ .ordinal = @intCast(i) };
+        const root: @import("../checked.zig").facts.BodyKey.Root = .{ .ordinal = @intCast(i) };
         const admission = if (later.table.receipt) |l| admit: {
             try l.expectBody(later.table, root, null, t.body);
             break :admit try l.admit(later.table, root, null, .publish);

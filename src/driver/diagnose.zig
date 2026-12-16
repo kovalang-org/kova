@@ -14,7 +14,6 @@ const format = @import("../format.zig");
 const diff = @import("../diff.zig");
 const C = @import("../checked.zig");
 const package = @import("../package.zig");
-const c_header = @import("../c_header.zig");
 const std_c = @import("../std_c.zig");
 const io_failure = @import("../io_failure.zig");
 const store = @import("../store.zig");
@@ -1097,8 +1096,8 @@ fn formatUnit(arena: Allocator, io: Io, out: *Io.Writer, dir: Io.Dir, path: []co
 /// this check reaches has them too.
 fn reparsed(arena: Allocator, units: []const checker.Unit, declared: parser.Habits, typed: bool, selection: ?Selection) ![]checker.Unit {
     var reported: diag.List = .{ .arena = arena };
-    var firsts: std.ArrayList(*c_header.Header) = .empty;
-    var news: std.ArrayList(*c_header.Header) = .empty;
+    var firsts: std.ArrayList(*C.Header) = .empty;
+    var news: std.ArrayList(*C.Header) = .empty;
     const out = try arena.alloc(checker.Unit, units.len);
     for (units, out) |u, *o| {
         const tokens = (try lexer.tokenize(arena, u.src.text)).tokens;
@@ -1106,8 +1105,8 @@ fn reparsed(arena: Allocator, units: []const checker.Unit, declared: parser.Habi
         const file = if (projected) |selected| try test_selection.parseProjected(arena, u.src, selected, &reported, declared) else try parser.parseIn(arena, u.src, tokens, &reported, declared);
         o.* = .{ .src = u.src, .file = file, .typed = if (typed) u.typed else null };
         const h = u.c orelse continue;
-        const k = std.mem.indexOfScalar(*c_header.Header, firsts.items, h) orelse k: {
-            const new = try arena.create(c_header.Header);
+        const k = std.mem.indexOfScalar(*C.Header, firsts.items, h) orelse k: {
+            const new = try arena.create(C.Header);
             new.* = h.fresh();
             try firsts.append(arena, h);
             try news.append(arena, new);

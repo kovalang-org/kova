@@ -17,7 +17,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const Type = C.Type;
 const CType = c_header.CType;
 const Checker = @import("../checker.zig").Checker;
@@ -89,7 +89,7 @@ pub fn literalsIn(arena: Allocator, file: *const FileScope, node: anytype) !void
 
 const Literals = struct {
     arena: Allocator,
-    h: *c_header.Header,
+    h: *C.Header,
 
     pub fn expr(v: Literals, e: *const ast.Expr) error{OutOfMemory}!void {
         switch (e.kind) {
@@ -124,7 +124,7 @@ const Literals = struct {
 
 /// The header `e`, a `c::` path, names a declaration of, after the error of a file that
 /// doesn't import `c`; null when there is none to look in, and `e`'s arguments are checked.
-fn bound(c: *Checker, e: *const ast.Expr) !?*c_header.Header {
+fn bound(c: *Checker, e: *const ast.Expr) !?*C.Header {
     const call = e.kind.path_call;
     if (c.file.c) |h| return h;
     for (call.args) |a| try c.argAlone(a);
@@ -208,7 +208,7 @@ pub fn value(c: *Checker, e: *const ast.Expr, want: ?Type) !*C.Expr {
 
 /// `c::name`, `e`, C function `f` of header `h`, as a value: its address, C's function
 /// pointer, of the type `want` names where it is one, else of its own.
-fn functionValue(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8, f: c_header.Function, want: ?Type) !*C.Expr {
+fn functionValue(c: *Checker, e: *const ast.Expr, h: *C.Header, name: []const u8, f: c_header.Function, want: ?Type) !*C.Expr {
     // Use the C declaration's parameter and result types for the call ABI.
     const params = try c.arena.alloc(Param, f.params.len);
     if (try ioExport(c, e.kind.path_call.name, name, f)) return c.err_expr;
@@ -323,7 +323,7 @@ fn ioExport(c: *Checker, at: ast.Name, name: []const u8, f: ?c_header.Function) 
 /// The call `e` of C function `name`, `f`, of header `h`: each argument checked as its
 /// parameter takes it (`c_borrow.zig`). Its result is dropped where the call is `alone`
 /// on its line, as `memcpy`'s often is. Null after an error.
-fn callOf(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8, f: c_header.Function, alone: bool) !?*C.Expr {
+fn callOf(c: *Checker, e: *const ast.Expr, h: *C.Header, name: []const u8, f: c_header.Function, alone: bool) !?*C.Expr {
     const call = e.kind.path_call;
     if (c.c_call == null) c.c_call = name;
     const args = call.args;
@@ -352,7 +352,7 @@ fn callOf(c: *Checker, e: *const ast.Expr, h: *c_header.Header, name: []const u8
 /// `f` (`fn_pointers.zig`), of header `h`, written `x`: its result type,
 /// `void` where it is `alone` on its line; each argument checked as a `c::`
 /// call's. Null after an error.
-pub fn pointerCall(c: *Checker, e: *const ast.Expr, h: *c_header.Header, x: []const u8, f: c_header.Function, args: []const *ast.Expr, alone: bool) !?struct { ret: Type, args: []const C.CArg } {
+pub fn pointerCall(c: *Checker, e: *const ast.Expr, h: *C.Header, x: []const u8, f: c_header.Function, args: []const *ast.Expr, alone: bool) !?struct { ret: Type, args: []const C.CArg } {
     if (c.c_call == null) c.c_call = x;
     const params = try c.arena.alloc(Param, f.params.len);
     const ret = try callable(c, h, .{ .text = x, .start = e.start }, x, f, params, alone) orelse {
@@ -364,7 +364,7 @@ pub fn pointerCall(c: *Checker, e: *const ast.Expr, h: *c_header.Header, x: []co
 }
 
 /// The side bridge that calls a function by name or through its native C pointer type.
-pub fn pointerBridge(c: *Checker, h: *c_header.Header, ft: *const c_header.FnType, native: ?[]const u8) ![]const u8 {
+pub fn pointerBridge(c: *Checker, h: *C.Header, ft: *const c_header.FnType, native: ?[]const u8) ![]const u8 {
     const ts = c.table.list;
     const count = ts.cCount(h, .pointer_calls);
     for (0..count) |k| {
@@ -394,7 +394,7 @@ fn declared(arena: Allocator, name: []const u8, f: c_header.Function) ![]const u
 }
 
 /// The private name of C function `name` of `h`, qualified by the package.
-fn externName(arena: Allocator, h: *const c_header.Header, name: []const u8) ![]const u8 {
+fn externName(arena: Allocator, h: *const C.Header, name: []const u8) ![]const u8 {
     return std.fmt.allocPrint(arena, "{f}", .{symbols.name(.c_call_, .{ h.prefix, name })});
 }
 
@@ -402,7 +402,7 @@ fn externName(arena: Allocator, h: *const c_header.Header, name: []const u8) ![]
 /// parameters take in `params`; else null, and the error that says why. A pointer result
 /// is `?Ptr<T>` (see `pointerHere`), and `void *` returns `?AnyPtr`. A discarded pointer
 /// result, `alone` on its line, is `void` here.
-fn callable(c: *Checker, h: *c_header.Header, at: ast.Name, name: []const u8, f: c_header.Function, params: []Param, alone: bool) !?Type {
+fn callable(c: *Checker, h: *C.Header, at: ast.Name, name: []const u8, f: c_header.Function, params: []Param, alone: bool) !?Type {
     if (f.old_style) {
         try c.report(at.start, "c-prototype", try c.print("`c::{s}` is declared in C with no parameter list, as `{s} {s}()`, so C doesn't say what it takes", .{ name, f.c_result, name }), try c.print("declare it in `c.h` with its parameters, as `int {s}(void)` for none", .{name}));
         return null;
@@ -482,7 +482,7 @@ pub fn rawPointer(c: *Checker, want: Type) ?Type {
 
 /// The type of record `spelling` of `h`, which a C function written at `at` takes or
 /// gives by value; else null, and the error that says why it isn't built yet.
-fn recordHere(c: *Checker, h: *c_header.Header, at: ast.Name, spelling: []const u8) !?Type {
+fn recordHere(c: *Checker, h: *C.Header, at: ast.Name, spelling: []const u8) !?Type {
     const t = try c_structs.recordType(c.table.list, h, spelling, c.src);
     const why = c_structs.unbuilt(c.table.types(), t) orelse return t;
     try unbuiltRecord(c.diags, c.src, at.start, why, c.table.typeAt(t.namedIndex().?).name);
@@ -753,7 +753,7 @@ fn basicType(target: @import("../target.zig").Target, name: []const u8) ?[]const
 /// The type here of `ct`, a C type that `name`, written at `at`, takes, gives or stands
 /// for: `typeAllowed`'s, and a C pointer, `?Ptr<T>` (see `pointerHere`). Null after the error
 /// that says why not.
-fn typeHere(diags: *diag.List, src: *const diag.Source, types: *Types, h: *c_header.Header, at: ast.Name, name: []const u8, ct: CType) !?Type {
+fn typeHere(diags: *diag.List, src: *const diag.Source, types: *Types, h: *C.Header, at: ast.Name, name: []const u8, ct: CType) !?Type {
     if (ct == .pointer) if (try pointerHere(types, h, src, ct.pointer)) |t| return t;
     return typeAllowed(diags, src, at, name, ct);
 }
@@ -763,7 +763,7 @@ fn typeHere(diags: *diag.List, src: *const diag.Source, types: *Types, h: *c_hea
 /// `types` for `src`, built or only pointed to), or a pointer, `?Ptr<T>` again; `const` or not,
 /// as no raw pointer here says read-only; to a function, C's function pointer
 /// (`c_callbacks.zig`). Null for a pointer to an unsupported C type.
-pub fn pointerHere(types: *Types, h: *c_header.Header, src: *const diag.Source, p: CType.Pointer) error{OutOfMemory}!?Type {
+pub fn pointerHere(types: *Types, h: *C.Header, src: *const diag.Source, p: CType.Pointer) error{OutOfMemory}!?Type {
     const to: Type = switch (p.to.*) {
         .void => .void,
         .function => |f| try c_callbacks.fnType(types, h, f, src),
@@ -799,7 +799,7 @@ pub fn inExport(diags: *diag.List, src: *const diag.Source, types: *const Types,
 
 /// `ct`, a type of a C function of `h` the program calls, as lowering sees it; a
 /// C struct is in `ts` by now.
-fn externType(ts: *Types, h: *c_header.Header, src: *const diag.Source, ct: CType) !C.ExternType {
+fn externType(ts: *Types, h: *C.Header, src: *const diag.Source, ct: CType) !C.ExternType {
     return switch (ct) {
         .pointer => |ptr| .{ .pointer = .{ .read_only = ptr.@"const" } },
         .record => |r| .{ .value = try c_structs.recordType(ts, h, r, src) },
@@ -811,12 +811,12 @@ fn externType(ts: *Types, h: *c_header.Header, src: *const diag.Source, ct: CTyp
 /// The headers needed by C interop (see `C.CHeader`): those of `files` with a name used, or
 /// an `export fn` passed as a callback.
 pub fn headers(arena: Allocator, files: []const FileScope, ts: *Types, link: ?[]const []const u8) ![]const C.CHeader {
-    var seen: std.ArrayList(*const c_header.Header) = .empty;
+    var seen: std.ArrayList(*const C.Header) = .empty;
     var out: std.ArrayList(C.CHeader) = .empty;
     for (files) |f| {
         const h = f.c orelse continue;
         if (link) |modules| if (f.src.in_std and !@import("helpers.zig").isOneOf(f.src.module, modules)) continue;
-        if (std.mem.indexOfScalar(*const c_header.Header, seen.items, h) != null or (h.used.count() == 0 and h.macro_fields.items.len == 0 and h.callbacks.items.len == 0 and h.pointer_calls.items.len == 0)) continue;
+        if (std.mem.indexOfScalar(*const C.Header, seen.items, h) != null or (h.used.count() == 0 and h.macro_fields.items.len == 0 and h.callbacks.items.len == 0 and h.pointer_calls.items.len == 0)) continue;
         try seen.append(arena, h);
         const t = &h.table.?;
         var externs: std.ArrayList(C.Extern) = .empty;

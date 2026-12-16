@@ -1,6 +1,6 @@
 //! Checks that lowering consumes the checked cleanup points of one emitted body.
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 
 pub const enabled = @import("builtin").mode == .debug or @import("build_options").verify_lowered;

@@ -43,7 +43,7 @@ fn snapshot(a: A, prefix: checker.StdPrefix, in: Input) !Snapshot {
     var unit: checker.Unit = .{ .src = &src, .file = try parser.parse(a, &src, &diags) };
     const options: checker.CheckOptions = .{ .purpose = .fast, .std_prefix = prefix, .require_std = true, .packages = .{ .root = pkg } };
     if (in.header) |name| {
-        const h = try a.create(@import("../c_header.zig").Header);
+        const h = try a.create(@import("../checked.zig").Header);
         h.* = .{ .prefix = "app", .path = in.dir, .shown = "c.h", .table = .{ .target = options.target, .symbols = try a.dupe([]const u8, &.{name}) } };
         unit.c = h;
     }

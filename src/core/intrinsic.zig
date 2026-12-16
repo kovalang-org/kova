@@ -1,6 +1,6 @@
 //! Compiler-supplied leaf entries. Recipes consume realized private ABI inputs.
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const targets = @import("../target.zig");

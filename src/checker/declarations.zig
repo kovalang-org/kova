@@ -8,7 +8,6 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const c_header = @import("../c_header.zig");
 const targets = @import("../target.zig");
 const importC = @import("c_names.zig").importC;
 const cWritten = @import("c_names.zig").written;
@@ -111,7 +110,7 @@ pub fn checkImports(arena: Allocator, units: []const Unit, library: ?C.Frozen(Im
     // An import with an error of its own, whose line the fix rewrites or removes: the
     // alias rules leave it out.
     const rejected = try arena.alloc(bool, unit.file.imports.len);
-    var c_bound: ?*c_header.Header = null;
+    var c_bound: ?*C.Header = null;
     var c_import: ?u32 = null;
     for (unit.file.imports, rejected) |imp, *r| {
         const before = bad.items.len;
@@ -2726,7 +2725,7 @@ pub fn checkAndPublishBody(
     warnings: *diag.List,
     file: *const FileScope,
     table: *const Table,
-    root: @import("../facts.zig").BodyKey.Root,
+    root: @import("../checked.zig").facts.BodyKey.Root,
     sig: ?*const Signature,
     params: []const ast.Param,
     /// The type of a test's parameter, `params[0]`: `std::Io`, or `err` after an error.
@@ -2830,7 +2829,7 @@ pub fn checkBody(
     warnings: *diag.List,
     file: *const FileScope,
     table: *const Table,
-    root: @import("../facts.zig").BodyKey.Root,
+    root: @import("../checked.zig").facts.BodyKey.Root,
     sig: ?*const Signature,
     params: []const ast.Param,
     /// The type of a test's parameter, `params[0]`: `std::Io`, or `err` after an error.

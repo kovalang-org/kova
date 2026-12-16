@@ -6,39 +6,9 @@ const Allocator = std.mem.Allocator;
 const wire = @import("c_header_wire.zig");
 const cache = @import("store.zig");
 
-pub const max_inputs = 8192;
+const Stamp = wire.Stamp;
+const Observation = wire.Observation;
 
-pub const Stamp = struct {
-    kind: Io.File.Kind = .file,
-    inode: u64,
-    size: u64,
-    mtime: i96,
-    ctime: i96,
-
-    pub fn of(s: Io.File.Stat) ?Stamp {
-        if (s.kind != .file) return null;
-        return observed(s);
-    }
-
-    pub fn observed(s: Io.File.Stat) Stamp {
-        // Search directories are checked for identity (the compiler deduplicates
-        // them), not contents. The negative probes track names within them.
-        if (s.kind == .directory) return .{ .kind = s.kind, .inode = s.inode, .size = 0, .mtime = 0, .ctime = 0 };
-        return full(s);
-    }
-
-    pub fn full(s: Io.File.Stat) Stamp {
-        return .{ .kind = s.kind, .inode = s.inode, .size = s.size, .mtime = s.mtime.nanoseconds, .ctime = s.ctime.nanoseconds };
-    }
-};
-
-pub const Source = struct { stamp: Stamp, digest: ?cache.Key = null };
-pub const Observation = struct {
-    path: wire.Path,
-    source: ?Source,
-    directory_listing: bool = false,
-    fixed_path: bool = false,
-};
 pub fn fileDigest(io: Io, path: []const u8, expected: ?Stamp) !cache.Key {
     const file = try Io.Dir.cwd().openFile(io, path, .{});
     defer file.close(io);
@@ -145,7 +115,7 @@ pub const Artifact = struct {
         const bytes = dir.readFileAlloc(io, record, a, .limited(cache.max_payload)) catch return null;
         var decoder = wire.Decoder.init(a, bytes, root);
         const m = decoder.read(Artifact, 0) catch return null;
-        if (decoder.rest.len != 0 or m.observations.len == 0 or m.observations.len > max_inputs or !validName(m.name)) return null;
+        if (decoder.rest.len != 0 or m.observations.len == 0 or m.observations.len > wire.max_inputs or !validName(m.name)) return null;
         return m;
     }
 

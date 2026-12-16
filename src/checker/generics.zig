@@ -19,9 +19,9 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const checked_walk = @import("../checked_walk.zig");
+const checked_walk = @import("../checked.zig").walk;
 const instances = @import("../instances.zig");
-const RootKey = @import("../facts.zig").BodyKey.Root;
+const RootKey = @import("../checked.zig").facts.BodyKey.Root;
 const Type = C.Type;
 const Unit = @import("../checker.zig").Unit;
 const Unchecked = @import("../checker.zig").Unchecked;
@@ -1243,7 +1243,7 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
                     if (payload) try l.expectBody(m.table, root, args, b);
                     break :admit try l.admit(m.table, root, args, .publish);
                 } else {};
-                const instance = if (m.instance) |x| x.index else @import("../facts.zig").BodyKey.template;
+                const instance = if (m.instance) |x| x.index else @import("../checked.zig").facts.BodyKey.template;
                 const copier: instances.Copier(*@This()) = .{ .arena = m.arena, .ctx = m, .defaults = defaults, .instance = instance };
                 const timer = @import("../facts_census.zig").cpuNow;
                 const profile = m.table.facts_census;
@@ -1251,7 +1251,7 @@ noinline fn instantiateMode(comptime observe: bool, arena: Allocator, table: *co
                 const resolved = if (tee) |t| try (instances.Copier(*Tee){ .arena = m.arena, .ctx = t, .defaults = defaults, .instance = instance }).body(b) else try copier.body(b);
                 if (profile) |counts| counts.profile.copy_cpu_ns += timer() - start;
                 if (m.table.facts_census) |census| if (m.instance) |x| {
-                    const key: @import("../facts.zig").BodyKey = .{ .root = .{ .ordinal = @intCast(x.func) }, .instance = x.index };
+                    const key: @import("../checked.zig").facts.BodyKey = .{ .root = .{ .ordinal = @intCast(x.func) }, .instance = x.index };
                     if (!m.unchecked.erred[x.func]) try census.instance(b, resolved, key);
                 };
                 if (instances.census) |counts| counts.record(if (m.instance != null) .instance else if (m.caller_index != null) .declaration else .test_, b, resolved);

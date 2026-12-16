@@ -412,13 +412,13 @@ const Merge = struct {
 };
 
 const t = std.testing;
-const Fixture = struct {
+pub const TestFixture = struct {
     tmp: t.TmpDir,
     arena: std.heap.ArenaAllocator,
     path: []const u8,
     db: bodies.Store,
 
-    fn init() !Fixture {
+    pub fn init() !TestFixture {
         var tmp = t.tmpDir(.{ .iterate = true });
         errdefer tmp.cleanup();
         var arena = std.heap.ArenaAllocator.init(t.allocator);
@@ -431,13 +431,13 @@ const Fixture = struct {
         return .{ .tmp = tmp, .arena = arena, .path = path, .db = db };
     }
 
-    fn deinit(f: *Fixture) void {
+    pub fn deinit(f: *TestFixture) void {
         f.db.close();
         f.arena.deinit();
         f.tmp.cleanup();
     }
 
-    fn package(f: *Fixture, form: Form) Package {
+    pub fn package(f: *TestFixture, form: Form) Package {
         return Package.init(.{ .dir = f.tmp.dir, .io = t.io }, &f.db, @splat(7), form);
     }
 };
@@ -448,7 +448,7 @@ const first: Key = @splat(3);
 const second: Key = @splat(4);
 
 test "package blocks: reopen by package, world and form, independent exact keys and late veto" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const pkg = f.package(.image);
@@ -487,7 +487,7 @@ test "package blocks: reopen by package, world and form, independent exact keys 
 }
 
 test "package blocks: records staged and flushed while a block is open" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const pkg = f.package(.image);
@@ -523,7 +523,7 @@ test "package blocks: records staged and flushed while a block is open" {
 }
 
 test "package blocks: maximum value, oversized record, split manifest and missing parts" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const pkg = f.package(.check);
@@ -560,7 +560,7 @@ test "package blocks: maximum value, oversized record, split manifest and missin
 }
 
 test "package blocks: refuse damaged framing, wrong dictionary and low budget" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     var pkg = f.package(.image);
@@ -606,7 +606,7 @@ fn concurrentWrite(pkg: Package, path: []const u8, root: Key, key: Key, publishe
 }
 
 test "package blocks: concurrent patches and a new world survive the directory merge" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const pkg = f.package(.check);
@@ -636,7 +636,7 @@ test "package blocks: concurrent patches and a new world survive the directory m
 }
 
 test "package blocks: trim old patches without rewriting the base; keep two worlds" {
-    var f = try Fixture.init();
+    var f = try TestFixture.init();
     defer f.deinit();
     const a = f.arena.allocator();
     const pkg = f.package(.image);
@@ -664,48 +664,4 @@ test "package blocks: trim old patches without rewriting the base; keep two worl
     try t.expect(pkg.open(a, root_a) == null);
     try t.expect(pkg.open(a, root_b) != null);
     try t.expectEqualSlices(u8, &second, &pkg.open(a, null).?.root);
-}
-
-test "package blocks: loader borrows the exact fragment, pool and optional test digest" {
-    const cache = @import("core/fragment_cache.zig");
-    const image = @import("native/image.zig");
-    const Pool = @import("core/constant.zig").Pool;
-    var f = try Fixture.init();
-    defer f.deinit();
-    const a = f.arena.allocator();
-    var pool: Pool = .{ .a = a, .pointer = @fromBackingInt(7) };
-    const object = try pool.name(.{ .bytes = "0000000000000000data", .alignment = 8, .texts = &.{.{ .offset = 0, .bytes = "text" }} });
-    const fragment: image.Fragment = .{
-        .sections = &.{.{ .permissions = .read_only, .bytes = "payload", .alignment = .@"8" }},
-        .symbols = &.{.{ .linkage = .{ .imported = object } }},
-        .fixups = &.{.{ .section = 0, .offset = 0, .symbol = 0, .kind = pool.pointer, .addend = -3 }},
-    };
-    var buf: [512]u8 = undefined;
-    var expected: std.Io.Writer = .fixed(&buf);
-    const wire_len = try cache.encode(&expected, fragment, &pool);
-    var digest: Key = undefined;
-    std.crypto.hash.Blake3.hash(expected.buffered()[0..wire_len], &digest, .{});
-    const pkg = f.package(.check);
-    var w = pkg.begin(root_a, "m").?;
-    var direct: std.Io.Writer = .fixed(w.reserve(.fragment, 0).?);
-    _ = try cache.encode(&direct, fragment, &pool);
-    try direct.writeAll(&digest);
-    w.commit(first, direct.end);
-    w.add(.fragment, second, expected.buffered());
-    try t.expect(w.finish(a));
-    const index = pkg.open(a, root_a).?.load(a, .fragment);
-    for ([_]Key{ first, second }, 0..) |key, i| {
-        var restored: Pool = .{ .a = a, .pointer = pool.pointer };
-        const bytes = index.get(key).?;
-        const hit = try cache.decode(a, bytes, &restored);
-        const data = hit.fragment.sections[0].bytes;
-        const at = std.mem.indexOf(u8, bytes, "payload").?;
-        try t.expect(data.ptr == bytes[at..].ptr);
-        try t.expectEqual(i == 0, hit.digest != null);
-        if (hit.digest) |d| try t.expectEqualSlices(u8, &digest, d);
-        var out: [512]u8 = undefined;
-        var encoded: std.Io.Writer = .fixed(&out);
-        try t.expectEqual(wire_len, try cache.encode(&encoded, hit.fragment, &restored));
-        try t.expectEqualSlices(u8, expected.buffered(), encoded.buffered());
-    }
 }

@@ -3,7 +3,7 @@
 //! acquired value can owe a discharge on several alternative edges.
 
 const std = @import("std");
-const F = @import("facts.zig");
+const F = @import("checked.zig").facts;
 const Allocator = std.mem.Allocator;
 
 pub const Fresh = struct { value: F.OccId, kind: std.meta.Tag(@import("checked.zig").Expr.Kind), at: ?*const @import("checked.zig").Loc = null };

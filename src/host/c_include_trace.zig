@@ -44,8 +44,8 @@ pub fn runPlain(a: Allocator, io: Io, options: temp.RunOptions) !std.process.Run
 pub const Trace = struct {
     a: Allocator,
     io: Io,
-    inputs: std.StringArrayHashMapUnmanaged(?closure.Source) = .empty,
-    listings: std.StringHashMapUnmanaged(closure.Source) = .empty,
+    inputs: std.StringArrayHashMapUnmanaged(?wire.Source) = .empty,
+    listings: std.StringHashMapUnmanaged(wire.Source) = .empty,
     writes: std.StringHashMapUnmanaged(void) = .empty,
     changed: std.StringHashMapUnmanaged(void) = .empty,
     valid: bool = false,
@@ -120,9 +120,9 @@ pub const Trace = struct {
         }
     }
 
-    pub fn finish(t: *Trace, root: []const u8, primary: ?[]const u8, outputs: []const []const u8) ![]closure.Observation {
+    pub fn finish(t: *Trace, root: []const u8, primary: ?[]const u8, outputs: []const []const u8) ![]wire.Observation {
         if (!t.valid) return error.Unobserved;
-        var out: std.ArrayList(closure.Observation) = .empty;
+        var out: std.ArrayList(wire.Observation) = .empty;
         observed: for (t.inputs.keys(), t.inputs.values()) |path, source| {
             // The compiler may stat its output, then rename a temporary onto
             // that name. These names are owned by this build, not searched inputs.
@@ -148,7 +148,7 @@ pub const Trace = struct {
             .source = entry.value_ptr.*,
             .directory_listing = true,
         });
-        if (out.items.len == 0 or out.items.len > closure.max_inputs or !try closure.validate(t.io, t.a, root, out.items, false)) return error.Unobserved;
+        if (out.items.len == 0 or out.items.len > wire.max_inputs or !try closure.validate(t.io, t.a, root, out.items, false)) return error.Unobserved;
         return out.items;
     }
 
@@ -224,10 +224,10 @@ pub const Trace = struct {
         const path = try procLink(pid, field, &buf);
         var proc_fd: [40]u8 = undefined;
         if (std.mem.eql(u8, path, try std.fmt.bufPrint(&proc_fd, "/proc/{d}/fd", .{pid}))) return;
-        if (std.mem.startsWith(u8, path, "/proc/") or t.listings.count() >= closure.max_inputs) return error.Unobserved;
+        if (std.mem.startsWith(u8, path, "/proc/") or t.listings.count() >= wire.max_inputs) return error.Unobserved;
         const st = try Io.Dir.cwd().statFile(t.io, path, .{});
         if (st.kind != .directory) return error.Unobserved;
-        const stamp = closure.Stamp.full(st);
+        const stamp = wire.Stamp.full(st);
         if (t.listings.get(path)) |before| {
             if (!std.meta.eql(before.stamp, stamp)) return error.Unobserved;
         } else try t.listings.put(t.a, try t.a.dupe(u8, path), .{ .stamp = stamp });
@@ -236,20 +236,20 @@ pub const Trace = struct {
     fn leave(t: *Trace, pid: Pid, lookup: Lookup, result: i64) !void {
         const path = lookup.path;
         if (lookup.kind == .write or t.writes.contains(path)) return;
-        const source: ?closure.Source = if (result >= 0) blk: {
+        const source: ?wire.Source = if (result >= 0) blk: {
             var buf: [80]u8 = undefined;
             const opened = if (lookup.kind == .open) try std.fmt.bufPrint(&buf, "/proc/{d}/fd/{d}", .{ pid, result }) else path;
             const st = try Io.Dir.cwd().statFile(t.io, opened, .{});
             // The driver opens /dev/null and similar compiler infrastructure.
             if (st.kind != .file and st.kind != .directory and !std.mem.eql(u8, path, "/dev/null")) return error.Unobserved;
-            break :blk .{ .stamp = closure.Stamp.observed(st) };
+            break :blk .{ .stamp = wire.Stamp.observed(st) };
         } else switch (-result) {
             @backingInt(linux.E.NOENT) => null,
             // Invalid probes (e.g. a directory where a file is wanted) are safe only
             // if their result can be replayed by the same stat-based validator.
             else => return error.Unobserved,
         };
-        if (t.inputs.count() >= closure.max_inputs) return error.Unobserved;
+        if (t.inputs.count() >= wire.max_inputs) return error.Unobserved;
         const slot = try t.inputs.getOrPut(t.a, path);
         if (slot.found_existing and !std.meta.eql(slot.value_ptr.*, source)) {
             // A temporary is often checked for existence and then created.

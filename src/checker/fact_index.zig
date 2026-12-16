@@ -3,7 +3,7 @@
 //! store RHS before its destination without renumbering any of them.
 const std = @import("std");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const fresh_stack = @import("../host/fresh_stack.zig");
 const Allocator = std.mem.Allocator;
 const Error = Allocator.Error;
@@ -14,7 +14,7 @@ pub const Index = struct {
     types: std.ArrayList(C.Type) = .empty,
     current: F.OccId = .root,
 
-    const Walk = @import("../checked_walk.zig").Walk(*Index, false);
+    const Walk = @import("../checked.zig").walk.Walk(*Index, false);
 
     pub fn build(a: Allocator, body: *const C.Body) !Index {
         var index: Index = .{ .a = a };

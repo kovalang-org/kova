@@ -1,5 +1,5 @@
 //! Subtree cursor over owning-edge identities, including holes in instances.
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const std = @import("std");
 
 pub const Cursor = struct {

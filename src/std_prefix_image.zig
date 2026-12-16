@@ -134,7 +134,7 @@ pub const Cached = struct {
     /// Null without a cache directory, or one that can't be made: the
     /// library is then produced in memory, as with the cache off.
     pub fn of(a: std.mem.Allocator, io: Io, env: *const std.process.Environ.Map, v: Variant) !?Cached {
-        const made = @import("deps.zig").cacheDir(a, io, env, "std-prefix") catch |err| return if (err == error.OutOfMemory) err else null;
+        const made = @import("store.zig").cacheDir(a, io, env, "std-prefix") catch |err| return if (err == error.OutOfMemory) err else null;
         const dir = made orelse return null;
         const slot: Variant = .{ .target = v.target, .texts = if (v.texts == null) null else &.{}, .internals = v.internals };
         const name = try std.fmt.allocPrint(a, "{s}-{x}.image", .{ v.target.name(), stamp(slot)[0..12] });

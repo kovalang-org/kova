@@ -26,7 +26,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const Type = C.Type;
 const CType = c_header.CType;
 const FnType = c_header.FnType;
@@ -469,7 +469,7 @@ pub fn entryOf(c: *Checker, i: u32, want: Type) ![]const u8 {
 
 /// Declare an exact import with its export signature: the usual C-call declaration
 /// erases pointers. Otherwise call by name in the side file, where `c.h` is visible.
-pub fn importedEntry(c: *Checker, h: *c_header.Header, native: []const u8, name: []const u8, ft: *const FnType, want: Type, exact_symbol: ?[]const u8) ![]const u8 {
+pub fn importedEntry(c: *Checker, h: *C.Header, native: []const u8, name: []const u8, ft: *const FnType, want: Type, exact_symbol: ?[]const u8) ![]const u8 {
     const t = if (want.isOptional()) want.item() else want;
     const list = &c.table.list.fn_entries;
     for (list.items) |x| {

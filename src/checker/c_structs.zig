@@ -18,7 +18,7 @@ const std = @import("std");
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const Type = C.Type;
 const CType = c_header.CType;
 const Checker = @import("../checker.zig").Checker;
@@ -84,7 +84,7 @@ pub fn unbuilt(types: Infos, t: Type) ?[]const u8 {
 /// one restated member for member, or one not built yet, known only behind a pointer, whose
 /// `C.CRecord.unbuilt` says why (see the file's header). Each record it holds by value is
 /// made too, and each one built is added to `h.used`, for the side file.
-pub fn recordType(ts: *Types, h: *c_header.Header, spelling: []const u8, src: *const diag.Source) error{OutOfMemory}!Type {
+pub fn recordType(ts: *Types, h: *C.Header, spelling: []const u8, src: *const diag.Source) error{OutOfMemory}!Type {
     const arena = ts.arena;
     const key: Types.Made.CSpelling = .{ .header = h.path, .spelling = spelling };
     if (ts.made.get(.{ .c_record = &key })) |i| return Type.ofNamed(i);
@@ -132,7 +132,7 @@ pub const union_mark = "|";
 
 /// Fills `record`, the record `spelling` of `h`, shown as `name`, and `fields`, those a body
 /// reaches, from the table; or why it can't be restated member for member.
-fn restated(ts: *Types, h: *c_header.Header, spelling: []const u8, name: []const u8, src: *const diag.Source, record: *C.CRecord, fields: *std.ArrayList(TypeInfo.Field)) error{OutOfMemory}!?[]const u8 {
+fn restated(ts: *Types, h: *C.Header, spelling: []const u8, name: []const u8, src: *const diag.Source, record: *C.CRecord, fields: *std.ArrayList(TypeInfo.Field)) error{OutOfMemory}!?[]const u8 {
     const arena = ts.arena;
     const rec = h.table.?.records.get(spelling) orelse return try std.fmt.allocPrint(arena, "`{s}` is a C struct `c.h` declares without its fields, so it is reached only through a pointer C hands over, and its value is", .{name});
     const kind = if (rec.@"union") "union" else "struct";
@@ -266,7 +266,7 @@ fn representableLayout(rec: c_header.Record) bool {
 /// (`unbuilt`, which names it).
 const Member = union(enum) { type: Type, held, nested: []const u8, unbuilt: []const u8 };
 
-fn member(ts: *Types, h: *c_header.Header, src: *const diag.Source, ct: CType, m: *C.CRecord.Member) error{OutOfMemory}!Member {
+fn member(ts: *Types, h: *C.Header, src: *const diag.Source, ct: CType, m: *C.CRecord.Member) error{OutOfMemory}!Member {
     switch (ct) {
         // A pointer, `?Ptr<T>`, as a pointer result is (`c_names.pointerHere`), to a function too.
         .pointer => |p| {
@@ -418,7 +418,7 @@ fn accessorFix(c: *Checker, r: *const C.CRecord, object: *const ast.Expr, name: 
 /// The field macro `mac`, `name`, of `h`, names in C struct `s`, read from `object`: a
 /// field of `s`'s type that reaches it, made the first time (see `CField.macro`); null
 /// after the error of a path that reaches no field.
-fn macroField(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, h: *c_header.Header, mac: c_header.Macro) !?u32 {
+fn macroField(c: *Checker, s: u32, object: *const ast.Expr, name: ast.Name, h: *C.Header, mac: c_header.Macro) !?u32 {
     const text = try oneSpace(c.arena, mac.at.text);
     for (c.table.typeAt(s).fields, 0..) |f, k| if (f.c.?.macro != null and std.mem.eql(u8, f.name, name.text)) return @intCast(k);
     // The names, each macro among them expanded once, as the preprocessor rescans.

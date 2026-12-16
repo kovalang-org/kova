@@ -5,29 +5,9 @@ const declAt = @import("checked.zig").declAt;
 const std = @import("std");
 const Writer = std.Io.Writer;
 const C = @import("checked.zig");
-const primitiveCType = @import("c_type_spelling.zig").primitiveCType;
-
-/// The name of type `t` as an error at the entry says it, and the header: a number's, or a
-/// struct's or an enum's own, without its module's.
-pub fn typeName(types: C.Decls, t: C.Type) []const u8 {
-    const i = t.base().namedIndex() orelse return @tagName(t);
-    const name = declAt(types, i).name;
-    return if (std.mem.lastIndexOf(u8, name, "::")) |k| name[k + 2 ..] else name;
-}
-
-/// The raw pointer type `t` as an error at the entry says it: `AnyPtr`, `Ptr<?Ptr<u8>>`, an
-/// `export fn` type as written, a `c.h` function pointer type by its typedef's name, which may
-/// be null with no `?`. Read from declarations alone: the signature an `export fn` type points
-/// to is never compiled, so it has no layout.
-pub fn rawTypeName(a: std.mem.Allocator, types: C.Decls, t: C.Type) ![]const u8 {
-    const to = declAt(types, t.base().namedIndex().?).pointee.?;
-    if (to.namedIndex()) |k| if (declAt(types, k).c_signature != null) return declAt(types, k).name;
-    if (to == .void) return "AnyPtr";
-    const pointer = if (to.base().namedIndex()) |k| declAt(types, k).pointee else null;
-    const typedef = if (pointer) |p| if (p.namedIndex()) |k| declAt(types, k).c_signature != null and declAt(types, k).export_fn == null else false else false;
-    const inner = if (pointer != null) try rawTypeName(a, types, to) else typeName(types, to);
-    return std.fmt.allocPrint(a, "Ptr<{s}{s}>", .{ if (to.isOptional() and !typedef) "?" else "", inner });
-}
+const spelling = @import("c_type_spelling.zig");
+const primitiveCType = spelling.primitiveCType;
+const typeName = spelling.typeName;
 
 /// What the raw pointer `t`, `Ptr<T>` or `?Ptr<T>`, points to, as the header writes it, then the
 /// space before its `*`: `uint32_t `, `void `, `uint8_t *` of a `?Ptr<?Ptr<u8>>`.

@@ -3,9 +3,8 @@ const std = @import("std");
 const abi = @import("cread_c");
 const reader = @import("c_header_reader.zig");
 const wire = @import("c_header_wire.zig");
-const closure = @import("c_include_closure.zig");
-const Stamp = closure.Stamp;
-const Source = closure.Source;
+const Stamp = wire.Stamp;
+const Source = wire.Source;
 const Target = @import("target.zig").Target;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
@@ -90,7 +89,7 @@ const Trace = struct {
     inputs: std.StringArrayHashMapUnmanaged(?Source) = .empty,
 
     fn observations(t: *const Trace) !wire.Trace {
-        const items = try t.temp.alloc(closure.Observation, t.inputs.count());
+        const items = try t.temp.alloc(wire.Observation, t.inputs.count());
         for (items, t.inputs.keys(), t.inputs.values()) |*obs, path, source| {
             obs.* = .{ .path = .from(t.root, path), .source = source };
         }
@@ -149,7 +148,7 @@ const Trace = struct {
             return;
         }
         // Limit indexing memory even for unusually large search paths/closures.
-        if (t.inputs.count() >= closure.max_inputs) {
+        if (t.inputs.count() >= wire.max_inputs) {
             t.valid = false;
             return;
         }

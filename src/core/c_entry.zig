@@ -4,13 +4,13 @@
 //! on a NULL where the declaration names it, before calling the private body.
 const std = @import("std");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const D = @import("descriptor.zig");
 const Foreign = @import("foreign.zig");
 const abi = @import("abi.zig");
-const X = @import("../c_exports.zig");
+const X = @import("../c_type_spelling.zig");
 
 pub const Param = struct {
     convert: union(enum) {

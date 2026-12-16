@@ -281,7 +281,7 @@ fn takesAddress(c: *Checker) bool {
 }
 
 const dropsCleanup = @import("held.zig").dropsCleanup;
-const Walk = @import("../checked_walk.zig").Walk(*Init, false);
+const Walk = @import("../checked.zig").walk.Walk(*Init, false);
 const Init = struct {
     c: *Checker,
     removing: bool,

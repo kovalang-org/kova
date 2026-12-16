@@ -1,7 +1,7 @@
 //! The checked std heap recipes reject NaN before acquiring an item or run.
 const std = @import("std");
 const D = @import("descriptor.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const Kind = @import("../instances.zig").HeapCheck;

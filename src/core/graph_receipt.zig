@@ -184,7 +184,7 @@ pub const Lane = struct {
         for (p.tasks.items) |r| {
             const key = if (r.lexical) |id| try l.closure(p, @backingInt(id)) else l.function(p, r.parent);
             const Saved = @import("task_record.zig").Saved;
-            const OccId = @import("../facts.zig").OccId;
+            const OccId = @import("../checked.zig").facts.OccId;
             const publication: ?struct { OccId, []const Saved, []const u32 } = if (r.publication) |v| .{ v.statement, v.bindings, v.slots } else null;
             l.event("task-recipe", .{ r.names, r.occurrence.site, l.hash(.{ r.args, r.result, r.error_tag, publication, r.bytes }, types) });
             for (std.enums.values(@import("task_record.zig").Callback), r.names) |role, name| {

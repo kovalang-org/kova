@@ -118,7 +118,7 @@ pub fn scan(a: A, table: *const Table, options: checker.CheckOptions, std_key: ?
     const tests = try a.alloc(Fp, table.test_io.len);
     var nf: usize = 0;
     var nt: usize = 0;
-    var headers: std.AutoHashMapUnmanaged(*const @import("../c_header.zig").Table, Fp) = .empty;
+    var headers: std.AutoHashMapUnmanaged(*const @import("../c_header_table.zig").Table, Fp) = .empty;
     var qualified = try std.DynamicBitSetUnmanaged.initEmpty(a, if (files.len == 0) 0 else files[0].modules.paths.len);
     for (table.units, files, scopes) |unit, file, *out| {
         const src = unit.src;

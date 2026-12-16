@@ -1,7 +1,7 @@
 //! A large callee's cheap entry paths. The slow edge calls the original
 //! body, with the original arguments and site, and repeats the tests.
 const std = @import("std");
-const F = @import("../../facts.zig");
+const F = @import("../../checked.zig").facts;
 const G = @import("../graph.zig");
 const Ix = @import("../index.zig");
 const V = @import("../values.zig");

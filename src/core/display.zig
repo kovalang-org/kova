@@ -2,7 +2,7 @@
 //! it never acquires an owner or hands the address of a copy back to source code.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const D = @import("descriptor.zig");

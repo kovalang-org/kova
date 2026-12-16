@@ -2,7 +2,7 @@
 //! only the pointer in that pair, or an inline array's source place, backs items.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const target = @import("../target.zig");
 const G = @import("graph.zig");
 const V = @import("values.zig");

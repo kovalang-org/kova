@@ -21,7 +21,7 @@ const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const diag = @import("../diag.zig");
 
 const tables = @import("tables.zig");

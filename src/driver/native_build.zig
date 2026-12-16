@@ -9,7 +9,6 @@ const native_protocol = @import("../native/report.zig");
 const native_target = @import("../native/machine.zig");
 const static_link = @import("../native/static_link.zig");
 const static_closure = @import("../native/static_closure.zig");
-const store = @import("../store.zig");
 const io_backend = @import("../io_backend.zig");
 const C = @import("../checked.zig");
 const package = @import("../package.zig");
@@ -18,7 +17,7 @@ const cflags = @import("../cflags.zig");
 const c_tools = @import("../c_tools.zig");
 const objects = @import("../objects.zig");
 const diag = @import("../diag.zig");
-const deps = @import("../deps.zig");
+const store = @import("../store.zig");
 const std_c = @import("../std_c.zig");
 const io_failure = @import("../io_failure.zig");
 const launch = @import("../host/launch.zig");
@@ -41,7 +40,7 @@ const takenMembers = @import("link_report.zig").takenMembers;
 const withMembers = @import("link_report.zig").withMembers;
 const withoutWhyLoad = @import("link_report.zig").withoutWhyLoad;
 const object_symbols = @import("../object_symbols.zig");
-const shownFile = @import("../c_header.zig").shownFile;
+const shownFile = @import("../c_header_table.zig").shownFile;
 const streamOutput = @import("package_io.zig").streamOutput;
 const writeTemp = @import("package_io.zig").writeTemp;
 
@@ -133,7 +132,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
     if (entry == .tests and prepared.fragments.len == 0) return .{ .declined = null };
     const side_module = try native_cc.sideModule(a, module);
     for (std_calls, 0..) |called, m| if (called) {
-        _ = (try io_failure.at(.{ .cache = .{ .name = "std-c", .dir = (try deps.cachePath(a, env, "std-c")).? } }, std_c.dir(a, io, env, m))).?;
+        _ = (try io_failure.at(.{ .cache = .{ .name = "std-c", .dir = (try store.cachePath(a, env, "std-c")).? } }, std_c.dir(a, io, env, m))).?;
     };
     const chosen = systemCompiler(io, env, release, runtime, target);
     var chosen_words = std.mem.tokenizeScalar(u8, chosen, ' ');
@@ -162,7 +161,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         .io_auto = eligibility == .eligible,
     };
     var cache: objects.Objects = .init(a, io, env, build);
-    var ns, const package_objs, const defining = (try packageObjects(a, io, out, side_module, c, compiler, try c_build.sides(a), try c_build.sources(a), &cache)) orelse return .failed;
+    var ns, const package_objs, const defining = (try packageObjects(a, io, out, side_module, packages, c, compiler, try c_build.sides(a), try c_build.sources(a), &cache)) orelse return .failed;
     var object: Io.Writer.Allocating = .init(code);
     // The runtime, under its own names: the install's, macOS's archive or a glibc host's
     // object; else, under a sanitizer, for another Linux or on a host of another C library (a
@@ -182,7 +181,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         },
         else => |e| return e,
     };
-    if (try runtimeClash(a, out, runtime_symbols, module, defining, &ns, library)) return .failed;
+    if (try runtimeClash(a, out, runtime_symbols, module, packages, defining, &ns, library)) return .failed;
     const laid: native_cc.Prepared = .{ .fragments = (try layoutSeeded(a, env, out, target.arch, macos, prepared.fragments)) orelse return .failed };
     native_cc.writeObject(code, laid, target, &ns, sanitizer_mode, &object.writer) catch |err| switch (err) {
         error.Unsupported => @panic("core: admitted C object could not be written"),
@@ -215,7 +214,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         };
         break :checked try std.mem.concat(a, Defining, &.{ defining, std_defining, &.{.{ .by = .kova, .symbols = own_symbols }} });
     };
-    if ((checked.len != 0 or module.c_headers.len != 0) and try duplicates(a, out, module, checked, core)) return .failed;
+    if ((checked.len != 0 or module.c_headers.len != 0) and try duplicates(a, out, module, packages, checked, core)) return .failed;
     const obj_path = if (library) exe else try std.fs.path.join(a, &.{ build.path, "kova-code.o" });
     try writeTemp(io, obj_path, object.written());
     // The C compiler of a runtime compiled here, or its flags, may refuse the epoll backend
@@ -270,13 +269,13 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             try out.print("{s}\n{s}", .{ e, linked.stderr });
             return .failed;
         }
-        if (!try linkFailed(a, env, out, module, c, linked, runtime.sanitizer(), checked))
+        if (!try linkFailed(a, env, out, module, packages, c, linked, runtime.sanitizer(), checked))
             try out.print("error[c-link]: cannot link the native program\n{s}{s}", .{ linked.stdout, linked.stderr });
         return .failed;
     }
     if (taken.len != 0) {
         const members = try takenMembers(a, io, taken, c.libs);
-        if (members.len != 0 and try duplicates(a, out, module, try withMembers(a, checked, members), core)) {
+        if (members.len != 0 and try duplicates(a, out, module, packages, try withMembers(a, checked, members), core)) {
             Io.Dir.cwd().deleteFile(io, exe) catch {};
             return .failed;
         }
@@ -294,7 +293,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
 /// them are spellings no object links (a `c.h` macro, typedef or constant, a word of a side
 /// file's text), which can't meet the runtime's symbols. Names the image defines itself, as
 /// bridges and test entries, are renamed with their uses.
-fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.Symbol, module: C.Module, linked: []const Defining, ns: *@import("../c_namespace.zig").Namespace, library: bool) !bool {
+fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.Symbol, module: C.Module, packages: package.PackageRows, linked: []const Defining, ns: *@import("../c_namespace.zig").Namespace, library: bool) !bool {
     // Checked even when `ns` reserved nothing: it never sees the side objects' symbols, and a
     // Mach-O asm label's `_kova_` in a side file's text isn't a word it reserves.
     var kept: std.StringHashMapUnmanaged(void) = .empty;
@@ -326,13 +325,13 @@ fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.S
         // leaves out of line is in an object's symbols.
         const t = h.table;
         for (t.functions.keys(), t.functions.values()) |name, f| if (!f.defined or listed(t.symbols, name)) if (try clashes(a, &kept, &found, f.symbol)) {
-            try diags.items.append(a, try headerClash(a, &diags, h, f.at, try shownFile(a, h.path, h.shown, f.at.file), if (std.mem.eql(u8, name, f.symbol))
+            try diags.items.append(a, try headerClash(a, &diags, packages, h, f.at, try shownFile(a, h.path, h.shown, f.at.file), if (std.mem.eql(u8, name, f.symbol))
                 try diags.print("`{s}`, a C name `{s}` declares, is one {s}", .{ name, h.shown, why })
             else
                 try diags.print("`{s}`, the symbol `{s}` gives `{s}` by an asm label, is one {s}", .{ f.symbol, h.shown, name, why }), prefix));
         };
         for (t.globals.keys(), t.globals.values()) |name, g| if (g.symbol) |symbol| if (try clashes(a, &kept, &found, symbol)) {
-            try diags.items.append(a, try headerClash(a, &diags, h, g.at, try shownFile(a, h.path, h.shown, g.at.file), if (std.mem.eql(u8, name, symbol))
+            try diags.items.append(a, try headerClash(a, &diags, packages, h, g.at, try shownFile(a, h.path, h.shown, g.at.file), if (std.mem.eql(u8, name, symbol))
                 try diags.print("`{s}`, a C name `{s}` declares, is one {s}", .{ name, h.shown, why })
             else
                 try diags.print("`{s}`, the symbol `{s}` gives `{s}` by an asm label, is one {s}", .{ symbol, h.shown, name, why }), prefix));
@@ -342,7 +341,7 @@ fn runtimeClash(a: Allocator, out: *Io.Writer, runtime: []const object_symbols.S
     // What only the C compiler saw of a `c.h`, through a branch kova's reader didn't take.
     for (linked) |o| if (o.by == .side) for (o.symbols) |sym| if (try clashes(a, &kept, &found, sym.name)) {
         const h = o.by.side;
-        try diags.items.append(a, try headerClash(a, &diags, h, h.asked, h.asked.file, try diags.print("`{s}`, a C name the C kova compiles to call `{s}`'s inline functions links, is one {s}", .{ sym.name, h.shown, why }), prefix));
+        try diags.items.append(a, try headerClash(a, &diags, packages, h, h.asked, h.asked.file, try diags.print("`{s}`, a C name the C kova compiles to call `{s}`'s inline functions links, is one {s}", .{ sym.name, h.shown, why }), prefix));
     };
     if (diags.items.items.len != 0) {
         try diag.render(out, diags.items.items);
@@ -447,7 +446,7 @@ fn sourceClashes(a: Allocator, diags: *diag.List, kept: *const std.StringHashMap
 }
 
 /// A clash of `h`'s C at `at`, in `file` as messages name it.
-fn headerClash(a: Allocator, diags: *diag.List, h: C.CHeader, at: @import("../c_header.zig").Where, file: []const u8, message: []const u8, prefix: []const u8) !diag.Diagnostic {
+fn headerClash(a: Allocator, diags: *diag.List, packages: package.PackageRows, h: C.CHeader, at: @import("../c_header_table.zig").Where, file: []const u8, message: []const u8, prefix: []const u8) !diag.Diagnostic {
     return .{
         .name = "c-name",
         .file = file,
@@ -455,7 +454,7 @@ fn headerClash(a: Allocator, diags: *diag.List, h: C.CHeader, at: @import("../c_
         .col = at.col,
         .line_text = at.text,
         .message = message,
-        .fix = if (h.dep) |dep|
+        .fix = if (packages.get(h.dep)) |dep|
             try diags.print("`{s}` is its author's C: {s}", .{ h.shown, try dep.anotherVersion(a) })
         else
             try diags.print("rename it in `{s}` and in the C that defines it: {s}", .{ h.shown, prefix }),
@@ -549,7 +548,7 @@ const Cross = struct {
         const bin = std.fs.path.dirname(try std.process.executablePathAlloc(io, a)).?;
         const arch = target.arch;
         const triple = try std.fmt.allocPrint(a, "--target={s}-linux-musl", .{arch.triple()});
-        const flags = try cflags.cross(a, arch.triple(), std.fs.path.dirname(try Static.libc.path(a, bin, arch)).?, try @import("../c_header.zig").linuxIncludes(a, io, arch));
+        const flags = try cflags.cross(a, arch.triple(), std.fs.path.dirname(try Static.libc.path(a, bin, arch)).?, try @import("../c_header_profile.zig").linuxIncludes(a, io, arch));
         var archives: std.ArrayList([]const u8) = .empty;
         try archives.append(a, "-Wl,--start-group");
         for (Static.supportArchives(checked_heap)) |input| {

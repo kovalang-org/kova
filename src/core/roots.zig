@@ -1,7 +1,7 @@
 //! Typed boundary recipes for startup and test launchers.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const Text = @import("text.zig");

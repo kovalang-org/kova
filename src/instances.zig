@@ -19,7 +19,7 @@
 const std = @import("std");
 const C = @import("checked.zig");
 const Type = C.Type;
-const checked_walk = @import("checked_walk.zig");
+const checked_walk = @import("checked.zig").walk;
 
 const Error = error{OutOfMemory};
 
@@ -80,7 +80,7 @@ fn Specialize(comptime Ctx: type, comptime emit: bool) type {
         arena: std.mem.Allocator,
         ctx: Ctx,
         defaults: *const DefaultBindings = &.empty,
-        instance: u32 = @import("facts.zig").BodyKey.template,
+        instance: u32 = @import("checked.zig").facts.BodyKey.template,
 
         const Self = @This();
         const Walk = checked_walk.Walk(Self, emit);
@@ -265,7 +265,7 @@ test "specialization shares unchanged nodes and reads defaults without modifying
 }
 
 test "checked occurrences survive shared nodes, defaults, omitted calls and anonymous frames" {
-    const F = @import("facts.zig");
+    const F = @import("checked.zig").facts;
     const Instance = struct {
         replacement: Type,
         omit: bool,

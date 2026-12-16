@@ -5,7 +5,7 @@
 const std = @import("std");
 const h = @import("c_header_table.zig");
 const Target = @import("target.zig").Target;
-const Observation = @import("c_include_closure.zig").Observation;
+const Io = std.Io;
 const table_magic = "KCR\x01";
 const receipt_magic = "KCP\x01";
 
@@ -37,6 +37,40 @@ pub const Profile = struct {
         }
         return true;
     }
+};
+
+pub const max_inputs = 8192;
+
+pub const Stamp = struct {
+    kind: Io.File.Kind = .file,
+    inode: u64,
+    size: u64,
+    mtime: i96,
+    ctime: i96,
+
+    pub fn of(s: Io.File.Stat) ?Stamp {
+        if (s.kind != .file) return null;
+        return observed(s);
+    }
+
+    pub fn observed(s: Io.File.Stat) Stamp {
+        // Search directories are checked for identity (the compiler deduplicates
+        // them), not contents. The negative probes track names within them.
+        if (s.kind == .directory) return .{ .kind = s.kind, .inode = s.inode, .size = 0, .mtime = 0, .ctime = 0 };
+        return full(s);
+    }
+
+    pub fn full(s: Io.File.Stat) Stamp {
+        return .{ .kind = s.kind, .inode = s.inode, .size = s.size, .mtime = s.mtime.nanoseconds, .ctime = s.ctime.nanoseconds };
+    }
+};
+
+pub const Source = struct { stamp: Stamp, digest: ?[32]u8 = null };
+pub const Observation = struct {
+    path: Path,
+    source: ?Source,
+    directory_listing: bool = false,
+    fixed_path: bool = false,
 };
 
 pub const Trace = struct { portable: bool, observations: []Observation };

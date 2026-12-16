@@ -36,7 +36,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const C = @import("checked.zig");
 const cflags = @import("cflags.zig");
-const deps = @import("deps.zig");
+const store = @import("store.zig");
 const objects = @import("objects.zig");
 const package = @import("package.zig");
 const c_cache = @import("c_cache.zig");
@@ -66,7 +66,7 @@ const day_ns = 24 * 60 * 60 * std.time.ns_per_s;
 /// The real path so the source paths, `-I` flags and joined-object keys are the same
 /// through the runner's per-case cache symlinks as in the prebuild.
 fn cacheRoot(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !?[]const u8 {
-    const root = try deps.cacheDir(arena, io, env, "std-c") orelse return null;
+    const root = try store.cacheDir(arena, io, env, "std-c") orelse return null;
     return try Io.Dir.cwd().realPathFileAlloc(io, root, arena);
 }
 
@@ -128,7 +128,7 @@ fn writeTree(arena: Allocator, io: Io, root: []const u8, m: usize) ![]const u8 {
 /// embedded header, so this doesn't create or resolve the cache root. A build writes the
 /// tree through `dir`; both paths lead to the same tree through any cache symlink. Null as `dir`.
 pub fn treePath(arena: Allocator, env: *const std.process.Environ.Map, m: usize) !?[]const u8 {
-    const root = try deps.cachePath(arena, env, "std-c") orelse return null;
+    const root = try store.cachePath(arena, env, "std-c") orelse return null;
     const tree = treeName(m);
     return try std.fs.path.join(arena, &.{ root, &tree });
 }

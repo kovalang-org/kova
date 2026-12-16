@@ -2,7 +2,8 @@
 //! carries its type, and every operation that can panic carries its source location.
 
 const std = @import("std");
-const c_header = @import("c_header.zig");
+const C = @This();
+const c_header = @import("c_header_table.zig");
 const pointer_bits = @import("target.zig").pointer_bits;
 const max_size = @import("target.zig").max_size;
 pub const BinOp = @import("ast.zig").BinOp;
@@ -576,14 +577,51 @@ pub const ExportConst = struct {
     doc: []const []const u8,
 };
 
+/// A package's `c.h` in a build: one for each package a file of which imports `c`.
+pub const Header = struct {
+    /// What the C names of its functions start with, after `kova_c_`: the package's name,
+    /// empty with no manifest.
+    prefix: []const u8,
+    /// Its path, absolute, which the side file includes.
+    path: []const u8,
+    /// As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
+    shown: []const u8,
+    /// The dependency it is of; null for the package being built's.
+    dep: ?@import("diag.zig").PackageId = null,
+    /// Null when the package has none.
+    table: ?c_header.Table,
+    /// Each `c::` name the side file asserts, in the order first used. False for a
+    /// name reached only by a named adapter in the side file: no program extern.
+    used: std.StringArrayHashMapUnmanaged(bool) = .empty,
+    /// Each field the program reaches through a `#define` of `c.h`, `st.st_mtime`: the side
+    /// file asserts it through the macro's own name. The checker adds to it.
+    macro_fields: std.ArrayListUnmanaged(MacroField) = .empty,
+    /// Each `export fn`, by its index in the checker's signatures, passed where C takes a
+    /// pointer to a function of `type`, once for each: the image defines its entry of
+    /// that type (see `checker/c_callbacks.zig`). The checker adds to it.
+    callbacks: std.ArrayListUnmanaged(Callback) = .empty,
+    pointer_calls: std.ArrayListUnmanaged(PointerCall) = .empty,
+
+    /// The header as read, for another check: none of what a check adds (`used`,
+    /// `macro_fields`, `callbacks`, `pointer_calls`; a callback's index is of its own check's signatures), over
+    /// the same `table`, which a check only reads.
+    pub fn fresh(h: *const Header) Header {
+        return .{ .prefix = h.prefix, .path = h.path, .shown = h.shown, .dep = h.dep, .table = h.table };
+    }
+};
+
+/// A field reached through macro `name`, of record `holder` as C writes it, `struct stat`:
+/// where C puts it, and its size.
+pub const MacroField = struct { holder: []const u8, name: []const u8, offset: u64, size: u64, at: c_header.Where };
+
 /// A package's `c.h`, as the program uses it. Native calls link to the declared symbols
 /// or to wrappers in a side file that includes `c.h` and checks it against the table.
 pub const CHeader = struct {
     /// Its path, absolute.
     path: []const u8,
-    /// As messages name it, and its dependency (see `c_header.Header`).
+    /// As messages name it, and its dependency (see `Header`).
     shown: []const u8,
-    dep: ?c_header.Dep,
+    dep: ?@import("diag.zig").PackageId,
     /// `std`'s own, whose C a build has only where it calls it (`std_c.zig`).
     in_std: bool = false,
     /// The first `import c` of it: where an error of its C with no line of its own is shown.
@@ -593,7 +631,7 @@ pub const CHeader = struct {
     names: []const []const u8,
     externs: []const Extern,
     /// Each field reached through a macro, asserted through the macro's name.
-    macro_fields: []const c_header.MacroField = &.{},
+    macro_fields: []const MacroField = &.{},
     /// Each `export fn` passed where a C function pointer of the header's is taken, once for
     /// each C type.
     callbacks: []const Callback = &.{},
@@ -1207,8 +1245,8 @@ pub const Function = struct {
     body: Body,
 
     pub const DispatchSignature = struct {
-        formals: []const @import("value_types.zig").ValueTypeId,
-        result: @import("value_types.zig").ValueTypeId,
+        formals: []const value_types.ValueTypeId,
+        result: value_types.ValueTypeId,
     };
 
     /// Trace and comment text only; never part of a symbol or identity.
@@ -1388,7 +1426,7 @@ pub const Test = struct {
 pub const TestIo = enum { none, real, simulated };
 
 pub const Body = struct {
-    facts: ?*const @import("facts.zig").Body = null,
+    facts: ?*const facts.Body = null,
     locals: []Local,
     stmts: []Stmt,
     /// The body's `}`, where it drops its locals: the line a cleanup's frame names.
@@ -1496,7 +1534,7 @@ pub const Call = struct {
     }
 };
 
-/// `checked_walk.zig` visits each statement kind by reflection.
+/// `walk.Walk` visits each statement kind by reflection.
 pub const Stmt = union(enum) {
     local: LocalInit,
     assign: Assign,
@@ -1977,7 +2015,7 @@ pub const Expr = struct {
         };
     }
 
-    /// `checked_walk.zig` visits ordinary expression kinds by reflection.
+    /// `walk.Walk` visits ordinary expression kinds by reflection.
     pub const Kind = union(enum) {
         /// The value always fits `type`.
         int: i128,
@@ -2253,3 +2291,1641 @@ pub const Anon = struct {
 
     pub const Capture = struct { local: u32, value: *Expr };
 };
+
+/// Canonical checked value types and their target-independent shapes.
+pub const value_types = struct {
+    pub const Access = enum { read, write };
+    pub const Ownership = enum { copy, own };
+
+    /// A structural type key. Reuse the checked type interner for leaves and for
+    /// the order of wrappers; the semantic constructor describes the success
+    /// leaf, except for places of whole objects. No target pointer type is interned.
+    pub const ValueTypeId = struct {
+        source: C.Type,
+        mode: ValueTypeId.Mode = .value,
+
+        pub const Mode = enum(u8) {
+            value,
+            copy,
+            read_view,
+            write_view,
+            read_place,
+            write_place,
+            read_place_leaf,
+            write_place_leaf,
+            write_place_success,
+            callback,
+            item_run,
+            group_handle,
+        };
+
+        pub const Type = union(enum) {
+            unit,
+            data: struct { source: C.Type, ownership: Ownership },
+            view: struct { source: C.Type, access: Access },
+            place: struct { stored: ValueTypeId, access: Access },
+            optional: ValueTypeId,
+            result: struct { ok: ValueTypeId, err: ValueTypeId },
+            callback: C.Type,
+            item_run: C.Type,
+            group_handle,
+        };
+
+        /// A read-only return origin carries any optional tags around the
+        /// payload's place; the caller need not have a stored optional cell.
+        pub fn readOriginMode(source: C.Type) ValueTypeId.Mode {
+            return if (source.isOptional()) .read_place_leaf else .read_place;
+        }
+
+        pub fn with(v: ValueTypeId, source: C.Type) ValueTypeId {
+            return .{ .source = source, .mode = v.mode };
+        }
+
+        pub fn withMode(v: ValueTypeId, mode: ValueTypeId.Mode) ValueTypeId {
+            return .{ .source = v.source, .mode = mode };
+        }
+
+        /// `write_place_success` names a result whose success is a place; of a
+        /// type that isn't a result (the success `try` hands on), it is that place.
+        pub fn canonical(v: ValueTypeId) ValueTypeId {
+            return if (v.mode == .write_place_success and !v.source.isUnion()) v.withMode(.write_place) else v;
+        }
+
+        pub fn unpack(id: ValueTypeId, types: C.Decls) ValueTypeId.Type {
+            const v = id.canonical();
+            switch (v.mode) {
+                .read_place, .write_place => return .{ .place = .{
+                    .stored = .{ .source = v.source },
+                    .access = if (v.mode == .read_place) .read else .write,
+                } },
+                .group_handle => return .group_handle,
+                else => {},
+            }
+            const t = v.source;
+            if (t.isOptional()) return .{ .optional = v.with(t.item()) };
+            if (t.isUnion()) return .{ .result = .{ .ok = v.with(t.unionValue()), .err = .{ .source = t.unionError() } } };
+            if (t == .void) return .unit;
+            const d = declaration(types, t);
+            return switch (v.mode) {
+                .value, .copy => if (d != null and d.?.slice != null)
+                    .{ .view = .{ .source = t, .access = .read } }
+                else
+                    .{ .data = .{ .source = t, .ownership = if (v.mode == .value and owns(types, t)) .own else .copy } },
+                .read_view, .write_view => .{ .view = .{ .source = t, .access = if (v.mode == .read_view) .read else .write } },
+                .read_place_leaf, .write_place_leaf => .{ .place = .{
+                    .stored = .{ .source = t },
+                    .access = if (v.mode == .read_place_leaf) .read else .write,
+                } },
+                .callback => .{ .callback = t },
+                .item_run => .{ .item_run = if (d) |decl| decl.slice orelse t else t },
+                .read_place, .write_place, .write_place_success, .group_handle => unreachable,
+            };
+        }
+
+        pub fn needsDrop(v: ValueTypeId, types: C.Decls) bool {
+            return switch (v.unpack(types)) {
+                .data => |d| d.ownership == .own,
+                .item_run => |t| owns(types, t),
+                .optional => |inner| inner.needsDrop(types),
+                .result => |r| r.ok.needsDrop(types) or r.err.needsDrop(types),
+                else => false,
+            };
+        }
+    };
+
+    fn declaration(types: C.Decls, t: C.Type) ?*const C.TypeDecl {
+        return if (t.namedIndex()) |i| declAt(types, i) else null;
+    }
+
+    fn owns(types: C.Decls, t: C.Type) bool {
+        const leaf = t.base();
+        if (leaf.isUnion()) return owns(types, leaf.unionValue()) or owns(types, leaf.unionError());
+        if (leaf == .string) return true;
+        return if (declaration(types, leaf)) |d| d.needs_drop else false;
+    }
+
+    /// The address lane belongs to the lowered form rather than the checker's
+    /// source types. Realizing its width and classifying it at calls are separate.
+    pub const Lane = union(enum) { scalar: C.Type, vector: C.Type, ptr };
+    pub const Niche = union(enum) { none, null_ptr, zero_field: u32 };
+
+    pub const Shape = union(enum) {
+        unit,
+        lane: Lane,
+        raw_pointer: C.Type,
+        function: C.Type,
+        address: ValueTypeId,
+        object: C.Type,
+        copy_view: C.Type,
+        c_object: *const C.CRecord,
+        string: enum { owned, non_owning },
+        slice: C.Type,
+        optional: struct { payload: ValueTypeId, niche: Niche },
+        result: struct { ok: ValueTypeId, err: ValueTypeId },
+        interface: C.Type,
+        callback: C.Type,
+        item_run: C.Type,
+        group_handle,
+
+        fn niche(shape: Shape, types: C.Decls) Niche {
+            return switch (shape) {
+                // A raw pointer's optional is C's `T *`: null is absent, so wrapping a
+                // null `Ptr<T>` (`ptr::nowhere()`) gives `null`.
+                .string, .address, .function, .raw_pointer, .group_handle => .null_ptr,
+                .object, .copy_view => |t| if (declaration(types, t).?.null_field) |f| .{ .zero_field = f } else .none,
+                else => .none,
+            };
+        }
+    };
+
+    /// Children are symbolic type keys, not flattened byte layouts. The type
+    /// declaration supplies field order, variant arms, array length and C contract.
+    pub fn layout(types: C.Decls, id: ValueTypeId) Shape {
+        return switch (id.unpack(types)) {
+            .unit => .unit,
+            .data => |d| leafLayout(types, d.source, false, d.ownership),
+            .view => |v| leafLayout(types, v.source, true, .copy),
+            .place => |p| .{ .address = p.stored },
+            .optional => |p| .{ .optional = .{ .payload = p, .niche = value_types.layout(types, p).niche(types) } },
+            .result => |r| .{ .result = .{ .ok = r.ok, .err = r.err } },
+            .callback => |f| .{ .callback = f },
+            .item_run => |t| .{ .item_run = t },
+            .group_handle => .group_handle,
+        };
+    }
+
+    /// Descriptor leaf layout needs only the source type and its declared slice
+    /// item, so the facts producer can query it before checked declarations exist.
+    pub fn descriptorLayout(t: C.Type, slice_item: ?C.Type, ownership: Ownership) ?Shape {
+        if (t == .string) return .{ .string = if (ownership == .own) .owned else .non_owning };
+        return if (slice_item) |item| .{ .slice = item } else null;
+    }
+
+    /// A read view of a number, `bool` or vector is a copy of its lanes: it
+    /// keeps nothing of the storage it was read from.
+    pub fn laneView(t: C.Type) bool {
+        return t.isNumber() or t == .bool or t.isLanes();
+    }
+
+    fn leafLayout(types: C.Decls, t: C.Type, view: bool, ownership: Ownership) Shape {
+        const d = declaration(types, t);
+        if (d) |decl| std.debug.assert(!decl.generic and t != .err);
+        if (descriptorLayout(t, if (d) |decl| decl.slice else null, ownership)) |shape| return shape;
+        if (t.isLanes()) return .{ .lane = .{ .vector = t } };
+        const decl = d orelse return .{ .lane = .{ .scalar = t } };
+        if (decl.interface != null) return .{ .interface = t };
+        if (decl.func != null) return .{ .function = t };
+        if (decl.pointee != null or decl.c_signature != null or decl.export_fn != null) return .{ .raw_pointer = t };
+        if (view) {
+            if (decl.copies_view) return .{ .copy_view = t };
+            return .{ .address = .{ .source = t } };
+        }
+        if (decl.c_record) |record| return .{ .c_object = record };
+        return .{ .object = t };
+    }
+
+    test "optional wrappers preserve presence independently of places and views" {
+        const addressed: C.Type = .ofNamed(0);
+        const record: C.Type = .ofNamed(1);
+        const types: C.Decls = .init(&.{
+            .{ .name = "Addressed", .fields = &.{}, .variants = null, .needs_drop = true },
+            .{ .name = "Record", .fields = &.{}, .variants = null, .copies_view = true },
+        });
+        const view: ValueTypeId = .{ .source = addressed.optional().optional(), .mode = .read_view };
+        const outer = value_types.layout(types, view).optional;
+        try std.testing.expect(outer.niche == .none);
+        const inner = value_types.layout(types, outer.payload).optional;
+        try std.testing.expect(inner.niche == .null_ptr);
+        try std.testing.expect(value_types.layout(types, inner.payload) == .address);
+        const place = value_types.layout(types, .{ .source = addressed.optional(), .mode = .write_place });
+        try std.testing.expect(place == .address and place.address.source.isOptional());
+        try std.testing.expect(value_types.layout(types, .{ .source = record, .mode = .read_view }) == .copy_view);
+        try std.testing.expect(value_types.layout(types, .{ .source = record }) == .object);
+        const opt_string: C.Type = C.Type.string.optional();
+        const opt = value_types.layout(types, .{ .source = opt_string, .mode = .read_view }).optional;
+        try std.testing.expect(opt.niche == .null_ptr and value_types.layout(types, opt.payload).string == .non_owning);
+        try std.testing.expect(value_types.layout(types, .{ .source = C.Type.u64.optional() }).optional.niche == .none);
+        const result = value_types.layout(types, .{ .source = C.Type.errorUnion(opt_string, addressed), .mode = .read_view }).result;
+        try std.testing.expect(!result.ok.needsDrop(types) and result.err.needsDrop(types));
+    }
+};
+
+/// Immutable body facts.
+pub const facts = struct {
+    const V = value_types;
+
+    pub const ValueTypeId = V.ValueTypeId;
+    pub const layout = V.layout;
+
+    pub const OccId = enum(u32) { root, _ };
+    pub const BindingId = enum(u32) { _ };
+    pub const PlaceId = enum(u32) { _ };
+
+    /// Module-local declaration identity. Specialization supplies its interned
+    /// function index, which identifies the canonical substitution in this module.
+    pub const BodyKey = struct {
+        root: Root,
+        instance: u32 = template,
+        lexical: ?*const Frame = null,
+
+        pub const template = std.math.maxInt(u32);
+        pub const Root = packed struct(u32) { ordinal: u31, test_: bool = false };
+        pub const Frame = struct { parent: ?*const Frame, ordinal: u32 };
+
+        pub fn nested(key: BodyKey, a: std.mem.Allocator, ordinal: u32) !BodyKey {
+            const frame = try a.create(Frame);
+            frame.* = .{ .parent = key.lexical, .ordinal = ordinal };
+            var out = key;
+            out.lexical = frame;
+            return out;
+        }
+
+        pub fn hash(key: BodyKey) u64 {
+            var h = std.hash.Wyhash.init(0);
+            h.update(std.mem.asBytes(&key.root));
+            h.update(std.mem.asBytes(&key.instance));
+            var rest = key.lexical;
+            while (rest) |frame| : (rest = frame.parent) h.update(std.mem.asBytes(&frame.ordinal));
+            return h.final();
+        }
+
+        pub fn eql(a: BodyKey, b: BodyKey) bool {
+            if (@as(u32, @bitCast(a.root)) != @as(u32, @bitCast(b.root)) or a.instance != b.instance) return false;
+            var left = a.lexical;
+            var right = b.lexical;
+            while (left != right) {
+                const l = left orelse return false;
+                const r = right orelse return false;
+                if (l.ordinal != r.ordinal) return false;
+                left = l.parent;
+                right = r.parent;
+            }
+            return true;
+        }
+    };
+
+    /// A home is not necessarily a place. In particular, materializing a snapshot
+    /// does not give it the storage identity of the value it snapshots.
+    pub fn TypedValue(comptime Repr: type) type {
+        return struct {
+            type: ValueTypeId,
+            repr: Repr,
+            place: ?PlaceId = null,
+        };
+    }
+
+    pub const Signature = struct {
+        formals: facts.Range,
+        result: ValueTypeId,
+        result_role: enum { returned, yielded } = .returned,
+        in_formal: ?u32 = null,
+        convention: union(enum) { kova, indirect: C.Type, interface: u32, foreign: *const C.ExportFn } = .kova,
+    };
+
+    pub const Role = enum(u3) { root, binding, expression, statement, block, call, destination };
+
+    pub const Occurrence = extern struct {
+        parent: OccId,
+        /// Exclusive end in the original template, including any omitted children.
+        end: u32,
+        meta: packed struct(u32) { role: Role, value: u29 },
+
+        // Reserve an index for untyped rows; even a body with a billion bytes of
+        // checked nodes is far below this limit. Never silently truncate an ID.
+        const no_value = std.math.maxInt(u29);
+
+        pub fn init(parent: OccId, end: u32, role: Role, value: ?u32) Occurrence {
+            return .{ .parent = parent, .end = end, .meta = .{ .role = role, .value = if (value) |i| @intCast(i) else no_value } };
+        }
+
+        pub fn valueIndex(row: Occurrence) ?u32 {
+            return if (row.meta.value == no_value) null else row.meta.value;
+        }
+    };
+
+    pub const Value = struct { type: ValueTypeId, place: ?PlaceId = null };
+    /// An operand base describes transient or unknown backing. A place base can
+    /// also be a path-dependent selection; its projections are not owner homes.
+    pub const Projection = struct {
+        base: union(enum) { place: PlaceId, operand: OccId },
+        step: Projection.Step,
+        result: ?OccId = null,
+
+        pub const Step = union(enum) {
+            field: u32,
+            variant_field: struct { variant: u32, field: u32 },
+            payload,
+            error_arm,
+            item: OccId,
+            item_any,
+            indirection,
+            raw_item: OccId,
+        };
+    };
+
+    pub const Place = union(enum) {
+        /// The direct home, not a path-dependent read selection.
+        binding: BindingId,
+        selection: BindingId,
+        synthetic: Synthetic,
+        projected: Projection,
+    };
+
+    pub const BindingOwner = struct { binding: u32, mode: ValueTypeId.Mode };
+    pub const OwnerHome = struct { place: PlaceId, type: ValueTypeId };
+    pub const Synthetic = struct {
+        value: OccId,
+        role: enum { pending_owner, match_subject, argument_home, item_backing, text_builder, task_result, task_argument },
+    };
+    pub const TemporaryHome = struct { site: u32, place: PlaceId };
+
+    pub const Extent = enum { caller, scope, expression, call, iterator_pass, task_group, lock, match_ };
+    pub const Range = struct {
+        start: u32 = 0,
+        len: u32 = 0,
+
+        pub fn slice(r: facts.Range, items: anytype) @TypeOf(items) {
+            return items[r.start..][0..r.len];
+        }
+    };
+
+    pub const Boundary = struct {
+        // Adjacent words, with the ordinal in the low half of the lookup key.
+        ordinal: u32 = 0,
+        site: OccId,
+        role: enum { binding, argument, foreign_argument, store, returned, yielded, join_input, projection, null_test },
+        input: OccId,
+        destination: union(enum) { binding: BindingId, place: OccId, mode: ValueTypeId.Mode, join: OccId },
+        adjustment: enum { pass, copy, take, borrow, adapt_callback, unwrap, inject_optional, inject_success, inject_error, erase_interface } = .pass,
+        /// For a selected binding, choose the installed home or the adapted
+        /// operand (which need not have a statically known backing place).
+        select: ?enum { home, operand } = null,
+        write_back: bool = false,
+        /// A primitive read through a place that another argument changes or frees, or an
+        /// earlier `mut` one changes in the call: the checker let the call go because a
+        /// primitive is copied at its turn, so a formal that would read it where it lies
+        /// reads a copy made then.
+        copied_at_turn: bool = false,
+        /// Authorizes a call-scoped home when the operand has no place. An `in`
+        /// result may borrow the original backing carried by a copied descriptor,
+        /// never bytes in the argument home itself.
+        materialize_argument: bool = false,
+        borrow_group: ?BindingId = null,
+        borrow_result: ?OccId = null,
+        foreign: ?ForeignOperand = null,
+        items: ?ItemAdaptation = null,
+
+        /// Eager preparation is at the operand's acquisition point. Item
+        /// transfer is at invocation; backing stays with the caller.
+        pub const ItemAdaptation = union(enum) {
+            snapshot: PlaceId,
+            list: ListItems,
+            array: struct { source: OccId, owner: ?PlaceId },
+            forward: PlaceId,
+        };
+
+        pub const ListItems = struct {
+            owner: PlaceId,
+            backing: PlaceId,
+            /// The whole List in the task record, not the parent's operand home.
+            record: ?PlaceId = null,
+        };
+
+        pub const ForeignOperand = enum { value, null_pointer, pointer, snapshot_address, place_address, callback_context, items, string, counted, counted_address };
+    };
+
+    /// Typed acquisition instruction, independent of any release instruction.
+    /// The source type is recovered from the occurrence (including overlays).
+    pub const Storage = struct {
+        place: PlaceId,
+        begin: Point,
+        extent: Extent,
+        acquisition: Acquisition = .cell,
+
+        pub const Acquisition = union(enum) {
+            cell,
+            owned_value: OccId,
+            item_run: OccId,
+            snapshot_backing: OccId,
+            text_builder: OccId,
+            error_payload: OccId,
+            task_result: OccId,
+            task_argument: PlaceId,
+            list_backing: PlaceId,
+        };
+    };
+
+    /// Only a checked std primitive can change an owning run through a raw
+    /// storage boundary. The run keeps responsibility for its remaining suffix
+    /// after a prefix take; the taken value has its own ordinary duty.
+    pub const RunEffect = struct {
+        point: Point,
+        run: BindingId,
+        effect: union(enum) {
+            adopt: BindingId,
+            take_prefix: struct { traversal: OccId, index: BindingId },
+        },
+    };
+
+    /// Component-specific transfer of backing. Join alternatives remain separate
+    /// Boundary rows; storage for a copied aggregate isn't backing evidence.
+    pub const Component = struct {
+        object: OccId,
+        input: OccId,
+        step: union(enum) { field: u32, variant_field: struct { variant: u32, field: u32 } },
+    };
+
+    pub const Capture = struct {
+        source: union(enum) { binding: BindingId, operand: OccId },
+        role: union(enum) { iterator, lexical: BindingId, worker: u32, callee, saved_operand: u32 },
+        type: ValueTypeId,
+        action: enum { snapshot, share_cell, forward, take, narrow },
+        uses: C.Iterate.Uses,
+        delivery: enum { direct, retained_by_task, passed_to_worker } = .direct,
+    };
+
+    pub const CaptureSite = struct { site: OccId, entries: facts.Range };
+
+    /// Lexical pass of an iterator call. The pass exit unwinds up to the
+    /// caller's retained prefix; the caller status-2 edge unwinds the prefix.
+    pub const IteratorPass = struct {
+        site: OccId,
+        call: OccId,
+        scope: OccId,
+        item: ?BindingId,
+        index: ?BindingId,
+        item_mode: ValueTypeId.Mode,
+        caller: TailId,
+
+        pub fn itemType(pass: IteratorPass, body: facts.Body) ?ValueTypeId {
+            const value_ = body.value(pass.call) orelse return null;
+            return value_.type.withMode(pass.item_mode);
+        }
+    };
+
+    pub const TaskRecord = struct {
+        site: OccId,
+        call: OccId,
+        publication: ?OccId,
+        result_home: ?PlaceId = null,
+        group: BindingId,
+        propagates_error: bool,
+
+        /// Ordinal zero is the record-wide checkpoint. Argument instructions
+        /// at a phase are visited in operand order, reversed for cleanup.
+        pub fn argumentPoint(site: OccId, role: Point.Role, ordinal: u32) Point {
+            return .{ .site = site, .role = role, .ordinal = ordinal + 1 };
+        }
+
+        pub const Outcome = enum { unstarted, group_success, group_failure, selected_failure, crossed };
+        pub const Disposition = enum { uninitialized, publish, take_error, dispose };
+
+        /// One disposition per record. Failure selection is a property of the
+        /// group, not a test of a local initiation flag. A non-propagating
+        /// result union publishes both arms as an ordinary value.
+        pub fn disposition(record: TaskRecord, outcome: Outcome) Disposition {
+            return switch (outcome) {
+                .unstarted => .uninitialized,
+                .group_success => if (record.publication != null) .publish else .dispose,
+                .selected_failure => if (record.propagates_error) .take_error else .dispose,
+                .group_failure, .crossed => .dispose,
+            };
+        }
+
+        pub fn resultType(record: TaskRecord, body: facts.Body) ?ValueTypeId {
+            return if (body.value(record.call)) |v| v.type else null;
+        }
+    };
+
+    /// Call-edge borrows separate reservation (when an operand is evaluated)
+    /// from simultaneous activation, and from end/write-back after invocation.
+    pub const CallBorrow = struct {
+        reserve: Point,
+        activate: Point,
+        end: union(enum) { call: Point, group: BindingId, result: OccId },
+        write_back: bool,
+    };
+    pub const Point = struct {
+        site: OccId,
+        role: @This().Role,
+        ordinal: u32 = 0,
+
+        fn order(lhs: Point, rhs: Point) std.math.Order {
+            if (lhs.site != rhs.site) return std.math.order(@backingInt(lhs.site), @backingInt(rhs.site));
+            if (lhs.role != rhs.role) return std.math.order(@backingInt(lhs.role), @backingInt(rhs.role));
+            return std.math.order(lhs.ordinal, rhs.ordinal);
+        }
+
+        pub const Role = enum {
+            entry,
+            begin_expression,
+            acquisition,
+            expression_finish,
+            call_invoke,
+            call_return,
+            install,
+            take,
+            before_replace,
+            expression_end,
+            scope_end,
+            returned,
+            failed_try,
+            break_,
+            continue_,
+            loop_exhausted,
+            iterator_returned,
+            loop_backedge,
+            yielded,
+            resumed,
+            stopped,
+            present,
+            absent,
+            bypass,
+            fatal,
+            group_success,
+            group_failure,
+            task_enqueue,
+            task_unstarted,
+            task_invoked,
+            task_completed,
+        };
+    };
+
+    pub const Target = union(enum) { binding: BindingId, part: PartId, temporary: OccId, projection: PlaceId, storage: PlaceId };
+
+    pub const PartId = struct { root: PlaceId, ordinal: u32 };
+
+    /// Tracking for a store into a strict subplace. Descendant flag ordinals use
+    /// the root's part table and apply to the old value before the new install.
+    pub const PartialReplacement = struct {
+        site: OccId,
+        target: PlaceId,
+        root: PlaceId,
+        exact: ?u32,
+        descendants: facts.Range,
+        rebuild_indirect: bool,
+    };
+    pub const Action = struct {
+        target: facts.Target,
+        kind: enum { drop, drop_remainder, release_storage, transfer, set_live, clear_live, advance_cursor, end_storage, end_borrow, unlock, wait, cancel, publish, take_error, close },
+        guard: enum { always, live } = .always,
+    };
+
+    pub const Cleanup = struct {
+        point: Point,
+        actions: facts.Range = .{},
+        /// A persistent stack of cleanup obligations. The edge unwinds [head, stop).
+        head: TailId = .empty,
+        stop: TailId = .empty,
+        after: facts.Range = .{},
+    };
+
+    pub const TailId = enum(u32) { empty, _ };
+    pub const Tail = struct { parent: TailId, actions: facts.Range };
+
+    pub const TypeEdit = struct { value: u32, type: C.Type };
+    pub const Override = struct {
+        types: []const TypeEdit = &.{},
+        holes: []const facts.Range = &.{},
+    };
+
+    pub const Template = struct {
+        occurrences: []const Occurrence,
+        /// Dense, indexed by the owning occurrence's value index.
+        values: []const ValueRow,
+        binding_count: u32,
+        signature: Signature = .{ .formals = .{}, .result = .{ .source = .void } },
+        tracked_parts: []const Parts = &.{},
+        /// Sorted by site.
+        replacements: []const PartialReplacement = &.{},
+        replacement_parts: []const u32 = &.{},
+        owners: []const BindingOwner = &.{},
+        places: []const facts.Place = &.{},
+        temporary_homes: []const TemporaryHome = &.{},
+        boundaries: []const Boundary = &.{},
+        /// Sorted by place, preserving acquisition order for a repeated place.
+        storage: []const Storage = &.{},
+        run_effects: []const RunEffect = &.{},
+        components: []const Component = &.{},
+        capture_sites: []const CaptureSite = &.{},
+        task_records: []const TaskRecord = &.{},
+        iterator_passes: []const IteratorPass = &.{},
+        captures: []const Capture = &.{},
+        /// Sorted by (site, role, ordinal).
+        points: []const Cleanup = &.{},
+        /// In a stored template, consecutive offsets bound each site's point range.
+        point_starts: []const u32 = &.{},
+        tails: []const Tail = &.{},
+        actions: []const Action = &.{},
+    };
+
+    /// One allocation per template. The body header and all nonempty columns
+    /// travel together; specialized bodies borrow the template and add edits.
+    const Packet = struct {
+        entry: facts.Body,
+        template: Template,
+
+        const alignment: std.mem.Alignment = blk: {
+            var max_align: usize = @alignOf(Packet);
+            for (@typeInfo(Template).@"struct".field_names) |name| {
+                const T = @FieldType(Template, name);
+                if (@typeInfo(T) == .pointer) max_align = @max(max_align, @alignOf(@typeInfo(T).pointer.child));
+            }
+            break :blk .fromByteUnits(max_align);
+        };
+
+        fn pack(template: Template, bytes: ?[]align(alignment.toByteUnits()) u8) usize {
+            const out = if (bytes) |space| &@as(*Packet, @ptrCast(space.ptr)).template else null;
+            var size: usize = @sizeOf(Packet);
+            inline for (@typeInfo(Template).@"struct".field_names) |name| {
+                const T = @FieldType(Template, name);
+                if (comptime @typeInfo(T) == .pointer) {
+                    const from = @field(template, name);
+                    // Fill the derived column after sorting the points in the packet.
+                    const derived = comptime std.mem.eql(u8, name, "point_starts");
+                    const count = if (derived) (if (template.points.len != 0) template.occurrences.len + 1 else 0) else from.len;
+                    if (count != 0) {
+                        const Element = @typeInfo(T).pointer.child;
+                        size = std.mem.alignForward(usize, size, @alignOf(Element));
+                        const len = count * @sizeOf(Element);
+                        if (bytes) |space| {
+                            const target = std.mem.bytesAsSlice(Element, @as([]align(@alignOf(Element)) u8, @alignCast(space[size..][0..len])));
+                            if (!derived) @memcpy(target, from);
+                            @field(out.?, name) = target;
+                        }
+                        size += len;
+                    } else if (out) |dst| {
+                        // An empty column can still point into a reusable list.
+                        @field(dst, name) = &.{};
+                    }
+                } else if (out) |dst| @field(dst, name) = @field(template, name);
+            }
+            return size;
+        }
+    };
+
+    /// A caller still needs formal modes and places when the body comes from
+    /// a cache or the standard library archive.
+    pub fn boundary(a: std.mem.Allocator, root: BodyKey.Root, values: []ValueRow, sig: Signature) !*const facts.Body {
+        const n = sig.formals.len;
+        const rows = try a.alloc(Occurrence, n + 1);
+        rows[0] = .init(.root, n + 1, .root, null);
+        for (values, 0..) |*value, i| {
+            rows[i + 1] = .init(.root, @intCast(i + 2), .binding, @intCast(i));
+            value.setPlace(@fromBackingInt(@intCast(i)));
+        }
+        return store(a, .{ .occurrences = rows, .values = values, .binding_count = n, .signature = sig }, .{ .root = root });
+    }
+
+    pub fn store(a: std.mem.Allocator, template: Template, key: BodyKey) !*const facts.Body {
+        const size = Packet.pack(template, null);
+        const bytes = try a.alignedAlloc(u8, Packet.alignment, size);
+        const packet: *Packet = @ptrCast(bytes.ptr);
+        _ = Packet.pack(template, bytes);
+        std.mem.sort(Cleanup, @constCast(packet.template.points), {}, struct {
+            fn less(_: void, lhs: Cleanup, rhs: Cleanup) bool {
+                return lhs.point.order(rhs.point) == .lt;
+            }
+        }.less);
+        const starts = @constCast(packet.template.point_starts);
+        if (starts.len != 0) {
+            var filled: usize = 0;
+            for (packet.template.points, 0..) |*row, i| {
+                const through = @as(usize, @backingInt(row.point.site)) + 1;
+                if (through == filled) continue;
+                if (through >= starts.len) @panic("internal compiler error: cleanup site outside its body");
+                @memset(starts[filled..through], @intCast(i));
+                filled = through;
+            }
+            @memset(starts[filled..], @intCast(packet.template.points.len));
+        }
+        std.mem.sort(PartialReplacement, @constCast(packet.template.replacements), {}, struct {
+            fn less(_: void, lhs: PartialReplacement, rhs: PartialReplacement) bool {
+                return @backingInt(lhs.site) < @backingInt(rhs.site);
+            }
+        }.less);
+        std.mem.sort(Storage, @constCast(packet.template.storage), {}, struct {
+            fn less(_: void, lhs: Storage, rhs: Storage) bool {
+                return @backingInt(lhs.place) < @backingInt(rhs.place);
+            }
+        }.less);
+        packet.entry = .{ .template = &packet.template, .key = key };
+        return &packet.entry;
+    }
+
+    pub fn packetBytes(template: Template) usize {
+        return Packet.pack(template, null);
+    }
+
+    pub const Parts = struct { root: PlaceId, paths: []const []const C.Part };
+
+    /// A template's type, mode and backing place travel together. Keep the
+    /// presence flag beside the mode so the place keeps its full ID width.
+    pub const ValueRow = struct {
+        source: C.Type,
+        mode: ValueTypeId.Mode = .value,
+        place_id: PlaceId = @fromBackingInt(0),
+        backing: enum(u8) { none, place, raw_source } = .none,
+
+        pub fn place(row: ValueRow) ?PlaceId {
+            return if (row.backing == .place) row.place_id else null;
+        }
+
+        pub fn rawSource(row: ValueRow) ?PlaceId {
+            return if (row.backing == .raw_source) row.place_id else null;
+        }
+
+        pub fn setPlace(row: *ValueRow, backing: PlaceId) void {
+            std.debug.assert(row.backing == .none);
+            row.place_id = backing;
+            row.backing = .place;
+        }
+
+        /// A raw read has source storage for immediate projections, but that
+        /// storage is not a place the resulting value can borrow from.
+        pub fn setRawSource(row: *ValueRow, source: PlaceId) void {
+            std.debug.assert(row.backing == .none);
+            row.place_id = source;
+            row.backing = .raw_source;
+        }
+    };
+
+    pub const Body = struct {
+        template: *const Template,
+        overlay: Override = .{},
+        key: BodyKey = .{ .root = .{ .ordinal = 0 } },
+
+        pub fn occurrence(b: facts.Body, id: OccId) ?Occurrence {
+            const i = @backingInt(id);
+            if (i >= b.template.occurrences.len) return null;
+            for (b.overlay.holes) |hole| {
+                if (i < hole.start) break;
+                if (i - hole.start < hole.len) return null;
+            }
+            return b.template.occurrences[i];
+        }
+
+        pub fn value(b: facts.Body, id: OccId) ?Value {
+            const meta = (b.occurrence(id) orelse return null).meta;
+            const i = meta.value;
+            // Test the packed sentinel directly instead of materializing a ?u32.
+            if (i == Occurrence.no_value) return null;
+            const row = &b.template.values[i];
+            const source = if (find(TypeEdit, "value", b.overlay.types, i)) |edit| edit.type else row.source;
+            var mode = row.mode;
+            const place_id = row.place();
+            if (mode == .read_place and source.isOptional() and b.readsOrigin(place_id)) mode = ValueTypeId.readOriginMode(source);
+            return .{ .type = .{ .source = source, .mode = mode }, .place = place_id };
+        }
+
+        pub fn rawSource(b: facts.Body, id: OccId) ?PlaceId {
+            const i = (b.occurrence(id) orelse return null).valueIndex() orelse return null;
+            return b.template.values[i].rawSource();
+        }
+
+        // A read-only origin formal carries presence around the payload's
+        // place. The actual need not have a stored optional cell at all.
+        // Normalize after specialization, including narrowed reads of it.
+        noinline fn readsOrigin(b: facts.Body, place_id: ?PlaceId) bool {
+            const origin = b.formal(b.template.signature.in_formal orelse return false);
+            var rest = place_id;
+            while (rest) |p| switch (b.place(p)) {
+                .binding, .selection => |local| return local == origin,
+                .projected => |projection| {
+                    if (projection.step != .payload or projection.base != .place) return false;
+                    rest = projection.base.place;
+                },
+                .synthetic => return false,
+            };
+            return false;
+        }
+
+        pub fn binding(b: facts.Body, id: BindingId) Value {
+            return b.value(@fromBackingInt(@backingInt(id) + 1)).?;
+        }
+
+        pub fn ownerHome(b: facts.Body, id: BindingId) ?OwnerHome {
+            const key = @backingInt(id);
+            const owner = find(BindingOwner, "binding", b.template.owners, key) orelse return null;
+            return .{ .place = @fromBackingInt(key), .type = b.binding(id).type.withMode(owner.mode) };
+        }
+
+        /// The semantic home of a pending operand or held match subject, not an
+        /// incidental home chosen by layout or register allocation.
+        pub fn temporaryHome(b: facts.Body, site: OccId) ?PlaceId {
+            _ = b.occurrence(site) orelse return null;
+            return (find(TemporaryHome, "site", b.template.temporary_homes, @backingInt(site)) orelse return null).place;
+        }
+
+        pub fn place(b: facts.Body, id: PlaceId) facts.Place {
+            const index = @backingInt(id);
+            const n = b.template.binding_count;
+            return if (index < n) .{ .binding = @fromBackingInt(index) } else b.template.places[index - n];
+        }
+
+        pub fn placeType(b: facts.Body, id: PlaceId, types: C.Decls) ?C.Type {
+            const p = switch (b.place(id)) {
+                .binding, .selection => |local| return b.binding(local).type.source,
+                .synthetic => |home| return (b.value(home.value) orelse return null).type.source,
+                .projected => |p| p,
+            };
+            if (p.result) |site| return (b.value(site) orelse return null).type.source;
+            const parent = switch (p.base) {
+                .place => |base| b.placeType(base, types) orelse return null,
+                .operand => |base| (b.value(base) orelse return null).type.source,
+            };
+            return switch (p.step) {
+                .payload => if (parent.isOptional()) parent.item() else if (parent.isUnion()) parent.unionValue() else null,
+                .error_arm => if (parent.isUnion()) parent.unionError() else null,
+                else => blk: {
+                    const d = declAt(types, parent.namedIndex() orelse return null).*;
+                    break :blk switch (p.step) {
+                        .field => |field| d.fields[field].type,
+                        .variant_field => |f| d.variants.?[f.variant].fields[f.field].type,
+                        .indirection, .raw_item => d.pointee,
+                        .item, .item_any => if (d.array != null) d.fields[0].type else if (d.slice) |t| t else if (d.list) |l| declAt(types, d.fields[l.items].type.namedIndex() orelse return null).pointee else null,
+                        else => unreachable,
+                    };
+                },
+            };
+        }
+
+        pub fn signature(b: facts.Body, result: C.Type) Signature {
+            var out = b.template.signature;
+            out.result.source = result;
+            return out;
+        }
+
+        pub fn formal(b: facts.Body, ordinal: u32) BindingId {
+            const formals = b.template.signature.formals;
+            std.debug.assert(ordinal < formals.len);
+            return @fromBackingInt(formals.start + ordinal);
+        }
+
+        pub fn partPaths(b: facts.Body, root: PlaceId) []const []const C.Part {
+            var lo: usize = 0;
+            var hi = b.template.tracked_parts.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const row = b.template.tracked_parts[mid];
+                if (row.root == root) return row.paths;
+                if (@backingInt(row.root) < @backingInt(root)) lo = mid + 1 else hi = mid;
+            }
+            return &.{};
+        }
+
+        pub fn partPath(b: facts.Body, target: PartId) []const C.Part {
+            return b.partPaths(target.root)[target.ordinal];
+        }
+
+        pub fn targetPlace(b: facts.Body, target: facts.Target) ?PlaceId {
+            return switch (target) {
+                .binding => |id| @fromBackingInt(@backingInt(id)),
+                .part => |id| id.root,
+                .temporary => |id| b.temporaryHome(id),
+                .projection, .storage => |id| id,
+            };
+        }
+
+        pub fn replacementAt(b: facts.Body, site: OccId) ?PartialReplacement {
+            _ = b.occurrence(site) orelse return null;
+            const rows = b.template.replacements;
+            const first = lowerId(PartialReplacement, "site", rows, @backingInt(site));
+            return if (first < rows.len and rows[first].site == site) rows[first] else null;
+        }
+
+        pub fn storageAt(b: facts.Body, place_id: PlaceId) ?Storage {
+            const rows = b.template.storage;
+            const first = lowerId(Storage, "place", rows, @backingInt(place_id));
+            for (rows[first..]) |row| {
+                if (row.place != place_id) break;
+                if (b.occurrence(row.begin.site) != null) return row;
+            }
+            return null;
+        }
+
+        fn boundaryKey(site: OccId, ordinal: u32) u64 {
+            return @as(u64, @backingInt(site)) << 32 | ordinal;
+        }
+
+        pub inline fn boundaryAt(b: facts.Body, site: OccId, ordinal: u32) ?Boundary {
+            // The search returns a nullable pointer; materialize the row at its use.
+            const row = b.findBoundary(site, ordinal) orelse return null;
+            return row.*;
+        }
+
+        noinline fn findBoundary(b: facts.Body, site: OccId, ordinal: u32) ?*const Boundary {
+            _ = b.occurrence(site) orelse return null;
+            const key = boundaryKey(site, ordinal);
+            const rows = b.template.boundaries;
+            var lo: usize = 0;
+            var hi = rows.len;
+            while (lo < hi) {
+                const mid = lo + (hi - lo) / 2;
+                const row = &rows[mid];
+                const candidate = boundaryKey(row.site, row.ordinal);
+                if (candidate == key) return if (b.occurrence(row.input) != null) row else null;
+                if (candidate < key) lo = mid + 1 else hi = mid;
+            }
+            return null;
+        }
+
+        /// The consecutive boundaries starting at ordinal zero, stopping at the
+        /// first missing ordinal or omitted input, like repeated `boundaryAt` calls.
+        pub fn boundaryPrefix(b: *const facts.Body, site: OccId) BoundaryPrefix {
+            const rows = b.template.boundaries;
+            return .{
+                .body = b,
+                .site = site,
+                .rest = if (b.occurrence(site) != null) rows[lowerId(Boundary, "site", rows, @backingInt(site))..] else &.{},
+            };
+        }
+
+        pub const BoundaryPrefix = struct {
+            body: *const facts.Body,
+            site: OccId,
+            rest: []const Boundary,
+            ordinal: u32 = 0,
+
+            pub fn next(it: *BoundaryPrefix) ?Boundary {
+                if (it.rest.len == 0) return null;
+                const row = it.rest[0];
+                if (row.site != it.site or row.ordinal != it.ordinal or it.body.occurrence(row.input) == null) return null;
+                it.rest = it.rest[1..];
+                it.ordinal += 1;
+                return row;
+            }
+        };
+
+        pub fn destinationType(b: facts.Body, row: Boundary) ValueTypeId {
+            return switch (row.destination) {
+                .binding => |binding_id| if (row.select == .home) b.ownerHome(binding_id).?.type else b.binding(binding_id).type,
+                .place, .join => |site| b.value(site).?.type,
+                .mode => |mode| .{ .source = if (b.value(row.input)) |v| v.type.source else .void, .mode = mode },
+            };
+        }
+
+        pub fn callBorrow(b: facts.Body, site: OccId, ordinal: u32) ?CallBorrow {
+            const row = b.boundaryAt(site, ordinal) orelse return null;
+            if (row.role != .argument or row.adjustment != .borrow) return null;
+            return .{
+                .reserve = .{ .site = row.input, .role = .acquisition },
+                .activate = .{ .site = site, .role = .call_invoke, .ordinal = ordinal },
+                .end = if (row.borrow_group) |group|
+                    .{ .group = group }
+                else if (row.borrow_result) |result|
+                    .{ .result = result }
+                else
+                    .{ .call = .{ .site = site, .role = .call_return, .ordinal = ordinal } },
+                .write_back = row.write_back,
+            };
+        }
+
+        pub fn iteratorPassAt(b: facts.Body, site: OccId) ?IteratorPass {
+            _ = b.occurrence(site) orelse return null;
+            for (b.template.iterator_passes) |pass| if (pass.site == site) return pass;
+            return null;
+        }
+
+        /// Preserve the action IDs from the source exit while restricting it
+        /// to the continuation's lexical part of the unwind.
+        pub fn passExit(b: facts.Body, pass: IteratorPass, p: Point) ?Actions {
+            switch (p.role) {
+                .returned, .failed_try, .iterator_returned, .stopped => {},
+                else => return null,
+            }
+            var row = b.cleanupAt(p) orelse return null;
+            const scope = b.occurrence(pass.scope) orelse return null;
+            const site = @backingInt(p.site);
+            if (site < @backingInt(pass.scope) or site >= scope.end) return null;
+            // A nested continuation unwinds its own pass before reporting
+            // status to this one. Only the nested call's status edge belongs here.
+            for (b.template.iterator_passes) |nested| {
+                const start = @backingInt(nested.scope);
+                if (start <= @backingInt(pass.scope) or start > site) continue;
+                if (b.occurrence(nested.scope)) |child| if (site < child.end) return null;
+            }
+            row.stop = pass.caller;
+            return b.actionsOf(row);
+        }
+
+        pub fn taskRecordAt(b: facts.Body, site: OccId) ?TaskRecord {
+            _ = b.occurrence(site) orelse return null;
+            for (b.template.task_records) |record| if (record.site == site) return record;
+            return null;
+        }
+
+        /// A task argument or final publication place stays reserved until the
+        /// matching group closes, whether or not the worker ever starts.
+        pub fn taskBorrowEnd(b: facts.Body, task: OccId, input: OccId) ?BindingId {
+            const record = b.taskRecordAt(task) orelse return null;
+            if (record.publication == input) return record.group;
+            var entries = b.capturesAt(task) orelse return null;
+            while (entries.next()) |entry| {
+                if (entry.source == .operand and entry.source.operand == input and entry.uses.borrow)
+                    return record.group;
+            }
+            return null;
+        }
+
+        pub fn capturesAt(b: facts.Body, id: OccId) ?CaptureEntries {
+            _ = b.occurrence(id) orelse return null;
+            for (b.template.capture_sites) |s| if (s.site == id) return .{ .body = b, .rest = s.entries.slice(b.template.captures) };
+            return null;
+        }
+
+        pub const CaptureEntries = struct {
+            body: facts.Body,
+            rest: []const Capture,
+
+            pub fn next(it: *CaptureEntries) ?Capture {
+                if (it.rest.len == 0) return null;
+                var entry = it.rest[0];
+                it.rest = it.rest[1..];
+                entry.type.source = switch (entry.source) {
+                    .binding => |id| it.body.binding(id).type.source,
+                    .operand => |id| it.body.value(id).?.type.source,
+                };
+                return entry;
+            }
+        };
+
+        pub const ActionId = struct { point: Point, position: u32 };
+        pub const Actions = struct {
+            body: facts.Body,
+            list: []const Action,
+            point: Point,
+            tail: TailId,
+            stop: TailId,
+            position: u32 = 0,
+            after: []const Action,
+
+            pub fn next(it: *Actions, types: C.Decls) ?struct { ActionId, Action } {
+                while (true) {
+                    while (it.list.len == 0) {
+                        if (it.tail == it.stop) {
+                            if (it.after.len == 0) return null;
+                            it.list = it.after;
+                            it.after = &.{};
+                            break;
+                        }
+                        const block = it.body.template.tails[@backingInt(it.tail) - 1];
+                        it.tail = block.parent;
+                        it.list = block.actions.slice(it.body.template.actions);
+                    }
+                    const a = it.list[0];
+                    it.list = it.list[1..];
+                    const id: ActionId = .{ .point = it.point, .position = it.position };
+                    it.position += 1;
+                    switch (a.kind) {
+                        .drop, .set_live, .clear_live => {
+                            const t: ValueTypeId = switch (a.target) {
+                                .binding => |local| (it.body.ownerHome(local) orelse continue).type,
+                                .temporary => |site| (it.body.value(site) orelse continue).type,
+                                .part => return .{ id, a },
+                                .projection, .storage => |place_id| .{ .source = it.body.placeType(place_id, types) orelse return .{ id, a } },
+                            };
+                            if (!t.needsDrop(types)) continue;
+                        },
+                        else => {},
+                    }
+                    return .{ id, a };
+                }
+            }
+        };
+
+        pub fn actionsAt(b: facts.Body, p: Point) ?Actions {
+            return b.actionsOf(b.cleanupAt(p) orelse return null);
+        }
+
+        pub fn actionsOf(b: facts.Body, c: Cleanup) Actions {
+            return .{ .body = b, .list = c.actions.slice(b.template.actions), .point = c.point, .tail = c.head, .stop = c.stop, .after = c.after.slice(b.template.actions) };
+        }
+
+        /// Index in the packed template, not a semantic ID. Implicit empty
+        /// points have no row; consumers filter specialization holes as needed.
+        pub fn cleanupIndex(b: facts.Body, p: Point) ?usize {
+            const rows = b.template.points;
+            const starts = b.template.point_starts;
+            var from: usize = 0;
+            var to = rows.len;
+            if (starts.len != 0) {
+                const site = @as(usize, @backingInt(p.site));
+                if (site + 1 >= starts.len) return null;
+                from = starts[site];
+                to = starts[site + 1];
+            }
+            const i = from + std.sort.lowerBound(Cleanup, rows[from..to], p, struct {
+                fn compare(key: Point, entry: Cleanup) std.math.Order {
+                    return key.order(entry.point);
+                }
+            }.compare);
+            return if (i < to and p.order(rows[i].point) == .eq) i else null;
+        }
+
+        pub fn cleanupAt(b: facts.Body, p: Point) ?Cleanup {
+            const row = b.occurrence(p.site) orelse return null;
+            if (b.cleanupIndex(p)) |i| return b.template.points[i];
+            if (p.ordinal == 0 and switch (p.role) {
+                .expression_end => row.meta.role == .statement,
+                .scope_end => row.meta.role == .root or row.meta.role == .block,
+                else => false,
+            }) return .{ .point = p };
+            return null;
+        }
+    };
+
+    fn lowerId(comptime T: type, comptime field: []const u8, rows: []const T, key: u32) usize {
+        return std.sort.lowerBound(T, rows, key, struct {
+            fn compare(wanted: u32, row: T) std.math.Order {
+                return std.math.order(wanted, @backingInt(@field(row, field)));
+            }
+        }.compare);
+    }
+
+    fn find(comptime T: type, comptime field: []const u8, rows: []const T, key: u32) ?*const T {
+        var lo: usize = 0;
+        var hi = rows.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            const row = &rows[mid];
+            const k = @field(row.*, field);
+            if (k == key) return row;
+            if (k < key) lo = mid + 1 else hi = mid;
+        }
+        return null;
+    }
+
+    /// The copier walks template edges even when a node is shared. Only changed
+    /// rows and holes are retained. A fresh cursor belongs to each lexical frame.
+    pub const Replay = struct {
+        base: *const facts.Body,
+        next: u32,
+        edits: std.ArrayList(TypeEdit) = .empty,
+        holes: std.ArrayList(facts.Range) = .empty,
+
+        pub fn init(base: *const facts.Body) facts.Replay {
+            return .{ .base = base, .next = base.template.binding_count + 1 };
+        }
+
+        pub fn take(replay: *facts.Replay, role: Role) OccId {
+            const at = replay.next;
+            const row = replay.base.template.occurrences[at];
+            std.debug.assert(row.meta.role == role);
+            replay.next += 1;
+            return @fromBackingInt(at);
+        }
+
+        pub fn edit(replay: *facts.Replay, arena: std.mem.Allocator, id: OccId, t: C.Type) !void {
+            const i = replay.base.template.occurrences[@backingInt(id)].valueIndex().?;
+            if (replay.base.template.values[i].source == t) return;
+            try replay.edits.append(arena, .{ .value = i, .type = t });
+        }
+
+        pub fn omit(replay: *facts.Replay, arena: std.mem.Allocator, role: Role) !void {
+            const id = replay.take(role);
+            const start = @backingInt(id);
+            const end = replay.base.template.occurrences[start].end;
+            try replay.holes.append(arena, .{ .start = start, .len = end - start });
+            replay.next = end;
+        }
+
+        /// A resolved default can collapse an arithmetic subtree to its root,
+        /// including inside an aggregate. Keep the template's owning use and skip
+        /// each removed child subtree before taking the next sibling's key.
+        pub fn finishFold(replay: *facts.Replay, arena: std.mem.Allocator, id: OccId) !void {
+            const end = replay.base.template.occurrences[@backingInt(id)].end;
+            while (replay.next < end) try replay.omit(arena, .expression);
+            std.debug.assert(replay.next == end);
+        }
+
+        pub fn seal(replay: facts.Replay, arena: std.mem.Allocator, instance: u32) !*const facts.Body {
+            std.debug.assert(replay.next == replay.base.template.occurrences.len);
+            if (replay.edits.items.len == 0 and replay.holes.items.len == 0 and instance == replay.base.key.instance) return replay.base;
+            // Expression results arrive from the copier after their children.
+            // Canonicalize the sparse column before lookup.
+            std.mem.sort(TypeEdit, replay.edits.items, {}, struct {
+                fn less(_: void, a: TypeEdit, b: TypeEdit) bool {
+                    return a.value < b.value;
+                }
+            }.less);
+            const copy = try arena.create(facts.Body);
+            copy.* = replay.base.*;
+            copy.key.instance = instance;
+            copy.overlay = .{ .types = replay.edits.items, .holes = replay.holes.items };
+            return copy;
+        }
+    };
+
+    test "empty facts columns do not retain reusable row addresses" {
+        var rows: [1]Action = undefined;
+        const empty = rows[0..0];
+        var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+        defer arena.deinit();
+        const body = try store(arena.allocator(), .{
+            .occurrences = &.{Occurrence.init(.root, 1, .root, null)},
+            .values = &.{},
+            .binding_count = 0,
+            .actions = empty,
+        }, .{ .root = .{ .ordinal = 0 } });
+        try std.testing.expectEqual(@as(usize, 0), body.template.actions.len);
+        try std.testing.expect(body.template.actions.ptr != empty.ptr);
+    }
+
+    test "cleanup expansion keeps edge order and stable action ids on a no-drop instance" {
+        const site: OccId = @fromBackingInt(2);
+        const binding_id: BindingId = @fromBackingInt(0);
+        const owner: Target = .{ .binding = binding_id };
+        const group: Target = .{ .temporary = site };
+        const success: Point = .{ .site = site, .role = .group_success };
+        const failure: Point = .{ .site = site, .role = .group_failure };
+        const template: Template = .{
+            .occurrences = &.{
+                Occurrence.init(.root, 3, .root, null),
+                Occurrence.init(.root, 2, .binding, 0),
+                Occurrence.init(.root, 3, .statement, null),
+            },
+            .values = &.{.{ .source = .string, .backing = .place }},
+            .binding_count = 1,
+            .owners = &.{.{ .binding = 0, .mode = .value }},
+            .actions = &.{
+                .{ .target = group, .kind = .wait },
+                .{ .target = group, .kind = .publish },
+                .{ .target = group, .kind = .wait },
+                .{ .target = group, .kind = .take_error },
+                .{ .target = owner, .kind = .drop, .guard = .live },
+                .{ .target = group, .kind = .close },
+                .{ .target = group, .kind = .end_borrow },
+            },
+            .tails = &.{.{ .parent = .empty, .actions = .{ .start = 4, .len = 1 } }},
+            .points = &.{
+                .{ .point = success, .actions = .{ .start = 0, .len = 2 }, .head = @fromBackingInt(1), .after = .{ .start = 5, .len = 2 } },
+                .{ .point = failure, .actions = .{ .start = 2, .len = 2 }, .head = @fromBackingInt(1), .after = .{ .start = 5, .len = 2 } },
+            },
+        };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const owning = try store(arena.allocator(), template, .{ .root = .{ .ordinal = 0 } });
+        var ordered = owning.actionsAt(success).?;
+        for ([_]@FieldType(Action, "kind"){ .wait, .publish, .drop, .close, .end_borrow }) |kind|
+            try std.testing.expectEqual(kind, ordered.next(.{}).?[1].kind);
+        try std.testing.expect(ordered.next(.{}) == null);
+        var plain = owning.*;
+        plain.overlay.types = &.{.{ .value = 0, .type = .u64 }};
+        var pruned = plain.actionsAt(failure).?;
+        _ = pruned.next(.{}).?;
+        try std.testing.expectEqual(.take_error, pruned.next(.{}).?[1].kind);
+        const id, const close = pruned.next(.{}).?;
+        try std.testing.expectEqual(.close, close.kind);
+        try std.testing.expectEqual(@as(u32, 3), id.position);
+
+        const implicit: Point = .{ .site = site, .role = .expression_end };
+        try std.testing.expect(plain.cleanupAt(implicit) != null);
+        try std.testing.expect(plain.cleanupAt(.{ .site = site, .role = .group_failure, .ordinal = 1 }) == null);
+        plain.overlay.holes = &.{.{ .start = @backingInt(site), .len = 1 }};
+        try std.testing.expect(plain.cleanupAt(implicit) == null);
+        try std.testing.expect(plain.cleanupAt(failure) == null);
+    }
+
+    test "nested iterator exits belong to the innermost pass" {
+        const outer_scope: OccId = @fromBackingInt(2);
+        const inner_site: OccId = @fromBackingInt(3);
+        const inner_scope: OccId = @fromBackingInt(4);
+        const ret_site: OccId = @fromBackingInt(5);
+        const outer: IteratorPass = .{ .site = @fromBackingInt(1), .scope = outer_scope, .call = .root, .item = null, .index = null, .item_mode = .value, .caller = .empty };
+        const inner: IteratorPass = .{ .site = inner_site, .scope = inner_scope, .call = .root, .item = null, .index = null, .item_mode = .value, .caller = @fromBackingInt(1) };
+        const returned: Point = .{ .site = ret_site, .role = .returned };
+        const status: Point = .{ .site = inner_site, .role = .iterator_returned };
+        const template: Template = .{
+            .occurrences = &.{
+                Occurrence.init(.root, 6, .root, null),
+                Occurrence.init(.root, 6, .statement, null),
+                Occurrence.init(@fromBackingInt(1), 6, .block, null),
+                Occurrence.init(outer_scope, 6, .statement, null),
+                Occurrence.init(inner_site, 6, .block, null),
+                Occurrence.init(inner_scope, 6, .statement, null),
+            },
+            .values = &.{},
+            .binding_count = 0,
+            .iterator_passes = &.{ outer, inner },
+            .points = &.{ .{ .point = status, .head = @fromBackingInt(1) }, .{ .point = returned, .head = @fromBackingInt(2) } },
+        };
+        const b: facts.Body = .{ .template = &template };
+        try std.testing.expect(b.passExit(outer, returned) == null);
+        try std.testing.expectEqual(inner.caller, b.passExit(inner, returned).?.stop);
+        try std.testing.expectEqual(outer.caller, b.passExit(outer, status).?.stop);
+    }
+};
+
+/// Checked body traversal, either read-only or copy on first change.
+pub const walk = struct {
+    const F = facts;
+    const fresh_stack = @import("host/fresh_stack.zig");
+    const Error = error{OutOfMemory};
+
+    /// Hooks handle body format types, calls before their operands, and function values.
+    /// Specialization also supplies hooks for types, defaults and rewrites. `enterStmt` and
+    /// `enterExpr` hear each statement and expression before its parts, in walk order. Neither
+    /// the hooks nor the walk see syntax inside a checked interpolation's `Spec`.
+    pub fn Walk(comptime Hooks: type, comptime emit: bool) type {
+        return struct {
+            hooks: Hooks,
+            replay: if (emit) ?*F.Replay else void = if (emit) null else {},
+            folding_default: if (emit) bool else void = if (emit) false else {},
+
+            const Self = @This();
+            const HookDecl = if (@typeInfo(Hooks) == .pointer) @typeInfo(Hooks).pointer.child else Hooks;
+
+            pub fn Output(comptime T: type) type {
+                return if (emit) T else void;
+            }
+
+            pub fn body(outer: Self, b: C.Body, comptime root: bool) Error!if (emit) C.Body else if (root) []const Type else void {
+                var w = outer;
+                var replay: F.Replay = undefined;
+                if (emit) {
+                    w.replay = if (b.facts) |body_facts| blk: {
+                        replay = .init(body_facts);
+                        break :blk &replay;
+                    } else null;
+                }
+                const locals = try w.of(b.locals);
+                if (emit) if (w.replay) |r| {
+                    if (locals.ptr != b.locals.ptr) for (b.locals, locals, 1..) |source, local, i| {
+                        try w.replayType(r, @fromBackingInt(@intCast(i)), source.type, local.type);
+                    };
+                };
+                const formats = if (@hasDecl(HookDecl, "bodyFormats")) try w.hooks.bodyFormats(w, b.formats, root) else {};
+                // In each anonymous function, visit its body before its return type
+                // and captures, and all anonymous functions before the statements.
+                const anons = try w.of(b.anons);
+                const stmts = try w.slice(b.stmts, emit);
+                if (@hasDecl(HookDecl, "finishBody") and @TypeOf(HookDecl.finishBody) != @TypeOf(null)) try w.hooks.finishBody();
+                if (emit) return .{ .locals = locals, .formats = formats, .anons = anons, .stmts = stmts, .end = b.end, .facts = if (w.replay) |r| try r.seal(w.hooks.arena, w.hooks.instance) else null, .calls_c = b.calls_c, .foreign_call = b.foreign_call };
+                if (root) return formats;
+            }
+
+            pub fn of(w: Self, v: anytype) Error!Output(@TypeOf(v)) {
+                const T = @TypeOf(v);
+                if (comptime !holds(T)) return if (emit) v else {};
+                if (T == C.Body) return w.body(v, false);
+                if (T == C.Block and @hasDecl(HookDecl, "branchBlock")) return w.hooks.branchBlock(w, v);
+                if (T == C.Assign and @hasDecl(HookDecl, "assignment")) return w.hooks.assignment(w, v);
+                if (T == C.CopyRun and @hasDecl(HookDecl, "copyRun")) return w.hooks.copyRun(w, v);
+                if (T == []C.Stmt and @hasDecl(HookDecl, "block")) return w.hooks.block(w, v);
+                if (T == *C.Expr and @hasDecl(HookDecl, "expression")) return w.hooks.expression(w, v);
+                if (T == C.Call) {
+                    if (emit) if (w.replay) |r| {
+                        const site = r.take(.call);
+                        if (v.facts_result) |t| try w.replayType(r, site, t, try w.ty(t));
+                    };
+                    return w.hooks.call(w, v);
+                }
+                if (T == C.Assign and (emit or @hasDecl(HookDecl, "assignmentTarget"))) return w.assignment(v, if (emit) w.replay else null);
+                if (emit and T == C.CopyRun) return w.copyRun(v, w.replay);
+                if (emit) if (w.replay) |r| {
+                    if (T == []C.Stmt) _ = r.take(.block);
+                    if (T == C.Stmt) _ = r.take(.statement);
+                    if (T == *C.Expr) return w.replayExpr(v, r);
+                };
+                if ((T == *C.Stmt or T == *const C.Stmt) and @hasDecl(HookDecl, "statementPointer")) return w.hooks.statementPointer(w, v);
+                if (T == C.Stmt and @hasDecl(HookDecl, "enterStmt")) try w.hooks.enterStmt(v);
+                if (T == C.Stmt and @hasDecl(HookDecl, "stmt")) return w.hooks.stmt(w, v);
+                if (T == Type or T == C.Expr) {
+                    const out = if (T == Type) try w.ty(v) else try w.expr(v);
+                    return if (emit) out else {};
+                }
+                switch (@typeInfo(T)) {
+                    .optional => {
+                        if (v) |x| return try w.of(x);
+                        return if (emit) null else {};
+                    },
+                    .pointer => |p| switch (p.size) {
+                        .slice => return w.slice(v, emit),
+                        .one => {
+                            const source = if (p.child == C.Expr) w.sourceExpr(v) else v;
+                            const item = try w.of(source.*);
+                            return if (emit) w.copyNode(source, item) else {};
+                        },
+                        else => comptime unreachable,
+                    },
+                    .array => {
+                        var out: Output(T) = undefined;
+                        for (v, 0..) |x, i| {
+                            const item = try w.of(x);
+                            if (emit) out[i] = item;
+                        }
+                        return out;
+                    },
+                    .@"struct", .@"union" => return w.parts(v),
+                    else => comptime unreachable,
+                }
+            }
+
+            /// Copying in a read-only walk is only for the root's returned format types.
+            pub fn slice(w: Self, items: anytype, comptime copy: bool) Error!if (copy) @TypeOf(items) else void {
+                const T = @typeInfo(@TypeOf(items)).pointer.child;
+                var out: ?[]T = null;
+                var n: usize = 0;
+                for (items) |*ptr| {
+                    const x = ptr.*;
+                    if (T == C.Stmt and @hasDecl(HookDecl, "omitStmt")) {
+                        if (try w.hooks.omitStmt(x)) {
+                            if (emit) if (w.replay) |r| try r.omit(w.hooks.arena, .statement);
+                            if (copy and out == null) out = try w.hooks.arena.dupe(T, items);
+                            continue;
+                        }
+                    }
+                    const item = if (copy and !emit) blk: {
+                        comptime std.debug.assert(T == Type);
+                        break :blk try w.ty(x);
+                    } else if (T == C.Stmt and @hasDecl(HookDecl, "statementPointer")) try w.hooks.statementPointer(w, ptr) else try w.of(x);
+                    if (copy) {
+                        if (out == null and !std.meta.eql(items[n], item)) out = try w.hooks.arena.dupe(T, items);
+                        if (out) |xs| xs[n] = item;
+                        n += 1;
+                    }
+                }
+                return if (copy) if (out) |xs| xs[0..n] else items else {};
+            }
+
+            pub fn parts(w: Self, v: anytype) Error!Output(@TypeOf(v)) {
+                const T = @TypeOf(v);
+                switch (@typeInfo(T)) {
+                    .@"struct" => |info| {
+                        var out: Output(T) = undefined;
+                        inline for (info.field_names) |name| {
+                            const field = try w.of(@field(v, name));
+                            if (emit) @field(out, name) = field;
+                        }
+                        return out;
+                    },
+                    .@"union" => switch (v) {
+                        inline else => |x, tag| {
+                            const part = try w.of(x);
+                            return if (emit) @unionInit(T, @tagName(tag), part) else {};
+                        },
+                    },
+                    else => comptime unreachable,
+                }
+            }
+
+            /// Visit arguments before the indirect callee, outside the argument hook's scope.
+            pub fn callOperands(w: Self, c: C.Call, func: u32) Error!Output(C.Call) {
+                const args = if (@hasDecl(HookDecl, "callArgs")) try w.hooks.callArgs(w, c) else try w.of(c.args);
+                const through = try w.of(c.through);
+                return if (emit) .{ .func = func, .args = args, .through = through, .loc = c.loc, .reversed = c.reversed, .facts_result = if (c.facts_result) |t| try w.ty(t) else null } else {};
+            }
+
+            fn ty(w: Self, t: Type) Error!Type {
+                return if (@hasDecl(HookDecl, "ty")) w.hooks.ty(t) else t;
+            }
+
+            fn assignment(w: Self, value: C.Assign, r: ?*F.Replay) Error!Output(C.Assign) {
+                const target = if (@hasDecl(HookDecl, "assignmentTarget"))
+                    if (value.func) |func| try w.hooks.assignmentTarget(.{ .func = func, .args = &.{}, .type_args = value.type_args, .loc = &value.loc }) else null
+                else
+                    value.func;
+                // Validation records calls for the copier. A plain store visits
+                // its RHS before any calls in the destination, not in field order.
+                const first = value.rhsFirst();
+                const rhs = if (first) try w.of(value.value) else undefined;
+                const site = if (r) |replay| replay.take(.destination) else .root;
+                const bind = try w.of(value.bind);
+                const path = try w.of(value.path);
+                const resolved = try w.ty(value.type);
+                if (emit) if (r) |replay| try w.replayType(replay, site, value.type, resolved);
+                const result = if (first) rhs else try w.of(value.value);
+                if (!emit) return w.of(value.type_args);
+                var out = value;
+                out.func = target;
+                out.type_args = &.{};
+                out.bind = bind;
+                out.path = path;
+                out.type = resolved;
+                out.value = result;
+                return out;
+            }
+
+            fn copyRun(w: Self, value: C.CopyRun, r: ?*F.Replay) Error!C.CopyRun {
+                var out = value;
+                out.src = try w.of(value.src);
+                const site = if (r) |replay| replay.take(.destination) else .root;
+                out.path = try w.of(value.path);
+                out.type = try w.ty(value.type);
+                if (r) |replay| try w.replayType(replay, site, value.type, out.type);
+                out.start = try w.of(value.start);
+                out.end = try w.of(value.end);
+                return out;
+            }
+
+            fn replayExpr(w: Self, ptr: *C.Expr, r: *F.Replay) Error!*C.Expr {
+                if (fresh_stack.low()) return fresh_stack.call(replayExpr, .{ w, ptr, r });
+                const id = r.take(.expression);
+                const source = w.sourceExpr(ptr);
+                var checked = w;
+                checked.folding_default = w.folding_default or source != ptr;
+                const item = try checked.expr(source.*);
+                if (checked.folding_default) try r.finishFold(w.hooks.arena, id);
+                try checked.replayType(r, id, ptr.type, item.type);
+                return w.copyNode(source, item);
+            }
+
+            /// The template is indexed from the same checked tree. Read its type
+            /// column only when substitution changes a type, or when a resolved
+            /// default supplies a different subtree from the one that was indexed.
+            inline fn replayType(w: Self, r: *F.Replay, id: F.OccId, before: Type, after: Type) Error!void {
+                if (w.folding_default or before != after) try r.edit(w.hooks.arena, id, after);
+            }
+
+            fn sourceExpr(w: Self, ptr: *C.Expr) *C.Expr {
+                return if (@hasDecl(HookDecl, "sourceExpr")) w.hooks.sourceExpr(ptr) else ptr;
+            }
+
+            fn copyNode(w: Self, source: anytype, item: @TypeOf(source.*)) Error!@TypeOf(source) {
+                if (std.meta.eql(source.*, item)) return source;
+                const out = try w.hooks.arena.create(@TypeOf(item));
+                out.* = item;
+                return out;
+            }
+
+            fn expr(w: Self, e: C.Expr) Error!if (emit) C.Expr else Type {
+                if (e.kind == .binary and (!emit or w.replay == null)) return w.binaryRun(e);
+                // A run of calls or fields, as `b.add(1).add(2)…`, nests as long as it is written.
+                if (fresh_stack.low()) return fresh_stack.call(expr, .{ w, e });
+                if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(&e);
+                const t = try w.ty(e.type);
+                const kind: Output(C.Expr.Kind) = switch (e.kind) {
+                    .func => |f| try w.hooks.funcValue(f, t),
+                    .dyn => |d| if (@hasDecl(HookDecl, "tableOf")) blk: {
+                        const operand = if (emit) try w.of(d.operand) else try w.expr(d.operand.*);
+                        const table = try w.hooks.tableOf(if (emit) operand.type else operand, t.namedIndex().?);
+                        break :blk if (emit) .{ .dyn = .{ .operand = operand, .table = table, .borrowed = d.borrowed } } else {};
+                    } else try w.exprKind(e.kind, t),
+                    else => try w.exprKind(e.kind, t),
+                };
+                return if (emit) .{ .type = t, .kind = kind, .constant_array = e.constant_array, .run_item = e.run_item, .intent = e.intent, .origin = e.origin } else t;
+            }
+
+            fn exprKind(w: Self, kind: C.Expr.Kind, t: Type) Error!Output(C.Expr.Kind) {
+                return if (@hasDecl(HookDecl, "kind")) w.hooks.kind(w, kind, t) else w.parts(kind);
+            }
+
+            /// Visit the left spine without recursion, in the same order as the fields:
+            /// each node's type before both operands, then the right operands on the way back.
+            fn binaryRun(w: Self, top: C.Expr) Error!if (emit) C.Expr else Type {
+                if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(&top);
+                const t = try w.ty(top.type);
+                const scratch = std.heap.smp_allocator;
+                var run: std.ArrayList(struct { *C.Expr, Type }) = .empty;
+                defer run.deinit(scratch);
+                var lhs = top.kind.binary.lhs;
+                while (true) {
+                    const source = w.sourceExpr(lhs);
+                    if (source.kind != .binary) break;
+                    if (@hasDecl(HookDecl, "enterExpr")) try w.hooks.enterExpr(source);
+                    try run.append(scratch, .{ source, try w.ty(source.type) });
+                    lhs = source.kind.binary.lhs;
+                }
+                var walked = try w.of(lhs);
+                while (run.pop()) |node| {
+                    const source, const node_type = node;
+                    const item = try w.binaryNode(source.*, node_type, walked);
+                    if (emit) walked = try w.copyNode(source, item);
+                }
+                const out = try w.binaryNode(top, t, walked);
+                return if (emit) out else t;
+            }
+
+            fn binaryNode(w: Self, e: C.Expr, t: Type, lhs: Output(*C.Expr)) Error!Output(C.Expr) {
+                const b = e.kind.binary;
+                const rhs = try w.of(b.rhs);
+                return if (emit) .{ .type = t, .kind = .{ .binary = .{ .op = b.op, .lhs = lhs, .rhs = rhs, .loc = b.loc } }, .constant_array = e.constant_array, .intent = e.intent, .origin = e.origin } else {};
+            }
+
+            /// Stop the comptime search at recursive nodes, and prune parts with no
+            /// checked children or types, such as locations, names and paths.
+            fn holds(comptime T: type) bool {
+                if (T == Type) return @hasDecl(HookDecl, "ty");
+                if (T == C.Expr or T == C.Stmt or T == C.Call or T == C.Body) return true;
+                if (T == C.Spec) return false;
+                switch (@typeInfo(T)) {
+                    .optional => |o| return holds(o.child),
+                    .pointer => |p| return holds(p.child),
+                    .array => |a| return holds(a.child),
+                    inline .@"struct", .@"union" => |info| {
+                        inline for (info.field_types) |f| if (holds(f)) return true;
+                        return false;
+                    },
+                    .int, .float, .bool, .@"enum", .void => return false,
+                    else => @compileError("checked walk can't tell what a " ++ @typeName(T) ++ " holds"),
+                }
+            }
+        };
+    }
+};
+
+test {
+    _ = facts;
+    _ = value_types;
+}

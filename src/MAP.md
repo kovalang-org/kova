@@ -14,7 +14,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`bug_report.zig`](bug_report.zig) — Where a bug in kova is reported, and the words every message about one ends with.
 - [`c_cache.zig`](c_cache.zig) — Eviction of C build cache entries.
 - [`c_exports.zig`](c_exports.zig) — The public C declaration of a Kova library.
-- [`c_header.zig`](c_header.zig) — Compiler view of a package's `c.h`.
+- [`c_header.zig`](c_header.zig) — Compiler-side calls to the C header reader ABI.
 - [`c_header_cache.zig`](c_header_cache.zig) — Two lookups: a small discovery record names the last observed closure; the table itself is content addressed.
 - [`c_header_profile.zig`](c_header_profile.zig) — Include discovery and target selection for C header reads.
 - [`c_header_reader.zig`](c_header_reader.zig) — Read a package's `c.h` with Aro into the declaration table used by the checker and C side file.
@@ -28,13 +28,12 @@ See [README](README.md) for the pipeline and entry points.
 - [`c_symbols.zig`](c_symbols.zig) — Internal C symbols.
 - [`c_target.zig`](c_target.zig) — C preprocessor check that the toolchain's widths and byte order match the target.
 - [`c_tools.zig`](c_tools.zig) — Tool lookup and identity for C builds and their caches.
-- [`c_type_spelling.zig`](c_type_spelling.zig) — C spellings of the checked primitive types used at the C boundary.
+- [`c_type_spelling.zig`](c_type_spelling.zig) — Type spellings for C declarations and entry diagnostics.
 - [`cache_quota.zig`](cache_quota.zig) — Disk budgets for disposable build caches, in logical bytes (not filesystem overhead).
 - [`cases.zig`](cases.zig) — The case runner executes native test, program and host actions against expected.txt.
 - [`cases_time.zig`](cases_time.zig) — Wall and CPU measurements for the case runner and its in-process fix rechecks.
 - [`cflags.zig`](cflags.zig) — C flags for linked runtime support, package C and side files.
 - [`checked.zig`](checked.zig) — The checked tree: what the checker produces and lowering consumes.
-- [`checked_walk.zig`](checked_walk.zig) — Checked body traversal, either read-only or copy on first change.
 - [`checker.zig`](checker.zig) — Syntax trees to the checked tree.
 - [`deps.zig`](deps.zig) — A package's dependencies (design/modules.md, Packages).
 - [`diag.zig`](diag.zig) — Diagnostics are data: a stable short name, a place, a message and an optional fix.
@@ -42,7 +41,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`doc.zig`](doc.zig) — A document pretty printer in the style of Wadler and Prettier.
 - [`doc_index_gen.zig`](doc_index_gen.zig) — Host build tool: extract the embedded topics and std API into a compact search index, and index `std`'s source for a build that leaves its bodies unread (`std_index.zig`).
 - [`entry.zig`](entry.zig) — The requested build entry: tests, program or library.
-- [`facts.zig`](facts.zig) — Immutable body facts.
 - [`facts_census.zig`](facts_census.zig) — Opt-in integrity checks and retained-storage accounting for exported facts.
 - [`facts_obligations.zig`](facts_obligations.zig) — Qualification-only ownership inventory.
 - [`format.zig`](format.zig) — The formatter.
@@ -73,7 +71,6 @@ See [README](README.md) for the pipeline and entry points.
 - [`store.zig`](store.zig) — Machine-local, disposable cache for compiler artifacts.
 - [`target.zig`](target.zig) — The target a build is for, `Target { arch, os }`, what follows from it, the layout every target shares, and the target words of file and module names (design/modules.md, Platform differences).
 - [`thread_owner.zig`](thread_owner.zig) — Whose work a thread runs, for the single-user arenas (`scratch_arena.zig`).
-- [`value_types.zig`](value_types.zig) — Canonical checked value types and their target-independent shapes.
 - [`world_cache.zig`](world_cache.zig) — Package results by world.
 
 ## cases

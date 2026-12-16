@@ -5,7 +5,6 @@ const std = @import("std");
 const kernel = @import("kernel_trace.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("../ast.zig");
-const c_header = @import("../c_header.zig");
 const diag = @import("../diag.zig");
 const lexer = @import("../lexer.zig");
 const C = @import("../checked.zig");
@@ -419,7 +418,7 @@ pub const FileScope = struct {
     counters: []ast.Counter = &.{},
     /// The package's `c.h`, which `import c` binds: null without the import, or when it was
     /// rejected (see `checker/c_names.zig`).
-    c: ?*c_header.Header = null,
+    c: ?*C.Header = null,
     /// Where `import c` is, when it binds `c`.
     c_import: ?u32 = null,
     /// Where the file's last import is, any import (`import c`, a rejected one): a fix's

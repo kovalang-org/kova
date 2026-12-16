@@ -312,7 +312,7 @@ pub fn localFiles(arena: Allocator, io: Io, dir: Io.Dir, path: []const u8, diags
 pub fn addDependencies(arena: Allocator, io: Io, build: BuildDeps, m: Manifest, diags: *diag.List, out: *std.ArrayList(File), layout: ?*Layout) !bool {
     if (m.requires.len == 0) return true;
 
-    const in_cache: io_failure.Doing = .{ .cache = .{ .name = "deps", .dir = try deps.cachePath(arena, build.env, "deps") orelse "" } };
+    const in_cache: io_failure.Doing = .{ .cache = .{ .name = "deps", .dir = try @import("store.zig").cachePath(arena, build.env, "deps") orelse "" } };
     const found = try io_failure.at(in_cache, deps.resolve(arena, io, build.env, m, build.pins, diags)) orelse return false;
     build.found.* = found;
     for (found) |d| {

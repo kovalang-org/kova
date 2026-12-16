@@ -8,7 +8,7 @@
 //! on macOS the SDK's `usr/include`. For another target than the host, never `CPATH` or
 //! `C_INCLUDE_PATH`, which name the host compiler's directories, nor the host's own: for
 //! Linux, the musl and Linux headers installed beside the static bundle its executables link
-//! (`c_header.linuxIncludes`), read as musl's triple; for another OS, Aro's builtin headers
+//! (`c_header_profile.linuxIncludes`), read as musl's triple; for another OS, Aro's builtin headers
 //! alone, as the machine has no system headers of it. Aro's view of the compiler is
 //! its own (its `__GNUC__`, no `__clang__`), neither GCC's nor Clang's: where a header says
 //! something else to each, the side file's assertions find it (see `c_side.zig`).

@@ -1,7 +1,7 @@
 //! Checked-body observations. No table IDs or pointers cross the receipt boundary.
 const std = @import("std");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const ast = @import("../ast.zig");
 const diag = @import("../diag.zig");
 const checker = @import("../checker.zig");

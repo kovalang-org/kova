@@ -1,7 +1,7 @@
 //! Typed core graph. Values are lanes; private objects and source cells live in slots.
 const std = @import("std");
 const C = @import("../checked.zig");
-const ValueTypeId = @import("../value_types.zig").ValueTypeId;
+const ValueTypeId = @import("../checked.zig").value_types.ValueTypeId;
 const abi = @import("abi.zig");
 
 /// Native access instrumentation: AddressSanitizer also moves exposed slots

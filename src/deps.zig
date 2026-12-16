@@ -43,6 +43,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
+const store = @import("store.zig");
 const quota = @import("cache_quota.zig");
 const diag = @import("diag.zig");
 const io_failure = @import("io_failure.zig");
@@ -165,7 +166,7 @@ pub const Cached = struct {
 /// Read the requested dependency scope with the build's version selection rules. Missing
 /// cache entries are not fetched, and a missing selected version does not select an older one.
 pub fn resolveCached(arena: Allocator, io: Io, env: *const std.process.Environ.Map, root: Manifest, scope: Scope) !Cached {
-    return resolveGraph(arena, io, try cachePath(arena, env, "deps"), root, scope, null);
+    return resolveGraph(arena, io, try store.cachePath(arena, env, "deps"), root, scope, null);
 }
 
 const Selection = struct { version: []const u8, node: ?Node, from_path: bool = false, overrides_git: bool = false };
@@ -237,7 +238,7 @@ fn resolveGraph(arena: Allocator, io: Io, cached: ?[]const u8, root: Manifest, s
         }
         if (can_read and !cache_tried) {
             cache_tried = true;
-            cache = try cacheDir(arena, io, fetch.?.env, "deps");
+            cache = try store.cacheDir(arena, io, fetch.?.env, "deps");
             if (cache == null) try diags.add(r.src, r.at, "deps-cache", "the dependencies are fetched into a cache in `$XDG_CACHE_HOME`, or else in `$HOME/.cache`, and neither is set", "set `HOME`, or `XDG_CACHE_HOME`");
         }
         const key = try std.fmt.allocPrint(arena, "{s}@{s}", .{ r.name, g.version });
@@ -414,30 +415,6 @@ fn reached(arena: Allocator, root: Manifest, chosen: Chosen, scope: Scope) !Cach
     return .{ .found = found.items, .missing = missing.items };
 }
 
-/// The machine's cache `name` (`deps`, `obj`, `std-c`), made if it isn't there; null when the
-/// environment names no place for it (a variable set to nothing names none).
-pub fn cacheDir(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
-    const path = try cachePath(arena, env, name) orelse return null;
-    Io.Dir.cwd().createDirPath(io, path) catch |err| switch (err) {
-        // A link to a directory, as the case runner gives each case to share `std-c` (`cases.zig`).
-        error.NotDir => if ((try Io.Dir.cwd().statFile(io, path, .{})).kind != .directory) return err,
-        else => |e| return e,
-    };
-    return path;
-}
-
-/// Where the machine's cache `name` is, made or not (`cacheDir`); null as there.
-pub fn cachePath(arena: Allocator, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
-    if (nonEmpty(env, "XDG_CACHE_HOME")) |b| return try std.fmt.allocPrint(arena, "{s}/kova/{s}", .{ b, name });
-    if (nonEmpty(env, "HOME")) |h| return try std.fmt.allocPrint(arena, "{s}/.cache/kova/{s}", .{ h, name });
-    return null;
-}
-
-fn nonEmpty(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
-    const v = env.get(name) orelse return null;
-    return if (v.len > 0) v else null;
-}
-
 pub const Latest = union(enum) { version: []const u8, untagged, offline };
 
 pub fn latest(arena: Allocator, io: Io, env: *const std.process.Environ.Map, url: []const u8) !Latest {
@@ -461,7 +438,7 @@ pub fn latest(arena: Allocator, io: Io, env: *const std.process.Environ.Map, url
 /// Get the contents for `add`. An existing line at this version identifies a preferred
 /// hash. Otherwise look for the version among verified entries of this URL before fetching.
 pub fn forAdd(arena: Allocator, io: Io, env: *const std.process.Environ.Map, r: Require, pins: *Pins, diags: *diag.List) !?Node {
-    const cache = try cacheDir(arena, io, env, "deps") orelse {
+    const cache = try store.cacheDir(arena, io, env, "deps") orelse {
         try diags.add(r.src, r.at, "deps-cache", "the machine cache has no directory", "set `HOME` or `XDG_CACHE_HOME`");
         return null;
     };

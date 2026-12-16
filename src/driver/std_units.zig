@@ -1,6 +1,7 @@
 //! Embed std sources and load the modules reached by a build.
 
 const std = @import("std");
+const C = @import("../checked.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const diag = @import("../diag.zig");
@@ -10,7 +11,7 @@ const std_reach = @import("../std_reach.zig");
 const std_index = @import("../std_index.zig");
 const format = @import("../format.zig");
 const ast = @import("../ast.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const std_c = @import("../std_c.zig");
 const std_c_tables = @import("../std_c_tables.zig");
 const c_wire = @import("../c_header_wire.zig");
@@ -136,7 +137,7 @@ pub const StdUnits = struct {
     /// whose `import c` then binds nothing.
     c: ?*StdC = null,
     /// Each module's `c.h` in this check, by its index in `std_modules`.
-    headers: [std_modules.len]?*c_header.Header = @splat(null),
+    headers: [std_modules.len]?*C.Header = @splat(null),
     /// The modules `reached` found, by index in `std_modules`.
     reach: [std_modules.len]bool = @splat(false),
     /// Each file of a module reached, as the reach reads it (`std_reach.zig`).
@@ -169,9 +170,9 @@ pub const StdUnits = struct {
 
     /// This check's `c.h` of the module `std_modules[m]`, made the first time a file of it
     /// needs it.
-    fn header(s: *StdUnits, arena: Allocator, m: usize) !*c_header.Header {
+    fn header(s: *StdUnits, arena: Allocator, m: usize) !*C.Header {
         if (s.headers[m]) |h| return h;
-        const h = try arena.create(c_header.Header);
+        const h = try arena.create(C.Header);
         h.* = (try s.c.?.read(arena, m)).fresh();
         s.headers[m] = h;
         return h;
@@ -469,11 +470,11 @@ pub const StdC = struct {
     /// `std`'s source, which `StdUnits` parses too.
     texts: *const StdTexts = &carried_texts,
     /// Each module's `c.h` as read, by its index in `std_modules`; never given to a check.
-    read_once: [std_modules.len]?c_header.Header = @splat(null),
+    read_once: [std_modules.len]?C.Header = @splat(null),
 
     /// The `c.h` of the module `std_modules[m]`, read the first time a check needs it, with
     /// the names after `c::` in all its files.
-    fn read(s: *StdC, arena: Allocator, m: usize) !*const c_header.Header {
+    fn read(s: *StdC, arena: Allocator, m: usize) !*const C.Header {
         if (s.read_once[m]) |*h| return h;
         const rel = try std.mem.replaceOwned(u8, arena, std_modules[m]["std::".len..], "::", "/");
         const shown = try std.fmt.allocPrint(arena, "std/{s}/c.h", .{rel});

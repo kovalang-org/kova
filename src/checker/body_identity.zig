@@ -184,7 +184,7 @@ fn receiptNamespace(w: *Writer, packages: *const tables.PackageRows, src: *const
 
 // Match foreign function interning (`fn_pointers.one`), not typedef/display
 // spelling, including qualifiers, variadicness and distinct integer ranks.
-const foreign = @import("../c_header.zig");
+const foreign = @import("../c_header_table.zig");
 
 // Aro chooses the first typedef on an anonymous record as its spelling. Use
 // a deterministic alias for identity instead; leave the display spelling as is.

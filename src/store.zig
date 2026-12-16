@@ -552,3 +552,27 @@ test "a bounded publisher abandons a contended shard" {
     defer testing.allocator.free(bytes);
     try testing.expectEqualStrings("first", bytes);
 }
+
+/// The machine's cache `name` (`deps`, `obj`, `std-c`), made if it isn't there; null when the
+/// environment names no place for it (a variable set to nothing names none).
+pub fn cacheDir(arena: Allocator, io: Io, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
+    const path = try cachePath(arena, env, name) orelse return null;
+    Io.Dir.cwd().createDirPath(io, path) catch |err| switch (err) {
+        // A link to a directory, as the case runner gives each case to share `std-c` (`cases.zig`).
+        error.NotDir => if ((try Io.Dir.cwd().statFile(io, path, .{})).kind != .directory) return err,
+        else => |e| return e,
+    };
+    return path;
+}
+
+/// Where the machine's cache `name` is, made or not (`cacheDir`); null as there.
+pub fn cachePath(arena: Allocator, env: *const std.process.Environ.Map, name: []const u8) !?[]const u8 {
+    if (nonEmpty(env, "XDG_CACHE_HOME")) |b| return try std.fmt.allocPrint(arena, "{s}/kova/{s}", .{ b, name });
+    if (nonEmpty(env, "HOME")) |h| return try std.fmt.allocPrint(arena, "{s}/.cache/kova/{s}", .{ h, name });
+    return null;
+}
+
+fn nonEmpty(env: *const std.process.Environ.Map, name: []const u8) ?[]const u8 {
+    const v = env.get(name) orelse return null;
+    return if (v.len > 0) v else null;
+}

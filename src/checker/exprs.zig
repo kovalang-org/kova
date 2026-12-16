@@ -349,7 +349,7 @@ const ConstParts = struct {
     outer_at: u32,
     valid: bool = true,
 
-    const Walk = @import("../checked_walk.zig").Walk(*ConstParts, false);
+    const Walk = @import("../checked.zig").walk.Walk(*ConstParts, false);
 
     fn at(s: *const ConstParts, loc: ?*const C.Loc) u32 {
         if (loc) |site| if (std.mem.eql(u8, site.file, s.checker.src.name)) return locOffset(s.checker, site.*);

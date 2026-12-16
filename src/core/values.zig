@@ -3,8 +3,8 @@ const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const Walk = @import("walk.zig");
 const G = @import("graph.zig");
-const F = @import("../facts.zig");
-const Shape = @import("../value_types.zig").Shape;
+const F = @import("../checked.zig").facts;
+const Shape = @import("../checked.zig").value_types.Shape;
 pub const Types = @typeInfo(@TypeOf(F.layout)).@"fn".param_types[0].?;
 
 pub const Value = F.TypedValue(union(enum) { unit, absent, lane: G.Value, backing: G.Value, object: Home, callable: [2]G.Value });

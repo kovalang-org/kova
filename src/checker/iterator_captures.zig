@@ -6,7 +6,7 @@ const Checker = @import("../checker.zig").Checker;
 const Error = std.mem.Allocator.Error;
 const Capture = C.Iterate.Capture;
 const Uses = C.Iterate.Uses;
-const Walk = @import("../checked_walk.zig").Walk(Collector, false);
+const Walk = @import("../checked.zig").walk.Walk(Collector, false);
 
 pub fn collect(c: *Checker, before: []const Checker.LocalDecl, body: []const C.Stmt) Error![]const Capture {
     var by_local: std.AutoArrayHashMapUnmanaged(u32, Uses) = .empty;

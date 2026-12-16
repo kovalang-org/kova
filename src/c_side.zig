@@ -14,7 +14,7 @@ const std = @import("std");
 const Namespace = @import("c_namespace.zig").Namespace;
 const Allocator = std.mem.Allocator;
 const C = @import("checked.zig");
-const c_header = @import("c_header.zig");
+const c_header = @import("c_header_table.zig");
 
 /// The side file of `h`, and its assertions, whose message a failed one shows in the C
 /// compiler's errors; `wraps`: it defines a wrapper, which the program links.

@@ -72,7 +72,7 @@ pub const Store = struct {
         if (budget < min_budget) return .{};
         // The case runner links each case's directory to the shared one. Give
         // kstash the directory itself, not a path through a link.
-        const path = (@import("deps.zig").cacheDir(arena, io, env, "bodies") catch null) orelse return .{};
+        const path = (@import("store.zig").cacheDir(arena, io, env, "bodies") catch null) orelse return .{};
         const root = std.Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch return .{};
         var store = open(root, budget);
         store.verify = std.mem.eql(u8, env.get("KOVA_CACHE_VERIFY") orelse "", "1");

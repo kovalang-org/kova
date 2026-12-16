@@ -284,3 +284,30 @@ pub fn numberText(ct: CType) ?[]const u8 {
         else => null,
     };
 }
+
+/// The directory of a package's `c.h`, at `path`, and what messages write in its place:
+/// nothing, or a dependency's `json@1.2.0/` (`shown` is how they name `c.h`).
+pub fn shownDir(path: []const u8, shown: []const u8) struct { dir: []const u8, as: []const u8 } {
+    return .{ .dir = std.fs.path.dirname(path).?, .as = shown[0 .. shown.len - "c.h".len] };
+}
+
+/// `file`, a path the C front end or the C compiler names, as messages name it: a file of
+/// the package whose `c.h` is at `path` by its path from the package's directory, after a
+/// dependency's `json@1.2.0/`; any other as it is.
+pub fn shownFile(arena: std.mem.Allocator, path: []const u8, shown: []const u8, file: []const u8) ![]const u8 {
+    const d = shownDir(path, shown);
+    if (file.len <= d.dir.len or !std.mem.startsWith(u8, file, d.dir) or file[d.dir.len] != '/') return file;
+    return std.mem.concat(arena, u8, &.{ d.as, file[d.dir.len + 1 ..] });
+}
+
+test shownFile {
+    const a = std.testing.allocator;
+    const own = try shownFile(a, "/p/c.h", "c.h", "/p/vendor/crc.h");
+    defer a.free(own);
+    try std.testing.expectEqualStrings("vendor/crc.h", own);
+    const dep = try shownFile(a, "/cache/json/c.h", "json@1.2.0/c.h", "/cache/json/c.h");
+    defer a.free(dep);
+    try std.testing.expectEqualStrings("json@1.2.0/c.h", dep);
+    try std.testing.expectEqualStrings("/usr/include/stdlib.h", try shownFile(a, "/p/c.h", "c.h", "/usr/include/stdlib.h"));
+    try std.testing.expectEqualStrings("/pq/x.h", try shownFile(a, "/p/c.h", "c.h", "/pq/x.h"));
+}

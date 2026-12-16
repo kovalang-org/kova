@@ -36,14 +36,14 @@ const writeOutput = @import("package_io.zig").writeOutput;
 /// cuts to the exports it calls, as the shared library's link does. The shared library links
 /// `c`'s libraries, and the header names those a program that links the `.a` links too. A
 /// tool failure is reported on `out` and returns status 1.
-pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, c: package.CBuild, release: bool, runtime: NativeRuntime, name: []const u8, core: @import("native_build.zig").CoreCode, outputs: @import("build_outputs.zig").Outputs) !u8 {
+pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, module: C.Module, packages: package.PackageRows, c: package.CBuild, release: bool, runtime: NativeRuntime, name: []const u8, core: @import("native_build.zig").CoreCode, outputs: @import("build_outputs.zig").Outputs) !u8 {
     const target = @import("../host/target.zig").target;
     const tmp = try tempDir(arena, io, env);
     defer tmp.deinit(io, out);
     var build: objects.BuildDir = .{ .path = tmp.path };
     const product = try productDir(arena, io, tmp.path);
     const own = try std.fmt.allocPrint(arena, "{s}/{s}.o", .{ product, name });
-    const built = switch (try compileNativeCc(arena, io, env, out, module, .{}, c, release, &build, own, target, .library, runtime, core)) {
+    const built = switch (try compileNativeCc(arena, io, env, out, module, packages, c, release, &build, own, target, .library, runtime, core)) {
         .built => |b| b,
         .failed => return 1,
         .declined => @panic("core: an admitted library could not be linked"),
@@ -98,7 +98,7 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
         // takes defines too is the user's clash, not kova's bug.
         const symbols = try arena.alloc(Symbol, exports.items.len);
         for (exports.items, symbols) |n, *x| x.* = .{ .name = n, .kind = .strong };
-        if (try linkFailed(arena, env, out, module, c, linked, sanitize, &.{.{ .by = .kova, .symbols = symbols }})) return 1;
+        if (try linkFailed(arena, env, out, module, packages, c, linked, sanitize, &.{.{ .by = .kova, .symbols = symbols }})) return 1;
         if (try runtimeMissing(arena, link.items[0], linked.stderr)) |e| {
             try out.print("{s}\n{s}", .{ e, linked.stderr });
             return 1;

@@ -2,7 +2,7 @@
 //! Identities, not checked indices: a removed declaration is just a stale hint.
 const std = @import("std");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const Table = @import("tables.zig").Table;
 const A = std.mem.Allocator;
 const Type = C.Type;

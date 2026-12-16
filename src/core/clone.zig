@@ -1,7 +1,7 @@
 //! Clone recipes borrow an evaluated value and initialize a distinct owner.
 //! No partial owner escapes a recipe: only a fatal fault can leave it early.
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const Walk = @import("walk.zig");

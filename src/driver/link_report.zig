@@ -7,7 +7,7 @@ const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const package = @import("../package.zig");
 const deps = @import("../deps.zig");
-const c_header = @import("../c_header.zig");
+const c_header = @import("../c_header_table.zig");
 const Sanitizer = @import("c_build.zig").Sanitizer;
 const host = @import("../host/target.zig");
 const object_symbols = @import("../object_symbols.zig");
@@ -73,13 +73,13 @@ pub fn leftOut(arena: Allocator, io: Io, c: package.CTable, dir: []const u8, rea
 /// `program` (`duplicates`' objects) or another such member defines too, each then reported
 /// on `out` as an error of the manifest, of `c.h`, or where `duplicates` reports it. Keep
 /// the raw output when these errors do not explain it all.
-pub fn linkFailed(arena: Allocator, env: *const std.process.Environ.Map, out: *Io.Writer, module: C.Module, c: package.CBuild, linked: std.process.RunResult, sanitize: Sanitizer, program: []const Defining) !bool {
+pub fn linkFailed(arena: Allocator, env: *const std.process.Environ.Map, out: *Io.Writer, module: C.Module, packages: package.PackageRows, c: package.CBuild, linked: std.process.RunResult, sanitize: Sanitizer, program: []const Defining) !bool {
     const report = try LinkerReport.init(arena, linked.stderr);
     var diags: diag.List = .{ .arena = arena };
     // Which members the link takes is the linker's answer, read off its report, never
     // worked out here: the error is the one `duplicates` gives, with the linker's member.
     const members = try duplicateMembers(arena, report, c.libs);
-    const by_members = if (members.len == 0) &.{} else try duplicateErrors(&diags, module, try withMembers(arena, program, members));
+    const by_members = if (members.len == 0) &.{} else try duplicateErrors(&diags, module, packages, try withMembers(arena, program, members));
     for (by_members) |name| _ = report.find(&duplicate_phrases, name);
     // A program links a system library only for the machine kova runs on (`Cross`).
     const shared = if (host.target.os == .macos) "dylib" else "so";
@@ -122,7 +122,7 @@ pub fn linkFailed(arena: Allocator, env: *const std.process.Environ.Map, out: *I
     for (defined.keys(), defined.values()) |symbol, d| {
         if (contains(by_members, symbol)) continue;
         const said = (try duplicateCDefinition(arena, report, symbol, !d.function and sanitize == .address)) orelse continue;
-        try diags.items.append(arena, try d.duplicate(&diags, try diags.print("the linker finds `{s}` defined more than once: `{s}` defines it with a symbol, and each C file that includes `{s}` defines it again, a source of `[c] sources` or the one kova compiles to call its inline functions", .{ d.name, d.h.shown, d.h.shown }), try diags.print("  the linker: {s}\n", .{said})));
+        try diags.items.append(arena, try d.duplicate(&diags, packages, try diags.print("the linker finds `{s}` defined more than once: `{s}` defines it with a symbol, and each C file that includes `{s}` defines it again, a source of `[c] sources` or the one kova compiles to call its inline functions", .{ d.name, d.h.shown, d.h.shown }), try diags.print("  the linker: {s}\n", .{said})));
     }
     if (diags.items.items.len == 0) return false;
     try diag.render(out, diags.items.items);
@@ -142,7 +142,7 @@ const CDefinition = struct {
     function: bool,
 
     /// The error at the definition, with `message`.
-    fn duplicate(d: CDefinition, diags: *diag.List, message: []const u8, detail: ?[]const u8) !diag.Diagnostic {
+    fn duplicate(d: CDefinition, diags: *diag.List, packages: package.PackageRows, message: []const u8, detail: ?[]const u8) !diag.Diagnostic {
         const shown = d.h.shown;
         return .{
             .name = "c-link",
@@ -151,7 +151,7 @@ const CDefinition = struct {
             .col = d.at.col,
             .line_text = d.at.text,
             .message = message,
-            .fix = if (d.h.dep) |dep|
+            .fix = if (packages.get(d.h.dep)) |dep|
                 try diags.print("`{s}` is its author's C: {s}", .{ shown, try dep.anotherVersion(diags.arena) })
             else if (d.function)
                 try diags.print("define it `static inline` in `{s}`; or define it in one source of `[c] sources` alone, and only declare it in `{s}`", .{ shown, shown })
@@ -220,15 +220,15 @@ pub fn withMembers(arena: Allocator, program: []const Defining, members: []const
 /// Checked before the link, as linkers differ: one keeps a duplicate that another drops
 /// unused or merges, and one stops at the first. The program's own object, if any, is the
 /// last of `objects`.
-pub fn duplicates(arena: Allocator, out: *Io.Writer, module: C.Module, objects: []const Defining, code: []const Fragment) !bool {
+pub fn duplicates(arena: Allocator, out: *Io.Writer, module: C.Module, packages: package.PackageRows, objects: []const Defining, code: []const Fragment) !bool {
     var diags: diag.List = .{ .arena = arena };
-    const reported = try duplicateErrors(&diags, module, objects);
+    const reported = try duplicateErrors(&diags, module, packages, objects);
     // A dependency may only declare the name. Its c:: call or function pointer
     // would then bind to the export, giving Kova code the real io through C.
     for (module.localFunctions()) |f| if (f.exported) |x| {
         if (!x.header or !x.io or contains(reported, f.name)) continue;
         for (module.c_headers) |h| {
-            const dep = h.dep orelse continue;
+            const dep = packages.get(h.dep) orelse continue;
             for (h.names) |name| {
                 const decl = h.table.functions.getPtr(name) orelse continue;
                 if (decl.defined or !std.mem.eql(u8, decl.symbol, f.name)) continue;
@@ -263,7 +263,7 @@ fn importsC(code: []const Fragment, name: []const u8) bool {
 }
 
 /// `duplicates`' errors, on `diags`; the names they are of.
-fn duplicateErrors(diags: *diag.List, module: C.Module, objects: []const Defining) ![]const []const u8 {
+fn duplicateErrors(diags: *diag.List, module: C.Module, packages: package.PackageRows, objects: []const Defining) ![]const []const u8 {
     const arena = diags.arena;
     var reported: std.ArrayList([]const u8) = .empty;
     // By name, the objects that define it, in `objects`' order.
@@ -330,12 +330,12 @@ fn duplicateErrors(diags: *diag.List, module: C.Module, objects: []const Definin
         }
         if (defined.?.get(name)) |d| if (member == null) {
             if (in_std) |o| {
-                var named = try d.duplicate(diags, try diags.print("`{s}` defines `{s}` with a symbol, and so does {s}: a program holds one `{s}`", .{ d.h.shown, d.name, try o.shown(diags), d.name }), null);
+                var named = try d.duplicate(diags, packages, try diags.print("`{s}` defines `{s}` with a symbol, and so does {s}: a program holds one `{s}`", .{ d.h.shown, d.name, try o.shown(diags), d.name }), null);
                 if (d.h.dep == null) named.fix = try diags.print("rename it in `{s}`: {s}", .{ d.h.shown, std_names });
                 try diags.items.append(arena, named);
                 continue;
             }
-            try diags.items.append(arena, try d.duplicate(diags, try diags.print("`{s}` defines `{s}` with a symbol, so each C file that includes it defines `{s}` too: {s} do, and a program holds one `{s}`", .{ d.h.shown, d.name, d.name, all.written(), d.name }), null));
+            try diags.items.append(arena, try d.duplicate(diags, packages, try diags.print("`{s}` defines `{s}` with a symbol, so each C file that includes it defines `{s}` too: {s} do, and a program holds one `{s}`", .{ d.h.shown, d.name, d.name, all.written(), d.name }), null));
             continue;
         };
         // At the first source of the package being built that defines it, else the first,
@@ -802,7 +802,7 @@ test LinkerReport {
 /// `diags`, at the definition the package being built can change where one is its own;
 /// whether there is one. Weak in each side file, the link would keep one of the two, and
 /// both packages' C would call it, with no error.
-pub fn symbolClashes(arena: Allocator, diags: *diag.List, module: C.Module) !bool {
+pub fn symbolClashes(arena: Allocator, diags: *diag.List, module: C.Module, packages: package.PackageRows) !bool {
     var first: std.StringHashMapUnmanaged(C.CHeader) = .empty;
     var any = false;
     for (module.c_headers) |h| for (h.table.symbols) |name| {
@@ -821,7 +821,7 @@ pub fn symbolClashes(arena: Allocator, diags: *diag.List, module: C.Module) !boo
             .col = where.col,
             .line_text = where.text,
             .message = try diags.print("`{s}` defines `{s}`, not `static`, and so does `{s}:{d}`: a program holds one `{s}`, so one package's C would call the other's", .{ at.shown, name, try c_header.shownFile(arena, other.path, other.shown, there.file), there.line, name }),
-            .fix = if (at.dep) |dep|
+            .fix = if (packages.get(at.dep)) |dep|
                 try diags.print("`{s}` and `{s}` are their authors' C: {s}, or ask its author to define `{s}` `static`", .{ at.shown, other.shown, try dep.anotherVersion(arena), name })
             else
                 try diags.print("define `{s}` `static` in `{s}` (`static inline` for a function), or give it another name", .{ name, at.shown }),

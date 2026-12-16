@@ -1,30 +1,17 @@
-//! Compiler view of a package's `c.h`. Fresh tables come through the C reader ABI.
+//! Compiler-side calls to the C header reader ABI.
 const std = @import("std");
 const arena_backing = @import("arena_backing.zig");
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const Target = @import("target.zig").Target;
 const host = @import("host/target.zig");
-pub const numberText = @import("c_header_table.zig").numberText;
 const wire = @import("c_header_wire.zig");
 const abi = @import("cread_c");
 
-pub const Table = @import("c_header_table.zig").Table;
-pub const CType = @import("c_header_table.zig").CType;
-pub const FnType = @import("c_header_table.zig").FnType;
-pub const Function = @import("c_header_table.zig").Function;
-pub const Typedef = @import("c_header_table.zig").Typedef;
-pub const Record = @import("c_header_table.zig").Record;
-pub const Constant = @import("c_header_table.zig").Constant;
-pub const Value = @import("c_header_table.zig").Value;
-pub const Macro = @import("c_header_table.zig").Macro;
-pub const Global = @import("c_header_table.zig").Global;
-pub const Enum = @import("c_header_table.zig").Enum;
-pub const Where = @import("c_header_table.zig").Where;
-pub const Error = @import("c_header_table.zig").Error;
+const Table = @import("c_header_table.zig").Table;
+const CType = @import("c_header_table.zig").CType;
+const Value = @import("c_header_table.zig").Value;
 pub const systemIncludes = @import("c_header_profile.zig").systemIncludes;
-pub const linuxIncludes = @import("c_header_profile.zig").linuxIncludes;
-pub const readCached = @import("c_header_cache.zig").read;
 
 /// Owns the ABI buffer. Traced reads also carry the profile and any usable include observations.
 pub const Encoded = struct {
@@ -107,73 +94,6 @@ fn spans(a: Allocator, items: []const []const u8) ![]const abi.kova_cread_span {
     const out = try a.alloc(abi.kova_cread_span, items.len);
     for (out, items) |*s, item| s.* = span(item);
     return out;
-}
-
-/// A package's `c.h` in a build: one for each package a file of which imports `c`.
-pub const Header = struct {
-    /// What the C names of its functions start with, after `kova_c_`: the package's name,
-    /// empty with no manifest.
-    prefix: []const u8,
-    /// Its path, absolute, which the side file includes.
-    path: []const u8,
-    /// As messages name it: `c.h`, or a dependency's `json@1.2.0/c.h`.
-    shown: []const u8,
-    /// The dependency it is of; null for the package being built's.
-    dep: ?Dep = null,
-    /// Null when the package has none.
-    table: ?Table,
-    /// Each `c::` name the side file asserts, in the order first used. False for a
-    /// name reached only by a named adapter in the side file: no program extern.
-    used: std.StringArrayHashMapUnmanaged(bool) = .empty,
-    /// Each field the program reaches through a `#define` of `c.h`, `st.st_mtime`: the side
-    /// file asserts it through the macro's own name. The checker adds to it.
-    macro_fields: std.ArrayListUnmanaged(MacroField) = .empty,
-    /// Each `export fn`, by its index in the checker's signatures, passed where C takes a
-    /// pointer to a function of `type`, once for each: the image defines its entry of
-    /// that type (see `checker/c_callbacks.zig`). The checker adds to it.
-    callbacks: std.ArrayListUnmanaged(@import("checked.zig").Callback) = .empty,
-    pointer_calls: std.ArrayListUnmanaged(@import("checked.zig").PointerCall) = .empty,
-
-    /// The header as read, for another check: none of what a check adds (`used`,
-    /// `macro_fields`, `callbacks`, `pointer_calls`; a callback's index is of its own check's signatures), over
-    /// the same `table`, which a check only reads.
-    pub fn fresh(h: *const Header) Header {
-        return .{ .prefix = h.prefix, .path = h.path, .shown = h.shown, .dep = h.dep, .table = h.table };
-    }
-};
-
-/// A field reached through macro `name`, of record `holder` as C writes it, `struct stat`:
-/// where C puts it, and its size.
-pub const MacroField = struct { holder: []const u8, name: []const u8, offset: u64, size: u64, at: Where };
-
-/// A dependency.
-pub const Dep = *const @import("package.zig").Package;
-
-/// The directory of a package's `c.h`, at `path`, and what messages write in its place:
-/// nothing, or a dependency's `json@1.2.0/` (`shown` is how they name `c.h`).
-pub fn shownDir(path: []const u8, shown: []const u8) struct { dir: []const u8, as: []const u8 } {
-    return .{ .dir = std.fs.path.dirname(path).?, .as = shown[0 .. shown.len - "c.h".len] };
-}
-
-/// `file`, a path the C front end or the C compiler names, as messages name it: a file of
-/// the package whose `c.h` is at `path` by its path from the package's directory, after a
-/// dependency's `json@1.2.0/`; any other as it is.
-pub fn shownFile(arena: std.mem.Allocator, path: []const u8, shown: []const u8, file: []const u8) ![]const u8 {
-    const d = shownDir(path, shown);
-    if (file.len <= d.dir.len or !std.mem.startsWith(u8, file, d.dir) or file[d.dir.len] != '/') return file;
-    return std.mem.concat(arena, u8, &.{ d.as, file[d.dir.len + 1 ..] });
-}
-
-test shownFile {
-    const a = std.testing.allocator;
-    const own = try shownFile(a, "/p/c.h", "c.h", "/p/vendor/crc.h");
-    defer a.free(own);
-    try std.testing.expectEqualStrings("vendor/crc.h", own);
-    const dep = try shownFile(a, "/cache/json/c.h", "json@1.2.0/c.h", "/cache/json/c.h");
-    defer a.free(dep);
-    try std.testing.expectEqualStrings("json@1.2.0/c.h", dep);
-    try std.testing.expectEqualStrings("/usr/include/stdlib.h", try shownFile(a, "/p/c.h", "c.h", "/usr/include/stdlib.h"));
-    try std.testing.expectEqualStrings("/pq/x.h", try shownFile(a, "/p/c.h", "c.h", "/pq/x.h"));
 }
 
 test "each target's C data model is the one Aro reads for its triple" {

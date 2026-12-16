@@ -2,7 +2,7 @@
 //! then append to the destination String.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const D = @import("descriptor.zig");

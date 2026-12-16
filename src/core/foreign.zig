@@ -4,9 +4,9 @@
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const abi = @import("abi.zig");
-const H = @import("../c_header.zig");
+const H = @import("../c_header_table.zig");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 

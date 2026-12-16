@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const C = @import("checked.zig");
-const F = @import("facts.zig");
+const F = @import("checked.zig").facts;
 const Error = error{InvalidFacts};
 
 pub fn cpuNow() usize {

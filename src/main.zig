@@ -53,6 +53,7 @@ test {
     _ = @import("c_cache.zig");
     _ = @import("c_exports.zig");
     _ = @import("c_header.zig");
+    _ = @import("c_header_table.zig");
     _ = @import("c_header_cache.zig");
     _ = @import("c_symbols.zig");
     _ = @import("ast.zig");
@@ -60,6 +61,7 @@ test {
     _ = @import("core/verify.zig");
     _ = @import("core/index.zig");
     _ = @import("core/block_order.zig");
+    _ = @import("core/fragment_cache.zig");
     _ = @import("core/opt/simplify.zig");
     _ = @import("core/opt/pipeline.zig");
     _ = @import("core/route.zig");

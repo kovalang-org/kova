@@ -4,8 +4,8 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ast = @import("../ast.zig");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
-const V = @import("../value_types.zig");
+const F = @import("../checked.zig").facts;
+const V = @import("../checked.zig").value_types;
 const O = @import("../facts_obligations.zig");
 const Checker = @import("../checker.zig").Checker;
 const views = @import("views.zig");
@@ -282,7 +282,7 @@ const Builder = struct {
         const empty: Path = .{};
     };
 
-    const Walk = @import("../checked_walk.zig").Walk(*Builder, false);
+    const Walk = @import("../checked.zig").walk.Walk(*Builder, false);
 
     fn rowAlloc(b: *const Builder) Allocator {
         return b.rows_a orelse b.scratch;

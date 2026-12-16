@@ -2,7 +2,7 @@
 //! ordinary cleanup dispatcher, including its non-recursive runtime work list.
 const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const V = @import("values.zig");
 const Part = @import("../checked.zig").Part;

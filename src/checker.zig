@@ -38,7 +38,6 @@ const Scratch = @import("scratch_arena.zig");
 const Allocator = std.mem.Allocator;
 const ast = @import("ast.zig");
 const diag = @import("diag.zig");
-const c_header = @import("c_header.zig");
 const c_names = @import("checker/c_names.zig");
 const short_decl = @import("checker/short_decl.zig");
 const go_forms = @import("checker/go_forms.zig");
@@ -126,10 +125,8 @@ test {
     _ = @import("checker/twins.zig");
     _ = @import("checker/types.zig");
     _ = @import("checker/type_job.zig");
-    _ = @import("value_types.zig");
     _ = @import("facts_census.zig");
     _ = @import("checker/facts.zig");
-    _ = @import("facts.zig");
     _ = @import("checker/declarations.zig");
     _ = @import("checker/written_types.zig");
     _ = @import("checker/interfaces.zig");
@@ -181,7 +178,7 @@ pub const Unit = struct {
     src: *const diag.Source,
     file: ast.File,
     /// Its package's `c.h`, which `import c` binds: null when the file doesn't import `c`.
-    c: ?*c_header.Header = null,
+    c: ?*C.Header = null,
     /// Where the types its `let`s and `var`s don't show are recorded: null for a file the
     /// build doesn't write (`checker/typed_locals.zig`).
     typed: ?*Typed = null,
@@ -461,7 +458,7 @@ pub const Unchecked = struct {
     /// The calling convention needs the specialized boundary, not the
     /// implementation. Type indices always come from this check's signature.
     pub fn link(u: *Unchecked, f: *C.Function, record: @import("std_pack.zig").Record, i: u32, args: []const Type) !void {
-        const F = @import("facts.zig");
+        const F = @import("checked.zig").facts;
         const sig = u.table.sigAt(i);
         const locals = if (args.len == 0 and i >= u.table.written.start) f.body.locals else try paramLocals(u.arena, sig.*);
         const values = try u.arena.alloc(F.ValueRow, locals.len);
@@ -750,7 +747,7 @@ pub fn passOne(arena: Allocator, input: []const Unit, std_modules: []const []con
 /// directory checked, which names the library of one with no `kova.toml` (see
 /// `exports.constants`). `std_modules`: the path of each module of `std`'s source, whether
 /// `units` holds its files or not, as a build holds only those of `std` it reaches. A check
-/// rewrites the trees of `units` and adds to their `c.h`s (`c_header.Header.used`): a second
+/// rewrites the trees of `units` and adds to their `c.h`s (`C.Header.used`): a second
 /// check is of units of its own.
 pub fn check(arena: Allocator, input: []const Unit, std_modules: []const []const u8, diags: *diag.List, options: CheckOptions, library: []const u8) !?C.Module {
     return checkImpl(arena, input, std_modules, diags, options, library, null);
@@ -1476,7 +1473,7 @@ pub fn layoutProperties(arena: Allocator, table: *const Table, types: C.Decls, h
 /// `CheckerState` at the top of the subject's file. A new field must be listed in its
 /// struct's `walk_state`, or the build fails (see `repeat`).
 pub const Checker = struct {
-    facts_key: @import("facts.zig").BodyKey = .{ .root = .{ .ordinal = 0 } },
+    facts_key: @import("checked.zig").facts.BodyKey = .{ .root = .{ .ordinal = 0 } },
     facts_rows: ?*@import("checker/facts.zig").Rows = null,
     fact_intents: @import("checker/facts.zig").Intents = .empty,
     arena: Allocator,

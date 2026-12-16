@@ -3,7 +3,7 @@
 //! dominator tree. A failed analysis budget leaves the graph untouched.
 const std = @import("std");
 const G = @import("../graph.zig");
-const F = @import("../../facts.zig");
+const F = @import("../../checked.zig").facts;
 const Ix = @import("../index.zig");
 const L = @import("../liveness.zig");
 const Rebuild = @import("rebuild.zig");

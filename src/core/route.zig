@@ -365,7 +365,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         null;
     const core_code: native.CoreCode = if (oracle) |o| o.fragments else emitted.?;
     if (r.library) |c| {
-        const status = try @import("../driver/library.zig").buildLibrary(a, io, env, stderr, r.module, c, r.release, r.runtime, r.name, core_code, r.output.?);
+        const status = try @import("../driver/library.zig").buildLibrary(a, io, env, stderr, r.module, r.packages, c, r.release, r.runtime, r.name, core_code, r.output.?);
         receipt.built = status == 0;
         return status;
     }

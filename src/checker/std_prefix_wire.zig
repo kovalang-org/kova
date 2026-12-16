@@ -5,7 +5,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const artifact = @import("../std_artifact.zig");
 const diag = @import("../diag.zig");
-const c = @import("../c_header.zig");
+const c = @import("../c_header_table.zig");
 const tables = @import("tables.zig");
 const C = @import("../checked.zig");
 const Buffer = std.ArrayList(u8);
@@ -18,7 +18,7 @@ pub const Bindings = struct {
     files: []const tables.FileScope,
 
     fn external(comptime T: type) bool {
-        return T == diag.Source or T == tables.FileScope or T == c.Header or T == c.Table or T == c.Function;
+        return T == diag.Source or T == tables.FileScope or T == C.Header or T == c.Table or T == c.Function;
     }
 
     fn identify(b: Bindings, comptime T: type, obj: *const T) Error!u32 {
@@ -29,7 +29,7 @@ pub const Bindings = struct {
                 if (f == obj) return @intCast(i);
             } else {
                 const h = f.c orelse continue;
-                if (T == c.Header) {
+                if (T == C.Header) {
                     if (h == obj) return @intCast(i);
                 } else if (T == c.Table) {
                     if (&h.table.? == obj) return @intCast(i);
@@ -51,7 +51,7 @@ pub const Bindings = struct {
         if (T == diag.Source) return f.src;
         if (T == tables.FileScope) return f;
         const h = f.c orelse return error.BadImage;
-        if (T == c.Header) return h;
+        if (T == C.Header) return h;
         const t = if (h.table) |*t| t else return error.BadImage;
         if (T == c.Table) return t;
         const prototypes = t.functions.values();
@@ -71,7 +71,16 @@ fn wireInt(comptime T: type) type {
 
 fn typeKey(comptime T: type) u64 {
     @setEvalBranchQuota(100_000);
-    return comptime std.hash.Wyhash.hash(0, @typeName(T));
+    // Stored record checks retain the type names used before the checked modules merged.
+    const facts_name = comptime wireTypeName(@typeName(T), "checked.facts.", "facts.");
+    const name = comptime wireTypeName(&facts_name, "checked.value_types.", "value_types.");
+    return comptime std.hash.Wyhash.hash(0, &name);
+}
+
+fn wireTypeName(comptime name: []const u8, comptime from: []const u8, comptime to: []const u8) [std.mem.replacementSize(u8, name, from, to)]u8 {
+    var out: [std.mem.replacementSize(u8, name, from, to)]u8 = undefined;
+    _ = std.mem.replace(u8, name, from, to, &out);
+    return out;
 }
 
 /// A local check on each record, including its kind and position. No scan

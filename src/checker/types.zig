@@ -27,7 +27,7 @@ const diag = @import("../diag.zig");
 const C = @import("../checked.zig");
 const Type = C.Type;
 const type_job = @import("type_job.zig");
-const Header = @import("../c_header.zig").Header;
+const Header = @import("../checked.zig").Header;
 const report = @import("../checker.zig").report;
 const isPlainIn = @import("helpers.zig").isPlainIn;
 const heldOf = @import("helpers.zig").heldOf;
@@ -96,7 +96,7 @@ pub const TypeInfo = struct {
     /// that isn't built is known only behind a raw pointer, `?Ptr<c::FILE>` (see
     /// `checker/c_structs.zig`).
     c_record: ?*const C.CRecord = null,
-    identity_header: ?struct { package: []const u8, name: []const u8, table: *const @import("../c_header.zig").Table } = null,
+    identity_header: ?struct { package: []const u8, name: []const u8, table: *const @import("../c_header_table.zig").Table } = null,
     alias: ?*Alias = null,
     name_start: u32,
     /// Of a declared struct, enum or interface, the offset of its keyword, where `pub` goes.

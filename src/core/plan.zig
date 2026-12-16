@@ -3,7 +3,7 @@ const declAt = @import("../checked.zig").declAt;
 const std = @import("std");
 const Opt = @import("opt/pipeline.zig");
 const C = @import("../checked.zig");
-const F = @import("../facts.zig");
+const F = @import("../checked.zig").facts;
 const G = @import("graph.zig");
 const host_os = @import("os.zig");
 const Intrinsic = @import("intrinsic.zig");
@@ -89,7 +89,7 @@ pub const Handoff = union(enum) {
 
     pub const scope = "core blocking";
 };
-const CPrototype = @import("../c_header.zig").FnType;
+const CPrototype = @import("../c_header_table.zig").FnType;
 const Extern = struct { decl: C.Extern, std_module: ?[]const u8 };
 pub const Imported = struct { key: []const u8, name: image.Name, shape: G.Shape };
 /// A private C entry whose address code takes, with the C prototype `proto`:
@@ -2059,7 +2059,7 @@ const Scan = struct {
     owning_items: ?F.OccId = null,
     text_loop: ?F.OccId = null,
     text_call: ?F.OccId = null,
-    const Walk = @import("../checked_walk.zig").Walk(*Scan, false);
+    const Walk = @import("../checked.zig").walk.Walk(*Scan, false);
     const OpenGroup = struct { local: u32, errors: []const C.Type, outer: ?*const OpenGroup };
 
     /// What ends the name of something made for a site of the body scanned: the anonymous

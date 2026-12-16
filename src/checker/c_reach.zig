@@ -85,7 +85,7 @@ pub const Graph = struct {
                     if (f.generic) {
                         const sig = table.sigAt(i);
                         if (sig.kind != .declared) return true;
-                        const walk: @import("../checked_walk.zig").Walk(Template, false) = .{ .hooks = .{ .arena = g.arena, .seen = seen, .receiver = sig.owner_type } };
+                        const walk: @import("../checked.zig").walk.Walk(Template, false) = .{ .hooks = .{ .arena = g.arena, .seen = seen, .receiver = sig.owner_type } };
                         try walk.body(f.body, false);
                         continue;
                     }
