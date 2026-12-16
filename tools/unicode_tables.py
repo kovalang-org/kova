@@ -18,6 +18,15 @@ Fetched files are kept in `$XDG_CACHE_HOME/kova/ucd/VERSION/` (else `~/.cache/ko
 each is checked against the SHA-256 pinned below, taken from the final release: the files' headers
 name the version with no draft suffix, and the release's ReadMe.txt says its files are final.
 
+To update Unicode, pin the same files from the new final release under its version in `PINS`,
+then set `VERSION` here and in `lib/std/unicode/unicode.kova`. Keep the older pins used by the
+reference oracles. If UAX #29 changes, update both `lib/runtime/core/graphemes.h` and the
+reference segmenter in `tools/unicode_testdata.py`, which checks the published break tests.
+Run both generators, then run them again with `--check` and run the Unicode and regex
+conformance cases. Run `--changed-since 15.0.0` to check
+which code points the Go regex reference reads differently. Review the previous version's
+mentions in tests, design and notices; refresh the public API and documentation snapshots.
+
 For `std::unicode`:
 - A code point's record: its General_Category, and whether it is White_Space (PropList.txt),
   Uppercase, Lowercase, Cased, Case_Ignorable (DerivedCoreProperties.txt), and a word character:
@@ -27,7 +36,8 @@ For `std::unicode`:
   every split this script tries.
 - `lower` and `upper` are UnicodeData.txt's simple mappings, replaced by SpecialCasing.txt's
   unconditional ones; `case_fold` is CaseFolding.txt's statuses C and F. Each is a list of runs: code
-  points in a run map by one offset, every one of them or every second.
+  points in a run map by one offset, every one of them or every second. An index limits each
+  search to the runs intersecting a block of code points, or skips it if the block has none.
 
 For grapheme clusters and widths (the runtime's): Grapheme_Cluster_Break
 (auxiliary/GraphemeBreakProperty.txt), Indic_Conjunct_Break (DerivedCoreProperties.txt),
@@ -56,6 +66,7 @@ import hashlib
 import os
 import sys
 import urllib.request
+from bisect import bisect_left
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -119,14 +130,18 @@ def fetch(version, directory=None):
         got = hashlib.sha256(path.read_bytes()).hexdigest()
         if got != digest:
             sys.exit(f'{path}: SHA-256 {got}, want {digest} (Unicode {version})')
-        first = path.read_text(encoding='utf-8').split('\n', 1)[0]
+        text = path.read_text(encoding='utf-8')
+        first = text.split('\n', 1)[0]
         stem = Path(name).stem
         if name == 'ReadMe.txt':
-            if f'final data files for version {version} ' not in path.read_text(encoding='utf-8').replace('\n', ' '):
+            readme = ' '.join(text.split())
+            if (f'final data files for version {version} ' not in readme
+                    and f'final data files for the Unicode Character Database, for Version {version} ' not in readme):
                 sys.exit(f'{path}: not the final release of Unicode {version}')
         elif name.startswith('emoji/'):
-            # Emoji files name the version on a line of their own.
-            if f'\n# Version: {version}\n' not in path.read_text(encoding='utf-8'):
+            # The emoji header can omit a zero patch version.
+            headers = {f'# Version: {v}' for v in (version, version.removesuffix('.0'))}
+            if headers.isdisjoint(text.splitlines()):
                 sys.exit(f'{path}: not the emoji data of Unicode {version}')
         elif first.startswith('# ') and first != f'# {stem}-{version}.txt':
             sys.exit(f'{path}: header {first!r}, want the final {stem}-{version}.txt')
@@ -303,6 +318,8 @@ LOW_BIAS = 0x28
 EXPANSION = 1 << 23
 EVERY_SECOND = 1 << 22
 DELTA_BIAS = 1 << 21
+CASE_BLOCK_SHIFT = 9
+CASE_RUN_BITS = 9
 
 
 def case_runs(mapping, expansions):
@@ -330,6 +347,22 @@ def case_runs(mapping, expansions):
         else:
             out.append((first, last, (EVERY_SECOND if step == 2 and first != last else 0) | (delta + DELTA_BIAS)))
     return out
+
+
+def case_blocks(runs):
+    """Each block's first intersecting run and count, packed into two bytes, or 0 if empty."""
+    starts, ends, _ = zip(*runs)
+    size = 1 << CASE_BLOCK_SHIFT
+    blocks = []
+    for cp in range(0, ends[-1] + 1, size):
+        first = bisect_left(ends, cp)
+        stop = bisect_left(starts, cp + size)
+        count = stop - first
+        if count and (first >= 1 << CASE_RUN_BITS or count >= 1 << (16 - CASE_RUN_BITS)):
+            sys.exit(f'Case block U+{cp:04X}: run index {first}, count {count} do not fit in two bytes; '
+                     'adjust CASE_BLOCK_SHIFT or CASE_RUN_BITS')
+        blocks.append((count << CASE_RUN_BITS) | first if count else 0)
+    return width_bytes(blocks, 2)
 
 
 def word_points(ucd, category):
@@ -489,13 +522,20 @@ def render_unicode(t):
     out.append(f'const EXPANSION: u32 = 0x{EXPANSION:X}\n')
     out.append(f'const EVERY_SECOND: u32 = 0x{EVERY_SECOND:X}\n')
     out.append(f'const DELTA_BIAS: u32 = 0x{DELTA_BIAS:X}\n\n')
+    out.append(f'// Each block of {1 << CASE_BLOCK_SHIFT} code points holds a two-byte word: the first run it\n'
+               f'// intersects in the low {CASE_RUN_BITS} bits and the count in the high bits. Empty blocks read 0;\n'
+               '// the index ends with the last populated block.\n'
+               f'const CASE_BLOCK_SHIFT: u32 = {CASE_BLOCK_SHIFT}\n'
+               f'const CASE_RUN_BITS: usize = {CASE_RUN_BITS}\n\n')
     docs = {
         'LOWER': "`lower`'s: UnicodeData.txt's simple lowercase, SpecialCasing.txt's unconditional ones over them.",
         'UPPER': "`upper`'s: UnicodeData.txt's simple uppercase, SpecialCasing.txt's unconditional ones over them.",
         'FOLD': "`case_fold`'s: CaseFolding.txt's statuses C and F.",
     }
     for name in ('LOWER', 'UPPER', 'FOLD'):
-        out.append(f'// {docs[name]}\nconst {name}_RUNS: String = {blob(w for run in t["case"][name] for w in run)}\n\n')
+        runs = t['case'][name]
+        out.append(f'// {docs[name]}\nconst {name}_RUNS: String = {blob(w for run in runs for w in run)}\n'
+                   f'const {name}_BLOCKS: String = {literal(case_blocks(runs))}\n\n')
     out.append(f'const CASE_EXPANSIONS: String = {blob(t["expansions"])}\n\n')
     out.append(TABLE_WORD)
     return ''.join(out)
