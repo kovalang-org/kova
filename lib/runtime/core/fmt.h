@@ -26,11 +26,18 @@ KOVA_FN void kova_pad_from(kova_string *o, size_t start, size_t have, size_t wid
     if (have >= width) return;
     const size_t n = width - have, before = how == 0 ? 0 : how == 1 ? n : n / 2;
     kova_pad_room(o, n, len);
+    const size_t after = n - before, shift = before * len;
     uint8_t *b = (uint8_t *)o->ptr;
-    memmove(b + start + before * len, b + start, o->len - start);
-    for (size_t i = 0; i < before; i++) memcpy(b + start + i * len, fill, len);
-    o->len += before * len;
-    for (size_t i = before; i < n; i++, o->len += len) memcpy(b + o->len, fill, len);
+    memmove(b + start + shift, b + start, o->len - start);
+    uint8_t *tail = b + o->len + shift;
+    if (len == 1) {
+        if (before != 0) memset(b + start, (uint8_t)*fill, before);
+        if (after != 0) memset(tail, (uint8_t)*fill, after);
+    } else {
+        for (size_t i = 0; i < before; i++) memcpy(b + start + i * len, fill, len);
+        for (size_t i = 0; i < after; i++) memcpy(tail + i * len, fill, len);
+    }
+    o->len += n * len;
     b[o->len] = 0;
 }
 
