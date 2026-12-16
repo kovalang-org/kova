@@ -47,7 +47,8 @@ def checker_lanes(path):
     return [bytes(lane) for lane in lanes]
 
 
-def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False):
+def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
+        link_refused=False):
     work.mkdir()
     target = source.name
     # Apple's linker otherwise hashes its input objects' modification times
@@ -122,18 +123,18 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             result = command(side, cmd, *flags, target, extra=extra)
         outcome = result.returncode, result.stdout, result.stderr
         if name == 'plain':
-            if result.returncode != invalid:
+            if result.returncode != (invalid or link_refused):
                 raise ValueError(f'{source}: {result.returncode}\n{result.stdout!r}\n{result.stderr!r}')
             plain = outcome
-            if not invalid:
+            products = []
+            if not invalid and not link_refused:
                 products = [Path(line) for line in result.stdout.decode().splitlines()]
                 for i, product in enumerate(products):
                     shutil.copy2(side.cwd / product, receipt / f'product-{i}')
         else:
             equal(plain, outcome)
-            if not invalid:
-                for i, product in enumerate(products):
-                    equal(work / f'plain/product-{i}', side.cwd / product)
+            for i, product in enumerate(products):
+                equal(work / f'plain/product-{i}', side.cwd / product)
     expected, other = work / 'one', work / 'two'
     equal(sorted(p.name for p in expected.iterdir()), sorted(p.name for p in other.iterdir()))
     for p in expected.iterdir():
@@ -196,6 +197,19 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
                 equal(work / 'plain/product-0', exe)
         elif any((links, archives)) or archive:
             raise ValueError('expected one written product and one link fixture')
+        systems = sorted(expected.glob('system-*.ksx'))
+        if link_refused and not systems:
+            raise ValueError('no system link fixture')
+        if systems and (links or len(systems) != 1 or len(products) != (not link_refused)):
+            raise ValueError('expected one system link fixture for one product or a refused link')
+        for fixture in systems:
+            # The object from the recorded request, then the recorded link of it with the
+            # recorded objects, through this host's C driver, its result compared.
+            out = receipt / fixture.stem
+            ok(command(side, '--internal-replay-system', fixture, out), fixture.name)
+            equal(fixture.with_suffix('.o'), out / 'kova-code.o')
+            if products:
+                equal(work / 'plain/product-0', out / 'program')
     shutil.rmtree(side.cwd)
     shutil.rmtree(work / 'env')
     print(f'{source.name}: deterministic capture and replay match ({work})')
@@ -322,6 +336,7 @@ def arguments():
     parser.add_argument('--out-of-line', help='require one retained and one out-of-line release variant')
     parser.add_argument('--budget', action='store_true', help='require release splices past the growth budget')
     parser.add_argument('--pack', action='store_true', help='use the installed std packs and require packed fragments')
+    parser.add_argument('--link-refused', action='store_true', help='expect the system C link to refuse the build')
     parser.add_argument('--lease', type=int, action='append', default=[], help=argparse.SUPPRESS)
     return parser
 
@@ -331,6 +346,8 @@ def main():
     args = parser.parse_args()
     if len(args.paths) != (2 if args.main else 3):
         parser.error('give KOVA SOURCE WORK, or SOURCE WORK with --main')
+    if args.link_refused and (args.invalid or args.warm):
+        parser.error('--link-refused requires a build that reaches the link')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
     if args.pack and (args.release or args.invalid):
@@ -346,7 +363,7 @@ def main():
     # A store capture's worker holds the store's locks until it and its commands exit.
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
-        args.archive, args.out_of_line, args.budget, args.pack)
+        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused)
 
 
 if __name__ == '__main__':

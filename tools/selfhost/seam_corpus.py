@@ -137,6 +137,10 @@ def rows():
         'scalar': (fixed('tools/selfhost/seam_smoke.kova'), {}),
         'scalar-archive': (fixed('tools/selfhost/seam_smoke.kova'), {'archive': True}),
         'c-narrow-args': (fixed('tests/cases/c-abi/c_narrow_args_program'), {}),
+        'c-narrow-args-release': (fixed('tests/cases/c-abi/c_narrow_args_program'), {'release': True}),
+        'c-link': (fixed('tools/selfhost/witnesses/c_link'), {}),
+        'c-link-release': (fixed('tools/selfhost/witnesses/c_link'), {'release': True}),
+        'c-link-absent': (fixed('tools/selfhost/witnesses/c_link_absent'), {'link_refused': True}),
         'wide-header': (wide_header, {}),
         'modules': (fixed('tests/cases/modules/package'), {}),
         'wide': (lambda d: wide(d / 'wide'), {}),
@@ -160,7 +164,7 @@ def seams(one):
         ('checker', lambda n: n.endswith('.ksf')), ('core', lambda n: n.endswith('.ksc')),
         ('warm', lambda n: n.endswith('.ksw')), ('mir', lambda n: n.endswith('.ksm')),
         ('fragments', lambda n: n.endswith('.kfr')), ('link', lambda n: n.startswith('link-')),
-        ('archive', lambda n: n.startswith('archive-'))) if any(test(n) for n in names)]
+        ('archive', lambda n: n.startswith('archive-')), ('system', lambda n: n.endswith('.ksx'))) if any(test(n) for n in names)]
     return ','.join(found) or '-'
 
 

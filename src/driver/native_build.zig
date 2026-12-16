@@ -263,6 +263,23 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         if (!macos) try link.appendSlice(a, &cflags.libm);
     }
     var linked = try temp.run(a, io, .{ .argv = link.items });
+    if (@import("../seam_wire.zig").active) |sink| if (other == null and !macos)
+        @import("system_fixture.zig").record(sink, .{
+            .request = .{ .target = target, .sanitizer = sanitizer_mode, .checked_heap = checked_heap, .entry = entry },
+            .fragments = laid.fragments,
+            .ns = &ns,
+            .object = object.written(),
+            .argv = link.items,
+            .driver = cc.items.len,
+            .output = exe,
+            .kova = obj_path,
+            .runtime = runtime_obj,
+            .package = package_objs,
+            .defining = defining,
+            .std_objs = std_objs,
+            .std_calls = &std_calls,
+            .linked = linked,
+        });
     // The static library members the link took, by Apple's `-why_load`: Apple's linker only
     // warns of a name one defines that the program or another defines too, or says nothing
     // where dead stripping drops both, where GNU ld and LLD refuse it (`linkFailed`).

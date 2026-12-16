@@ -17,6 +17,7 @@ const formats = .{
     .{ "core-N.ksc", @import("driver/core_fixture.zig").ksc },
     .{ "warm-0.ksw", @import("driver/warm_fixture.zig").ksw },
     .{ "link-I.ksl, archive-I.ksl", @import("driver/link_fixture.zig").ksl },
+    .{ "system-I.ksx", @import("driver/system_fixture.zig").ksx },
 };
 
 const legend =

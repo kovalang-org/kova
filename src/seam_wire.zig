@@ -11,6 +11,7 @@ pub const Sink = struct {
     core: usize = 0,
     link: usize = 0,
     backend: usize = 0,
+    system: usize = 0,
     std_link: []const []const u8 = &.{},
 };
 pub fn failed(sink: Sink, stage: []const u8, err: anyerror) void {

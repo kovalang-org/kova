@@ -34,16 +34,30 @@ fn record(sink: wire.Sink, kind: []const u8, index: usize, req: Request, fragmen
     defer arena.deinit();
     const a = arena.allocator();
     var e: wire.Encoder = .init(a, .{ .files = &.{} }, ksl.layout);
-    var written: Io.Writer.Allocating = .init(a);
-    try image_wire.putCount(&written.writer, fragments.len);
-    for (fragments) |f| try image_wire.writeFragment(&written.writer, f);
     const objects = try closure.encodeObjects(a, runtime);
     const lib_bytes = try a.alloc([]const u8, archives.len);
     for (archives, lib_bytes) |lib, *dst| dst.* = lib.bytes;
     try e.add(Request, &.{req});
-    try e.add([]const u8, &.{ written.written(), objects });
+    try e.add([]const u8, &.{ try fragmentRun(a, fragments), objects });
     try e.add([]const u8, lib_bytes);
     try e.save(sink, try std.fmt.allocPrint(a, "{s}-{d}.ksl", .{ kind, index }));
+}
+
+/// Fragments as one run: a count, then each in the image wire.
+pub fn fragmentRun(a: A, fragments: []const image.Fragment) ![]const u8 {
+    var written: Io.Writer.Allocating = .init(a);
+    try image_wire.putCount(&written.writer, fragments.len);
+    for (fragments) |f| try image_wire.writeFragment(&written.writer, f);
+    return written.written();
+}
+
+pub fn readFragments(a: A, run: []const u8) ![]image.Fragment {
+    var r: image_wire.Reader = .{ .rest = run };
+    const count = try r.int(u32);
+    const fragments = try r.records(a, image.Fragment, count, 12);
+    for (fragments) |*f| f.* = try r.fragment(a);
+    if (r.rest.len != 0) return error.BadFixture;
+    return fragments;
 }
 
 pub fn replay(a: A, io: Io, path: []const u8, product: []const u8) !void {
@@ -55,11 +69,7 @@ pub fn replay(a: A, io: Io, path: []const u8, product: []const u8) !void {
     const libs = try d.read([]const u8);
     try d.end();
     if (runs.len != 2) return error.BadFixture;
-    var r: image_wire.Reader = .{ .rest = runs[0] };
-    const count = try r.int(u32);
-    const fragments = try r.records(a, image.Fragment, count, 12);
-    for (fragments) |*f| f.* = try r.fragment(a);
-    if (r.rest.len != 0) return error.BadFixture;
+    const fragments = try readFragments(a, runs[0]);
     var runtime: []const input.Object = try closure.decode(a, runs[1]);
     var archives: []const input.Archive = unpack: {
         const all = try a.alloc(input.Archive, libs.len);

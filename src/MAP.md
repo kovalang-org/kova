@@ -310,6 +310,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`specialise_test.zig`](driver/specialise_test.zig) — Structural checks for copy admission, recursive routing and late splices.
 - [`std_pack.zig`](driver/std_pack.zig) — Compile embedded std and encode a pack for one native development image form.
 - [`std_units.zig`](driver/std_units.zig) — Embed std sources and load the modules reached by a build.
+- [`system_fixture.zig`](driver/system_fixture.zig) — The system C link: kova's relocatable object, then the system C driver's link of it with the runtime, the program's C and `std`'s C.
 - [`target.zig`](driver/target.zig) — Resolve a command's path before reading any sources.
 - [`test_cache.zig`](driver/test_cache.zig) — A pass cache, not a build cache.
 - [`test_reach.zig`](driver/test_reach.zig) — What an in-memory test's helper is sent: the fragments its entry reaches through the named references the loader binds (`native/load.zig`), data relocations included, and nothing else.
