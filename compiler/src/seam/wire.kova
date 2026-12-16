@@ -1,0 +1,259 @@
+//! Reader for the compiler's seam fixtures: a four-byte magic, a counted
+//! directory of object offsets, a counted object region, then counted row
+//! sections. Integers are little-endian at their declared width rounded up to
+//! a byte; a presence flag is one byte; a slice is a `u32` count and its
+//! items. Every row and object carries an eight-byte check of its kind and
+//! position, which this reader verifies before it reads a field.
+
+import std
+
+pub enum WireError implements std::Error {
+    BadFixture,
+}
+
+const SECRET0: u64 = 0xa0761d6478bd642f
+const SECRET1: u64 = 0xe7037ed1a0b428db
+const SECRET2: u64 = 0x8ebc6af09c88c6e3
+const SECRET3: u64 = 0x589965cc75374cc3
+
+fn lo32(x: u64) u64 {
+    return x & 0xffffffff
+}
+
+/// The full 128-bit product of `a` and `b`, as (low, high).
+fn mum(a: u64, b: u64) [2]u64 {
+    let ll: u64 = lo32(a) * lo32(b)
+    let lh: u64 = lo32(a) * (b >> 32)
+    let hl: u64 = (a >> 32) * lo32(b)
+    let hh: u64 = (a >> 32) * (b >> 32)
+    let mid: u64 = (ll >> 32) + lo32(lh) + lo32(hl)
+    let low: u64 = (mid << 32) | lo32(ll)
+    let high: u64 = hh + (lh >> 32) + (hl >> 32) + (mid >> 32)
+    return [low, high]
+}
+
+fn mix(a: u64, b: u64) u64 {
+    let p: [2]u64 = mum(a, b)
+    return p[0] ^ p[1]
+}
+
+fn read(bytes: []u8, at: usize, n: usize) u64 {
+    var v: u64 = 0
+    for i in 0..<n {
+        v |= u64(bytes[at + i]) << u64(8 * i)
+    }
+    return v
+}
+
+/// The fixture writer's 64-bit row check (wyhash, final version 4.2).
+pub fn wyhash(seed: u64, input: []u8) u64 {
+    var s0: u64 = seed ^ mix(seed ^ SECRET0, SECRET1)
+    var s1: u64 = s0
+    var s2: u64 = s0
+    var a: u64 = 0
+    var b: u64 = 0
+    let n: usize = input.len()
+    if n <= 16 {
+        if n >= 4 {
+            let end: usize = n - 4
+            let quarter: usize = (n >> 3) << 2
+            a = (read(input, 0, 4) << 32) | read(input, quarter, 4)
+            b = (read(input, end, 4) << 32) | read(input, end - quarter, 4)
+        } else if n > 0 {
+            a = (u64(input[0]) << 16) | (u64(input[n >> 1]) << 8) | u64(input[n - 1])
+        }
+    } else {
+        var i: usize = 0
+        if n >= 48 {
+            for i + 48 < n {
+                s0 = mix(read(input, i, 8) ^ SECRET1, read(input, i + 8, 8) ^ s0)
+                s1 = mix(read(input, i + 16, 8) ^ SECRET2, read(input, i + 24, 8) ^ s1)
+                s2 = mix(read(input, i + 32, 8) ^ SECRET3, read(input, i + 40, 8) ^ s2)
+                i += 48
+            }
+            s0 ^= s1 ^ s2
+        }
+        var j: usize = i
+        for j + 16 < n {
+            s0 = mix(read(input, j, 8) ^ SECRET1, read(input, j + 8, 8) ^ s0)
+            j += 16
+        }
+        a = read(input, n - 16, 8)
+        b = read(input, n - 8, 8)
+    }
+    a ^= SECRET1
+    b ^= s0
+    let p: [2]u64 = mum(a, b)
+    return mix(p[0] ^ SECRET0 ^ u64(n), p[1] ^ SECRET1)
+}
+
+/// The kind key of a recorded row type, from its name in the writer.
+pub fn kind(name: String) u64 {
+    return wyhash(0, name)
+}
+
+fn word(bytes: []u8, at: usize) u32!WireError {
+    if at > bytes.len() || bytes.len() - at < 4 {
+        return WireError.BadFixture
+    }
+    return u32(read(bytes, at, 4))
+}
+
+/// A whole fixture held in memory. Sections are read in their stored order.
+pub struct Fixture {
+    bytes: String,
+    offsets: List<u32> = List<u32>.new(),
+    objects: [2]usize = [0, 0],
+    sections: List<[2]usize> = List<[2]usize>.new(),
+}
+
+pub fn Fixture.open(bytes: own String, magic: String) Fixture!WireError {
+    var f = Fixture{ bytes: own bytes, .. }
+    let all: []u8 = f.bytes
+    let m: []u8 = magic
+    if all.len() < m.len() || all[0..<m.len()] != m {
+        return WireError.BadFixture
+    }
+    var at: usize = m.len()
+    let directory = usize(try word(all, at))
+    at += 4
+    if directory % 4 != 0 || all.len() - at < directory {
+        return WireError.BadFixture
+    }
+    for i in 0..<(directory / 4) {
+        f.offsets->push(try word(all, at + 4 * i))
+    }
+    at += directory
+    let size = usize(try word(all, at))
+    at += 4
+    if all.len() - at < size {
+        return WireError.BadFixture
+    }
+    f.objects = [at, at + size]
+    at += size
+    for at < all.len() {
+        let n = usize(try word(all, at))
+        at += 4
+        if all.len() - at < n {
+            return WireError.BadFixture
+        }
+        f.sections->push([at, at + n])
+        at += n
+    }
+    return f
+}
+
+pub fn (f: Fixture).section_count() usize {
+    return f.sections.len()
+}
+
+/// Row `i` of section `s` after its check, which must match `key`.
+pub fn (f: Fixture).row(s: usize, key: u64, i: usize) []u8!WireError in f {
+    if s >= f.sections.len() {
+        return WireError.BadFixture
+    }
+    let span: [2]usize = f.sections[s]
+    let data: []u8 = f.bytes.bytes()[span[0]..<span[1]]
+    let n = usize(try word(data, 0))
+    if i >= n || n > (data.len() - 4) / 12 {
+        return WireError.BadFixture
+    }
+    let base: usize = 4 + 4 * n
+    let start: usize
+    if i != 0 {
+        start = usize(try word(data, 4 * i))
+    } else {
+        start = base
+    }
+    let end = usize(try word(data, 4 * i + 4))
+    if start < base || end < start + 8 || end > data.len() {
+        return WireError.BadFixture
+    }
+    let body: []u8 = data[(start + 8)..<end]
+    if read(data, start, 8) != wyhash(key ^ u64(i), body) {
+        return WireError.BadFixture
+    }
+    return body
+}
+
+pub fn (f: Fixture).rows(s: usize) usize!WireError {
+    if s >= f.sections.len() {
+        return WireError.BadFixture
+    }
+    let span: [2]usize = f.sections[s]
+    return usize(try word(f.bytes.bytes()[span[0]..<span[1]], 0))
+}
+
+pub fn (f: Fixture).object_count() usize {
+    return f.offsets.len()
+}
+
+/// Object `i`'s fields, or null when its check does not name `key`.
+pub fn (f: Fixture).object(i: usize, key: u64) ?[]u8!WireError in f {
+    let region: []u8 = f.bytes.bytes()[f.objects[0]..<f.objects[1]]
+    let offset = usize(f.offsets[i])
+    let size = usize(try word(region, offset))
+    if region.len() - offset < 12 || size > region.len() - offset - 12 {
+        return WireError.BadFixture
+    }
+    let body: []u8 = region[(offset + 12)..<(offset + 12 + size)]
+    if read(region, offset + 4, 8) != wyhash(key ^ u64(offset), body) {
+        return null
+    }
+    return body
+}
+
+/// Reads fields in their stored order from one row or object.
+pub struct Cursor {
+    pub at: usize = 0,
+}
+
+pub fn (c: mut Cursor)->int(bytes: []u8, n: usize) u64!WireError {
+    if bytes.len() - c.at < n {
+        return WireError.BadFixture
+    }
+    let v: u64 = read(bytes, c.at, n)
+    c.at += n
+    return v
+}
+
+pub fn (c: mut Cursor)->word(bytes: []u8) u32!WireError {
+    return u32(try c->int(bytes, 4))
+}
+
+pub fn (c: mut Cursor)->wide(bytes: []u8) u64!WireError {
+    return try c->int(bytes, 8)
+}
+
+pub fn (c: mut Cursor)->flag(bytes: []u8) bool!WireError {
+    let v: u64 = try c->int(bytes, 1)
+    if v > 1 {
+        return WireError.BadFixture
+    }
+    return v == 1
+}
+
+/// A counted byte run.
+pub fn (c: mut Cursor)->text(bytes: []u8) []u8!WireError in bytes {
+    let n = usize(try c->word(bytes))
+    if bytes.len() - c.at < n {
+        return WireError.BadFixture
+    }
+    let start: usize = c.at
+    c.at += n
+    return bytes[start..<c.at]
+}
+
+pub fn (c: mut Cursor)->maybe_u32(bytes: []u8) ?u32!WireError {
+    if try c->flag(bytes) {
+        return try c->word(bytes)
+    }
+    return null
+}
+
+pub fn (c: mut Cursor)->maybe_text(bytes: []u8) ?[]u8!WireError in bytes {
+    if try c->flag(bytes) {
+        return try c->text(bytes)
+    }
+    return null
+}

@@ -1,0 +1,141 @@
+//! Compare a port's encoded row with the recorded row byte for byte. Object
+//! references are compared as a bijection between the two numberings, never
+//! by value: the recorder numbers objects across the whole file, the port
+//! within one row. Each object is compared once, in the port's order.
+
+import std::hex
+
+/// Where the encodings first part: in the row (`object` null) or in the
+/// port's object `object`, at byte `offset`, with up to 16 bytes of each side.
+pub struct Departure {
+    pub object: ?u32,
+    pub kind: u64 = 0,
+    pub offset: usize,
+    pub mine: String,
+    pub recorded: String,
+}
+
+pub struct Comparison {
+    /// Objects and bytes that matched.
+    pub objects: u32 = 0,
+    pub bytes: usize = 0,
+    pub first: ?Departure = null,
+}
+
+fn window(bytes: []u8, at: usize) String {
+    var end: usize = at + 16
+    if end > bytes.len() {
+        end = bytes.len()
+    }
+    if at >= end {
+        return ""
+    }
+    return hex::encode(bytes[at..<end])
+}
+
+fn depart(object: ?u32, key: u64, mine: []u8, recorded: []u8, at: usize) Departure {
+    return Departure{
+        object: object,
+        kind: key,
+        offset: at,
+        mine: window(mine, at),
+        recorded: window(recorded, at),
+    }
+}
+
+/// Compare `mine` with row `row` of section `section` (row type `row_key`).
+pub fn (mine: Encoded).compare_row(
+    f: Fixture,
+    section: usize,
+    row_key: u64,
+    row: usize,
+) Comparison!WireError {
+    var out = Comparison{ .. }
+    var theirs = List<?u32>.new()
+    for _ in 0..<mine.objects.len() {
+        theirs->push(null)
+    }
+    var ours = Map<u32, u32>.new()
+    var r: usize = 0
+    var segment: usize = 0
+    // Segment 0 is the row; segment k + 1 is the port's object k.
+    for segment <= mine.objects.len() {
+        let start: usize
+        let end: usize
+        let object: ?u32
+        let key: u64
+        let recorded: []u8
+        if segment == 0 {
+            start = 0
+            end = usize(mine.row_end)
+            object = null
+            key = row_key
+            recorded = try f.row(section, row_key, row)
+        } else {
+            let k: usize = segment - 1
+            let o: Object = mine.objects[k]
+            start = usize(o.start)
+            end = usize(o.end)
+            object = u32(k)
+            key = o.kind
+            let z: ?u32 = theirs[k]
+            if z == null {
+                panic("an encoded object no reference reaches")
+            }
+            let found: ?[]u8 = try f.object(usize(z), key)
+            if found == null {
+                out.first = depart(object, key, [], [], 0)
+                return out
+            }
+            recorded = found
+        }
+        let bytes: []u8 = mine.bytes[start..<end]
+        var at: usize = 0
+        for {
+            let stop: usize
+            let is_ref: bool = r < mine.refs.len() && usize(mine.refs[r].at) < end
+            if is_ref {
+                stop = usize(mine.refs[r].at) - start
+            } else {
+                stop = bytes.len()
+            }
+            for at < stop {
+                if at >= recorded.len() || bytes[at] != recorded[at] {
+                    out.first = depart(object, key, bytes, recorded, at)
+                    return out
+                }
+                at += 1
+            }
+            if !is_ref {
+                break
+            }
+            if recorded.len() - at < 4 {
+                out.first = depart(object, key, bytes, recorded, at)
+                return out
+            }
+            let z: u32 = u32.from_little_endian(recorded[at..<(at + 4)])
+            let k: u32 = mine.refs[r].object
+            let mapped: ?u32 = theirs[usize(k)]
+            let back: ?u32 = ours.get(z)
+            if mapped == null && back == null {
+                theirs[usize(k)] = z
+                ours->put(z, k)
+            } else if mapped != z || back != k {
+                out.first = depart(object, key, bytes, recorded, at)
+                return out
+            }
+            at += 4
+            r += 1
+        }
+        if recorded.len() != bytes.len() {
+            out.first = depart(object, key, bytes, recorded, at)
+            return out
+        }
+        out.bytes += bytes.len()
+        if segment != 0 {
+            out.objects += 1
+        }
+        segment += 1
+    }
+    return out
+}

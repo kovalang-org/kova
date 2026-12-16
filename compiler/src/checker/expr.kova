@@ -1,0 +1,225 @@
+//! Expression turns. Eager wrapping arithmetic takes its left child first,
+//! then its right child, even after a child has a diagnostic: an operand that
+//! failed is the body's error expression, and so is an operator over one.
+//! Parenthesis nodes carry the same hint to their inner operand.
+
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// Check one node. A leaf's value is returned; an operator pushes its turns
+/// and returns null.
+fn (w: mut BodyWorkspace)->expression(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: BodyInput,
+    operand: ast::ExprRef,
+    hint: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    var next: ast::ExprRef = operand
+    for {
+        let node: ast::Expr = arena.expr(next)
+        let span = checked::Span{ start: node.start, end: node.end }
+        let kind: ast::ExprKind = node.kind
+        let value: checked::ExprId
+        match kind {
+            ast::ExprKind.Paren => {
+                next = kind.value
+                continue
+            }
+            ast::ExprKind.Binary => {
+                let op: checked::BinaryOp
+                match kind.op {
+                    ast::BinOp.AddWrap => op = checked::BinaryOp.AddWrap
+                    ast::BinOp.SubWrap => op = checked::BinaryOp.SubWrap
+                    _ => return BodyError.OutsideSlice
+                }
+                w.frames->push(
+                    CheckFrame.Binary{
+                        span: span,
+                        op: op,
+                        at: kind.op_start,
+                        want: hint,
+                        right: kind.rhs,
+                        turn: BinaryTurn.Left,
+                    },
+                )
+                // This wrapping-operator path has neither a time-point hint
+                // nor a prepared literal/call operand. Both sides are values.
+                w.frames->push(CheckFrame.Expr{ node: kind.lhs, hint: null })
+                return null
+            }
+            ast::ExprKind.Name => {
+                let found: ?checked::ExprId = try check_name(
+                    mut out,
+                    src,
+                    w.names.items(),
+                    scope.constants,
+                    kind.text,
+                    span,
+                    mut diags,
+                )
+                if found != null {
+                    value = found
+                } else {
+                    value = w->err(mut out)
+                }
+            }
+            ast::ExprKind.Bool => {
+                value = out->add_expr(
+                    checked::Expr{
+                        span: span,
+                        type: checked::BOOL,
+                        kind: checked::ExprKind.Bool{ value: kind.value },
+                    },
+                )
+            }
+            ast::ExprKind.Int => {
+                if hint != checked::TYPE_U64 || kind.negative || kind.c != null {
+                    return BodyError.OutsideSlice
+                }
+                value = out->add_expr(
+                    checked::Expr{
+                        span: span,
+                        type: checked::TYPE_U64,
+                        kind: checked::ExprKind.Int{ value: kind.magnitude },
+                    },
+                )
+            }
+            ast::ExprKind.StructLit => {
+                if (
+                    kind.value.variant != null
+                    || kind.value.fields.count != 0
+                    || kind.value.rest != null
+                ) {
+                    return BodyError.OutsideSlice
+                }
+                let text: String = kind.value.type_name.text(src)
+                var made: ?checked::ExprId = null
+                for decl in scope.empty_held_types {
+                    if src.spelling(decl.name) == text {
+                        made = out->add_expr(
+                            checked::Expr{
+                                span: span,
+                                type: decl.type,
+                                kind: checked::ExprKind.Struct,
+                            },
+                        )
+                        break
+                    }
+                }
+                if made == null {
+                    return BodyError.OutsideSlice
+                }
+                value = made
+            }
+            _ => return BodyError.OutsideSlice
+        }
+        try fits(out, value, hint)
+        return value
+    }
+}
+
+/// An operator whose operands are both checked.
+fn (w: mut BodyWorkspace)->binary(
+    out: mut checked::Bodies,
+    span: checked::Span,
+    op: checked::BinaryOp,
+    at: u32,
+    want: ?checked::Type,
+    left: checked::ExprId,
+    right: checked::ExprId,
+) checked::ExprId!BodyError {
+    let lhs: checked::Type = out.expr(left).type
+    let rhs: checked::Type = out.expr(right).type
+    if lhs == checked::ERR || rhs == checked::ERR {
+        return w->err(mut out)
+    }
+    if lhs != checked::TYPE_U64 || rhs != checked::TYPE_U64 {
+        return BodyError.OutsideSlice
+    }
+    let value: checked::ExprId = out->add_expr(
+        checked::Expr{
+            span: span,
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Binary{ op: op, left: left, right: right, at: at },
+        },
+    )
+    try fits(out, value, want)
+    return value
+}
+
+/// A value that already failed fits any hint.
+fn fits(out: checked::Bodies, value: checked::ExprId, hint: ?checked::Type) !BodyError {
+    let ty: checked::Type = out.expr(value).type
+    if hint != null && ty != checked::ERR && ty != hint {
+        return BodyError.OutsideSlice
+    }
+}
+
+/// A local, innermost first, then a constant of the file. An unknown name is
+/// reported, and null.
+fn check_name(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    locals: []Binding,
+    constants: Map<String, Constant>,
+    spelling: diag::Spelling,
+    span: checked::Span,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let name: String = src.spelling(spelling)
+    var remaining: usize = locals.len()
+    for remaining != 0 {
+        remaining -= 1
+        let binding: Binding = locals[remaining]
+        if src.spelling(binding.name) == name {
+            let ty: checked::Type = out.local(binding.local).type
+            return out->add_expr(
+                checked::Expr{
+                    span: span,
+                    type: ty,
+                    kind: checked::ExprKind.Local{ local: binding.local },
+                },
+            )
+        }
+    }
+    let c: ?Constant = constants.get(name)
+    if c != null {
+        if c.type != checked::TYPE_U64 {
+            return BodyError.OutsideSlice
+        }
+        return out->add_expr(
+            checked::Expr{ span: span, type: c.type, kind: checked::ExprKind.Int{ value: c.bits } },
+        )
+    }
+    if name.len() == 0 || name[0] < 'a' || name[0] > 'z' {
+        return BodyError.OutsideSlice
+    }
+    let message: String = "there is no `${name}` here"
+    let spelled: String = ascii::upper(name)
+    if constants.contains(spelled) {
+        let edit = diag::Piece{ start: span.start, end: span.end, text: spelled.clone(), .. }
+        let pieces: List<diag::Piece> = List<diag::Piece>.from([own edit])
+        diags->add_edit(
+            src,
+            span.start,
+            "unknown-name",
+            "${message}: a constant's name is in capitals, `${spelled}`",
+            "write `${spelled}`",
+            own pieces,
+        )
+        return null
+    }
+    diags->add(
+        src,
+        span.start,
+        "unknown-name",
+        own message,
+        "declare it on an earlier line, as in `let ${name}: u32 = 0`",
+    )
+    return null
+}

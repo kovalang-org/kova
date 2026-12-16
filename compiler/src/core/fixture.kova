@@ -421,7 +421,7 @@ fn (r: mut Reader)->op(bytes: []u8, f: mut Fixture) Op {
     }
 }
 
-fn (w: mut Writer)->op(row: Op, f: Fixture) {
+fn (w: mut Writer)->op(row: Op, payloads: Payloads, f: Fixture) {
     match row {
         Op.Iconst => {
             w->word(0)
@@ -487,11 +487,11 @@ fn (w: mut Writer)->op(row: Op, f: Fixture) {
         }
         Op.CallIndirect => {
             w->word(14)
-            let call: CallRow = f.payloads.call(row.call)
+            let call: CallRow = payloads.call(row.call)
             w->id(row.code)
             w->prototype(f, call.prototype)
-            w->values(f.payloads, call.args)
-            w->maybe_site(f.payloads, call.site)
+            w->values(payloads, call.args)
+            w->maybe_site(payloads, call.site)
         }
         Op.Pnull => w->word(15)
         Op.Select => {
@@ -502,11 +502,11 @@ fn (w: mut Writer)->op(row: Op, f: Fixture) {
         }
         Op.DataAddr => {
             w->word(17)
-            w->data(f.payloads, row.bytes)
+            w->data(payloads, row.bytes)
         }
         Op.StaticAddr => {
             w->word(18)
-            w->static_row(f.payloads, row.data)
+            w->static_row(payloads, row.data)
         }
         Op.Lifetime => {
             w->word(19)
@@ -515,24 +515,24 @@ fn (w: mut Writer)->op(row: Op, f: Fixture) {
         }
         Op.RuntimeCall => {
             w->word(20)
-            let call: CallRow = f.payloads.call(row.call)
+            let call: CallRow = payloads.call(row.call)
             w->word(call.callee)
-            w->values(f.payloads, call.args)
+            w->values(payloads, call.args)
         }
         Op.ForeignCall => {
             w->word(21)
-            let call: CallRow = f.payloads.call(row.call)
+            let call: CallRow = payloads.call(row.call)
             w->word(call.callee)
             w->prototype(f, call.prototype)
-            w->values(f.payloads, call.args)
-            w->maybe_site(f.payloads, call.site)
+            w->values(payloads, call.args)
+            w->maybe_site(payloads, call.site)
         }
         Op.Call => {
             w->word(22)
-            let call: CallRow = f.payloads.call(row.call)
+            let call: CallRow = payloads.call(row.call)
             w->word(call.callee)
-            w->values(f.payloads, call.args)
-            w->maybe_site(f.payloads, call.site)
+            w->values(payloads, call.args)
+            w->maybe_site(payloads, call.site)
         }
         Op.CallLane => {
             w->word(23)
@@ -1044,7 +1044,7 @@ fn (f: mut Fixture)->read(bytes: []u8) {
     }
 }
 
-fn (w: mut Writer)->graph(g: Graph, f: Fixture) {
+fn (w: mut Writer)->graph(g: Graph, payloads: Payloads, f: Fixture) {
     w->word(f.sig.inputs)
     w->maybe_lane(f.sig.result)
     w->word(u32(f.results.len()))
@@ -1053,7 +1053,7 @@ fn (w: mut Writer)->graph(g: Graph, f: Fixture) {
     }
     w->prototype(f, 0)
     w->sanitizer(g.sanitizer)
-    w->trace(g.trace, f.payloads)
+    w->trace(g.trace, payloads)
     w->flag(g.checked)
     w->flag(g.compact_copies)
     w->flag(g.snapshot_copies)
@@ -1066,14 +1066,14 @@ fn (w: mut Writer)->graph(g: Graph, f: Fixture) {
         w->run(block.insts)
         w->flag(block.term != null)
         if block.term != null {
-            w->term(block.term, f.payloads)
+            w->term(block.term, payloads)
         }
         w->run(block.params)
     }
     w->word(u32(g.live_insts))
     for inst in g.inst_rows() {
         w->maybe_id(inst.result)
-        w->op(inst.op, f)
+        w->op(inst.op, payloads, f)
     }
     w->word(u32(g.slots.len()))
     for slot in g.slot_rows() {
@@ -1109,7 +1109,7 @@ fn (w: mut Writer)->graph(g: Graph, f: Fixture) {
     w->word(u32(g.access_lines.len()))
     for access in g.access_rows() {
         w->id(access.inst)
-        w->site(f.payloads, access.site)
+        w->site(payloads, access.site)
     }
 }
 
@@ -1241,7 +1241,7 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
         out->word(lane)
         out->word(ordinal)
         out->word(0)
-        out->graph(f.g, f)
+        out->graph(f.g, f.payloads, f)
         out->patch(12, out.bytes.len() - 16)
         out->index_rows(f.ix)
         out->patch(0, out.bytes.len() - 4)
@@ -1251,5 +1251,77 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
         }
         reset_column(mut out.bytes, 1)
         evict(mut frame, 1)
+    }
+}
+
+/// How a lowered graph's frame compares with the recorded one.
+pub struct FrameComparison {
+    /// The recorded fixture has a frame for this lane and ordinal.
+    pub found: bool = false,
+    /// Bytes compared, and the first offset where they differ.
+    pub bytes: usize = 0,
+    pub first: ?usize = null,
+    /// The frame written from the lowered graph.
+    pub written: List<u8> = List<u8>.new(),
+}
+
+/// Compare the frame `ordinal` of `lane` in a graph fixture (`rows`) with
+/// the frame written from a lowered graph, its signature, payloads and
+/// verified index. The ABI prototypes are Plan's output, not lowering's, so
+/// they are taken from the recorded frame.
+pub fn compare_frame(
+    rows: []u8,
+    lane: u32,
+    ordinal: u32,
+    g: Graph,
+    sig: Signature,
+    payloads: Payloads,
+    ix: Index,
+) FrameComparison {
+    var out = FrameComparison{ .. }
+    if rows.len() < 4 || rows[0..<4] != [67, 71, 73, 49] {
+        panic("not a core graph fixture")
+    }
+    var r = Reader{ at: 4 }
+    for {
+        let count = usize(r->word(rows))
+        if count == 0 {
+            return out
+        }
+        let start: usize = r.at
+        let frame: []u8 = r->take(rows, count)
+        var head = Reader{ .. }
+        if head->word(frame) != lane || head->word(frame) != ordinal {
+            continue
+        }
+        out.found = true
+        let graph_size = usize(head->word(frame))
+        var f = Fixture{ .. }
+        f->read(frame[head.at..<(head.at + graph_size)])
+        f.sig = sig
+        f.results->clear()
+        var w = Writer{ .. }
+        w->word(0)
+        w->word(lane)
+        w->word(ordinal)
+        w->word(0)
+        w->graph(g, payloads, f)
+        w->patch(12, w.bytes.len() - 16)
+        w->index_rows(ix)
+        w->patch(0, w.bytes.len() - 4)
+        let recorded: []u8 = rows[(start - 4)..<(start + count)]
+        let mine: []u8 = w.bytes[0..<w.bytes.len()]
+        out.bytes = mine.len()
+        for i in 0..<mine.len() {
+            if i >= recorded.len() || mine[i] != recorded[i] {
+                out.first = i
+                break
+            }
+        }
+        if out.first == null && mine.len() != recorded.len() {
+            out.first = mine.len()
+        }
+        out.written = own w.bytes
+        return out
     }
 }

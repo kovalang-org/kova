@@ -1,0 +1,588 @@
+//! Drives the checker and graph on a deferred function, independently of the
+//! compiler command. Uses an ordinary I/O task even for the small control.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::stderr
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn replay(args, io)
+    }
+}
+
+/// `body_slice walk BODY DIR...` checks, seals and lowers the function `BODY`
+/// of each recorded package check in `DIR` (`front-0.ksf`, `front-0.ksd`,
+/// and `core-0.ksc` and `graphs.tsv` when the check was accepted).
+/// `body_slice receipt BODY DIR...` does the same, then compares the
+/// diagnostics with `front-0.tsv`, the checked function row with `core-0.ksc`
+/// and the verified graph with `graphs.rows`.
+fn replay(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 4 || (args[1] != "walk" && args[1] != "receipt") {
+        panic("usage: body_slice walk|receipt BODY FIXTURE_DIR...")
+    }
+    let receipt: bool = args[1] == "receipt"
+    var bodies = checked::Bodies.new()
+    var workspace = checker::BodyWorkspace.new()
+    var lower = core::BodyLowering.new()
+    for dir in args[3..] {
+        try one(mut bodies, mut workspace, mut lower, args[2], dir, receipt, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+fn exists(path: String, io: std::Io) bool!std::IoError {
+    return try fs::stat(path, io) != null
+}
+
+fn int_constant(file: ast::File, value: ast::ExprRef) ?u64 {
+    let node: ast::Expr = file.arena.expr(value)
+    match node.kind {
+        ast::ExprKind.Int => {
+            if !node.kind.negative {
+                return node.kind.magnitude
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// The recorded inputs a lowering needs beyond the checked body.
+struct Recorded {
+    image: seam::ImageRow,
+    options: seam::OptionsRow,
+}
+
+fn one(
+    bodies: mut checked::Bodies,
+    workspace: mut checker::BodyWorkspace,
+    lower: mut core::BodyLowering,
+    name: String,
+    dir: String,
+    receipt: bool,
+    io: std::Io,
+) !std::IoError {
+    let front_path: String = "${dir}/front-0.ksf"
+    let read_front: seam::Front!seam::WireError = seam::read_front(try load(front_path, io))
+    if read_front.error != null {
+        panic("invalid seam fixture ${front_path}")
+    }
+    var front: seam::Front = own read_front
+    let decls_path: String = "${dir}/front-0.ksd"
+    let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(
+        try load(decls_path, io),
+    )
+    if read_decls.error != null {
+        panic("invalid seam fixture ${decls_path}")
+    }
+    let decls: seam::Declarations = own read_decls
+    let core_path: String = "${dir}/core-0.ksc"
+    let core_rows: ?seam::Fixture
+    if try exists(core_path, io) {
+        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
+            try load(core_path, io),
+            "KSC\x02",
+        )
+        if opened.error != null {
+            panic("invalid seam fixture ${core_path}")
+        }
+        core_rows = own opened
+    } else {
+        core_rows = null
+    }
+    if front.sources.len() != 1 {
+        panic("this slice reads a one-file package")
+    }
+    let recorded: ?seam::SourceRow = front.sources->pop()
+    if recorded == null {
+        panic("no recorded source")
+    }
+    let lines: List<u32> = recorded.line_starts.clone()
+    let sig: ?seam::SignatureRow = signature(decls, name)
+    if sig == null || sig.result == null {
+        panic("no recorded signature for ${name}")
+    }
+    var src = diag::Source.init(recorded.name.clone(), own recorded.text)
+    var diagnostics = diag::DiagnosticList{ .. }
+    let read: ast::File!parser::Error = parser::parse(mut src, mut diagnostics, io)
+    if read.error != null || diagnostics.items.len() != 0 {
+        panic("invalid declaration snapshot")
+    }
+    var file: ast::File = own read
+    let plan_inputs: ?Recorded
+    if core_rows != null {
+        let image: seam::ImageRow!seam::WireError = core_rows.image_row()
+        let options: seam::OptionsRow!seam::WireError = core_rows.options_row()
+        if image.error != null || options.error != null {
+            panic("invalid seam fixture ${core_path}")
+        }
+        plan_inputs = Recorded{ image: image, options: options }
+    } else {
+        plan_inputs = null
+    }
+    // Join the recorded signature to its declaration by the name's offset.
+    var decl: ?usize = null
+    var start: u32 = 0
+    var close: u32 = 0
+    var constants = Map<String, checker::Constant>.new()
+    var held = List<checker::HeldType>.new()
+    for i, d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.name.start == sig.name_start {
+                    decl = i
+                    start = d.value.start
+                    close = d.value.end
+                }
+            }
+            ast::Decl.Const => {
+                let type_name: ?ast::Name = d.value.type_name
+                let bits: ?u64 = int_constant(file, d.value.value)
+                if type_name != null && bits != null {
+                    let ty: ?checked::Type = checked::Type.from_name(
+                        src.spelling(type_name.spelling),
+                    )
+                    if ty != null {
+                        constants->put(
+                            src.spelling(d.value.name.spelling).clone(),
+                            checker::Constant{ name: d.value.name.spelling, type: ty, bits: bits },
+                        )
+                    }
+                }
+            }
+            ast::Decl.Struct => {
+                let spelled: String = src.spelling(d.value.name.spelling)
+                for k, type_name in decls.types {
+                    if type_name == spelled {
+                        // A refused check has no image; its type word reaches no output.
+                        let prefix: u32
+                        if plan_inputs != null {
+                            prefix = plan_inputs.image.prefix_types
+                        } else {
+                            prefix = 0
+                        }
+                        let ty = checked::Type.of_named(prefix + u32(k))
+                        held->push(checker::HeldType{ name: d.value.name.spelling, type: ty })
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if decl == null {
+        panic("the recorded signature names no declaration")
+    }
+    if held.len() != 1 {
+        panic("this slice holds one local record type")
+    }
+    var params = List<checked::Type>.new()
+    var lanes = List<core::Lane>.new()
+    for param in sig.params {
+        params->push(param.type)
+        lanes->push(scalar_lane(param.type))
+    }
+    // The ordinary convention passes the caller's site after the formals.
+    lanes->push(core::Lane.Ptr)
+    let guard_type: checked::Type = held[0].type
+    let guard_name: String = src.spelling(held[0].name).clone()
+    let input = checker::BodyInput{
+        key: checked::BodyKey{ file: 0, span: checked::Span{ start: start, end: close + 1 }, .. },
+        params: own params,
+        result: sig.result,
+        constants: own constants,
+        empty_held_types: own held,
+    }
+    let before: checked::BodyMark = bodies.extent()
+    let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
+        mut bodies,
+        mut src,
+        mut file,
+        decl,
+        input,
+        mut diagnostics,
+        io,
+    )
+    if outcome.error != null {
+        panic("unsupported deferred body: ${outcome.error}")
+    }
+    let id: checked::BodyId
+    match outcome {
+        checker::BodyOutcome.Published => id = outcome.body
+        checker::BodyOutcome.Unparsed => panic("the recorded body does not parse")
+    }
+    let body: checked::Body = bodies.body(id)
+    if receipt {
+        let expected: String = try load("${dir}/front-0.tsv", io)
+        let mine: String = diagnostic_rows(!body.erred, diagnostics.items)
+        if mine == expected {
+            try stdout::print("${dir}: diagnostics equal (${diagnostics.items.len()} rows)\n", io)
+        } else {
+            try stdout::print(
+                "${dir}: diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
+                io,
+            )
+        }
+    }
+    let check_peak: [3]usize = workspace.peak_resume_rows()
+    if body.erred {
+        // A published erred body is never lowered; no plan is needed.
+        let none = core::BodyPlan{
+            inputs: own lanes,
+            result: core::WORD,
+            empty_owners: List<core::EmptyOwnerLayout>.new(),
+            checked: true,
+            compact_copies: true,
+            snapshot_copies: false,
+            split_record_init: false,
+            ..
+        }
+        let skipped: !core::LowerFault = lower->lower(bodies, id, none, src.name, src.line_starts)
+        let exprs: u32 = bodies.expr_run(before).count
+        let locals: u32 = body.locals.count
+        if skipped.error != null || lower.has_graph() || body.facts != null || check_peak[2] != 0 {
+            panic("a rejected body has facts or left a graph")
+        }
+        if (
+            exprs < 4
+            || locals != 5
+            || diagnostics.items.len() != 1
+            || diagnostics.items[0].edit.len() != 1
+        ) {
+            panic("the late edit did not follow partial work")
+        }
+        var rendered = ""
+        let sources: [_]diag::Source = [own src]
+        diag::render(mut rendered, mut diagnostics.items, sources)
+        stderr::print(rendered, io)
+        try stdout::print(
+            "${dir}: rejected erred body ${id.index} exprs=${exprs} locals=${locals} check=${check_peak[0]} lowered=no\n",
+            io,
+        )
+        return
+    }
+    if plan_inputs == null {
+        panic("an accepted check has a checked image")
+    }
+    let graph_index: String = try load("${dir}/graphs.tsv", io)
+    let runner: ?u32 = binding(graph_index, "(\"core cleanup\",\"run\")")
+    let type_id: String = "NA0:${guard_name.len()}:${guard_name}0:"
+    let step: ?u32 = binding(
+        graph_index,
+        "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
+    )
+    if runner == null || step == null {
+        panic("no recorded cleanup binding for ${guard_name}")
+    }
+    let options: seam::OptionsRow = plan_inputs.options
+    let trace_name: ?String
+    if options.trace {
+        trace_name = name.clone()
+    } else {
+        trace_name = null
+    }
+    let plan = core::BodyPlan{
+        inputs: own lanes,
+        result: scalar_lane(sig.result),
+        empty_owners: List<core::EmptyOwnerLayout>.from([
+            core::EmptyOwnerLayout{
+                type: guard_type,
+                align_bytes: 1,
+                drop_runner: runner,
+                drop_step: step,
+            },
+        ]),
+        checked: options.checks,
+        compact_copies: !options.release,
+        // forward-snapshots, path-leaves or memory
+        snapshot_copies: (options.passes & 0x68) != 0,
+        split_record_init: false,
+        trace_name: own trace_name,
+    }
+    let lowered: !core::LowerFault = lower->lower(bodies, id, plan, src.name, src.line_starts)
+    if lowered.error != null {
+        panic("invalid lowering for deferred body: ${lowered.error}")
+    }
+    let facts: ?checked::Facts = body.facts
+    if facts == null {
+        panic("an accepted body has no facts")
+    }
+    let graph: core::Graph = lower.verified_graph()
+    let payloads: core::Payloads = lower.payload_rows()
+    var drops: usize = 0
+    for row in graph.inst_rows() {
+        match row.op {
+            core::Op.Call => {
+                let call: core::CallRow = payloads.call(row.op.call)
+                if call.callee != runner || call.args.count != 3 {
+                    panic("wrong cleanup binding")
+                }
+                drops += 1
+            }
+            _ => {}
+        }
+    }
+    if drops != 1 {
+        panic("the returning hold arm must lower one guarded drop")
+    }
+    try stdout::print(
+        "${dir}: published ${id.index} occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${check_peak[0]} seal=${check_peak[2]} lower=${lower.peak_resume_rows()}\n",
+        io,
+    )
+    if !receipt {
+        return
+    }
+    if core_rows == null {
+        panic("an accepted check has a checked image")
+    }
+    try checked_receipt(
+        bodies,
+        id,
+        core_rows,
+        plan_inputs.image,
+        name,
+        sig.name_start,
+        src.name,
+        src.text,
+        lines,
+        dir,
+        io,
+    )
+    let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${body.key.span.start}\t${body.key.span.end}\tfunction\tordinary\tbase\tpre-opt\t"
+    let ordinal: ?u32 = graph_row(graph_index, key)
+    if ordinal == null {
+        panic("no recorded pre-optimisation graph for ${name}")
+    }
+    let rows: String = try load("${dir}/graphs.rows", io)
+    let sig_row = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+    let compared: core::FrameComparison = core::compare_frame(
+        rows,
+        0,
+        ordinal,
+        graph,
+        sig_row,
+        payloads,
+        lower.verified_index(),
+    )
+    let frames: usize = graph_count(graph_index)
+    if !compared.found {
+        try stdout::print("${dir}: graph frame ${ordinal} UNMATCHED (absent)\n", io)
+    } else if compared.first != null {
+        // Write the lowered frame for inspection, as `graphs.rows` frames are.
+        let out: ?String = env::get("KOVA_SLICE_FRAME", io)
+        if out != null {
+            var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
+            try w->write(compared.written[0..<compared.written.len()], io)
+        }
+        try stdout::print(
+            "${dir}: graph frame ${ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
+            io,
+        )
+    } else {
+        try stdout::print(
+            "${dir}: graph frame ${ordinal} equal (${compared.bytes} bytes); pre-opt frames: 1 expected and matched, ${frames - 1} skipped (other bodies), 0 unmatched\n",
+            io,
+        )
+    }
+}
+
+fn checked_receipt(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    f: seam::Fixture,
+    image: seam::ImageRow,
+    name: String,
+    name_at: u32,
+    path: String,
+    text: String,
+    lines: List<u32>,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let body: checked::Body = bodies.body(id)
+    let key: String = "${hex::encode("root")}\t${hex::encode(path)}\t${body.key.span.start}\t${body.key.span.end}\tfunction\tordinary"
+    let row_key: u64 = seam::kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    var found: ?usize = null
+    for i in 0..<count {
+        let row: []u8!seam::WireError = f.row(FUNCTIONS, row_key, i)
+        if row.error != null {
+            panic("invalid checked image row ${i}")
+        }
+        if ends_with_key(row, key) {
+            found = i
+        }
+    }
+    if found == null {
+        try stdout::print(
+            "${dir}: checked row UNMATCHED: no recorded function row for this body key\n",
+            io,
+        )
+        return
+    }
+    let decl = seam::FunctionRow{
+        name: name.clone(),
+        package: "root",
+        path: path.clone(),
+        name_at: name_at,
+        slot: image.prefix_functions + u32(found),
+    }
+    let src = seam::Text{ file: path.clone(), bytes: text.clone(), line_starts: lines.clone() }
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl, src)
+    let compared: seam::Comparison!seam::WireError = mine.compare_row(f, FUNCTIONS, row_key, found)
+    if compared.error != null {
+        panic("invalid checked image object")
+    }
+    let first: ?seam::Departure = compared.first
+    if first != null {
+        try stdout::print(
+            "${dir}: checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+            io,
+        )
+        return
+    }
+    try stdout::print(
+        "${dir}: checked row equal (${compared.bytes} bytes, ${compared.objects} objects); function rows: 1 expected and matched, ${count - 1} skipped (other bodies), 0 unmatched\n",
+        io,
+    )
+}
+
+/// The checked image's function section.
+const FUNCTIONS: usize = 7
+
+fn where(object: ?u32) String {
+    if object == null {
+        return "the row"
+    }
+    return "object ${object}"
+}
+
+fn ends_with_key(row: []u8, key: String) bool {
+    let text: []u8 = key
+    if row.len() < text.len() + 4 {
+        return false
+    }
+    let at: usize = row.len() - text.len()
+    return (
+        row[at..<row.len()] == text && row[(at - 4)..<at] == u32.to_little_endian(u32(text.len()))
+    )
+}
+
+/// `front-N.tsv`: the check's result, then each diagnostic and its edits.
+fn diagnostic_rows(emitted: bool, items: []diag::Diagnostic) String {
+    var out = "checker-result\t1\t${emitted}\n"
+    for i, d in items {
+        let fix: String
+        let written: ?String = d.fix
+        if written != null {
+            fix = hex::encode(written)
+        } else {
+            fix = ""
+        }
+        out->append(
+            "diagnostic\t${i}\t${hex::encode(d.file)}\t${d.line}\t${d.col}\t${hex::encode(d.name)}\t${d.warning}\t${hex::encode(d.message)}\t${fix}\n",
+        )
+        for piece in d.edit {
+            let other: ?String = piece.file
+            let target: String
+            if other != null {
+                target = hex::encode(other)
+            } else {
+                target = hex::encode(d.file)
+            }
+            out->append(
+                "edit\t${i}\t${target}\t${piece.start}\t${piece.end}\t${hex::encode(piece.text)}\n",
+            )
+        }
+    }
+    return out
+}
+
+/// The ordinal of a `graphs.tsv` binding row naming `name`.
+fn binding(index: String, name: String) ?u32 {
+    for line in index.lines() {
+        if !line.starts_with("binding\t0\t") {
+            continue
+        }
+        var field: usize = 0
+        for part in line.split("\t") {
+            if field == 3 && part.contains(",${name},") {
+                let open: String = part.trim_prefix("(")
+                for number in open.split(",") {
+                    return u32.parse(number)
+                }
+            }
+            field += 1
+        }
+    }
+    return null
+}
+
+/// The ordinal of the first lane-0 `graph` row whose key and pass start with `key`.
+fn graph_row(index: String, key: String) ?u32 {
+    for line in index.lines() {
+        if !line.starts_with("graph\t0\t") {
+            continue
+        }
+        var field: usize = 0
+        var ordinal: ?u32 = null
+        for part in line.split("\t") {
+            if field == 2 {
+                ordinal = u32.parse(part)
+            }
+            field += 1
+        }
+        let rest: String = line.trim_prefix("graph\t0\t${ordinal}\t")
+        if rest.starts_with(key) {
+            return ordinal
+        }
+    }
+    return null
+}
+
+/// Lane 0's verified pre-optimisation graphs.
+fn graph_count(index: String) usize {
+    var n: usize = 0
+    for line in index.lines() {
+        if line.starts_with("graph\t0\t") && line.contains("\tpre-opt\tverified\t") {
+            n += 1
+        }
+    }
+    return n
+}
+
+fn scalar_lane(ty: checked::Type) core::Lane {
+    if ty == checked::TYPE_U64 {
+        return core::WORD
+    }
+    if ty == checked::BOOL {
+        return core::Lane.Bool
+    }
+    panic("this slice passes only u64 and bool")
+}
+
+fn signature(decls: seam::Declarations, name: String) ?seam::SignatureRow {
+    for sig in decls.signatures {
+        if sig.file == 0 && sig.name == name {
+            return sig.clone()
+        }
+    }
+    return null
+}

@@ -1,0 +1,289 @@
+//! Checked computations. Links name rows in one compilation, never parser nodes.
+
+import std
+import std::mem
+
+pub struct Id<T> implements std::Equality {
+    pub index: u32,
+}
+
+pub struct Run<T> {
+    pub start: u32 = 0,
+    pub count: u32 = 0,
+}
+
+pub fn (r: Run<T>).end() u32 {
+    return r.start + r.count
+}
+
+pub type ExprId = Id<Expr>
+
+pub type StmtId = Id<Stmt>
+
+pub type BlockId = Id<Block>
+
+pub type BodyId = Id<Body>
+
+pub type LocalId = Id<Local>
+
+pub struct Span implements std::Equality {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// What a checked body is of, as its key names it.
+pub enum BodyRole implements std::Equality {
+    Function,
+    Iterator,
+    Hoisted,
+    Writable,
+    TestBody,
+    Closure,
+    Generated,
+}
+
+/// A body checked once for its declaration, once as a generic template, or
+/// once per concrete instance (`instance` names a recorded instantiation).
+pub enum Instantiation implements std::Equality {
+    Ordinary,
+    Template,
+    Concrete {
+        instance: u32,
+    },
+}
+
+/// The logical body key: source file, half-open byte span of the declaration,
+/// role and instantiation. The command maps `file` to its package and path.
+/// A nested body's lexical origin is not carried yet.
+pub struct BodyKey implements std::Equality {
+    pub file: u32,
+    pub span: Span,
+    pub role: BodyRole = BodyRole.Function,
+    pub instantiation: Instantiation = Instantiation.Ordinary,
+}
+
+pub struct Expr {
+    pub span: Span,
+    pub type: Type,
+    pub kind: ExprKind,
+}
+
+pub enum BinaryOp implements std::Equality {
+    AddWrap,
+    SubWrap,
+}
+
+pub enum ExprKind {
+    Bool {
+        value: bool,
+    },
+    Int {
+        value: u64,
+    },
+    Local {
+        local: LocalId,
+    },
+    Binary {
+        op: BinaryOp,
+        left: ExprId,
+        right: ExprId,
+        at: u32,
+    },
+    Struct,
+    /// The body's one expression that already has an error. Uses of it pass
+    /// other checks silently; it has type `ERR`.
+    Err,
+}
+
+pub struct Stmt {
+    pub span: Span,
+    pub kind: StmtKind,
+    pub next: ?StmtId = null,
+}
+
+pub enum StmtKind {
+    Ret {
+        value: ExprId,
+    },
+    Local {
+        local: LocalId,
+        value: ExprId,
+    },
+    Block {
+        block: BlockId,
+    },
+    If {
+        cond: ExprId,
+        yes: BlockId,
+        no: ?BlockId,
+    },
+}
+
+pub struct Block {
+    pub first: ?StmtId,
+    pub close: u32,
+}
+
+pub struct Local {
+    pub type: Type,
+    pub at: u32,
+    /// Its type has a drop: the body owns what it holds.
+    pub drops: bool,
+    /// No name reaches it: the value a `hold` keeps for its drop.
+    pub hidden: bool = false,
+}
+
+pub struct Body {
+    pub key: BodyKey,
+    pub block: BlockId,
+    pub locals: Run<Local>,
+    pub formals: u32,
+    pub result: Type,
+    /// The check reported an error in it. Its tree is complete, with the
+    /// error expression where a value failed, but it has no facts and is
+    /// never lowered.
+    pub erred: bool = false,
+    pub facts: ?Facts = null,
+}
+
+/// The start of the unpublished suffix of the compilation. Only the current
+/// checker job can name its rows; it ends by publishing its body or rolling
+/// the suffix back, and neither a reader nor a later job sees aborted IDs.
+pub struct BodyMark implements std::Equality {
+    exprs: u32,
+    stmts: u32,
+    blocks: u32,
+    locals: u32,
+    bodies: u32,
+    facts: FactMark,
+}
+
+pub struct Bodies {
+    exprs: List<Expr> = List<Expr>.new(),
+    stmts: List<Stmt> = List<Stmt>.new(),
+    blocks: List<Block> = List<Block>.new(),
+    locals: List<Local> = List<Local>.new(),
+    bodies: List<Body> = List<Body>.new(),
+    facts: FactRows = FactRows{ .. },
+    /// The open job's mark: one job at a time appends rows.
+    open: ?BodyMark = null,
+}
+
+pub fn Bodies.new() Bodies {
+    return Bodies{ .. }
+}
+
+/// The current ends of every column, without starting a job.
+pub fn (b: Bodies).extent() BodyMark {
+    return BodyMark{
+        exprs: u32(b.exprs.len()),
+        stmts: u32(b.stmts.len()),
+        blocks: u32(b.blocks.len()),
+        locals: u32(b.locals.len()),
+        bodies: u32(b.bodies.len()),
+        facts: b.facts.mark(),
+    }
+}
+
+/// Start a job. Its rows stay unpublished until `publish` or `rollback`.
+pub fn (b: mut Bodies)->mark() BodyMark {
+    if b.open != null {
+        panic("a checked-body job is already open")
+    }
+    let from: BodyMark = b.extent()
+    b.open = from
+    return from
+}
+
+pub fn (b: mut Bodies)->rollback(from: BodyMark) {
+    if b.open != from {
+        panic("rollback of a checked-body job that is not open")
+    }
+    b.open = null
+    rewind(mut b.bodies, from.bodies)
+    rewind(mut b.exprs, from.exprs)
+    rewind(mut b.stmts, from.stmts)
+    rewind(mut b.blocks, from.blocks)
+    rewind(mut b.locals, from.locals)
+    b.facts->rollback(from.facts)
+}
+
+// A failed suffix may grow a column, but cannot leave oversized capacity
+// relative to the surviving prefix. Repack only after an exceptional job.
+fn rewind<T>(rows: mut List<T>, at: u32) {
+    let n = usize(at)
+    let evict: bool = rows.len() - n > n + 512
+    rows->keep_first(n)
+    if evict {
+        let kept: List<T> = mem::replace(mut rows, List<T>.new())
+        rows->append(own kept)
+    }
+}
+
+fn add<T>(rows: mut List<T>, row: own T) Id<T> {
+    let id = Id<T>{ index: u32(rows.len()) }
+    rows->push(own row)
+    return id
+}
+
+pub fn (b: Bodies).expr(id: ExprId) Expr in b {
+    return b.exprs[usize(id.index)]
+}
+
+pub fn (b: Bodies).stmt(id: StmtId) Stmt in b {
+    return b.stmts[usize(id.index)]
+}
+
+pub fn (b: Bodies).block(id: BlockId) Block in b {
+    return b.blocks[usize(id.index)]
+}
+
+pub fn (b: Bodies).local(id: LocalId) Local in b {
+    return b.locals[usize(id.index)]
+}
+
+pub fn (b: Bodies).body(id: BodyId) Body in b {
+    return b.bodies[usize(id.index)]
+}
+
+#also_mut
+pub fn (b: Bodies).fact_rows() FactRows in b {
+    return b.facts
+}
+
+pub fn (b: mut Bodies)->add_expr(row: Expr) ExprId {
+    return add(mut b.exprs, row)
+}
+
+pub fn (b: mut Bodies)->add_stmt(row: Stmt) StmtId {
+    return add(mut b.stmts, row)
+}
+
+pub fn (b: mut Bodies)->link_stmt(before: StmtId, after: StmtId) {
+    b.stmts[usize(before.index)].next = after
+}
+
+pub fn (b: mut Bodies)->add_block(row: Block) BlockId {
+    return add(mut b.blocks, row)
+}
+
+pub fn (b: mut Bodies)->add_local(row: Local) LocalId {
+    return add(mut b.locals, row)
+}
+
+pub fn (b: Bodies).expr_run(from: BodyMark) Run<Expr> {
+    return Run<Expr>{ start: from.exprs, count: u32(b.exprs.len()) - from.exprs }
+}
+
+pub fn (b: Bodies).local_run(from: BodyMark) Run<Local> {
+    return Run<Local>{ start: from.locals, count: u32(b.locals.len()) - from.locals }
+}
+
+/// End the open job by publishing its body.
+pub fn (b: mut Bodies)->publish(row: Body) BodyId {
+    if b.open == null {
+        panic("publish outside a checked-body job")
+    }
+    b.open = null
+    return add(mut b.bodies, row)
+}

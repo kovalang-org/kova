@@ -1,0 +1,1081 @@
+//! Sealed per-body facts: the occurrence index, value and place spaces,
+//! boundaries, storage and cleanup points of one checked body. The column set
+//! is the existing compiler's fact template. Every ID inside a packet is local
+//! to that packet, so one template can serve each copy of a body.
+
+import std
+
+pub type OccId = Id<Occurrence>
+
+/// A binding is a body local; binding `n` is the body's local `n`.
+pub type BindingId = Id<Local>
+
+/// Place `n` below the body's binding count is binding `n`; above it, the
+/// packet's place row `n - binding_count`.
+pub type PlaceId = Id<Place>
+
+pub type TailId = Id<Tail>
+
+pub type ValueId = Id<ValueRow>
+
+pub const ROOT: OccId = OccId{ index: 0 }
+
+/// A half-open row run inside one packet column.
+pub struct Range {
+    pub start: u32 = 0,
+    pub len: u32 = 0,
+}
+
+pub enum Role implements std::Equality {
+    Root,
+    Binding,
+    Expression,
+    Statement,
+    Block,
+    Call,
+    Destination,
+}
+
+/// `end` is the first occurrence after this one's subtree.
+pub struct Occurrence {
+    pub parent: OccId,
+    pub end: u32,
+    pub role: Role,
+    pub value: ?ValueId,
+}
+
+pub enum Mode implements std::Equality {
+    Value,
+    Copy,
+    ReadView,
+    WriteView,
+    ReadPlace,
+    WritePlace,
+    ReadPlaceLeaf,
+    WritePlaceLeaf,
+    WritePlaceSuccess,
+    Callback,
+    ItemRun,
+    GroupHandle,
+}
+
+pub struct ValueType {
+    pub source: Type,
+    pub mode: Mode = Mode.Value,
+}
+
+pub enum Backing implements std::Equality {
+    None,
+    Place,
+    RawSource,
+}
+
+/// A value's type, mode and the place backing it (when `backing` says so).
+pub struct ValueRow {
+    pub source: Type,
+    pub mode: Mode = Mode.Value,
+    pub place: PlaceId = PlaceId{ index: 0 },
+    pub backing: Backing = Backing.None,
+}
+
+pub enum ResultRole {
+    Returned,
+    Yielded,
+}
+
+/// Only the ordinary convention is carried by this port so far.
+pub enum Convention {
+    Kova,
+}
+
+pub struct Signature {
+    pub formals: Range,
+    pub result: ValueType,
+    pub result_role: ResultRole = ResultRole.Returned,
+    pub in_formal: ?u32 = null,
+    pub convention: Convention = Convention.Kova,
+}
+
+pub struct Part {
+    pub variant: ?u32 = null,
+    pub field: u32,
+}
+
+/// `paths` runs over the packet's part paths, each a run of parts.
+pub struct Parts {
+    pub root: PlaceId,
+    pub paths: Range,
+}
+
+pub struct VariantField {
+    pub variant: u32,
+    pub field: u32,
+}
+
+pub enum Step {
+    Field {
+        field: u32,
+    },
+    VariantField {
+        at: VariantField,
+    },
+    Payload,
+    ErrorArm,
+    Item {
+        index: OccId,
+    },
+    ItemAny,
+    Indirection,
+    RawItem {
+        index: OccId,
+    },
+}
+
+pub enum ProjectionBase {
+    Place {
+        place: PlaceId,
+    },
+    Operand {
+        operand: OccId,
+    },
+}
+
+pub struct Projection {
+    pub base: ProjectionBase,
+    pub step: Step,
+    pub result: ?OccId = null,
+}
+
+pub enum SyntheticRole {
+    PendingOwner,
+    MatchSubject,
+    ArgumentHome,
+    ItemBacking,
+    TextBuilder,
+    TaskResult,
+    TaskArgument,
+}
+
+pub struct Synthetic {
+    pub value: OccId,
+    pub role: SyntheticRole,
+}
+
+pub enum Place {
+    Binding {
+        binding: BindingId,
+    },
+    Selection {
+        binding: BindingId,
+    },
+    Synthetic {
+        synthetic: Synthetic,
+    },
+    Projected {
+        projection: Projection,
+    },
+}
+
+pub struct BindingOwner {
+    pub binding: u32,
+    pub mode: Mode,
+}
+
+pub struct TemporaryHome {
+    pub site: u32,
+    pub place: PlaceId,
+}
+
+pub enum Extent implements std::Equality {
+    Caller,
+    Scope,
+    Expression,
+    Call,
+    IteratorPass,
+    TaskGroup,
+    Lock,
+    Match,
+}
+
+pub enum BoundaryRole implements std::Equality {
+    Binding,
+    Argument,
+    ForeignArgument,
+    Store,
+    Returned,
+    Yielded,
+    JoinInput,
+    Projection,
+    NullTest,
+}
+
+pub enum Destination {
+    Binding {
+        binding: BindingId,
+    },
+    Place {
+        site: OccId,
+    },
+    Mode {
+        mode: Mode,
+    },
+    Join {
+        site: OccId,
+    },
+}
+
+pub enum Adjustment implements std::Equality {
+    Pass,
+    Copy,
+    Take,
+    Borrow,
+    AdaptCallback,
+    Unwrap,
+    InjectOptional,
+    InjectSuccess,
+    InjectError,
+    EraseInterface,
+}
+
+pub enum Select {
+    Home,
+    Operand,
+}
+
+pub enum ForeignOperand {
+    Value,
+    NullPointer,
+    Pointer,
+    SnapshotAddress,
+    PlaceAddress,
+    CallbackContext,
+    Items,
+    String,
+    Counted,
+    CountedAddress,
+}
+
+pub struct ListItems {
+    pub owner: PlaceId,
+    pub backing: PlaceId,
+    pub record: ?PlaceId = null,
+}
+
+pub struct ArrayItems {
+    pub source: OccId,
+    pub owner: ?PlaceId,
+}
+
+pub enum ItemAdaptation {
+    Snapshot {
+        place: PlaceId,
+    },
+    List {
+        items: ListItems,
+    },
+    Array {
+        items: ArrayItems,
+    },
+    Forward {
+        place: PlaceId,
+    },
+}
+
+/// Ordered by (site, ordinal) once sealed.
+pub struct Boundary {
+    pub ordinal: u32 = 0,
+    pub site: OccId,
+    pub role: BoundaryRole,
+    pub input: OccId,
+    pub destination: Destination,
+    pub adjustment: Adjustment = Adjustment.Pass,
+    pub select: ?Select = null,
+    pub write_back: bool = false,
+    pub copied_at_turn: bool = false,
+    pub materialize_argument: bool = false,
+    pub borrow_group: ?BindingId = null,
+    pub borrow_result: ?OccId = null,
+    pub foreign: ?ForeignOperand = null,
+    pub items: ?ItemAdaptation = null,
+}
+
+pub enum Acquisition {
+    Cell,
+    OwnedValue {
+        site: OccId,
+    },
+    ItemRun {
+        site: OccId,
+    },
+    SnapshotBacking {
+        site: OccId,
+    },
+    TextBuilder {
+        site: OccId,
+    },
+    ErrorPayload {
+        site: OccId,
+    },
+    TaskResult {
+        site: OccId,
+    },
+    TaskArgument {
+        place: PlaceId,
+    },
+    ListBacking {
+        place: PlaceId,
+    },
+}
+
+/// Ordered by place once sealed.
+pub struct Storage {
+    pub place: PlaceId,
+    pub begin: Point,
+    pub extent: Extent,
+    pub acquisition: Acquisition = Acquisition.Cell,
+}
+
+pub struct TakePrefix {
+    pub traversal: OccId,
+    pub index: BindingId,
+}
+
+pub enum RunEffectKind {
+    Adopt {
+        binding: BindingId,
+    },
+    TakePrefix {
+        take: TakePrefix,
+    },
+}
+
+pub struct RunEffect {
+    pub point: Point,
+    pub run: BindingId,
+    pub effect: RunEffectKind,
+}
+
+pub enum ComponentStep {
+    Field {
+        field: u32,
+    },
+    VariantField {
+        at: VariantField,
+    },
+}
+
+pub struct Component {
+    pub object: OccId,
+    pub input: OccId,
+    pub step: ComponentStep,
+}
+
+pub enum CaptureSource {
+    Binding {
+        binding: BindingId,
+    },
+    Operand {
+        operand: OccId,
+    },
+}
+
+pub enum CaptureRole {
+    Iterator,
+    Lexical {
+        binding: BindingId,
+    },
+    Worker {
+        index: u32,
+    },
+    Callee,
+    SavedOperand {
+        index: u32,
+    },
+}
+
+pub enum CaptureAction {
+    Snapshot,
+    ShareCell,
+    Forward,
+    Take,
+    Narrow,
+}
+
+pub struct Uses {
+    pub read: bool = false,
+    pub write: bool = false,
+    pub borrow: bool = false,
+    pub move: bool = false,
+}
+
+pub enum Delivery {
+    Direct,
+    RetainedByTask,
+    PassedToWorker,
+}
+
+pub struct Capture {
+    pub source: CaptureSource,
+    pub role: CaptureRole,
+    pub type: ValueType,
+    pub action: CaptureAction,
+    pub uses: Uses,
+    pub delivery: Delivery = Delivery.Direct,
+}
+
+pub struct CaptureSite {
+    pub site: OccId,
+    pub entries: Range,
+}
+
+pub struct IteratorPass {
+    pub site: OccId,
+    pub call: OccId,
+    pub scope: OccId,
+    pub item: ?BindingId,
+    pub index: ?BindingId,
+    pub item_mode: Mode,
+    pub caller: ?TailId,
+}
+
+pub struct TaskRecord {
+    pub site: OccId,
+    pub call: OccId,
+    pub publication: ?OccId,
+    pub result_home: ?PlaceId = null,
+    pub group: BindingId,
+    pub propagates_error: bool,
+}
+
+pub struct PartialReplacement {
+    pub site: OccId,
+    pub target: PlaceId,
+    pub root: PlaceId,
+    pub exact: ?u32,
+    pub descendants: Range,
+    pub rebuild_indirect: bool,
+}
+
+/// Cleanup points sort by (site, role, ordinal): declaration order matters.
+pub enum PointRole implements std::Equality {
+    Entry,
+    BeginExpression,
+    Acquisition,
+    ExpressionFinish,
+    CallInvoke,
+    CallReturn,
+    Install,
+    Take,
+    BeforeReplace,
+    ExpressionEnd,
+    ScopeEnd,
+    Returned,
+    FailedTry,
+    Break,
+    Continue,
+    LoopExhausted,
+    IteratorReturned,
+    LoopBackedge,
+    Yielded,
+    Resumed,
+    Stopped,
+    Present,
+    Absent,
+    Bypass,
+    Fatal,
+    GroupSuccess,
+    GroupFailure,
+    TaskEnqueue,
+    TaskUnstarted,
+    TaskInvoked,
+    TaskCompleted,
+}
+
+/// Declaration order, which orders the points at one site.
+pub fn (r: PointRole).rank() u32 {
+    match r {
+        PointRole.Entry => return 0
+        PointRole.BeginExpression => return 1
+        PointRole.Acquisition => return 2
+        PointRole.ExpressionFinish => return 3
+        PointRole.CallInvoke => return 4
+        PointRole.CallReturn => return 5
+        PointRole.Install => return 6
+        PointRole.Take => return 7
+        PointRole.BeforeReplace => return 8
+        PointRole.ExpressionEnd => return 9
+        PointRole.ScopeEnd => return 10
+        PointRole.Returned => return 11
+        PointRole.FailedTry => return 12
+        PointRole.Break => return 13
+        PointRole.Continue => return 14
+        PointRole.LoopExhausted => return 15
+        PointRole.IteratorReturned => return 16
+        PointRole.LoopBackedge => return 17
+        PointRole.Yielded => return 18
+        PointRole.Resumed => return 19
+        PointRole.Stopped => return 20
+        PointRole.Present => return 21
+        PointRole.Absent => return 22
+        PointRole.Bypass => return 23
+        PointRole.Fatal => return 24
+        PointRole.GroupSuccess => return 25
+        PointRole.GroupFailure => return 26
+        PointRole.TaskEnqueue => return 27
+        PointRole.TaskUnstarted => return 28
+        PointRole.TaskInvoked => return 29
+        PointRole.TaskCompleted => return 30
+    }
+}
+
+pub struct Point {
+    pub site: OccId,
+    pub role: PointRole,
+    pub ordinal: u32 = 0,
+}
+
+fn (a: Point).before(b: Point) bool {
+    if a.site != b.site {
+        return a.site.index < b.site.index
+    }
+    if a.role != b.role {
+        return a.role.rank() < b.role.rank()
+    }
+    return a.ordinal < b.ordinal
+}
+
+pub struct PartId implements std::Equality {
+    pub root: PlaceId,
+    pub ordinal: u32,
+}
+
+pub enum Target implements std::Equality {
+    Binding {
+        binding: BindingId,
+    },
+    Part {
+        part: PartId,
+    },
+    Temporary {
+        site: OccId,
+    },
+    Projection {
+        place: PlaceId,
+    },
+    Storage {
+        place: PlaceId,
+    },
+}
+
+pub enum ActionKind implements std::Equality {
+    Drop,
+    DropRemainder,
+    ReleaseStorage,
+    Transfer,
+    SetLive,
+    ClearLive,
+    AdvanceCursor,
+    EndStorage,
+    EndBorrow,
+    Unlock,
+    Wait,
+    Cancel,
+    Publish,
+    TakeError,
+    Close,
+}
+
+pub enum Guard implements std::Equality {
+    Always,
+    Live,
+}
+
+pub struct Action {
+    pub target: Target,
+    pub kind: ActionKind,
+    pub guard: Guard = Guard.Always,
+}
+
+/// What runs when control leaves through `point`: its own `actions`, then
+/// the tail chain from `head` up to (not including) `stop`, then `after`.
+pub struct Cleanup {
+    pub point: Point,
+    pub actions: Range = Range{ .. },
+    pub head: ?TailId = null,
+    pub stop: ?TailId = null,
+    pub after: Range = Range{ .. },
+}
+
+/// One link of the active cleanup path: `actions`, then the parent's.
+pub struct Tail {
+    pub parent: ?TailId,
+    pub actions: Range,
+}
+
+pub struct TypeEdit {
+    pub value: u32,
+    pub type: Type,
+}
+
+/// A sealed packet: each run names this body's rows in the shared columns.
+pub struct Facts {
+    pub occurrences: Run<Occurrence>,
+    pub values: Run<ValueRow>,
+    pub binding_count: u32,
+    pub signature: Signature,
+    pub tracked_parts: Run<Parts>,
+    pub part_paths: Run<Range>,
+    pub parts: Run<Part>,
+    pub replacements: Run<PartialReplacement>,
+    pub replacement_parts: Run<u32>,
+    pub owners: Run<BindingOwner>,
+    pub places: Run<Place>,
+    pub temporary_homes: Run<TemporaryHome>,
+    pub boundaries: Run<Boundary>,
+    pub storage: Run<Storage>,
+    pub run_effects: Run<RunEffect>,
+    pub components: Run<Component>,
+    pub capture_sites: Run<CaptureSite>,
+    pub task_records: Run<TaskRecord>,
+    pub iterator_passes: Run<IteratorPass>,
+    pub captures: Run<Capture>,
+    pub points: Run<Cleanup>,
+    pub point_starts: Run<u32>,
+    pub tails: Run<Tail>,
+    pub actions: Run<Action>,
+    pub type_edits: Run<TypeEdit>,
+    pub holes: Run<Range>,
+}
+
+/// The shared columns. A body appends a packet at seal; rollback drops an
+/// unpublished suffix. Columns this slice never fills stay empty.
+pub struct FactRows {
+    occurrences: List<Occurrence> = List<Occurrence>.new(),
+    values: List<ValueRow> = List<ValueRow>.new(),
+    tracked_parts: List<Parts> = List<Parts>.new(),
+    part_paths: List<Range> = List<Range>.new(),
+    parts: List<Part> = List<Part>.new(),
+    replacements: List<PartialReplacement> = List<PartialReplacement>.new(),
+    replacement_parts: List<u32> = List<u32>.new(),
+    owners: List<BindingOwner> = List<BindingOwner>.new(),
+    places: List<Place> = List<Place>.new(),
+    temporary_homes: List<TemporaryHome> = List<TemporaryHome>.new(),
+    boundaries: List<Boundary> = List<Boundary>.new(),
+    storage: List<Storage> = List<Storage>.new(),
+    run_effects: List<RunEffect> = List<RunEffect>.new(),
+    components: List<Component> = List<Component>.new(),
+    capture_sites: List<CaptureSite> = List<CaptureSite>.new(),
+    task_records: List<TaskRecord> = List<TaskRecord>.new(),
+    iterator_passes: List<IteratorPass> = List<IteratorPass>.new(),
+    captures: List<Capture> = List<Capture>.new(),
+    points: List<Cleanup> = List<Cleanup>.new(),
+    point_starts: List<u32> = List<u32>.new(),
+    tails: List<Tail> = List<Tail>.new(),
+    actions: List<Action> = List<Action>.new(),
+    type_edits: List<TypeEdit> = List<TypeEdit>.new(),
+    holes: List<Range> = List<Range>.new(),
+}
+
+/// The column lengths before an unsealed packet: every column, so a sealed
+/// packet and a rollback cover whatever rows a body added.
+pub struct FactMark implements std::Equality {
+    occurrences: u32,
+    values: u32,
+    tracked_parts: u32,
+    part_paths: u32,
+    parts: u32,
+    replacements: u32,
+    replacement_parts: u32,
+    owners: u32,
+    places: u32,
+    temporary_homes: u32,
+    boundaries: u32,
+    storage: u32,
+    run_effects: u32,
+    components: u32,
+    capture_sites: u32,
+    task_records: u32,
+    iterator_passes: u32,
+    captures: u32,
+    points: u32,
+    point_starts: u32,
+    tails: u32,
+    actions: u32,
+    type_edits: u32,
+    holes: u32,
+}
+
+pub fn (f: FactRows).mark() FactMark {
+    return FactMark{
+        occurrences: u32(f.occurrences.len()),
+        values: u32(f.values.len()),
+        tracked_parts: u32(f.tracked_parts.len()),
+        part_paths: u32(f.part_paths.len()),
+        parts: u32(f.parts.len()),
+        replacements: u32(f.replacements.len()),
+        replacement_parts: u32(f.replacement_parts.len()),
+        owners: u32(f.owners.len()),
+        places: u32(f.places.len()),
+        temporary_homes: u32(f.temporary_homes.len()),
+        boundaries: u32(f.boundaries.len()),
+        storage: u32(f.storage.len()),
+        run_effects: u32(f.run_effects.len()),
+        components: u32(f.components.len()),
+        capture_sites: u32(f.capture_sites.len()),
+        task_records: u32(f.task_records.len()),
+        iterator_passes: u32(f.iterator_passes.len()),
+        captures: u32(f.captures.len()),
+        points: u32(f.points.len()),
+        point_starts: u32(f.point_starts.len()),
+        tails: u32(f.tails.len()),
+        actions: u32(f.actions.len()),
+        type_edits: u32(f.type_edits.len()),
+        holes: u32(f.holes.len()),
+    }
+}
+
+fn run<T>(first: u32, rows: List<T>) Run<T> {
+    return Run<T>{ start: first, count: u32(rows.len()) - first }
+}
+
+/// Sort boundaries by (site, ordinal), temporary homes and partial
+/// replacements by site, storage by place and cleanup points by (site, role,
+/// ordinal), each keeping insertion order among equals, as the existing fact
+/// builder does; then derive the first point at or after each occurrence.
+pub fn (f: mut FactRows)->seal(from: FactMark, binding_count: u32, signature: Signature) Facts {
+    f.boundaries[usize(from.boundaries)..]->sort_by(Boundary.before)
+    f.temporary_homes[usize(from.temporary_homes)..]->sort_by(TemporaryHome.before)
+    f.replacements[usize(from.replacements)..]->sort_by(PartialReplacement.before)
+    f.storage[usize(from.storage)..]->sort_by(Storage.before)
+    f.points[usize(from.points)..]->sort_by(Cleanup.before)
+    let count: u32 = u32(f.points.len()) - from.points
+    if count != 0 {
+        let sites: u32 = u32(f.occurrences.len()) - from.occurrences
+        var filled: u32 = 0
+        for i in 0..<count {
+            let through: u32 = f.points[usize(from.points + i)].point.site.index + 1
+            if through == filled {
+                continue
+            }
+            if through > sites {
+                panic("cleanup site outside its body")
+            }
+            for _ in filled..<through {
+                f.point_starts->push(i)
+            }
+            filled = through
+        }
+        for _ in filled..<(sites + 1) {
+            f.point_starts->push(count)
+        }
+    }
+    return Facts{
+        occurrences: run(from.occurrences, f.occurrences),
+        values: run(from.values, f.values),
+        binding_count: binding_count,
+        signature: signature,
+        tracked_parts: run(from.tracked_parts, f.tracked_parts),
+        part_paths: run(from.part_paths, f.part_paths),
+        parts: run(from.parts, f.parts),
+        replacements: run(from.replacements, f.replacements),
+        replacement_parts: run(from.replacement_parts, f.replacement_parts),
+        owners: run(from.owners, f.owners),
+        places: run(from.places, f.places),
+        temporary_homes: run(from.temporary_homes, f.temporary_homes),
+        boundaries: run(from.boundaries, f.boundaries),
+        storage: run(from.storage, f.storage),
+        run_effects: run(from.run_effects, f.run_effects),
+        components: run(from.components, f.components),
+        capture_sites: run(from.capture_sites, f.capture_sites),
+        task_records: run(from.task_records, f.task_records),
+        iterator_passes: run(from.iterator_passes, f.iterator_passes),
+        captures: run(from.captures, f.captures),
+        points: run(from.points, f.points),
+        point_starts: run(from.point_starts, f.point_starts),
+        tails: run(from.tails, f.tails),
+        actions: run(from.actions, f.actions),
+        type_edits: run(from.type_edits, f.type_edits),
+        holes: run(from.holes, f.holes),
+    }
+}
+
+fn (a: Boundary).before(b: Boundary) bool {
+    if a.site != b.site {
+        return a.site.index < b.site.index
+    }
+    return a.ordinal < b.ordinal
+}
+
+fn (a: TemporaryHome).before(b: TemporaryHome) bool {
+    return a.site < b.site
+}
+
+fn (a: PartialReplacement).before(b: PartialReplacement) bool {
+    return a.site.index < b.site.index
+}
+
+fn (a: Storage).before(b: Storage) bool {
+    return a.place.index < b.place.index
+}
+
+fn (a: Cleanup).before(b: Cleanup) bool {
+    return a.point.before(b.point)
+}
+
+pub fn (f: mut FactRows)->rollback(from: FactMark) {
+    rewind(mut f.occurrences, from.occurrences)
+    rewind(mut f.values, from.values)
+    rewind(mut f.tracked_parts, from.tracked_parts)
+    rewind(mut f.part_paths, from.part_paths)
+    rewind(mut f.parts, from.parts)
+    rewind(mut f.replacements, from.replacements)
+    rewind(mut f.replacement_parts, from.replacement_parts)
+    rewind(mut f.owners, from.owners)
+    rewind(mut f.places, from.places)
+    rewind(mut f.temporary_homes, from.temporary_homes)
+    rewind(mut f.boundaries, from.boundaries)
+    rewind(mut f.storage, from.storage)
+    rewind(mut f.run_effects, from.run_effects)
+    rewind(mut f.components, from.components)
+    rewind(mut f.capture_sites, from.capture_sites)
+    rewind(mut f.task_records, from.task_records)
+    rewind(mut f.iterator_passes, from.iterator_passes)
+    rewind(mut f.captures, from.captures)
+    rewind(mut f.points, from.points)
+    rewind(mut f.point_starts, from.point_starts)
+    rewind(mut f.tails, from.tails)
+    rewind(mut f.actions, from.actions)
+    rewind(mut f.type_edits, from.type_edits)
+    rewind(mut f.holes, from.holes)
+}
+
+// Builder side: IDs are relative to the unsealed packet's mark.
+
+pub fn (f: FactRows).next(from: FactMark) OccId {
+    return OccId{ index: u32(f.occurrences.len()) - from.occurrences }
+}
+
+pub fn (f: mut FactRows)->open(from: FactMark, parent: OccId, role: Role, value: ?ValueType) OccId {
+    let id: OccId = f.next(from)
+    let at: ?ValueId
+    if value != null {
+        at = ValueId{ index: u32(f.values.len()) - from.values }
+        f.values->push(ValueRow{ source: value.source, mode: value.mode, .. })
+    } else {
+        at = null
+    }
+    f.occurrences->push(Occurrence{ parent: parent, end: 0, role: role, value: at })
+    return id
+}
+
+pub fn (f: mut FactRows)->close(from: FactMark, id: OccId) {
+    let end: u32 = f.next(from).index
+    f.occurrences[usize(from.occurrences + id.index)].end = end
+}
+
+pub fn (f: FactRows).open_parent(from: FactMark, id: OccId) OccId {
+    return f.occurrences[usize(from.occurrences + id.index)].parent
+}
+
+pub fn (f: FactRows).occurrence_role(from: FactMark, id: OccId) Role {
+    return f.occurrences[usize(from.occurrences + id.index)].role
+}
+
+pub fn (f: mut FactRows)->set_place(from: FactMark, id: OccId, place: PlaceId) {
+    let value: ?ValueId = f.occurrences[usize(from.occurrences + id.index)].value
+    if value == null {
+        panic("a place on an untyped occurrence")
+    }
+    let row: mut ValueRow = mut f.values[usize(from.values + value.index)]
+    if row.backing != Backing.None {
+        panic("a value already has a backing")
+    }
+    row.place = place
+    row.backing = Backing.Place
+}
+
+pub fn (f: mut FactRows)->add_owner(row: BindingOwner) {
+    f.owners->push(row)
+}
+
+pub fn (f: mut FactRows)->add_boundary(row: Boundary) {
+    f.boundaries->push(row)
+}
+
+pub fn (f: mut FactRows)->add_storage(row: Storage) {
+    f.storage->push(row)
+}
+
+/// Append actions to the packet's action column; return their local range.
+pub fn (f: mut FactRows)->add_actions(from: FactMark, actions: []Action) Range {
+    let start: u32 = u32(f.actions.len()) - from.actions
+    for a in actions {
+        f.actions->push(a)
+    }
+    return Range{ start: start, len: u32(actions.len()) }
+}
+
+/// Push one tail link above `parent`; return the new head.
+pub fn (f: mut FactRows)->add_tail(from: FactMark, parent: ?TailId, actions: Range) TailId {
+    let id = TailId{ index: u32(f.tails.len()) - from.tails }
+    f.tails->push(Tail{ parent: parent, actions: actions })
+    return id
+}
+
+pub fn (f: mut FactRows)->add_point(row: Cleanup) {
+    f.points->push(row)
+}
+
+// Reader side: packet-local IDs resolve through the packet's runs, and the
+// packet's overlay applies: an occurrence inside one of its holes is absent,
+// and a type edit replaces its value's type. Lowering reads through these,
+// never through the raw rows.
+
+fn (f: FactRows).in_hole(packet: Facts, id: OccId) bool {
+    for hole in f.holes[usize(packet.holes.start)..<usize(packet.holes.end())] {
+        if id.index < hole.start {
+            return false
+        }
+        if id.index - hole.start < hole.len {
+            return true
+        }
+    }
+    return false
+}
+
+/// An occurrence of the packet, or null outside it or inside one of its holes.
+pub fn (f: FactRows).occurrence(packet: Facts, id: OccId) ?Occurrence {
+    if id.index >= packet.occurrences.count || f.in_hole(packet, id) {
+        return null
+    }
+    return f.occurrences[usize(packet.occurrences.start + id.index)]
+}
+
+/// The value of an occurrence, with the packet's type edits (sorted by value)
+/// applied. A read through an `in` formal's place also needs that formal's
+/// read-origin mode, which no sealed packet here has yet.
+pub fn (f: FactRows).value(packet: Facts, id: OccId) ?ValueRow {
+    if packet.signature.in_formal != null {
+        panic("the read-origin mode of an `in` formal is not ported")
+    }
+    let occurrence: ?Occurrence = f.occurrence(packet, id)
+    if occurrence == null {
+        return null
+    }
+    let at: ?ValueId = occurrence.value
+    if at == null {
+        return null
+    }
+    var row: ValueRow = f.values[usize(packet.values.start + at.index)]
+    let edits: []TypeEdit = (
+        f.type_edits[usize(packet.type_edits.start)..<usize(packet.type_edits.end())]
+    )
+    var lo: usize = 0
+    var hi: usize = edits.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        let key: u32 = edits[mid].value
+        if key == at.index {
+            row.source = edits[mid].type
+            break
+        }
+        if key < at.index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return row
+}
+
+/// The cleanup points at `site`, in (role, ordinal) order; none at a hole.
+pub fn (f: FactRows).points_at(packet: Facts, site: OccId) []Cleanup in f {
+    if packet.points.count == 0 || f.occurrence(packet, site) == null {
+        return f.points[0..<0]
+    }
+    let starts: u32 = packet.point_starts.start
+    let first: u32 = f.point_starts[usize(starts + site.index)]
+    let last: u32 = f.point_starts[usize(starts + site.index + 1)]
+    let base: u32 = packet.points.start
+    return f.points[usize(base + first)..<usize(base + last)]
+}
+
+/// The boundaries at `site`, in ordinal order; none at a hole.
+pub fn (f: FactRows).boundaries_at(packet: Facts, site: OccId) []Boundary in f {
+    let rows: []Boundary = (
+        f.boundaries[usize(packet.boundaries.start)..<usize(packet.boundaries.end())]
+    )
+    if f.occurrence(packet, site) == null {
+        return rows[0..<0]
+    }
+    var lo: usize = 0
+    var hi: usize = rows.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if rows[mid].site.index < site.index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    var end: usize = lo
+    for end < rows.len() && rows[end].site == site {
+        end += 1
+    }
+    return rows[lo..<end]
+}
+
+pub fn (f: FactRows).boundary_rows(packet: Facts) []Boundary in f {
+    return f.boundaries[usize(packet.boundaries.start)..<usize(packet.boundaries.end())]
+}
+
+pub fn (f: FactRows).storage_rows(packet: Facts) []Storage in f {
+    return f.storage[usize(packet.storage.start)..<usize(packet.storage.end())]
+}
+
+pub fn (f: FactRows).owner_rows(packet: Facts) []BindingOwner in f {
+    return f.owners[usize(packet.owners.start)..<usize(packet.owners.end())]
+}
+
+pub fn (f: FactRows).point_rows(packet: Facts) []Cleanup in f {
+    return f.points[usize(packet.points.start)..<usize(packet.points.end())]
+}
+
+pub fn (f: FactRows).point_start_rows(packet: Facts) []u32 in f {
+    return f.point_starts[usize(packet.point_starts.start)..<usize(packet.point_starts.end())]
+}
+
+pub fn (f: FactRows).value_rows(packet: Facts) []ValueRow in f {
+    return f.values[usize(packet.values.start)..<usize(packet.values.end())]
+}
+
+pub fn (f: FactRows).occurrence_rows(packet: Facts) []Occurrence in f {
+    return f.occurrences[usize(packet.occurrences.start)..<usize(packet.occurrences.end())]
+}
+
+pub fn (f: FactRows).tail(packet: Facts, id: TailId) Tail in f {
+    if id.index >= packet.tails.count {
+        panic("cleanup tail outside its packet")
+    }
+    return f.tails[usize(packet.tails.start + id.index)]
+}
+
+pub fn (f: FactRows).tail_rows(packet: Facts) []Tail in f {
+    return f.tails[usize(packet.tails.start)..<usize(packet.tails.end())]
+}
+
+pub fn (f: FactRows).action_run(packet: Facts, r: Range) []Action in f {
+    if r.start + r.len > packet.actions.count {
+        panic("action range outside its packet")
+    }
+    let at: u32 = packet.actions.start + r.start
+    return f.actions[usize(at)..<usize(at + r.len)]
+}
+
+pub fn (f: FactRows).type_edit_rows(packet: Facts) []TypeEdit in f {
+    return f.type_edits[usize(packet.type_edits.start)..<usize(packet.type_edits.end())]
+}
+
+pub fn (f: FactRows).hole_rows(packet: Facts) []Range in f {
+    return f.holes[usize(packet.holes.start)..<usize(packet.holes.end())]
+}
