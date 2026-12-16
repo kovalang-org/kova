@@ -240,13 +240,13 @@ pub fn allocate(m: *const M.Func, reserved: Mask, mode: Mode) !Plan {
     if (mode == .full) {
         outcome = .budget;
         if (try assign.assign(m, pool)) |full| {
-            if (local(m, pool, .full, &full)) |plan| return plan else |err| switch (err) {
+            if (local(m, pool, .full, &full, true)) |plan| return plan else |err| switch (err) {
                 error.Retreat => outcome = .retreat,
                 else => |e| return e,
             }
         }
     }
-    var plan = local(m, pool, .fast, {}) catch |err| switch (err) {
+    var plan = local(m, pool, .fast, {}, mode == .full) catch |err| switch (err) {
         error.Retreat => unreachable,
         else => |e| return e,
     };
@@ -256,7 +256,7 @@ pub fn allocate(m: *const M.Func, reserved: Mask, mode: Mode) !Plan {
 
 // One constraint pass, instantiated per mode so fast carries no tests for
 // live globals, edge register hints, or rematerialisation through the loop.
-fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .full) *const assign.Assigned else void) !Plan {
+fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .full) *const assign.Assigned else void, release: bool) !Plan {
     const a = m.a;
     const info = try a.alloc(Info, m.types.items.len);
     for (m.insts.items, 0..) |i, k| if (i.dst) |d| {
@@ -314,6 +314,8 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         @memset(slots, none_slot);
         break :slots slots;
     } else &.{};
+    var end = points.len;
+    var first_edit: usize = 0;
     var n = points.len;
     while (n != 0) {
         n -= 1;
@@ -322,6 +324,12 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
             // The block's last instruction: the previous block (the next one
             // in the layout) is done, and its globals live out are activated below.
             try s.blockDone(mode);
+            if (release) {
+                if (s.edits.items.len - first_edit >= 2)
+                    forwardSpills(m.insts.items[n + 1 .. end], points[n + 1 .. end], s.edits.items, first_edit);
+                end = n + 1;
+                first_edit = s.edits.items.len;
+            }
             if (mode == .full) {
                 std.debug.assert(act == act_end);
                 const k = full.live.cfg.index[@backingInt(i.block)];
@@ -479,6 +487,8 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         p.after.len = @intCast(s.edits.items.len - p.after.start);
     }
     try s.blockDone(mode);
+    if (release and s.edits.items.len - first_edit >= 2)
+        forwardSpills(m.insts.items[0..end], points[0..end], s.edits.items, first_edit);
     return .{
         .points = points,
         .uses = uses,
@@ -491,6 +501,98 @@ fn local(m: *const M.Func, pool: Mask, comptime mode: Mode, full: if (mode == .f
         .inner_loops = if (mode == .full) full.live.inner_loops else &.{},
         .cfg = if (mode == .full) &(try a.dupe(L.Cfg, &.{full.live.cfg}))[0] else null,
     };
+}
+
+/// Remember the slot whose bytes each register still holds. Allocation works
+/// backwards; only afterwards do we know which earlier writes reach a reload.
+/// Keep homes and their stores: successors are free to reload independently.
+const SpillCopies = struct {
+    live: Mask = 0,
+    slots: [64]u32 = undefined,
+
+    fn set(c: *SpillCopies, r: Reg, slot: u32) void {
+        c.slots[@backingInt(r)] = slot;
+        c.live |= bit(r);
+    }
+
+    fn find(c: *const SpillCopies, r: Reg, slot: u32) ?Reg {
+        if (c.live & bit(r) != 0 and c.slots[@backingInt(r)] == slot) return r;
+        var others = c.live & ~bit(r);
+        while (others != 0) : (others &= others - 1) {
+            const k: u6 = @intCast(@ctz(others));
+            if (c.slots[k] == slot) return .of(k);
+        }
+        return null;
+    }
+
+    fn move(c: *SpillCopies, to: Reg, from: Reg) void {
+        if (c.live & bit(from) != 0)
+            c.set(to, c.slots[@backingInt(from)])
+        else
+            c.live &= ~bit(to);
+    }
+
+    // Spill and save slots are private, full-word homes for a single SSA
+    // value, even if written more than once. Argument edits can change a
+    // parameter's value, but only at a jump, where the block's facts end.
+    fn edit(c: *SpillCopies, e: *Edit) void {
+        switch (e.*) {
+            .reload => |*r| {
+                if (c.find(r.to, r.spill)) |from| {
+                    c.set(r.to, r.spill);
+                    e.* = .{ .move = .{ .to = r.to, .from = from } };
+                } else c.set(r.to, r.spill);
+            },
+            .spill, .save => |s| c.set(s.from, s.spill),
+            .argument => c.live = 0,
+            .move => |v| c.move(v.to, v.from),
+            .remat => |v| c.live &= ~bit(v.to),
+            .swap => |v| {
+                const both = bit(v.a) | bit(v.b);
+                if (c.live & both == both) {
+                    std.mem.swap(u32, &c.slots[@backingInt(v.a)], &c.slots[@backingInt(v.b)]);
+                } else if (c.live & v.a.bit() != 0) {
+                    c.move(v.b, v.a);
+                    c.live &= ~v.a.bit();
+                } else if (c.live & v.b.bit() != 0) {
+                    c.move(v.a, v.b);
+                    c.live &= ~v.b.bit();
+                }
+            },
+        }
+    }
+};
+
+// No scan of the instructions in a block unless at least one reload can
+// see a spill, save or another reload in it. The ranges in the points are
+// absolute, while the block's edits occupy the tail of the shared list.
+noinline fn forwardSpills(insts: []const M.Inst, points: []const Point, edits: []Edit, first_edit: usize) void {
+    var reloads: usize = 0;
+    var stores: usize = 0;
+    for (edits[first_edit..]) |edit| {
+        switch (edit) {
+            .reload => {
+                reloads += 1;
+                if (reloads + stores >= 2) break;
+            },
+            .spill, .save => {
+                stores += 1;
+                if (reloads != 0) break;
+            },
+            else => {},
+        }
+    } else return;
+
+    var copies: SpillCopies = .{};
+    for (insts, points) |i, p| {
+        if (p.emits(i)) {
+            for (edits[p.before.start..][0..p.before.len]) |*edit| copies.edit(edit);
+            copies.live &= ~(i.clobbers | if (p.def) |r| bit(r) else 0);
+        }
+        // A jump emits its after-edits before the branch. It has no register
+        // writes of its own, and no facts survive into the target block.
+        for (edits[p.after.start..][0..p.after.len]) |*edit| copies.edit(edit);
+    }
 }
 
 /// The register a value is in at a use in `block`, if any: a recomputed
@@ -806,6 +908,67 @@ test "allocation rejects a reload without a preceding spill at the definition" {
         try std.testing.expectError(error.UnwrittenSpill, check(&m, p));
         points[0].before = one;
         points[0].after = zero;
+        try std.testing.expectError(error.UnwrittenSpill, check(&m, p));
+    }
+}
+
+test "a spill forwards until its register is overwritten and still serves a successor" {
+    for (test_envs) |env| {
+        const t = testRegs(env);
+        const value: G.Value = @fromBackingInt(0);
+        const other: G.Value = @fromBackingInt(1);
+        const next: G.Block = @fromBackingInt(1);
+        const empty: G.Range = .{ .start = 0, .len = 0 };
+        const compare: M.Op = .{ .compare = .{ .cond = .equal, .imm = 7 } };
+        var insts = [_]M.Inst{
+            .{ .block = .entry, .op = .{ .imm = 7 }, .src = empty, .dst = .{ .value = value } },
+            .{ .block = .entry, .op = compare, .src = .{ .start = 0, .len = 1 }, .dst = null },
+            .{ .block = .entry, .op = .{ .imm = 8 }, .src = empty, .dst = .{ .value = other } },
+            .{ .block = .entry, .op = compare, .src = .{ .start = 1, .len = 1 }, .dst = null },
+            .{ .block = .entry, .op = .{ .jump = next }, .src = empty, .dst = null },
+            .{ .block = next, .op = .{ .ret = null }, .src = .{ .start = 2, .len = 1 }, .dst = null },
+        };
+        var operands: [3]M.Operand = @splat(.{ .value = value });
+        var blocks = [_]?u32{ 0, 5 };
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const m: M.Func = .{
+            .env = env,
+            .a = arena.allocator(),
+            .blocks = &blocks,
+            .params = &.{ empty, empty },
+            .types = .empty,
+            .slots = &.{},
+            .insts = .fromOwnedSlice(&insts),
+            .operands = .fromOwnedSlice(&operands),
+        };
+        const reload: Edit = .{ .reload = .{ .to = t.r0, .spill = 0 } };
+        const spill: Edit = .{ .spill = .{ .from = t.r0, .spill = 0 } };
+        var edits = [_]Edit{ spill, reload, reload, reload };
+        var points = [_]Point{
+            .{ .before = empty, .after = .{ .start = 0, .len = 1 }, .def = t.r0 },
+            .{ .before = .{ .start = 1, .len = 1 }, .after = empty, .def = null },
+            .{ .before = empty, .after = empty, .def = t.r0 },
+            .{ .before = .{ .start = 2, .len = 1 }, .after = empty, .def = null },
+            .{ .before = empty, .after = empty, .def = null },
+            .{ .before = .{ .start = 3, .len = 1 }, .after = empty, .def = null },
+        };
+        const p: Plan = .{ .points = &points, .edits = &edits, .uses = &.{ t.r0, t.r0, t.r0 }, .slots = &.{value}, .written = bit(t.r0), .homes = &.{} };
+        for ([_]bool{ false, true }) |call| {
+            if (call) {
+                insts[2] = .{ .block = .entry, .op = .{ .call = .{ .entry = @fromBackingInt(0) } }, .src = empty, .dst = null, .clobbers = env.call_clobbers };
+                points[2].def = null;
+                edits[1] = reload;
+            }
+            try check(&m, p);
+            forwardSpills(insts[0..5], p.points[0..5], edits[0..3], 0);
+            try check(&m, p);
+            try std.testing.expectEqual(spill, edits[0]);
+            try std.testing.expectEqual(Edit{ .move = .{ .to = t.r0, .from = t.r0 } }, edits[1]);
+            try std.testing.expectEqual(reload, edits[2]);
+            try std.testing.expectEqual(reload, edits[3]);
+        }
+        points[0].after = empty;
         try std.testing.expectError(error.UnwrittenSpill, check(&m, p));
     }
 }
