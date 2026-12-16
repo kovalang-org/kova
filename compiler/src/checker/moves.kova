@@ -37,16 +37,17 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::work
 
-/// What the deferred-body checker knows of a record type the file declares.
-pub enum Ownership implements std::Equality {
+/// What a value of a record the package declares is, as this slice takes
+/// it, from the type table.
+enum Ownership implements std::Equality {
     /// Held only for its drop, as a lock is: it gives a holder nothing but its
     /// `cleanup`, so a `hold` keeps it.
     HeldOnly,
-    /// It implements `std::Cleanup` itself, has no copy and gives a holder
+    /// It implements `std::Cleanup` itself, holds nothing and gives a holder
     /// more than its drop: a value of it moves, and a moved one has no copy.
     Owner,
-    /// Plain data, of numbers and `bool`s, that implements nothing: a value
-    /// of it is copied where it is taken, and never moves.
+    /// Plain data that implements nothing: a value of it is copied where it
+    /// is taken, and never moves.
     Plain,
 }
 
@@ -66,8 +67,6 @@ struct Move {
     at: u32,
     end: u32,
     into: Sink,
-    /// The name of the record the value is of.
-    record: diag::Spelling,
 }
 
 /// A local's value at the point being checked, over every path to it.
@@ -264,40 +263,105 @@ enum To implements std::Equality {
     Returned,
 }
 
-/// The record row of a type, if the file declares it.
-fn (input: BodyInput).record_of(t: checked::Type) ?HeldType {
-    for r in input.empty_held_types {
-        if r.type == t {
-            return r
-        }
+/// The declaration row of `t` when it is a record the package declares:
+/// a struct of its own, not generic.
+fn (input: BodyInput).record_row(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || i < input.types.frozen_len() {
+        return null
     }
-    return null
+    let r: TypeRow = input.types.row(i)
+    if (
+        !r.is_decl(i)
+        || r.generic != null
+        || r.variants != null
+        || r.func != null
+        || r.pointer
+        || r.array != null
+        || r.iface != null
+        || r.c_record != null
+        || r.alias != null
+    ) {
+        return null
+    }
+    return i
 }
 
-/// Whether `t` is a record of the file whose value moves.
+/// What a value of `t`, a record the package declares, is in this slice;
+/// null for any other type, and for a record outside the slice: one that
+/// moves for another reason than its own `cleanup` (a field that moves),
+/// or that implements an interface beside it.
+fn (input: BodyInput).ownership(t: checked::Type) ?Ownership {
+    let i: ?u32 = input.record_row(t)
+    if i == null {
+        return null
+    }
+    let r: TypeRow = input.types.row(i)
+    // `std::AnyThread`, which every type has from its fields, has no functions.
+    let named: u8 = r.std_ifaces & ~ANY_THREAD
+    if !input.types.moves(t) {
+        if r.implemented.len() != 0 || named != 0 {
+            return null
+        }
+        return Ownership.Plain
+    }
+    if input.held_only(i) {
+        return Ownership.HeldOnly
+    }
+    // The errors' words about a moved value are those of a record that
+    // implements `std::Cleanup` and nothing else, with no field.
+    if !r.drops || r.fields.len() != 0 || named != 0 {
+        return null
+    }
+    return Ownership.Owner
+}
+
+/// The bit of `std::AnyThread` among a row's interfaces of `std`.
+const ANY_THREAD: u8 = 16
+
+/// Whether the record of declaration row `i` is held only for its drop: it
+/// implements `std::Cleanup`, and gives a holder nothing else, no field it
+/// or its module reads, no interface whose functions read it, and no
+/// function declared on its value. Such a value is never read, only held
+/// by a block. A record the package declares is no type parameter, enum or
+/// `std`'s mutex, and its own module reads its fields.
+fn (input: BodyInput).held_only(i: u32) bool {
+    let r: TypeRow = input.types.row(i)
+    if !r.drops || r.fields.len() != 0 {
+        return false
+    }
+    if (r.std_ifaces & ~ANY_THREAD) != 0 {
+        return false
+    }
+    return input.value_fns.get(r.decl(i)) == null
+}
+
+/// Whether `t` is a record of the package whose value moves.
 fn (input: BodyInput).owner_type(t: checked::Type) bool {
-    let r: ?HeldType = input.record_of(t)
-    return r != null && r.ownership == Ownership.Owner
+    let o: ?Ownership = input.ownership(t)
+    return o != null && o == Ownership.Owner
 }
 
-/// Whether `t` is a record of the file of plain data.
+/// Whether `t` is a record of the package of plain data.
 fn (input: BodyInput).plain_type(t: checked::Type) bool {
-    let r: ?HeldType = input.record_of(t)
-    return r != null && r.ownership == Ownership.Plain
+    let o: ?Ownership = input.ownership(t)
+    return o != null && o == Ownership.Plain
 }
 
 /// Whether a local of `t` is in the slice: a number, a `bool`, or a record
-/// of the file that moves or is plain data.
+/// of the package that moves or is plain data.
 fn (input: BodyInput).local_type(t: checked::Type) bool {
-    let r: ?HeldType = input.record_of(t)
-    return scalar(t) || (r != null && r.ownership != Ownership.HeldOnly)
+    let o: ?Ownership = input.ownership(t)
+    return scalar(t) || (o != null && o != Ownership.HeldOnly)
 }
 
-/// The record of the file written `text`, as a local's type.
-fn (input: BodyInput).record_named(source: diag::Source, text: String) ?checked::Type {
-    for r in input.empty_held_types {
-        if source.spelling(r.name) == text {
-            return r.type
+/// The record of the package written `text`, as a local's type: its
+/// module's own, named bare.
+fn (input: BodyInput).record_named(text: String) ?checked::Type {
+    for i in input.types.frozen_len()..<input.types.published_len() {
+        let t: checked::Type = checked::Type.of_named(i)
+        if input.record_row(t) != null && input.types.row(i).name == text {
+            return t
         }
     }
     return null
@@ -308,11 +372,11 @@ fn (input: BodyInput).moves_type(t: checked::Type) bool!BodyError {
     if t == checked::ERR || scalar(t) {
         return false
     }
-    let r: ?HeldType = input.record_of(t)
-    if r == null || r.ownership == Ownership.HeldOnly {
+    let o: ?Ownership = input.ownership(t)
+    if o == null || o == Ownership.HeldOnly {
         return BodyError.OutsideSlice
     }
-    return r.ownership == Ownership.Owner
+    return o == Ownership.Owner
 }
 
 /// The words for where a moved value went.
@@ -379,11 +443,7 @@ fn (w: mut BodyWorkspace)->move_out(
         ast::ExprKind.Name => {
             match value.kind {
                 checked::ExprKind.Local => {
-                    let r: ?HeldType = input.record_of(value.type)
-                    if r == null {
-                        panic("a moving value of no record")
-                    }
-                    try w->take(mut out, arena, inner, t.into, r.name, v)
+                    try w->take(mut out, arena, inner, t.into, v)
                     taken = true
                 }
                 _ => {}
@@ -477,7 +537,6 @@ fn (w: mut BodyWorkspace)->take(
     arena: ast::Arena,
     name: ast::ExprRef,
     into: Sink,
-    record: diag::Spelling,
     v: checked::ExprId,
 ) !BodyError {
     var row: checked::Expr = out.expr(v)
@@ -502,13 +561,14 @@ fn (w: mut BodyWorkspace)->take(
         return
     }
     let x: ast::Expr = arena.expr(name)
-    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, record: record }
+    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into }
 }
 
 /// A read, at `at`, of local `decl`: a value moved on a path here can't be
 /// used.
 fn (w: mut BodyWorkspace)->use_local(
     source: diag::Source,
+    input: BodyInput,
     decl: usize,
     at: u32,
     diagnostics: mut diag::DiagnosticList,
@@ -519,7 +579,7 @@ fn (w: mut BodyWorkspace)->use_local(
     w.moves->declared(w.decls.len())
     let moved: ?Move = w.moves.flows[decl].moved
     if moved != null {
-        w->report_moved(source, decl, at, moved, mut diagnostics)
+        w->report_moved(source, input, decl, at, moved, mut diagnostics)
     }
 }
 
@@ -527,6 +587,7 @@ fn (w: mut BodyWorkspace)->use_local(
 /// value. Each move is reported once.
 fn (w: mut BodyWorkspace)->report_moved(
     source: diag::Source,
+    input: BodyInput,
     decl: usize,
     at: u32,
     m: Move,
@@ -540,7 +601,8 @@ fn (w: mut BodyWorkspace)->report_moved(
     }
     w.moves.reported->push(key)
     let l: LocalDecl = w.decls[decl]
-    let record: String = source.spelling(m.record)
+    // The moved value is of the local's type, a record of the package.
+    let record: String = input.types.type_name(l.type)
     let x: String = local_name(source, l)
     used_after_take(source, m, record, mut diagnostics)
     let line: u32 = source.line_col(m.at).line

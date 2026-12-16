@@ -24,13 +24,8 @@ pub enum BodyError implements std::Error {
     WrongDeclaration,
 }
 
-pub struct HeldType {
-    pub name: diag::Spelling,
-    pub type: checked::Type,
-    /// Whether a value of it moves, or is only held.
-    pub ownership: Ownership = Ownership.HeldOnly,
-}
-
+/// What a body reads: its function's own inputs, and the package's
+/// declarations, the same for every body of a check.
 pub struct BodyInput {
     /// The declaration's half-open source span.
     pub span: checked::Span,
@@ -43,8 +38,14 @@ pub struct BodyInput {
     pub result: ?checked::Type,
     /// The parameter its result is a view into, by index, as `in` names it.
     pub view: ?u32 = null,
-    /// The file's records, by name.
-    pub empty_held_types: List<HeldType> = List<HeldType>.new(),
+    /// The type table: the installed prefix's rows, then the package's, as
+    /// declaration collection left them. A body check reads it and makes no
+    /// row: a type it would make takes the body outside the slice.
+    pub types: TypeStore,
+    /// The first function declared on a value of each type, other than its
+    /// `cleanup`, by the type's declaration row: the function's name after
+    /// the dot.
+    pub value_fns: Map<u32, String> = Map<u32, String>.new(),
     /// The file's functions by name, with the line each is declared on: a
     /// local can't take one's name.
     pub functions: Map<String, u32> = Map<String, u32>.new(),
@@ -845,7 +846,7 @@ fn (w: mut BodyWorkspace)->statement(
                 let spelled: String = written.text(source)
                 var ty: ?checked::Type = checked::Type.from_name(spelled)
                 if ty == null {
-                    ty = input.record_named(source, spelled)
+                    ty = input.record_named(spelled)
                 }
                 if ty == null || !input.local_type(ty) {
                     w.refused = "a local of a type other than an integer, a `bool` or a record of plain data"
@@ -1095,6 +1096,11 @@ fn (w: mut BodyWorkspace)->resume(
                     w.refused = "a `hold` of a value other than a struct literal"
                     return BodyError.OutsideSlice
                 }
+            }
+            let held: ?Ownership = input.ownership(init.type)
+            if held == null || held != Ownership.HeldOnly {
+                w.refused = "a `hold` of a value not held only for its drop"
+                return BodyError.OutsideSlice
             }
             // The held value is the first local of the hold's own block.
             w->open_scope(frame.body, Completion.Hold{ span: frame.span })
@@ -1732,7 +1738,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             if l.type == checked::ERR {
                 fix = "remove it, or name it `_` if the signature is fixed from outside"
             } else {
-                fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${input.type_text(source, l.type)}`"
+                fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${input.type_text(l.type)}`"
             }
             w->warn(
                 source,
@@ -1868,11 +1874,11 @@ fn scalar_type_name(ty: checked::Type) String!BodyError {
     return number_name(ty)
 }
 
-/// The name of `ty`, a scalar or a record of the file, as the source writes it.
-fn (input: BodyInput).type_text(source: diag::Source, ty: checked::Type) String {
-    let r: ?HeldType = input.record_of(ty)
-    if r != null {
-        return source.spelling(r.name).clone()
+/// The name of `ty`, a scalar or a record of the package, as the source
+/// writes it.
+fn (input: BodyInput).type_text(ty: checked::Type) String {
+    if input.record_row(ty) != null {
+        return input.types.type_name(ty)
     }
     return number_name(ty)
 }

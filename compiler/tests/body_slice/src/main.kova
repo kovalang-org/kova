@@ -14,6 +14,8 @@ import kova_selfhost::core
 import kova_selfhost::diag
 import kova_selfhost::parser
 import kova_selfhost::seam
+import kova_selfhost::std_assets
+import kova_selfhost::store
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
@@ -21,28 +23,40 @@ fn main(args: []String, io: std::Io) !std::IoError {
     }
 }
 
-/// `body_slice walk DIR...` checks, seals and lowers every function of each
-/// recorded package check in `DIR`, in declaration order: `front-N.ksf` and
-/// `front-N.ksd` for each check the command ran, and `core-0.ksc` and
-/// `graphs.tsv` when the first was accepted. A refused build's first check
+/// `body_slice walk IMAGE STD DIR...` checks, seals and lowers every
+/// function of each recorded package check in `DIR`, in declaration order:
+/// `front-N.ksf` and `front-N.ksd` for each check the command ran, and
+/// `core-0.ksc` and `graphs.tsv` when the first was accepted. `IMAGE` is the
+/// recording install's `std-prefix.image`, written from the `std` sources in
+/// `STD`, whose types precede the package's. A refused build's first check
 /// stops at the first body with an error; its second checks every body.
-/// `body_slice receipt DIR...` does the same, then compares each check's
-/// diagnostics with its `front-N.tsv`, each checked function row with
-/// `core-0.ksc` and each verified graph with `graphs.rows`, and fails if any
-/// comparison differs or a row is unmatched.
+/// `body_slice receipt IMAGE STD DIR...` does the same, then compares each
+/// check's diagnostics with its `front-N.tsv`, each checked function row
+/// with `core-0.ksc` and each verified graph with `graphs.rows`, and fails if
+/// any comparison differs or a row is unmatched.
 fn replay(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
-        panic("usage: body_slice walk|receipt FIXTURE_DIR...")
+    if args.len() < 5 || (args[1] != "walk" && args[1] != "receipt") {
+        panic("usage: body_slice walk|receipt STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
     }
     let receipt: bool = args[1] == "receipt"
+    let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
     var bodies = checked::Bodies.new()
     var workspace = checker::BodyWorkspace.new()
     var lower = core::BodyLowering.new()
     var failures: u32 = 0
-    for dir in args[2..] {
+    for dir in args[4..] {
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
-            failures += try one(mut bodies, mut workspace, mut lower, dir, check, receipt, io)
+            failures += try one(
+                mut bodies,
+                mut workspace,
+                mut lower,
+                image,
+                dir,
+                check,
+                receipt,
+                io,
+            )
             check += 1
         }
         if check == 0 {
@@ -52,6 +66,89 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     if failures != 0 {
         panic("receipt differs: ${failures} differing or unmatched")
     }
+}
+
+/// The installed std prefix the recording was made with.
+struct Installed {
+    bytes: String,
+    /// `std`'s files, each relative to `std`'s directory.
+    std_paths: List<String>,
+}
+
+fn std_paths(std_dir: String, io: std::Io) List<String>!std::IoError {
+    var walk = try fs::Walk.open(std_dir, io)
+    var out = List<String>.new()
+    for {
+        let next: ?fs::WalkEntry = try walk->next(io)
+        if next == null {
+            break
+        }
+        let e: fs::WalkEntry = own next
+        out->push(e.path.trim_prefix("${std_dir}/").clone())
+    }
+    return out
+}
+
+/// The prefix, under the stamp it carries: the stamps hash the existing
+/// compiler's identity, which the port doesn't compute.
+fn (image: Installed).open_prefix() checker::Prefix {
+    let stamp: ?store::Key = std_assets::recorded_stamp(image.bytes)
+    if stamp == null {
+        panic("invalid std prefix image: no stamp")
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(
+        image.bytes.clone(),
+        stamp,
+        image.std_paths,
+    )
+    if opened.error != null {
+        panic("invalid std prefix image")
+    }
+    return opened
+}
+
+/// The type table as declaration collection left it: the installed
+/// prefix's rows, then the package's rows recorded in the declarations
+/// fixture `ksd`, made by the store's own interning where declaration
+/// collection interned them, then given their recorded columns.
+fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
+    var store = checker::TypeStore.new(image.open_prefix())
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(own ksd, "KSD\x03")
+    if opened.error != null {
+        panic("invalid declarations fixture")
+    }
+    let f: seam::Fixture = own opened
+    let key: u64 = checker::row_kind("checker.types.TypeInfo")
+    let count: usize!seam::WireError = f.rows(2)
+    if count.error != null {
+        panic("invalid declarations fixture")
+    }
+    let first: u32 = store.frozen_len()
+    var recorded = List<checker::TypeRow>.new()
+    for k in 0..<count {
+        let row: []u8!seam::WireError = f.row(2, key, k)
+        if row.error != null {
+            panic("invalid declarations fixture row ${k}")
+        }
+        let decoded: checker::TypeRow!checker::RowError = checker::decode_type_row(
+            row,
+            checker::RefForm.Fixture,
+        )
+        if decoded.error != null {
+            panic("invalid declarations fixture row ${k}")
+        }
+        let r: checker::TypeRow = own decoded
+        let i: u32 = first + u32(k)
+        if store.len() <= i && store->replay(r, i) != i {
+            panic("the store makes row ${i}, `${r.name}`, elsewhere")
+        }
+        recorded->push(own r)
+    }
+    for k, r in recorded {
+        store->edit(first + u32(k), r.clone())
+    }
+    store.ready = true
+    return store
 }
 
 fn load(path: String, io: std::Io) String!std::IoError {
@@ -102,6 +199,7 @@ fn one(
     bodies: mut checked::Bodies,
     workspace: mut checker::BodyWorkspace,
     lower: mut core::BodyLowering,
+    installed: Installed,
     dir: String,
     check: u32,
     receipt: bool,
@@ -114,9 +212,9 @@ fn one(
     }
     var front: seam::Front = own read_front
     let decls_path: String = "${dir}/front-${check}.ksd"
-    let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(
-        try load(decls_path, io),
-    )
+    let decls_bytes: String = try load(decls_path, io)
+    let table: checker::TypeStore = installed.type_store(decls_bytes.clone())
+    let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own decls_bytes)
     if read_decls.error != null {
         panic("invalid seam fixture ${decls_path}")
     }
@@ -156,6 +254,9 @@ fn one(
         if image.error != null || options.error != null {
             panic("invalid seam fixture ${core_path}")
         }
+        if image.prefix_types != table.frozen_len() {
+            panic("the checked image's prefix types are not the installed prefix's")
+        }
         plan_inputs = Recorded{ image: image, options: options }
     } else {
         plan_inputs = null
@@ -171,7 +272,15 @@ fn one(
             }
         }
     }
-    var held = List<checker::HeldType>.new()
+    // The first function declared on each type's value, other than its
+    // `cleanup`, in the order declaration collection recorded them.
+    var value_fns = Map<u32, String>.new()
+    for sig in decls.signatures {
+        let owner: ?u32 = sig.owner
+        if owner != null && sig.on_value && !sig.drops && value_fns.get(owner) == null {
+            value_fns->put(owner, sig.short.clone())
+        }
+    }
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
     var operators = List<checker::DeclaredOperator>.new()
@@ -227,29 +336,24 @@ fn one(
                     }
                 }
             }
-            ast::Decl.Struct => {
-                let spelled: String = src.spelling(d.value.name.spelling)
-                for k, type_name in decls.types {
-                    if type_name == spelled {
-                        let prefix: u32
-                        if plan_inputs != null {
-                            prefix = plan_inputs.image.prefix_types
-                        } else {
-                            prefix = refused_prefix(file, src, decls)
-                        }
-                        let ty = checked::Type.of_named(prefix + u32(k))
-                        held->push(
-                            checker::HeldType{
-                                name: d.value.name.spelling,
-                                type: ty,
-                                ownership: ownership(file, src, d.value),
-                            },
-                        )
-                    }
-                }
-            }
             _ => {}
         }
+    }
+    // What every body of the file reads; each function's own inputs are set
+    // before its check.
+    var input = checker::BodyInput{
+        span: checked::Span{ start: 0, end: 0 },
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "",
+        params: List<checked::Type>.new(),
+        result: null,
+        types: own table,
+        value_fns: own value_fns,
+        functions: own functions,
+        callees: own callees,
+        ptr_bound: own ptr_bound,
+        operators: own operators,
+        ..
     }
     // The file's constants are worked out first, in declaration order. The
     // first check of a refused build stops at their errors, before any body.
@@ -257,7 +361,7 @@ fn one(
         mut bodies,
         src,
         file,
-        functions,
+        input,
         mut diagnostics,
     )
     let constants_erred: bool = diagnostics.items.len() != 0
@@ -328,19 +432,12 @@ fn one(
                 slot = plan_inputs.image.prefix_functions + u32(found)
             }
         }
-        let input = checker::BodyInput{
-            span: span,
-            fact_key: checked::FactKey{ ordinal: slot, .. },
-            name: name.clone(),
-            params: params.clone(),
-            result: sig.result,
-            view: sig.view,
-            empty_held_types: held.clone(),
-            functions: functions.clone(),
-            callees: callees.clone(),
-            ptr_bound: ptr_bound.clone(),
-            operators: operators.clone(),
-        }
+        input.span = span
+        input.fact_key = checked::FactKey{ ordinal: slot, .. }
+        input.name = name.clone()
+        input.params = params.clone()
+        input.result = sig.result
+        input.view = sig.view
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut bodies,
             mut src,
@@ -458,13 +555,13 @@ fn one(
         panic("an accepted check has a checked image")
     }
     if receipt {
-        failures += try checked_receipt(bodies, checked_fns, held, core_rows, src, dir, io)
+        failures += try checked_receipt(bodies, checked_fns, input.types, core_rows, src, dir, io)
     }
     failures += try graphs(
         bodies,
         mut lower,
         checked_fns,
-        held,
+        input.types,
         src,
         plan_inputs.options,
         dir,
@@ -483,107 +580,6 @@ fn join(parts: []String) String {
         out->append(p)
     }
     return out
-}
-
-/// A refused check has no image to give the installed prefix's type count:
-/// the recorded signature of a function that takes a record, on its value or
-/// as a parameter written with the record's name, gives the record's type,
-/// and so the count before the file's types. Zero when none does, where the
-/// type words reach no output.
-fn refused_prefix(file: ast::File, src: diag::Source, decls: seam::Declarations) u32 {
-    for d in file.decls {
-        match d {
-            ast::Decl.Func => {
-                let sig: ?seam::SignatureRow = signature(decls, d.value.name.start)
-                if sig == null || sig.params.len() == 0 {
-                    continue
-                }
-                let owner: ?ast::Name = d.value.owner
-                if owner != null && d.value.on_value {
-                    let found: ?u32 = prefix_of(
-                        decls,
-                        src.spelling(owner.spelling),
-                        sig.params[0].type,
-                    )
-                    if found != null {
-                        return found
-                    }
-                    continue
-                }
-                if sig.params.len() != d.value.params.len() {
-                    continue
-                }
-                for k, param in d.value.params {
-                    let found: ?u32 = prefix_of(
-                        decls,
-                        param.type_name.text(src),
-                        sig.params[k].type,
-                    )
-                    if found != null {
-                        return found
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    return 0
-}
-
-/// The prefix type count `t`, the type of the local type written `name`,
-/// gives; null when `name` is no local type's.
-fn prefix_of(decls: seam::Declarations, name: String, t: checked::Type) ?u32 {
-    let index: ?u32 = t.base().named_index()
-    for k, type_name in decls.types {
-        if index != null && type_name == name && index >= u32(k) {
-            return index - u32(k)
-        }
-    }
-    return null
-}
-
-/// What a value of the record `s` is, as declaration collection would say:
-/// a record of integer and `bool` fields, none `indirect` or with a default,
-/// that implements nothing is plain data (an `indirect` field holds its value
-/// on the heap, so the record moves); a record with no fields that implements `std::Cleanup` alone is held only
-/// for its drop, unless a function the file declares on its value, other
-/// than its `cleanup`, reads it; then it moves and has no copy. Any other record is left as held only,
-/// which the checker takes no further than a `hold`.
-fn ownership(file: ast::File, src: diag::Source, s: ast::Struct) checker::Ownership {
-    if s.implements_.len() == 0 && s.params.len() == 0 {
-        var plain: bool = true
-        for f in s.fields {
-            let t: ?checked::Type = checked::Type.from_name(f.type_name.text(src))
-            let scalar: bool = t != null && (t.is_int() || t == checked::BOOL)
-            if !scalar || f.indirect_ || f.default != null {
-                plain = false
-            }
-        }
-        if plain {
-            return checker::Ownership.Plain
-        }
-    }
-    if s.fields.len() != 0 || s.implements_.len() != 1 || s.implements_[0].text != "std::Cleanup" {
-        return checker::Ownership.HeldOnly
-    }
-    let name: String = src.spelling(s.name.spelling)
-    for d in file.decls {
-        match d {
-            ast::Decl.Func => {
-                let owner: ?ast::Name = d.value.owner
-                if (
-                    owner != null
-                    && d.value.on_value
-                    && src.spelling(d.value.name.spelling) != "cleanup"
-                    && src.spelling(owner.spelling) == name
-                ) {
-                    return checker::Ownership.Owner
-                }
-            }
-            _ => {}
-        }
-    }
-    return checker::Ownership.HeldOnly
 }
 
 fn skip_reasons(fns: []Checked) String {
@@ -630,7 +626,7 @@ fn graphs(
     bodies: checked::Bodies,
     lower: mut core::BodyLowering,
     fns: []Checked,
-    held: []checker::HeldType,
+    types: checker::TypeStore,
     src: diag::Source,
     options: seam::OptionsRow,
     dir: String,
@@ -640,9 +636,14 @@ fn graphs(
     let graph_index: String = try load("${dir}/graphs.tsv", io)
     let rows: String = try load("${dir}/graphs.rows", io)
     let runner: ?u32 = binding(graph_index, "(\"core cleanup\",\"run\")")
+    // The package's records with no field whose drop runs a `cleanup`.
     var owners = List<core::EmptyOwnerLayout>.new()
-    for h in held {
-        let held_name: String = src.spelling(h.name)
+    for i in types.frozen_len()..<types.published_len() {
+        let r: checker::TypeRow = types.row(i)
+        if !r.drops || r.fields.len() != 0 || !r.is_decl(i) {
+            continue
+        }
+        let held_name: String = r.name
         let type_id: String = "NA0:${held_name.len()}:${held_name}0:"
         let step: ?u32 = binding(
             graph_index,
@@ -651,7 +652,7 @@ fn graphs(
         if runner != null && step != null {
             owners->push(
                 core::EmptyOwnerLayout{
-                    type: h.type,
+                    type: checked::Type.of_named(i),
                     align_bytes: 1,
                     drop_runner: runner,
                     drop_step: step,
@@ -886,7 +887,7 @@ fn declared(fns: []Checked, start: u32, end: u32) bool {
 fn checked_receipt(
     bodies: checked::Bodies,
     fns: []Checked,
-    held: []checker::HeldType,
+    types: checker::TypeStore,
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
@@ -939,10 +940,9 @@ fn checked_receipt(
         var operands = List<String>.new()
         if fn_.operator != null {
             for t in fn_.params {
-                for h in held {
-                    if h.type == t {
-                        operands->push(src.spelling(h.name).clone())
-                    }
+                let i: ?u32 = t.named_index()
+                if i != null && i >= types.frozen_len() {
+                    operands->push(types.type_name(t))
                 }
             }
         }
