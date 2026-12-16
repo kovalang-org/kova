@@ -181,7 +181,7 @@ static void stop_batch(void) {
     }
     assert(kova_stop_until(&grace) == UINT64_MAX);
     kova_stop_cancel(&requested, KOVA_CANCELLED, NULL);
-    assert(rings(g.io_worker->wake.fd) == 1);
+    assert(rings(g.io_worker->wake.fd) == 0); // These epoll waiters all belong to this worker.
     for (size_t i = 0; i < sizeof native / sizeof *native; i++) {
         assert(rings(native[i].fd[0]) == (i != 1 && i != 4));
         kova_wait_end(&native[i]);
@@ -206,8 +206,11 @@ int __real_epoll_wait(int, struct epoll_event *, int, int);
 int __wrap_epoll_wait(int fd, struct epoll_event *events, int count, int ms) {
     if (stop_before_poll != NULL && ms != 0) {
         // The dispatcher didn't know the cutoff when it decided to sleep.
+        // Request it off-worker, as a stop arriving during a kernel wait would.
+        pthread_t requester;
         assert(ms == -1);
-        kova_stop_cancel(stop_before_poll, KOVA_CANCELLED, NULL);
+        assert(pthread_create(&requester, NULL, request_stop, stop_before_poll) == 0);
+        assert(pthread_join(requester, NULL) == 0);
         stop_before_poll = NULL;
     }
     return __real_epoll_wait(fd, events, count, ms);
@@ -322,6 +325,28 @@ static void *native_receive(void *arg) {
     receive_value(arg);
     kova_waiter_close();
     return NULL;
+}
+
+static void receive_local(void *arg) {
+    receive_value(arg);
+    // Check before returning to the dispatcher, which could drain an eventfd.
+    assert(rings(kova_io_owner->wake.fd) == 0);
+}
+
+static void local_handoff(void) {
+    struct channel c = {.state = kova_os_chan_new(0, site)};
+    struct channel_call sent = {.ch = &c, .value = 42}, got = {.ch = &c};
+    struct kova_group g;
+    root_open(&g);
+    spawn(&g, send_value, &sent);
+    kova_io_after_accept(site);
+    assert(sent.outcome == 0 && c.slot == 42 && c.state->receipt != NULL && *c.state->receipt != NULL);
+    spawn(&g, receive_local, &got);
+    kova_group_end(&g);
+    assert(sent.outcome == 1 && got.outcome == 42);
+    assert(!kova_os_chan_drop(c.state, true, site));
+    assert(kova_os_chan_drop(c.state, false, site));
+    kova_os_chan_free(c.state, site);
 }
 
 static void handoff(void) {
@@ -733,6 +758,7 @@ int main(void) {
     stop_batch();
     late_grace();
     ready_work();
+    local_handoff();
     handoff();
     close_rendezvous();
     mixed_channel();

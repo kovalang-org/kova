@@ -138,6 +138,10 @@ KOVA_STATE _Thread_local struct kova_io_worker *kova_io_owner;
 static const size_t kova_io_remote_staging = 16;
 static void kova_io_boot(struct kova_group *g, const char *at);
 
+static inline bool kova_wake_is_local(const struct kova_wait_wake *wake) {
+    return kova_io_owner != NULL && wake == &kova_io_owner->wake;
+}
+
 KOVA_FN void kova_io_open(struct kova_group *g, bool real_io, const char *at) {
     if (!real_io) {
         // Simulated turns still use native waits and keep a reference to
@@ -832,8 +836,10 @@ static bool kova_io_step(struct kova_io_worker *w, bool block) {
     if ((!block || woke) && w->parked == NULL) return true;
     if (w->event_next == w->event_count) {
         const uint64_t until = w->timers.len != 0 ? w->timers.items[0]->rank : UINT64_MAX;
-        // A publisher after this check leaves the eventfd readable. A
-        // remote worker with no local waits still sleeps for submissions or quit.
+        // A blocking poll follows an empty inbox drain that resumed no task.
+        // Only another thread can publish between that drain and the poll's
+        // return, and the first to do so rings the eventfd. Stop.on's signal
+        // handler only writes to the signal reader's pipe.
         kova_word_lock_take(&w->pool->lock);
         const bool quit = w->pool->quit;
         const bool idle = w->first == NULL;

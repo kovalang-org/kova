@@ -9,6 +9,8 @@ struct kova_wait_wake {
     struct kova_word_lock lock;
     struct kova_waiter *pending;
 };
+
+static inline bool kova_wake_is_local(const struct kova_wait_wake *wake);
 #endif
 
 struct kova_stop_wait {
@@ -111,7 +113,8 @@ static void kova_wake(struct kova_waiter *w, bool source) {
                 w->pending_next = owner->pending;
                 w->pending_link = &owner->pending;
                 if (owner->pending != NULL) owner->pending->pending_link = &w->pending_next;
-                else kova_sys_wakeup_post(owner->fd);
+                // A local publisher is already on the worker that drains this inbox.
+                else if (!kova_wake_is_local(owner)) kova_sys_wakeup_post(owner->fd);
                 owner->pending = w;
             }
         }
