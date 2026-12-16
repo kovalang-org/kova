@@ -368,7 +368,7 @@ sources = ["vendor/stb_image.c"]   # or compile these with the system C compiler
 - **A handle given up twice is C's double free**, found by a sanitizer, not by the library.
 - **C can pass one address twice** (two `mut`, or `mut` and a borrow of the same value), which the body's rules assume can't happen; the entry doesn't check for the overlap.
 - **A library build always writes both a static and a shared library.**
-- **A library build needs `ar`**, binutils' or LLVM's, beside the C compiler. Kova itself makes everything but the exports local in the library's object, so no other tool is needed.
+- **A library build needs an archiver** beside the C compiler: GNU or LLVM `ar` (or `llvm-ar`) on Linux, or `/usr/bin/libtool` from Apple's developer tools on macOS. The archiver writes fixed timestamps, user and group IDs, and permissions in the static archive's headers.
 - **A package's C is compiled with no warning shown**, as its author's; the C compiler's errors are shown whole.
 - **A field is written through a raw pointer by reading the struct, changing it and writing it back**, which is wrong for a record shorter than its struct, or by a `static inline`. Reading one, `ptr::read(p).field`, reads that field alone ([Memory](memory.md)).
 - **A C struct whose fields a library declares is a value on that library's target only**: glibc's `FILE` has its fields, so `c::FILE` is a value there, where a library that declares it without them keeps it behind a pointer.

@@ -25,7 +25,7 @@ def main(scratch):
 
     def archive(name, *members):
         path = name + '.a'
-        sp.run(['zig', 'ar', 'rcs', path, *members], check=True)
+        sp.run(['zig', 'ar', 'rcsD', path, *members], check=True)
         return path
 
     def fn(name, body):

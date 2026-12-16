@@ -1,6 +1,46 @@
 //! Tool lookup and identity for C builds and their caches.
 const std = @import("std");
 const Io = std.Io;
+const host = @import("host/target.zig");
+
+/// The command before the archive path and its ordered object paths, or null if
+/// neither Linux archiver is on PATH. The absolute path selects Apple's tool,
+/// not GNU libtool, which does a different job.
+pub fn archiveCommand(io: Io, env: *const std.process.Environ.Map) ?[]const []const u8 {
+    if (host.target.os == .macos) return &.{ "/usr/bin/libtool", "-static", "-D", "-o" };
+    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
+    if (findProgram(io, env, "ar", &buf) != null) return &.{ "ar", "rcsD" };
+    if (findProgram(io, env, "llvm-ar", &buf) != null) return &.{ "llvm-ar", "rcsD" };
+    return null;
+}
+
+/// Set the mode of a generated object before archiving it. Apple's libtool
+/// copies this mode even with `-D`; GNU and LLVM ar normalize it themselves.
+pub fn prepareArchiveMember(io: Io, path: []const u8) !void {
+    if (host.target.os == .macos) try Io.Dir.cwd().setFilePermissions(io, path, .fromMode(0o644), .{});
+}
+
+test archiveCommand {
+    const io = std.testing.io;
+    var env: std.process.Environ.Map = .init(std.testing.allocator);
+    defer env.deinit();
+    if (host.target.os == .macos) {
+        try std.testing.expectEqualStrings("/usr/bin/libtool", archiveCommand(io, &env).?[0]);
+        return;
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(path);
+    try env.put("PATH", path);
+    try std.testing.expectEqual(null, archiveCommand(io, &env));
+    for ([_][]const u8{ "llvm-ar", "ar" }) |name| {
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "", .flags = .{ .permissions = .executable_file } });
+        const argv = archiveCommand(io, &env).?;
+        try std.testing.expectEqualStrings(name, argv[0]);
+        try std.testing.expectEqualStrings("rcsD", argv[1]);
+    }
+}
 
 /// The environment variables, of GCC's and Clang's documented ones, that change which
 /// headers the C compiler reads or its flags. Neither compiler's build records them: one

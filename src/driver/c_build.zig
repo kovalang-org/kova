@@ -701,61 +701,12 @@ fn checkSides(arena: Allocator, io: Io, out: *Io.Writer, module: C.Module, argv:
     return null;
 }
 
-/// A tool of a library's build: binutils' name, then LLVM's, which a machine with Clang alone has.
-pub const Tool = enum {
-    ar,
-
-    fn names(t: Tool) [2][]const u8 {
-        return switch (t) {
-            .ar => .{ "ar", "llvm-ar" },
-        };
-    }
-
-    /// The program that runs `t`, the first of its names on the `PATH`; null when neither is.
-    fn find(t: Tool, io: Io, env: *const std.process.Environ.Map, buf: []u8) ?[]const u8 {
-        for (t.names()) |n| if (c_tools.findProgram(io, env, n, buf) != null) return n;
-        return null;
-    }
-
-    /// `find`, or null when neither is on the `PATH`, which is reported on `out`.
-    pub fn need(t: Tool, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer) !?[]const u8 {
-        var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-        if (t.find(io, env, &buf)) |n| return n;
-        const n = t.names();
-        try out.print("error: there is neither `{s}` nor `{s}`, which build a C library: install binutils, which has `{s}`, or LLVM, which has `{s}`\n", .{ n[0], n[1], n[0], n[1] });
-        return null;
-    }
-};
-
 /// Runs `argv`, a step of a library's build; false when it fails, which is reported on `out`.
 pub fn tool(arena: Allocator, io: Io, out: *Io.Writer, argv: []const []const u8) !bool {
     const r = try temp.run(arena, io, .{ .argv = argv });
     if (r.term.success()) return true;
     try out.print("error: `{s}` failed on the library's object; " ++ bug_report.report ++ "\n{s}{s}", .{ argv[0], r.stdout, r.stderr });
     return false;
-}
-
-test Tool {
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "llvm");
-    try tmp.dir.createDirPath(io, "both");
-    for ([_][]const u8{ "llvm/llvm-ar", "both/ar", "both/llvm-ar" }) |p| try tmp.dir.writeFile(io, .{ .sub_path = p, .data = "", .flags = .{ .permissions = .executable_file } });
-    const root = try tmp.dir.realPathFileAlloc(io, ".", std.testing.allocator);
-    defer std.testing.allocator.free(root);
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    var buf: [Io.Dir.max_path_bytes]u8 = undefined;
-    // Clang's machine: LLVM's.
-    try env.put("PATH", try std.fmt.bufPrint(&buf, "{s}/llvm", .{root}));
-    try std.testing.expectEqualStrings("llvm-ar", Tool.ar.find(io, &env, &buf).?);
-    // Both: binutils'.
-    try env.put("PATH", try std.fmt.bufPrint(&buf, "{s}/both", .{root}));
-    try std.testing.expectEqualStrings("ar", Tool.ar.find(io, &env, &buf).?);
-    // Neither.
-    try env.put("PATH", root);
-    try std.testing.expectEqual(null, Tool.ar.find(io, &env, &buf));
 }
 
 test {

@@ -5,6 +5,7 @@ const Io = std.Io;
 const Allocator = std.mem.Allocator;
 const temp = @import("../host/temp.zig");
 const host = @import("../host/target.zig");
+const c_tools = @import("../c_tools.zig");
 const Target = @import("../target.zig").Target;
 const GateClass = @import("report.zig").GateClass;
 
@@ -455,6 +456,7 @@ fn caseLibs(arena: Allocator, io: Io, env: *const std.process.Environ.Map, case_
     const into = try std.fmt.allocPrint(arena, "{s}/libs/{s}", .{ tmp, name });
     try Io.Dir.cwd().createDirPath(io, into);
     const from = try libs.realPathFileAlloc(io, ".", arena);
+    const archiver = c_tools.archiveCommand(io, env) orelse return .{ .failed = "GNU `ar` or LLVM `llvm-ar` is needed to archive `libs/`" };
     var cc: std.ArrayList([]const u8) = .empty;
     var words = std.mem.tokenizeScalar(u8, cCompiler(env), ' ');
     while (words.next()) |w| try cc.append(arena, w);
@@ -466,7 +468,9 @@ fn caseLibs(arena: Allocator, io: Io, env: *const std.process.Environ.Map, case_
         const objects = try std.fmt.allocPrint(arena, "{s}/{s}", .{ into, lib.name });
         try Io.Dir.cwd().createDirPath(io, objects);
         var ar: std.ArrayList([]const u8) = .empty;
-        try ar.appendSlice(arena, &.{ "ar", "rcs", try std.fmt.allocPrint(arena, "{s}/lib{s}.a", .{ into, lib.name }) });
+        try ar.appendSlice(arena, archiver);
+        try ar.append(arena, try std.fmt.allocPrint(arena, "{s}/lib{s}.a", .{ into, lib.name }));
+        const first_object = ar.items.len;
         var files = dir.iterate();
         while (try files.next(io)) |file| {
             if (file.kind != .file or !std.mem.endsWith(u8, file.name, ".c")) continue;
@@ -474,11 +478,17 @@ fn caseLibs(arena: Allocator, io: Io, env: *const std.process.Environ.Map, case_
             const source = try std.fmt.allocPrint(arena, "{s}/{s}/{s}", .{ from, lib.name, file.name });
             const argv = try std.mem.concat(arena, []const u8, &.{ cc.items, &.{ "-c", "-o", object, source } });
             if (!try succeeds(arena, io, env, argv)) return .{ .failed = try std.fmt.allocPrint(arena, "`{s}` couldn't compile `libs/{s}/{s}`", .{ cCompiler(env), lib.name, file.name }) };
+            try c_tools.prepareArchiveMember(io, object);
             try ar.append(arena, object);
         }
-        if (!try succeeds(arena, io, env, ar.items)) return .{ .failed = try std.fmt.allocPrint(arena, "`ar` couldn't archive `libs/{s}/`; is it installed?", .{lib.name}) };
+        std.mem.sort([]const u8, ar.items[first_object..], {}, pathLessThan);
+        if (!try succeeds(arena, io, env, ar.items)) return .{ .failed = try std.fmt.allocPrint(arena, "`{s}` couldn't archive `libs/{s}/`; check the archiver installation", .{ archiver[0], lib.name }) };
     }
     return .{ .dir = into };
+}
+
+fn pathLessThan(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 fn succeeds(arena: Allocator, io: Io, env: *const std.process.Environ.Map, argv: []const []const u8) !bool {

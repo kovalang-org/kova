@@ -13,7 +13,7 @@ const cflags = @import("../cflags.zig");
 const objects = @import("../objects.zig");
 const NativeRuntime = @import("c_build.zig").NativeRuntime;
 const Bundled = @import("c_build.zig").Bundled;
-const Tool = @import("c_build.zig").Tool;
+const c_tools = @import("../c_tools.zig");
 const rooted = @import("c_build.zig").rooted;
 const runtimeMissing = @import("c_build.zig").runtimeMissing;
 const tool = @import("c_build.zig").tool;
@@ -61,9 +61,7 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
     const archive, const shared, const header = outputs.files[0..3].*;
     const archive_path = try std.fs.path.join(arena, &.{ tmp.path, archive.name });
     const shared_path = try std.fs.path.join(arena, &.{ tmp.path, shared.name });
-    // `ar` adds to an archive that exists: it starts from none.
-    const ar = try Tool.ar.need(io, env, out) orelse return 1;
-    if (!try tool(arena, io, out, &.{ ar, "rcs", archive_path, obj })) return 1;
+    if (!try archiveObject(arena, io, env, out, archive_path, obj)) return 1;
     var link = cc;
     const sanitize = runtime.sanitizer();
     if (target.os == .macos) {
@@ -114,6 +112,30 @@ pub fn buildLibrary(arena: Allocator, io: Io, env: *std.process.Environ.Map, out
     try writeOutput(arena, io, shared.staged, .{ .made = shared_path }, .executable_file);
     try writeOutput(arena, io, header.staged, .{ .text = h.written() }, .default_file);
     return 0;
+}
+
+/// Write a new static archive and report archiver failures with the tool to install.
+fn archiveObject(arena: Allocator, io: Io, env: *const std.process.Environ.Map, out: *Io.Writer, path: []const u8, obj: []const u8) !bool {
+    const install = if (@import("../host/target.zig").target.os == .macos)
+        "install or select Apple's Xcode Command Line Tools"
+    else
+        "put GNU `ar` or LLVM `ar` (`llvm-ar`) on the PATH";
+    const command = c_tools.archiveCommand(io, env) orelse {
+        try out.print("error: building a static library needs `ar` or `llvm-ar`: {s}\n", .{install});
+        return false;
+    };
+    try c_tools.prepareArchiveMember(io, obj);
+    const argv = try std.mem.concat(arena, []const u8, &.{ command, &.{ path, obj } });
+    const result = temp.run(arena, io, .{ .argv = argv, .environ_map = env }) catch |err| switch (err) {
+        error.FileNotFound, error.AccessDenied, error.PermissionDenied => {
+            try out.print("error: can't start `{s}` to build the static library ({s}): {s}\n", .{ command[0], @errorName(err), install });
+            return false;
+        },
+        else => |e| return e,
+    };
+    if (result.term.success()) return true;
+    try out.print("error: `{s}` couldn't write the static library: check the tool's error below; if the tool is missing or doesn't support deterministic archives, {s}\n{s}{s}", .{ command[0], install, result.stdout, result.stderr });
+    return false;
 }
 
 /// What both ways of joining a library's object take: where it goes, the module's own
