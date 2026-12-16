@@ -31,6 +31,68 @@ fn disposition(ignored: bool) posix.Sigaction {
     return .{ .handler = .{ .handler = if (ignored) posix.SIG.IGN else posix.SIG.DFL }, .mask = posix.sigemptyset(), .flags = 0 };
 }
 pub const file_flag = "--internal-exec-file";
+pub const placement_env = "KOVA_INTERNAL_IMAGE_PLACEMENT";
+
+/// Compiler observations that need not disable test-pass reuse. A report may still
+/// explicitly request execution, and the result-hashes-only mode can skip launching.
+pub const report_controls = std.StaticStringMap(void).initComptime(.{
+    .{"KOVA_INTERNAL_BACKEND_REPORT"},
+    .{"KOVA_INTERNAL_CACHE_STATS"},
+    .{"KOVA_INTERNAL_CHECKED_BODIES"},
+    .{"KOVA_INTERNAL_CORE_GRAPHS"},
+    .{"KOVA_INTERNAL_FACTS_CENSUS"},
+    .{placement_env},
+    .{"KOVA_INTERNAL_INSTANCE_CENSUS"},
+    .{"KOVA_INTERNAL_OPT_REPORT"},
+    .{"KOVA_INTERNAL_RESULT_HASHES"},
+    .{"KOVA_INTERNAL_RESULT_HASHES_ALL"},
+    .{"KOVA_INTERNAL_RESULT_HASHES_ONLY"},
+    .{"KOVA_INTERNAL_SPAN_STATS"},
+    .{"KOVA_INTERNAL_STD_PACK_DIFF"},
+    .{"KOVA_INTERNAL_STD_PACK_STATS"},
+    .{"KOVA_INTERNAL_STD_PREFIX_DIFF"},
+});
+
+fn recorderControl(name: []const u8) bool {
+    const extra = std.StaticStringMap(void).initComptime(.{
+        .{"KOVA_INTERNAL_CHECKER_KERNEL"},
+        .{"KOVA_INTERNAL_LLVM_IR"},
+        .{"KOVA_INTERNAL_LLVM_LINK_MAP"},
+        .{"KOVA_INTERNAL_MIR_KERNEL"},
+    });
+    return report_controls.has(name) or extra.has(name);
+}
+
+fn recorderEntry(entry: [*:0]const u8) bool {
+    return recorderControl(std.mem.sliceTo(entry, '='));
+}
+
+/// Default environment for written programs, their tests and any target runner.
+/// Copy only the pointers when needed, retaining order and even duplicate names.
+/// Hosted helpers start from libc's original environment to read the placement control.
+pub fn programEnv(a: Allocator, env: std.process.Environ) !std.process.Environ {
+    for (env.block.slice) |entry| {
+        if (!recorderEntry(entry.?)) continue;
+        const copy = try a.allocSentinel(?[*:0]const u8, env.block.slice.len, null);
+        @memcpy(copy, env.block.slice);
+        const kept = stripRecorderControls(copy);
+        return .{ .block = .{ .slice = copy[0..kept :null] } };
+    }
+    return env;
+}
+
+/// Compact a writable POSIX environment, leaving the strings alone. The hosted
+/// helper does this in place after reading the placement destination.
+pub fn stripRecorderControls(entries: anytype) usize {
+    var kept: usize = 0;
+    for (entries) |entry| {
+        if (recorderEntry(entry.?)) continue;
+        entries[kept] = entry;
+        kept += 1;
+    }
+    entries[kept] = null;
+    return kept;
+}
 
 // One immutable snapshot per CLI invocation. The helpers dispatch before capture.
 var inherited: ?[:0]const u8 = null;

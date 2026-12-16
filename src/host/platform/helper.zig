@@ -170,17 +170,6 @@ fn fail(report: *volatile u8, err: anyerror) noreturn {
 // One directory per command. Each test helper owns a file named by the qualified
 // test entry, not by its arrival order, PID, or position in the shipped fragments.
 noinline fn writeReceipt(a: std.mem.Allocator, dir: []const u8, req: wire.Request, data: []const u8) !void {
-    // Hide the control from the loaded program and forked tests. This helper is
-    // still single-threaded; compact the inherited pointers without retaining a
-    // new dynamic import (and its loader startup cost) in the ordinary CLI.
-    const env = std.mem.span(std.c.environ);
-    var kept: usize = 0;
-    for (env) |entry| {
-        if (std.mem.startsWith(u8, std.mem.span(entry.?), hosted.placement_env ++ "=")) continue;
-        env[kept] = entry;
-        kept += 1;
-    }
-    env[kept] = null;
     if (!std.fs.path.isAbsolute(dir)) return;
     const file = switch (req.entry) {
         .program => "program.tsv",
@@ -246,7 +235,8 @@ fn execute(fd: posix.fd_t, report: *volatile u8, loaded_at: ?*volatile u64, spec
     try launch.restore(restored, null);
     const heap = if (req.checked_heap) try rt.startHeapCheck() else null;
     const roots = if (req.entry == .tests) req.entry.tests.roots else &.{};
-    const destination = std.c.getenv(hosted.placement_env);
+    const destination = std.c.getenv(launch.placement_env);
+    _ = launch.stripRecorderControls(std.mem.span(std.c.environ));
     var receipt: std.Io.Writer.Allocating = undefined;
     if (destination != null) receipt = .init(a);
     const published = try hosted.publish(a, .{ .target = hosted.native_target.?, .image = req.image }, rt.resolver(), roots, if (destination != null) &receipt.writer else null);

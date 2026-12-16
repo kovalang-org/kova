@@ -165,13 +165,15 @@ fn earlyMain(init: std.process.Init.Minimal) !u8 {
     defer arena.deinit();
     const a = arena.allocator();
     const args = try init.args.toSlice(a);
-    try launch.capture(a, eq(u8, command, "run") or eq(u8, command, "test") or eq(u8, command, "--internal-llvm-tests"));
+    const user_launch = eq(u8, command, "run") or eq(u8, command, "test") or eq(u8, command, "--internal-llvm-tests");
+    try launch.capture(a, user_launch);
     if (eq(u8, command, "test")) @import("host/process.zig").quietCrashes();
     // The compiler's process alone, not the helpers above: the runtime of the program a
     // helper loads owns its signals.
     std.debug.attachSegfaultHandler();
 
-    var threaded: Io.Threaded = .init(gpa, .{ .argv0 = .init(init.args), .environ = init.environ });
+    const child_env = if (user_launch or eq(u8, command, "--internal-llvm")) try launch.programEnv(a, init.environ) else init.environ;
+    var threaded: Io.Threaded = .init(gpa, .{ .argv0 = .init(init.args), .environ = child_env });
     defer threaded.deinit();
     var env = try init.environ.createMap(gpa);
     defer env.deinit();

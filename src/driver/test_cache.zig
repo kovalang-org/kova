@@ -41,7 +41,7 @@ pub const Cache = struct {
             const name = entry.key_ptr.*;
             if (std.mem.startsWith(u8, name, "LD_") or std.mem.startsWith(u8, name, "DYLD_") or std.ascii.startsWithIgnoreCase(name, "MIMALLOC_") or
                 std.mem.startsWith(u8, name, "MALLOC_") or std.mem.eql(u8, name, "GLIBC_TUNABLES") or
-                (std.mem.startsWith(u8, name, "KOVA_INTERNAL_") and !reportOnly(name))) return null;
+                (std.mem.startsWith(u8, name, "KOVA_INTERNAL_") and !@import("../host/launch.zig").report_controls.has(name))) return null;
         }
         for (tests) |t| {
             if (t.io != .real) break;
@@ -352,33 +352,6 @@ comptime {
     std.debug.assert(fields.are(wire.Test, &.{ "note", "seed", "capability", "backend" }));
     std.debug.assert(fields.are(wire.TestIo, &.{ "none", "real", "simulated" }));
     std.debug.assert(fields.are(@FieldType(wire.TestIo, "simulated"), &.{"testdata"}));
-}
-
-/// Internal variables that only have the compiler write a report of what it checked or built:
-/// the tests it sends are the same bytes, and their keys hash those. (A run that writes the
-/// backend report still runs every test, for the report's rows: `runWithCore`'s `receipt`.)
-fn reportOnly(name: []const u8) bool {
-    const hashes = @import("../result_hashes.zig");
-    for ([_][]const u8{
-        hashes.env_name,
-        hashes.all_env,
-        hashes.only_env, // When selected with a dump, it stops before running tests.
-        hashes.prefix_diff_env,
-        hashes.pack_diff_env,
-        @import("../host/hosted.zig").placement_env,
-        @import("../checker/body_receipt.zig").env_name,
-        @import("../core/graph_receipt.zig").env_name,
-        "KOVA_INTERNAL_CACHE_STATS",
-        "KOVA_INTERNAL_SPAN_STATS",
-        "KOVA_INTERNAL_STD_PACK_STATS",
-        "KOVA_INTERNAL_FACTS_CENSUS",
-        "KOVA_INTERNAL_INSTANCE_CENSUS",
-        "KOVA_INTERNAL_BACKEND_REPORT",
-        "KOVA_INTERNAL_OPT_REPORT",
-    }) |report| {
-        if (std.mem.eql(u8, name, report)) return true;
-    }
-    return false;
 }
 
 /// A runtime function whose result depends on the host: a test sent a fragment that names

@@ -12,7 +12,6 @@ const Allocator = std.mem.Allocator;
 /// beside GNU's C library on Linux, beside `libSystem` on macOS.
 pub const native_target: ?target.Machine = host.gnuMachine(host.target) orelse if (host.target.os == .macos) target.Machine.system(host.target) else null;
 const platform = if (native_target == null) struct {} else if (host.target.os == .macos) @import("platform/darwin.zig") else @import("platform/linux.zig");
-pub const placement_env = "KOVA_INTERNAL_IMAGE_PLACEMENT";
 pub const Runtime = if (native_target != null) @import("platform/runtime.zig") else struct {};
 pub const Publication = if (native_target != null) platform.Publication else struct {};
 

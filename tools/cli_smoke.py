@@ -164,8 +164,11 @@ def dump_test_cache(kova, work, env):
     pack = {'KOVA_INTERNAL_STD_PACK_DIFF': '1'}
     graph_path = work / 'pass-graphs.tsv'
     graphs = {'KOVA_INTERNAL_CORE_GRAPHS': str(graph_path)}
+    placement = work / 'pass-placement'
+    placement.mkdir()
     switches = (results, receipts, all_fragments, {'KOVA_INTERNAL_RESULT_HASHES_ONLY': '1'},
-                dict(results, **all_fragments), dict(results, **prefix), dict(results, **pack), graphs)
+                dict(results, **all_fragments), dict(results, **prefix), dict(results, **pack), graphs,
+                {'KOVA_INTERNAL_IMAGE_PLACEMENT': str(placement)})
     for extra in switches:
         for name in extra:
             options.pop(name, None)
@@ -184,6 +187,59 @@ def dump_test_cache(kova, work, env):
         # Pass reuse happens after the image has been assembled from cached fragments.
         assert core_graphs.read(graph_path.read_bytes())
         graph_path.unlink()
+        assert sorted(p.name for p in placement.iterdir()) == (
+            ['test-server.tsv'] if expected == b'pass  ' else [])
+        for receipt in placement.iterdir():
+            receipt.unlink()
+
+
+def recorder_environment(kova, work, env):
+    work.mkdir()
+    placement = work / 'placement'
+    placement.mkdir()
+    bodies = work / 'checked.tsv'
+    options = {name: env[name] for name in ('PATH', 'TMPDIR', 'XDG_CACHE_HOME')}
+    options.update(KOVA_TEST_FRESH='1', LC_ALL='C', KOVA_INTERNAL_IMAGE_PLACEMENT_NOTE='ordinary value')
+    recording = dict(options, KOVA_INTERNAL_IMAGE_PLACEMENT=str(placement),
+                     KOVA_INTERNAL_CHECKED_BODIES=str(bodies))
+    for route in ('written', 'hosted'):
+        imports = 'import std\nimport std::env\n'
+        setup = ''
+        if route == 'written':
+            # Reading its own executable forces a written launch for either command.
+            imports += 'import std::process\n'
+            setup = '    if try process::executable(io) == "" {\n        panic("missing executable")\n    }\n'
+        for cmd in ('run', 'test'):
+            name = f'{route}.test.kova' if cmd == 'test' else f'{route}.kova'
+            entry = 'test "environment" (io: std::Io)' if cmd == 'test' else 'fn main(io: std::Io) !std::IoError'
+            (work / name).write_text(imports + '\n' + entry + ' {\n' + setup + '''    let vars: Map<String, String> = env::all(io)
+    for e in vars.entries() {
+        let line = "${e.key}=${e.value}"
+        debug_print(line)
+    }
+}
+''')
+            launches = [([], [])]
+            if route == 'hosted':
+                launches = [([], ['program.tsv' if cmd == 'run' else 'test-server.tsv'])]
+                if cmd == 'test':
+                    launches.append((['--internal-test-timeout=30'], ['test-helper']))
+            for flags, expected in launches:
+                argv = [kova, cmd, *flags, name]
+                plain, recorded = [subprocess.run(argv, cwd=work, env=e, capture_output=True, timeout=30)
+                                   for e in (options, recording)]
+                assert plain.returncode == recorded.returncode == 0, (plain, recorded)
+                assert (plain.stdout, plain.stderr) == (recorded.stdout, recorded.stderr), (plain, recorded)
+                assert b'KOVA_INTERNAL_IMAGE_PLACEMENT_NOTE=ordinary value' in plain.stdout + plain.stderr, plain
+                images = sorted(p.name for p in placement.iterdir())
+                if expected == ['test-helper']:
+                    assert len(images) == 1 and re.fullmatch(r'test-[0-9a-f]{32}\.tsv', images[0]), images
+                else:
+                    assert images == expected, images
+                assert read(bodies.read_bytes())[1]
+                bodies.unlink()
+                for receipt in placement.iterdir():
+                    receipt.unlink()
 
 
 def checked_bodies(kova, work, env):
@@ -487,8 +543,9 @@ def main(kova, work):
     checked_bodies(kova, work, env)
     dump_cache_controls(kova, work, env)
     dump_test_cache(kova, work, env)
+    recorder_environment(kova, work / 'recorder-env', env)
     core_graph_receipts(kova, work / 'core-graphs', env)
-    print('CLI smoke: core graphs, checked bodies, result dumps, difftest, core, bench, checked heap, docs, soundness and acceptance passed', flush=True)
+    print('CLI smoke: recorder isolation, core graphs, checked bodies, result dumps, difftest, core, bench, checked heap, docs, soundness and acceptance passed', flush=True)
 
 
 if __name__ == '__main__':
