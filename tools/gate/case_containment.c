@@ -23,6 +23,11 @@ static void *burn(void *arg) {
     return NULL;
 }
 
+static void *hold_thread(void *arg) {
+    (void)arg;
+    for (;;) pause();
+}
+
 static pid_t child(void) {
     pid_t pid = fork();
     assert(pid >= 0);
@@ -71,6 +76,11 @@ int main(int argc, char **argv) {
             assert(pid != NULL);
             assert(fprintf(pid, "%d\n", getpid()) > 0 && fclose(pid) == 0);
             assert(write(ready[1], "1", 1) == 1);
+            if (!strcmp(argv[1], "hold")) {
+                pthread_t thread;
+                assert(pthread_create(&thread, NULL, hold_thread, NULL) == 0);
+                assert(pthread_join(thread, NULL) == 0);
+            }
             for (;;) pause();
         }
         close(ready[1]);

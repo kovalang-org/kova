@@ -76,6 +76,7 @@ pub fn watch(a: Allocator, io: std.Io, environ_map: *const std.process.Environ.M
     const all = posix.getrusage(c.rusage.CHILDREN);
     usage.cpu_us = micros(all.utime) + micros(all.stime);
     if (usage.cpu_us >= cpu_seconds * std.time.us_per_s) usage.limit = .cpu;
+    if (usage.limit != null) std.Io.File.stderr().writeStreamingAll(io, "  thread wait sites unavailable on macOS (no procfs snapshot)\n") catch {};
     return usage;
 }
 

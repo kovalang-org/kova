@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import signal
 import subprocess
@@ -76,32 +77,48 @@ subprocess.Popen([*argv[:4], str(os.getpid()), *argv[4:]], stderr=subprocess.DEV
         setup = staged / 'hang_setup'
         compare = staged / 'hang_comparison'
         tty = staged / 'hang_tty'
-        setup.mkdir(parents=True)
-        compare.mkdir()
-        tty.mkdir()
-        os.mkfifo(setup / 'needs.txt')
-        os.mkfifo(compare / 'expected-epoll.txt')
-        (compare / 'expected.txt').touch()
-        (setup / 'expected.txt').touch()
-        (tty / 'expected.txt').touch()
-        for case in (compare, tty):
+        tsan = staged / 'hang_tsan'
+        cases = (setup, compare, tty, tsan)
+        for case in cases:
+            case.mkdir(parents=True)
+            (case / 'expected.txt').touch()
             (case / 'main.test.kova').write_text('test "ok" {}\n')
+        os.mkfifo(setup / 'needs.txt')
+        os.mkfifo(compare / 'expected-doc.txt')
         (tty / 'runs.txt').write_text('hang_tty & tty input.txt\n')
         (tty / 'input.txt').touch()
-        pid = d / 'tty.pid'
-        wrap = d / 'kova-with-tty-hang'
-        wrap.write_text('#!/bin/sh\nif [ "$1" = run ]; then exec ' + shlex.join([str(binary), 'hold', str(pid)])
-                        + '; fi\nexec ' + shlex.quote(str(kova)) + ' "$@"\n')
+        (tsan / 'tests.txt').write_text('--sanitize=thread\n')
+        tty_pid, tsan_pid = d / 'tty.pid', d / 'tsan.pid'
+        wrap = d / 'kova-with-hangs'
+        wrap.write_text(f'''#!/bin/sh
+if [ "$1" = run ]; then exec {shlex.join([str(binary), 'hold', str(tty_pid)])}; fi
+if [ "$1" = test ]; then
+    for arg do
+        if [ "$arg" = --sanitize=thread ]; then exec {shlex.join([str(binary), 'hold', str(tsan_pid)])}; fi
+    done
+fi
+exec {shlex.quote(str(kova))} "$@"
+''')
         wrap.chmod(0o700)
         before = set(root.glob('kova-cases-*'))
-        result = subprocess.run([runner, wrap, staged, '--jobs=3'], capture_output=True,
+        result = subprocess.run([runner, wrap, staged, '--jobs=4'], capture_output=True,
                                 text=True, timeout=360, env={**os.environ, 'TMPDIR': str(d)})
         leaked = set(root.glob('kova-cases-*')) - before
         assert not leaked, leaked
         assert result.returncode == 1, result
-        for case in (setup, compare, tty):
-            assert f'FAIL {case.name}: wall (hang watchdog) limit' in result.stdout, result.stdout
-        assert not (Path('/proc') / pid.read_text().strip()).exists(), pid.read_text()
+        reports = dict(re.findall(r'^FAIL (\w+): wall \(hang watchdog\) limit[^\n]*\n(.*?)(?=\n\n)',
+                                  result.stdout, re.M | re.S))
+        assert reports.keys() == {case.name for case in cases}, result.stdout
+        for case in (setup, compare):
+            assert 'active action: none recorded' in reports[case.name], reports[case.name]
+        for case, pid_file, action in ((tty, tty_pid, 'run (ordinary): hang_tty & tty input.txt'),
+                                       (tsan, tsan_pid, 'test_variant (ordinary): --sanitize=thread')):
+            report = reports[case.name]
+            assert f'active action: {action}\n' in report, report
+            pid = pid_file.read_text().strip()
+            threads = re.search(rf'^  pid {pid}:\n((?:    tid [^\n]+\n?)+)', report, re.M)
+            assert threads and threads[1].count('state S, wchan: ') == 2, report
+            assert not (Path('/proc') / pid).exists(), pid
         print(result.stdout, end='', flush=True)
 
     with ThreadPoolExecutor(3) as pool:

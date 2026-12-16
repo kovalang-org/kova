@@ -165,8 +165,8 @@ fn drain(io: Io, dir: Io.Dir, left: *Io.Writer) !void {
         const events = try readSmall(io, dir, "cgroup.events");
         if (try field(events.slice(), "populated ") == 0) return;
         if (deadline.durationFromNow(io).raw.nanoseconds <= 0) {
-            writeLeft(io, dir, left) catch {};
-            left.flush() catch {};
+            left.print("cases: processes of the case outlived its kill by {d} s:\n", .{drain_seconds}) catch {};
+            reportWaitSites(io, dir, left);
             return error.CgroupStillPopulated;
         }
         try Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(10), .clock = .awake }, io);
@@ -178,40 +178,73 @@ fn drain(io: Io, dir: Io.Dir, left: *Io.Writer) !void {
 /// a deadline it misses fails the case for the host's state, not for its own processes.
 const drain_seconds = 30;
 
-/// Names each process still in the group `dir`: its pid, its state, where in the kernel it
-/// waits and its name, so a case whose processes outlive `cgroup.kill` says which. Never its
-/// command line: reading `/proc/<pid>/cmdline` takes the process's memory lock, which one
-/// stuck in the kernel may hold for good, and the read would hang with it; `stat` and
-/// `wchan` take no such lock.
-fn writeLeft(io: Io, dir: Io.Dir, w: *Io.Writer) !void {
-    try w.print("cases: processes of the case outlived its kill by {d} s:\n", .{drain_seconds});
-    const procs = try readSmall(io, dir, "cgroup.procs");
-    var pids = std.mem.tokenizeScalar(u8, procs.slice(), '\n');
-    while (pids.next()) |pid| {
-        var path_buf: [64]u8 = undefined;
-        const stat = readProc(io, &path_buf, pid, "stat") catch Small{};
-        // `pid (comm) S …`: the state follows the last `)`, as comm may hold one.
-        const after = if (std.mem.lastIndexOfScalar(u8, stat.slice(), ')')) |i| stat.slice()[i + 1 ..] else "";
-        const state = std.mem.trimStart(u8, after, " ");
-        const wchan = readProc(io, &path_buf, pid, "wchan") catch Small{};
-        const comm = if (std.mem.indexOfScalar(u8, stat.slice(), '(')) |i| stat.slice()[i .. stat.len - after.len] else "?";
-        try w.print("  pid {s}, state {s}, waiting in {s}: {s}\n", .{
-            pid,
-            if (state.len != 0) state[0..1] else "?",
-            if (wchan.len != 0) wchan.slice() else "-",
-            comm,
-        });
-    }
+fn reportWaitSites(io: Io, dir: Io.Dir, w: *Io.Writer) void {
+    writeWaitSites(io, dir, w) catch |err| w.print("  wait sites incomplete: {t}\n", .{err}) catch {};
+    w.flush() catch {};
 }
 
-/// The start of a file of `/proc/<pid>/`, as much as `Small` holds.
-fn readProc(io: Io, buf: []u8, pid: []const u8, name: []const u8) !Small {
-    const file = try Io.Dir.cwd().openFile(io, try std.fmt.bufPrint(buf, "/proc/{s}/{s}", .{ pid, name }), .{});
-    defer file.close(io);
-    var reader = file.readerStreaming(io, &.{});
-    var result: Small = .{};
-    result.len = try reader.interface.readSliceShort(&result.bytes);
-    return result;
+fn writeWaitSites(io: Io, dir: Io.Dir, w: *Io.Writer) !void {
+    const procs = try dir.openFile(io, "cgroup.procs", .{});
+    defer procs.close(io);
+    var buf: [1024]u8 = undefined;
+    var reader = procs.readerStreaming(io, &buf);
+    var any = false;
+    while (try reader.interface.takeDelimiter('\n')) |pid| {
+        any = true;
+        try w.print("  pid {s}:\n", .{pid});
+        writeThreads(io, pid, w) catch |err| try w.print("    threads unavailable: {t}\n", .{err});
+    }
+    if (!any) try w.writeAll("  no live processes found\n");
+}
+
+/// Read only stat and wchan. In particular cmdline takes the process's memory lock,
+/// which a thread stuck in the kernel may hold for good.
+fn writeThreads(io: Io, pid: []const u8, w: *Io.Writer) !void {
+    var path: [64]u8 = undefined;
+    const tasks = try Io.Dir.cwd().openDir(io, try std.fmt.bufPrint(&path, "/proc/{s}/task", .{pid}), .{ .iterate = true });
+    defer tasks.close(io);
+    var it = tasks.iterate();
+    var any = false;
+    while (try it.next(io)) |thread| {
+        any = true;
+        const tid = thread.name;
+        const stat = readSmall(io, tasks, try std.fmt.bufPrint(&path, "{s}/stat", .{tid})) catch Small{};
+        // `tid (comm) S …`: the state follows the last `)`, as comm may hold one.
+        const after = if (std.mem.lastIndexOfScalar(u8, stat.slice(), ')')) |i| stat.slice()[i + 1 ..] else "";
+        const state = std.mem.trimStart(u8, after, " ");
+        const comm = if (std.mem.indexOfScalar(u8, stat.slice(), '(')) |i| stat.slice()[i .. stat.len - after.len] else "?";
+        const wchan = readSmall(io, tasks, try std.fmt.bufPrint(&path, "{s}/wchan", .{tid})) catch Small{};
+        const site = std.mem.trimEnd(u8, wchan.slice(), "\n");
+        try w.print("    tid {s} {s}, state {s}, wchan: {s}\n", .{
+            tid,                                                                                     comm, if (state.len != 0) state[0..1] else "?",
+            if (site.len == 0 or std.mem.eql(u8, site, "0")) "unavailable or not waiting" else site,
+        });
+    }
+    if (!any) try w.writeAll("    no live threads found\n");
+}
+
+test "wait sites include a process blocked on its stdin" {
+    if (builtin.os.tag != .linux) return;
+    const t = std.testing;
+    const io = t.io;
+    var child = try std.process.spawn(io, .{ .argv = &.{"/bin/cat"}, .stdin = .pipe, .stdout = .ignore });
+    defer child.kill(io);
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [64]u8 = undefined;
+    const pid = try std.fmt.bufPrint(&buf, "{d}\n", .{child.id.?});
+    try tmp.dir.writeFile(io, .{ .sub_path = "cgroup.procs", .data = pid });
+    var out: Io.Writer.Allocating = .init(t.allocator);
+    defer out.deinit();
+    const deadline: Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromSeconds(5), .clock = .awake });
+    while (true) {
+        out.clearRetainingCapacity();
+        try writeWaitSites(io, tmp.dir, &out.writer);
+        if (std.mem.indexOf(u8, out.written(), "(cat), state S, wchan: ") != null) break;
+        try t.expect(deadline.durationFromNow(io).raw.nanoseconds > 0);
+        try Io.Clock.Duration.sleep(.{ .raw = .fromMilliseconds(10), .clock = .awake }, io);
+    }
+    try t.expectStringStartsWith(out.written(), try std.fmt.bufPrint(&buf, "  pid {d}:\n    tid {d} ", .{ child.id.?, child.id.? }));
 }
 
 /// Holds a case's worker, this process, to the case's limits where its group doesn't: on
@@ -295,13 +328,23 @@ pub fn watch(init: std.process.Init, leaf: []const u8, parent: std.posix.pid_t, 
         _ = try std.posix.poll(&poll, @intCast(@min(50, @divTrunc(wall_limit_us - elapsed + 999, 1000))));
     }
     usage.wall_us = started.durationTo(Io.Clock.awake.now(io)).toMicroseconds();
+    if (usage.limit != null) {
+        left.writeAll("  thread wait sites before kill:\n") catch {};
+        reportWaitSites(io, dir, left);
+    }
     try drain(io, dir, left);
     var status: i32 = undefined;
     try waitPid(pid, &status);
     if (parent != 0) try reap();
     const cpu = try readSmall(io, dir, "cpu.stat");
     usage.cpu_us = try field(cpu.slice(), "usage_usec ");
-    if (usage.cpu_us >= cpu_limit_us) usage.limit = .cpu;
+    if (usage.cpu_us >= cpu_limit_us) {
+        if (usage.limit == null) {
+            left.writeAll("  thread wait sites unavailable: CPU limit detected after worker exit\n") catch {};
+            left.flush() catch {};
+        }
+        usage.limit = .cpu;
+    }
     usage.term = if (linux.W.IFEXITED(@bitCast(status))) .{ .exited = linux.W.EXITSTATUS(@bitCast(status)) } else .{ .signal = linux.W.TERMSIG(@bitCast(status)) };
     return usage;
 }

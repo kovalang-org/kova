@@ -36,6 +36,7 @@ const trace = @import("trace.zig");
 pub const case_work_flag = "--internal-case-work=";
 
 pub const watch_flag = "--internal-case-watch";
+const active_action = "active-action";
 
 /// The directory `sharedCCache` gave the run, passed to each case's runner.
 pub const c_cache_flag = "--internal-c-cache=";
@@ -573,15 +574,21 @@ pub const Pool = struct {
         const actions = try std.fs.path.join(a, &.{ job_dir, "actions.json" });
         const cost = usage.?;
         j.timing = .{ .cpu_us = cost.cpu_us, .wall_us = cost.wall_us, .actions = timing.read([]const ActionTiming, a, io, actions) orelse &.{} };
-        if (cost.limit) |limit| return .{
-            .term = .{ .exited = 0 },
-            .stderr = try std.fmt.allocPrint(a, "{f}", .{Tally{ .failed = 1 }}),
-            .stdout = try std.fmt.allocPrint(a, "FAIL {s}: {s} limit ({d} s) exceeded\n\n", .{
-                j.name,
-                (if (limit == .cpu) "CPU" else "wall (hang watchdog)"),
-                (if (limit == .cpu) case_group.cpu_seconds else case_group.wall_seconds),
-            }),
-        };
+        if (cost.limit) |limit| {
+            const path = try std.fs.path.join(a, &.{ job_dir, active_action });
+            const action = cwd.readFileAlloc(io, path, a, .unlimited) catch "";
+            return .{
+                .term = .{ .exited = 0 },
+                .stderr = try std.fmt.allocPrint(a, "{f}", .{Tally{ .failed = 1 }}),
+                .stdout = try std.fmt.allocPrint(a, "FAIL {s}: {s} limit ({d} s) exceeded\n  active action: {s}\n{s}\n", .{
+                    j.name,
+                    if (limit == .cpu) "CPU" else "wall (hang watchdog)",
+                    if (limit == .cpu) case_group.cpu_seconds else case_group.wall_seconds,
+                    if (action.len != 0) action else "none recorded (outside an action or unavailable)",
+                    err_text,
+                }),
+            };
+        }
         return .{ .term = cost.term, .stdout = try cwd.readFileAlloc(io, stdout_path, a, .unlimited), .stderr = err_text };
     }
 
@@ -792,6 +799,7 @@ pub fn runOne(init: std.process.Init, out: *Io.Writer, kova: []const u8, dir_pat
             .exec_runner = if (mode.target) |t| if (t.eql(host.target)) "" else init.environ_map.get(target_runner) orelse return error.MissingTargetRunner else "",
             .actions = &actions,
             .time_path = time_path,
+            .active_path = try std.fs.path.join(arena, &.{ work, active_action }),
             .trace = if (init.environ_map.get(trace.env_name)) |root| .{
                 .root = try std.fs.path.join(arena, &.{ root, name }),
                 .emission = init.environ_map.contains(trace.emission_env),

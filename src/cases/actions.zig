@@ -93,6 +93,7 @@ pub const Runner = struct {
     internals: []const []const u8 = &.{},
     actions: ?*std.ArrayList(ActionTiming) = null,
     time_path: ?[]const u8 = null,
+    active_path: ?[]const u8 = null,
     trace: ?trace.Trace = null,
     /// Whether a run's write to `/dev/full`, where there is none (macOS), was left to the
     /// snapshot.
@@ -104,7 +105,9 @@ pub const Runner = struct {
         start: timing.Sample,
 
         pub fn finish(measured: ?Action) void {
-            if (measured) |a| a.r.actions.?.items[a.index].cost = a.start.elapsed(a.r.io);
+            const a = measured orelse return;
+            a.r.actions.?.items[a.index].cost = a.start.elapsed(a.r.io);
+            if (a.r.active_path) |path| Io.Dir.cwd().deleteFile(a.r.io, path) catch {};
         }
     };
 
@@ -112,6 +115,13 @@ pub const Runner = struct {
         const actions = r.actions orelse return null;
         const index = actions.items.len;
         actions.append(r.arena, .{ .kind = kind, .variant = variant }) catch return null;
+        // The worker's timing rows are emitted at exit, which a watchdog kill bypasses.
+        if (r.active_path) |path| {
+            const label = std.fmt.allocPrint(r.arena, "{s} ({s}){s}{s}", .{
+                @tagName(kind), @tagName(r.lane), if (variant == null) "" else ": ", variant orelse "",
+            }) catch null;
+            if (label) |text| Io.Dir.cwd().writeFile(r.io, .{ .sub_path = path, .data = text }) catch {};
+        }
         return .{ .r = r, .index = index, .start = .start(r.io, .children) };
     }
 
@@ -326,6 +336,29 @@ pub const Runner = struct {
         };
     }
 };
+
+test "the watchdog's action marker describes only the live action" {
+    const t = std.testing;
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    var actions: std.ArrayList(ActionTiming) = .empty;
+    var r: Runner = undefined;
+    r.arena = arena.allocator();
+    r.io = t.io;
+    r.actions = &actions;
+    r.lane = .ordinary;
+    const root = try tmp.dir.realPathFileAlloc(r.io, ".", r.arena);
+    r.active_path = try std.fs.path.join(r.arena, &.{ root, "active" });
+    const first = r.startAction(.test_default, null);
+    try t.expectEqualStrings("test_default (ordinary)", try tmp.dir.readFileAlloc(r.io, "active", r.arena, .unlimited));
+    Runner.Action.finish(first);
+    const second = r.startAction(.test_variant, "--sanitize=thread");
+    try t.expectEqualStrings("test_variant (ordinary): --sanitize=thread", try tmp.dir.readFileAlloc(r.io, "active", r.arena, .unlimited));
+    Runner.Action.finish(second);
+    try t.expectError(error.FileNotFound, tmp.dir.access(r.io, "active", .{}));
+}
 
 test "withoutRunnerNote" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
