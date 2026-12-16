@@ -54,6 +54,28 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         out->push(PlanRow{ text: "edge\t${lane}\t${n}\t(${edge[0]},${edge[1]})", .. })
         n += 1
     }
+    for r in p.discovery {
+        out->push(PlanRow{ text: "recipe\t${lane}\t${n}\t${quoted(r)}", .. })
+        n += 1
+    }
+    for entry in p.display.entry_rows() {
+        out->push(
+            PlanRow{
+                text: "display-recipe\t${lane}\t${n}\t(${quoted(DISPLAY_SCOPE)},${quoted(entry.name)})",
+                ..
+            },
+        )
+        n += 1
+    }
+    for step in p.cleanup.step_rows() {
+        out->push(
+            PlanRow{
+                text: "cleanup-recipe\t${lane}\t${n}\t(${quoted(CLEANUP_SCOPE)},${quoted(step.name)})",
+                ..
+            },
+        )
+        n += 1
+    }
     if p.gaps.len() != 0 {
         let g: PlanGap = p.gaps[0]
         var w = Words{ .. }
@@ -86,6 +108,71 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         n += 1
     }
+    var k: usize = p.entries.len()
+    if p.cleanup.entry_count() != 0 {
+        n = internal_binding(mut out, lane, n, k, CLEANUP_SCOPE, "run", RUNNER_SHAPE[0..], null)
+        n = internal_binding(mut out, lane, n, k + 1, CLEANUP_SCOPE, "push", PUSH_SHAPE[0..], null)
+        k += 2
+        for step in p.cleanup.step_rows() {
+            // A step returns the next step's address, or null.
+            n = internal_binding(
+                mut out,
+                lane,
+                n,
+                k,
+                CLEANUP_SCOPE,
+                step.name,
+                STEP_SHAPE[0..],
+                Lane.Ptr,
+            )
+            k += 1
+        }
+    }
+    for entry in p.display.entry_rows() {
+        n = internal_binding(
+            mut out,
+            lane,
+            n,
+            k,
+            DISPLAY_SCOPE,
+            entry.name,
+            DISPLAY_SHAPE[0..],
+            null,
+        )
+        k += 1
+    }
+}
+
+/// The lanes of the cleanup runner (stack, step, address, item), its
+/// push and its steps.
+const RUNNER_SHAPE: [3]Lane = [Lane.Ptr, Lane.Ptr, WORD]
+const PUSH_SHAPE: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD]
+const STEP_SHAPE: [3]Lane = [Lane.Ptr, Lane.Ptr, WORD]
+
+/// The lanes of a display entry: the value's address and the text it
+/// writes to.
+const DISPLAY_SHAPE: [2]Lane = [Lane.Ptr, Lane.Ptr]
+
+/// A binding row of an internal scope.
+fn internal_binding(
+    out: mut List<PlanRow>,
+    lane: u32,
+    n: u32,
+    k: usize,
+    scope: String,
+    name: String,
+    params: []Lane,
+    result: ?Lane,
+) u32 {
+    var w = Words{ .. }
+    w->lanes(params, result)
+    out->push(
+        PlanRow{
+            text: "binding\t${lane}\t${n}\t(${k},(${quoted(scope)},${quoted(name)}),",
+            frame: own w.bytes,
+        },
+    )
+    return n + 1
 }
 
 /// The checked-body key of `function`'s entry, as the receipt names a body;
@@ -142,6 +229,9 @@ pub fn (r: GapReason).text() String {
         GapReason.ValueLayoutArray => return "value layout: array"
         GapReason.ValueLayoutEnum => return "value layout: enum"
         GapReason.ValueLayoutRecord => return "value layout: record"
+        GapReason.ValueLayoutOptional => return "value layout: optional"
+        GapReason.ValueLayoutResult => return "value layout: result"
+        GapReason.ValueLayoutCopyView => return "value layout: copy_view"
         GapReason.ValueLayoutAddress => return "value layout: address"
         GapReason.BinaryOpcode => return "binary opcode"
         GapReason.BinaryOperandLayout => return "binary operand layout"
@@ -152,7 +242,40 @@ pub fn (r: GapReason).text() String {
         GapReason.BlockResult => return "block result"
         GapReason.AggregateArrayFill => return "aggregate array fill"
         GapReason.StartupParameter => return "startup parameter"
+        GapReason.StartupErrorDisplay => return "startup error display"
+        GapReason.ItemRunPrefixLayout => return "item-run prefix layout"
+        GapReason.CleanupAction => {
+            let targets: [5]String = ["binding", "part", "temporary", "projection", "storage"]
+            return "cleanup action ${action_name(r.kind)} on ${targets[usize(r.target)]}"
+        }
+        GapReason.RemainderLayout => return "owned item-run remainder layout"
+        GapReason.DropWithoutOwner => return "drop of a binding without an owner home"
+        GapReason.CleanupProjectionType => return "cleanup projection type"
+        GapReason.CleanupTargetLayout => return "cleanup target layout"
+        GapReason.ReplacementTargetType => return "replacement target type"
+        GapReason.PartialReplacementLayout => return "partial replacement layout"
     }
+}
+
+fn action_name(k: checked::ActionKind) String {
+    let names: [15]String = [
+        "drop",
+        "drop_remainder",
+        "release_storage",
+        "transfer",
+        "set_live",
+        "clear_live",
+        "advance_cursor",
+        "end_storage",
+        "end_borrow",
+        "unlock",
+        "wait",
+        "cancel",
+        "publish",
+        "take_error",
+        "close",
+    ]
+    return names[usize(checked::tag_of(checked::ACTION_KINDS[0..], k))].clone()
 }
 
 fn adjustment_name(a: checked::Adjustment) String {
@@ -270,14 +393,21 @@ fn (w: mut Words)->maybe_shape(shapes: Prototypes, id: ?u32) {
 /// A prototype: the size of its fields, then its lanes, its result, and
 /// neither transported homes, a C side nor records.
 fn (w: mut Words)->shape(shapes: Prototypes, s: Shape) {
+    w->lanes_of(shapes.param_lanes(s), s.result, s.foreign, s.variadic)
+}
+
+/// A private prototype of `params` and `result`.
+fn (w: mut Words)->lanes(params: []Lane, result: ?Lane) {
+    w->lanes_of(params, result, false, false)
+}
+
+fn (w: mut Words)->lanes_of(params: []Lane, result: ?Lane, foreign: bool, variadic: bool) {
     let at: usize = w.bytes.len()
     w->word(0)
-    let params: []Lane = shapes.param_lanes(s)
     w->word(u32(params.len()))
     for lane in params {
         w->lane(lane)
     }
-    let result: ?Lane = s.result
     if result == null {
         w->word(0)
     } else {
@@ -286,8 +416,8 @@ fn (w: mut Words)->shape(shapes: Prototypes, s: Shape) {
     }
     w->word(0)  // no later result lanes
     w->word(0)  // no transport
-    w->flag(s.foreign)
-    w->flag(s.variadic)
+    w->flag(foreign)
+    w->flag(variadic)
     w->word(0)  // no records
     let size = u32(w.bytes.len() - at - 4)
     w.bytes[at] = u8(size & 0xff)

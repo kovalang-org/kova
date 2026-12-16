@@ -1,0 +1,266 @@
+//! Display recipes, as planning books them: one entry per displayed type and
+//! style, named in the `core display` scope, in the order use sites first
+//! need them. This port plans the recipe of a type with a written `format`,
+//! which calls that function; every other recipe is `PlanForm.Display`.
+
+import std
+import kova_selfhost::checked
+
+pub const DISPLAY_SCOPE: String = "core display"
+
+/// What a display entry shows: a value of `ty`, as text or as a literal.
+struct DisplayKey implements std::Equality, std::Hash {
+    source: u64,
+    mode: u8,
+    literal: bool,
+}
+
+pub struct DisplayEntry {
+    /// The entry's spelling in `DISPLAY_SCOPE`.
+    pub name: String,
+    /// The written `format` it calls; null where its recipe has no plan.
+    pub custom: ?u32,
+}
+
+/// The image's display entries.
+pub struct DisplayBook {
+    index: Map<DisplayKey, u32> = Map<DisplayKey, u32>.new(),
+    entries: List<DisplayEntry> = List<DisplayEntry>.new(),
+    /// Types whose formatter discovery already enumerated.
+    discovered: Map<DisplayKey, bool> = Map<DisplayKey, bool>.new(),
+}
+
+pub fn (b: mut DisplayBook)->clear() {
+    b.index->clear()
+    b.entries->clear()
+    b.discovered->clear()
+}
+
+pub fn (b: DisplayBook).entry_rows() []DisplayEntry in b {
+    return b.entries[0..]
+}
+
+fn display_key(ty: checked::ValueType, literal: bool) DisplayKey {
+    return DisplayKey{
+        source: ty.source.word(),
+        mode: checked::tag_of(checked::MODES[0..], ty.mode),
+        literal: literal,
+    }
+}
+
+/// A use site's display of `ty`: planned, with everything it reaches. A
+/// custom recipe reaches nothing, so it is valid when it is planned.
+fn (p: mut Plan)->require_display(
+    m: checked::Module,
+    ty: checked::ValueType,
+    literal: bool,
+) bool!PlanFault {
+    let known: ?u32 = p.display.index.get(display_key(ty, literal))
+    if known != null {
+        return p.display.entries[usize(known)].custom != null
+    }
+    let custom: ?u32 = try p.custom_format(m, ty, literal)
+    if custom == null {
+        return p.unported(PlanForm.Display)
+    }
+    let id = u32(p.display.entries.len())
+    p.display.index->put(display_key(ty, literal), id)
+    var name: String = "${display_style(literal)}.${mode_name(ty.mode)}."
+    p.spell_type(m, mut name, ty.source)
+    p.display.entries->push(DisplayEntry{ name: own name, custom: null })
+    p->request(custom)
+    if try p.reads_display_operands(m, custom, ty) {
+        p.display.entries[usize(id)].custom = custom
+        return true
+    }
+    return false
+}
+
+fn display_style(literal: bool) String {
+    if literal {
+        return "literal"
+    }
+    return "text"
+}
+
+/// The written `format` that displays `ty`, null where its recipe is
+/// another: a primitive's, a string's, a wrapper's or a record's fields.
+/// Those are not planned here.
+fn (p: Plan).custom_format(
+    m: checked::Module,
+    ty: checked::ValueType,
+    literal: bool,
+) ?u32!PlanFault {
+    let source: checked::Type = ty.source
+    if source.is_optional() || source.is_union() || source == checked::STRING {
+        return null
+    }
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return null
+    }
+    let held: ?ValueLayout = try p.value_layout(m, ty)
+    if held == null {
+        return null
+    }
+    match held {
+        ValueLayout.Unit, ValueLayout.Address, ValueLayout.NullableAddress => return null
+        _ => {}
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.pointee != null || (literal && !decl.format_literal) {
+        return null
+    }
+    return decl.format
+}
+
+/// Whether `format` takes the displayed value as its first formal and the
+/// text it writes as its second.
+fn (p: Plan).reads_display_operands(
+    m: checked::Module,
+    format: u32,
+    ty: checked::ValueType,
+) bool!PlanFault {
+    let f: checked::Function = try p.function_row(m, format)
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let formals: checked::Range = rows.template(facts.template).signature.formals
+    if formals.len < 2 {
+        return p.bad()
+    }
+    let first: ?checked::ValueRow = rows.value(facts, binding_occurrence(formals.start))
+    let out: ?checked::ValueRow = rows.value(facts, binding_occurrence(formals.start + 1))
+    if first == null || out == null {
+        return p.bad()
+    }
+    if out.source != checked::STRING || out.mode != checked::Mode.WritePlace {
+        return false
+    }
+    let formal = checked::ValueType{ source: first.source, mode: first.mode }
+    if formal.source != ty.source {
+        return false
+    }
+    let dest: ?ValueLayout = try p.value_layout(m, formal)
+    if dest == null {
+        return false
+    }
+    match dest {
+        // A view of the value's own storage reads it in place.
+        ValueLayout.Address => return ty.mode == checked::Mode.Value
+        ValueLayout.Lane => return true
+        // A home takes a copy of the value's bytes.
+        ValueLayout.Home => {
+            let given: ?ValueLayout = try p.value_layout(m, ty)
+            if given == null {
+                return false
+            }
+            if given.is_home() {
+                return given == dest
+            }
+            if given == ValueLayout.Address {
+                return try p.value_layout(m, checked::ValueType{ source: ty.source, .. }) == dest
+            }
+            return false
+        }
+        _ => return p.unported(PlanForm.Display)
+    }
+}
+
+/// Enumerate the formatters a display of `ty` reaches that can't be
+/// planned: the type's written `format`, else its parts'.
+fn (p: mut Plan)->discover_format(m: checked::Module, ty: checked::Type, literal: bool) !PlanFault {
+    var pending = List<Pending>.new()
+    pending->push(Pending{ ty: ty, literal: literal })
+    for pending.len() != 0 {
+        let at: ?Pending = pending->pop()
+        if at != null {
+            try p->discover_format_one(m, at, mut pending)
+        }
+    }
+}
+
+struct Pending {
+    ty: checked::Type,
+    literal: bool,
+}
+
+/// One type of `discover_format`; its parts go on `pending` last first, so
+/// they are taken in order.
+fn (p: mut Plan)->discover_format_one(
+    m: checked::Module,
+    at: Pending,
+    pending: mut List<Pending>,
+) !PlanFault {
+    let key: DisplayKey = display_key(checked::ValueType{ source: at.ty, .. }, at.literal)
+    if p.display.discovered.get(key) != null {
+        return
+    }
+    p.display.discovered->put(key, true)
+    var entry: String = "${format_style(at.literal)}:"
+    try p.key_type(m, mut entry, at.ty)
+    p.discovery->push(own entry)
+    var parts = List<Pending>.new()
+    if at.ty.is_optional() {
+        parts->push(Pending{ ty: at.ty.item(), literal: at.literal })
+    } else if at.ty.is_union() {
+        parts->push(Pending{ ty: at.ty.union_error(), literal: true })
+        parts->push(Pending{ ty: at.ty.union_value(), literal: true })
+    } else {
+        let named: ?u32 = at.ty.named_index()
+        if named == null {
+            return
+        }
+        let decl: checked::TypeDecl = try p.type_row(m, named)
+        let hook: ?u32 = decl.format
+        if hook != null && (!at.literal || decl.format_literal) {
+            p->request(hook)
+            return
+        }
+        // An interface's formatter is its witness's, requested where the
+        // witness is made.
+        let empty_array: bool = decl.array != null && decl.array == 0
+        if (
+            decl.interface_ != null
+            || decl.pointee != null
+            || decl.func != null
+            || decl.mutex
+            || decl.c_record != null
+            || empty_array
+        ) {
+            return
+        }
+        let item: ?checked::Type = try p.list_item(m, decl)
+        if item != null {
+            parts->push(Pending{ ty: item, literal: true })
+        } else {
+            let variants: ?checked::Run<checked::Variant> = decl.variants
+            if variants != null {
+                for arm in m.variant_run(variants) {
+                    for f in m.field_run(arm.fields) {
+                        parts->push(Pending{ ty: f.type, literal: true })
+                    }
+                }
+            } else {
+                for f in m.field_run(decl.fields) {
+                    parts->push(Pending{ ty: f.type, literal: true })
+                }
+            }
+        }
+    }
+    var k: usize = parts.len()
+    for k > 0 {
+        k -= 1
+        pending->push(parts[k])
+    }
+}
+
+fn format_style(literal: bool) String {
+    if literal {
+        return "literal"
+    }
+    return "format"
+}

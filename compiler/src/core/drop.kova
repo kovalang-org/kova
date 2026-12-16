@@ -1,0 +1,889 @@
+//! Typed cleanup recipes, as planning books them. Each type that owns
+//! something gets a job: a recipe over its parts and a named step, an
+//! entry the cleanup runner calls through its work frames, so neither a
+//! caller nor the runner depends on other types of the image. Two shared
+//! steps come first (`release`, which frees a box, and `leave_std`), then
+//! one per job in the order planning first needs it, and a second
+//! (`boxed`) for a job whose box its own work releases.
+//!
+//! Interning walks the type graph depth first, children in field order, on
+//! an explicit stack: the graph comes from the program, and a box or a
+//! `List` of itself leads back to a job already reserved.
+
+import std
+import kova_selfhost::checked
+
+pub const CLEANUP_SCOPE: String = "core cleanup"
+
+/// What a step's body does.
+pub enum DropStepBody {
+    /// Free the box at the work's address.
+    Release,
+    /// Leave the std frames a list's cleanup counted.
+    LeaveStd,
+    /// Clean up job `key`'s value.
+    Drop {
+        key: u32,
+    },
+    /// Clean up job `key`'s value, then free the box holding it.
+    Boxed {
+        key: u32,
+    },
+}
+
+pub struct DropStep {
+    /// The step's spelling in `CLEANUP_SCOPE`.
+    pub name: String,
+    pub body: DropStepBody,
+}
+
+/// How a job's value is cleaned up. Its parts are the job's `parts` run.
+pub enum DropForm implements std::Equality {
+    /// No cleanup this port or the target can plan.
+    Gap,
+    /// Nothing to do: an empty array.
+    Empty,
+    /// A `String`'s bytes.
+    Text,
+    /// Fields of a record, in source order.
+    Record,
+    /// Fields of the active variant: each arm is a run of `arms`.
+    Variants,
+    /// The payload when present: one part.
+    Optional,
+    /// The value or the error: two parts.
+    Result,
+    /// A `List`'s items, then its backing: one part, the item.
+    List,
+    /// A handle map's live values, then its backing: one part, the value.
+    HandleSlots,
+    /// Each item of an array or an item run: one part.
+    Contiguous,
+    /// A map's live entries and backing, then its other fields: the fields,
+    /// then the entry.
+    Map,
+}
+
+/// One part a job cleans: a field (`field` in variant `arm`, or of the
+/// record) or a wrapper's payload (`field` null), and the job of its value.
+pub struct DropPart {
+    pub ty: checked::ValueType,
+    pub arm: ?u32 = null,
+    pub field: ?u32 = null,
+    /// A box: the field holds the address of its value.
+    pub boxed: bool = false,
+    /// Null where the value owns nothing.
+    pub child: ?u32 = null,
+}
+
+pub struct DropJob {
+    pub ty: checked::ValueType,
+    pub form: DropForm = DropForm.Gap,
+    pub parts: Run<DropPart> = Run<DropPart>{ .. },
+    pub arms: Run<Run<DropPart>> = Run<Run<DropPart>>{ .. },
+    /// The type's written cleanup, called before its parts.
+    pub cleanup: ?u32 = null,
+    /// The step that cleans it, and the one that also frees its box.
+    pub step: u32,
+    pub boxed: ?u32 = null,
+    visited: u32 = 0,
+}
+
+/// A job's key: its type and mode.
+struct DropKey implements std::Equality, std::Hash {
+    source: u64,
+    mode: u8,
+}
+
+fn drop_key(ty: checked::ValueType) DropKey {
+    return DropKey{ source: ty.source.word(), mode: checked::tag_of(checked::MODES[0..], ty.mode) }
+}
+
+/// A job whose parts are still being interned.
+struct InternFrame {
+    key: u32,
+    next: u32,
+}
+
+/// The image's cleanup recipes.
+pub struct DropBook {
+    full: Map<DropKey, u32> = Map<DropKey, u32>.new(),
+    jobs: List<DropJob> = List<DropJob>.new(),
+    steps: List<DropStep> = List<DropStep>.new(),
+    parts: List<DropPart> = List<DropPart>.new(),
+    arms: List<Run<DropPart>> = List<Run<DropPart>>.new(),
+    search: u32 = 0,
+    open: List<InternFrame> = List<InternFrame>.new(),
+    marks: List<u32> = List<u32>.new(),
+    /// Types whose cleanup discovery already enumerated.
+    discovered: Map<DropKey, bool> = Map<DropKey, bool>.new(),
+}
+
+pub fn (b: mut DropBook)->clear() {
+    b.full->clear()
+    b.jobs->clear()
+    b.steps->clear()
+    b.parts->clear()
+    b.arms->clear()
+    b.search = 0
+    b.open->clear()
+    b.marks->clear()
+    b.discovered->clear()
+}
+
+pub fn (b: DropBook).step_rows() []DropStep in b {
+    return b.steps[0..]
+}
+
+pub fn (b: DropBook).job_rows() []DropJob in b {
+    return b.jobs[0..]
+}
+
+pub fn (b: DropBook).part_run(r: Run<DropPart>) []DropPart in b {
+    return b.parts[usize(r.start)..<r.end()]
+}
+
+pub fn (b: DropBook).arm_run(r: Run<Run<DropPart>>) []Run<DropPart> in b {
+    return b.arms[usize(r.start)..<r.end()]
+}
+
+/// The job of `ty`, once planned.
+pub fn (b: DropBook).job_of(ty: checked::ValueType) ?u32 {
+    return b.full.get(drop_key(ty))
+}
+
+/// Whether the image has cleanup entries: the runner, the push and the
+/// steps.
+pub fn (b: DropBook).entry_count() usize {
+    if b.jobs.len() == 0 {
+        return 0
+    }
+    return 2 + b.steps.len()
+}
+
+/// A use site's cleanup of `ty`: planned, with every job it reaches; false
+/// where one of them has no recipe. A value that owns nothing needs none.
+fn (p: mut Plan)->require_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let entry: ?u32 = try p->intern_drop(m, ty)
+    if entry == null {
+        return true
+    }
+    // A back edge is fine, but no answer is cached before the whole walk.
+    p.cleanup.search += 1
+    let admitted: bool = p->valid_drop(entry)
+    if !admitted {
+        try p->discover_drop(m, ty)
+    }
+    return admitted
+}
+
+/// Whether no job reachable from `key` is a gap.
+fn (p: mut Plan)->valid_drop(key: u32) bool {
+    let search: u32 = p.cleanup.search
+    p.cleanup.marks->clear()
+    p.cleanup.marks->push(key)
+    for p.cleanup.marks.len() != 0 {
+        let k = usize(p.cleanup.marks->pop() ?? 0)
+        if p.cleanup.jobs[k].visited == search {
+            continue
+        }
+        p.cleanup.jobs[k].visited = search
+        let j: DropJob = p.cleanup.jobs[k]
+        if j.form == DropForm.Gap {
+            return false
+        }
+        for i in j.parts.start..<u32(j.parts.end()) {
+            let child: ?u32 = p.cleanup.parts[usize(i)].child
+            if child != null {
+                p.cleanup.marks->push(child)
+            }
+        }
+    }
+    return true
+}
+
+/// The job of `ty`, interning it and every job it reaches; null where it
+/// owns nothing.
+fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!PlanFault {
+    if !try p.needs_drop(m, ty) {
+        return null
+    }
+    let known: ?u32 = p.cleanup.full.get(drop_key(ty))
+    if known != null {
+        return known
+    }
+    let base: usize = p.cleanup.open.len()
+    let key: u32 = try p->open_job(m, ty)
+    for p.cleanup.open.len() > base {
+        let top: usize = p.cleanup.open.len() - 1
+        let frame: InternFrame = p.cleanup.open[top]
+        let job: DropJob = p.cleanup.jobs[usize(frame.key)]
+        if frame.next == job.parts.count {
+            p->close_job(m, frame.key)
+            p.cleanup.open->keep_first(top)
+            continue
+        }
+        p.cleanup.open[top].next = frame.next + 1
+        let at = usize(job.parts.start + frame.next)
+        let part: DropPart = p.cleanup.parts[at]
+        if !try p.needs_drop(m, part.ty) {
+            continue
+        }
+        let child: ?u32 = p.cleanup.full.get(drop_key(part.ty))
+        if child != null {
+            p.cleanup.parts[at].child = child
+            continue
+        }
+        p.cleanup.parts[at].child = try p->open_job(m, part.ty)
+    }
+    return key
+}
+
+/// Reserve `ty`'s job and step, and lay out the parts its recipe interns,
+/// before any of them: a box or a `List` of itself leads back here.
+fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanFault {
+    if p.cleanup.steps.len() == 0 {
+        p->add_step(m, "release", null, DropStepBody.Release)
+        p->add_step(m, "leave_std", null, DropStepBody.LeaveStd)
+    }
+    let key = u32(p.cleanup.jobs.len())
+    p.cleanup.full->put(drop_key(ty), key)
+    let step: u32 = p->add_step(m, "drop", ty, DropStepBody.Drop{ key: key })
+    p.cleanup.jobs->push(DropJob{ ty: ty, step: step, .. })
+    let start = u32(p.cleanup.parts.len())
+    let form: DropForm = try p->drop_recipe(m, ty, key)
+    p.cleanup.jobs[usize(key)].form = form
+    p.cleanup.jobs[usize(key)].parts = Run<DropPart>{
+        start: start,
+        count: u32(p.cleanup.parts.len()) - start,
+    }
+    p.cleanup.open->push(InternFrame{ key: key, next: 0 })
+    return key
+}
+
+/// Every part of `key` is interned: a job whose work only reads its boxes
+/// gets the step that frees the box holding it.
+fn (p: mut Plan)->close_job(m: checked::Module, key: u32) {
+    let ty: checked::ValueType = p.cleanup.jobs[usize(key)].ty
+    if p.cleanup.detaches(key) {
+        p.cleanup.jobs[usize(key)].boxed = p->add_step(
+            m,
+            "boxed",
+            ty,
+            DropStepBody.Boxed{ key: key },
+        )
+    }
+}
+
+/// A record or enum whose every part is a box: its work reads the boxes'
+/// addresses and needs no more of its own storage.
+pub fn (b: DropBook).detaches(key: u32) bool {
+    let j: DropJob = b.jobs[usize(key)]
+    if j.cleanup != null || (j.form != DropForm.Record && j.form != DropForm.Variants) {
+        return false
+    }
+    for part in b.parts[usize(j.parts.start)..<j.parts.end()] {
+        if !part.boxed {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: mut Plan)->add_step(
+    m: checked::Module,
+    role: String,
+    ty: ?checked::ValueType,
+    body: DropStepBody,
+) u32 {
+    let at = u32(p.cleanup.steps.len())
+    p.cleanup.steps->push(DropStep{ name: p.drop_name(m, role, ty), body: body })
+    return at
+}
+
+/// A step's spelling: its role, then the mode and spelling of its type.
+fn (p: Plan).drop_name(m: checked::Module, role: String, ty: ?checked::ValueType) String {
+    if ty == null {
+        return role.clone()
+    }
+    var out: String = "${role}.${mode_name(ty.mode)}."
+    p.spell_type(m, mut out, ty.source)
+    return out
+}
+
+/// Lay out `ty`'s recipe: its parts in the order they are interned, and
+/// the form. A part found to have no layout stops the recipe as a gap,
+/// keeping the parts before it, which were interned before the gap showed.
+fn (p: mut Plan)->drop_recipe(
+    m: checked::Module,
+    ty: checked::ValueType,
+    key: u32,
+) DropForm!PlanFault {
+    if try p.value_layout(m, ty) == null {
+        return DropForm.Gap
+    }
+    if ty.source.is_optional() && !place_mode(ty.mode) {
+        p->drop_part(
+            DropPart{ ty: checked::ValueType{ source: ty.source.item(), mode: ty.mode }, .. },
+        )
+        return DropForm.Optional
+    }
+    if ty.source.is_union() && !place_mode(ty.mode) {
+        p->drop_part(
+            DropPart{
+                ty: checked::ValueType{ source: ty.source.union_value(), mode: ty.mode },
+                ..
+            },
+        )
+        p->drop_part(DropPart{ ty: checked::ValueType{ source: ty.source.union_error(), .. }, .. })
+        return DropForm.Result
+    }
+    if ty.source == checked::STRING {
+        if ty.mode == checked::Mode.ItemRun {
+            return try p->drop_run(m, ty)
+        }
+        return DropForm.Text
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return DropForm.Gap
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if ty.mode != checked::Mode.ItemRun && !object_decl(decl) {
+        return DropForm.Gap
+    }
+    if ty.mode == checked::Mode.ItemRun || decl.array != null {
+        return try p->drop_run(m, ty)
+    }
+    let list: ?ListShape = try p.list_shape(m, ty.source)
+    if list != null {
+        if try p.value_layout(m, list.item) == null {
+            return DropForm.Gap
+        }
+        p->drop_part(DropPart{ ty: list.item, .. })
+        return DropForm.List
+    }
+    match decl.drop_storage {
+        checked::DropStorage.TableEntries => {
+            let index: ?u32 = field_named(m, decl, "list")
+            if index == null {
+                return p.bad()
+            }
+            let storage: checked::Field = m.field_run(decl.fields)[usize(index)]
+            let entries: ?ListShape = try p.list_shape(m, storage.type)
+            if entries == null {
+                return p.bad()
+            }
+            if try p.value_layout(m, entries.item) == null {
+                return DropForm.Gap
+            }
+            if !try p->drop_fields(m, decl.fields, null, index) {
+                return DropForm.Gap
+            }
+            p->drop_part(DropPart{ ty: entries.item, .. })
+            return DropForm.Map
+        }
+        checked::DropStorage.HandleSlots => {
+            let index: ?u32 = field_named(m, decl, "slots")
+            if index == null {
+                return p.bad()
+            }
+            let slots: ?ListShape = try p.list_shape(m, m.field_run(decl.fields)[usize(index)].type)
+            if slots == null {
+                return p.bad()
+            }
+            if try p.value_layout(m, slots.item) == null {
+                return DropForm.Gap
+            }
+            let slot_index: ?u32 = slots.item.source.named_index()
+            if slot_index == null {
+                return p.bad()
+            }
+            let slot: checked::TypeDecl = try p.type_row(m, slot_index)
+            let value: ?u32 = field_named(m, slot, "value")
+            if value == null {
+                return p.bad()
+            }
+            // The checked std slot recipe consumes live values rather than
+            // whole slots.
+            let stored: checked::Type = m.field_run(slot.fields)[usize(value)].type
+            p->drop_part(DropPart{ ty: checked::ValueType{ source: stored, .. }, .. })
+            return DropForm.HandleSlots
+        }
+        _ => {}
+    }
+    if decl.drops {
+        let cleanup: ?u32 = decl.drop
+        if cleanup == null {
+            return DropForm.Gap
+        }
+        p->request(cleanup)
+        p.cleanup.jobs[usize(key)].cleanup = cleanup
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants != null {
+        var arms = List<Run<DropPart>>.new()
+        for k, arm in m.variant_run(variants) {
+            let start = u32(p.cleanup.parts.len())
+            if !try p->drop_fields(m, arm.fields, u32(k), null) {
+                return DropForm.Gap
+            }
+            arms->push(Run<DropPart>{ start: start, count: u32(p.cleanup.parts.len()) - start })
+        }
+        let first = u32(p.cleanup.arms.len())
+        p.cleanup.arms->append(own arms)
+        p.cleanup.jobs[usize(key)].arms = Run<Run<DropPart>>{
+            start: first,
+            count: u32(p.cleanup.arms.len()) - first,
+        }
+        return DropForm.Variants
+    }
+    if !try p->drop_fields(m, decl.fields, null, null) {
+        return DropForm.Gap
+    }
+    return DropForm.Record
+}
+
+/// An array's or an item run's items: each item's job, unless the run is
+/// empty.
+fn (p: mut Plan)->drop_run(m: checked::Module, ty: checked::ValueType) DropForm!PlanFault {
+    let run: ?RunShape = try p.run_shape(m, ty)
+    if run == null {
+        return DropForm.Gap
+    }
+    // An inline array of length zero has no child cleanup to reach. A
+    // nonempty array of zero-byte items can still own cleanups.
+    if run.empty {
+        return DropForm.Empty
+    }
+    if !run.strided || !try p.needs_drop(m, run.item) {
+        return DropForm.Gap
+    }
+    p->drop_part(DropPart{ ty: run.item, .. })
+    return DropForm.Contiguous
+}
+
+/// The parts of `fields` that own something or are boxes, skipping field
+/// `skip`; false where a box holds a value with no layout.
+fn (p: mut Plan)->drop_fields(
+    m: checked::Module,
+    fields: checked::Run<checked::Field>,
+    arm: ?u32,
+    skip: ?u32,
+) bool!PlanFault {
+    for k, f in m.field_run(fields) {
+        if skip != null && u32(k) == skip {
+            continue
+        }
+        let ty = checked::ValueType{ source: f.type, .. }
+        let boxed: bool = f.indirect_ && f.c_at == null
+        if boxed && try p.value_layout(m, ty) == null {
+            return false
+        }
+        if boxed || try p.needs_drop(m, ty) {
+            p->drop_part(DropPart{ ty: ty, arm: arm, field: u32(k), boxed: boxed, .. })
+        }
+    }
+    return true
+}
+
+fn (p: mut Plan)->drop_part(part: DropPart) {
+    p.cleanup.parts->push(part)
+}
+
+/// A record, enum or array held in a home of its own.
+fn object_decl(d: checked::TypeDecl) bool {
+    return (
+        d.slice == null
+        && d.interface_ == null
+        && d.func == null
+        && d.pointee == null
+        && d.c_signature == null
+        && d.export_fn == null
+        && d.c_record == null
+    )
+}
+
+fn place_mode(mode: checked::Mode) bool {
+    return mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace
+}
+
+/// Whether a value of `ty` owns something its holder cleans up.
+fn (p: Plan).needs_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let mode: checked::Mode = ty.mode
+    let source: checked::Type = ty.source
+    if mode == checked::Mode.WritePlaceSuccess && !source.is_union() {
+        return false
+    }
+    match mode {
+        checked::Mode.ReadPlace, checked::Mode.WritePlace, checked::Mode.GroupHandle => return false
+        _ => {}
+    }
+    var at: checked::ValueType = ty
+    for at.source.is_optional() {
+        at = checked::ValueType{ source: at.source.item(), mode: mode }
+    }
+    if at.source.is_union() {
+        if try p.needs_drop(m, checked::ValueType{ source: at.source.union_error(), .. }) {
+            return true
+        }
+        return try p.needs_drop(
+            m,
+            checked::ValueType{ source: at.source.union_value(), mode: mode },
+        )
+    }
+    let t: checked::Type = at.source
+    if t == checked::VOID {
+        return false
+    }
+    let named: ?u32 = t.named_index()
+    match mode {
+        checked::Mode.Value => {
+            if named != null && (try p.type_row(m, named)).slice != null {
+                return false
+            }
+            return try p.owns(m, t)
+        }
+        checked::Mode.ItemRun => {
+            if named != null {
+                let slice: ?checked::Type = (try p.type_row(m, named)).slice
+                if slice != null {
+                    return try p.owns(m, slice)
+                }
+            }
+            return try p.owns(m, t)
+        }
+        _ => return false
+    }
+}
+
+/// Whether values of `t` own something: a `String`, or a type the checker
+/// marked.
+fn (p: Plan).owns(m: checked::Module, t: checked::Type) bool!PlanFault {
+    let leaf: checked::Type = t.base()
+    if leaf.is_union() {
+        return try p.owns(m, leaf.union_value()) || try p.owns(m, leaf.union_error())
+    }
+    if leaf == checked::STRING {
+        return true
+    }
+    let named: ?u32 = leaf.named_index()
+    if named == null {
+        return false
+    }
+    return (try p.type_row(m, named)).needs_drop
+}
+
+/// A `List` as its cleanup reads it: the type of its items.
+struct ListShape {
+    item: checked::ValueType,
+}
+
+/// The `List` layout of `t`: its items pointer's pointee.
+fn (p: Plan).list_shape(m: checked::Module, t: checked::Type) ?ListShape!PlanFault {
+    let named: ?u32 = t.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let words: ?checked::ListFields = decl.list
+    if words == null || (decl.fields.count != 4 && decl.fields.count != 2) {
+        return null
+    }
+    let items: checked::Type = m.field_run(decl.fields)[usize(words.items)].type
+    let pointer: ?u32 = items.base().named_index()
+    if pointer == null {
+        return null
+    }
+    let pointee: ?checked::Type = (try p.type_row(m, pointer)).pointee
+    if pointee == null {
+        return null
+    }
+    return ListShape{ item: checked::ValueType{ source: pointee, .. } }
+}
+
+/// The item type of a `List` declaration: its items pointer's pointee.
+fn (p: Plan).list_item(m: checked::Module, decl: checked::TypeDecl) ?checked::Type!PlanFault {
+    let words: ?checked::ListFields = decl.list
+    if words == null {
+        return null
+    }
+    let pointer: ?u32 = m.field_run(decl.fields)[usize(words.items)].type.named_index()
+    if pointer == null {
+        return null
+    }
+    return (try p.type_row(m, pointer)).pointee
+}
+
+/// A contiguous run's items: their type, whether they have a stride, and
+/// whether the run is an inline array of none.
+struct RunShape {
+    item: checked::ValueType,
+    strided: bool,
+    empty: bool,
+}
+
+/// The run an array or item run holds, null where it has none.
+fn (p: Plan).run_shape(m: checked::Module, ty: checked::ValueType) ?RunShape!PlanFault {
+    if try p.value_layout(m, ty) == null {
+        return null
+    }
+    if ty.source == checked::STRING {
+        return RunShape{
+            item: checked::ValueType{ source: checked::TYPE_U8, .. },
+            strided: true,
+            empty: false,
+        }
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let count: ?u64 = decl.array
+    if count != null {
+        let item = checked::ValueType{ source: m.field_run(decl.fields)[0].type, .. }
+        return RunShape{ item: item, strided: true, empty: count == 0 }
+    }
+    let list: ?ListShape = try p.list_shape(m, ty.source)
+    if list == null {
+        return null
+    }
+    return RunShape{
+        item: list.item,
+        strided: try p.value_layout(m, list.item) != null,
+        empty: false,
+    }
+}
+
+fn field_named(m: checked::Module, decl: checked::TypeDecl, name: String) ?u32 {
+    for k, f in m.field_run(decl.fields) {
+        if m.text(f.name) == name.bytes() {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+/// Enumerate the cleanup of a type whose recipe can't be planned: its
+/// discovery recipe, the written cleanups it reaches, its parts' types.
+fn (p: mut Plan)->discover_drop(m: checked::Module, ty: checked::ValueType) !PlanFault {
+    var pending = List<checked::ValueType>.new()
+    pending->push(ty)
+    for pending.len() != 0 {
+        let at: ?checked::ValueType = pending->pop()
+        if at != null {
+            try p->discover_one(m, at, mut pending)
+        }
+    }
+}
+
+/// One type of `discover_drop`; its children go on `pending` last first,
+/// so they are taken in order.
+fn (p: mut Plan)->discover_one(
+    m: checked::Module,
+    ty: checked::ValueType,
+    pending: mut List<checked::ValueType>,
+) !PlanFault {
+    if !try p.needs_drop(m, ty) || p.cleanup.discovered.get(drop_key(ty)) != null {
+        return
+    }
+    p.cleanup.discovered->put(drop_key(ty), true)
+    var entry: String = "drop:${mode_name(ty.mode)}:"
+    try p.key_type(m, mut entry, ty.source)
+    p.discovery->push(own entry)
+    var children = List<checked::ValueType>.new()
+    let source: checked::Type = ty.source
+    if source.is_optional() {
+        children->push(checked::ValueType{ source: source.item(), mode: ty.mode })
+    } else if source.is_union() {
+        children->push(checked::ValueType{ source: source.union_value(), mode: ty.mode })
+        children->push(checked::ValueType{ source: source.union_error(), .. })
+    } else if ty.mode == checked::Mode.ItemRun {
+        var item: checked::Type = source
+        let named: ?u32 = source.named_index()
+        if named != null {
+            let slice: ?checked::Type = (try p.type_row(m, named)).slice
+            if slice != null {
+                item = slice
+            }
+        }
+        children->push(checked::ValueType{ source: item, .. })
+    } else if source != checked::STRING {
+        let named: ?u32 = source.named_index()
+        if named == null {
+            return p.bad()
+        }
+        let decl: checked::TypeDecl = try p.type_row(m, named)
+        if decl.list != null && decl.slice == null {
+            // A list without a declared item type leaves the plan
+            // incomplete, which this port does not model.
+            let item: ?checked::Type = try p.list_item(m, decl)
+            if item == null {
+                return p.unported(PlanForm.Cleanup)
+            }
+            children->push(checked::ValueType{ source: item, .. })
+        } else if decl.array != 0 {
+            if (
+                decl.drops
+                && decl.drop_storage != checked::DropStorage.TableEntries
+                && decl.drop_storage != checked::DropStorage.HandleSlots
+            ) {
+                // So does an owner without its checked cleanup.
+                let hook: ?u32 = decl.drop
+                if hook == null {
+                    return p.unported(PlanForm.Cleanup)
+                }
+                p->request(hook)
+            }
+            let variants: ?checked::Run<checked::Variant> = decl.variants
+            if variants != null {
+                for arm in m.variant_run(variants) {
+                    for f in m.field_run(arm.fields) {
+                        children->push(checked::ValueType{ source: f.type, .. })
+                    }
+                }
+            } else {
+                for f in m.field_run(decl.fields) {
+                    children->push(checked::ValueType{ source: f.type, .. })
+                }
+            }
+        }
+    }
+    var k: usize = children.len()
+    for k > 0 {
+        k -= 1
+        pending->push(children[k])
+    }
+}
+
+/// A mode as internal names spell it.
+fn mode_name(mode: checked::Mode) String {
+    match mode {
+        checked::Mode.Value => return "value"
+        checked::Mode.Copy => return "copy"
+        checked::Mode.ReadView => return "read_view"
+        checked::Mode.WriteView => return "write_view"
+        checked::Mode.ReadPlace => return "read_place"
+        checked::Mode.WritePlace => return "write_place"
+        checked::Mode.ReadPlaceLeaf => return "read_place_leaf"
+        checked::Mode.WritePlaceLeaf => return "write_place_leaf"
+        checked::Mode.WritePlaceSuccess => return "write_place_success"
+        checked::Mode.Callback => return "callback"
+        checked::Mode.ItemRun => return "item_run"
+        checked::Mode.GroupHandle => return "group_handle"
+    }
+}
+
+/// The names of the built-in types, by their word.
+const BUILTIN_NAMES: [44]String = [
+    "u8",
+    "u16",
+    "u32",
+    "u64",
+    "usize",
+    "i8",
+    "i16",
+    "i32",
+    "i64",
+    "isize",
+    "f32",
+    "f64",
+    "bool",
+    "string",
+    "f32x4",
+    "f32x8",
+    "f64x2",
+    "f64x4",
+    "i8x16",
+    "i8x32",
+    "u8x16",
+    "u8x32",
+    "i16x8",
+    "i16x16",
+    "u16x8",
+    "u16x16",
+    "i32x4",
+    "i32x8",
+    "u32x4",
+    "u32x8",
+    "i64x2",
+    "i64x4",
+    "u64x2",
+    "u64x4",
+    "mask8x16",
+    "mask8x32",
+    "mask16x8",
+    "mask16x16",
+    "mask32x4",
+    "mask32x8",
+    "mask64x2",
+    "mask64x4",
+    "void",
+    "err",
+]
+
+/// `t` in an internal name, from its checker identity: `?` and an
+/// optional's item, `!` and a result's value and error, `B` and a
+/// built-in's length-prefixed name, or a declared type's length-prefixed
+/// identity. No spelling is the start of another.
+fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) {
+    var at: checked::Type = t
+    for {
+        if at.is_optional() {
+            out->append("?")
+            at = at.item()
+            continue
+        }
+        if at.is_union() {
+            out->append("!")
+            p.spell_type(m, mut out, at.union_value())
+            at = at.union_error()
+            continue
+        }
+        break
+    }
+    let named: ?u32 = at.named_index()
+    if named == null {
+        let name: String = BUILTIN_NAMES[usize(at.word())]
+        out->append("B${name.len()}:${name}")
+        return
+    }
+    let decl: checked::TypeDecl!PlanFault = p.type_row(m, named)
+    if decl.error != null {
+        panic("an internal name spells a type without a row")
+    }
+    let identity: ?checked::Text = decl.identity
+    if identity == null {
+        panic("an internal name spells a type without an identity")
+    }
+    let bytes: []u8 = m.text(identity)
+    out->append("${bytes.len()}:")
+    out->append(String.over(bytes))
+}
+
+/// `t` in a discovery recipe: its identity, else its name.
+fn (p: Plan).key_type(m: checked::Module, out: mut String, t: checked::Type) !PlanFault {
+    if t.is_optional() {
+        out->append("?")
+        return try p.key_type(m, mut out, t.item())
+    }
+    if t.is_union() {
+        out->append("!")
+        try p.key_type(m, mut out, t.union_value())
+        out->append(":")
+        return try p.key_type(m, mut out, t.union_error())
+    }
+    let named: ?u32 = t.named_index()
+    if named == null {
+        out->append(BUILTIN_NAMES[usize(t.word())])
+        return
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let identity: ?checked::Text = decl.identity
+    if identity != null {
+        out->append(String.over(m.text(identity)))
+    } else {
+        out->append(String.over(m.text(decl.name)))
+    }
+}

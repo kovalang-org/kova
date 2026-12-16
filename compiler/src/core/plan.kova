@@ -8,7 +8,9 @@
 //! calls. Every entry's body is scanned once, on one shared frame stack.
 //!
 //! This port plans the forms whose values are scalars, strings, slices,
-//! plain records and arrays, with direct calls between them. A form outside them
+//! plain records and arrays, with direct calls between them, the cleanup
+//! recipes the bodies' facts ask for (`drop.kova`) and the display of an
+//! error `main` returns (`plan_display.kova`). A form outside them
 //! stops planning with `PlanFault.Unported`, which names it: the plan of
 //! such an image is not this port's to give, rather than a guess.
 
@@ -72,6 +74,9 @@ pub enum GapReason implements std::Equality {
     ValueLayoutArray,
     ValueLayoutEnum,
     ValueLayoutRecord,
+    ValueLayoutOptional,
+    ValueLayoutResult,
+    ValueLayoutCopyView,
     /// A place whose stored value has no layout.
     ValueLayoutAddress,
     BinaryOpcode,
@@ -84,6 +89,21 @@ pub enum GapReason implements std::Equality {
     AggregateArrayFill,
     /// A formal of `main` startup has no value for.
     StartupParameter,
+    /// An error `main` returns that startup can't show or clean up.
+    StartupErrorDisplay,
+    ItemRunPrefixLayout,
+    /// A cleanup action lowering doesn't perform; `target` is the target's
+    /// kind, in `checked::Target`'s order.
+    CleanupAction {
+        kind: checked::ActionKind,
+        target: u8,
+    },
+    RemainderLayout,
+    DropWithoutOwner,
+    CleanupProjectionType,
+    CleanupTargetLayout,
+    ReplacementTargetType,
+    PartialReplacementLayout,
 }
 
 /// A gap: what core can't build and where. `function` is the body it is in,
@@ -100,8 +120,6 @@ pub struct PlanGap {
 pub enum PlanForm implements std::Equality {
     /// A test image, a library or a build with other roots.
     ImageKind,
-    /// `main` returns an error union, which startup displays.
-    StartupError,
     /// C exports, callbacks or imports.
     Foreign,
     /// A function the image has no row for: an installed std body.
@@ -115,7 +133,9 @@ pub enum PlanForm implements std::Equality {
     Signature,
     /// A value whose layout this port does not derive.
     Layout,
-    /// Cleanup actions, partial replacements or run effects.
+    /// The cleanup of a value's live parts alone, or one discovery
+    /// can't enumerate (a `List` without an item type, an owner without
+    /// its checked cleanup).
     Cleanup,
     /// Anonymous functions, or an `in` formal.
     Anonymous,
@@ -129,25 +149,27 @@ pub enum PlanForm implements std::Equality {
     Operand,
     /// Bodies planned from their replayed summaries.
     Summaries,
+    /// A display recipe other than a call of the type's written `format`.
+    Display,
 }
 
 pub fn (f: PlanForm).text() String {
     match f {
         PlanForm.ImageKind => return "an image kind other than one program"
-        PlanForm.StartupError => return "a startup error"
         PlanForm.Foreign => return "C exports, callbacks or imports"
         PlanForm.PrefixFunction => return "a std function without a row in the image"
         PlanForm.PrefixType => return "a std type without a row in the image"
         PlanForm.RecipeEntry => return "an entry whose body is a recipe"
         PlanForm.Signature => return "an iterator or foreign-convention signature"
         PlanForm.Layout => return "a value layout not derived here"
-        PlanForm.Cleanup => return "cleanup actions or replacements"
+        PlanForm.Cleanup => return "a cleanup of live parts or one discovery can't enumerate"
         PlanForm.Anonymous => return "anonymous functions or an `in` formal"
         PlanForm.Statement => return "a statement form not scanned here"
         PlanForm.Expression => return "an expression form not scanned here"
         PlanForm.Call => return "a call through a value or a function-backed assignment"
         PlanForm.Operand => return "a projected operand or an item-run boundary"
         PlanForm.Summaries => return "replayed body summaries"
+        PlanForm.Display => return "a display recipe not planned here"
     }
 }
 
@@ -186,6 +208,14 @@ pub struct Plan {
     prefix_functions: Map<u32, u32> = Map<u32, u32>.new(),
     prefix_types: Map<u32, u32> = Map<u32, u32>.new(),
     work: work::Work<ScanFrame>,
+    /// The cleanup recipes the image's code needs.
+    pub cleanup: DropBook = DropBook{ .. },
+    /// The display entries the image's code needs.
+    pub display: DisplayBook = DisplayBook{ .. },
+    /// Startup displays and cleans up the error `main` returns.
+    pub root_error: bool = false,
+    /// Recipes discovery enumerated without planning them, in order.
+    discovery: List<String> = List<String>.new(),
 }
 
 pub fn Plan.new() Plan {
@@ -241,9 +271,28 @@ pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanF
     }
     let ret: ?checked::Type = f.ret
     if ret != null && ret != checked::TYPE_U8 {
-        return PlanFault.Unported{ form: PlanForm.StartupError, function: main }
+        try p->startup_error(m, main, ret)
     }
     try p->discover(m)
+}
+
+/// Startup shows and cleans up an error `main` returns beside nothing or a
+/// `u8`; any other result is a gap.
+fn (p: mut Plan)->startup_error(m: checked::Module, main: u32, ret: checked::Type) !PlanFault {
+    if (
+        ret.is_union()
+        && (ret.union_value() == checked::VOID || ret.union_value() == checked::TYPE_U8)
+    ) {
+        let err = checked::ValueType{ source: ret.union_error(), .. }
+        let displayed: bool = try p->require_display(m, err, false)
+        if !displayed {
+            try p->discover_format(m, err.source, false)
+        }
+        p.root_error = displayed && try p->require_drop(m, err)
+    }
+    if !p.root_error {
+        p->gap_entry(main, GapReason.StartupErrorDisplay)
+    }
 }
 
 /// What startup passes `main`: the program's arguments as `[]String` first,
@@ -334,6 +383,10 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.gaps->clear()
     p.shapes->clear()
     p.scanning = null
+    p.cleanup->clear()
+    p.display->clear()
+    p.root_error = false
+    p.discovery->clear()
     p.prefix_functions->clear()
     for i, row in m.prefix_function_rows() {
         p.prefix_functions->put(row.slot, u32(i))
@@ -610,13 +663,15 @@ fn binding_occurrence(n: u32) checked::OccId {
 }
 
 /// How a value is held, as far as planning asks: nothing, one lane, an
-/// address, or a home of its own of `size` bytes.
+/// address (`NullableAddress` when an optional's absence is its null), or a
+/// home of its own of `size` bytes.
 pub enum ValueLayout implements std::Equality {
     Unit,
     Lane {
         lane: Lane,
     },
     Address,
+    NullableAddress,
     Home {
         size: u64,
         alignment: u64,
@@ -639,6 +694,21 @@ pub fn (l: ValueLayout).lane_for() ?Lane {
     }
 }
 
+/// The bytes a value of this layout takes where it is stored.
+fn (l: ValueLayout).extent() checked::Layout {
+    match l {
+        ValueLayout.Unit => return checked::Layout{ size: 0, align: 1 }
+        ValueLayout.Lane => {
+            let n = u64(l.lane.bytes())
+            return checked::Layout{ size: n, align: n }
+        }
+        ValueLayout.Address, ValueLayout.NullableAddress => {
+            return checked::Layout{ size: 8, align: 8 }
+        }
+        ValueLayout.Home => return checked::Layout{ size: l.size, align: l.alignment }
+    }
+}
+
 /// The largest value the target's 32-bit displacements address.
 const MAX_EXTENT: u64 = 0x7fffffff
 
@@ -648,34 +718,64 @@ const STRING_BYTES: u64 = 24
 /// A slice: its items' address and their count.
 const SLICE_BYTES: u64 = 16
 
+/// An interface value: its data address and its witness table.
+const INTERFACE_BYTES: u64 = 16
+
+/// `size` rounded up to `alignment`, as a home; null past the target's
+/// displacements.
+fn fit_home(size: u64, alignment: u64) ?ValueLayout {
+    let aligned: u64 = (size + alignment - 1) / alignment * alignment
+    if aligned > MAX_EXTENT {
+        return null
+    }
+    return ValueLayout.Home{ size: aligned, alignment: alignment }
+}
+
+/// What an optional's absence is stored as, from its payload's form.
+enum Niche implements std::Equality {
+    /// A flag after the payload.
+    None,
+    /// A null address or string.
+    NullPtr,
+    /// A zero field of the payload record.
+    ZeroField,
+}
+
 /// The layout of a value of `ty`, null where it has none (too large for the
-/// target). A layout this port does not derive is `PlanForm.Layout`.
+/// target). A layout this port does not derive is `PlanForm.Layout`. Each
+/// wrapper (`?`, `!`, a place) recurses once; records take their extent
+/// from the checked declaration.
 fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
     var mode: checked::Mode = ty.mode
     if mode == checked::Mode.WritePlaceSuccess && !ty.source.is_union() {
         mode = checked::Mode.WritePlace
     }
     let source: checked::Type = ty.source
-    if source.is_optional() || source.is_union() || source.is_lanes() {
+    if mode == checked::Mode.ReadPlace || mode == checked::Mode.WritePlace {
+        return try p.stored_address(m, source)
+    }
+    if source.is_optional() {
+        return try p.optional_layout(m, checked::ValueType{ source: source.item(), mode: mode })
+    }
+    if source.is_union() {
+        return try p.result_layout(m, ty)
+    }
+    if source.is_lanes() {
         return p.unported(PlanForm.Layout)
     }
     var view = false
     match mode {
-        checked::Mode.ReadPlace,
-        checked::Mode.WritePlace,
-        checked::Mode.ReadPlaceLeaf,
-        checked::Mode.WritePlaceLeaf => {
-            let stored: ?ValueLayout = try p.value_layout(
-                m,
-                checked::ValueType{ source: source, .. },
-            )
-            if stored == null {
-                return null
-            }
-            return ValueLayout.Address
+        checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => {
+            return try p.stored_address(m, source)
         }
         checked::Mode.Value, checked::Mode.Copy => {}
         checked::Mode.ReadView, checked::Mode.WriteView => view = true
+        checked::Mode.ItemRun => {
+            if source == checked::VOID {
+                return ValueLayout.Unit
+            }
+            return ValueLayout.Home{ size: SLICE_BYTES, alignment: 8 }
+        }
         _ => return p.unported(PlanForm.Layout)
     }
     if source == checked::VOID {
@@ -697,54 +797,215 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
         // A slice is its items' address and count, whatever its mode.
         return ValueLayout.Home{ size: SLICE_BYTES, alignment: 8 }
     }
-    if !plain_home(decl) {
+    if decl.interface_ != null {
+        return ValueLayout.Home{ size: INTERFACE_BYTES, alignment: 8 }
+    }
+    if (
+        decl.func != null
+        || decl.pointee != null
+        || decl.c_signature != null
+        || decl.export_fn != null
+    ) {
+        return ValueLayout.Lane{ lane: Lane.Ptr }
+    }
+    if decl.c_record != null || decl.generic {
         return p.unported(PlanForm.Layout)
     }
     if view && !decl.copies_view {
         // A view of a record or array is the address of its storage.
-        let stored: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: source, .. })
-        if stored == null {
-            return null
-        }
-        return ValueLayout.Address
+        return try p.stored_address(m, source)
     }
     let extent: ?checked::Layout = decl.layout
     if extent == null {
         return p.bad()
     }
-    let size: u64 = (extent.size + extent.align - 1) / extent.align * extent.align
-    if size > MAX_EXTENT {
-        return null
-    }
-    return ValueLayout.Home{ size: size, alignment: extent.align }
+    return fit_home(extent.size, extent.align)
 }
 
-/// A record, enum or array in a home of its own: no slice, interface,
-/// function, pointer, C record or `List`. What it owns is its cleanup's
-/// business, not its layout's.
-fn plain_home(d: checked::TypeDecl) bool {
-    return (
-        d.slice == null
-        && d.interface_ == null
-        && d.func == null
-        && d.pointee == null
-        && d.c_signature == null
-        && d.export_fn == null
-        && d.c_record == null
-        && d.list == null
-        && !d.generic
+/// The address of a stored `source`: null where the stored value has no
+/// layout.
+fn (p: Plan).stored_address(m: checked::Module, source: checked::Type) ?ValueLayout!PlanFault {
+    let stored: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: source, .. })
+    if stored == null {
+        return null
+    }
+    return ValueLayout.Address
+}
+
+/// An optional of `payload`: the payload itself where it has a spare
+/// value for absence, else the payload and a flag.
+fn (p: Plan).optional_layout(
+    m: checked::Module,
+    payload: checked::ValueType,
+) ?ValueLayout!PlanFault {
+    let inner: ?ValueLayout = try p.value_layout(m, payload)
+    if inner == null {
+        return null
+    }
+    let niche: Niche = try p.niche(m, payload)
+    if niche == Niche.NullPtr {
+        if inner == ValueLayout.Address {
+            return ValueLayout.NullableAddress
+        }
+        if string_view(payload) {
+            return inner
+        }
+        let lane: ?Lane = inner.lane_of()
+        if lane != null {
+            // A function or raw pointer's optional is its bare address in a home.
+            return ValueLayout.Home{ size: u64(lane.bytes()), alignment: u64(lane.bytes()) }
+        }
+        return null
+    }
+    if niche == Niche.ZeroField {
+        return inner
+    }
+    let value: checked::Layout = inner.extent()
+    return fit_home(value.size + 1, value.align)
+}
+
+fn (l: ValueLayout).lane_of() ?Lane {
+    match l {
+        ValueLayout.Lane => return l.lane
+        _ => return null
+    }
+}
+
+/// Whether `ty` is held as a `String`'s descriptor rather than its place.
+fn string_view(ty: checked::ValueType) bool {
+    if ty.source != checked::STRING {
+        return false
+    }
+    match ty.mode {
+        checked::Mode.Value,
+        checked::Mode.Copy,
+        checked::Mode.ReadView,
+        checked::Mode.WriteView => return true
+        _ => return false
+    }
+}
+
+/// How absence is stored in an optional of `payload`.
+fn (p: Plan).niche(m: checked::Module, payload: checked::ValueType) Niche!PlanFault {
+    var mode: checked::Mode = payload.mode
+    if mode == checked::Mode.WritePlaceSuccess && !payload.source.is_union() {
+        mode = checked::Mode.WritePlace
+    }
+    let source: checked::Type = payload.source
+    match mode {
+        checked::Mode.ReadPlace, checked::Mode.WritePlace, checked::Mode.GroupHandle => {
+            return Niche.NullPtr
+        }
+        _ => {}
+    }
+    if source.is_optional() || source.is_union() || source == checked::VOID {
+        return Niche.None
+    }
+    var view = false
+    match mode {
+        checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => return Niche.NullPtr
+        checked::Mode.Value, checked::Mode.Copy => {}
+        checked::Mode.ReadView, checked::Mode.WriteView => view = true
+        _ => return Niche.None
+    }
+    if source == checked::STRING {
+        return Niche.NullPtr
+    }
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return Niche.None
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.slice != null || decl.interface_ != null {
+        return Niche.None
+    }
+    if (
+        decl.func != null
+        || decl.pointee != null
+        || decl.c_signature != null
+        || decl.export_fn != null
+    ) {
+        return Niche.NullPtr
+    }
+    if view && !decl.copies_view {
+        return Niche.NullPtr
+    }
+    if decl.c_record != null || decl.null_field == null {
+        return Niche.None
+    }
+    return Niche.ZeroField
+}
+
+/// A result: the larger of its value and its error, then a tag word as
+/// wide as the alignment.
+fn (p: Plan).result_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
+    let ok: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ty.source.union_value(), mode: ty.mode },
     )
+    if ok == null {
+        return null
+    }
+    let err: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ty.source.union_error(), .. },
+    )
+    if err == null {
+        return null
+    }
+    let a: checked::Layout = ok.extent()
+    let b: checked::Layout = err.extent()
+    // Development builds keep an error trace's index beside the tag.
+    var alignment: u64 = 1
+    if p.settings.trace {
+        alignment = 4
+    }
+    if a.align > alignment {
+        alignment = a.align
+    }
+    if b.align > alignment {
+        alignment = b.align
+    }
+    var size: u64 = a.size
+    if b.size > size {
+        size = b.size
+    }
+    return fit_home((size + alignment - 1) / alignment * alignment + alignment, alignment)
 }
 
 /// The reason a value without a layout gives: a place, else its size,
 /// else its kind.
 fn (p: Plan).layout_gap(m: checked::Module, value: checked::ValueType) GapReason!PlanFault {
+    let union_: bool = value.source.is_union()
     match value.mode {
-        checked::Mode.ReadPlace,
-        checked::Mode.WritePlace,
-        checked::Mode.ReadPlaceLeaf,
-        checked::Mode.WritePlaceLeaf,
-        checked::Mode.WritePlaceSuccess => return GapReason.ValueLayoutAddress
+        checked::Mode.ReadPlace, checked::Mode.WritePlace => return GapReason.ValueLayoutAddress
+        checked::Mode.WritePlaceSuccess => {
+            if !union_ {
+                return GapReason.ValueLayoutAddress
+            }
+        }
+        _ => {}
+    }
+    if value.source.is_optional() {
+        return GapReason.ValueLayoutOptional
+    }
+    if union_ {
+        return GapReason.ValueLayoutResult
+    }
+    match value.mode {
+        checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => {
+            return GapReason.ValueLayoutAddress
+        }
+        checked::Mode.ReadView, checked::Mode.WriteView => {
+            let named: ?u32 = value.source.named_index()
+            if named != null {
+                let decl: checked::TypeDecl = try p.type_row(m, named)
+                if decl.copies_view {
+                    return GapReason.ValueLayoutCopyView
+                }
+                return GapReason.ValueLayoutAddress
+            }
+        }
         _ => {}
     }
     let ty: checked::Type = value.source

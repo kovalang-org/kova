@@ -79,31 +79,13 @@ fn (p: mut Plan)->scan(
     template: checked::Template,
     ret: checked::Type,
 ) !PlanFault {
-    let rows: checked::FactRows = m.bodies.fact_rows()
     let s = Scanned{
         function: function,
         facts: facts,
         template: template,
         result: checked::ValueType{ source: ret, mode: template.signature.result.mode },
     }
-    for effect in rows.run_effect_rows(template) {
-        match effect.effect {
-            checked::RunEffectKind.TakePrefix => {
-                if rows.occurrence(facts, effect.point.site) != null {
-                    return p.unported(PlanForm.Cleanup)
-                }
-            }
-            _ => {}
-        }
-    }
-    for action in rows.action_rows(template) {
-        try p.cleanup_action(rows, facts, action)
-    }
-    for r in rows.replacement_rows(template) {
-        if rows.occurrence(facts, r.site) != null {
-            return p.unported(PlanForm.Cleanup)
-        }
-    }
+    try p->scan_cleanup(m, s)
     for n in 0..<template.binding_count {
         let id = checked::OccId{ index: n + 1 }
         try p->check_value(m, s, id)
@@ -118,28 +100,454 @@ fn (p: mut Plan)->scan(
     }
 }
 
-/// A cleanup action this port plans without a recipe; any other stops it.
-fn (p: Plan).cleanup_action(
-    rows: checked::FactRows,
-    facts: checked::Facts,
-    a: checked::Action,
-) !PlanFault {
-    match a.kind {
-        checked::ActionKind.EndStorage, checked::ActionKind.EndBorrow => return
-        checked::ActionKind.SetLive, checked::ActionKind.ClearLive => {
-            match a.target {
-                checked::Target.Binding, checked::Target.Part => return
-                checked::Target.Temporary => {
-                    if rows.value(facts, a.target.site) != null {
-                        return
+/// The body's cleanup facts: item-run prefixes it takes, the actions its
+/// points run, and its partial replacements. Each value a drop reaches
+/// gets its recipe planned here, in action order.
+fn (p: mut Plan)->scan_cleanup(m: checked::Module, s: Scanned) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = s.facts
+    for effect in rows.run_effect_rows(s.template) {
+        match effect.effect {
+            checked::RunEffectKind.TakePrefix => {
+                if rows.occurrence(facts, effect.point.site) != null {
+                    let ty: checked::ValueType = binding_type(rows, facts, effect.run)
+                    let index: checked::ValueType = binding_type(
+                        rows,
+                        facts,
+                        effect.effect.take.index,
+                    )
+                    let run: ?RunShape = try p.run_shape(m, ty)
+                    if (
+                        run == null
+                        || !run.strided
+                        || ty.mode != checked::Mode.ItemRun
+                        || index.source != checked::USIZE
+                    ) {
+                        p->gap(s, effect.point.site, GapReason.ItemRunPrefixLayout)
                     }
                 }
-                _ => {}
             }
+            _ => {}
+        }
+    }
+    let root = checked::OccId{ index: 0 }
+    for action in rows.action_rows(s.template) {
+        if !cleanup_action(rows, facts, action) {
+            p->gap(
+                s,
+                root,
+                GapReason.CleanupAction{ kind: action.kind, target: target_tag(action.target) },
+            )
+            continue
+        }
+        if action.kind == checked::ActionKind.DropRemainder {
+            let ty: ?checked::ValueType = remainder_type(rows, facts, action)
+            if ty == null || !try p->require_drop(m, ty) {
+                p->gap(s, root, GapReason.RemainderLayout)
+            }
+        }
+        if action.kind != checked::ActionKind.Drop {
+            continue
+        }
+        let target: checked::Target = action.target
+        var place: ?checked::PlaceId = null
+        let ty: checked::ValueType
+        match target {
+            checked::Target.Binding => {
+                let owner: ?checked::BindingOwner = rows.owner_at(facts, target.binding)
+                if owner == null {
+                    p->gap(s, root, GapReason.DropWithoutOwner)
+                    continue
+                }
+                ty = checked::ValueType{
+                    source: binding_type(rows, facts, target.binding).source,
+                    mode: owner.mode,
+                }
+                place = checked::PlaceId{ index: target.binding.index }
+            }
+            checked::Target.Temporary => {
+                let v: ?checked::ValueRow = rows.value(facts, target.site)
+                if v == null {
+                    return p.bad()
+                }
+                ty = checked::ValueType{ source: v.source, mode: v.mode }
+                place = rows.temporary_home(facts, target.site)
+            }
+            // Qualified with the enclosing replacement below.
+            checked::Target.Part => continue
+            checked::Target.Storage => {
+                let source: ?checked::Type = try p.place_type(m, facts, target.place)
+                if source == null {
+                    return p.bad()
+                }
+                ty = checked::ValueType{ source: source, .. }
+            }
+            checked::Target.Projection => {
+                let source: ?checked::Type = try p.place_type(m, facts, target.place)
+                if source == null {
+                    p->gap(s, root, GapReason.CleanupProjectionType)
+                    continue
+                }
+                ty = checked::ValueType{ source: source, .. }
+            }
+        }
+        let covered: bool
+        if place != null {
+            covered = try p->require_partial(m, facts, place, null, ty)
+        } else {
+            covered = try p->require_drop(m, ty)
+        }
+        if !covered {
+            p->gap(s, root, GapReason.CleanupTargetLayout)
+        }
+    }
+    for r in rows.replacement_rows(s.template) {
+        if rows.occurrence(facts, r.site) == null {
+            continue
+        }
+        let source: ?checked::Type = try p.place_type(m, facts, r.target)
+        if source == null {
+            p->gap(s, r.site, GapReason.ReplacementTargetType)
+            continue
+        }
+        if (
+            !try p->require_partial(
+                m,
+                facts,
+                r.root,
+                r.site,
+                checked::ValueType{ source: source, .. },
+            )
+        ) {
+            p->gap(s, r.site, GapReason.PartialReplacementLayout)
+        }
+    }
+}
+
+/// The cleanup of `ty` held at `root`, of the parts its body tracks; at a
+/// replacement `site`, of those the replacement leaves. With no such part
+/// it is the whole value's.
+fn (p: mut Plan)->require_partial(
+    m: checked::Module,
+    facts: checked::Facts,
+    root: checked::PlaceId,
+    site: ?checked::OccId,
+    ty: checked::ValueType,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var paths: u32 = tracked_paths(rows, facts, root)
+    if site != null {
+        for r in rows.replacement_rows(rows.template(facts.template)) {
+            if r.site == site {
+                paths = r.descendants.len
+                break
+            }
+        }
+    }
+    if paths == 0 {
+        return try p->require_drop(m, ty)
+    }
+    // A tree of the parts still live: not planned here.
+    return p.unported(PlanForm.Cleanup)
+}
+
+/// How many part paths the body tracks under `root`.
+fn tracked_paths(rows: checked::FactRows, facts: checked::Facts, root: checked::PlaceId) u32 {
+    for row in rows.tracked_parts_rows(rows.template(facts.template)) {
+        if row.root == root {
+            return row.paths.len
+        }
+    }
+    return 0
+}
+
+/// The type of binding `id`'s value.
+fn binding_type(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    id: checked::BindingId,
+) checked::ValueType {
+    let v: ?checked::ValueRow = rows.value(facts, checked::OccId{ index: id.index + 1 })
+    if v == null {
+        panic("a binding has no value row")
+    }
+    return checked::ValueType{ source: v.source, mode: v.mode }
+}
+
+/// The type a place stores, null where its value has none.
+fn (p: Plan).place_type(
+    m: checked::Module,
+    facts: checked::Facts,
+    id: checked::PlaceId,
+) ?checked::Type!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var steps = List<checked::Step>.new()
+    var at: checked::PlaceId = id
+    var parent: checked::Type = checked::VOID
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        match place {
+            checked::Place.Binding => {
+                parent = binding_type(rows, facts, place.binding).source
+                break
+            }
+            checked::Place.Selection => {
+                parent = binding_type(rows, facts, place.binding).source
+                break
+            }
+            checked::Place.Synthetic => {
+                let v: ?checked::ValueRow = rows.value(facts, place.synthetic.value)
+                if v == null {
+                    return null
+                }
+                parent = v.source
+                break
+            }
+            checked::Place.Projected => {
+                let projection: checked::Projection = place.projection
+                let result: ?checked::OccId = projection.result
+                if result != null {
+                    let v: ?checked::ValueRow = rows.value(facts, result)
+                    if v == null {
+                        return null
+                    }
+                    parent = v.source
+                    break
+                }
+                steps->push(projection.step)
+                match projection.base {
+                    checked::ProjectionBase.Place => at = projection.base.place
+                    checked::ProjectionBase.Operand => {
+                        let v: ?checked::ValueRow = rows.value(facts, projection.base.operand)
+                        if v == null {
+                            return null
+                        }
+                        parent = v.source
+                        break
+                    }
+                }
+            }
+        }
+    }
+    var k: usize = steps.len()
+    for k > 0 {
+        k -= 1
+        let next: ?checked::Type = try p.step_type(m, parent, steps[k])
+        if next == null {
+            return null
+        }
+        parent = next
+    }
+    return parent
+}
+
+/// The type one projection step reaches from `parent`.
+fn (p: Plan).step_type(
+    m: checked::Module,
+    parent: checked::Type,
+    step: checked::Step,
+) ?checked::Type!PlanFault {
+    match step {
+        checked::Step.Payload => {
+            if parent.is_optional() {
+                return parent.item()
+            }
+            if parent.is_union() {
+                return parent.union_value()
+            }
+            return null
+        }
+        checked::Step.ErrorArm => {
+            if parent.is_union() {
+                return parent.union_error()
+            }
+            return null
         }
         _ => {}
     }
-    return p.unported(PlanForm.Cleanup)
+    let named: ?u32 = parent.named_index()
+    if named == null {
+        return null
+    }
+    let d: checked::TypeDecl = try p.type_row(m, named)
+    match step {
+        checked::Step.Field => return m.field_run(d.fields)[usize(step.field)].type
+        checked::Step.VariantField => {
+            let variants: ?checked::Run<checked::Variant> = d.variants
+            if variants == null {
+                return p.bad()
+            }
+            let arm: checked::Variant = m.variant_run(variants)[usize(step.at.variant)]
+            return m.field_run(arm.fields)[usize(step.at.field)].type
+        }
+        checked::Step.Indirection, checked::Step.RawItem => return d.pointee
+        checked::Step.Item, checked::Step.ItemAny => {
+            if d.array != null {
+                return m.field_run(d.fields)[0].type
+            }
+            let slice: ?checked::Type = d.slice
+            if slice != null {
+                return slice
+            }
+            let list: ?checked::ListFields = d.list
+            if list == null {
+                return null
+            }
+            let items: ?u32 = m.field_run(d.fields)[usize(list.items)].type.named_index()
+            if items == null {
+                return null
+            }
+            return (try p.type_row(m, items)).pointee
+        }
+        _ => return p.bad()
+    }
+}
+
+/// The item run a remainder drop leaves: a live binding's, or a
+/// temporary's.
+fn remainder_type(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    a: checked::Action,
+) ?checked::ValueType {
+    match a.target {
+        checked::Target.Binding => return binding_type(rows, facts, a.target.binding)
+        checked::Target.Temporary => {
+            let v: ?checked::ValueRow = rows.value(facts, a.target.site)
+            if v == null {
+                return null
+            }
+            return checked::ValueType{ source: v.source, mode: checked::Mode.ItemRun }
+        }
+        _ => return null
+    }
+}
+
+/// Whether lowering performs a cleanup action of this kind on this target.
+fn cleanup_action(rows: checked::FactRows, facts: checked::Facts, a: checked::Action) bool {
+    let target: checked::Target = a.target
+    match a.kind {
+        checked::ActionKind.EndStorage, checked::ActionKind.EndBorrow => return true
+        checked::ActionKind.Unlock => {
+            match target {
+                checked::Target.Binding => {
+                    return binding_type(rows, facts, target.binding).source == checked::VOID
+                }
+                _ => return false
+            }
+        }
+        checked::ActionKind.Wait,
+        checked::ActionKind.Cancel,
+        checked::ActionKind.Publish,
+        checked::ActionKind.TakeError,
+        checked::ActionKind.Close => {
+            match target {
+                checked::Target.Binding => {
+                    return (
+                        binding_type(rows, facts, target.binding).mode == checked::Mode.GroupHandle
+                    )
+                }
+                _ => return false
+            }
+        }
+        checked::ActionKind.SetLive, checked::ActionKind.ClearLive => {
+            match target {
+                checked::Target.Binding, checked::Target.Part => return true
+                checked::Target.Temporary => return rows.value(facts, target.site) != null
+                _ => return false
+            }
+        }
+        checked::ActionKind.AdvanceCursor => {
+            match target {
+                checked::Target.Binding => {
+                    return binding_type(rows, facts, target.binding).mode == checked::Mode.ItemRun
+                }
+                _ => return false
+            }
+        }
+        checked::ActionKind.DropRemainder => {
+            let ty: ?checked::ValueType = remainder_type(rows, facts, a)
+            return ty != null && ty.mode == checked::Mode.ItemRun
+        }
+        checked::ActionKind.ReleaseStorage => {
+            match target {
+                checked::Target.Part => return true
+                checked::Target.Storage => {
+                    let row: ?checked::Storage = rows.storage_at(facts, target.place)
+                    if row == null {
+                        return false
+                    }
+                    match row.acquisition {
+                        checked::Acquisition.TextBuilder,
+                        checked::Acquisition.SnapshotBacking,
+                        checked::Acquisition.ListBacking => return true
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        checked::ActionKind.Transfer => {
+            match target {
+                checked::Target.Storage => {
+                    let row: ?checked::Storage = rows.storage_at(facts, target.place)
+                    if row == null {
+                        return false
+                    }
+                    match row.acquisition {
+                        checked::Acquisition.TextBuilder, checked::Acquisition.TaskArgument => {
+                            return true
+                        }
+                        _ => return false
+                    }
+                }
+                checked::Target.Binding => {
+                    let owner: ?checked::BindingOwner = rows.owner_at(facts, target.binding)
+                    return owner != null && owner.mode == checked::Mode.ItemRun
+                }
+                checked::Target.Temporary => return rows.value(facts, target.site) != null
+                checked::Target.Projection => {
+                    let row: ?checked::Storage = rows.storage_at(facts, target.place)
+                    if row == null {
+                        return false
+                    }
+                    match row.acquisition {
+                        checked::Acquisition.ErrorPayload => return true
+                        _ => return false
+                    }
+                }
+                checked::Target.Part => return false
+            }
+        }
+        checked::ActionKind.Drop => {
+            match target {
+                checked::Target.Binding, checked::Target.Part => return true
+                checked::Target.Temporary => return rows.value(facts, target.site) != null
+                checked::Target.Projection => return a.guard == checked::Guard.Always
+                checked::Target.Storage => {
+                    let row: ?checked::Storage = rows.storage_at(facts, target.place)
+                    if row == null {
+                        return false
+                    }
+                    match row.acquisition {
+                        checked::Acquisition.TaskArgument => return true
+                        _ => return false
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A target's kind, as a gap names it.
+fn target_tag(t: checked::Target) u8 {
+    match t {
+        checked::Target.Binding => return 0
+        checked::Target.Part => return 1
+        checked::Target.Temporary => return 2
+        checked::Target.Projection => return 3
+        checked::Target.Storage => return 4
+    }
 }
 
 struct ScanCursor {
@@ -579,6 +987,13 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.lhs })
         }
         checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
+        // Success of a result: the value it holds, if any, is its operand.
+        checked::ExprKind.Ok => {
+            let operand: ?checked::ExprId = k.operand
+            if operand != null {
+                p.work->push(ScanFrame.Expr{ expr: operand })
+            }
+        }
         checked::ExprKind.ArrayFilled => {
             let item: checked::Type = try p.array_item(m, rows, s, id)
             let seed: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
