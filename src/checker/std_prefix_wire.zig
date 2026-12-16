@@ -11,17 +11,43 @@ const C = @import("../checked.zig");
 const Buffer = std.ArrayList(u8);
 pub const Error = Allocator.Error || error{BadImage};
 const max_depth = 256;
+const inline_external: u32 = 0x80000000;
 
 /// External objects never enter the graph. Files are in canonical source
 /// order; each C table is identified by its importing file and ordered slot.
 pub const Bindings = struct {
     files: []const tables.FileScope,
+    /// A checked image carries C inputs directly, without checker scopes.
+    c_tables: ?[]const *const c.Table = null,
+
+    fn cRef(tables_: []const *const c.Table, comptime T: type, obj: *const T) Error!u32 {
+        for (tables_, 0..) |table, i| {
+            if (T == c.Table) {
+                if (table == obj) return @intCast(i);
+            } else {
+                for (table.functions.values(), 0..) |*entry, k| {
+                    if (entry == obj and i <= 0xffff and k <= 0xffff) return @intCast((k << 16) | i);
+                }
+            }
+        }
+        return error.BadImage;
+    }
+
+    fn cObject(tables_: []const *const c.Table, comptime T: type, ref: u32) Error!*const T {
+        const i = if (T == c.Function) ref & 0xffff else ref;
+        if (i >= tables_.len) return error.BadImage;
+        const table = tables_[i];
+        if (T == c.Table) return table;
+        if (ref >> 16 >= table.functions.count()) return error.BadImage;
+        return &table.functions.values()[ref >> 16];
+    }
 
     fn external(comptime T: type) bool {
         return T == diag.Source or T == tables.FileScope or T == C.Header or T == c.Table or T == c.Function;
     }
 
     fn identify(b: Bindings, comptime T: type, obj: *const T) Error!u32 {
+        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| return cRef(rows_, T, obj);
         for (b.files, 0..) |*f, i| {
             if (T == diag.Source) {
                 if (f.src == obj) return @intCast(i);
@@ -45,6 +71,7 @@ pub const Bindings = struct {
     }
 
     fn resolve(b: Bindings, comptime T: type, ref: u32) Error!*const T {
+        if (comptime T == c.Table or T == c.Function) if (b.c_tables) |rows_| return cObject(rows_, T, ref);
         const i = if (T == c.Function) ref & 0xffff else ref;
         if (i >= b.files.len) return error.BadImage;
         const f = &b.files[i];
@@ -89,7 +116,8 @@ fn check(key: u64, index: usize, data: []const u8) u64 {
     return std.hash.Wyhash.hash(key ^ index, data);
 }
 
-const Object = struct { address: usize, kind: u64 };
+const Items = []*C.Expr;
+const Object = struct { address: usize, kind: u64, extent: usize = 0 };
 
 pub const Encoder = struct {
     a: Allocator,
@@ -97,23 +125,97 @@ pub const Encoder = struct {
     objects: Buffer = .empty,
     ids: std.AutoHashMapUnmanaged(Object, u32) = .empty,
     scratch: Buffer = .empty,
+    pending: ?std.ArrayList(WriteObject) = null,
+
+    const WriteObject = struct {
+        obj: *const anyopaque,
+        count: usize = 0,
+        write: *const fn (*Encoder, WriteObject) Error!void,
+
+        fn items(value: Items) WriteObject {
+            return .{ .obj = @ptrCast(value.ptr), .count = value.len, .write = struct {
+                fn run(e: *Encoder, task: WriteObject) Error!void {
+                    try word(e.a, &e.scratch, task.count);
+                    if (task.count != 0) {
+                        const ptr: [*]const *C.Expr = @ptrCast(@alignCast(task.obj));
+                        for (ptr[0..task.count]) |item| try e.write(*C.Expr, item, 0);
+                    }
+                    try e.object(typeKey(Items), e.scratch.items);
+                }
+            }.run };
+        }
+
+        fn of(comptime T: type, obj: *const T) WriteObject {
+            return .{ .obj = obj, .write = struct {
+                fn run(e: *Encoder, task: WriteObject) Error!void {
+                    const value: *const T = @ptrCast(@alignCast(task.obj));
+                    try e.write(T, value.*, 0);
+                    try e.object(typeKey(T), e.scratch.items);
+                }
+            }.run };
+        }
+    };
+
+    /// Fixture references are resolved in encounter order, using a row queue
+    /// rather than recursing down an expression spine. The installed prefix
+    /// keeps its existing lazy, backward-reference format.
+    pub fn drain(e: *Encoder) Error![]const u32 {
+        var offsets: std.ArrayList(u32) = .empty;
+        var i: usize = 0;
+        while (i < e.pending.?.items.len) : (i += 1) {
+            const next = e.pending.?.items[i];
+            try offsets.append(e.a, std.math.cast(u32, e.objects.items.len) orelse return error.BadImage);
+            e.scratch.clearRetainingCapacity();
+            try next.write(e, next);
+        }
+        return offsets.items;
+    }
+
+    fn object(e: *Encoder, kind: u64, data: []const u8) Error!void {
+        const offset = e.objects.items.len;
+        try word(e.a, &e.objects, data.len);
+        try e.objects.appendSlice(e.a, &std.mem.toBytes(std.mem.nativeToLittle(u64, check(kind, offset, data))));
+        try e.objects.appendSlice(e.a, data);
+    }
 
     fn reference(e: *Encoder, comptime T: type, obj: *const T, depth: usize) Error!u32 {
-        if (comptime Bindings.external(T)) return e.bindings.identify(T, obj);
+        if (comptime Bindings.external(T)) {
+            if (e.pending == null or (T != diag.Source and T != c.Function)) return e.bindings.identify(T, obj);
+            if (e.bindings.identify(T, obj)) |id| return id else |_| {}
+        }
         const key: Object = .{ .address = @intFromPtr(obj), .kind = typeKey(T) };
         if (e.ids.get(key)) |id| return id;
+        if (e.pending != null) return e.enqueue(key, .of(T, obj), comptime Bindings.external(T));
         // Children precede their parent. A reference can only point back,
         // never form a cycle or name an unfinished object.
         const start = e.scratch.items.len;
         try e.write(T, obj.*, depth);
         const data = e.scratch.items[start..];
         const offset = std.math.cast(u32, e.objects.items.len) orelse return error.BadImage;
-        try word(e.a, &e.objects, data.len);
-        try e.objects.appendSlice(e.a, &std.mem.toBytes(std.mem.nativeToLittle(u64, check(key.kind, offset, data))));
-        try e.objects.appendSlice(e.a, data);
+        try e.object(key.kind, data);
         e.scratch.shrinkRetainingCapacity(start);
         try e.ids.put(e.a, key, offset);
         return offset;
+    }
+
+    fn enqueue(e: *Encoder, key: Object, task: WriteObject, external: bool) Error!u32 {
+        const queue = &e.pending.?;
+        if (queue.items.len >= inline_external) return error.BadImage;
+        const id: u32 = @as(u32, @intCast(queue.items.len)) | (if (external) inline_external else 0);
+        try queue.append(e.a, task);
+        try e.ids.put(e.a, key, id);
+        return id;
+    }
+
+    /// Folded array reads share their item run, not necessarily the Expr
+    /// header. Plan interns the run on its first read. Keep that sharing.
+    /// An empty run has no items to share and its address is arbitrary, so
+    /// every empty run is the same object.
+    fn itemRun(e: *Encoder, value: Items) Error!void {
+        const address = if (value.len == 0) 0 else @intFromPtr(value.ptr);
+        const key: Object = .{ .address = address, .kind = typeKey(Items), .extent = value.len };
+        const id = e.ids.get(key) orelse try e.enqueue(key, .items(value), false);
+        try word(e.a, &e.scratch, id);
     }
 
     pub fn write(e: *Encoder, comptime T: type, value: T, depth: usize) Error!void {
@@ -168,6 +270,7 @@ pub const Encoder = struct {
                     try word(e.a, &e.scratch, id);
                 },
                 .slice => {
+                    if (T == Items and e.pending != null) return e.itemRun(value);
                     try word(e.a, &e.scratch, value.len);
                     if (info.child == u8) try e.scratch.appendSlice(e.a, value) else for (value) |v| try e.write(info.child, v, d);
                 },
@@ -221,6 +324,7 @@ pub const Rows = struct {
         var cursor: Cursor = .{ .rest = bytes, .limit = d.objects.len };
         const value = try cursor.read(d, T, 0);
         if (cursor.rest.len != 0) return error.BadImage;
+        try d.drain();
         return value;
     }
 };
@@ -231,6 +335,33 @@ pub const Decoder = struct {
     objects: []const u8,
     loaded: std.AutoHashMapUnmanaged(Object, *anyopaque) = .empty,
     budget: usize = 256 * 1024 * 1024,
+    offsets: ?[]const u32 = null,
+    pending: std.ArrayList(ReadObject) = .empty,
+
+    const ReadObject = struct {
+        obj: *anyopaque,
+        cursor: Cursor,
+        read: *const fn (*Decoder, *anyopaque, *Cursor) Error!void,
+
+        fn of(comptime T: type, obj: *T, cursor: Cursor) ReadObject {
+            return .{ .obj = obj, .cursor = cursor, .read = struct {
+                fn run(d: *Decoder, raw: *anyopaque, at: *Cursor) Error!void {
+                    const dst: *T = @ptrCast(@alignCast(raw));
+                    dst.* = try at.read(d, T, 0);
+                }
+            }.run };
+        }
+    };
+
+    fn drain(d: *Decoder) Error!void {
+        var i: usize = 0;
+        while (i < d.pending.items.len) : (i += 1) {
+            var next = d.pending.items[i];
+            try next.read(d, next.obj, &next.cursor);
+            if (next.cursor.rest.len != 0) return error.BadImage;
+        }
+        d.pending.clearRetainingCapacity();
+    }
 
     pub fn allocate(d: *Decoder, comptime T: type, n: usize) Error![]T {
         const size = @max(1, @sizeOf(T));
@@ -239,20 +370,50 @@ pub const Decoder = struct {
         return d.a.alloc(T, n);
     }
 
-    fn reference(d: *Decoder, comptime T: type, offset: usize, limit: usize, depth: usize) Error!*T {
-        if (comptime Bindings.external(T)) return @constCast(try d.bindings.resolve(T, @intCast(offset)));
+    fn reference(d: *Decoder, comptime T: type, ref: usize, limit: usize, depth: usize) Error!*T {
+        if (comptime Bindings.external(T)) {
+            if (T != diag.Source and T != c.Function) return @constCast(try d.bindings.resolve(T, @intCast(ref)));
+            if (d.offsets == null or ref & inline_external == 0) return @constCast(try d.bindings.resolve(T, @intCast(ref)));
+        }
+        const ordinal = if (comptime Bindings.external(T)) ref & (inline_external - 1) else ref;
+        const offset = if (d.offsets) |offsets| if (ordinal < offsets.len) offsets[ordinal] else return error.BadImage else ref;
         if (offset > limit or limit - offset < 12) return error.BadImage;
         const key: Object = .{ .address = offset, .kind = typeKey(T) };
         if (d.loaded.get(key)) |p| return @ptrCast(@alignCast(p));
-        const size = artifact.word(d.objects, offset);
-        if (size > limit - offset - 12) return error.BadImage;
-        const bytes = try checked(key.kind, offset, d.objects[offset + 4 .. offset + 12 + size]);
-        var cursor: Cursor = .{ .rest = bytes, .limit = offset };
+        var cursor: Cursor = .{ .rest = try d.payload(key, limit), .limit = offset };
         const obj = &(try d.allocate(T, 1))[0];
+        if (d.offsets != null) {
+            cursor.limit = limit;
+            try d.loaded.put(d.a, key, obj);
+            try d.pending.append(d.a, .of(T, obj, cursor));
+            return obj;
+        }
         obj.* = try cursor.read(d, T, depth);
         if (cursor.rest.len != 0) return error.BadImage;
         try d.loaded.put(d.a, key, obj);
         return obj;
+    }
+
+    fn payload(d: *Decoder, key: Object, limit: usize) Error![]const u8 {
+        const offset = key.address;
+        if (offset > limit or limit - offset < 12) return error.BadImage;
+        const size = artifact.word(d.objects, offset);
+        if (size > limit - offset - 12) return error.BadImage;
+        return checked(key.kind, offset, d.objects[offset + 4 .. offset + 12 + size]);
+    }
+
+    fn itemRun(d: *Decoder, ordinal: u32, limit: usize) Error!Items {
+        const offsets = d.offsets.?;
+        if (ordinal >= offsets.len) return error.BadImage;
+        const key: Object = .{ .address = offsets[ordinal], .kind = typeKey(Items) };
+        var cursor: Cursor = .{ .rest = try d.payload(key, limit), .limit = limit };
+        const count = try cursor.read(d, u32, 0);
+        if (count != cursor.rest.len / 4 or cursor.rest.len % 4 != 0) return error.BadImage;
+        if (d.loaded.get(key)) |p| return @as([*]*C.Expr, @ptrCast(@alignCast(p)))[0..count];
+        const items = try d.allocate(*C.Expr, count);
+        try d.loaded.put(d.a, key, @ptrCast(items.ptr));
+        for (items) |*item| item.* = try cursor.read(d, *C.Expr, 0);
+        return items;
     }
 };
 
@@ -325,6 +486,7 @@ const Cursor = struct {
                 .one => d.reference(info.child, try cur.read(d, u32, next), cur.limit, next),
                 .slice => blk: {
                     const n = try cur.read(d, u32, next);
+                    if (T == Items and d.offsets != null) break :blk try d.itemRun(n, cur.limit);
                     if (T == []const u8) break :blk try cur.take(n);
                     if (info.child == u32) {
                         const raw = try cur.take(@as(usize, n) * 4);

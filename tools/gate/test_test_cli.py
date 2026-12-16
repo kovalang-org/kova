@@ -63,6 +63,18 @@ class Routing(unittest.TestCase):
             with self.subTest(path=path):
                 self.assertIn('cread-archive', steps(Diff((path,)))[0])
 
+    def test_seam_fixture_smoke_tracks_the_fixture_codec_and_checked_rows(self):
+        for path in ('src/checked.zig', 'src/seam_wire.zig', 'src/checker/std_prefix_wire.zig',
+                     'src/driver/front_fixture.zig', 'src/driver/fixture_rows.zig', 'src/core/backend_fixture.zig',
+                     'tools/selfhost/seam_fixtures.py', 'tools/selfhost/seam_smoke.kova'):
+            with self.subTest(path=path):
+                planned = steps(Diff((path,)))[0]
+                self.assertIn('seam-fixtures', planned)
+                self.assertIn('build', planned['seam-fixtures'].after)
+        for path in ('src/checker.zig', 'src/driver/route.zig', 'tools/selfhost/oracle.py'):
+            with self.subTest(path=path):
+                self.assertNotIn('seam-fixtures', steps(Diff((path,)))[0])
+
     def test_each_route_matches_its_paths_only(self):
         cases = {
             'tests/cases/programs/hello/expected.txt': {'case'},

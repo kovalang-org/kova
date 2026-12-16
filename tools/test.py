@@ -134,6 +134,10 @@ ROUTES = (
     Route('case runner', r'src/cases(?:/|\.zig$)', fast=frozenset({'check sample'})),
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/)', fast=frozenset({'selfhost'}),
           python=('tools/selfhost',)),
+    # The seam fixtures' writers and readers follow the checked row types: capture and replay one small program.
+    Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
+          r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_fixtures\.py|seam_smoke\.kova))$',
+          fast=frozenset({'seam-fixtures'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
@@ -270,7 +274,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'seam-fixtures', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -562,7 +566,7 @@ class Step:
 # Every other step starts at once, beside `build`, a `zig build` step too (docs, difftest, probes, cases):
 # Zig's cache builds an artifact two of them need once, and the install replaces a file whole.
 AFTER_BUILD = frozenset({'std-check', 'api', 'core', 'cli-smoke', 'compiler-build', 'c-table-parity', 'value-fuzz', 'check',
-                         *SUPPLEMENTAL, *TARGETS})
+                         'seam-fixtures', *SUPPLEMENTAL, *TARGETS})
 
 
 def routable_probe(name):
@@ -618,7 +622,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
         if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'compiler-build', 'compiler-tests'))
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
-                                                  'selfhost', 'c-table-parity', *SUPPLEMENTAL, *TARGETS))):
+                                                  'selfhost', 'c-table-parity', 'seam-fixtures', *SUPPLEMENTAL,
+                                                  *TARGETS))):
             # A host pass runs the installed runner.
             if name in AFTER_BUILD or name in HOST_PASSES:
                 after = ('build', *after)
@@ -731,6 +736,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     elif only == 'cli-smoke':
         needs_build = False
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
+    seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
     fixture = ['c-table-fixture'] if c_table else []
     if core_sections and (only == 'core' or not needs_build) and only != 'cli-smoke':
         add('build', 'kova for the core route', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
@@ -738,7 +744,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         runner = [] if only == 'std-check' else ['cases-runner']
         add('build', 'kova' + (' and the case runner' if runner else '') + ' for the checks below',
             [*heavy, 'zig', 'build', 'install', *runner, *fixture, VERIFY, '--summary', 'line'])
-    elif wants_cli or 'selfhost' in extra or only == 'selfhost' or c_table:
+    elif wants_cli or 'selfhost' in extra or only == 'selfhost' or c_table or seam:
         add('build', 'kova for the checks below', [*heavy, 'zig', 'build', 'install', *fixture, VERIFY, '--summary', 'line'])
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
@@ -746,6 +752,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     if c_table:
         add('c-table-parity', 'Zig and Kova C table readers on the native archive',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
+    if seam:
+        add('seam-fixtures', extra.get('seam-fixtures', '--only=seam-fixtures'),
+            [sys.executable, '-B', 'tools/selfhost/seam_fixtures.py', 'zig-out/bin/kova', 'tools/selfhost/seam_smoke.kova',
+             str(scratch / 'seam-fixtures')])
     if 'cread-archive' in extra or only == 'cread-archive':
         add('cread-archive', extra.get('cread-archive', '--only=cread-archive'),
             [*queued('build'), sys.executable, '-B', 'tools/check_cread_archive.py', str(scratch)], after=('build',))

@@ -24,7 +24,7 @@ const Event = struct { key: []const u8, kind: EventKind, outcome: Outcome, hash:
 const Role = enum { function, iterator, hoisted, writable, test_body, closure, generated };
 const Span = [2]u32;
 
-const File = struct {
+pub const File = struct {
     package: []const u8,
     path: []const u8,
 
@@ -896,6 +896,73 @@ const Encode = struct {
         try e.witness(h, ws, d.table);
     }
 
+    fn link(e: *Encode, x: *const C.Expr) Error!struct { index: usize, new: bool } {
+        const slot = try e.seen.getOrPut(e.a, x);
+        count(&e.edges, e.parent);
+        count(&e.edges, slot.index);
+        try e.refs.append(e.a, slot.index);
+        return .{ .index = slot.index, .new = !slot.found_existing };
+    }
+
+    fn expression(e: *Encode, x: *const C.Expr, index: usize) Error!void {
+        const parent = e.parent;
+        defer e.parent = parent;
+        e.parent = index + 1;
+        if (x.kind == .binary) return e.binary(x, index);
+        var node: Blake3 = .init(.{});
+        try e.value(&node, x.*);
+        e.seen.values()[index] = digest(&node);
+    }
+
+    /// Preserve the existing preorder of type and edge writes without using
+    /// the process stack for a long operator spine. The node's own hash can
+    /// wait: it contains two `expr` markers, not its children's hashes.
+    fn binary(e: *Encode, root: *const C.Expr, first: usize) Error!void {
+        const Turn = enum { lhs, rhs, finish };
+        const Frame = struct { x: *const C.Expr, index: usize, turn: Turn = .lhs };
+        var frames: std.ArrayList(Frame) = .empty;
+        defer frames.deinit(e.a);
+        try frames.append(e.a, .{ .x = root, .index = first });
+        while (frames.items.len != 0) {
+            const top = &frames.items[frames.items.len - 1];
+            const x = top.x;
+            const op = x.kind.binary;
+            e.parent = top.index + 1;
+            const operand = switch (top.turn) {
+                .lhs => lhs: {
+                    var unused: Blake3 = .init(.{});
+                    try e.ty(&unused, x.type);
+                    top.turn = .rhs;
+                    break :lhs op.lhs;
+                },
+                .rhs => rhs: {
+                    top.turn = .finish;
+                    break :rhs op.rhs;
+                },
+                .finish => {
+                    var node: Blake3 = .init(.{});
+                    bytes(&node, "type");
+                    bytes(&node, "binary");
+                    try e.value(&node, op.op);
+                    bytes(&node, "expr");
+                    bytes(&node, "expr");
+                    try e.value(&node, op.loc);
+                    const fields = @typeInfo(C.Expr).@"struct".field_names;
+                    comptime std.debug.assert(std.mem.eql(u8, fields[0], "type") and std.mem.eql(u8, fields[1], "kind"));
+                    inline for (fields[2..]) |field| try e.value(&node, @field(x, field));
+                    e.seen.values()[top.index] = digest(&node);
+                    _ = frames.pop();
+                    continue;
+                },
+            };
+            const child = try e.link(operand);
+            if (!child.new) continue;
+            if (operand.kind == .binary) {
+                try frames.append(e.a, .{ .x = operand, .index = child.index });
+            } else try e.expression(operand, child.index);
+        }
+    }
+
     fn value(e: *Encode, h: *Blake3, v: anytype) Error!void {
         const T = @TypeOf(v);
         if (T == C.Type) return e.ty(h, v);
@@ -924,20 +991,9 @@ const Encode = struct {
                     for (v) |x| try e.value(h, x);
                 },
                 .one => if (p.child == C.Expr) {
-                    const slot = try e.seen.getOrPut(e.a, v);
-                    const id = slot.index;
                     bytes(h, "expr");
-                    count(&e.edges, e.parent);
-                    count(&e.edges, id);
-                    try e.refs.append(e.a, id);
-                    if (!slot.found_existing) {
-                        const parent = e.parent;
-                        e.parent = id + 1;
-                        defer e.parent = parent;
-                        var node: Blake3 = .init(.{});
-                        try e.value(&node, v.*);
-                        e.seen.values()[id] = digest(&node);
-                    }
+                    const child = try e.link(v);
+                    if (child.new) try e.expression(v, child.index);
                 } else try e.value(h, v.*),
                 else => @compileError("Unsupported receipt pointer: " ++ @typeName(T)),
             },

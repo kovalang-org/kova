@@ -672,6 +672,8 @@ pub fn linkNativeExecutable(a: Allocator, io: Io, env: *const std.process.Enviro
         },
     };
     defer bundle.deinit();
+    if (@import("../seam_wire.zig").active) |sink|
+        @import("link_fixture.zig").archive(sink, bundle, laid, std.fs.path.basename(name), symbols);
     // A link of the names alone that fails links the archives, to fail as it reports.
     const data = (try static_closure.derive(a, &bundle, interface)) orelse
         return linkWith(a, io, report, machine, laid, bundle.crt, bundle.archives, name, symbols);
@@ -707,6 +709,8 @@ fn linkWith(a: Allocator, io: Io, report: *Io.Writer, machine: native_target.Mac
     };
     program.symbols = symbols;
     program.identifier = std.fs.path.basename(name);
+    if (@import("../seam_wire.zig").active) |sink|
+        @import("link_fixture.zig").bound(sink, machine, fragments, runtime, archives, program.identifier, symbols);
     var image: Image = .{ .a = a, .write_file = @import("../native/writer.zig").fileWriter(machine), .program = program };
     return image.output(a, io, report, name);
 }

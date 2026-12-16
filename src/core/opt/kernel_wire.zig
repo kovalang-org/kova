@@ -249,6 +249,41 @@ pub const Reader = struct {
         return v;
     }
 
+    pub fn flat(r: *Reader, a: A, comptime T: type) A.Error!T {
+        var d: Decode = .{ .a = a, .meta = r.*, .flat = true };
+        const value = try d.walk(T);
+        r.* = d.meta;
+        return value;
+    }
+
+    pub fn graph(in: *Reader, a: A) !G.Graph {
+        const lanes = try a.alloc(G.Ty, in.word());
+        const blocks = try a.alloc(G.Basic, in.word());
+        const insts = try a.alloc(G.Inst, in.word());
+        const slots = try a.alloc(G.Storage, in.word());
+        const items = try a.alloc(G.ItemBounds, in.word());
+        for (lanes) |*ty| ty.* = in.lane();
+        for (blocks) |*b| {
+            b.* = .{ .start = in.word(), .count = in.word(), .params = .{ .start = in.word(), .len = in.word() } };
+            b.term = if (in.word() != 0) try in.node(a, G.Term) else null;
+        }
+        for (insts) |*i| {
+            const result = in.word();
+            i.* = .{ .result = if (result == none) null else @fromBackingInt(result), .op = try in.node(a, G.Op) };
+        }
+        for (slots) |*s| s.* = in.storageRow();
+        for (items) |*i| i.* = try in.node(a, G.ItemBounds);
+        return .{
+            .a = a,
+            .shape = .{ .params = &.{}, .result = null, .foreign = true },
+            .types = .fromOwnedSlice(lanes),
+            .blocks = .fromOwnedSlice(blocks),
+            .insts = .fromOwnedSlice(insts),
+            .slots = .fromOwnedSlice(slots),
+            .item_bounds = .fromOwnedSlice(items),
+        };
+    }
+
     pub fn storageRow(r: *Reader) G.Storage {
         const size = r.word();
         const alignment = r.word();
@@ -269,21 +304,38 @@ pub const Reader = struct {
 
 const Decode = struct {
     a: A,
-    vs: Reader,
-    bs: Reader,
-    run: Reader,
-    keys: Reader,
+    vs: Reader = .{ .bytes = &.{} },
+    bs: Reader = .{ .bytes = &.{} },
+    run: Reader = .{ .bytes = &.{} },
+    keys: Reader = .{ .bytes = &.{} },
+    flat: bool = false,
     meta: Reader,
 
     fn walk(d: *Decode, comptime T: type) A.Error!T {
-        if (T == G.Value) return @fromBackingInt(d.vs.word());
-        if (T == G.Block) return @fromBackingInt(d.bs.word());
-        if (T == []const G.Value or T == []const G.Block) {
+        if (T == G.Shape and d.flat) {
+            const len = d.meta.word();
+            const before = d.meta.bytes.len;
+            var shape: T = undefined;
+            inline for (@typeInfo(T).@"struct".field_names) |name| @field(shape, name) = try d.walk(@FieldType(T, name));
+            if (before - d.meta.bytes.len != len) @panic("wrong shape length");
+            return shape;
+        }
+        if (T == G.Leaves and d.flat) {
+            var leaves: G.Leaves = .{ .size = d.meta.word(), .alignment = d.meta.word() };
+            const len = d.meta.word();
+            if (len > G.Leaves.max) @panic("wrong number of ABI leaves");
+            leaves.len = @intCast(len);
+            for (leaves.parts[0..len]) |*leaf| leaf.* = try d.walk(G.Leaves.Leaf);
+            return leaves;
+        }
+        if (!d.flat and T == G.Value) return @fromBackingInt(d.vs.word());
+        if (!d.flat and T == G.Block) return @fromBackingInt(d.bs.word());
+        if (!d.flat and (T == []const G.Value or T == []const G.Block)) {
             const out = try d.a.alloc(@typeInfo(T).pointer.child, d.run.bytes.len / 4);
             for (out) |*v| v.* = @fromBackingInt(d.run.word());
             return out;
         }
-        if (T == []const u64) {
+        if (!d.flat and T == []const u64) {
             const out = try d.a.alloc(u64, d.keys.bytes.len / 8);
             for (out) |*v| {
                 const lo: u64 = d.keys.word();
@@ -330,7 +382,15 @@ const Decode = struct {
                 },
                 .slice => {
                     const n = d.meta.word();
-                    if (p.child == u8) return d.meta.take(n);
+                    if (p.child == u8) {
+                        const bytes = d.meta.take(n);
+                        if (comptime std.meta.sentinel(T)) |end| {
+                            const out = try d.a.allocSentinel(u8, n, end);
+                            @memcpy(out, bytes);
+                            return out;
+                        }
+                        return bytes;
+                    }
                     const out = try d.a.alloc(p.child, n);
                     for (out) |*v| v.* = try d.walk(p.child);
                     return out;

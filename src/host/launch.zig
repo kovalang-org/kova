@@ -48,6 +48,7 @@ pub const report_controls = std.StaticStringMap(void).initComptime(.{
     .{"KOVA_INTERNAL_RESULT_HASHES"},
     .{"KOVA_INTERNAL_RESULT_HASHES_ALL"},
     .{"KOVA_INTERNAL_RESULT_HASHES_ONLY"},
+    .{"KOVA_INTERNAL_SEAM_FIXTURES"},
     .{"KOVA_INTERNAL_SPAN_STATS"},
     .{"KOVA_INTERNAL_STD_PACK_DIFF"},
     .{"KOVA_INTERNAL_STD_PACK_STATS"},

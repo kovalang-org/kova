@@ -548,7 +548,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
     }
     const timer = @import("../facts_census.zig").cpuNow;
     const check_start = if (facts_census != null) timer() else 0;
-    var module = try checker.check(arena, units, std_modules, &diags, checking, library);
+    var module = try checkWithFixture(arena, units, std_modules, &diags, checking, library);
     const hashes = @import("../result_hashes.zig");
     const dumping = if (hashes.active) |s| s.dumping else false;
     if (hashes.active) |s| if (s.prefix_diff) {
@@ -592,7 +592,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         // Collecting local types affects diagnostics and fix admission. The
         // dump observes this retry; only a fix trial needs its insertions.
         const own = try reparsed(arena, units, declared, rechecked, found.selection);
-        _ = try checker.check(arena, own, std_modules, &diags, checking, library);
+        _ = try checkWithFixture(arena, own, std_modules, &diags, checking, library);
         // The check for errors would hide the error the first check found, so a debug build stops.
         if (std.debug.runtime_safety and !std_erred and !checker.hasError(diags.items.items[before.len..]))
             @panic("a build has an error its check for errors doesn't find, and none in `std`'s own source");
@@ -639,7 +639,7 @@ pub fn diagnoseWith(arena: Allocator, io: Io, env: *const std.process.Environ.Ma
         checking.emit = emit_again;
         checking.export_facts = checking.emit;
         try again.checkingInput(arena, &found_again, own, &checking);
-        const made = try checker.check(arena, own, std_modules, &found_again, checking, library);
+        const made = try checkWithFixture(arena, own, std_modules, &found_again, checking, library);
         // Keep the build's own errors from the check whose fixes may name all of `std`.
         if (stdError(found_again.items.items)) {
             // The all-library check can see additional declaration errors.
@@ -1202,4 +1202,25 @@ fn reportUnformatted(arena: Allocator, diags: *diag.List, src: *const diag.Sourc
     try diff.writeFirstChange(&detail.writer, lines, "    ");
     if (detail.written().len == 0) try detail.writer.writeAll("    (only the line endings differ: each line ends in `\\n`, and the file in one)\n");
     try diags.addDetail(src, src.line_starts[line - 1], "format", "this file is not formatted", "run `kova check` or `kova test` without `--release`, which rewrites it like this:", detail.written());
+}
+
+fn checkWithFixture(arena: Allocator, units: []const checker.Unit, mods: []const []const u8, diags: *diag.List, opts: checker.CheckOptions, library: []const u8) !?C.Module {
+    const fixtures = @import("../seam_wire.zig");
+    if (fixtures.active) |sink| return checkRecording(arena, sink, units, mods, diags, opts, library);
+    return checker.check(arena, units, mods, diags, opts, library);
+}
+
+noinline fn checkRecording(arena: Allocator, sink: *@import("../seam_wire.zig").Sink, units: []const checker.Unit, mods: []const []const u8, diags: *diag.List, opts: checker.CheckOptions, library: []const u8) !?C.Module {
+    const front = @import("front_fixture.zig");
+    const index = sink.front;
+    front.record(sink, units, mods, opts, library, diags.items.items) catch |err| {
+        @import("../seam_wire.zig").failed(sink.*, "front.failed", err);
+        return checker.check(arena, units, mods, diags, opts, library);
+    };
+    var declarations: front.Declarations = .{ .sink = sink.*, .index = index };
+    var checking = opts;
+    checking.declarations = declarations.observer();
+    const module = try checker.check(arena, units, mods, diags, checking, library);
+    front.result(sink.*, index, module != null, diags.items.items) catch |err| @import("../seam_wire.zig").failed(sink.*, "diagnostics.failed", err);
+    return module;
 }

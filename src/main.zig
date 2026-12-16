@@ -307,6 +307,11 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     const out = &stdout.interface;
     const err_out = &stderr.interface;
     const batch = isCheckBatch(args);
+    const fixtures = @import("seam_wire.zig");
+    const capture = if (batch) null else env.get(fixtures.env_name);
+    var sink: fixtures.Sink = .{ .io = io, .a = arena, .dir = capture orelse "" };
+    if (capture != null) fixtures.active = &sink;
+    defer fixtures.active = null;
     const instances = @import("instances.zig");
     var census: instances.Census = .{};
     // Batch stdout is a per-row protocol; the optional process-wide census
@@ -413,6 +418,34 @@ noinline fn recordCoreGraphs(arena: Allocator, io: Io, env: *std.process.Environ
 /// can't read or write as `io_failure` words it. `WriteFailed`, a stream that failed, isn't
 /// written (see `runCli`).
 pub fn runReported(arena: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Writer, err_out: *Io.Writer, args: []const [:0]const u8) u8 {
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--internal-replay-checker")) {
+        @import("driver/front_fixture.zig").replay(arena, io, env, args[2], args[3], out) catch |err| {
+            err_out.print("checker fixture: {s}\n", .{@errorName(err)}) catch {};
+            return 1;
+        };
+        return 0;
+    }
+    if ((args.len == 3 or args.len == 6) and std.mem.eql(u8, args[1], "--internal-replay-core")) {
+        @import("driver/core_fixture.zig").replay(arena, io, env, args[2], args[3..], out) catch |err| {
+            err_out.print("core fixture: {s}\n", .{@errorName(err)}) catch {};
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 4 and std.mem.eql(u8, args[1], "--internal-replay-link")) {
+        @import("driver/link_fixture.zig").replay(arena, io, args[2], args[3]) catch |err| {
+            err_out.print("link fixture: {s}\n", .{@errorName(err)}) catch {};
+            return 1;
+        };
+        return 0;
+    }
+    if (args.len == 3 and std.mem.eql(u8, args[1], "--internal-replay-mir")) {
+        @import("core/backend_fixture.zig").replay(arena, io, args[2], err_out) catch |err| {
+            err_out.print("MIR fixture: {s}\n", .{@errorName(err)}) catch {};
+            return 1;
+        };
+        return 0;
+    }
     io_failure.reset();
     return run(arena, io, env, out, err_out, args) catch |err| {
         if (err == error.WriteFailed) return 1;

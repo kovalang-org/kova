@@ -94,10 +94,17 @@ pub fn derive(a: Allocator, bundle: *const link.Bundle, interface: Interface) Al
 
 fn deriveOrFail(a: Allocator, bundle: *const link.Bundle, interface: Interface) !?[]const u8 {
     const objects = (try reduced(a, bundle, interface)) orelse return null;
+    return try encodeObjects(a, objects[1..]);
+}
+
+pub fn encodeObjects(a: Allocator, objects: []const input.Object) ![]const u8 {
     var out: Writer.Allocating = .init(a);
     try out.writer.writeAll(magic);
-    try wire.putCount(&out.writer, objects.len - 1);
-    for (objects[1..]) |object| try encode(&out.writer, object);
+    try wire.putCount(&out.writer, objects.len);
+    for (objects) |object| {
+        if (object.refused != null) return error.UnsupportedObject;
+        try encode(&out.writer, object);
+    }
     return out.written();
 }
 

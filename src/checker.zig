@@ -566,7 +566,13 @@ pub fn prepareStd(arena: Allocator, input: []const Unit, std_modules: []const []
     return result;
 }
 
+pub const DeclarationRows = struct {
+    context: *anyopaque,
+    ready: *const fn (*anyopaque, *Table) anyerror!void,
+};
+
 pub const CheckOptions = struct {
+    declarations: ?DeclarationRows = null,
     packages: @import("checker/tables.zig").PackageRows = .{},
     /// Whole embedded library, separate from the package. Only link inputs
     /// are selected by module demand; it never filters the declaration rows.
@@ -764,6 +770,7 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
     const collected = try passOne(arena, input, std_modules, diags, options, if (prefix) |p| p.table else null) orelse return null;
     defer collected.deinit();
     const table = &collected.table;
+    if (options.declarations) |rows| try rows.ready(rows.context, table);
     const units = table.units;
     const files = table.list.files;
     const kernel = @import("checker/kernel_trace.zig");

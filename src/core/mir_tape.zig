@@ -9,6 +9,13 @@ const root = @import("root");
 pub const env_name = "KOVA_INTERNAL_MIR_KERNEL";
 pub const enabled = @hasDecl(root, "enable_mir_kernel") and root.enable_mir_kernel;
 pub threadlocal var active: ?*Trace = null;
+/// Independently scoped to the one selected graph being recorded or replayed.
+pub threadlocal var fixture: ?*Trace = null;
+
+pub inline fn observe(m: *const M.Func, reserved: u64, mode: A.Mode, plan: A.Plan) void {
+    if (comptime enabled) if (active) |trace| trace.body(m, reserved, mode, plan);
+    if (fixture) |trace| trace.body(m, reserved, mode, plan);
+}
 pub const magic = 0x3252494d; // MIR2
 pub const none = std.math.maxInt(u32);
 pub const end = none;

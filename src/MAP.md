@@ -62,6 +62,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`result_hashes.zig`](result_hashes.zig) — `KOVA_INTERNAL_RESULT_HASHES=FILE`: sorted, tab-separated results beside their keys.
 - [`runtime_index_gen.zig`](runtime_index_gen.zig) — Host build tool: specialize the static link to each installed runtime bundle.
 - [`scratch_arena.zig`](scratch_arena.zig) — A bump arena with one user: a command's arena (`main.zig`) and the compiler's scratch that dies at a pass or body boundary.
+- [`seam_wire.zig`](seam_wire.zig) — Command-local destinations for compiler seam observations.
 - [`std_artifact.zig`](std_artifact.zig) — Common header, lookup and publication of installed std packs and declarations.
 - [`std_c.zig`](std_c.zig) — Embedded `std` C headers and sources, with per-module materialization and object caching.
 - [`std_c_slots.zig`](std_c_slots.zig) — Ordered C module slots shared by the installed std assets and runtime.
@@ -190,6 +191,7 @@ See [README](README.md) for the pipeline and entry points.
 
 - [`abi.zig`](core/abi.zig) — C calling conventions as data (src/design/core-lowering.md, foreign bindings): one pure placement function per convention maps a signature, each by-value record flattened to its scalar leaves, to a `Plan` that says where every byte of every argument and of the result travels.
 - [`action_audit.zig`](core/action_audit.zig) — Checks that lowering consumes the checked cleanup points of one emitted body.
+- [`backend_fixture.zig`](core/backend_fixture.zig) — Selection/emission witnesses from actual post-Opt graphs, after late unroll.
 - [`bindings.zig`](core/bindings.zig) — Image-wide names and prototypes shared by the core code consumers.
 - [`bounds.zig`](core/bounds.zig) — Small, use-site bounds for integers.
 - [`build.zig`](core/build.zig) — Compile exactly the admitted image, using scratch that is reset per body.
@@ -215,6 +217,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`llvm.zig`](core/llvm.zig) — Print verified scalar core as LLVM IR.
 - [`mir_replay.zig`](core/mir_replay.zig) — Standalone ReleaseFast baseline: replay the compiler's actual allocator.
 - [`mir_tape.zig`](core/mir_tape.zig) — Portable projection of the selected MIR read by register allocation.
+- [`native_body.zig`](core/native_body.zig) — The native graph-to-fragment boundary, independent of discovery and linking.
 - [`occurrence.zig`](core/occurrence.zig) — Subtree cursor over owning-edge identities, including holes in instances.
 - [`opt_policy.zig`](core/opt_policy.zig) — Closed optimiser settings shared by planning and the pass driver.
 - [`os.zig`](core/os.zig) — Checked std::os declarations bind to C shims with scalar and address operands.
@@ -278,6 +281,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`build_outputs.zig`](driver/build_outputs.zig) — Private build products and their publication in the destination directory.
 - [`c_build.zig`](driver/c_build.zig) — Read C headers and build C objects and support code for system linking.
 - [`cli.zig`](driver/cli.zig) — The public command-line grammar.
+- [`core_fixture.zig`](driver/core_fixture.zig) — Replay planning, verified lowering and native emission from checked rows.
 - [`core_oracle.zig`](driver/core_oracle.zig) — Internal compiler probe: print core, ask Clang for an object, and pass its code to the same startup, runtime and link machinery as native core.
 - [`diagnose.zig`](driver/diagnose.zig) — Format, parse and check packages.
 - [`doc.zig`](driver/doc.zig) — `kova doc`: exact lookup, search, and export of topics and package APIs.
@@ -285,11 +289,14 @@ See [README](README.md) for the pipeline and entry points.
 - [`doc_topics.zig`](driver/doc_topics.zig) — Embedded Markdown topics (`docs/*.md`): frontmatter, section parsing, slugs, and lookup.
 - [`elf_keep.zig`](driver/elf_keep.zig) — Makes each symbol an ELF relocatable object defines local, but those a library exports, in kova itself, with no binutils tool: the one member of a library's `.a` (`library.zig`), where `ld -r` keeps every global, hidden or not, and a program that links two libraries, or defines a name a library's C does, would see each twice.
 - [`fixes.zig`](driver/fixes.zig) — Apply diagnostic edits and recheck them in isolation.
+- [`fixture_rows.zig`](driver/fixture_rows.zig) — Framing for inputs that carry checker rows.
 - [`fragment_cache_test.zig`](driver/fragment_cache_test.zig) — Check that the fragment loader borrows its bytes from the package store.
 - [`fragment_hashes.zig`](driver/fragment_hashes.zig) — Fragment cache keys and result hashes, in the image builder's scope.
+- [`front_fixture.zig`](driver/front_fixture.zig) — Snapshot the actual inputs to the package checker, including parsed/deferred declarations.
 - [`init.zig`](driver/init.zig) — Make a package in place, keeping any loose sources and publishing the manifest last.
 - [`iterator_captures_test.zig`](driver/iterator_captures_test.zig) — Check the capture list after checking a package that can reach the standard library.
 - [`library.zig`](driver/library.zig) — Write native C libraries and their public headers.
+- [`link_fixture.zig`](driver/link_fixture.zig) — The written linker consumes neutral fragments and its actual runtime inputs.
 - [`link_report.zig`](driver/link_report.zig) — Explain missing C inputs and linker failures.
 - [`native_build.zig`](driver/native_build.zig) — Build, link and launch native executables.
 - [`package_io.zig`](driver/package_io.zig) — Read package sources and replace source files and build products whole.
@@ -307,6 +314,7 @@ See [README](README.md) for the pipeline and entry points.
 - [`test_reach.zig`](driver/test_reach.zig) — What an in-memory test's helper is sent: the fragments its entry reaches through the named references the loader binds (`native/load.zig`), data relocations included, and nothing else.
 - [`test_replay.zig`](driver/test_replay.zig) — Render a test invocation for replay in a POSIX shell.
 - [`test_selection.zig`](driver/test_selection.zig) — Discover test names without checking their bodies, and select the inputs of a partial test build.
+- [`warm_fixture.zig`](driver/warm_fixture.zig) — A summary miss in the fragment store takes the same private materializer in a replay as in a build.
 
 ## host
 

@@ -23,7 +23,7 @@ pub fn header(l: *Lane, p: *const P.Plan, target: anytype, action: anytype, rout
         try l.register(e.name, key, variant);
         try l.row("entry");
         try w.print("{d}\t", .{i});
-        try l.writeBody(e.name);
+        try l.writeBody(e.name, w);
         try w.print("\t{x}\n", .{&l.hash(.{ e.shape, e.handoff, e.covered, e.summary != null, e.result_home, e.dev_operator, e.calls, e.referenced }, types)});
     }
     for (p.call_edges.items) |e| l.event("edge", .{ e[0], e[1] });

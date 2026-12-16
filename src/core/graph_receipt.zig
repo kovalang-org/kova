@@ -106,14 +106,14 @@ pub const Lane = struct {
         return l.names.get(name) orelse .{ .key = "", .variant = "generated" };
     }
 
-    pub fn writeBody(l: *const Lane, name: Name) Io.Writer.Error!void {
+    pub fn writeBody(l: *const Lane, name: Name, w: *Io.Writer) Io.Writer.Error!void {
         const body = l.bodyKey(name);
         if (body.key.len != 0) {
-            try l.d.w.print("{s}\t{s}", .{ body.key, body.variant });
+            try w.print("{s}\t{s}", .{ body.key, body.variant });
         } else {
             // Recipes have no checked body or source span. Keep that separate
             // from a source key, and preserve the recipe's logical names.
-            try l.d.w.print("-\t-\t0\t0\t{s}\tordinary\t{x}:{x}", .{ body.variant, name.scope, name.spelling });
+            try w.print("-\t-\t0\t0\t{s}\tordinary\t{x}:{x}", .{ body.variant, name.scope, name.spelling });
         }
     }
 
@@ -171,7 +171,7 @@ pub const Lane = struct {
             h.add(.blocks, block);
         }
         try l.row("graph");
-        try l.writeBody(name);
+        try l.writeBody(name, l.d.w);
         try l.d.w.print("\t{s}\t{s}", .{ stage, status });
         for (h.hashes[0..@backingInt(Field.row)]) |*b| try l.d.w.print("\t{x}", .{&finish(b)});
         try l.d.w.writeByte('\n');

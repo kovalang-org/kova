@@ -11,7 +11,7 @@ const plan = @import("../core/plan.zig");
 const hosted = @import("../host/hosted.zig");
 const host = @import("../host/target.zig");
 const Target = @import("../target.zig").Target;
-const Action = enum { build, run, tests };
+const Action = @import("core_fixture.zig").Action;
 const test_driver = @import("run_tests.zig");
 const TestRequest = struct {
     out: *Io.Writer,
@@ -231,6 +231,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         try stderr.print("error[not-supported]: a C library for {f} builds on a {f} machine, with its C compiler and C library: build it there; kova here builds programs for {f}\n", .{ r.target, r.target, r.target });
         return 1;
     }
+    const admitted = machine != null;
     const roots: []const u32 = if (r.action != .tests and r.module.main != null) &.{r.module.main.?} else &.{};
     const heap = r.runtime == .checked_heap;
     const V = @import("../core/values.zig");
@@ -268,10 +269,39 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
         p.hosted_program = true;
         machine = host_machine;
     };
-    try p.planCHandoff(try handoffEligible(&p, r.target));
+    const handoff = try handoffEligible(&p, r.target);
+    try p.planCHandoff(handoff);
     p.trace = layouts.error_traces;
     p.release = r.release;
     p.checks = r.checks;
+    if (@import("../seam_wire.zig").active) |sink| if (machine) |m| {
+        if (r.llvm_ir == null) record: {
+            if (inputs.summaries) |summaries| if (summaries.count() != 0) {
+                @import("warm_fixture.zig").record(sink.*, r.module, planning.replay().cache.?) catch |err| {
+                    @import("../seam_wire.zig").failed(sink.*, "warm.failed", err);
+                    break :record;
+                };
+            };
+            @import("core_fixture.zig").record(sink, r.module, .{
+                .machine = m,
+                .action = r.action,
+                .admission = if (r.library != null) .{ .library = admitted } else if (r.tests != null)
+                    .{ .tests = if (written_tests) .written else if (!admitted) .target else .allowed }
+                else
+                    .{ .program = if (admitted) .allowed else .unsupported_image },
+                .route = if (p.hosted()) .hosted else if (p.system_link) .system else .written,
+                .optimise = optimise,
+                .handoff = handoff,
+                .system_link = r.system_link,
+                .hosted_program = p.hosted_program,
+                .checked_heap = heap,
+                .sanitizer = sanitizer,
+                .trace = p.trace,
+                .release = r.release,
+                .checks = r.checks,
+            }) catch |err| @import("../seam_wire.zig").failed(sink.*, "core.failed", err);
+        }
+    };
     const graphs = @import("../core/graph_receipt.zig");
     const plan_receipt = @import("plan_receipt.zig");
     var graph_scratch: @import("../scratch_arena.zig") = undefined;

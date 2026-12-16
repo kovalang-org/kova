@@ -15,8 +15,8 @@ const Mir = @import("../mir/mir.zig");
 const FragmentCache = @import("fragment_cache.zig").Cache;
 const Constant = @import("constant.zig");
 const Scratch = @import("../scratch_arena.zig");
-const emit = @import("../mir/emit.zig");
-const emit_arm64 = @import("../mir/emit_arm64.zig");
+const NativeBody = @import("native_body.zig");
+const BackendFixture = @import("backend_fixture.zig");
 const translate = @import("translate.zig");
 const Task = @import("task_record.zig");
 const task_emit = @import("task_emit.zig");
@@ -59,6 +59,7 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
     }));
     var sink: Native = .{ .a = a, .planned = .{ .a = a }, .pointer_fixup = machine.pointerFixup(), .target = machine.target, .constants = .{ .a = a, .pointer = machine.pointerFixup() } };
     defer sink.rows.deinit();
+    if (@import("../seam_wire.zig").active) |recording| sink.fixture = BackendFixture.start(recording, machine);
     if (p.stdPack()) |pack| sink.std_link = .{ .pack = pack };
     sink.cache = try FragmentCache.open(a, p);
     bodies(a, p, &sink, replay) catch |err| switch (err) {
@@ -75,6 +76,7 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
     const start = sink.out.items.len;
     try sink.constants.fragments(&sink.out);
     if (sink.std_link) |*lib| try lib.finish(a, &sink.out, sink.out.items[start..]);
+    if (sink.fixture) |fixture| fixture.fragments(sink.out.items);
     return .{ .fragments = sink.out.items };
 }
 
@@ -1150,12 +1152,13 @@ const Native = struct {
     frame_limit: ?image.Name = null,
     /// The body the arm64 back end stopped at, and what in it.
     unsupported: ?image.Name = null,
-    gap: emit_arm64.Gap = .{ .what = "" },
+    gap: NativeBody.Gap = .{ .what = "" },
     planned: Planned,
     /// The read-only objects the emitted bodies name, each laid out once after them.
     constants: Constant.Pool,
     cache: ?FragmentCache = null,
     rows: Mir.Rows = .{},
+    fixture: ?BackendFixture.Capture = null,
     /// Bodies the image holds, each with its reserved place in `out`.
     held: std.ArrayList(Held) = .empty,
 
@@ -1245,40 +1248,35 @@ const Native = struct {
     fn fragment(n: *Native, built: *const G.Graph, name: image.Name, visibility: Bindings.Visibility, bindings: Bindings.Set, p: *const plan.Plan) !image.Fragment {
         const g = if (p.optimise.unroll) try unrolled(built, name, bindings, p.optimise.report) else built;
         if (p.optimise.unroll) if (Receipt.lane) |l| l.observe(name, "unroll", if (g == built) "unchanged" else "edited", g, p.module.typeDecls());
-        const selected = try Mir.selectWithRows(g, .{
-            .rules = switch (n.target.arch) {
-                .x86_64 => &@import("../mir/x86_64_env.zig").rules,
-                // Apple's arm64 C convention differs from AAPCS64 in its placement alone.
-                .arm64 => if (n.target.os == .macos) &@import("../mir/arm64_env.zig").apple_rules else &@import("../mir/arm64_env.zig").rules,
-            },
+        const opts: NativeBody.Options = .{
+            .target = n.target,
             .direct_code = p.release and p.optimise.passes.contains(.specialise),
-            .mul_immediate = p.release,
-            .matcher = p.release,
-            .scalar_float = p.release,
+            .release = p.release,
             .schedule_float = p.release and !p.system_link and p.sanitizer == .none,
-            .shifted_operands = p.release,
-            .block_layout = p.release,
             .read_seed = !p.library,
-            .shapes = bindings.shapes,
-        }, &n.rows);
-        defer n.rows.recycle(&selected);
-        const mode: @import("../mir/allocate.zig").Mode = if (p.release) .full else .fast;
-        const emitted = (switch (n.target.arch) {
-            .x86_64 => emit.fragment(n.a, &selected, name, bindings, &n.constants, mode),
-            .arm64 => emit_arm64.fragment(n.a, &selected, name, bindings, &n.constants, mode, &n.gap),
-        }) catch |err| {
+        };
+        const ordinal = if (n.fixture) |*fixture| fixture.pick(g) else null;
+        var trace: BackendFixture.Tape.Trace = undefined;
+        if (ordinal != null) trace = .{};
+        defer if (ordinal != null) trace.deinit();
+        const emitted = emitBody(n, g, name, bindings, opts, if (ordinal != null) &trace else null) catch |err| {
             if (err == error.FrameLimit) n.frame_limit = name;
             if (err == error.Unsupported) n.unsupported = name;
             return err;
         };
-        var f = try checkedWithCopies(p, emitted, name, &n.planned, bindings.copies);
-        if (visibility == .exported) {
-            const symbols = try n.a.dupe(image.Symbol, f.symbols);
-            const def = symbols[0].linkage.global;
-            symbols[0].linkage = .{ .exported = def };
-            f.symbols = symbols;
-        }
+        const f = try NativeBody.visibility(n.a, try checkedWithCopies(p, emitted, name, &n.planned, bindings.copies), visibility);
+        if (ordinal) |i| n.fixture.?.observe(i, g, name, bindings, visibility, opts, f, &trace);
         return f;
+    }
+
+    fn emitBody(n: *Native, g: *const G.Graph, name: image.Name, bindings: Bindings.Set, opts: NativeBody.Options, trace: ?*BackendFixture.Tape.Trace) !image.Fragment {
+        if (trace) |t| {
+            const outer = BackendFixture.Tape.fixture;
+            BackendFixture.Tape.fixture = t;
+            defer BackendFixture.Tape.fixture = outer;
+            return NativeBody.fragment(n.a, g, name, bindings, &n.constants, opts, &n.rows, &n.gap);
+        }
+        return NativeBody.fragment(n.a, g, name, bindings, &n.constants, opts, &n.rows, &n.gap);
     }
 };
 

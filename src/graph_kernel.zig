@@ -20,7 +20,7 @@ const Body = struct {
     fn read(a: A, in: *wire.Reader) !Body {
         const inputs = in.word();
         const join = in.word() != 0;
-        var old = try readGraph(a, in);
+        var old = try in.graph(a);
         // Emit consults only the input lane prefix, not the ABI.
         old.shape.params = old.types.items[0..inputs];
         const terms = try a.alloc(?G.Term, old.blocks.items.len);
@@ -56,34 +56,6 @@ const Body = struct {
         };
     }
 };
-
-fn readGraph(a: A, in: *wire.Reader) !G.Graph {
-    const types = try a.alloc(G.Ty, in.word());
-    const blocks = try a.alloc(G.Basic, in.word());
-    const insts = try a.alloc(G.Inst, in.word());
-    const slots = try a.alloc(G.Storage, in.word());
-    const items = try a.alloc(G.ItemBounds, in.word());
-    for (types) |*ty| ty.* = in.lane();
-    for (blocks) |*b| {
-        b.* = .{ .start = in.word(), .count = in.word(), .params = .{ .start = in.word(), .len = in.word() } };
-        b.term = if (in.word() != 0) try in.node(a, G.Term) else null;
-    }
-    for (insts) |*i| {
-        const result = in.word();
-        i.* = .{ .result = if (result == wire.none) null else @fromBackingInt(result), .op = try in.node(a, G.Op) };
-    }
-    for (slots) |*s| s.* = in.storageRow();
-    for (items) |*i| i.* = try in.node(a, G.ItemBounds);
-    return .{
-        .a = a,
-        .shape = .{ .params = &.{}, .result = null, .foreign = true },
-        .types = .fromOwnedSlice(types),
-        .blocks = .fromOwnedSlice(blocks),
-        .insts = .fromOwnedSlice(insts),
-        .slots = .fromOwnedSlice(slots),
-        .item_bounds = .fromOwnedSlice(items),
-    };
-}
 
 fn readLeaves(in: *wire.Reader) ?G.Leaves {
     const n = in.word();
@@ -152,7 +124,7 @@ pub fn main(init: std.process.Init) !void {
         }
         out.bytes.clearRetainingCapacity();
         if (transport) {
-            const old = try readGraph(decoded.allocator(), &in);
+            const old = try in.graph(decoded.allocator());
             const shapes = try readShapes(decoded.allocator(), &in, &old);
             for (0..reps) |i| {
                 const graph = (try Transport.rewrite(pass.allocator(), &old, shapes)) orelse return error.UneditedTransportBody;
