@@ -202,6 +202,7 @@ fn one(
     for row in m.prefix_function_rows() {
         add_function(m, row.function, row.slot, entries, mut by_key, mut targets)
     }
+    let owners: List<core::EmptyOwnerLayout> = held_owners(m, index)
     for frame in frames {
         tally.frames += 1
         let key: ?String = frame.key
@@ -219,17 +220,29 @@ fn one(
             continue
         }
         let f: checked::Function = function_at(m, prefix, slot)
+        if f.iterator_ {
+            // A producer's entry takes its consumer's code and context too.
+            tally->skip("iterator bodies (producer entries not ported)")
+            continue
+        }
         if f.runtime != null {
             // Plan gives these an intrinsic, os or checked-math recipe body.
             tally->skip("runtime-bound std functions (recipe bodies not ported)")
             continue
         }
-        let plan: ?core::BodyPlan = body_plan(m, f, options)
+        let plan: ?core::BodyPlan = body_plan(m, f, options, owners)
         if plan == null {
-            tally->skip("signatures with a formal or result that is not a scalar")
+            tally->skip("results that are not one scalar lane")
             continue
         }
-        let lowered: !core::LowerFault = lower->lower(m.bodies, f.body, plan, targets)
+        // Lane transport passes a small home in lanes, which this
+        // stand-in does not derive: such an entry's recorded lanes differ.
+        let recorded: ?core::RecordedEntry = core::recorded_entry(rows, 0, frame.ordinal)
+        if recorded != null && recorded.inputs != plan.inputs {
+            tally->skip("entries whose homes travel in lanes")
+            continue
+        }
+        let lowered: !core::LowerFault = lower->lower(m, f.body, plan, targets)
         if lowered.error != null {
             match lowered.error {
                 core::LowerFault.Unsupported => {
@@ -369,8 +382,14 @@ fn add_function(
 }
 
 /// Plan's stand-in: the ordinary private entry passes each scalar formal in
-/// its lane, then the caller's site; a scalar result comes back in its lane.
-fn body_plan(m: checked::Module, f: checked::Function, options: seam::OptionsRow) ?core::BodyPlan {
+/// its lane and any other by its home's address, then the caller's site; a
+/// scalar result comes back in its lane.
+fn body_plan(
+    m: checked::Module,
+    f: checked::Function,
+    options: seam::OptionsRow,
+    owners: []core::EmptyOwnerLayout,
+) ?core::BodyPlan {
     let body: checked::Body = m.bodies.body(f.body)
     if f.params > body.locals.count {
         return null
@@ -379,9 +398,10 @@ fn body_plan(m: checked::Module, f: checked::Function, options: seam::OptionsRow
     for local in m.bodies.local_run(body.locals)[0..<usize(f.params)] {
         let lane: ?core::Lane = core::scalar_lane(local.type)
         if lane == null {
-            return null
+            lanes->push(core::Lane.Ptr)
+        } else {
+            lanes->push(lane)
         }
-        lanes->push(lane)
     }
     lanes->push(core::Lane.Ptr)
     let ret: ?checked::Type = f.ret
@@ -414,14 +434,81 @@ fn body_plan(m: checked::Module, f: checked::Function, options: seam::OptionsRow
     return core::BodyPlan{
         inputs: own lanes,
         result: result,
-        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        empty_owners: owners.clone(),
         checked: options.checks,
         compact_copies: !options.release,
         // forward-snapshots, path-leaves or memory
         snapshot_copies: (options.passes & 0x68) != 0,
-        split_record_init: false,
+        // a release build's memory pass, unsanitized
+        split_record_init: options.release
+        && (options.passes & 0x40) != 0
+        && options.sanitizer == 0,
         sanitizer: options.sanitizer,
         trace: options.trace,
         trace_name: own trace_name,
+        literal_switches: (options.settings & 2) != 0,
+        // simplify with its places rule; hoist-invariants
+        input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
+        hoist_invariants: (options.passes & 0x1000) != 0,
     }
+}
+
+/// Records of the package with no fields but a cleanup to run, and the
+/// cleanup bindings Plan gave them.
+fn held_owners(m: checked::Module, index: String) List<core::EmptyOwnerLayout> {
+    var owners = List<core::EmptyOwnerLayout>.new()
+    let runner: ?u32 = binding(index, "(\"core cleanup\",\"run\")")
+    let image: ?checked::Image = m.image
+    if runner == null || image == null {
+        return owners
+    }
+    for k, row in m.type_rows() {
+        if !row.needs_drop || row.fields.count != 0 || row.variants != null {
+            continue
+        }
+        let name: []u8 = m.text(row.name)
+        let type_id: String = "NA0:${name.len()}:${String.over(name)}0:"
+        let step: ?u32 = binding(
+            index,
+            "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
+        )
+        let layout: ?checked::Layout = row.layout
+        if step != null {
+            let alignment: u32
+            if layout != null {
+                alignment = u32(layout.align)
+            } else {
+                alignment = 1
+            }
+            owners->push(
+                core::EmptyOwnerLayout{
+                    type: checked::Type.of_named(image.prefix_types + u32(k)),
+                    align_bytes: alignment,
+                    drop_runner: runner,
+                    drop_step: step,
+                },
+            )
+        }
+    }
+    return owners
+}
+
+/// The ordinal of a `graphs.tsv` binding row naming `name`.
+fn binding(index: String, name: String) ?u32 {
+    for line in index.lines() {
+        if !line.starts_with("binding\t0\t") {
+            continue
+        }
+        var field: usize = 0
+        for part in line.split("\t") {
+            if field == 3 && part.contains(",${name},") {
+                let open: String = part.trim_prefix("(")
+                for number in open.split(",") {
+                    return u32.parse(number)
+                }
+            }
+            field += 1
+        }
+    }
+    return null
 }

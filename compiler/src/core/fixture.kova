@@ -1307,6 +1307,57 @@ pub fn replay_graph_rows(source: String, target: String, io: std::Io) !ReplayErr
     }
 }
 
+/// A recorded frame's entry shape: its input lanes, in order, and its
+/// result lane. The shape is Plan's output, which a lowering consumes.
+pub struct RecordedEntry {
+    pub inputs: List<Lane>,
+    pub result: ?Lane,
+}
+
+/// The entry shape of the pre-opt frame `ordinal` of `lane` in a graph
+/// fixture, or null when the fixture has no such frame.
+pub fn recorded_entry(rows: []u8, lane: u32, ordinal: u32) ?RecordedEntry {
+    let frame: ?[]u8 = find_frame(rows, lane, ordinal)
+    if frame == null {
+        return null
+    }
+    var f = Fixture{ .. }
+    f->read(frame_graph(frame))
+    var inputs = List<Lane>.new()
+    for k in 0..<usize(f.sig.inputs) {
+        inputs->push(f.g.lanes[k])
+    }
+    return RecordedEntry{ inputs: own inputs, result: f.sig.result }
+}
+
+/// The pre-opt frame (kind 0, the only kind that carries a graph with its
+/// index) `ordinal` of `lane`, from its byte count to its end.
+fn find_frame(rows: []u8, lane: u32, ordinal: u32) ?[]u8 in rows {
+    if rows.len() < 4 || rows[0..<4] != [67, 71, 73, 51] {
+        panic("not a core graph fixture")
+    }
+    var r = Reader{ at: 4 }
+    for {
+        let start: usize = r.at
+        let count = usize(r->word(rows))
+        if count == 0 {
+            return null
+        }
+        let frame: []u8 = r->take(rows, count)
+        var head = Reader{ .. }
+        if head->word(frame) == lane && head->word(frame) == ordinal && head->word(frame) == 0 {
+            return rows[start..<r.at]
+        }
+    }
+}
+
+/// A frame's graph rows, without its index rows.
+fn frame_graph(frame: []u8) []u8 in frame {
+    var head = Reader{ at: 16 }
+    let graph_size = usize(head->word(frame))
+    return frame[head.at..<(head.at + graph_size)]
+}
+
 /// How a lowered graph's frame compares with the recorded one.
 pub struct FrameComparison {
     /// The recorded fixture has a frame for this lane and ordinal.
@@ -1332,51 +1383,36 @@ pub fn compare_frame(
     ix: Index,
 ) FrameComparison {
     var out = FrameComparison{ .. }
-    if rows.len() < 4 || rows[0..<4] != [67, 71, 73, 51] {
-        panic("not a core graph fixture")
-    }
-    var r = Reader{ at: 4 }
-    for {
-        let count = usize(r->word(rows))
-        if count == 0 {
-            return out
-        }
-        let start: usize = r.at
-        let frame: []u8 = r->take(rows, count)
-        var head = Reader{ .. }
-        // Only a pre-opt frame (kind 0) carries a graph with its index.
-        if head->word(frame) != lane || head->word(frame) != ordinal || head->word(frame) != 0 {
-            continue
-        }
-        out.found = true
-        let graph_size = usize(head->word(frame))
-        var f = Fixture{ .. }
-        f->read(frame[head.at..<(head.at + graph_size)])
-        f.sig = sig
-        f.results->clear()
-        var w = Writer{ .. }
-        w->word(0)
-        w->word(lane)
-        w->word(ordinal)
-        w->word(0)
-        w->word(0)
-        w->graph(g, payloads, f)
-        w->patch(16, w.bytes.len() - 20)
-        w->index_rows(ix)
-        w->patch(0, w.bytes.len() - 4)
-        let recorded: []u8 = rows[(start - 4)..<(start + count)]
-        let mine: []u8 = w.bytes[0..<w.bytes.len()]
-        out.bytes = mine.len()
-        for i in 0..<mine.len() {
-            if i >= recorded.len() || mine[i] != recorded[i] {
-                out.first = i
-                break
-            }
-        }
-        if out.first == null && mine.len() != recorded.len() {
-            out.first = mine.len()
-        }
-        out.written = own w.bytes
+    let recorded: ?[]u8 = find_frame(rows, lane, ordinal)
+    if recorded == null {
         return out
     }
+    out.found = true
+    var f = Fixture{ .. }
+    f->read(frame_graph(recorded))
+    f.sig = sig
+    f.results->clear()
+    var w = Writer{ .. }
+    w->word(0)
+    w->word(lane)
+    w->word(ordinal)
+    w->word(0)
+    w->word(0)
+    w->graph(g, payloads, f)
+    w->patch(16, w.bytes.len() - 20)
+    w->index_rows(ix)
+    w->patch(0, w.bytes.len() - 4)
+    let mine: []u8 = w.bytes[0..<w.bytes.len()]
+    out.bytes = mine.len()
+    for i in 0..<mine.len() {
+        if i >= recorded.len() || mine[i] != recorded[i] {
+            out.first = i
+            break
+        }
+    }
+    if out.first == null && mine.len() != recorded.len() {
+        out.first = mine.len()
+    }
+    out.written = own w.bytes
+    return out
 }

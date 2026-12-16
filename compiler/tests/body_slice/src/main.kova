@@ -40,7 +40,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     }
     let receipt: bool = args[1] == "receipt"
     let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
-    var bodies = checked::Bodies.new()
+    var module = checked::Module.new()
     var workspace = checker::BodyWorkspace.new()
     var lower = core::BodyLowering.new()
     var failures: u32 = 0
@@ -48,7 +48,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
             failures += try one(
-                mut bodies,
+                mut module,
                 mut workspace,
                 mut lower,
                 image,
@@ -200,7 +200,7 @@ struct Checked {
 /// Run check `check` recorded in `dir` over every function of its file, and
 /// return how many of its comparisons differ or are unmatched.
 fn one(
-    bodies: mut checked::Bodies,
+    module: mut checked::Module,
     workspace: mut checker::BodyWorkspace,
     lower: mut core::BodyLowering,
     installed: Installed,
@@ -370,7 +370,7 @@ fn one(
     // The file's constants are worked out first, in declaration order. The
     // first check of a refused build stops at their errors, before any body.
     let refused_constants: List<String> = workspace->check_constants(
-        mut bodies,
+        mut module.bodies,
         src,
         file,
         input,
@@ -463,7 +463,7 @@ fn one(
         input.result = sig.result
         input.view = sig.view
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
-            mut bodies,
+            mut module.bodies,
             mut src,
             mut file,
             i,
@@ -484,7 +484,7 @@ fn one(
                 checker::BodyOutcome.Published => {
                     fate = Fate.Published{ body: outcome.body }
                     published += 1
-                    if bodies.body(outcome.body).erred {
+                    if module.bodies.body(outcome.body).erred {
                         erred = true
                     }
                 }
@@ -540,10 +540,10 @@ fn one(
         let fate: Fate = f.fate
         match fate {
             Fate.Published => {
-                let body: checked::Body = bodies.body(fate.body)
+                let body: checked::Body = module.bodies.body(fate.body)
                 if body.erred {
                     let skipped_lowering: !core::LowerFault = lower->lower(
-                        bodies,
+                        module,
                         fate.body,
                         f.empty_plan(),
                         core::CallTargets.new(),
@@ -586,10 +586,18 @@ fn one(
         panic("an accepted check has a checked image")
     }
     if receipt {
-        failures += try checked_receipt(bodies, checked_fns, input.types, core_rows, src, dir, io)
+        failures += try checked_receipt(
+            module.bodies,
+            checked_fns,
+            input.types,
+            core_rows,
+            src,
+            dir,
+            io,
+        )
     }
     failures += try graphs(
-        bodies,
+        module,
         mut lower,
         checked_fns,
         input.types,
@@ -654,7 +662,7 @@ fn (f: Checked).empty_plan() core::BodyPlan {
 /// whose facts (a call's) are not sealed yet, is skipped, and named. Returns how many frames differ or are unmatched,
 /// on either side.
 fn graphs(
-    bodies: checked::Bodies,
+    module: checked::Module,
     lower: mut core::BodyLowering,
     fns: []Checked,
     types: checker::TypeStore,
@@ -707,7 +715,7 @@ fn graphs(
             Fate.Published => id = fate.body
             _ => continue
         }
-        if bodies.body(id).facts == null {
+        if module.bodies.body(id).facts == null {
             // Checked, but its facts (a call's) are not sealed by this port yet.
             if unsealed.len() != 0 {
                 unsealed->append(", ")
@@ -761,8 +769,12 @@ fn graphs(
             sanitizer: options.sanitizer,
             trace: options.trace,
             trace_name: own trace_name,
+            literal_switches: (options.settings & 2) != 0,
+            // simplify with its places rule; hoist-invariants
+            input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
+            hoist_invariants: (options.passes & 0x1000) != 0,
         }
-        let lowered: !core::LowerFault = lower->lower(bodies, id, plan, core::CallTargets.new())
+        let lowered: !core::LowerFault = lower->lower(module, id, plan, core::CallTargets.new())
         if lowered.error != null {
             match lowered.error {
                 core::LowerFault.Unsupported => {
@@ -775,14 +787,14 @@ fn graphs(
                 _ => panic("invalid lowering for ${f.name}: ${lowered.error}")
             }
         }
-        let facts_id: ?checked::FactsId = bodies.body(id).facts
+        let facts_id: ?checked::FactsId = module.bodies.body(id).facts
         if facts_id == null {
             panic("an unsealed body was lowered")
         }
         let facts: checked::Template = (
-            bodies
+            module.bodies
             .fact_rows()
-            .template(bodies.fact_rows().facts(facts_id).template)
+            .template(module.bodies.fact_rows().facts(facts_id).template)
         )
         let graph: core::Graph = lower.verified_graph()
         try stdout::print(

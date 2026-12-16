@@ -1,0 +1,944 @@
+//! Statement turns: blocks, `if` chains, loops and ranges, `match`,
+//! `return`, `break` and `continue`, declarations and assignments.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+/// An `if` chain: its conditions are walked first in the facts, its arms
+/// after them, so each keeps its own position.
+struct IfChain {
+    conds: checked::ExprRun,
+    blocks: checked::Run<checked::Block>,
+    /// The condition being tested, or whose arm just ran.
+    at: u32,
+    /// Where the next condition's occurrences start.
+    cond_at: u32,
+    /// Where the next arm's occurrences start.
+    arm_at: u32,
+    done: BlockId,
+    no: BlockId,
+    reaches: bool,
+}
+
+/// A counted loop after its bounds.
+struct RangeState {
+    head: BlockId,
+    step: BlockId,
+    done: BlockId,
+    index: ValueId,
+    limit: ValueId,
+    one: ValueId,
+    inclusive: bool,
+    reversed: bool,
+}
+
+/// An open `match` on a scalar.
+struct MatchState {
+    site: checked::OccId,
+    values: checked::Run<checked::Values>,
+    arms: checked::Run<u32>,
+    blocks: checked::Run<checked::Block>,
+    /// The next value to test.
+    next: u32,
+    scalar: ?ValueId = null,
+    join: ?BlockId = null,
+    /// Where the arm just lowered falls through to when its test fails.
+    no: ?BlockId = null,
+    /// The arm just lowered is the last block's, which runs when no other does.
+    last: bool = false,
+    /// The bindings chosen before the arm.
+    chosen: u32 = 0,
+    /// A switch dispatches to each arm but the last from its own block,
+    /// these blocks in arm order and then the last arm's.
+    arms_from: ?BlockId = null,
+}
+
+/// A statement whose occurrence `at` was just taken, other than a call, an
+/// evaluation or a panic: it pushes its turns, or finishes at once.
+fn (w: mut BodyLowering)->control(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    stmt: checked::Stmt,
+    plan: BodyPlan,
+) !LowerFault {
+    match stmt {
+        checked::Stmt.If => try w->if_start(m, body, mut cursor, stmt.conds, stmt.blocks)
+        checked::Stmt.Block => w.frames->push(LowerFrame.Block{ stmts: stmt.stmts, end: stmt.end })
+        checked::Stmt.Ret => {
+            let returned: ?checked::ExprId = stmt.value
+            if returned == null {
+                if body.result != null {
+                    return LowerFault.BadFacts
+                }
+                try w->actions(m.bodies, body, at, checked::PointRole.Returned, plan, stmt.loc)
+                w.graph->end(Term.Ret{ value: null })
+                return
+            }
+            let row: checked::Boundary = try binding_boundary(m, body, at)
+            if row.input.index != cursor.next || row.role != checked::BoundaryRole.Returned {
+                return LowerFault.BadFacts
+            }
+            w.frames->push(
+                LowerFrame.Deliver{
+                    site: at,
+                    output: Output.Return{ lane: plan.result },
+                    at: stmt.loc,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: returned, place: false })
+        }
+        checked::Stmt.Local => {
+            let init: ?checked::ExprId = stmt.value
+            if init == null {
+                try w->actions(m.bodies, body, at, checked::PointRole.Install, plan, null)
+                return
+            }
+            // A drop as the binding is installed names its initializer's line.
+            let first: checked::Expr = m.bodies.expr(init)
+            var loc: ?checked::Loc = null
+            match first.kind {
+                checked::ExprKind.StructLit => loc = first.kind.loc
+                _ => {}
+            }
+            w.frames->push(
+                LowerFrame.Deliver{
+                    site: at,
+                    output: Output.Install{ binding: stmt.local },
+                    at: loc,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: init, place: false })
+        }
+        checked::Stmt.Assign => try w->assign_start(m, body, mut cursor, at, stmt.assign, plan)
+        checked::Stmt.Loop => {
+            let head: BlockId = w.graph->block([])
+            let done: BlockId = w.graph->block([])
+            w.graph->end(Term.Jump{ to: head, args: Run<ValueId>{ .. } })
+            w.graph->begin(head)
+            let cond: ?checked::ExprId = stmt.cond
+            w.frames->push(LowerFrame.LoopEnd{ site: at, conditional: cond != null, outer: w.loop })
+            w.frames->push(
+                LowerFrame.LoopBody{
+                    body: stmt.body,
+                    end: stmt.body_end,
+                    target: LoopTarget{ head: head, leave: done, .. },
+                },
+            )
+            if cond != null {
+                w.frames->push(LowerFrame.LoopTest{ done: done })
+                w.frames->push(LowerFrame.Expr{ expr: cond, place: false })
+            }
+        }
+        checked::Stmt.Range => {
+            let range: checked::RangeLoop = stmt.range
+            if range.prefix_run != null {
+                return Form.Statement.unsupported()
+            }
+            w.frames->push(LowerFrame.RangeBounds{ site: at, range: range, first: null })
+            w.frames->push(LowerFrame.Expr{ expr: range.start, place: false })
+        }
+        checked::Stmt.Match => {
+            let x: checked::Match = stmt.match_
+            if x.null_block != null {
+                return Form.Match.unsupported()
+            }
+            if x.blocks.count == 0 {
+                return LowerFault.BadFacts
+            }
+            let state = u32(w.matches.len())
+            w.matches->push(
+                MatchState{
+                    site: at,
+                    values: x.values,
+                    arms: x.arms,
+                    blocks: x.blocks,
+                    next: 0,
+                    ..
+                },
+            )
+            w.frames->push(LowerFrame.MatchSubject{ site: at, state: state })
+            w.frames->push(LowerFrame.Expr{ expr: x.subject, place: false })
+        }
+        checked::Stmt.Break => {
+            try w->actions(m.bodies, body, at, checked::PointRole.Break, plan, stmt.loc)
+            let target: ?LoopTarget = w.loop
+            if target == null {
+                return Form.Statement.unsupported()
+            }
+            w.loop = LoopTarget{ head: target.head, leave: target.leave, breaks: true }
+            w.graph->end(Term.Jump{ to: target.leave, args: Run<ValueId>{ .. } })
+        }
+        checked::Stmt.Continue => {
+            try w->actions(m.bodies, body, at, checked::PointRole.Continue, plan, stmt.loc)
+            let target: ?LoopTarget = w.loop
+            if target == null {
+                return Form.Statement.unsupported()
+            }
+            w.graph->end(Term.Jump{ to: target.head, args: Run<ValueId>{ .. } })
+        }
+        checked::Stmt.Each => return Form.Statement.unsupported()
+        checked::Stmt.Iterate => return Form.Statement.unsupported()
+        _ => return Form.Statement.unsupported()
+    }
+}
+
+/// Open an `if` chain: pass over its conditions to find where its arms
+/// start, then test the first.
+fn (w: mut BodyLowering)->if_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    conds: checked::ExprRun,
+    blocks: checked::Run<checked::Block>,
+) !LowerFault {
+    let tests: []checked::ExprId = m.bodies.item_run(conds)
+    if tests.len() == 0 || blocks.count < conds.count || blocks.count > conds.count + 1 {
+        return LowerFault.BadFacts
+    }
+    let cond_at: u32 = cursor.next
+    for _ in tests {
+        let skipped: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Expression)
+        try cursor->finish(m.bodies, body, skipped)
+    }
+    let chain = IfChain{
+        conds: conds,
+        blocks: blocks,
+        at: 0,
+        cond_at: cond_at,
+        arm_at: cursor.next,
+        done: w.graph->block([]),
+        no: ENTRY,
+        reaches: false,
+    }
+    cursor.next = cond_at
+    w.frames->push(LowerFrame.IfTest{ chain: chain })
+    w.frames->push(LowerFrame.Expr{ expr: tests[0], place: false })
+}
+
+/// Branch on condition `chain.at`, then lower its arm.
+fn (w: mut BodyLowering)->if_test(
+    m: checked::Module,
+    cursor: mut Cursor,
+    chain: IfChain,
+    v: Repr,
+) !LowerFault {
+    let cond: ValueId = try v.lane()
+    if w.graph.lane(cond) != Lane.Bool {
+        return LowerFault.BadFacts
+    }
+    var next: IfChain = chain
+    next.cond_at = cursor.next
+    let yes: BlockId = w.graph->block([])
+    next.no = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: cond, yes: yes, no: next.no })
+    w.graph->begin(yes)
+    cursor.next = chain.arm_at
+    let arm: checked::Block = m.bodies.block(
+        checked::BlockId{ index: chain.blocks.start + chain.at },
+    )
+    w.frames->push(LowerFrame.IfArm{ chain: next })
+    w.frames->push(LowerFrame.Block{ stmts: arm.stmts, end: arm.end })
+}
+
+/// After arm `chain.at`: test the next condition, lower the `else` arm, or
+/// join.
+fn (w: mut BodyLowering)->if_arm(m: checked::Module, cursor: mut Cursor, chain: IfChain) {
+    var next: IfChain = chain
+    next.arm_at = cursor.next
+    if w->jump_if_open(chain.done) {
+        next.reaches = true
+    }
+    if chain.at < chain.conds.count {
+        w.graph->begin(chain.no)
+        next.at = chain.at + 1
+        if next.at < chain.conds.count {
+            cursor.next = chain.cond_at
+            let tests: []checked::ExprId = m.bodies.item_run(chain.conds)
+            w.frames->push(LowerFrame.IfTest{ chain: next })
+            w.frames->push(LowerFrame.Expr{ expr: tests[usize(next.at)], place: false })
+            return
+        }
+        if chain.blocks.count > chain.conds.count {
+            let arm: checked::Block = m.bodies.block(
+                checked::BlockId{ index: chain.blocks.start + chain.conds.count },
+            )
+            w.frames->push(LowerFrame.IfArm{ chain: next })
+            w.frames->push(LowerFrame.Block{ stmts: arm.stmts, end: arm.end })
+            return
+        }
+        if w->jump_if_open(chain.done) {
+            next.reaches = true
+        }
+    }
+    if next.reaches {
+        w.graph->begin(chain.done)
+    }
+}
+
+fn (w: mut BodyLowering)->loop_end(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    conditional: bool,
+    outer: ?LoopTarget,
+    plan: BodyPlan,
+) !LowerFault {
+    let target: ?LoopTarget = w.loop
+    if target == null {
+        return LowerFault.BadFacts
+    }
+    if w.graph.current != null {
+        w.graph->end(Term.Jump{ to: target.head, args: Run<ValueId>{ .. } })
+    }
+    w.loop = outer
+    if conditional || target.breaks {
+        w.graph->begin(target.leave)
+        try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
+    }
+}
+
+/// A range's bounds, one at a time; after the last, its head, its test and
+/// its body.
+fn (w: mut BodyLowering)->range_bounds(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    frame: LowerFrame,
+    v: Repr,
+) !LowerFault {
+    let site: checked::OccId
+    let range: checked::RangeLoop
+    let earlier: ?ValueId
+    match frame {
+        LowerFrame.RangeBounds => {
+            site = frame.site
+            range = frame.range
+            earlier = frame.first
+        }
+        _ => panic("not a range frame")
+    }
+    let bound: ValueId = try v.lane()
+    if earlier == null {
+        w.frames->push(LowerFrame.RangeBounds{ site: site, range: range, first: bound })
+        w.frames->push(LowerFrame.Expr{ expr: range.end, place: false })
+        return
+    }
+    let first: ValueId = earlier
+    let last: ValueId = bound
+    let lane: Lane = w.graph.lane(first)
+    let head: BlockId = w.graph->block([lane])
+    let pass: BlockId = w.graph->block([])
+    let step: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let start: ValueId
+    let limit: ValueId
+    if range.reversed {
+        start = last
+        limit = first
+    } else {
+        start = first
+        limit = last
+    }
+    w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([start]) })
+    w.graph->begin(head)
+    let counter = ValueId{ index: w.graph.basic(head).params.start }
+    let bounds: [2]ValueId
+    if range.reversed {
+        bounds = [limit, counter]
+    } else {
+        bounds = [counter, limit]
+    }
+    let below: Comparison
+    if range.inclusive {
+        below = Comparison.Le
+    } else {
+        below = Comparison.Lt
+    }
+    let more: ValueId = w.graph->emit(Lane.Bool, Op.Compare{ kind: below, pair: bounds })
+    w.graph->end(Term.Branch{ cond: more, yes: pass, no: done })
+    w.graph->begin(pass)
+    // A reversed exclusive range carries the end just past the next item.
+    // Trim it only on the nonempty path, where subtraction is in bounds.
+    let one: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 1 })
+    let index: ValueId
+    if range.reversed && !range.inclusive {
+        index = w.graph->emit(
+            lane,
+            Op.Arithmetic{
+                kind: Arithmetic.Sub,
+                pair: [counter, one],
+                checked_at: null,
+                overflow_at: null,
+            },
+        )
+    } else {
+        index = counter
+    }
+    let outer: ?LoopTarget = w.loop
+    w.loop = LoopTarget{ head: step, leave: done, .. }
+    let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
+    let named: ?u32 = range.counter
+    if named != null {
+        if named >= body.bindings {
+            return LowerFault.BadFacts
+        }
+        let cell: ?ValueId = w.cells[usize(named)].address
+        if cell == null {
+            return LowerFault.BadFacts
+        }
+        w->write(cell, index)
+    }
+    let state = RangeState{
+        head: head,
+        step: step,
+        done: done,
+        index: index,
+        limit: limit,
+        one: one,
+        inclusive: range.inclusive,
+        reversed: range.reversed,
+    }
+    w.frames->push(LowerFrame.RangeEnd{ site: site, range: state, outer: outer })
+    w.frames->push(LowerFrame.EndBlock{ id: scope, at: range.body_end })
+    w.frames->push(LowerFrame.Stmts{ run: range.body, next: 0 })
+}
+
+fn (w: mut BodyLowering)->range_end(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    range: RangeState,
+    outer: ?LoopTarget,
+    plan: BodyPlan,
+) !LowerFault {
+    w->jump_if_open(range.step)
+    // A `continue` can be the only way to the increment.
+    var stepped: bool = false
+    for row in w.graph.block_rows() {
+        let term: ?Term = row.term
+        if term != null {
+            match term {
+                Term.Jump => {
+                    if term.to == range.step {
+                        stepped = true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if stepped {
+        w.graph->begin(range.step)
+        if range.inclusive {
+            // Do not step past the final endpoint, even on continue.
+            let at_end: ValueId = w.graph->emit(
+                Lane.Bool,
+                Op.Compare{ kind: Comparison.Eq, pair: [range.index, range.limit] },
+            )
+            let advance: BlockId = w.graph->block([])
+            w.graph->end(Term.Branch{ cond: at_end, yes: range.done, no: advance })
+            w.graph->begin(advance)
+        }
+        let next: ValueId
+        if range.reversed && !range.inclusive {
+            next = range.index
+        } else {
+            let kind: Arithmetic
+            if range.reversed {
+                kind = Arithmetic.Sub
+            } else {
+                kind = Arithmetic.Add
+            }
+            next = w.graph->emit(
+                w.graph.lane(range.index),
+                Op.Arithmetic{
+                    kind: kind,
+                    pair: [range.index, range.one],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+        }
+        w.graph->end(Term.Jump{ to: range.head, args: w.payloads->add_values([next]) })
+    }
+    w.graph->begin(range.done)
+    w.loop = outer
+    try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
+}
+
+/// A `match` subject, as the scalar its arms test.
+fn (w: mut BodyLowering)->match_subject(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    state: u32,
+    v: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    let subject: checked::ValueRow = try value_of(
+        m.bodies,
+        body,
+        checked::OccId{ index: site.index + 1 },
+    )
+    let tested: ValueId
+    match v {
+        Repr.Lane => tested = v.value
+        Repr.Object => {
+            let lane: ?Lane = scalar_lane(subject.source)
+            let decl: ?checked::TypeDecl = declaration(m, subject.source)
+            if lane != null {
+                tested = w->read(lane, v.address)
+            } else if decl != null && decl.variants != null {
+                let layout: ?Layout = w->value_layout(m, plan, subject.source, subject.mode)
+                if layout == null {
+                    return Form.Layout.unsupported()
+                }
+                let x: Extent = layout.extent()
+                let tag: ValueId = w->item_address(v.address, x.size - x.alignment)
+                tested = w->read(ENUM_TAG, tag)
+            } else {
+                return Form.Match.unsupported()
+            }
+        }
+        _ => return Form.Match.unsupported()
+    }
+    let lane: Lane = w.graph.lane(tested)
+    w.matches[usize(state)].scalar = tested
+    match lane {
+        Lane.Int => {
+            if plan.literal_switches && w.switch_planned(m, state, lane) {
+                w->match_switch(m, state, tested, lane)
+            }
+        }
+        _ => {}
+    }
+    try w->match_next(m, body, state, false, plan)
+}
+
+/// Whether the arms' tests would be one switch rather than a chain of
+/// compares: the planning rule for tests of one key, which tests few keys
+/// in a chain, a dense set of keys for at most two arms as bits, and many
+/// keys through a table or a search.
+fn (w: BodyLowering).switch_planned(m: checked::Module, state: u32, lane: Lane) bool {
+    let st: MatchState = w.matches[usize(state)]
+    let values: []checked::Values = m.bodies.values_run(st.values)
+    let arms: []u32 = m.bodies.word_run(st.arms)
+    let last: u32 = st.blocks.count - 1
+    let bits: u8
+    let signed: bool
+    match lane {
+        Lane.Int => {
+            bits = lane.bits
+            signed = lane.signed
+        }
+        _ => return false
+    }
+    let mask: u64
+    if bits < 64 {
+        mask = (u64(1) << u64(bits)) - 1
+    } else {
+        mask = 0xffff_ffff_ffff_ffff
+    }
+    var count: usize = 0
+    var low: u64 = 0xffff_ffff_ffff_ffff
+    var high: u64 = 0
+    var seen: [2]u32 = [0, 0]
+    var used: usize = 0
+    var more: bool = false
+    for k, range in values {
+        if range.min != range.max {
+            return false
+        }
+        if arms[k] == last {
+            continue
+        }
+        count += 1
+        var key: u64 = range.min.low & mask
+        if signed {
+            key = key ^ (u64(1) << u64(bits - 1))
+        }
+        if key < low {
+            low = key
+        }
+        if key > high {
+            high = key
+        }
+        var known: bool = false
+        for i in 0..<used {
+            if seen[i] == arms[k] {
+                known = true
+            }
+        }
+        if !known {
+            if used == 2 {
+                more = true
+            } else {
+                seen[used] = arms[k]
+                used += 1
+            }
+        }
+    }
+    if count == 0 {
+        return false
+    }
+    let bit_keys: usize
+    if used == 2 {
+        bit_keys = 5
+    } else {
+        bit_keys = 3
+    }
+    if !more && high - low < 64 && count >= bit_keys {
+        return true
+    }
+    return count >= 12
+}
+
+/// Dispatch a `match` through one switch on `tested`: a block per arm but
+/// the last, which takes every other key. The keys are in ascending order,
+/// each with its arm's block.
+fn (w: mut BodyLowering)->match_switch(
+    m: checked::Module,
+    state: u32,
+    tested: ValueId,
+    lane: Lane,
+) {
+    let st: MatchState = w.matches[usize(state)]
+    let values: []checked::Values = m.bodies.values_run(st.values)
+    let arms: []u32 = m.bodies.word_run(st.arms)
+    let last: u32 = st.blocks.count - 1
+    let first = BlockId{ index: u32(w.graph.block_rows().len()) }
+    for _ in 0..<last {
+        w.graph->block([])
+    }
+    var keys = List<u64>.new()
+    var targets = List<BlockId>.new()
+    for k, range in values {
+        if arms[k] == last {
+            continue
+        }
+        let key: u64 = range.min.low & lane.mask()
+        let target = BlockId{ index: first.index + arms[k] }
+        // Insert in ascending key order.
+        var at: usize = keys.len()
+        for at > 0 && lane.order_key(keys[at - 1]) > lane.order_key(key) {
+            at -= 1
+        }
+        keys->insert_at(at, key)
+        targets->insert_at(at, target)
+    }
+    let other: BlockId = w.graph->block([])
+    w.matches[usize(state)].arms_from = first
+    targets->push(other)
+    w.graph->end(
+        Term.Switch{
+            value: tested,
+            keys: w.payloads->add_keys(keys[0..]),
+            targets: w.payloads->add_targets(targets[0..]),
+        },
+    )
+}
+
+/// A key's place in the order of its lane's values: signed keys with their
+/// sign bit flipped.
+fn (lane: Lane).order_key(key: u64) u64 {
+    match lane {
+        Lane.Int => {
+            if lane.signed {
+                return key ^ (u64(1) << u64(lane.bits - 1))
+            }
+        }
+        _ => {}
+    }
+    return key
+}
+
+/// After the arm just lowered, if any: test the next arm's values, or
+/// lower the last block, or close the `match`.
+fn (w: mut BodyLowering)->match_next(
+    m: checked::Module,
+    body: Lowered,
+    state: u32,
+    arm: bool,
+    plan: BodyPlan,
+) !LowerFault {
+    let k = usize(state)
+    if arm {
+        // A cell an arm chose doesn't dominate the next arm.
+        let mark = usize(w.matches[k].chosen)
+        for i in mark..<w.chosen.len() {
+            w.cells[usize(w.chosen[i])].address = null
+        }
+        w.chosen->keep_first(mark)
+        if w.graph.current != null {
+            var join: ?BlockId = w.matches[k].join
+            if join == null {
+                join = w.graph->block([])
+                w.matches[k].join = join
+            }
+            w.graph->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+        }
+        if w.matches[k].last {
+            let site: checked::OccId = w.matches[k].site
+            let done: ?BlockId = w.matches[k].join
+            w.matches->keep_first(k)
+            if done != null {
+                w.graph->begin(done)
+                try w->actions(m.bodies, body, site, checked::PointRole.ScopeEnd, plan, null)
+            }
+            return
+        }
+        if w.matches[k].arms_from == null {
+            let no: ?BlockId = w.matches[k].no
+            if no == null {
+                return LowerFault.BadFacts
+            }
+            w.graph->begin(no)
+        }
+    }
+    let st: MatchState = w.matches[k]
+    let arms_from: ?BlockId = st.arms_from
+    if arms_from != null {
+        // The arms in order, each from its own block, then the last arm.
+        let next: u32 = st.next
+        w.graph->begin(BlockId{ index: arms_from.index + next })
+        if next + 1 == st.blocks.count {
+            w.matches[k].last = true
+        }
+        w.matches[k].next = next + 1
+        w.matches[k].chosen = u32(w.chosen.len())
+        let arm_block: checked::Block = m.bodies.block(
+            checked::BlockId{ index: st.blocks.start + next },
+        )
+        w.frames->push(LowerFrame.MatchNext{ state: state, arm: true })
+        w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
+        return
+    }
+    let tested: ?ValueId = st.scalar
+    if tested == null {
+        return LowerFault.BadFacts
+    }
+    let lane: Lane = w.graph.lane(tested)
+    let values: []checked::Values = m.bodies.values_run(st.values)
+    let arms: []u32 = m.bodies.word_run(st.arms)
+    if values.len() != arms.len() {
+        return LowerFault.BadFacts
+    }
+    let last: u32 = st.blocks.count - 1
+    var at = usize(st.next)
+    for at < values.len() && arms[at] == last {
+        at += 1
+    }
+    var block: u32 = last
+    if at < values.len() {
+        block = arms[at]
+        if block > last {
+            return LowerFault.BadFacts
+        }
+        // An arm's keys are tested in turn before its one body.
+        let yes: BlockId = w.graph->block([])
+        var no: BlockId = yes
+        for at < values.len() && arms[at] == block {
+            let range: checked::Values = values[at]
+            no = w.graph->block([])
+            let first: ValueId = w.graph->emit(lane, Op.Iconst{ bits: range.min.low })
+            let fits: ValueId
+            if range.min == range.max {
+                fits = w.graph->emit(
+                    Lane.Bool,
+                    Op.Compare{ kind: Comparison.Eq, pair: [tested, first] },
+                )
+            } else {
+                let at_least: ValueId = w.graph->emit(
+                    Lane.Bool,
+                    Op.Compare{ kind: Comparison.Le, pair: [first, tested] },
+                )
+                let upper: BlockId = w.graph->block([])
+                w.graph->end(Term.Branch{ cond: at_least, yes: upper, no: no })
+                w.graph->begin(upper)
+                let top: ValueId = w.graph->emit(lane, Op.Iconst{ bits: range.max.low })
+                fits = w.graph->emit(
+                    Lane.Bool,
+                    Op.Compare{ kind: Comparison.Le, pair: [tested, top] },
+                )
+            }
+            w.graph->end(Term.Branch{ cond: fits, yes: yes, no: no })
+            if at + 1 < values.len() && arms[at + 1] == block {
+                w.graph->begin(no)
+            }
+            at += 1
+        }
+        w.graph->begin(yes)
+        w.matches[k].no = no
+    } else {
+        w.matches[k].last = true
+    }
+    w.matches[k].next = u32(at)
+    w.matches[k].chosen = u32(w.chosen.len())
+    let arm_block: checked::Block = m.bodies.block(
+        checked::BlockId{ index: st.blocks.start + block },
+    )
+    w.frames->push(LowerFrame.MatchNext{ state: state, arm: true })
+    w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
+}
+
+/// A statement's value delivered: returned, or installed in its binding.
+fn (w: mut BodyLowering)->deliver(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    output: Output,
+    at: ?checked::Loc,
+    v: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    match output {
+        Output.Return => {
+            var lane: ?ValueId = null
+            match v {
+                Repr.Unit => {}
+                Repr.Lane => lane = v.value
+                _ => return Form.ResultHome.unsupported()
+            }
+            if lane == null {
+                if output.lane != null {
+                    return LowerFault.BadFacts
+                }
+            } else if output.lane == null || w.graph.lane(lane) != output.lane {
+                return LowerFault.BadFacts
+            }
+            try w->actions(m.bodies, body, site, checked::PointRole.Returned, plan, at)
+            w.graph->end(Term.Ret{ value: lane })
+        }
+        Output.Install => {
+            try w->declare(m, body, plan, site, v)
+            try w->actions(m.bodies, body, site, checked::PointRole.Install, plan, at)
+        }
+    }
+}
+
+/// An assignment: a compound one reads its destination first; a plain one
+/// evaluates its value first.
+fn (w: mut BodyLowering)->assign_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    site: checked::OccId,
+    x: checked::Assign,
+    plan: BodyPlan,
+) !LowerFault {
+    if x.func != null || x.bind != null {
+        return Form.PlaceAssignment.unsupported()
+    }
+    if x.op == null {
+        w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: null })
+        w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
+        return
+    }
+    let row: checked::Boundary = try binding_boundary(m, body, site)
+    let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+    try cursor->finish(m.bodies, body, dest)
+    let target: checked::Destination = row.destination
+    let place_site: checked::OccId
+    match target {
+        checked::Destination.Place => place_site = target.site
+        _ => return LowerFault.BadFacts
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, place_site)
+    let ty: checked::ValueType = stored_type(fact)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    if fact.backing != checked::Backing.Place {
+        return LowerFault.BadFacts
+    }
+    let place: Written = try w->written_place(m, body, plan, fact.place)
+    let prior: Repr = try w->snapshot(m, plan, ty, layout, place.address)
+    w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: prior })
+    w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
+}
+
+/// The type a destination's storage holds.
+fn stored_type(fact: checked::ValueRow) checked::ValueType {
+    if fact.mode == checked::Mode.WritePlace || fact.mode == checked::Mode.WritePlaceLeaf {
+        return checked::ValueType{ source: fact.source, mode: checked::Mode.Value }
+    }
+    return checked::ValueType{ source: fact.source, mode: fact.mode }
+}
+
+fn (w: mut BodyLowering)->assign_value(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    site: checked::OccId,
+    x: checked::Assign,
+    prior: ?Repr,
+    input: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    let row: checked::Boundary = try binding_boundary(m, body, site)
+    if x.op == null {
+        let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+        try cursor->finish(m.bodies, body, dest)
+    }
+    let target: checked::Destination = row.destination
+    let place_site: checked::OccId
+    match target {
+        checked::Destination.Binding => {
+            if x.op != null {
+                return LowerFault.BadFacts
+            }
+            try w->actions(m.bodies, body, site, checked::PointRole.BeforeReplace, plan, x.loc)
+            try w->define(m, row, target.binding.index, input)
+            try w->actions(m.bodies, body, site, checked::PointRole.Install, plan, x.loc)
+            return
+        }
+        checked::Destination.Place => place_site = target.site
+        _ => return LowerFault.BadFacts
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, place_site)
+    if fact.backing != checked::Backing.Place {
+        return LowerFault.BadFacts
+    }
+    let ty: checked::ValueType = stored_type(fact)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    for each in (
+        m.bodies
+        .fact_rows()
+        .replacement_rows(m.bodies.fact_rows().template(body.facts.template))
+    ) {
+        if each.site == site {
+            return Form.Ownership.unsupported()
+        }
+    }
+    // The value may have changed the destination's storage: find it anew.
+    let place: Written = try w->written_place(m, body, plan, fact.place)
+    let v: Repr
+    let op: ?ast::BinOp = x.op
+    if op == null {
+        v = input
+    } else {
+        if prior == null {
+            return LowerFault.BadFacts
+        }
+        let left: ValueId = try prior.lane()
+        let right: ValueId = try input.lane()
+        v = Repr.Lane{ value: try w->binary(m.bodies, op, [left, right], x.loc) }
+    }
+    try w->actions(m.bodies, body, site, checked::PointRole.BeforeReplace, plan, x.loc)
+    let store: ?Lane = place.store
+    let lane: ?Lane = scalar_lane(ty.source)
+    if store != null && lane != null {
+        let value: ValueId = try w->lane_of(lane, v)
+        let bits: ValueId = w->widen(value, lane, store)
+        w->write(place.address, bits)
+    } else {
+        try w->install(m, ty.source, layout, place.address, v)
+    }
+    try w->actions(m.bodies, body, site, checked::PointRole.Install, plan, x.loc)
+}
