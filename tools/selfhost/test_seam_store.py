@@ -144,14 +144,15 @@ class Key(unittest.TestCase):
         parser = seam_fixtures.arguments()
         named = set()
         for argv in ([], ['--release', '--out-of-line', 'app::separate'], ['--release', '--budget'], ['--warm'],
-                     ['--invalid'], ['--archive'], ['--pack'], ['--link-refused'], ['--no-prefix'], ['--plan-refused']):
+                     ['--invalid'], ['--archive'], ['--pack'], ['--link-refused'], ['--no-prefix'], ['--plan-refused'],
+                     ['--library']):
             with self.subTest(argv=argv):
                 flags = seam_fixtures.capture_flags(parser.parse_args(['--main', 'HEAD', 'in', 'out', *argv]))
                 again = parser.parse_args(['k', 'in', 'out', *seam_fixtures.flag_argv(flags)])
                 self.assertEqual(seam_fixtures.capture_flags(again), flags)
                 named |= set(flags)
         self.assertEqual(named, {'release', 'invalid', 'warm', 'archive', 'out_of_line', 'budget', 'pack',
-                                 'link_refused', 'no_prefix', 'plan_refused'})
+                                 'link_refused', 'no_prefix', 'plan_refused', 'library'})
 
     def test_a_new_unset_flag_keeps_existing_keys(self):
         old, new = seam_fixtures.arguments(), seam_fixtures.arguments()

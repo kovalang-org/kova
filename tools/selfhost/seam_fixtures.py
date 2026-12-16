@@ -52,7 +52,7 @@ def checker_lanes(path):
 
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
-        link_refused=False, no_prefix=False, plan_refused=False):
+        link_refused=False, no_prefix=False, plan_refused=False, library=False):
     # Bump CAPTURE_FORMAT when an edit here changes what a capture runs, checks or keeps.
     work.mkdir()
     target = source.name
@@ -77,7 +77,10 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
                         ignore=shutil.ignore_patterns('runtime-*.idx'))
         compiler = install / 'kova'
     flags = ['--release'] if release else []
-    cmd = 'check' if invalid else 'build'
+    # A library has no program to build (a package library builds nothing; a file without
+    # `fn main` is refused), so its accepted `check` is the capture: the checker seam only.
+    checking = invalid or library
+    cmd = 'check' if checking else 'build'
 
     def fresh():
         for leaf in ('env', 'input'):
@@ -136,7 +139,7 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
                 raise ValueError(f'{source}: {result.returncode}\n{result.stdout!r}\n{result.stderr!r}')
             plain = outcome
             products = []
-            if not invalid and not link_refused and not plan_refused:
+            if not checking and not link_refused and not plan_refused:
                 products = [Path(line) for line in result.stdout.decode().splitlines()]
                 for i, product in enumerate(products):
                     shutil.copy2(side.cwd / product, receipt / f'product-{i}')
@@ -175,7 +178,7 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             raise ValueError('the plan recorded no gap')
         if any(expected.glob('mir-*.ksm')) or any(expected.glob('link-*.ksl')):
             raise ValueError('a refused plan reached a later seam')
-    elif not invalid:
+    elif not checking:
         warm_args = [expected / name for name in ('warm-0.ksw', 'front-0.ksf', 'front-0.ksd')] if warm else []
         ok(command(side, '--internal-replay-core', expected / 'core-0.ksc', *warm_args,
                    extra=observe(receipt) | {'KOVA_INTERNAL_SEAM_FIXTURES': str(receipt)}), 'core replay')
@@ -353,6 +356,8 @@ def arguments():
     parser.add_argument('--main', metavar='COMMIT', help="reuse or make the shared capture by main's stored install")
     parser.add_argument('--release', action='store_true')
     parser.add_argument('--invalid', action='store_true')
+    parser.add_argument('--library', action='store_true',
+                        help='record an accepted check of a library (no fn main): the checker seam only')
     parser.add_argument('--warm', action='store_true', help='use the hosted hit / written miss control')
     parser.add_argument('--archive', action='store_true', help='use an install without the runtime indexes')
     parser.add_argument('--out-of-line', help='require one retained and one out-of-line release variant')
@@ -375,6 +380,9 @@ def main():
         parser.error('--link-refused requires a build that reaches the link')
     if args.plan_refused and (args.invalid or args.warm or args.link_refused or args.pack):
         parser.error('--plan-refused requires a build that reaches core planning, and no other expectation')
+    if args.library and (args.invalid or args.warm or args.release or args.archive or args.pack or args.link_refused
+                         or args.plan_refused or args.out_of_line or args.budget):
+        parser.error('--library records a check: only --no-prefix combines with it')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
     if args.pack and (args.release or args.invalid):
@@ -390,7 +398,8 @@ def main():
     # A store capture's worker holds the store's locks until it and its commands exit.
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
-        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix, args.plan_refused)
+        args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix, args.plan_refused,
+        args.library)
 
 
 if __name__ == '__main__':
