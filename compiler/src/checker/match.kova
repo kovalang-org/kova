@@ -1,0 +1,1417 @@
+//! `match` statements on integers: the value matched, the patterns of the
+//! arms and whether they cover every value of its type once, then each arm's
+//! block, as an `if`'s. The value is checked first, then every pattern in
+//! order, then the blocks: an error in a pattern leaves the `match` unbuilt
+//! while its blocks are still checked. An arm none of whose patterns can
+//! match is dead: its block is checked as code that can't be reached, and it
+//! counts towards no path. A pattern of another language's form, such as a
+//! name that would bind the value, is declared as a local with an error
+//! type, so uses of it in the arm add no error of their own.
+//!
+//! This slice matches integers. A `match` on an optional, an enum, a
+//! `String` or a result, `match mut`, a pattern of a variant or a field, a
+//! `null` or `own` pattern, a guard and Go's header leave it.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// The values from `lo` to `hi`, both included.
+struct ValueSpan implements std::Equality {
+    lo: Exact,
+    hi: Exact,
+}
+
+/// A span the arms cover, with the line of the arm that covers it first.
+struct CoverPiece {
+    span: ValueSpan,
+    line: u32,
+}
+
+/// The values the arms of a `match` cover so far: disjoint spans in
+/// increasing order.
+struct Coverage {
+    pieces: List<CoverPiece> = List<CoverPiece>.new(),
+}
+
+/// What `Coverage.add` finds of an arm's values: those no earlier arm covers,
+/// as the fewest spans, and those earlier arms cover, each with its arm's
+/// line, both in increasing order.
+struct Added {
+    new: List<ValueSpan> = List<ValueSpan>.new(),
+    shared: List<CoverPiece> = List<CoverPiece>.new(),
+}
+
+fn (a: Exact).max_with(b: Exact) Exact {
+    if a < b {
+        return b
+    }
+    return a
+}
+
+fn (a: Exact).min_with(b: Exact) Exact {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+/// Add the values of `v` no earlier arm covers, for the arm on `line`.
+fn (cov: mut Coverage)->add(v: ValueSpan, line: u32) Added {
+    var added = Added{ .. }
+    let one: Exact = Exact.of_u64(1)
+    var next: Exact = v.lo
+    for p in cov.pieces {
+        if v.hi < next || v.hi < p.span.lo {
+            break
+        }
+        if p.span.hi < next {
+            continue
+        }
+        if next < p.span.lo {
+            added.new->push(ValueSpan{ lo: next, hi: p.span.lo - one })
+        }
+        added.shared->push(
+            CoverPiece{
+                span: ValueSpan{ lo: next.max_with(p.span.lo), hi: v.hi.min_with(p.span.hi) },
+                line: p.line,
+            },
+        )
+        next = p.span.hi + one
+    }
+    if !(v.hi < next) {
+        added.new->push(ValueSpan{ lo: next, hi: v.hi })
+    }
+    for g in added.new {
+        cov->insert(CoverPiece{ span: g, line: line })
+    }
+    return added
+}
+
+/// Insert `p` in order of its lowest value.
+fn (cov: mut Coverage)->insert(p: CoverPiece) {
+    var at: usize = cov.pieces.len()
+    for at > 0 && p.span.lo < cov.pieces[at - 1].span.lo {
+        at -= 1
+    }
+    cov.pieces->insert_at(at, p)
+}
+
+/// The values of `all` no arm covers, as the fewest spans, in order.
+fn (cov: Coverage).missing(all: ValueSpan) List<ValueSpan> {
+    var out = List<ValueSpan>.new()
+    let one: Exact = Exact.of_u64(1)
+    var next: Exact = all.lo
+    for p in cov.pieces {
+        if next < p.span.lo {
+            out->push(ValueSpan{ lo: next, hi: p.span.lo - one })
+        }
+        next = p.span.hi + one
+    }
+    if !(all.hi < next) {
+        out->push(ValueSpan{ lo: next, hi: all.hi })
+    }
+    return out
+}
+
+/// The lines of the arms in `shared`, each once, in increasing order.
+fn (a: Added).lines() List<u32> {
+    var out = List<u32>.new()
+    for p in a.shared {
+        var seen: bool = false
+        for l in out {
+            if l == p.line {
+                seen = true
+            }
+        }
+        if !seen {
+            var at: usize = out.len()
+            for at > 0 && p.line < out[at - 1] {
+                at -= 1
+            }
+            out->insert_at(at, p.line)
+        }
+    }
+    return out
+}
+
+/// What a pattern matches: a span of values, every value (`_`), or nothing
+/// known after its error.
+enum PatternValue {
+    Values {
+        span: ValueSpan,
+    },
+    Wildcard,
+    Bad,
+}
+
+/// What an alternative of an arm matches once the arms before it have their
+/// values: those it adds or shares, every value the others leave, or none,
+/// which makes it dead.
+enum Alternative {
+    Values {
+        span: ValueSpan,
+    },
+    Wildcard,
+    Dead,
+}
+
+/// An arm of the `match` being checked: whether it can match, and whether
+/// its block is in the built `match`.
+struct ArmInfo {
+    live: bool,
+    block: bool,
+}
+
+/// A span of values of the built `match`, and the block that takes it.
+struct ArmValues {
+    span: ValueSpan,
+    arm: u32,
+}
+
+/// A `match` between its blocks: their rows from `blocks` of the arm stack,
+/// what each arm is from `infos`, its built spans from `values`.
+struct MatchState {
+    node: ast::Match,
+    at: u32,
+    subject: checked::ExprId,
+    /// The value and the patterns had no error: the `match` is built.
+    built: bool,
+    next: u32 = 0,
+    blocks: u32,
+    infos: u32,
+    values: u32,
+    every_arm_leaves: bool = true,
+    fall: ?FallOff = null,
+    /// The code before the `match` couldn't be reached.
+    unreached: bool,
+}
+
+const ARM_INFO_BYTES: usize = 2
+
+const ARM_VALUES_BYTES: usize = 72
+
+/// Start the `match` statement `e`, the next statement of `scope`. Its value
+/// is checked first.
+fn (w: mut BodyWorkspace)->match_statement(
+    source: diag::Source,
+    arena: ast::Arena,
+    scope: ScopeState,
+    e: ast::ExprRef,
+    m: ast::Match,
+) !BodyError {
+    if m.go != null || m.if_let != null || m.skipped {
+        w.refused = "a `match` with Go's header or one the parser recovered"
+        return BodyError.OutsideSlice
+    }
+    let subject: ast::ExprRef = m.subject
+    match arena.expr(subject).kind {
+        ast::ExprKind.BorrowMut => {
+            w.refused = "`match mut`"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    if parser::needs_context(subject, arena) {
+        w.refused = "a `match` on a literal"
+        return BodyError.OutsideSlice
+    }
+    for arm in arena.arms.get(m.arms) {
+        if arm.guard != null {
+            w.refused = "a `match` arm with a guard"
+            return BodyError.OutsideSlice
+        }
+        for pat in arena.patterns.get(arm.patterns) {
+            try w->pattern_in_slice(source, arena, pat)
+        }
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.frames->push(CheckFrame.MatchHead{ node: e })
+    w.frames->push(CheckFrame.Expr{ node: subject, hint: null, cond: false })
+}
+
+/// Whether the pattern `pat` is of a form this slice checks: an integer
+/// literal, a character, `_`, a constant or another lowercase name, `true`
+/// or `false`, a string, or a range of those.
+fn (w: mut BodyWorkspace)->pattern_in_slice(
+    source: diag::Source,
+    arena: ast::Arena,
+    pat: ast::Pattern,
+) !BodyError {
+    match pat.kind {
+        ast::PatternKind.Value => try w->pattern_part(source, arena, pat.kind.value)
+        ast::PatternKind.Range => {
+            let r: ast::PatternRange = pat.kind.value
+            let start: ?ast::ExprRef = r.start
+            if start != null {
+                try w->pattern_part(source, arena, start)
+            }
+            let end: ?ast::ExprRef = r.end
+            if end != null {
+                try w->pattern_part(source, arena, end)
+            }
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->pattern_part(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Int => {
+            if kind.c == null {
+                return
+            }
+        }
+        ast::ExprKind.Char, ast::ExprKind.Bool => return
+        ast::ExprKind.String => {
+            // A one-byte string on a byte has a fix of its own.
+            if source.spelling(kind.bytes).len() != 1 {
+                return
+            }
+        }
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(kind.text)
+            if name == "_" || w.constants.find(name) != null {
+                return
+            }
+            if !ast::is_type_shaped(name) && !name.contains("::") {
+                return
+            }
+        }
+        _ => {}
+    }
+    w.refused = "a pattern of a form outside the slice"
+    return BodyError.OutsideSlice
+}
+
+/// The value of the `match` `e` is checked as `subject`: check its patterns,
+/// then start its first block.
+fn (w: mut BodyWorkspace)->match_head(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    e: ast::ExprRef,
+    subject: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let node: ast::Expr = arena.expr(e)
+    let m: ast::Match
+    match node.kind {
+        ast::ExprKind.Match => m = node.kind.value
+        _ => panic("a `match` head that is no `match`")
+    }
+    var state = MatchState{
+        node: m,
+        at: node.start,
+        subject: subject,
+        built: false,
+        blocks: u32(w.arms.len()),
+        infos: u32(w.match_arms.len()),
+        values: u32(w.match_values.len()),
+        unreached: w.unreached,
+        ..
+    }
+    state.built = try w->match_arms_of(out, source, arena, node.start, m, subject, mut diagnostics)
+    w.moves->branch_start(w.decls.len())
+    w->next_match_arm(mut out, source, arena, base, state, diagnostics.items.len())
+}
+
+/// Check the patterns of `m`, at `at`, on the checked `subject`: their
+/// values, that no two arms share one, and that they cover every value. Each
+/// arm's row goes on the arm stack, and its spans on the value stack once the
+/// `match` is built. Whether it is.
+fn (w: mut BodyWorkspace)->match_arms_of(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    at: u32,
+    m: ast::Match,
+    subject: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    let arms: []ast::Arm = arena.arms.get(m.arms)
+    let t: checked::Type = out.expr(subject).type
+    let text: String = expr_text(source, arena, m.subject)
+    if t == checked::ERR {
+        w->unchecked_arms(source, arena, m, mut diagnostics)
+        return false
+    }
+    if t == checked::BOOL {
+        diagnostics->add(
+            source,
+            at,
+            "match-type",
+            "`${text}` is a `bool`, and a choice on a `bool` is an `if`, not a `match`",
+            "write `if ${text} {` … `} else {` … `}`",
+        )
+        w->unchecked_arms(source, arena, m, mut diagnostics)
+        return false
+    }
+    if !t.is_int() {
+        w.refused = "a `match` on a value of a type other than an integer"
+        return BodyError.OutsideSlice
+    }
+    let all = ValueSpan{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()) }
+    var alternatives = List<Alternative>.new()
+    var covered = Coverage{ .. }
+    var explicit = Coverage{ .. }
+    // The line of the first `_`, and its arm.
+    var wildcard: ?u32 = null
+    var wildcard_arm: usize = 0
+    // A pattern's error leaves its values unknown.
+    var bad: bool = false
+    // A pattern's error after which its values still count: the check that
+    // every value is covered gives no error of its own.
+    var reported: bool = false
+    for k, arm in arms {
+        var live: bool = false
+        let first: usize = alternatives.len()
+        let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
+        for pat in patterns {
+            let line: u32 = source.line_col(pat.start).line
+            let p: PatternValue = try w->pattern(source, arena, pat, t, m.subject, mut diagnostics)
+            var state: Alternative = Alternative.Dead
+            match p {
+                PatternValue.Values => {
+                    if pat_is_range(pat) && p.span.lo == p.span.hi {
+                        one_value_range(source, arena, pat, mut diagnostics)
+                        reported = true
+                    }
+                    let shared: Added = explicit->add(p.span, line)
+                    if shared.shared.len() != 0 {
+                        overlap(source, pat.start, shared, mut diagnostics)
+                        reported = true
+                    }
+                }
+                _ => {}
+            }
+            match p {
+                PatternValue.Bad => {
+                    bad = true
+                    live = true
+                }
+                _ => {
+                    let seen: ?u32 = wildcard
+                    if seen != null {
+                        if wildcard_arm == k {
+                            let what: String
+                            if patterns.len() > 1 {
+                                what = "alternative"
+                            } else {
+                                what = "arm"
+                            }
+                            w->warn(
+                                source,
+                                pat.start,
+                                "unreachable-arm",
+                                "this ${what} never matches: the `_` on line ${seen} matches every value first",
+                                "remove it, or move it before the `_` on line ${seen}",
+                            )
+                        }
+                    } else {
+                        let values: ValueSpan
+                        match p {
+                            PatternValue.Values => values = p.span
+                            _ => values = all
+                        }
+                        let added: Added = covered->add(values, line)
+                        var is_values: bool = false
+                        match p {
+                            PatternValue.Values => is_values = true
+                            _ => {}
+                        }
+                        if is_values && added.shared.len() != 0 {
+                            // No two arms share a value, so the arm keeps its
+                            // values, and the error gives what is left of them.
+                            state = Alternative.Values{ span: values }
+                        } else if added.new.len() == 0 {
+                            w->warn(
+                                source,
+                                pat.start,
+                                "unreachable-arm",
+                                "this `_` never matches: the arms before it cover every value of `${number_name(t)}`",
+                                "remove it",
+                            )
+                        } else if is_values {
+                            state = Alternative.Values{ span: values }
+                        } else {
+                            state = Alternative.Wildcard
+                        }
+                    }
+                }
+            }
+            match p {
+                PatternValue.Wildcard => {
+                    if wildcard == null {
+                        wildcard = line
+                        wildcard_arm = k
+                    }
+                }
+                _ => {}
+            }
+            match state {
+                Alternative.Dead => {}
+                _ => live = true
+            }
+            alternatives->push(state)
+        }
+        // An arm's block appears in the built `match` once, however many of
+        // its values can match.
+        var block: bool = false
+        for a in alternatives[first..] {
+            match a {
+                Alternative.Dead => {}
+                _ => block = true
+            }
+        }
+        w.match_arms->push(ArmInfo{ live: live, block: block })
+        if !live {
+            w.dead_arms->push(arena.patterns.get(arm.patterns)[0].start)
+        }
+    }
+    let seen: ?u32 = wildcard
+    if seen != null && wildcard_arm + 1 < arms.len() {
+        wildcard_last(source, arena, arms[wildcard_arm..], mut diagnostics)
+        return false
+    }
+    if bad {
+        return false
+    }
+    if wildcard == null {
+        let gaps: List<ValueSpan> = covered.missing(all)
+        if gaps.len() > 0 {
+            incomplete(source, at, gaps, mut diagnostics)
+            return false
+        }
+    }
+    if reported {
+        return false
+    }
+    // The spans of the built `match`, each with the index of its arm's block
+    // among the blocks that can run.
+    var block_index: u32 = 0
+    var a: usize = 0
+    for arm in arms {
+        var has_block: bool = false
+        for _ in 0..<arm.patterns.len() {
+            let alt: Alternative = alternatives[a]
+            a += 1
+            match alt {
+                Alternative.Values => {
+                    w.match_values->push(ArmValues{ span: alt.span, arm: block_index })
+                    has_block = true
+                }
+                Alternative.Wildcard => has_block = true
+                Alternative.Dead => {}
+            }
+        }
+        if has_block {
+            block_index += 1
+        }
+    }
+    return true
+}
+
+fn pat_is_range(pat: ast::Pattern) bool {
+    match pat.kind {
+        ast::PatternKind.Range => return true
+        _ => return false
+    }
+}
+
+/// Report each range with a bound left out in the patterns of `m`, whose
+/// arms are not checked because the type matched is not known or is not a
+/// number. Every arm can run.
+fn (w: mut BodyWorkspace)->unchecked_arms(
+    source: diag::Source,
+    arena: ast::Arena,
+    m: ast::Match,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    for arm in arena.arms.get(m.arms) {
+        for pat in arena.patterns.get(arm.patterns) {
+            match pat.kind {
+                ast::PatternKind.Range => {
+                    let r: ast::PatternRange = pat.kind.value
+                    if r.start == null || r.end == null {
+                        open_range(source, arena, pat, r, null, mut diagnostics)
+                    }
+                }
+                _ => {}
+            }
+        }
+        w.match_arms->push(ArmInfo{ live: true, block: false })
+    }
+}
+
+/// Check the pattern `pat` of a `match` on `subject`, of the integer type `t`.
+fn (w: mut BodyWorkspace)->pattern(
+    source: diag::Source,
+    arena: ast::Arena,
+    pat: ast::Pattern,
+    t: checked::Type,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) PatternValue!BodyError {
+    match pat.kind {
+        ast::PatternKind.Range => {
+            let r: ast::PatternRange = pat.kind.value
+            if r.start == null || r.end == null {
+                open_range(source, arena, pat, r, t, mut diagnostics)
+                return PatternValue.Bad
+            }
+            return try w->range_pattern(source, arena, pat, r, t, subject, mut diagnostics)
+        }
+        ast::PatternKind.Value => {
+            let e: ast::ExprRef = pat.kind.value.strip_parens(arena)
+            let x: ast::Expr = arena.expr(e)
+            let written: String = source.text[usize(x.start)..<usize(x.end)]
+            match x.kind {
+                ast::ExprKind.Name => {
+                    let name: String = source.spelling(x.kind.text)
+                    if name == "_" {
+                        return PatternValue.Wildcard
+                    }
+                    let k: ?u32 = w.constants.find(name)
+                    if k == null {
+                        match arena.expr(subject.strip_parens(arena)).kind {
+                            ast::ExprKind.Name => {}
+                            _ => {
+                                // Its fix names the value in an untyped `let`, which
+                                // the existing compiler types once the statement is
+                                // checked: a rewrite of fixes this port doesn't make.
+                                w.refused = "a name as a pattern of a `match` on a value no name holds"
+                                return BodyError.OutsideSlice
+                            }
+                        }
+                        pattern_name(source, arena, x.start, name, subject, mut diagnostics)
+                        return PatternValue.Bad
+                    }
+                    let v: ?Exact = try w->constant_pattern(
+                        source,
+                        arena,
+                        e,
+                        k,
+                        t,
+                        subject,
+                        mut diagnostics,
+                    )
+                    if v == null {
+                        return PatternValue.Bad
+                    }
+                    return PatternValue.Values{ span: ValueSpan{ lo: v, hi: v } }
+                }
+                ast::ExprKind.Char => {
+                    if t != checked::TYPE_U8 {
+                        char_pattern(source, x, t, mut diagnostics)
+                        return PatternValue.Bad
+                    }
+                    let b: Exact = Exact.of_u64(u64(x.kind.value))
+                    return PatternValue.Values{ span: ValueSpan{ lo: b, hi: b } }
+                }
+                ast::ExprKind.Int => {
+                    let v: Exact = Exact.literal(x.kind.magnitude, x.kind.negative)
+                    if !v.fits(t) {
+                        diagnostics->add(
+                            source,
+                            x.start,
+                            "literal-range",
+                            doesnt_fit(source, arena, e, t),
+                            "the value matched is ${diag::an(number_name(t))}, so this arm can't match: remove it, or correct the number",
+                        )
+                        return PatternValue.Bad
+                    }
+                    return PatternValue.Values{ span: ValueSpan{ lo: v, hi: v } }
+                }
+                ast::ExprKind.String => {
+                    if t == checked::TYPE_U8 {
+                        // A one-byte string on a byte has a fix of its own.
+                        w.refused = "a one-byte string as a pattern of a `match` on a `u8`"
+                        return BodyError.OutsideSlice
+                    }
+                }
+                _ => {}
+            }
+            not_a_pattern(source, x.start, written, t, mut diagnostics)
+            return PatternValue.Bad
+        }
+    }
+}
+
+/// The value of constant `k`, read at `e` as a pattern or a bound of a range
+/// of a `match` on `subject`, of the integer type `t`; null after its error.
+fn (w: mut BodyWorkspace)->constant_pattern(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    k: u32,
+    t: checked::Type,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) ?Exact!BodyError {
+    let c: Constant = w.constants.rows[usize(k)]
+    if c.state == ConstState.Refused {
+        w.refused = "a read of the constant `${source.spelling(c.name.spelling)}`, which is outside the slice (${c.why})"
+        return BodyError.OutsideSlice
+    }
+    if c.type == checked::ERR {
+        return null
+    }
+    if c.type != t {
+        let x: ast::Expr = arena.expr(e)
+        let written: String = source.text[usize(x.start)..<usize(x.end)]
+        let fix: String
+        if c.type.is_int() {
+            fix = "declare `${written}` ${diag::an(number_name(t))}, or match on ${diag::an(number_name(c.type))}, as in `match ${number_name(c.type)}(${expr_text(source, arena, subject)}) {`"
+        } else {
+            fix = "a pattern of a `match` on ${diag::an(number_name(t))} is an integer, a constant of its type, a range of two, or `_`"
+        }
+        diagnostics->add(
+            source,
+            x.start,
+            "type-mismatch",
+            "`${written}` is ${diag::an(number_name(c.type))}, and the value matched is ${diag::an(number_name(t))}",
+            own fix,
+        )
+        return null
+    }
+    return Exact.of_bits(c.value)
+}
+
+/// Check the range `r`, the pattern `p`, with both bounds, on `subject`, of
+/// the integer type `t`: bounds that fit `t`, each a literal or a constant
+/// of type `t`, and not an empty range.
+fn (w: mut BodyWorkspace)->range_pattern(
+    source: diag::Source,
+    arena: ast::Arena,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    t: checked::Type,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) PatternValue!BodyError {
+    let op: String
+    if r.inclusive {
+        op = "..="
+    } else {
+        op = "..<"
+    }
+    let text: String = source.text[usize(p.start)..<usize(p.end)]
+    let rs: ?ast::ExprRef = r.start
+    let re: ?ast::ExprRef = r.end
+    if rs == null || re == null {
+        panic("a range pattern without both bounds")
+    }
+    var bounds = List<Exact>.new()
+    for bound in [rs, re] {
+        let k: ast::ExprRef = bound.strip_parens(arena)
+        let x: ast::Expr = arena.expr(k)
+        match x.kind {
+            ast::ExprKind.Char => {
+                if t != checked::TYPE_U8 {
+                    char_pattern(source, x, t, mut diagnostics)
+                    return PatternValue.Bad
+                }
+                bounds->push(Exact.of_u64(u64(x.kind.value)))
+                continue
+            }
+            ast::ExprKind.Int => {
+                bounds->push(Exact.literal(x.kind.magnitude, x.kind.negative))
+                continue
+            }
+            ast::ExprKind.Name => {
+                let found: ?u32 = w.constants.find(source.spelling(x.kind.text))
+                if found != null {
+                    let v: ?Exact = try w->constant_pattern(
+                        source,
+                        arena,
+                        k,
+                        found,
+                        t,
+                        subject,
+                        mut diagnostics,
+                    )
+                    if v == null {
+                        return PatternValue.Bad
+                    }
+                    bounds->push(v)
+                    continue
+                }
+            }
+            _ => {}
+        }
+        diagnostics->add(
+            source,
+            arena.expr(bound).start,
+            "pattern-range",
+            "`${text}` is not a pattern: each bound of a range in a pattern is a literal or a constant",
+            "write each bound as an integer literal, as in `0..=9`, or a constant; to compare with any other value, write `if` inside the arm",
+        )
+        return PatternValue.Bad
+    }
+    let a: Exact = bounds[0]
+    let b: Exact = bounds[1]
+    let min: Exact = Exact.of_bound(t.min())
+    let max: Exact = Exact.of_bound(t.max())
+    let one: Exact = Exact.of_u64(1)
+    let name: String = number_name(t)
+    if !a.fits(t) || !b.fits(t) {
+        // The values of the range that `t` holds.
+        let lo: Exact = a.max_with(min)
+        let top: Exact
+        if r.inclusive {
+            top = b
+        } else {
+            top = b - one
+        }
+        let hi: Exact = top.min_with(max)
+        let fix: String
+        var edit: ?diag::Piece = null
+        if hi < lo {
+            fix = "the value matched is ${diag::an(name)}, so this arm can't match: remove it, or correct the range"
+        } else if lo == min && hi == max {
+            fix = "the range holds every `${name}`: write `_`"
+            edit = diag::Piece{ start: p.start, end: p.end, text: "_", .. }
+        } else if a < min {
+            let written: String = "${min.text()}${op}${bound_text(source, arena, re)}"
+            fix = "start the range at the smallest `${name}`: write `${written}`"
+            edit = diag::Piece{ start: p.start, end: p.end, text: own written, .. }
+        } else {
+            let written: String = "${bound_text(source, arena, rs)}..=${max.text()}"
+            fix = "end the range at the largest `${name}`: write `${written}`"
+            edit = diag::Piece{ start: p.start, end: p.end, text: own written, .. }
+        }
+        let offending: ast::ExprRef
+        if !a.fits(t) {
+            offending = rs.strip_parens(arena)
+        } else {
+            offending = re.strip_parens(arena)
+        }
+        let message: String = doesnt_fit(source, arena, offending, t)
+        let piece: ?diag::Piece = edit
+        if piece == null {
+            diagnostics->add(
+                source,
+                arena.expr(offending).start,
+                "literal-range",
+                own message,
+                own fix,
+            )
+        } else {
+            diagnostics->add_edit(
+                source,
+                arena.expr(offending).start,
+                "literal-range",
+                own message,
+                own fix,
+                List<diag::Piece>.from([piece.clone()]),
+            )
+        }
+        return PatternValue.Bad
+    }
+    var empty: bool = b < a
+    if !r.inclusive {
+        empty = !(a < b)
+    }
+    if empty {
+        let sa: String = bound_text(source, arena, rs)
+        let sb: String = bound_text(source, arena, re)
+        let written: String
+        let lead: String
+        if b < a {
+            written = "${sb}${op}${sa}"
+            lead = "the smaller bound comes first: write "
+        } else {
+            written = sa.clone()
+            lead = "to match `${sa}` alone, write "
+        }
+        let piece = diag::Piece{ start: p.start, end: p.end, text: written.clone(), .. }
+        diagnostics->add_edit(
+            source,
+            p.start,
+            "empty-range",
+            "`${sa}${op}${sb}` is empty, so this arm matches nothing",
+            "${lead}`${written}`",
+            List<diag::Piece>.from([own piece]),
+        )
+        return PatternValue.Bad
+    }
+    let hi: Exact
+    if r.inclusive {
+        hi = b
+    } else {
+        hi = b - one
+    }
+    return PatternValue.Values{ span: ValueSpan{ lo: a, hi: hi } }
+}
+
+/// A bound of a range as a fix copies it: a binary one in parentheses.
+fn bound_text(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) String {
+    let x: ast::Expr = arena.expr(e)
+    let text: String = source.text[usize(x.start)..<usize(x.end)]
+    match x.kind {
+        ast::ExprKind.Binary => return "(${text})"
+        _ => return text.clone()
+    }
+}
+
+/// The error for the integer literal or constant `e`, which doesn't fit `t`.
+fn doesnt_fit(source: diag::Source, arena: ast::Arena, e: ast::ExprRef, t: checked::Type) String {
+    let name: String = number_name(t)
+    return "`${expr_text(source, arena, e)}` doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}"
+}
+
+/// Report a range in the pattern `p` with a bound left out, as in `5..` or
+/// `..=5`, with the fix that writes the bound from `t`, the number type
+/// matched, when it is known.
+fn open_range(
+    source: diag::Source,
+    arena: ast::Arena,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    t: ?checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let message: String = "`${source.text[usize(p.start)..<usize(p.end)]}` is not a pattern: a range in a pattern has two bounds"
+    let start: ?ast::ExprRef = r.start
+    let end: ?ast::ExprRef = r.end
+    if t == null {
+        diagnostics->add(
+            source,
+            p.start,
+            "pattern-range",
+            own message,
+            "write both bounds, as in `0..=9`",
+        )
+        return
+    }
+    let written: String
+    if start != null {
+        written = "${bound_text(source, arena, start)}..=${Exact.of_bound(t.max()).text()}"
+    } else if end != null {
+        let e: String = bound_text(source, arena, end)
+        let min: String = Exact.of_bound(t.min()).text()
+        if r.bare {
+            diagnostics->add(
+                source,
+                p.start,
+                "pattern-range",
+                own message,
+                "write `${min}..<${e}` to stop before `${e}`, or `${min}..=${e}` to include it",
+            )
+            return
+        }
+        if r.inclusive {
+            written = "${min}..=${e}"
+        } else {
+            written = "${min}..<${e}"
+        }
+    } else {
+        diagnostics->add(
+            source,
+            p.start,
+            "pattern-range",
+            own message,
+            "write both bounds, as in `0..=9`",
+        )
+        return
+    }
+    let piece = diag::Piece{ start: p.start, end: p.end, text: written.clone(), .. }
+    diagnostics->add_edit(
+        source,
+        p.start,
+        "pattern-range",
+        own message,
+        "write `${written}`",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Report a range pattern `p` that holds one value.
+fn one_value_range(
+    source: diag::Source,
+    arena: ast::Arena,
+    p: ast::Pattern,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let start: ?ast::ExprRef
+    match p.kind {
+        ast::PatternKind.Range => start = p.kind.value.start
+        _ => panic("a one-value range that is no range")
+    }
+    if start == null {
+        panic("a one-value range without its start")
+    }
+    let one: String = expr_text(source, arena, start)
+    let piece = diag::Piece{ start: p.start, end: p.end, text: one.clone(), .. }
+    diagnostics->add_edit(
+        source,
+        p.start,
+        "one-value-range",
+        "`${source.text[usize(p.start)..<usize(p.end)]}` holds one value: a range in a pattern has more than one",
+        "write `${one}`",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Report the character `x` as a pattern of a `match` on `t`, a number type
+/// other than `u8`: a character literal is a `u8`.
+fn char_pattern(
+    source: diag::Source,
+    x: ast::Expr,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let value: u8
+    match x.kind {
+        ast::ExprKind.Char => value = x.kind.value
+        _ => panic("a character pattern that is no character")
+    }
+    diagnostics->add(
+        source,
+        x.start,
+        "type-mismatch",
+        "`${source.text[usize(x.start)..<usize(x.end)]}` is a `u8`, and the value matched is ${diag::an(number_name(t))}",
+        "match on a `u8`, or write the number, `${value}`",
+    )
+}
+
+/// Report the name `name` at `at` as a pattern of a `match` on `subject`: a
+/// name binds no value.
+fn pattern_name(
+    source: diag::Source,
+    arena: ast::Arena,
+    at: u32,
+    name: String,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let s: ast::ExprKind = arena.expr(subject.strip_parens(arena)).kind
+    let held: String
+    match s {
+        ast::ExprKind.Name => held = source.spelling(s.text)
+        _ => panic("a pattern name of a `match` on a value no name holds")
+    }
+    let fix: String = "write `_` to match every other value, and use `${held}` by its own name in the arm"
+    diagnostics->add(
+        source,
+        at,
+        "pattern-name",
+        "a name in a pattern is a constant, and doesn't bind the value: the module has no constant `${name}`",
+        own fix,
+    )
+}
+
+/// Report `written`, at `at`, which is no pattern of a `match` on the
+/// integer type `t`.
+fn not_a_pattern(
+    source: diag::Source,
+    at: u32,
+    written: String,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    diagnostics->add(
+        source,
+        at,
+        "type-mismatch",
+        "`${written}` is not a pattern of a `match` on ${diag::an(number_name(t))}, whose patterns are integer literals, constants, ranges of two, and `_`",
+        "write an integer, as in `7 =>`, a constant, a range, as in `0..=9 =>`, or `_ =>` for every other value",
+    )
+}
+
+/// Spans of values for a message, each as a pattern: `7`, or `1..=9` and `20`.
+fn spans_text(list: []ValueSpan) String {
+    var out = ""
+    for k, v in list {
+        if k == 0 {} else if k + 1 == list.len() {
+            out->append(" and ")
+        } else {
+            out->append(", ")
+        }
+        if v.lo == v.hi {
+            out->append("`${v.lo.text()}`")
+        } else {
+            out->append("`${v.lo.text()}..=${v.hi.text()}`")
+        }
+    }
+    return out
+}
+
+/// A count of two or more for a message, as a word up to ten: `three`, `12`.
+fn count_word(n: usize) String {
+    let words: [9]String = ["two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"]
+    if n - 2 < 9 {
+        return words[n - 2].clone()
+    }
+    return "${n}"
+}
+
+/// Report the pattern at `at`, which shares values with earlier arms as
+/// `added` finds. The fix is the pattern with the shared values taken out.
+fn overlap(source: diag::Source, at: u32, added: Added, diagnostics: mut diag::DiagnosticList) {
+    var shared = List<ValueSpan>.new()
+    let one: Exact = Exact.of_u64(1)
+    for p in added.shared {
+        let n: usize = shared.len()
+        if n > 0 && shared[n - 1].hi + one == p.span.lo {
+            shared[n - 1].hi = p.span.hi
+        } else {
+            shared->push(p.span)
+        }
+    }
+    let lines: List<u32> = added.lines()
+    var arms: String = "the arm on line ${lines[0]}"
+    if lines.len() > 1 {
+        arms = "the arms on lines "
+        for k, l in lines {
+            if k == 0 {} else if k + 1 == lines.len() {
+                arms->append(" and ")
+            } else {
+                arms->append(", ")
+            }
+            arms->append("${l}")
+        }
+    }
+    let fix: String
+    if added.new.len() == 0 {
+        fix = "remove it"
+    } else if added.new.len() == 1 {
+        fix = "write ${spans_text(added.new)}"
+    } else {
+        fix = "write it as ${count_word(added.new.len())} arms, ${spans_text(added.new)}"
+    }
+    diagnostics->add(
+        source,
+        at,
+        "overlapping-arms",
+        "this arm shares ${spans_text(shared)} with ${arms}: two explicit patterns of a `match` never share a value",
+        own fix,
+    )
+}
+
+/// Report the `match` at `at` on a number, which doesn't cover `gaps`, with
+/// an arm to add for each: past three, it lists the first three and counts
+/// the rest.
+fn incomplete(
+    source: diag::Source,
+    at: u32,
+    gaps: []ValueSpan,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let count: usize = gaps.len()
+    var shown: usize = count
+    if shown > 3 {
+        shown = 3
+    }
+    var missing = ""
+    var detail = ""
+    for k in 0..<shown {
+        let g: ValueSpan = gaps[k]
+        let name: String
+        if g.lo == g.hi {
+            name = g.lo.text()
+        } else {
+            name = "${g.lo.text()}..=${g.hi.text()}"
+        }
+        if k == 0 {} else if k + 1 == count {
+            missing->append(" and ")
+        } else {
+            missing->append(", ")
+        }
+        missing->append("`${name}`")
+        detail->append("    ${name} => { … }\n")
+    }
+    if shown < count {
+        missing->append(" and ${count - shown} more")
+        detail->append("    // and ${count - shown} more\n")
+    }
+    let each: String
+    if count == 1 {
+        each = "its arm"
+    } else {
+        each = "an arm for each"
+    }
+    diagnostics->add_detail(
+        source,
+        at,
+        "incomplete-match",
+        "this `match` doesn't cover ${missing}: a `match` on a number covers every value of its type or has a `_`",
+        "add ${each}, or a `_` arm for the rest, using `{}` for a body that does nothing:",
+        own detail,
+    )
+}
+
+/// The offset of the start of the line `at` is on.
+fn line_start_of(text: String, at: u32) u32 {
+    var k: usize = usize(at)
+    for k > 0 && text[k - 1] != '\n' {
+        k -= 1
+    }
+    return u32(k)
+}
+
+/// The end of the line `at` is on, past its newline.
+fn line_end_of(text: String, at: u32) u32 {
+    var k: usize = usize(at)
+    for k < text.len() && text[k] != '\n' {
+        k += 1
+    }
+    if k < text.len() {
+        k += 1
+    }
+    return u32(k)
+}
+
+/// Whether `text` holds only spaces and line breaks.
+fn blank(text: String) bool {
+    for b in text.bytes() {
+        if b != ' ' && b != '\n' {
+            return false
+        }
+    }
+    return true
+}
+
+/// The end of an arm's block, past its `}` when it has braces.
+fn arm_body_end(text: String, body: ast::Block) u32 {
+    if (
+        usize(body.start) < text.len()
+        && text[usize(body.start)] == '{'
+        && usize(body.end) < text.len()
+    ) {
+        return body.end + 1
+    }
+    return body.end
+}
+
+/// The lines of a statement from `start` to `end`, from the start of its
+/// line to the end of its last, a comment after it included; null where it
+/// doesn't start its line or code follows it.
+fn span_lines(text: String, start: u32, end: u32) ?[2]u32 {
+    let from: u32 = line_start_of(text, start)
+    if !blank(text[usize(from)..<usize(start)]) {
+        return null
+    }
+    let to: u32 = line_end_of(text, end)
+    let rest: String = text[usize(end)..<usize(to)]
+    var a: usize = 0
+    var b: usize = rest.len()
+    for a < b && (rest[a] == ' ' || rest[a] == '\n') {
+        a += 1
+    }
+    for b > a && (rest[b - 1] == ' ' || rest[b - 1] == '\n') {
+        b -= 1
+    }
+    if a < b && !rest[a..<b].starts_with("//") {
+        return null
+    }
+    return [from, to]
+}
+
+/// Report the arm with `_`, the first of `arms`, which others follow. The
+/// fix moves those arms before it, in their order, with their comments.
+fn wildcard_last(
+    source: diag::Source,
+    arena: ast::Arena,
+    arms: []ast::Arm,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let text: String = source.text
+    let first: u32 = arena.patterns.get(arms[0].patterns)[0].start
+    let next: u32 = arena.patterns.get(arms[1].patterns)[0].start
+    let end: u32 = arm_body_end(text, arms[arms.len() - 1].body)
+    let wildcard_end: u32 = arm_body_end(text, arms[0].body)
+    let from: ?[2]u32 = span_lines(text, first, wildcard_end)
+    let tail: ?[2]u32 = span_lines(text, next, end)
+    let piece: diag::Piece
+    if from != null && tail != null && from[1] <= tail[0] {
+        piece = diag::Piece{
+            start: from[0],
+            end: tail[1],
+            text: "${text[usize(from[1])..<usize(tail[1])]}${text[usize(from[0])..<usize(from[1])]}",
+            ..
+        }
+    } else {
+        piece = diag::Piece{
+            start: first,
+            end: end,
+            text: "${text[usize(next)..<usize(end)]}\n${text[usize(first)..<usize(wildcard_end)]}",
+            ..
+        }
+    }
+    diagnostics->add_edit(
+        source,
+        next,
+        "wildcard-last",
+        "`_` must be in the last arm, but the arm on line ${source.line_col(next).line} follows it",
+        "move the following arms before the arm with `_`",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Start the next block of the `match` `state`, or end it.
+fn (w: mut BodyWorkspace)->next_match_arm(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    state: MatchState,
+    errors: usize,
+) {
+    let arms: []ast::Arm = arena.arms.get(state.node.arms)
+    if usize(state.next) == arms.len() {
+        w->end_match(mut out, base, state)
+        return
+    }
+    let k: usize = usize(state.next)
+    let arm: ast::Arm = arms[k]
+    let info: ArmInfo = w.match_arms.at(usize(state.infos) + k)
+    var more: MatchState = state
+    more.next += 1
+    w.frames->push(CheckFrame.Match{ state: more })
+    // Each block starts from the state after the value; an arm that never
+    // matches is code that can't be reached.
+    w.moves->arm_start()
+    if !info.live {
+        w.moves.dead = true
+        w.unreached = true
+    }
+    w->open_scope(arm.body, Completion.MatchArm, errors)
+    // A name a pattern would bind in another language is a local with an
+    // error type, whose uses in the arm add no error.
+    for pat in arena.patterns.get(arm.patterns) {
+        match pat.kind {
+            ast::PatternKind.Value => w->would_bind(mut out, source, arena, pat.kind.value)
+            _ => {}
+        }
+    }
+}
+
+/// Declare the name `e` would bind, if it is one: not `_`, no type's, no
+/// local's and no constant's.
+fn (w: mut BodyWorkspace)->would_bind(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+) {
+    let x: ast::Expr = arena.expr(e.strip_parens(arena))
+    match x.kind {
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(x.kind.text)
+            if (
+                name == "_"
+                || name.contains("::")
+                || ast::is_type_shaped(name)
+                || w.find_local(source, name) != null
+                || w.constants.find(name) != null
+            ) {
+                return
+            }
+            let local: checked::LocalId = out->add_local(
+                checked::Local{ name: out->intern(name), type: checked::ERR, mutable: true, .. },
+            )
+            // Its pattern has had its error, and a body with one has no warnings.
+            w.decls->push(
+                LocalDecl{
+                    name: x.kind.text,
+                    local: local,
+                    type: checked::ERR,
+                    start: x.start,
+                    line: source.line_col(x.start).line,
+                    mutable: true,
+                    unreached: true,
+                    ..
+                },
+            )
+        }
+        _ => {}
+    }
+}
+
+/// A block of the `match` below ended as `scope`, `done`.
+fn (w: mut BodyWorkspace)->match_arm_ended(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    scope: ScopeState,
+    done: checked::Block,
+    errors: usize,
+) {
+    w.moves->arm_end()
+    let frame: CheckFrame = w.frames->pop(base)
+    let found: MatchState
+    match frame {
+        CheckFrame.Match => found = frame.state
+        _ => panic("an arm of a `match` outside its `match`")
+    }
+    var state: MatchState = found
+    let k: usize = usize(state.next) - 1
+    let info: ArmInfo = w.match_arms.at(usize(state.infos) + k)
+    w.unreached = state.unreached
+    if info.block {
+        w.arms->push(Arm{ cond: null, block: done })
+    }
+    if info.live {
+        if scope.left == null {
+            state.every_arm_leaves = false
+        }
+        if state.fall == null {
+            let f: ?FallOff = scope.fall()
+            if f != null && f.kind == FallKind.BlockEnd && f.at == scope.block.end {
+                // An arm is reported at its pattern: one not in braces has no `}`.
+                let arm: ast::Arm = arena.arms.get(state.node.arms)[k]
+                let at: u32 = arena.patterns.get(arm.patterns)[0].start
+                state.fall = FallOff{ at: at, kind: FallKind.ArmEnd }
+            } else {
+                state.fall = f
+            }
+        }
+    }
+    w->next_match_arm(mut out, source, arena, base, state, errors)
+}
+
+/// Add the finished `match` to its block, when it is built. It leaves when
+/// every arm that can match leaves.
+fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, state: MatchState) {
+    w.moves->branch_end(true)
+    var parent: ScopeState = w->pop_scope(base)
+    if state.built {
+        var blocks = List<checked::Block>.new()
+        for arm in w.arms.items()[usize(state.blocks)..] {
+            blocks->push(arm.block)
+        }
+        var values = List<checked::Values>.new()
+        var arms = List<u32>.new()
+        for v in w.match_values.items()[usize(state.values)..] {
+            values->push(checked::Values{ min: v.span.lo.bits(), max: v.span.hi.bits() })
+            arms->push(v.arm)
+        }
+        let row = checked::Match{
+            subject: state.subject,
+            values: out->add_values(values),
+            arms: out->add_words(arms),
+            blocks: out->add_blocks(blocks),
+            strings: checked::Run<checked::Text>{ .. },
+            ..
+        }
+        w.pending->push(checked::Stmt.Match{ match_: row })
+    }
+    w.arms->cut(usize(state.blocks))
+    w.match_arms->cut(usize(state.infos))
+    w.match_values->cut(usize(state.values))
+    if state.every_arm_leaves && state.node.arms.len() > 0 && parent.left == null {
+        parent.left = Leave{ at: state.at, kind: LeaveKind.Match }
+    }
+    parent.tail = state.fall
+    w.frames->push(CheckFrame.Scope{ scope: parent })
+}

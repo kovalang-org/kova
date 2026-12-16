@@ -1,0 +1,5 @@
+# choices
+
+`match` statements on integers of several widths: arms of single values, alternatives, inclusive and exclusive ranges, constants and characters as patterns and bounds, negative ranges, a `match` nested in an arm and an `if` in one, arms with and without braces, and one that covers every value without `_`. Their checked rows and sealed facts are compared; lowering doesn't take a `match` yet. The warnings: a `_` after arms that cover every value, an alternative after `_` in its arm, and code after a `match` whose every arm returns. A body keeps `var`s whose starting value is read (in a condition, by a later read, through a compound update or a second assignment) or whose value runs a call, none of which is chosen once.
+
+Left out of the slice: a `match` on an optional, an enum, a `String` or a `T!E`, `match mut`, Go's header, a guard, patterns of a variant, a field (`u8.MAX`), `null` or `own`, and a name as a pattern of a `match` on a value no name holds (its fix names the value in an untyped `let`, which the existing compiler types after the statement).

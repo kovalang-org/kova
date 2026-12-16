@@ -1,0 +1,1074 @@
+//! A value selected once belongs in a definite-assignment `let`. When a
+//! block ends with no error since it began, each `var` it declares is a
+//! candidate whose starting value no path reads: the statements after it
+//! don't read it before one `if`, `match` or `hold` assigns it exactly once
+//! on every path that goes on, with no other change to it anywhere. Its fix
+//! writes `let` with the type and no value: the branches assign it, and an
+//! `if` without an `else` gets one that assigns the starting value, moved
+//! there when it reads nothing that could change between the two.
+//!
+//! The proof follows the syntax: the joined state of every path through a
+//! statement is one of four, and nested blocks are frames on a stack, not
+//! calls. The starting value's effects come from its checked tree, walked on
+//! a list. This slice's bodies hold no `lock` or task group, call only the
+//! file's own functions (each of which may have effects), hold only
+//! records, never a `try`, take no parameter `mut` and loop over no items,
+//! so those parts of the existing rule never apply.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// What every path that reaches a point has done to the local, joined: no
+/// path goes on, none assigned it, each assigned it once, or they differ.
+/// Paths that leave count their reads and stores up to where they leave.
+enum Settled implements std::Equality {
+    Leaves,
+    Unset,
+    Set,
+    Mixed,
+}
+
+/// A local of the block's checked statements: its declaration's index and
+/// its checked starting value.
+struct LocalRow {
+    decl: usize,
+    init: checked::ExprId,
+}
+
+/// A local whose starting value is never read, and how its fix writes it.
+struct Chosen {
+    decl: ast::Local,
+    /// Its type as the fix writes it.
+    spelling: String,
+    /// The `if` without an `else` that keeps the default, by its expression.
+    choice: ?ast::ExprRef,
+    /// Removing the starting value may leave a name of this body or file
+    /// unused, which a check of this body alone can't fix.
+    may_orphan_name: bool,
+}
+
+/// At the end of the block `scope`, with no error since it began: report
+/// the `var`s it declares whose starting values no path reads.
+fn (w: mut BodyWorkspace)->branch_let(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    var rows = List<LocalRow>.new()
+    for row in w.pending.items()[usize(scope.rows.base)..] {
+        match row {
+            checked::Stmt.Local => {
+                let value: ?checked::ExprId = row.value
+                if value != null {
+                    rows->push(LocalRow{ decl: usize(row.local), init: value })
+                }
+            }
+            _ => {}
+        }
+    }
+    if rows.len() == 0 {
+        return
+    }
+    let stmts: []ast::Stmt = arena.stmts(scope.block.stmts)
+    var at: usize = 0
+    var takes_address: ?bool = null
+    var chosen = List<Chosen>.new()
+    for row in rows {
+        let l: LocalDecl = w.decls[row.decl]
+        if l.local.index - w.locals_base != u32(row.decl) {
+            panic("a local's row and its declaration disagree")
+        }
+        let declared: ?LocalSpan = l.declared
+        if (
+            !l.mutable
+            || declared == null
+            || l.short != null
+            || l.writes == 0
+            || l.unreached
+            || l.reads == 0
+            || l.type == checked::ERR
+        ) {
+            continue
+        }
+        for at < stmts.len() && statement_start(arena, stmts[at]) < declared.start {
+            at += 1
+        }
+        if at == stmts.len() {
+            continue
+        }
+        let s: ast::Stmt = stmts[at]
+        match s {
+            ast::Stmt.Local => {
+                if s.value.start != declared.start {
+                    continue
+                }
+                let tail = ast::Stmts{
+                    start: scope.block.stmts.start + u32(at) + 1,
+                    count: scope.block.stmts.count - u32(at) - 1,
+                }
+                let found: ?Chosen = try w->candidate(
+                    out,
+                    source,
+                    arena,
+                    input,
+                    l,
+                    s.value,
+                    row.init,
+                    tail,
+                    mut takes_address,
+                )
+                if found != null {
+                    chosen->push(own found)
+                }
+            }
+            _ => {}
+        }
+    }
+    for i, item in chosen {
+        let choice: ?ast::ExprRef = item.choice
+        if choice == null {
+            report_branch_let(source, arena, item, [], mut diagnostics)
+            continue
+        }
+        // All defaults for one `if` go in the same `else`.
+        var first: bool = true
+        for earlier in chosen[0..<i] {
+            if earlier.choice == choice {
+                first = false
+                break
+            }
+        }
+        if first {
+            report_branch_let(source, arena, item, chosen[(i + 1)..], mut diagnostics)
+        }
+    }
+}
+
+/// Whether the local `l`, declared by `decl` with the checked starting value
+/// `init`, is chosen once by the statements `tail` after it.
+fn (w: mut BodyWorkspace)->candidate(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    l: LocalDecl,
+    decl: ast::Local,
+    init: checked::ExprId,
+    tail: ast::Stmts,
+    takes_address: mut ?bool,
+) ?Chosen!BodyError {
+    // Parser recovery can supply a mutable binding or a value that wasn't written.
+    let value: ?ast::ExprRef = decl.value
+    if value == null {
+        return null
+    }
+    let v: ast::Expr = arena.expr(value)
+    if (
+        decl.start >= v.start
+        || v.start >= v.end
+        || usize(v.end) > source.text.len()
+        || !source.text[usize(decl.start)..].starts_with("var")
+    ) {
+        return null
+    }
+    let type_name: ?ast::Name = decl.type_name
+    if type_name != null && (decl.type_end <= type_name.start || decl.type_end > v.start) {
+        return null
+    }
+    let name: String = local_name(source, l)
+    var proof = Proof{ name: name.clone(), .. }
+    let rest: []ast::Stmt = arena.stmts(tail)
+    for k, s in rest {
+        let choice: ?ast::Choice = choice_of(arena, s)
+        // The `if` without an `else` that would keep the default.
+        var fallback: ?ast::ExprRef = null
+        let reaches: ?Settled
+        if choice != null {
+            if !choice.complete(arena) {
+                fallback = choice_expr(choice)
+            }
+            reaches = proof->arms_of(source, arena, w.dead_arms, choice, fallback == null)
+        } else {
+            reaches = proof->statement_of(source, arena, w.dead_arms, s)
+        }
+        if reaches == null {
+            return null
+        }
+        if proof.stores == 0 {
+            if reaches == Settled.Leaves && fallback == null {
+                return null
+            }
+            continue
+        }
+        // Count only whole, single stores in the selection. The checker's
+        // count also includes later stores and compound updates, wherever
+        // they lie.
+        if choice == null && !is_hold(s) {
+            return null
+        }
+        if (reaches != Settled.Set && reaches != Settled.Leaves) || proof.stores != l.writes {
+            return null
+        }
+        let effect: StartingValue = starting_value(out, input, init, fallback == null)
+        if effect.observable || (l.type.named_index() != null && input.drops_cleanup(l.type)) {
+            return null
+        }
+        if fallback != null {
+            // A name resolved before the binding must not resolve to the new `let`.
+            var uses = NameScan{ .. }
+            ast::walk(value, arena, mut uses)
+            if uses.names(source, arena, name) {
+                return null
+            }
+            if effect.reads {
+                let heads: ast::ExprRef = fallback
+                let gap = ast::Stmts{ start: tail.start, count: u32(k) }
+                if !stable_gap(arena, source, gap) || !conds_are(arena, source, heads, false) {
+                    return null
+                }
+                // A call or a written `==` before the moved default can change
+                // an input through a raw address, with no `mut` at the call
+                // site: one this body takes, or one the caller took to storage
+                // a view or parameter reads.
+                if !plain_stmts(arena, gap) || !conds_are(arena, source, heads, true) {
+                    if effect.views {
+                        return null
+                    }
+                    let known: ?bool = takes_address
+                    let taken: bool
+                    if known != null {
+                        taken = known
+                    } else {
+                        taken = takes_address_of(source, arena, w.body_stmts)
+                        takes_address.* = taken
+                    }
+                    if taken {
+                        return null
+                    }
+                }
+            }
+        }
+        let may_orphan_name: bool
+        if fallback == null {
+            may_orphan_name = try w->may_orphan_name(source, arena, value, effect)
+        } else {
+            may_orphan_name = false
+        }
+        let spelling: ?String = binding_type(source, input, l, decl)
+        if spelling == null {
+            return null
+        }
+        return Chosen{
+            decl: decl,
+            spelling: own spelling,
+            choice: fallback,
+            may_orphan_name: may_orphan_name,
+        }
+    }
+    return null
+}
+
+fn is_hold(s: ast::Stmt) bool {
+    match s {
+        ast::Stmt.Hold, ast::Stmt.Lock, ast::Stmt.Taskgroup => return true
+        _ => return false
+    }
+}
+
+/// The `if` or `match` statement `s` is, if it is one.
+fn choice_of(arena: ast::Arena, s: ast::Stmt) ?ast::Choice {
+    match s {
+        ast::Stmt.Expr => return ast::Choice.of(s.value, arena)
+        _ => return null
+    }
+}
+
+fn choice_expr(c: ast::Choice) ast::ExprRef {
+    match c {
+        ast::Choice.If => return c.expr
+        ast::Choice.Match => return c.expr
+    }
+}
+
+/// The type of local `l` as its fix writes it: as written, or as this
+/// file names a number, a `bool` or one of its records.
+fn binding_type(source: diag::Source, input: BodyInput, l: LocalDecl, decl: ast::Local) ?String {
+    let n: ?ast::Name = decl.type_name
+    if n != null {
+        return source.text[usize(n.start)..<usize(decl.type_end)].clone()
+    }
+    if !scalar(l.type) && input.record_row(l.type) == null {
+        return null
+    }
+    return input.type_text(l.type)
+}
+
+/// The proof's state, and the blocks it has yet to join, innermost last.
+struct Proof {
+    name: String,
+    stores: u32 = 0,
+    frames: List<ProofFrame> = List<ProofFrame>.new(),
+}
+
+enum ProofFrame {
+    /// A block's statements from `next`, the paths reaching it being `state`.
+    Block {
+        stmts: ast::Stmts,
+        next: u32,
+        state: Settled,
+    },
+    /// The blocks of `choice` from `next`, each reached as `start`, and the
+    /// join of those before it.
+    Arms {
+        choice: ast::Choice,
+        next: u32,
+        start: Settled,
+        out: Settled,
+    },
+}
+
+/// What a statement's turn gives: its state, frames pushed, or a proof that
+/// fails.
+enum Step {
+    Value {
+        state: Settled,
+    },
+    Pushed,
+    Invalid,
+}
+
+/// The paths through the blocks of `choice`, each reached unset. Without
+/// `include_missing`, an `if` without an `else` doesn't count the path
+/// where no condition holds.
+fn (p: mut Proof)->arms_of(
+    source: diag::Source,
+    arena: ast::Arena,
+    dead_arms: []u32,
+    choice: ast::Choice,
+    include_missing: bool,
+) ?Settled {
+    let first: Step = p->arms(source, arena, choice, Settled.Unset, include_missing)
+    return p->settle(source, arena, dead_arms, first)
+}
+
+fn (p: mut Proof)->statement_of(
+    source: diag::Source,
+    arena: ast::Arena,
+    dead_arms: []u32,
+    s: ast::Stmt,
+) ?Settled {
+    let first: Step = p->statement(source, arena, s, Settled.Unset)
+    return p->settle(source, arena, dead_arms, first)
+}
+
+/// Run the frames `first` left until they are joined. Null where a path
+/// reads the local before its one store, or stores it twice.
+fn (p: mut Proof)->settle(
+    source: diag::Source,
+    arena: ast::Arena,
+    dead_arms: []u32,
+    first: Step,
+) ?Settled {
+    var value: ?Settled = null
+    match first {
+        Step.Value => value = first.state
+        Step.Pushed => {}
+        Step.Invalid => {
+            p.frames->clear()
+            return null
+        }
+    }
+    for let frame = p.frames->pop() {
+        match frame {
+            ProofFrame.Block => {
+                // The state after the statement that just finished, if any.
+                let state: Settled
+                if value != null {
+                    state = value
+                    if state == Settled.Leaves {
+                        continue
+                    }
+                    value = null
+                } else {
+                    state = frame.state
+                }
+                if frame.next == frame.stmts.count {
+                    value = state
+                    continue
+                }
+                let s: ast::Stmt = arena.stmts(frame.stmts)[usize(frame.next)]
+                p.frames->push(
+                    ProofFrame.Block{ stmts: frame.stmts, next: frame.next + 1, state: state },
+                )
+                let step: Step = p->statement(source, arena, s, state)
+                match step {
+                    Step.Value => value = step.state
+                    Step.Pushed => {}
+                    Step.Invalid => {
+                        p.frames->clear()
+                        return null
+                    }
+                }
+            }
+            ProofFrame.Arms => {
+                var out: Settled = frame.out
+                if value != null {
+                    let arm: Settled = value
+                    value = null
+                    if arm != Settled.Leaves {
+                        if out == Settled.Leaves || out == arm {
+                            out = arm
+                        } else {
+                            out = Settled.Mixed
+                        }
+                    }
+                }
+                let next: ?u32 = p.next_live(
+                    source,
+                    arena,
+                    dead_arms,
+                    frame.choice,
+                    frame.next,
+                    frame.start,
+                )
+                if next == null {
+                    p.frames->clear()
+                    return null
+                }
+                let len = u32(frame.choice.len(arena))
+                if next == len {
+                    value = out
+                    continue
+                }
+                p.frames->push(
+                    ProofFrame.Arms{
+                        choice: frame.choice,
+                        next: next + 1,
+                        start: frame.start,
+                        out: out,
+                    },
+                )
+                p.frames->push(
+                    ProofFrame.Block{
+                        stmts: frame.choice.block(usize(next), arena).stmts,
+                        next: 0,
+                        state: frame.start,
+                    },
+                )
+            }
+        }
+    }
+    return value
+}
+
+/// The first block of `choice` from `k` that can run, reading the condition
+/// before it; its count past the last. Null where a condition reads the local.
+fn (p: Proof).next_live(
+    source: diag::Source,
+    arena: ast::Arena,
+    dead_arms: []u32,
+    choice: ast::Choice,
+    from: u32,
+    start: Settled,
+) ?u32 {
+    let len = u32(choice.len(arena))
+    var k: u32 = from
+    for k < len {
+        let kind: ast::ExprKind = arena.expr(choice_expr(choice)).kind
+        match kind {
+            ast::ExprKind.If => {
+                let branches: []ast::Branch = arena.branches.get(kind.value.branches)
+                if (
+                    usize(k) < branches.len()
+                    && !p.read(source, arena, branches[usize(k)].cond, start)
+                ) {
+                    return null
+                }
+            }
+            ast::ExprKind.Match => {
+                let arm: ast::Arm = arena.arms.get(kind.value.arms)[usize(k)]
+                let first: ast::Pattern = arena.patterns.get(arm.patterns)[0]
+                if contains(dead_arms, first.start) {
+                    k += 1
+                    continue
+                }
+            }
+            _ => panic("a choice that is no `if` or `match`")
+        }
+        return k
+    }
+    return len
+}
+
+/// Start the statement `s`, the paths reaching it being `state`.
+fn (p: mut Proof)->statement(
+    source: diag::Source,
+    arena: ast::Arena,
+    s: ast::Stmt,
+    state: Settled,
+) Step {
+    match s {
+        ast::Stmt.Assign => {
+            let a: ast::Assign = s.value
+            let target: ast::ExprKind = arena.expr(a.target.strip_parens(arena)).kind
+            match target {
+                ast::ExprKind.Name => {
+                    if source.spelling(target.text) == p.name {
+                        if state != Settled.Unset || a.op != null {
+                            return Step.Invalid
+                        }
+                        if !p.read(source, arena, a.value, state) {
+                            return Step.Invalid
+                        }
+                        p.stores += 1
+                        return Step.Value{ state: Settled.Set }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::Stmt.Expr => {
+            let choice: ?ast::Choice = ast::Choice.of(s.value, arena)
+            if choice != null {
+                return p->arms(source, arena, choice, state, true)
+            }
+        }
+        ast::Stmt.Hold => {
+            if !p.read(source, arena, s.value.value, state) {
+                return Step.Invalid
+            }
+            p.frames->push(ProofFrame.Block{ stmts: s.value.body.stmts, next: 0, state: state })
+            return Step.Pushed
+        }
+        _ => {}
+    }
+    // In particular, a loop can't supply the single store of an outer `let`.
+    if state != Settled.Set {
+        var uses = NameScan{ .. }
+        ast::walk(s, arena, mut uses)
+        if uses.names(source, arena, p.name) {
+            return Step.Invalid
+        }
+    }
+    match s {
+        ast::Stmt.Ret, ast::Stmt.Break, ast::Stmt.Continue, ast::Stmt.Panic => {
+            return Step.Value{ state: Settled.Leaves }
+        }
+        // A loop with no header that no `break` of its own leaves never ends.
+        ast::Stmt.For => {
+            match s.value.header {
+                ast::ForHeader.Endless => {
+                    if !s.value.has_break && s.value.pull(arena) == null {
+                        return Step.Value{ state: Settled.Leaves }
+                    }
+                }
+                _ => {}
+            }
+            return Step.Value{ state: state }
+        }
+        _ => return Step.Value{ state: state }
+    }
+}
+
+/// Start the blocks of `choice`, each reached as `state`, after its value.
+fn (p: mut Proof)->arms(
+    source: diag::Source,
+    arena: ast::Arena,
+    choice: ast::Choice,
+    state: Settled,
+    include_missing: bool,
+) Step {
+    let kind: ast::ExprKind = arena.expr(choice_expr(choice)).kind
+    match kind {
+        ast::ExprKind.Match => {
+            if kind.value.skipped || !p.read(source, arena, kind.value.subject, state) {
+                return Step.Invalid
+            }
+        }
+        _ => {}
+    }
+    let out: Settled
+    if include_missing && !choice.complete(arena) {
+        out = state
+    } else {
+        out = Settled.Leaves
+    }
+    p.frames->push(ProofFrame.Arms{ choice: choice, next: 0, start: state, out: out })
+    return Step.Pushed
+}
+
+/// Whether `node` may be read where the paths reaching it are `state`: it
+/// names the local nowhere, unless every path has assigned it.
+fn (p: Proof).read(
+    source: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    state: Settled,
+) bool {
+    if state == Settled.Set {
+        return true
+    }
+    var uses = NameScan{ .. }
+    ast::walk(node, arena, mut uses)
+    return !uses.names(source, arena, p.name)
+}
+
+fn contains(xs: []u32, x: u32) bool {
+    for y in xs {
+        if y == x {
+            return true
+        }
+    }
+    return false
+}
+
+/// What a walk of syntax meets: the names and calls it reads, and whether it
+/// changes anything (`stable`) or runs anything (`plain`) beyond built-in
+/// operators on names, fields and literals. Calls by a module's name are
+/// kept to tell `ptr` and `c` from the rest.
+struct NameScan implements ast::Visitor {
+    named: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    paths: List<ast::ExprRef> = List<ast::ExprRef>.new(),
+    stable: bool = true,
+    plain: bool = true,
+}
+
+fn (n: mut NameScan)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Name => n.named->push(e)
+        ast::ExprKind.Call => {
+            n.named->push(e)
+            n.plain = false
+        }
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.Spawn => {
+            n.stable = false
+            n.plain = false
+        }
+        ast::ExprKind.MethodCall => {
+            if kind.arrow {
+                n.stable = false
+            }
+            n.plain = false
+        }
+        ast::ExprKind.PathCall => {
+            n.paths->push(e)
+            n.plain = false
+        }
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null,
+        ast::ExprKind.DotVariant,
+        ast::ExprKind.Paren,
+        ast::ExprKind.Unary,
+        ast::ExprKind.Field => {}
+        // A comparison of two values of a named type may call its written hook.
+        ast::ExprKind.Binary => {
+            match kind.op {
+                ast::BinOp.Eq,
+                ast::BinOp.Ne,
+                ast::BinOp.Lt,
+                ast::BinOp.Le,
+                ast::BinOp.Gt,
+                ast::BinOp.Ge => {
+                    if !literal_operand(arena, kind.lhs) && !literal_operand(arena, kind.rhs) {
+                        n.plain = false
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => n.plain = false
+    }
+    return ast::Walked.Descend
+}
+
+fn (n: mut NameScan)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    n.stable = false
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameScan)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameScan)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+/// Whether the walk met a read of `name`, or a call of a function so named.
+fn (n: NameScan).names(source: diag::Source, arena: ast::Arena, name: String) bool {
+    for e in n.named {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        match kind {
+            ast::ExprKind.Name => {
+                if source.spelling(kind.text) == name {
+                    return true
+                }
+            }
+            ast::ExprKind.Call => {
+                if kind.callee.text(source) == name {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Whether the walk met a call into `c` or `ptr`, which can change what any
+/// address reaches.
+fn (n: NameScan).raw(source: diag::Source, arena: ast::Arena) bool {
+    for e in n.paths {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        match kind {
+            ast::ExprKind.PathCall => {
+                let module: String = kind.module.text(source)
+                if module == "c" || module == "ptr" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn literal_operand(arena: ast::Arena, e: ast::ExprRef) bool {
+    match arena.expr(e.strip_parens(arena)).kind {
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Span,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Char,
+        ast::ExprKind.Null => return true
+        _ => return false
+    }
+}
+
+/// Whether the statements before a moved default change nothing its inputs
+/// could be: a delayed default with inputs must still observe their
+/// original values, through any alias, not just writes spelled with an
+/// input's name.
+fn stable_gap(arena: ast::Arena, source: diag::Source, gap: ast::Stmts) bool {
+    for s in arena.stmts(gap) {
+        match s {
+            ast::Stmt.Lock, ast::Stmt.Hold, ast::Stmt.Taskgroup, ast::Stmt.For => return false
+            _ => {}
+        }
+        var scan = NameScan{ .. }
+        ast::walk(s, arena, mut scan)
+        if !scan.stable || scan.raw(source, arena) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Whether the statements `gap` run nothing but built-in operators.
+fn plain_stmts(arena: ast::Arena, gap: ast::Stmts) bool {
+    var scan = NameScan{ .. }
+    ast::walk(gap, arena, mut scan)
+    return scan.plain
+}
+
+/// Whether every condition of the `if` `e` is plain (`plain`) or stable.
+fn conds_are(arena: ast::Arena, source: diag::Source, e: ast::ExprRef, plain: bool) bool {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.If => {
+            for b in arena.branches.get(kind.value.branches) {
+                var scan = NameScan{ .. }
+                ast::walk(b.cond, arena, mut scan)
+                if plain && !scan.plain {
+                    return false
+                }
+                if !plain && (!scan.stable || scan.raw(source, arena)) {
+                    return false
+                }
+            }
+        }
+        _ => {}
+    }
+    return true
+}
+
+/// Whether the body takes the address of anything, with `ptr::of`.
+fn takes_address_of(source: diag::Source, arena: ast::Arena, body: ast::Stmts) bool {
+    var scan = NameScan{ .. }
+    ast::walk(body, arena, mut scan)
+    for e in scan.paths {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        match kind {
+            ast::ExprKind.PathCall => {
+                if kind.module.text(source) == "ptr" && kind.name.text(source) == "of" {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// What a starting value does: whether running it can be seen (a call, a
+/// check that may panic, a drop), whether it reads a local, one that is no
+/// number or `bool`, and, when its removal is the fix, how often it reads
+/// each local, by declaration.
+struct StartingValue {
+    observable: bool = false,
+    reads: bool = false,
+    views: bool = false,
+    uses: List<[2]u32> = List<[2]u32>.new(),
+}
+
+/// The effects of the checked starting value `init`; `removing` counts its
+/// reads.
+fn starting_value(
+    out: checked::Bodies,
+    input: BodyInput,
+    init: checked::ExprId,
+    removing: bool,
+) StartingValue {
+    var effect = StartingValue{ .. }
+    var todo = List<checked::ExprId>.new()
+    todo->push(init)
+    for let e = todo->pop() {
+        let x: checked::Expr = out.expr(e)
+        match x.kind {
+            checked::ExprKind.Local => {
+                effect.reads = true
+                let t: checked::Type = x.type.base()
+                if !t.is_number() && !t.is_lanes() && t != checked::BOOL {
+                    effect.views = true
+                }
+                if removing {
+                    effect->count_use(x.kind.local)
+                }
+            }
+            checked::ExprKind.StructLit => {
+                if input.drops_cleanup(x.type) {
+                    effect.observable = true
+                    return effect
+                }
+                for item in out.item_run(x.kind.fields) {
+                    todo->push(item)
+                }
+            }
+            checked::ExprKind.Int, checked::ExprKind.Bool => {}
+            checked::ExprKind.Binary => {
+                if !total(out, x.kind.op, x.kind.lhs, x.kind.rhs) {
+                    effect.observable = true
+                    return effect
+                }
+                todo->push(x.kind.rhs)
+                todo->push(x.kind.lhs)
+            }
+            checked::ExprKind.Not => todo->push(x.kind.operand)
+            checked::ExprKind.BitNot => todo->push(x.kind.operand)
+            checked::ExprKind.WrapConvert => todo->push(x.kind.operand)
+            checked::ExprKind.BitsConvert => todo->push(x.kind.operand)
+            checked::ExprKind.CheckedConvert => todo->push(x.kind.operand)
+            // A call of the file's own functions may do anything; so may a
+            // checked conversion or negation, a move, and every other form.
+            _ => {
+                effect.observable = true
+                return effect
+            }
+        }
+    }
+    return effect
+}
+
+fn (s: mut StartingValue)->count_use(local: u32) {
+    for i in 0..<s.uses.len() {
+        if s.uses[i][0] == local {
+            s.uses[i][1] += 1
+            return
+        }
+    }
+    s.uses->push([local, 1])
+}
+
+/// Whether a value of `t`, a record of the file, has a drop: it implements
+/// `std::Cleanup` unless it is plain data.
+fn (input: BodyInput).drops_cleanup(t: checked::Type) bool {
+    return !input.plain_type(t)
+}
+
+/// A checked operation that could panic isn't dead work, even if its value
+/// is unused.
+fn total(out: checked::Bodies, op: ast::BinOp, lhs: checked::ExprId, rhs: checked::ExprId) bool {
+    let l: checked::Expr = out.expr(lhs)
+    let r: checked::Expr = out.expr(rhs)
+    let rv: ?Exact = int_value(r)
+    match op {
+        ast::BinOp.Add, ast::BinOp.Sub, ast::BinOp.Mul => {
+            return l.type.is_float() || (int_value(l) != null && rv != null)
+        }
+        ast::BinOp.Div, ast::BinOp.Rem => {
+            return l.type.is_float() || (rv != null && !rv.is_zero() && rv != -Exact.of_u64(1))
+        }
+        ast::BinOp.Shl, ast::BinOp.Shr => {
+            return (
+                l.type.is_int()
+                && rv != null
+                && !(rv < Exact.of_u64(0))
+                && rv < Exact.of_u64(u64(l.type.bits()))
+            )
+        }
+        // Non-scalar comparisons may call a written equality or ordering hook.
+        ast::BinOp.Eq,
+        ast::BinOp.Ne,
+        ast::BinOp.Lt,
+        ast::BinOp.Le,
+        ast::BinOp.Gt,
+        ast::BinOp.Ge => {
+            let t: checked::Type = l.type.base()
+            return t.is_number() || t.is_lanes() || t == checked::BOOL || t == checked::STRING
+        }
+        _ => return true
+    }
+}
+
+fn int_value(x: checked::Expr) ?Exact {
+    match x.kind {
+        checked::ExprKind.Int => return Exact.of_bits(x.kind.value)
+        _ => return null
+    }
+}
+
+/// Whether removing the starting value `value` may leave a name unused that
+/// a check of this body alone can't fix: a local only it reads, a private
+/// constant no other constant reads, or a function of another module.
+fn (w: mut BodyWorkspace)->may_orphan_name(
+    source: diag::Source,
+    arena: ast::Arena,
+    value: ast::ExprRef,
+    effect: StartingValue,
+) bool!BodyError {
+    for use in effect.uses {
+        if w.decls[usize(use[0])].reads <= use[1] {
+            return true
+        }
+    }
+    var scan = NameScan{ .. }
+    ast::walk(value, arena, mut scan)
+    if scan.paths.len() != 0 {
+        return true
+    }
+    for e in scan.named {
+        let kind: ast::ExprKind = arena.expr(e).kind
+        match kind {
+            ast::ExprKind.Name => {
+                let k: ?u32 = w.constants.find(source.spelling(kind.text))
+                if k != null {
+                    let c: Constant = w.constants.rows[usize(k)]
+                    if !c.public && !c.read_by_constant {
+                        // Its uses in field defaults and array lengths decide too.
+                        w.refused = "a starting value whose removal may leave a constant unused"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Report `first`, and the locals of `later` the same `if` chooses.
+fn report_branch_let(
+    source: diag::Source,
+    arena: ast::Arena,
+    first: Chosen,
+    later: []Chosen,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let written: ?ast::ExprRef = first.decl.value
+    if written == null {
+        panic("a chosen local without its value")
+    }
+    let value: ast::Expr = arena.expr(written)
+    let name: String = first.decl.name.text(source)
+    let text: String = "let ${name}: ${first.spelling}"
+    let choice: ?ast::ExprRef = first.choice
+    if choice == null {
+        let message: String = "the starting value of `${name}` is never read: every path that reaches it assigns it once in the branches"
+        if first.may_orphan_name {
+            diagnostics->add(
+                source,
+                first.decl.start,
+                "branch-let",
+                own message,
+                "write `${text}` without a starting value, keep the branch assignments, and address any names left unused by removing the starting value",
+            )
+            return
+        }
+        let piece = diag::Piece{ start: first.decl.start, end: value.end, text: text.clone(), .. }
+        diagnostics->add_edit(
+            source,
+            first.decl.start,
+            "branch-let",
+            own message,
+            "write `${text}`, with no starting value; keep the assignments in the branches",
+            List<diag::Piece>.from([own piece]),
+        )
+        return
+    }
+    let c: ast::Expr = arena.expr(choice)
+    let line: u32 = source.line_starts[usize(source.line_col(c.start).line) - 1]
+    let indent: String = source.text[usize(line)..<usize(c.start)]
+    let default: String = source.text[usize(value.start)..<usize(value.end)]
+    var fallback: String = " else {\n${indent}    ${name} = ${default}\n"
+    var names: String = "`${name}`"
+    var advice: String = ""
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: first.decl.start, end: value.end, text: text.clone(), .. })
+    for item in later {
+        if item.choice != choice {
+            continue
+        }
+        let n: String = item.decl.name.text(source)
+        let binding: String = "let ${n}: ${item.spelling}"
+        let item_value: ?ast::ExprRef = item.decl.value
+        if item_value == null {
+            panic("a chosen local without its value")
+        }
+        let v: ast::Expr = arena.expr(item_value)
+        names->append(", `${n}`")
+        advice->append(", `${binding}`")
+        fallback->append("${indent}    ${n} = ${source.text[usize(v.start)..<usize(v.end)]}\n")
+        pieces->push(diag::Piece{ start: item.decl.start, end: v.end, text: own binding, .. })
+    }
+    fallback->append("${indent}}")
+    pieces->push(diag::Piece{ start: c.end, end: c.end, text: own fallback, .. })
+    let note: String
+    let message: String
+    if advice.len() == 0 {
+        note = ", and move the default to a final `else`: `${name} = ${default}`"
+        message = "`${name}` is chosen once: the `if` either assigns it or keeps its default"
+    } else {
+        note = "${advice}, and assign their starting values in a final `else`"
+        message = "these locals are chosen once: the `if` either assigns them or keeps their defaults (${names})"
+    }
+    diagnostics->add_edit(
+        source,
+        first.decl.start,
+        "branch-let",
+        own message,
+        "write `${text}`${note}",
+        own pieces,
+    )
+}
