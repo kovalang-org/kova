@@ -1,0 +1,245 @@
+// The operand rules of compiler-known static calls, as Zig's `stringOver`,
+// `wrapConvert` and `checkedConvert` check them once the operand has its
+// type: `String.over(bytes)` reads bytes as a `String` in place, and
+// `T.wrap(x)` and `T.checked(x)` convert a number, a type parameter's
+// included where its numeric constraints grant it.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `String.new()`: an empty `String` is a literal (Zig's `emptyString`).
+fn empty_string(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) {
+    let expr: ast::Expr = arena.expr(node)
+    var d: diag::Diagnostic = habit_error(
+        src,
+        call_leaf(expr).start,
+        "unknown-function",
+        "an empty `String` is a literal, not a constructor call",
+        "write `\"\"`",
+    )
+    d.edit->push(diag::Piece{ start: expr.start, end: expr.end, text: "\"\"", .. })
+    diags.items->push(own d)
+}
+
+// `String.over(bytes)`: one value, checked against `[]u8`. A `mut` or
+// `own` operand, or a call whose value no one reads, is outside the slice.
+fn (w: mut BodyWorkspace)->start_string_over(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    name: String,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    if (
+        name != "over"
+        || line
+        || receiver_arrow(arena, node)
+        || written_call_types(arena, node) != null
+    ) {
+        return null
+    }
+    let args: []ast::ExprRef = call_args(arena, node)
+    if args.len() != 1 {
+        let d: diag::Diagnostic = habit_error(
+            src,
+            arena.expr(node).start,
+            "argument-count",
+            "`String.over` takes 1 value, the bytes, but is given ${args.len()}",
+            "write `String.over(bytes)`, where `bytes` is a `[]u8`, a `List<u8>` or a `[N]u8`",
+        )
+        return try w->habit_after_args(arena, node, args, line, own d, mut diags)
+    }
+    let arg: ast::ExprRef = args[0]
+    if own_mark(arena, arg) != null || borrowed_mut(arena, arg) != null {
+        return null
+    }
+    let bytes: checked::Type = input.types->slice(checked::TYPE_U8)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    w.frames->push(
+        CheckFrame.StaticOperand{ node: node, op: StaticOperand.StringOver{ bytes: bytes } },
+    )
+    // Bytes are read as the argument's own type; only a literal takes the
+    // hint, as in `byte_order`.
+    var hint: ?checked::Type = null
+    match arena.expr(arg.strip_parens(arena)).kind {
+        ast::ExprKind.ArrayLit => hint = bytes
+        _ => {}
+    }
+    w.frames->push(CheckFrame.Expr{ node: arg, hint: hint, cond: false })
+    return null
+}
+
+// The bytes, whole, viewed as a `String`. The view lies where its bytes
+// do (`argument_within` walks `BytesStr` to them).
+fn (w: mut BodyWorkspace)->finish_string_over(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    bytes: checked::Type,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let from: checked::Type = out.expr(value).type
+    let arg: ast::ExprRef = call_args(arena, node)[0]
+    // A `String` given, or bytes that may be null, have fixes that edit
+    // the call (Zig's `.of(e, …)` and `guardFix`).
+    if from == checked::STRING || from.is_optional() {
+        w.refused = "a `String.over` of a `String` or of bytes that may be null"
+        return BodyError.OutsideSlice
+    }
+    if input.types.buffer_item(from) != checked::TYPE_U8 {
+        let t: String = input.type_text(from)
+        diags->add(
+            src,
+            arena.expr(arg).start,
+            "type-mismatch",
+            "`String.over` takes bytes, a `[]u8`, a `List<u8>` or a `[N]u8`, and `${source_of(src, arena, arg)}` is ${diag::an(t)}",
+            "give it bytes; there is no conversion from `${t}`",
+        )
+        return w->err(mut out)
+    }
+    var operand: checked::ExprId = value
+    if !input.types.is_slice(from) {
+        operand = run_slice_view(mut out, input.types, value, bytes)
+    }
+    let at: checked::LocId = out->add_loc(w.loc(src, arena.expr(node).start))
+    return out->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.BytesStr{ operand: operand },
+            origin: at,
+            ..
+        },
+    )
+}
+
+// `T.wrap(x)` keeps the low bits of an integer: of an integer type, or of a
+// type parameter `std::Integer` constrains.
+fn (w: mut BodyWorkspace)->finish_wrap(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    to: checked::Type,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let from: checked::Type = out.expr(value).type
+    if input.types.integer_type(from) {
+        return null
+    }
+    let bounds: u8 = input.types.numeric_bounds(from)
+    let param: bool = input.types.type_param(from)
+    let ty: String = number_name(to)
+    let arg: ast::ExprRef = call_args(arena, node)[0].strip_parens(arena)
+    let given: String = source_of(src, arena, arg)
+    let fix: String
+    if from.is_float() || (bounds & FLOAT_BOUND) != 0 {
+        fix = "convert it to an integer first, which drops its fraction and checks that it fits: `${ty}.wrap(i64(${given}))`; or `${ty}(${given})` alone, which checks that it fits in ${diag::an(ty)}"
+    } else if param {
+        let p: String = input.type_text(from)
+        let integer: String = numeric_spelling(reduced_bounds(bounds | INTEGER_BOUND))
+        let instead: String
+        if bounds != 0 {
+            instead = " in place of `${numeric_spelling(bounds)}`"
+        } else {
+            instead = ""
+        }
+        fix = "constrain `${p}` by `${integer}`${instead}, as in `${p}: ${integer}`: `${ty}.wrap(x)` of a `${p}` then keeps its low bits"
+    } else {
+        // An optional is narrowed first, and a `bool`, a `String` or a
+        // record holding an integer has a fix of its own (Zig's
+        // `optionalUse`, `parsed` and `intField`).
+        w.refused = "a `T.wrap` of an optional, a `bool`, a `String` or a record"
+        return BodyError.OutsideSlice
+    }
+    let under: String
+    if bounds != 0 {
+        under = " under `${numeric_spelling(bounds)}`"
+    } else if param {
+        under = ", a type parameter"
+    } else {
+        under = ""
+    }
+    diags->add(
+        src,
+        arena.expr(arg).start,
+        "type-mismatch",
+        "`${ty}.wrap` keeps the low bits of an integer, and `${given}` is ${diag::an(input.type_text(from))}${under}",
+        own fix,
+    )
+    return w->err(mut out)
+}
+
+// `T.checked(x)` of a type parameter: each instance's own conversion,
+// which `std::Integer` or `std::Float` grants (Zig's `convertsOut`).
+fn (w: mut BodyWorkspace)->finish_checked_param(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    to: checked::Type,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let from: checked::Type = out.expr(value).type
+    let bounds: u8 = input.types.numeric_bounds(from)
+    if bounds == 0 {
+        return null
+    }
+    if (bounds & (INTEGER_BOUND | FLOAT_BOUND)) != 0 {
+        return null
+    }
+    let arg: ast::ExprRef = call_args(arena, node)[0]
+    let x: String = expr_text(src, arena, arg)
+    let p: String = input.type_text(from)
+    let have: String = numeric_spelling(bounds)
+    let one: String = numeric_spelling(reduced_bounds(bounds | INTEGER_BOUND))
+    diags->add(
+        src,
+        arena.expr(arg).start,
+        "type-parameter",
+        "`${number_name(to)}.checked(${x})` can't convert `${x}`, ${diag::an(p)}: `${have}` admits integers and floats, so a conversion out of `${p}` would mean two things by its caller: `u8(${x})` drops a fraction for one and none for another",
+        "constrain `${p}` by `${one}` or `std::Float` in place of `${have}`, as in `${p}: ${one}`: each converts a `${p}` to any number type, as its type does",
+    )
+    return w->err(mut out)
+}
+
+// Whether `t` is a type parameter.
+fn (s: TypeStore).type_param(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && t.depth() == 0 && s.row(i).param
+}
+
+// `bounds` without what another of them extends: `std::Number` beside any
+// other, and `std::Signed` beside `std::Float` (Zig's `reduced`).
+fn reduced_bounds(bounds: u8) u8 {
+    var r: u8 = bounds
+    var count: u32 = 0
+    for k in 0..<4 {
+        if (bounds & (u8(1) << u8(k))) != 0 {
+            count += 1
+        }
+    }
+    if count > 1 {
+        r &= ~u8(1)
+    }
+    if (bounds & FLOAT_BOUND) != 0 {
+        r &= ~SIGNED_BOUND
+    }
+    return r
+}
