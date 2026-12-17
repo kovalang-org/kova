@@ -1359,8 +1359,9 @@ fn (w: mut BodyWorkspace)->walk(
                 } else if http {
                     w->note_fact_gap("a standard HTTP parameter")
                 }
-                if mode != ParamMode.Borrow && ty == checked::STRING {
-                    w->note_fact_gap("a writable or owned String parameter")
+                // An owned String uses the ordinary by-value entry and drop duty.
+                if mode == ParamMode.Mut && ty == checked::STRING {
+                    w->note_fact_gap("a writable String parameter")
                 }
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
                 w.decls[w.decls.len() - 1].alias = try input.written_alias(
@@ -3069,16 +3070,18 @@ fn (w: mut BodyWorkspace)->resume(
                 )
                 return
             }
+            let init: checked::Expr = out.expr(v)
             if (
                 ty != checked::ERR
                 && !input.local_value_type(ty)
-                && !(ty == out.expr(v).type && input.stored_value_transport(ty))
+                && !(
+                    (ty == init.type || init.type == checked::ERR)
+                    && input.stored_value_transport(ty)
+                )
             ) {
-                let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
+                let fresh_list: bool = init.type == ty && input.types.fresh_list(init)
                 let text_seed: bool = (
-                    ty == checked::STRING
-                    && ty == out.expr(v).type
-                    && out.expr(v).intent.static_string
+                    ty == checked::STRING && ty == init.type && init.intent.static_string
                 )
                 if text_seed {
                     if l.mutable {
@@ -3086,14 +3089,19 @@ fn (w: mut BodyWorkspace)->resume(
                     }
                 } else if (
                     !fresh_list
-                    && !checked_literal_binding(out.expr(v), ty, l.mutable)
-                    && !string_clone(out.expr(v), ty)
-                    && !(ty == checked::STRING && w.seal.owns_text_temporary(out.expr(v)))
+                    && !checked_literal_binding(init, ty, l.mutable)
+                    && !string_clone(init, ty)
+                    && !(ty == checked::STRING && w.local_text_take(out, arena, written, v))
+                    && !(
+                        ty == init.type
+                        && input.value_transport(ty)
+                        && w.seal.owns_value(out, input.types, v)
+                    )
                     && (
                         l.mutable
                         || !(
                             (declared != null && scalar_optional(ty))
-                            || (input.copy_local_result(ty) && out.expr(v).type == ty)
+                            || (input.copy_local_result(ty) && init.type == ty)
                         )
                     )
                 ) {
@@ -3870,6 +3878,31 @@ fn (w: mut BodyWorkspace)->check_local_name(
             )
         }
     }
+}
+
+// A marked whole String place can hand its buffer to a new local. Keep
+// projected places and borrowed buffers on their own checking paths.
+fn (w: BodyWorkspace).local_text_take(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+) bool {
+    if out.expr(v).type != checked::STRING || own_mark(arena, written) == null {
+        return false
+    }
+    let local: ?usize = w.read_of(out, v)
+    if local == null {
+        return false
+    }
+    let from: LocalDecl = w.decls[local]
+    return (
+        !from.borrowed_param()
+        && from.lies.count == 0
+        && from.item == null
+        && from.locked == null
+        && from.writable_in == null
+    )
 }
 
 // Formals that the writable-place checks can store through.
