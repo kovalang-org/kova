@@ -101,14 +101,7 @@ fn (w: mut BodyWorkspace)->expression(
         }
     }
     w.frames->push(CheckFrame.Done{ node: node, hint: want })
-    // Literals can take the number type inside a single optional. The
-    // completion turn still sees the optional destination and injects it.
-    let hint: ?checked::Type
-    if want != null && scalar_optional(want) && want.item().is_int() && literal_only(arena, node) {
-        hint = want.item()
-    } else {
-        hint = want
-    }
+    let hint: ?checked::Type = place_operand_hint(arena, input, node, want)
     return try w->expr_of(mut out, src, arena, mut input, node, hint, mut diags)
 }
 
@@ -896,112 +889,7 @@ fn (w: mut BodyWorkspace)->done(
             }
         }
     }
-    if hint != null && hint.is_optional() {
-        if (
-            (input.plain_local_optional(hint) || input.literal_present(hint, row))
-            && row.type == hint.item()
-        ) {
-            return out->add_expr(
-                checked::Expr{ type: hint, kind: checked::ExprKind.Wrap{ operand: v }, .. },
-            )
-        }
-        match row.kind {
-            checked::ExprKind.Payload => {
-                if out.expr(row.kind.operand).type == hint {
-                    // Keep the located payload read. Only its value is
-                    // wrapped; passing it does not end the local's proof.
-                    return out->add_expr(
-                        checked::Expr{ type: hint, kind: checked::ExprKind.Wrap{ operand: v }, .. },
-                    )
-                }
-            }
-            _ => {}
-        }
-    }
-    if w.in_constant && hint != null && row.type != hint && row.type != checked::ERR {
-        let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
-        if parent != null {
-            match parent {
-                // The field turn diagnoses a mismatch with the field's name and fix.
-                CheckFrame.ConstField => return v
-                _ => {}
-            }
-        }
-    }
-    if hint != null {
-        let checked_local: ?checked::ExprId = w->local_value_mismatch(
-            mut out,
-            src,
-            arena,
-            e,
-            hint,
-            v,
-            mut diags,
-        )
-        if checked_local != null {
-            return checked_local
-        }
-    }
-    if hint != null && scalar_optional(hint) && hint.item() == row.type {
-        let origin: ?checked::LocId
-        if literal_only(arena, e) {
-            origin = out->add_loc(w.loc(src, arena.expr(e).start))
-        } else {
-            origin = null
-        }
-        return out->add_expr(
-            checked::Expr{
-                type: hint,
-                kind: checked::ExprKind.Wrap{ operand: v },
-                origin: origin,
-                ..
-            },
-        )
-    }
-    if hint != null && row.type != hint {
-        let read: ?checked::ExprId = w.implicit_text_bytes(mut out, src, arena, input, e, hint, v)
-        if read != null {
-            return read
-        }
-    }
-    if !w.literal_field_operand(arena, e) {
-        try w->fits(out, arena, e, v, hint)
-    }
-    return v
-}
-
-// The bytes of a static string can feed a read-only slice parameter. A
-// computed string needs a borrow home; an explicit `.bytes()` is checked
-// by the call, which still sees the original form of the argument.
-fn (w: BodyWorkspace).implicit_text_bytes(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    e: ast::ExprRef,
-    hint: checked::Type,
-    value: checked::ExprId,
-) ?checked::ExprId {
-    if !out.expr(value).intent.static_string || input.types.slice_item(hint) != checked::TYPE_U8 {
-        return null
-    }
-    let call: ?PendingCall = w.direct_call_arg(arena, e.strip_parens(arena))
-    if call == null {
-        return null
-    }
-    let formal: Formal = input.formal(
-        src,
-        arena,
-        call.node,
-        call.target,
-        usize(call.next) + call.target.skipped(),
-    )
-    if formal.type != hint || formal.writable || formal.owned {
-        return null
-    }
-    return out->add_expr(
-        checked::Expr{ type: hint, kind: checked::ExprKind.StrBytes{ operand: value }, .. },
-    )
+    return try w->value_to_place(mut out, src, arena, input, e, hint, v, mut diags)
 }
 
 // Whether a node of `kind` carries its own place.
@@ -1740,43 +1628,6 @@ fn ascii_byte_literal(b: u8) String {
     }
     let hex: String = "0123456789ABCDEF"
     return "'\\x${String.over([hex[usize(b >> 4)], hex[usize(b & 15)]])}'"
-}
-
-// A value that already failed fits any hint. A deferred assignment uses
-// the destination as context for the RHS, but judges the store first.
-fn (w: mut BodyWorkspace)->fits(
-    out: checked::Bodies,
-    arena: ast::Arena,
-    node: ast::ExprRef,
-    value: checked::ExprId,
-    hint: ?checked::Type,
-) !BodyError {
-    let ty: checked::Type = out.expr(value).type
-    if hint == null || hint == checked::ERR || ty == checked::ERR || ty == hint {
-        return
-    }
-    if ty == checked::VOID && w.returns_unit_try(arena, node.strip_parens(arena), hint) {
-        return
-    }
-    let parent: ?CheckFrame = w.direct_operand_parent(arena, node.strip_parens(arena))
-    if parent != null {
-        match parent {
-            CheckFrame.Ret => {
-                // The return edge injects the arm after checking the move.
-                if hint.is_union() && (ty == hint.union_value() || ty == hint.union_error()) {
-                    return
-                }
-            }
-            CheckFrame.Assign => {
-                if w.decls[usize(parent.assign.decl)].once_scope != null {
-                    return
-                }
-            }
-            _ => {}
-        }
-    }
-    w.refused = "a value of a type other than the one its place takes"
-    return BodyError.OutsideSlice
 }
 
 // A local, innermost first, then a constant of the file. An unknown name is
