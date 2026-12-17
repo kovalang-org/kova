@@ -182,59 +182,96 @@ fn declaration_form_gap(
     match d {
         ast::Decl.Struct => {
             let s: ast::Struct = d.value
-            if (
-                s.exported != null
-                || s.marks.len() != 0
-                || s.conditions.len() != 0
-                || !plain_implements(s.implements_, declared.imported(file, "std"))
-                || !try plain_type_params(s.params, u.src, types, prefix)
-                || (native && s.params.len() != 0)
-                || !plain_fields(s.fields, u.src, s.public, false, native, private_aliases)
-            ) {
-                return CheckGap.of(u.src, s.start, "struct declaration admission")
+            let line: ?CheckGap = try u.record_line_gap(
+                file,
+                declared,
+                types,
+                prefix,
+                native,
+                s.start,
+                s.params,
+                s.implements_,
+                s.conditions,
+            )
+            if line != null {
+                return line
             }
+            if s.marks.len() != 0 {
+                return CheckGap.of(
+                    u.src,
+                    s.marks[0].start,
+                    "struct declaration marks other than field keys",
+                )
+            }
+            if s.exported != null && (native || s.params.len() != 0) {
+                return CheckGap.of(
+                    u.src,
+                    s.exported,
+                    "exported struct in native or generic declarations",
+                )
+            }
+            return field_form_gap(s.fields, u, s.public, false, native, private_aliases)
         }
         ast::Decl.Enum => {
             let e: ast::Enum = d.value
-            if (
-                e.marked
-                || e.conditions.len() != 0
-                || e.variants.len() == 0
-                || !plain_implements(e.implements_, declared.imported(file, "std"))
-                || !try plain_type_params(e.params, u.src, types, prefix)
-                || (native && e.params.len() != 0)
-            ) {
-                return CheckGap.of(u.src, e.start, "enum declaration admission")
+            let line: ?CheckGap = try u.record_line_gap(
+                file,
+                declared,
+                types,
+                prefix,
+                native,
+                e.start,
+                e.params,
+                e.implements_,
+                e.conditions,
+            )
+            if line != null {
+                return line
+            }
+            if e.marked && (native || e.key == null) {
+                return CheckGap.of(
+                    u.src,
+                    e.start,
+                    "enum declaration mark recovery or native wire metadata",
+                )
+            }
+            if e.variants.len() == 0 {
+                return CheckGap.of(u.src, e.start, "empty enum validation")
             }
             var variants = Set<String>.new()
             for v in e.variants {
                 let name: String = v.name.text(u.src)
-                if (
-                    v.marked
-                    || v.tuple
-                    || !ast::is_type_name(name)
-                    || variants.contains(name)
-                    || !plain_fields(v.fields, u.src, e.public, true, native, private_aliases)
-                ) {
-                    return CheckGap.of(u.src, v.name.start, "enum declaration admission")
+                if v.marked && (native || v.value == null) {
+                    return CheckGap.of(
+                        u.src,
+                        v.name.start,
+                        "enum variant mark recovery or native wire metadata",
+                    )
+                }
+                if v.tuple || !ast::is_type_name(name) || variants.contains(name) {
+                    return CheckGap.of(
+                        u.src,
+                        v.name.start,
+                        "enum tuple, variant name or duplicate variant diagnostics",
+                    )
+                }
+                let gap: ?CheckGap = field_form_gap(
+                    v.fields,
+                    u,
+                    e.public,
+                    true,
+                    native,
+                    private_aliases,
+                )
+                if gap != null {
+                    return gap
                 }
                 variants->add(name.clone())
             }
         }
         ast::Decl.Interface => {
-            // No requirements, inherited slots or uses until cold check can
-            // publish an interface's signature table (including `format`).
             let it: ast::Interface = d.value
-            let name: String = it.name.text(u.src)
-            if (
-                native
-                || it.fns.len() != 0
-                || it.extends_.len() != 0
-                || usize(it.end) >= u.src.text.len()
-                || declaration_word(u.src.text[..<usize(it.start)], name)
-                || declaration_word(u.src.text[usize(it.end + 1)..], name)
-                || word_in_other_file(units, file, name)
-            ) {
+            if native || it.fns.len() != 0 || it.extends_.len() != 0 {
                 return CheckGap.of(u.src, it.start, "interface declaration admission")
             }
         }
@@ -308,59 +345,165 @@ fn plain_type_params(
     src: diag::Source,
     types: Names,
     prefix: ?Prefix,
+    imports_std: bool,
 ) bool!RowError {
     var seen = Set<String>.new()
     for p in params {
         let name: String = p.name.text(src)
         if (
-            p.constraints.len() != 0
-            || !plain_type_name(name)
+            !plain_type_name(name)
             || seen.contains(name)
             || (try types.get(prefix, key_of(src.prefix(), name))) != null
         ) {
             return false
         }
-        seen->add(name.clone())
-    }
-    return true
-}
-
-fn plain_implements(paths: []ast::Path, imports_std: bool) bool {
-    return paths.len() == 0 || (imports_std && paths.len() == 1 && paths[0].text == "std::Error")
-}
-
-fn plain_fields(
-    fields: []ast::Field,
-    src: diag::Source,
-    public: bool,
-    variant: bool,
-    native: bool,
-    private_aliases: Set<String>,
-) bool {
-    var seen = Set<String>.new()
-    for f in fields {
-        let name: String = f.name.text(src)
-        if (
-            f.default != null
-            || f.optional_indirect != null
-            || f.marked
-            || name == "error"
-            || checked::Type.from_name(name) != null
-            || !ast::is_snake_case(name)
-            || seen.contains(name)
-            // The native package image does not yet publish declaration layouts.
-            || (native && (f.indirect_ || !scalar_signature(f.type_name.text(src))))
-            || (
-                public
-                && (variant || f.public)
-                && mentions_private_alias(f.type_name.text(src), private_aliases)
-            )
-        ) {
-            return false
+        if p.constraints.len() != 0 {
+            if !imports_std || p.constraints.len() != 1 {
+                return false
+            }
+            let text: String = p.constraints[0].text
+            if text != "std::Error" && numeric_constraint(text) == 0 {
+                return false
+            }
         }
         seen->add(name.clone())
     }
     return true
+}
+
+// The cold slice can derive comparisons and bind a same-file interface
+// with no declared requirements. Conditions and interfaces that need function
+// publication must not reach the body checker disguised as plain records.
+fn (u: Unit).record_line_gap(
+    file: u32,
+    declared: Declared,
+    types: Names,
+    prefix: ?Prefix,
+    native: bool,
+    start: u32,
+    params: []ast::TypeParam,
+    paths: []ast::Path,
+    conditions: []ast::Condition,
+) ?CheckGap!RowError {
+    if native && params.len() != 0 {
+        return CheckGap.of(u.src, start, "native generic declaration metadata")
+    }
+    let imports_std: bool = declared.imported(file, "std")
+    if !try plain_type_params(params, u.src, types, prefix, imports_std) {
+        return CheckGap.of(u.src, start, "generic declaration bounds or parameter names")
+    }
+    if conditions.len() != 0 {
+        return CheckGap.of(u.src, conditions[0].start, "conditional interface implementations")
+    }
+    var seen = Set<String>.new()
+    for p in paths {
+        if seen.contains(p.text) {
+            return CheckGap.of(u.src, p.start, "repeated interface implementation")
+        }
+        seen->add(p.text.clone())
+        if p.text == "std::Error" || (!native && derived_interface(p.text) != 0) {
+            if !imports_std {
+                return CheckGap.of(
+                    u.src,
+                    p.start,
+                    "interface implementation without its `std` import",
+                )
+            }
+            continue
+        }
+        if !native && params.len() == 0 && p.segments == 1 && u.empty_file_interface(p.text) {
+            continue
+        }
+        return CheckGap.of(u.src, p.start, "interface conformance for `${p.text}`")
+    }
+    return null
+}
+
+fn (u: Unit).empty_file_interface(name: String) bool {
+    for d in u.file.decls {
+        match d {
+            ast::Decl.Interface => {
+                if d.value.name.text(u.src) == name {
+                    return d.value.fns.len() == 0 && d.value.extends_.len() == 0
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Collect signatures after declaration admission projected out unsupported
+// forms. Each surviving record line naming `std` consumes its root import.
+fn declaration_uses_std(file: ast::File) bool {
+    for d in file.decls {
+        for p in implements_of(d) {
+            if p.text == "std::Error" || derived_interface(p.text) != 0 {
+                return true
+            }
+        }
+        let params: []ast::TypeParam
+        match d {
+            ast::Decl.Struct => params = d.value.params
+            ast::Decl.Enum => params = d.value.params
+            _ => continue
+        }
+        for p in params {
+            if p.constraints.len() != 0 {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn derived_interface(name: String) u8 {
+    match name {
+        "std::Equality" => return EQUALITY_IFACE
+        "std::Hash" => return HASH_BOUND
+        _ => return 0
+    }
+}
+
+fn field_form_gap(
+    fields: []ast::Field,
+    u: Unit,
+    public: bool,
+    variant: bool,
+    native: bool,
+    private_aliases: Set<String>,
+) ?CheckGap {
+    var seen = Set<String>.new()
+    for f in fields {
+        let name: String = f.name.text(u.src)
+        let text: String = f.type_name.text(u.src)
+        let reason: String
+        if f.default != null && (native || variant) {
+            reason = "field default evaluation"
+        } else if f.optional_indirect != null {
+            reason = "an optional indirect field's diagnostics"
+        } else if f.marked && (native || f.key == null) {
+            reason = "field mark recovery or native wire metadata"
+        } else if (
+            name == "error"
+            || checked::Type.from_name(name) != null
+            || !ast::is_snake_case(name)
+            || seen.contains(name)
+        ) {
+            reason = "field name or duplicate field diagnostics"
+        } else if native && (f.indirect_ || !scalar_signature(text)) {
+            reason = "non-scalar fields in the native declaration image"
+        } else if public && (variant || f.public) && mentions_private_alias(text, private_aliases) {
+            reason = "private alias in a public field"
+        } else if text.contains("own ") {
+            reason = "owned function parameters in field type spellings"
+        } else {
+            seen->add(name.clone())
+            continue
+        }
+        return CheckGap.of(u.src, f.name.start, own reason)
+    }
+    return null
 }
 
 fn mentions_private_alias(text: String, aliases: Set<String>) bool {
@@ -406,47 +549,87 @@ fn declaration_word(text: String, name: String) bool {
 fn resolved_declaration_gap(
     units: []Unit,
     first: u32,
-    heads: []TypeHead,
+    at: []DeclAt,
     declared: Declared,
     store: TypeStore,
+    diags: mut diag::DiagnosticList,
 ) ?CheckGap {
-    for j, h in heads {
+    var export_names = Set<String>.new()
+    for j, a in at {
         let i: u32 = first + u32(j)
-        let src: diag::Source = units[h.unit].src
+        let u: Unit = units[a.unit]
+        let src: diag::Source = u.src
+        let row: TypeRow = store.row(i)
         let alias: ?checked::Type = declared.alias(i)
         if (
             alias != null
             && (
                 !declaration_type_ready(alias, src, units, store)
-                || (h.public && private_type(alias, store))
+                || (row.public && private_type(alias, store))
             )
         ) {
-            return CheckGap.of(src, h.name_start, "type alias admission")
+            return CheckGap.of(src, row.name_start, "type alias admission")
         }
-        let row: TypeRow = store.row(i)
         for k in 0..<row.lists() {
             for f in row.list(k) {
                 if (
                     !declaration_type_ready(f.type, src, units, store)
                     || (f.is_indirect && !indirect_record(f.type, store))
                     || (
-                        h.public
+                        row.public
                         && (row.variants != null || f.public)
                         && private_type(f.type, store)
                     )
                 ) {
-                    let reason: String
-                    if row.variants == null {
-                        reason = "struct declaration admission"
-                    } else {
-                        reason = "enum declaration admission"
-                    }
-                    return CheckGap.of(src, f.start, reason.clone())
+                    return CheckGap.of(
+                        src,
+                        f.start,
+                        "field type, visibility or indirect storage validation",
+                    )
                 }
             }
         }
+        let d: ast::Decl = u.file.decls[a.index]
+        let comparison_gap: ?CheckGap = derived_comparison_gap(u.src, row, store)
+        if comparison_gap != null {
+            return comparison_gap
+        }
+        match d {
+            ast::Decl.Struct => {
+                for k, f in d.value.fields {
+                    let value: ?ast::ExprRef = f.default
+                    if (
+                        value != null
+                        && (
+                            f.indirect_
+                            || !literal_field_default(u.file.arena.expr(value), row.fields[k].type)
+                        )
+                    ) {
+                        return CheckGap.of(
+                            u.src,
+                            f.name.start,
+                            "field default evaluation beyond fitting literals",
+                        )
+                    }
+                }
+                if row.exported {
+                    let gap: ?CheckGap = exported_struct_gap(
+                        u.src,
+                        row,
+                        store,
+                        mut export_names,
+                        mut diags,
+                    )
+                    if gap != null {
+                        return gap
+                    }
+                }
+            }
+            _ => {}
+        }
+        unread_wire_marks(u.src, d, mut diags)
     }
-    if heads.len() != 0 {
+    if at.len() != 0 {
         let layouts: Layouts = store.layouts()
         for i in first..<store.len() {
             let row: TypeRow = store.row(i)
@@ -477,10 +660,9 @@ fn resolved_declaration_gap(
                     )
                 }
                 _ => {
-                    let h: TypeHead = heads[0]
                     return CheckGap.of(
-                        units[h.unit].src,
-                        h.name_start,
+                        units[at[0].unit].src,
+                        store.row(first).name_start,
                         "recursive type layout diagnostics",
                     )
                 }
@@ -490,9 +672,8 @@ fn resolved_declaration_gap(
     return null
 }
 
-// The written-type reader does not enforce all declaration rules. In
-// particular installed generic bounds and interface placement need their
-// own pass. Do not accept a type just because a row was created for it.
+// The written-type reader creates the rows but does not prove generic
+// bounds. Check what's written in the field, not what the named type holds.
 fn declaration_type_ready(
     t: checked::Type,
     src: diag::Source,
@@ -505,49 +686,108 @@ fn declaration_type_ready(
     }
     let i: ?u32 = base.named_index()
     if i == null {
-        return base == checked::STRING || scalar_signature(builtin_name(base) ?? "")
+        return base == checked::STRING || scalar_layout(base) != null
     }
     let row: TypeRow = store.row(i)
-    if row.iface != null || row.c_record != null || row.func != null {
+    if row.iface != null || row.c_record != null {
         return false
     }
     let k: u32 = row.decl(i)
     let nominal: TypeRow = store.row(k)
-    if !nominal.public {
-        let origin: SourceRef = nominal.src
-        match origin {
+    if !nominal.public && nominal.declared_name != null {
+        match nominal.src {
             SourceRef.File => {
-                if (
-                    nominal.declared_name != null
-                    && !same_module(src, units[usize(origin.index)].src)
-                ) {
+                if !same_module(src, units[usize(nominal.src.index)].src) {
                     return false
                 }
             }
-            _ => {
-                if nominal.declared_name != null && !row.pointer && row.array == null {
-                    return false
-                }
-            }
+            _ => return false
         }
     }
-    if (
-        row.is_instance(i)
-        && k < store.frozen_len()
-        && nominal.name != "List"
-        && !row.pointer
-        && row.array == null
-    ) {
-        return false
+    if row.generic == i {
+        return true
     }
-    if row.generic != i {
+    if row.func != null {
+        // Function types have their own ABI restrictions. The writer and
+        // layout checker cover read-only scalar boundaries without adaptation.
+        for mode in row.func.modes {
+            if mode != ParamMode.Borrow {
+                return false
+            }
+        }
         for a in row.args {
-            if !declaration_type_ready(a, src, units, store) {
+            if scalar_layout(a) == null {
+                return false
+            }
+        }
+        return true
+    }
+    for j, a in row.args {
+        if row.pointer && a == checked::VOID {
+            continue
+        }
+        if !declaration_type_ready(a, src, units, store) {
+            return false
+        }
+        if nominal.declared_name != null {
+            var visited = List<u32>.new()
+            if k >= store.frozen_len() && store.holds_pointer(a, mut visited) {
+                return false
+            }
+            let param: ?TypeRow = store.at(nominal.args[j])
+            if param == null || !declaration_argument_ready(a, param, store) {
                 return false
             }
         }
     }
     return true
+}
+
+fn declaration_argument_ready(arg: checked::Type, param: TypeRow, store: TypeStore) bool {
+    if param.constraints.len() != 0 || param.lanes != null || param.constraint_error {
+        return false
+    }
+    let bound: ?TypeRow = store.at(arg)
+    if param.is_error && (bound == null || !bound.is_error) {
+        return false
+    }
+    let provided: u8
+    if bound == null {
+        provided = 0
+    } else {
+        provided = bound.numeric
+    }
+    if param.numeric != 0 && !numeric_meets(param.numeric, arg, provided) {
+        return false
+    }
+    let bits: u8 = param.std_ifaces
+    if (bits & ~(EQUALITY_IFACE | HASH_BOUND | ORDER_IFACE)) != 0 {
+        return false
+    }
+    if (bits & EQUALITY_IFACE) != 0 && !derived_field(arg, EQUALITY_IFACE, true, store) {
+        return false
+    }
+    if (bits & HASH_BOUND) != 0 && !derived_field(arg, HASH_BOUND, false, store) {
+        return false
+    }
+    return (bits & ORDER_IFACE) == 0 || arg.is_number() || arg == checked::STRING || provided != 0
+}
+
+fn literal_field_default(expr: ast::Expr, t: checked::Type) bool {
+    match expr.kind {
+        ast::ExprKind.Null => return t.is_optional()
+        ast::ExprKind.Bool => return t.depth() <= 1 && t.base() == checked::BOOL
+        ast::ExprKind.Int => {
+            let base: checked::Type = t.base()
+            return (
+                t.depth() <= 1
+                && base.is_int()
+                && expr.kind.c == null
+                && Exact.literal(expr.kind.magnitude, expr.kind.negative).fits(base)
+            )
+        }
+        _ => return false
+    }
 }
 
 fn indirect_record(t: checked::Type, store: TypeStore) bool {
@@ -597,6 +837,364 @@ fn scalar_signature(text: String) bool {
     return t != null && (t.is_int() || t.is_float() || t == checked::BOOL)
 }
 
+// These marks are live only for compiler-written serde functions. That
+// interface path refuses separately; without either interface Zig diagnoses
+// all the marks on a declaration with one edit.
+fn unread_wire_marks(src: diag::Source, d: ast::Decl, diags: mut diag::DiagnosticList) {
+    var pieces = List<diag::Piece>.new()
+    var first: ?u32 = null
+    let name: String
+    match d {
+        ast::Decl.Struct => {
+            name = d.value.name.text(src).clone()
+            field_key_pieces(d.value.fields, mut pieces, mut first)
+        }
+        ast::Decl.Enum => {
+            name = d.value.name.text(src).clone()
+            let key: ?ast::WireMark = d.value.key
+            if key != null {
+                first = key.start
+                let span: [2]u32 = src.line_span(key.start)
+                pieces->push(diag::Piece{ start: span[0], end: span[1], text: "", .. })
+            }
+            for v in d.value.variants {
+                let value: ?ast::WireMark = v.value
+                if value != null {
+                    first = first ?? value.start
+                    pieces->push(
+                        diag::Piece{
+                            start: v.name.start + u32(v.name.text(src).len()),
+                            end: value.end,
+                            text: "",
+                            ..
+                        },
+                    )
+                }
+                field_key_pieces(v.fields, mut pieces, mut first)
+            }
+        }
+        _ => return
+    }
+    if first != null {
+        diags->add_edit(
+            src,
+            first,
+            "unread-mark",
+            "`${name}` has marks of the walk, and implements neither `serde::Serialize` nor `serde::Deserialize`, so nothing reads them",
+            "remove its marks; or add `implements serde::Serialize, serde::Deserialize` to `${name}`, whose functions the compiler then writes from them",
+            own pieces,
+        )
+    }
+}
+
+fn field_key_pieces(fields: []ast::Field, pieces: mut List<diag::Piece>, first: mut ?u32) {
+    for f in fields {
+        let key: ?ast::WireMark = f.key
+        if key != null {
+            first.* = first ?? key.start
+            pieces->push(diag::Piece{ start: f.mark_at, end: key.end, text: "", .. })
+        }
+    }
+}
+
+fn exported_struct_gap(
+    src: diag::Source,
+    row: TypeRow,
+    store: TypeStore,
+    names: mut Set<String>,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    let name: String = row.declared_name.clone() ?? row.name.clone()
+    if names.contains(name) {
+        return CheckGap.of(src, row.name_start, "exported struct names colliding in a C header")
+    }
+    names->add(name.clone())
+    if row.fields.len() == 0 {
+        diags->add(
+            src,
+            row.decl_start,
+            "export-type",
+            "an `export struct` crosses to C by value, and C has no empty struct: GNU C gives one 0 bytes and C++ 1, so `${name}` has no layout both agree on",
+            "add the fields C reads, or remove `export`: C then holds it as a handle",
+        )
+    }
+    for f in row.fields {
+        let nested: ?TypeRow = store.at(f.type)
+        if (
+            f.is_indirect || (scalar_layout(f.type) == null && (nested == null || !nested.exported))
+        ) {
+            return CheckGap.of(
+                src,
+                f.start,
+                "non-scalar or non-exported field in an exported struct",
+            )
+        }
+        let reserved: ?String = c_field_reserved(f.name)
+        if reserved != null {
+            diags->add(
+                src,
+                f.start,
+                "export-name",
+                "the header names each field of an `export struct`, and `${f.name}` is ${reserved}",
+                "rename it",
+            )
+        }
+    }
+    return null
+}
+
+fn c_field_reserved(name: String) ?String {
+    for words in [
+        "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t",
+        "char16_t char32_t class compl concept const consteval constexpr constinit const_cast",
+        "continue co_await co_return co_yield decltype default delete do double dynamic_cast else",
+        "enum explicit export extern false float for friend goto if inline int long mutable",
+        "namespace new noexcept not not_eq nullptr operator or or_eq private protected public",
+        "register reinterpret_cast requires restrict return short signed sizeof static static_assert",
+        "static_cast struct switch template this thread_local throw true try typedef typeid typename",
+        "typeof typeof_unqual union unsigned using virtual void volatile wchar_t while xor xor_eq",
+    ] {
+        if declaration_word(words, name) {
+            return "a reserved word in C or C++"
+        }
+    }
+    if name.ends_with("_t") {
+        return "a type's name in C, whose headers keep the names ending in `_t` for their types"
+    }
+    let macros: String = "errno stdin stdout stderr assert offsetof complex imaginary noreturn setjmp va_arg va_start va_end va_copy"
+    if declaration_word(macros, name) {
+        return "a macro of C's standard headers, which a C file may include before this one"
+    }
+    return null
+}
+
+// Resolve the admitted `implements` lines before validating fields: one
+// record can rely on a comparison derived for a later record.
+fn publish_record_lines(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    declared: Declared,
+    types: mut TypeStore,
+    inventory: mut CheckInventory,
+) ?CheckGap!RowError {
+    for j, a in at {
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        let i: u32 = first + u32(j)
+        let params: []ast::TypeParam
+        match d {
+            ast::Decl.Struct => params = d.value.params
+            ast::Decl.Enum => params = d.value.params
+            _ => continue
+        }
+        bind_record_bounds(params, i, mut types)
+        let paths: []ast::Path = implements_of(d)
+        if paths.len() == 0 {
+            continue
+        }
+        var row: TypeRow = types.row(i).clone()
+        for p in paths {
+            let where: Path = Path{ start: p.start, text: p.text.clone(), segments: p.segments }
+            row.written_implements->push(where.clone())
+            let bit: u8 = derived_interface(p.text)
+            if bit != 0 {
+                row.std_ifaces |= bit
+                if bit == EQUALITY_IFACE {
+                    row.std_at[0] = p.start
+                } else {
+                    row.std_at[2] = p.start
+                }
+            } else if p.text != "std::Error" {
+                let iface: ?u32 = try declared.lookup(types.installed(), u32(a.unit), p.text)
+                if iface == null || iface < first || types.row(iface).iface == null {
+                    let gap: CheckGap = CheckGap.of(
+                        u.src,
+                        p.start,
+                        "interface binding after declaration admission",
+                    )
+                    if inventory->stop(gap, "interface conformance") {
+                        return gap
+                    }
+                    continue
+                }
+                row.implemented->push(iface)
+                row.implements_at->push(own where)
+            }
+        }
+        types->edit(i, own row)
+    }
+    return null
+}
+
+fn bind_record_bounds(params: []ast::TypeParam, i: u32, types: mut TypeStore) {
+    for j, p in params {
+        if p.constraints.len() == 0 {
+            continue
+        }
+        let numeric: u8 = numeric_constraint(p.constraints[0].text)
+        if numeric == 0 {
+            // The declaration collector binds `std::Error` before results.
+            continue
+        }
+        let slot: u32 = generic_parameter_index(types.row(i).args[j])
+        var param: TypeRow = types.row(slot).clone()
+        param.numeric = numeric
+        param.std_ifaces = EQUALITY_IFACE | ORDER_IFACE
+        if (numeric & INTEGER_BOUND) != 0 {
+            param.std_ifaces |= HASH_BOUND
+        }
+        types->edit(slot, own param)
+    }
+}
+
+// Signatures and bodies can create instances after declaration collection.
+// Do not publish their results until each bounded local instance was checked.
+fn declaration_instance_gap(
+    units: []Unit,
+    types: TypeStore,
+    inventory: mut CheckInventory,
+) ?CheckGap {
+    for i in types.frozen_len()..<types.len() {
+        let row: TypeRow = types.row(i)
+        let k: u32 = row.decl(i)
+        if k == i || k < types.frozen_len() {
+            continue
+        }
+        let decl: TypeRow = types.row(k)
+        let source: ?u32 = decl.src.declaration_unit()
+        if decl.declared_name == null || source == null {
+            continue
+        }
+        for j, t in row.args {
+            let param: ?TypeRow = types.at(decl.args[j])
+            if (
+                param != null
+                && (param.numeric != 0 || param.is_error)
+                && !declaration_argument_ready(t, param, types)
+            ) {
+                let gap: CheckGap = CheckGap.of(
+                    units[usize(source)].src,
+                    decl.name_start,
+                    "an instance that needs generic declaration bound diagnostics",
+                )
+                if inventory->stop(gap, "generic type bounds and dependent checks") {
+                    return gap
+                }
+                break
+            }
+        }
+    }
+    return null
+}
+
+fn derived_field(t: checked::Type, bit: u8, optional: bool, store: TypeStore) bool {
+    if !optional && t.is_optional() {
+        return false
+    }
+    let b: checked::Type = t.base()
+    if (
+        b.is_int()
+        || b == checked::BOOL
+        || b == checked::STRING
+        || (bit == EQUALITY_IFACE && b.is_float())
+    ) {
+        return true
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = store.row(i)
+    if row.array != null && row.is_instance(i) {
+        return derived_field(row.args[0], bit, bit == EQUALITY_IFACE, store)
+    }
+    let decl: TypeRow = store.row(row.decl(i))
+    return (
+        (decl.std_ifaces & bit) != 0
+        && decl.conditions.len() == 0
+        && decl.written_conditions.len() == 0
+    )
+}
+
+fn derived_comparison_gap(src: diag::Source, row: TypeRow, store: TypeStore) ?CheckGap {
+    let bits: u8 = row.std_ifaces & (EQUALITY_IFACE | HASH_BOUND)
+    if bits == 0 {
+        return null
+    }
+    if bits == HASH_BOUND {
+        return CheckGap.of(src, row.std_at[2], "`std::Hash` without `std::Equality`")
+    }
+    for k in 0..<row.lists() {
+        for f in row.list(k) {
+            if (
+                !derived_field(f.type, EQUALITY_IFACE, true, store)
+                || ((bits & HASH_BOUND) != 0 && !derived_field(f.type, HASH_BOUND, true, store))
+            ) {
+                return CheckGap.of(src, f.start, "field requirements of derived equality or hash")
+            }
+        }
+    }
+    return null
+}
+
+// Custom definitions need the signature conformance path instead of field
+// derivation. The signature table now tells us which type owns each one.
+fn custom_declaration_comparisons(
+    units: []Unit,
+    signatures: PackageSignatures,
+    types: TypeStore,
+    inventory: mut CheckInventory,
+) ?CheckGap {
+    for op in signatures.operators {
+        if op.op != ast::Operator.Eq {
+            continue
+        }
+        let i: ?u32 = op.callee.types.params[0].type.named_index()
+        if i == null {
+            continue
+        }
+        let row: TypeRow = types.row(types.row(i).decl(i))
+        let origin: ?u32 = row.src.declaration_unit()
+        if (row.std_ifaces & EQUALITY_IFACE) != 0 && origin != null {
+            let gap: CheckGap = CheckGap.of(
+                units[usize(origin)].src,
+                row.std_at[0],
+                "conformance of a hand-written equality operator",
+            )
+            if inventory->stop(gap, "derived comparisons and dependent bodies") {
+                return gap
+            }
+        }
+    }
+    for f in signatures.attached {
+        let owner: ?u32 = f.owner
+        if owner == null || f.short != "hash" {
+            continue
+        }
+        let row: TypeRow = types.row(owner)
+        let origin: ?u32 = row.src.declaration_unit()
+        if (row.std_ifaces & EQUALITY_IFACE) != 0 && origin != null {
+            let gap: CheckGap = CheckGap.of(
+                units[usize(origin)].src,
+                row.name_start,
+                "conformance of a hand-written hash function",
+            )
+            if inventory->stop(gap, "derived comparisons and dependent bodies") {
+                return gap
+            }
+        }
+    }
+    return null
+}
+
+fn (row: SourceRef).declaration_unit() ?u32 {
+    match row {
+        SourceRef.File => return row.index
+        _ => return null
+    }
+}
+
 fn check_declaration_types(
     units: []Unit,
     declared: mut Declared,
@@ -607,7 +1205,7 @@ fn check_declaration_types(
     let first_type: u32 = types.len()
     let before_types: usize = diags.items.len()
     try declared->collect_types(units, mut types, mut diags)
-    let heads: List<TypeHead> = type_heads(units)
+    let at: List<DeclAt> = declared_at(units)
     if diags.items.len() != before_types {
         let gap: CheckGap = diagnostic_gap(
             diags.items[before_types],
@@ -622,12 +1220,24 @@ fn check_declaration_types(
             return gap
         }
     }
+    let iface_gap: ?CheckGap = try publish_record_lines(
+        units,
+        first_type,
+        at,
+        declared,
+        mut types,
+        mut inventory,
+    )
+    if iface_gap != null {
+        return iface_gap
+    }
     let resolved_gap: ?CheckGap = resolved_declaration_gap(
         units,
         first_type,
-        heads,
+        at,
         declared,
         types,
+        mut diags,
     )
     if (
         resolved_gap != null
