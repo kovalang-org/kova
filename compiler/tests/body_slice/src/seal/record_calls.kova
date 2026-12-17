@@ -1,0 +1,113 @@
+//! Controls for fixed read-only record operands.
+
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::seam
+
+pub fn check_record_call(
+    bodies: mut checked::Bodies,
+    body: checked::BodyId,
+    decl: seam::FunctionRow,
+    facts: checked::FactsId,
+    fixture: seam::Fixture,
+    key: u64,
+    row: usize,
+) {
+    require_read_edges(bodies.fact_rows(), facts)
+    let value: checked::ExprId = first_initializer(bodies, body)
+    let original: checked::Expr = bodies.expr(value)
+    var changed: checked::Expr = original
+    match original.kind {
+        checked::ExprKind.Call => {
+            var call: checked::Call = original.kind.call
+            let args: []checked::ExprId = bodies.item_run(call.args)
+            if args.len() != 3 {
+                panic("the record call must take two field operands")
+            }
+            let swapped: [3]checked::ExprId = [args[0], args[2], args[1]]
+            call.args = bodies->add_items(swapped)
+            changed.kind = checked::ExprKind.Call{ call: call }
+        }
+        _ => panic("the record call witness must initialize a local with a call")
+    }
+    bodies->set_expr(value, changed)
+    let mine: seam::Encoded = seam::encode_function(bodies, body, decl)
+    bodies->set_expr(value, original)
+    let control: seam::Comparison!seam::WireError = mine.compare_row(
+        fixture, seam::SECTION_FUNCTIONS, key, row,
+    )
+    if control.error != null || control.first == null {
+        panic("the record call receipt accepted swapped field operands")
+    }
+}
+
+fn first_initializer(bodies: checked::Bodies, body: checked::BodyId) checked::ExprId {
+    for stmt in bodies.stmt_run(bodies.body(body).stmts) {
+        match stmt {
+            checked::Stmt.Local => {
+                if stmt.value != null {
+                    return stmt.value
+                }
+            }
+            _ => {}
+        }
+    }
+    panic("missing the record call initializer")
+}
+
+fn require_read_edges(rows: checked::FactRows, facts: checked::FactsId) {
+    let t: checked::Template = rows.template(rows.facts(facts).template)
+    var ordinal: u32 = 1
+    for edge in rows.boundary_rows(t) {
+        if edge.role != checked::BoundaryRole.Argument || edge.ordinal == 0 {
+            continue
+        }
+        if (
+            edge.ordinal != ordinal
+            || edge.adjustment != checked::Adjustment.Borrow
+            || edge.materialize_argument
+            || edge.copied_at_turn
+            || edge.borrow_result != null
+        ) {
+            panic("the record call must borrow the two fields in place in their written order")
+        }
+        match edge.destination {
+            checked::Destination.Mode => {
+                if edge.destination.mode != checked::Mode.ReadView {
+                    panic("a read-only record formal did not receive a read view")
+                }
+            }
+            _ => panic("a record argument did not name its formal's mode")
+        }
+        ordinal += 1
+    }
+    if ordinal != 3 {
+        panic("missing a record call argument edge")
+    }
+}
+
+pub fn check_record_call_diagnostics(items: []diag::Diagnostic, expected: String, skipped: u32) {
+    let order: [6]String = [
+        "same-value", "unknown-name", "same-value", "unknown-name", "own-param", "type-mismatch",
+    ]
+    if skipped != 0 || items.len() != order.len() {
+        panic("a read-only record diagnostic was skipped")
+    }
+    for k, code in order {
+        if items[k].name != code {
+            panic("expected `${code}` in the read-only record diagnostic order")
+        }
+        var missing: List<diag::Diagnostic> = items.clone()
+        if code == "own-param" {
+            if items[k].edit.len() != 1 {
+                panic("the read-only argument's `own` diagnostic needs a removal edit")
+            }
+            missing[k].edit->clear()
+        } else {
+            missing->remove_at(k)
+        }
+        if seam::diagnostic_rows(false, missing) == expected {
+            panic("the record call receipt accepted the missing `${code}` diagnostic or edit")
+        }
+    }
+}
