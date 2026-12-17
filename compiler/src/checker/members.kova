@@ -147,7 +147,7 @@ fn (input: BodyInput).installed_receiver_method(
     name: String,
 ) ?MemberAccess!BodyError {
     let access: ?MemberAccess = try input.installed_method(input.types.row(row).decl(row), name)
-    if access != null || input.types.run_items(t) == null || input.types.is_slice(t) {
+    if access != null || !input.call_read_run(t) || input.types.is_slice(t) {
         return access
     }
     let slice: ?u32!RowError = input.types.std_decl(SLICE_DECL)
@@ -1117,6 +1117,24 @@ fn (w: mut BodyWorkspace)->method_on(
         }
         return
     }
+    if t == checked::STRING && name == "len" {
+        if (
+            line
+            || receiver_arrow(arena, node)
+            || own_mark(arena, receiver_of(arena, node)) != null
+            || written_call_types(arena, node) != null
+            || call_args(arena, node).len() != 0
+        ) {
+            w.refused = "String.len used as a statement or with arguments or mode marks"
+            return BodyError.OutsideSlice
+        }
+        let length: checked::ExprId = out->add_expr(
+            checked::Expr{ type: checked::USIZE, kind: checked::ExprKind.StrLen{ operand: v }, .. },
+        )
+        try w->fits(out, arena, node, length, want)
+        value.* = length
+        return
+    }
     let nominal: ?u32 = t.named_index()
     let k: ?u32
     var field: ?usize = null
@@ -1256,8 +1274,19 @@ fn (w: mut BodyWorkspace)->method_on(
         w.refused = "`${name}` on a channel or endpoint outside checked channel call diagnostics"
         return BodyError.OutsideSlice
     }
-    if installed != null {
-        if reachable {
+    let builtin: ?CallRef
+    if (
+        nominal == null
+        && !t.is_union()
+        && t.depth() == 0
+        && (t == checked::STRING || t.is_number() || t.is_lanes() || t == checked::BOOL)
+    ) {
+        builtin = try w->installed_builtin_target(src, mut input, t, name)
+    } else {
+        builtin = null
+    }
+    if installed != null || builtin != null {
+        if installed != null && reachable {
             if line && try w->held_list_method(out, src, arena, input, node, v, mut diags) {
                 return
             }
@@ -1288,11 +1317,14 @@ fn (w: mut BodyWorkspace)->method_on(
                 return
             }
         }
-        if !reachable {
+        if installed != null && !reachable {
             w.refused = "a call of an inaccessible installed method"
             return BodyError.OutsideSlice
         }
-        var target: ?CallRef = try w.list_mutating_call(src, arena, mut input, node, t)
+        var target: ?CallRef = builtin
+        if target == null {
+            target = try w.list_mutating_call(src, arena, mut input, node, t)
+        }
         if target == null {
             target = try w->installed_value_target(src, mut input, t, name)
         }
@@ -1303,7 +1335,7 @@ fn (w: mut BodyWorkspace)->method_on(
                 w.refused = "an installed method inherited from a different receiver type"
                 return BodyError.OutsideSlice
             }
-            let item: ?checked::Type = target.bound_receiver_item()
+            let item: ?checked::Type = input.types.buffer_item(t)
             if item == null || reference_place(out, v) == null {
                 w.refused = "an inherited slice method on a temporary or unbound receiver"
                 return BodyError.OutsideSlice
@@ -1371,20 +1403,28 @@ fn (w: mut BodyWorkspace)->method_on(
         }
     } else if iface != null {
         s = iface
-    } else if k != null && t.depth() == 0 && !t.is_union() {
-        // An attached signature names its receiver directly. Field layout
-        // restricts projection, not the selection of a declared method.
-        s = nominal
     } else {
-        s = input.member_index(t)
+        if t.is_optional() {
+            w.refused = "a method call on a receiver that may be null"
+            return BodyError.OutsideSlice
+        }
+        if t.is_union() {
+            w.refused = "a method call on a receiver that may hold an error"
+            return BodyError.OutsideSlice
+        }
+        s = nominal
     }
-    if s == null {
-        w.refused = "a call on a value other than a record of plain data whose fields are integers, `bool`s or such records, or an interface of the file"
-        return BodyError.OutsideSlice
-    }
-    // `format` and `hash` are the compiler's for every record.
+    // `format` and `hash` have compiler-derived implementations.
     if name == "format" || name == "hash" {
         w.refused = "a call of `format` or `hash`"
+        return BodyError.OutsideSlice
+    }
+    if s == null || input.function_type(t) != null {
+        w.refused = "`${name}` without a supported built-in or attached signature for `${input.type_text(t)}`"
+        return BodyError.OutsideSlice
+    }
+    if k == null && iface == null && input.member_index(t) == null && field == null {
+        w.refused = "a missing-method diagnostic for `${name}` on `${input.type_text(t)}`"
         return BodyError.OutsideSlice
     }
     if k == null && iface != null {

@@ -45,11 +45,11 @@ pub struct Callee {
 enum CallRef {
     /// The file's function the call names.
     Named,
-    /// A qualified call, or an attached installed call with a receiver.
+    /// A qualified call, possibly with an installed owner instance already bound.
     Qualified {
         key: u64,
         receiver: bool,
-        item: ?checked::Type,
+        binding: ?checked::Type,
     },
     /// An installed stream call with special capability and result handling.
     Installed {
@@ -722,6 +722,12 @@ fn (w: mut BodyWorkspace)->call_target(
             owning_args = true
         } else if (
             !input.passes(p.type, true)
+            && !(
+                !generic
+                && !task
+                && (callee == null || callee.view == null)
+                && input.fixed_read_parameter(p.type)
+            )
             && input.types.capability(p.type) == null
             && !(task && (input.plain_type(p.type) || p.type == checked::STRING))
             && !(w.open_groups.len() == 0 && !task && input.fixed_plain_value(callee, p.type))
@@ -748,7 +754,7 @@ fn (w: mut BodyWorkspace)->call_target(
                 || callee.view != null
                 || !input.call_read_run(p.type)
             ) {
-                w.refused = "a call of a function with a read-only parameter outside the slice"
+                w.refused = "passing `${input.type_text(p.type)}` to a read-only parameter without supported call transport"
                 return BodyError.OutsideSlice
             }
         }
@@ -1155,8 +1161,19 @@ fn first_call_number(arena: ast::Arena, args: []ast::ExprRef) ?ast::Expr {
     return null
 }
 
+/// Fixed read-only transport also covers by-value plain data and an already
+/// borrowed run of String owners. It does not imply an implicit adaptation.
+fn (input: BodyInput).fixed_read_parameter(t: checked::Type) bool {
+    return (
+        t.depth() == 0
+        && !t.is_union()
+        && (input.types.is_plain(t) || input.types.slice_item(t) == checked::STRING)
+        && input.types.iface_in(t) == null
+    )
+}
+
 fn (input: BodyInput).call_read_run(t: checked::Type) bool {
-    return t.depth() == 0 && scalar(input.types.buffer_item(t) ?? checked::ERR)
+    return t.depth() == 0 && input.array_run_item(input.types.buffer_item(t) ?? checked::ERR)
 }
 
 /// The ordinary wrong-arity diagnostic, including after probing a possible callback.
@@ -1558,7 +1575,9 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
 
 fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked::Type {
     match arena.expr(arg.strip_parens(arena)).kind {
-        ast::ExprKind.Int, ast::ExprKind.Binary, ast::ExprKind.Null => return param
+        ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Binary, ast::ExprKind.Null => {
+            return param
+        }
         ast::ExprKind.Name => {
             if scalar_optional(param) {
                 return param
@@ -1591,14 +1610,7 @@ fn (w: mut BodyWorkspace)->made_call(
     let types: checked::Run<checked::Type>
     match target {
         CallRef.Applied => types = out->add_types([target.item])
-        CallRef.Qualified => {
-            let item: ?checked::Type = target.item
-            if item != null {
-                types = out->add_types([item])
-            } else {
-                types = out->add_types([])
-            }
-        }
+        CallRef.Qualified => types = out->add_types(input.types.owner_arguments(target.binding))
         _ => types = out->add_types(w.call_bindings(bindings))
     }
     if bindings.len != 0 {
@@ -2052,16 +2064,23 @@ fn (w: mut BodyWorkspace)->call_argument(
         && input.types.slice_item(p.type) != null
     ) {
         let item: ?checked::Type = input.types.slice_item(p.type)
-        if (
-            item == null
-            || t.depth() != 0
-            || input.types.buffer_item(t) != item
-            || reference_place(out, v) == null
-        ) {
-            w.refused = "a call borrowing mismatched items or temporary storage as a read-only slice"
-            return BodyError.OutsideSlice
+        if t == checked::STRING && item == checked::TYPE_U8 && reference_place(out, v) != null {
+            arg = out->add_expr(
+                checked::Expr{ type: p.type, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
+            )
+        } else {
+            let literal: bool = is_array_lit(arena, written) && input.types.array_item(t) != null
+            if (
+                item == null
+                || t.depth() != 0
+                || input.types.buffer_item(t) != item
+                || (!literal && reference_place(out, v) == null)
+            ) {
+                w.refused = "a call borrowing mismatched items or temporary storage as a read-only slice"
+                return BodyError.OutsideSlice
+            }
+            arg = run_slice_view(mut out, input.types, v, p.type)
         }
-        arg = run_slice_view(mut out, input.types, v, p.type)
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, p.type, t, mut diags)
@@ -2306,9 +2325,9 @@ fn (w: BodyWorkspace).missing_call_types(
     }
 }
 
-fn (target: CallRef).bound_receiver_item() ?checked::Type {
+fn (target: CallRef).bound_owner() ?checked::Type {
     match target {
-        CallRef.Qualified => return target.item
+        CallRef.Qualified => return target.binding
         _ => return null
     }
 }

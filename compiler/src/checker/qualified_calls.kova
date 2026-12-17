@@ -35,7 +35,7 @@ fn (s: mut TypeStore)->installed_signature(slot: u32, owner: ?u32) ?Callee!RowEr
 fn (s: mut TypeStore)->bound_installed_signature(
     slot: u32,
     owner: ?u32,
-    item: ?checked::Type,
+    binding: ?checked::Type,
 ) ?Callee!RowError {
     let prefix: ?Prefix = s.installed()
     if prefix == null {
@@ -87,28 +87,61 @@ fn (s: mut TypeStore)->bound_installed_signature(
         return null  // iterator, view, place, must-use, C mark or reader
     }
     let parameters: usize = try c->count(row)
-    if parameters != usize(item != null) {
-        return null
+    let args: List<checked::Type> = List<checked::Type>.from(s.owner_arguments(binding))
+    if parameters != args.len() {
+        return null  // type parameters of the function itself are not bound by the owner
     }
-    if item != null {
+    if binding != null {
         if owner == null {
             return null
         }
-        let declared: TypeRow = try prefix.type_row(owner)
-        let parameter: checked::Type = try c->type(row)
-        if declared.args.len() != 1 || declared.args[0] != parameter {
-            return null  // own type parameters or a stronger signature bound
+        var params = List<checked::Type>.new()
+        for _ in 0..<parameters {
+            params->push(try c->type(row))
         }
-        s->demand_type(parameter)
-        if !s.unconstrained_param(parameter) {
-            return null
+        // A value receiver may add bounds to the declaration's parameters,
+        // as for a slice's numeric reductions.
+        if on_value {
+            if signature.params.len() == 0 {
+                return null
+            }
+            let receiver: checked::Type = s->demand_type(signature.params[0].type)
+            try s.prefix_status()
+            let i: ?u32 = receiver.named_index()
+            if i == null || receiver.depth() != 0 {
+                return null
+            }
+            let pattern: TypeRow = s.row(i)
+            if pattern.decl(i) != owner || !same_types(pattern.args, params) {
+                return null
+            }
+        } else {
+            let declared: TypeRow = try prefix.type_row(owner)
+            if !same_types(declared.args, params) {
+                return null
+            }
+        }
+        for k, p in params {
+            s->demand_type(p)
+            try s.prefix_status()
+            if !s.installed_owner_argument(p, args[k]) {
+                return null
+            }
         }
         for i in 0..<signature.params.len() {
-            signature.params[i].type = s->subst(signature.params[i].type, [parameter], [item])
+            signature.params[i].type = s->subst(signature.params[i].type, params, args)
+            if signature.params[i].type == checked::ERR {
+                try s.prefix_status()
+                return null
+            }
         }
         let result: ?checked::Type = signature.ret
         if result != null {
-            signature.ret = s->subst(result, [parameter], [item])
+            signature.ret = s->subst(result, params, args)
+            if signature.ret == checked::ERR {
+                try s.prefix_status()
+                return null
+            }
         }
     }
     for p in signature.params {
@@ -360,7 +393,7 @@ fn (w: mut BodyWorkspace)->module_call(
         arena,
         input,
         node,
-        CallRef.Qualified{ key: key, receiver: false, item: null },
+        CallRef.Qualified{ key: key, receiver: false, binding: null },
         want,
         line,
         mut diags,
@@ -390,14 +423,14 @@ fn (w: mut BodyWorkspace)->static_installed(
     }
     let builtin: ?checked::Type = checked::Type.from_name(written)
     if builtin != null && builtin.is_lanes() {
-        let slot: ?u32!RowError = prefix.lane_function(written, name)
+        let slot: ?u32!RowError = prefix.builtin_slot(written, name)
         if slot.error != null {
             return BodyError.PrefixDamage
         }
         if slot == null {
             return null
         }
-        return try w->installed_target(src, mut input, slot, null, null, null, false)
+        return try w->installed_target(src, mut input, slot, null, null, false)
     }
     let open: ?usize = written.index_of("<")
     let base: String = written[..<(open ?? written.len())]
@@ -418,22 +451,64 @@ fn (w: mut BodyWorkspace)->static_installed(
         return BodyError.OutsideSlice
     }
     if open == null {
-        return try w->installed_target(src, mut input, slot, owner, null, null, false)
+        return try w->installed_target(src, mut input, slot, owner, null, false)
     }
     let concrete: ?checked::Type = try input->call_written_type(
         src,
         written,
         arena.expr(object).start,
     )
-    if concrete != null {
+    if concrete != null && input.types.owner_arguments(concrete).len() != 0 {
         let instance: ?TypeRow = input.types.at(concrete)
-        if instance != null && instance.generic == owner && instance.args.len() == 1 {
-            let item: checked::Type = instance.args[0]
-            return try w->installed_target(src, mut input, slot, owner, concrete, item, false)
+        if instance != null && instance.generic == owner {
+            return try w->installed_target(src, mut input, slot, owner, concrete, false)
         }
     }
-    w.refused = "an applied static owner outside the single-type-parameter signature slice"
+    w.refused = "a static call whose written owner does not resolve to a closed instance"
     return BodyError.OutsideSlice
+}
+
+/// Check only constraints whose evidence is intrinsic to a built-in type.
+fn (s: TypeStore).installed_owner_argument(param: checked::Type, arg: checked::Type) bool {
+    if s.iface_in(arg) != null || s.slice_in(arg) != null || s.capability_in(arg) != null {
+        return false
+    }
+    if s.unconstrained_param(param) {
+        return true
+    }
+    let bound: ?TypeRow = s.at(param)
+    if (
+        bound == null
+        || !bound.param
+        || bound.constraint_error
+        || bound.is_error
+        || bound.lanes != null
+        || bound.constraints.len() != 0
+    ) {
+        return false
+    }
+    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, 0) {
+        return false
+    }
+    var granted: u8 = 0
+    if arg.is_number() {
+        granted |= EQUALITY_IFACE | ORDER_IFACE
+    }
+    if scalar(arg) || arg == checked::STRING {
+        granted |= EQUALITY_IFACE | HASH_BOUND
+    }
+    return (bound.std_ifaces & ~granted) == 0
+}
+
+/// The concrete instance supplies an ordered vector, not just a run item.
+fn (s: TypeStore).owner_arguments(t: ?checked::Type) []checked::Type in s {
+    if t != null && t.depth() == 0 && !t.is_union() {
+        let row: ?TypeRow = s.at(t)
+        if row != null && row.generic != null && row.is_instance(t.named_index() ?? 0) {
+            return row.args[0..]
+        }
+    }
+    return []
 }
 
 /// Cache by slot and concrete owner; an inherited and a direct method have
@@ -444,44 +519,70 @@ fn (w: mut BodyWorkspace)->installed_target(
     slot: u32,
     owner: ?u32,
     concrete: ?checked::Type,
-    item: ?checked::Type,
     receiver: bool,
 ) CallRef!BodyError {
+    let instance: ?checked::Type
     let binding: u64
-    if concrete != null {
+    if concrete != null && input.types.owner_arguments(concrete).len() != 0 {
+        instance = concrete
         binding = u64(concrete.named_index() ?? 0) + 1
     } else {
+        instance = null
         binding = 0
     }
     let key: u64 = (binding << 32) | u64(slot)
     if input.qualified.get(key) == null {
-        let read: ?Callee!RowError = input.types->bound_installed_signature(slot, owner, item)
+        let read: ?Callee!RowError = input.types->bound_installed_signature(slot, owner, instance)
         if read.error != null {
             return BodyError.PrefixDamage
         }
         let callee: ?Callee = own read
-        if (
-            callee == null
-            || callee.on_value != receiver
-            || !input.reaches_member(src, callee.access)
-        ) {
-            w.refused = "an installed call with a marked, inaccessible or unbound signature"
-            return BodyError.OutsideSlice
-        }
-        if (
-            receiver
-            && (
-                concrete == null
-                || callee.types.params.len() == 0
-                || callee.types.params[0].type != concrete
-            )
-        ) {
-            w.refused = "adapting the receiver of an installed method"
+        if callee == null {
+            w.refused = "an installed signature with unported marks, owner bindings or constraints"
             return BodyError.OutsideSlice
         }
         input.qualified->put(key, own callee)
     }
-    return CallRef.Qualified{ key: key, receiver: receiver, item: item }
+    let found: ?Callee = input.qualified.get(key)
+    if found == null || found.on_value != receiver || !input.reaches_member(src, found.access) {
+        w.refused = "an installed call with an inaccessible target or the wrong receiver form"
+        return BodyError.OutsideSlice
+    }
+    if (
+        receiver
+        && (
+            concrete == null
+            || found.types.params.len() == 0
+            || found.types.params[0].type != concrete
+        )
+    ) {
+        w.refused = "adapting the receiver of an installed method"
+        return BodyError.OutsideSlice
+    }
+    return CallRef.Qualified{ key: key, receiver: receiver, binding: instance }
+}
+
+/// The installed declaration of a method on a built-in value, rather than
+/// a type function or an intrinsic supplied by the checker.
+fn (w: mut BodyWorkspace)->installed_builtin_target(
+    src: diag::Source,
+    input: mut BodyInput,
+    t: checked::Type,
+    name: String,
+) ?CallRef!BodyError {
+    let prefix: ?Prefix = input.types.installed()
+    let owner: ?String = builtin_name(t)
+    if prefix == null || owner == null || (t == checked::STRING && name == "bytes") {
+        return null
+    }
+    let slot: ?u32!RowError = prefix.builtin_slot(owner, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        return null
+    }
+    return try w->installed_target(src, mut input, slot, null, t, true)
 }
 
 /// Methods whose declared receiver already has the checked receiver type
@@ -506,16 +607,10 @@ fn (w: mut BodyWorkspace)->installed_value_target(
     if slot.error != null {
         return BodyError.PrefixDamage
     }
-    if slot == null || (row.generic != null && row.args.len() != 1) {
+    if slot == null {
         return null
     }
-    let item: ?checked::Type
-    if row.generic != null {
-        item = row.args[0]
-    } else {
-        item = null
-    }
-    return try w->installed_target(src, mut input, slot, owner, t, item, true)
+    return try w->installed_target(src, mut input, slot, owner, t, true)
 }
 
 /// A read-only method inherited by a List takes a view of
@@ -532,9 +627,7 @@ fn (w: mut BodyWorkspace)->inherited_run_target(
     }
     let item: ?checked::Type = input.types.buffer_item(t)
     let prefix: ?Prefix = input.types.installed()
-    if (
-        prefix == null || item == null || !scalar(item) || input.types.is_slice(t) || t.depth() != 0
-    ) {
+    if prefix == null || item == null || !input.call_read_run(t) || input.types.is_slice(t) {
         return null
     }
     let owner: ?u32!RowError = input.types.std_decl(SLICE_DECL)
@@ -552,11 +645,22 @@ fn (w: mut BodyWorkspace)->inherited_run_target(
     if slot == null {
         return null
     }
+    let array: ?TypeRow = input.types.at(t)
+    let size: ?checked::Layout = scalar_layout(item)
+    if (
+        array != null
+        && array.array != null
+        && size != null
+        && array.array > (MAX_SIZE - 1) / size.size
+    ) {
+        w.refused = "a slice method on an oversized array before its layout diagnostic"
+        return BodyError.OutsideSlice
+    }
     let slice: checked::Type = input.types->slice(item)
     if input.types.damaged() != null {
         return BodyError.PrefixDamage
     }
-    let target: CallRef = try w->installed_target(src, mut input, slot, owner, slice, item, true)
+    let target: CallRef = try w->installed_target(src, mut input, slot, owner, slice, true)
     let callee: ?Callee = input.callee(src, arena, node, target)
     if callee == null || callee.types.params[0].writable || callee.types.params[0].owned {
         return null
@@ -566,7 +670,7 @@ fn (w: mut BodyWorkspace)->inherited_run_target(
 
 /// Built-in receivers have no nominal owner in the attached index. The
 /// prefix's built-in signature run is the lookup table for those receivers.
-fn (p: Prefix).lane_function(owner: String, name: String) ?u32!RowError {
+fn (p: Prefix).builtin_slot(owner: String, name: String) ?u32!RowError {
     let indexes: []u8 = try p.row(
         std_assets::PrefixSection.Indexes,
         0,
