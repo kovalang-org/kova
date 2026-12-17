@@ -752,7 +752,10 @@ fn (w: mut BodyWorkspace)->call_target(
             && !input.stored_value_transport(p.type)
             && !input.fixed_plain_value(callee, p.type)
         ) {
-            // What a view result lies in is tracked through these alone.
+            // Admitting these is sound, but the checked rows of such bodies
+            // read a slice's length as `StrLen` where Zig calls std's
+            // `Slice<T>.len`: a view result's length is the common use, and
+            // the body_slice receipt `in-results` compares one.
             w.refused = "a read-only argument of a call returning a view outside the scalar, String and stored value slice"
             return BodyError.OutsideSlice
         }
@@ -2052,31 +2055,6 @@ fn (w: mut BodyWorkspace)->call_started(
     }
 }
 
-// Whether the run `v`, the argument written as `written`, can be borrowed
-// for a call where it lies: a place or an item of one, a written array or
-// a constant's, or a value of plain data, which needs no drop. A temporary
-// owner the statement drops after the call isn't ported.
-fn run_in_place(
-    out: checked::Bodies,
-    arena: ast::Arena,
-    written: ast::ExprRef,
-    types: TypeStore,
-    v: checked::ExprId,
-) bool {
-    let storage: checked::ExprId = run_storage(out, v)
-    let value: checked::Expr = out.expr(storage)
-    if types.is_plain(value.type) || value.constant_array {
-        return true
-    }
-    if is_array_lit(arena, written) && types.array_item(out.expr(v).type) != null {
-        return true
-    }
-    match value.kind {
-        checked::ExprKind.ListIndex => return reference_place(out, value.kind.object) != null
-        _ => return reference_place(out, storage) != null
-    }
-}
-
 // Mark the literal `v`, or the one an optional wraps, as one whose parts
 // the call borrows, and so each part that is a literal. Plain parts copy,
 // so reading them borrowed is reading them owned; a literal of owning parts
@@ -2448,16 +2426,14 @@ fn (w: mut BodyWorkspace)->call_argument(
         && input.call_read_run(p.type)
         && input.types.slice_item(p.type) != null
     ) {
+        // A temporary owner (an interpolation, a clone, an owned call
+        // result) is borrowed for the call: the seal's borrow_run drops it
+        // after the full expression, as Zig's borrowOperand does.
         let item: ?checked::Type = input.types.slice_item(p.type)
         let bytes: bool = t == checked::STRING && item == checked::TYPE_U8
         if !bytes && (item == null || t.depth() != 0 || input.types.buffer_item(t) != item) {
             rest.ok = false
             try w->mismatch(src, arena, input, call, p.type, t, mut diags)
-        } else if (
-            !operand.intent.static_string && !run_in_place(out, arena, written, input.types, v)
-        ) {
-            w.refused = "a call borrowing a temporary owner as a read-only slice"
-            return BodyError.OutsideSlice
         } else if bytes {
             arg = out->add_expr(
                 checked::Expr{ type: p.type, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
