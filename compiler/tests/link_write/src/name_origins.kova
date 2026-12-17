@@ -1,4 +1,4 @@
-//! Pre-link errors from the complete source, header, side and export inputs.
+//! Link diagnostics from the complete source, header, side and export inputs.
 
 import std
 import std::fs
@@ -27,7 +27,37 @@ fn origin_refusals(root: String, std_root: String, bin: String, io: std::Io) !st
             )
             continue
         }
-        try origin_refusal(key, root, std_root, bin, io)
+        try origin_refusal(key, root, std_root, bin, false, io)
+    }
+}
+
+fn failed_links(root: String, std_root: String, bin: String, io: std::Io) !std::IoError {
+    let here: c_table::Target = c_build::host_target()
+    for key in [
+        "archive-gnu",
+        "archive-lld",
+        "undefined-c",
+        "missing-c-libs",
+        "partial-link-report",
+        "linker-stdout",
+        "raw-link-report",
+        "header-link-definition",
+        "report-boundaries",
+    ] {
+        if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
+            try stdout::print(
+                "skip ${key}: cold failed-link diagnostics need a Linux x86-64 host\n",
+                io,
+            )
+            continue
+        }
+        if (
+            key == "archive-lld" && host::find_program(["PATH=/usr/bin:/bin"], "ld.lld", io) == null
+        ) {
+            try stdout::print("skip ${key}: no ld.lld in the link driver's search path\n", io)
+            continue
+        }
+        try origin_refusal(key, root, std_root, bin, true, io)
     }
 }
 
@@ -36,6 +66,7 @@ fn origin_refusal(
     root: String,
     std_root: String,
     bin: String,
+    linked: bool,
     io: std::Io,
 ) !std::IoError {
     let work = "${root}/${key}"
@@ -87,11 +118,7 @@ fn origin_refusal(
     }
     let origins = c_build::LinkOrigins{ packages: own packages, c: own c, side_headers: own sides }
 
-    let fragments: image::Packet<image::Image>!image::WireError = origin_image(key)
-    if fragments.error != null {
-        panic("couldn't build the input image for ${key}: ${fragments.error}")
-    }
-    var names = link::ObjectNames.new()
+    var input: SystemInput = try origin_system(key, work, linked, io)
     let scratch = "${work}/port-out"
     let settings: String = try load("${work}/environment", io)
     var env = List<String>.new()
@@ -125,38 +152,80 @@ fn origin_refusal(
         host::IoBackend.Auto,
         host::Variant.Program,
     )
+    var libraries = List<String>.new()
+    for lib in origins.c.libs {
+        libraries->push(lib.name.clone())
+    }
     let program = c_build::SystemProgram{
         output: "${scratch}/program",
         kova_object: "${scratch}/kova-code.o",
         runtime: "${bin}/${runtime}",
         package_objects: own paths,
         std_objects: own std_objects,
-        libraries: List<String>.new(),
+        libraries: own libraries,
     }
     let ran: host::RunResult!c_build::SystemLinkError = program.link_package(
         origins,
         m,
         tables,
-        target::LINUX_X86_64,
+        input.machine,
         flags,
-        fragments,
-        mut names,
+        input.fragments,
+        mut input.names,
         env,
         io,
     )
     match ran.error {
         c_build::SystemLinkError.Diagnostic => {
+            let launched: bool = try fs::lstat("${work}/capture/link.argv", io) != null
+            let wrote_object: bool = try fs::lstat(program.kova_object, io) != null
             if (
-                try fs::lstat(program.kova_object, io) != null
+                launched != linked
+                || wrote_object != linked
                 || try fs::lstat(program.output, io) != null
-                || try fs::lstat("${work}/capture/link.argv", io) != null
             ) {
-                panic("${key}: a link input or product was written, or the linker ran")
+                panic("${key}: unexpected final link launch or output")
             }
-            try compare_diagnostics(key, ran.error.text, try load("${work}/stderr", io), io)
+            let phase: String
+            if linked {
+                if key == "report-boundaries" {
+                    phase = "controlled tool report on both sides"
+                } else {
+                    phase = "final link refused on both sides"
+                }
+            } else {
+                phase = "no link launch on either side"
+            }
+            try compare_diagnostics(key, ran.error.text, try load("${work}/stderr", io), phase, io)
         }
-        null, _ => panic("${key}: expected a pre-link diagnostic, got ${ran.error}")
+        null, _ => panic("${key}: expected a link diagnostic, got ${ran.error}")
     }
+}
+
+fn origin_system(key: String, work: String, linked: bool, io: std::Io) SystemInput!std::IoError {
+    if !linked {
+        let fragments: image::Packet<image::Image>!image::WireError = origin_image(key)
+        if fragments.error != null {
+            panic("couldn't build the input image for ${key}: ${fragments.error}")
+        }
+        return SystemInput{
+            machine: target::LINUX_X86_64,
+            fragments: own fragments,
+            names: link::ObjectNames.new(),
+        }
+    }
+    let packet: seam::Fixture!seam::WireError = seam::Fixture.open(
+        try load("${work}/system-input.ksx", io),
+        "KSX\x01",
+    )
+    if packet.error != null {
+        panic("invalid image input for ${key}")
+    }
+    let input: SystemInput!seam::WireError = read_system(packet)
+    if input.error != null || input.machine != target::LINUX_X86_64 {
+        panic("invalid Linux x86-64 image input for ${key}")
+    }
+    return input
 }
 
 // A linkage-only image for the pre-link boundary, not machine code of the
@@ -167,7 +236,9 @@ fn origin_image(key: String) image::Packet<image::Image>!image::WireError {
         return p
     }
     let bytes: image::Span = try p->append_bytes("\xc3\xc3\xc3\xe8\x00\x00\x00\x00\xc3")
-    let sections = [image::Section{ permissions: image::Permissions.Code, bytes: bytes, .. }]
+    let sections: [_]image::Section = [
+        image::Section{ permissions: image::Permissions.Code, bytes: bytes, .. },
+    ]
     var symbols = List<image::Symbol>.new()
     for i, spelling in ["kova_math_sin", "query", "lookup", "call_dep"] {
         let name: image::Name = try p->name("C", spelling)
@@ -193,7 +264,7 @@ fn origin_image(key: String) image::Packet<image::Image>!image::WireError {
     let query: image::Name = try p->foreign("query", null)
     let imported: u32 = u32(symbols.len())
     symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: query }, .. })
-    let fixups = [
+    let fixups: [_]image::Fixup = [
         image::Fixup{
             section: 0,
             offset: 4,
@@ -242,7 +313,13 @@ fn origin_tables(m: checked::Module, section: String) List<c_table::Table> {
     return out
 }
 
-fn compare_diagnostics(key: String, got: String, want: String, io: std::Io) !std::IoError {
+fn compare_diagnostics(
+    key: String,
+    got: String,
+    want: String,
+    phase: String,
+    io: std::Io,
+) !std::IoError {
     var rows = LinkRows{ key: key.clone(), .. }
     var expected = List<String>.new()
     for block in want.split("\n\n") {
@@ -256,11 +333,11 @@ fn compare_diagnostics(key: String, got: String, want: String, io: std::Io) !std
         rows->equal("diagnostic ${at}", block, expected[at], "bytes")
         at += 1
     }
-    if at != expected.len() || rows.matched < 2 {
+    if at != expected.len() || got == "" || got != want {
         panic("${key}: expected ${expected.len()} diagnostic blocks, matched ${rows.matched}\n${got}")
     }
     try stdout::print(
-        "${key}: ${expected.len()} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; no link launch on either side\n",
+        "${key}: ${expected.len()} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; ${phase}\n",
         io,
     )
 }

@@ -1,0 +1,485 @@
+//! Explain GNU ld and LLD failures from the real driver's report. Do not
+//! search archives: even a member with conflicting names may never be taken.
+
+import std
+import std::path
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::link
+import kova_selfhost::package
+
+const GNU_DUPLICATE: String = "multiple definition of `"
+const LLD_DUPLICATE: String = "duplicate symbol: "
+
+struct LinkLine {
+    start: usize,
+    end: usize,
+    matched: bool = false,
+}
+
+fn (l: LinkLine).text(raw: String) String in raw {
+    return String.over(raw.bytes()[l.start..<l.end])
+}
+
+fn link_lines(raw: String) List<LinkLine> {
+    var lines = List<LinkLine>.new()
+    var start: usize = 0
+    for line in raw.split("\n") {
+        let end: usize = start + line.len()
+        lines->push(LinkLine{ start: start, end: end, .. })
+        start = end + 1
+    }
+    return lines
+}
+
+// Mark all matching diagnostic lines; the first supplies the detail text.
+// A prefix of a different symbol or library is not an explanation.
+fn find_link_note(
+    lines: mut []LinkLine,
+    raw: String,
+    phrases: []String,
+    name: String,
+) ?String in raw {
+    var first: ?LinkLine = null
+    for i in 0..<lines.len() {
+        let row: LinkLine = lines[i]
+        let line: String = row.text(raw)
+        for phrase in phrases {
+            let start: ?usize = link_note_at(line, phrase, name)
+            if start != null {
+                lines[i].matched = true
+                if first == null {
+                    first = LinkLine{ start: row.start + start, end: row.end, .. }
+                }
+                break
+            }
+        }
+    }
+    if first != null {
+        return first.text(raw)
+    }
+    return null
+}
+
+fn link_note_at(line: String, phrase: String, name: String) ?usize {
+    var from: usize = 0
+    for from < line.len() {
+        let at: ?usize = String.over(line.bytes()[from..]).index_of(phrase)
+        if at == null {
+            break
+        }
+        let start: usize = from + at
+        let name_at: usize = start + phrase.len()
+        let end: usize = name_at + name.len()
+        if (
+            end <= line.len()
+            && line.bytes()[name_at..<end] == name.bytes()
+            && (end == line.len() || !link_name_byte(line[end]))
+        ) {
+            return start
+        }
+        from = start + 1
+    }
+    return null
+}
+
+fn link_name_byte(ch: u8) bool {
+    return (
+        (ch >= '0' && ch <= '9')
+        || (ch >= 'a' && ch <= 'z')
+        || (ch >= 'A' && ch <= 'Z')
+        || ch == '_'
+        || ch == '-'
+        || ch == '+'
+        || ch == '.'
+    )
+}
+
+fn has_unreported(lines: []LinkLine, raw: String) bool {
+    var explained: bool = false
+    for row in lines {
+        let line: String = row.text(raw)
+        let below: bool = line.starts_with(">>> ") || line.starts_with("    ")
+        if !below {
+            explained = row.matched
+        }
+        if row.matched || line == "" || (below && explained) {
+            continue
+        }
+        if (
+            line == "collect2: error: ld returned 1 exit status"
+            || line
+                == "clang: error: linker command failed with exit code 1 (use -v to see invocation)"
+            || (line.starts_with("/usr/bin/ld: ") && line.ends_with("':") && gnu_heading(line))
+        ) {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
+fn gnu_heading(line: String) bool {
+    return line.contains(": in function `")
+}
+
+struct LinkMember {
+    lib: usize,
+    name: String,
+    symbols: List<String> = List<String>.new(),
+}
+
+fn (a: LinkMember).before(b: LinkMember) bool {
+    return a.lib < b.lib || (a.lib == b.lib && a.name < b.name)
+}
+
+fn add_member(
+    members: mut List<LinkMember>,
+    libs: []package::Clib,
+    archive: String,
+    name: String,
+    symbol: String,
+) {
+    let base: String = path::basename(archive)
+    if !base.starts_with("lib") || !base.ends_with(".a") || base.len() < 5 {
+        return
+    }
+    let library = String.over(base.bytes()[3..<(base.len() - 2)])
+    for i, lib in libs {
+        if lib.name != library {
+            continue
+        }
+        for i_member in 0..<members.len() {
+            let row: mut LinkMember = mut members[i_member]
+            if row.lib == i && row.name == name {
+                row.symbols->push(symbol.clone())
+                return
+            }
+        }
+        members->push(
+            LinkMember{ lib: i, name: name.clone(), symbols: List<String>.from([symbol.clone()]) },
+        )
+        return
+    }
+}
+
+// GNU ld may put the defining member on the preceding `in function`
+// line, and puts the first definition after the semicolon.
+fn gnu_members(
+    members: mut List<LinkMember>,
+    libs: []package::Clib,
+    text: String,
+    symbol: String,
+) bool {
+    var any: bool = false
+    var from: usize = 0
+    for from < text.len() {
+        let open: ?usize = String.over(text.bytes()[from..]).index_of(".a(")
+        if open == null {
+            break
+        }
+        let archive_end: usize = from + open + 2
+        let tail = String.over(text.bytes()[(archive_end + 1)..])
+        let member: ?std::Cut = tail.cut(")")
+        if member == null {
+            break
+        }
+        let prefix = String.over(text.bytes()[0..<archive_end])
+        let space: ?usize = prefix.last_index_of(" ")
+        let start: usize
+        if space != null {
+            start = space + 1
+        } else {
+            start = 0
+        }
+        add_member(mut members, libs, String.over(prefix.bytes()[start..]), member.before, symbol)
+        any = true
+        from = archive_end + 1
+    }
+    return any
+}
+
+fn reported_members(lines: []LinkLine, raw: String, libs: []package::Clib) List<LinkMember> {
+    var members = List<LinkMember>.new()
+    if libs.len() == 0 {
+        return members
+    }
+    for i, row in lines {
+        let line: String = row.text(raw)
+        let gnu: ?std::Cut = line.cut(GNU_DUPLICATE)
+        if gnu != null {
+            let symbol: ?std::Cut = gnu.after.cut("'")
+            if symbol == null {
+                continue
+            }
+            if !gnu_members(mut members, libs, gnu.before, symbol.before) && i > 0 {
+                let prev: String = lines[i - 1].text(raw)
+                if gnu_heading(prev) {
+                    gnu_members(mut members, libs, prev, symbol.before)
+                }
+            }
+            gnu_members(mut members, libs, gnu.after[symbol.before.len()..], symbol.before)
+            continue
+        }
+        let lld: ?std::Cut = line.cut(LLD_DUPLICATE)
+        if lld != null {
+            let symbol: String = trim_lld_end(lld.after)
+            for below in lines[(i + 1)..] {
+                let detail: String = below.text(raw)
+                if !detail.starts_with(">>> ") {
+                    break
+                }
+                let archive: ?std::Cut = detail.trim_prefix(">>> ").cut(" in archive ")
+                if archive != null {
+                    var start: usize = 0
+                    for start < archive.before.len() && archive.before[start] == ' ' {
+                        start += 1
+                    }
+                    add_member(
+                        mut members,
+                        libs,
+                        trim_lld_end(archive.after),
+                        before_or_all(archive.before[start..], ":("),
+                        symbol,
+                    )
+                }
+            }
+        }
+    }
+    members->sort_by(LinkMember.before)
+    return members
+}
+
+// LLD pads these fields with literal spaces; CR can end the line. Other
+// whitespace is part of the field, not padding.
+fn trim_lld_end(text: String) String in text {
+    var end: usize = text.len()
+    for end > 0 && (text[end - 1] == ' ' || text[end - 1] == '\r') {
+        end -= 1
+    }
+    return text[..<end]
+}
+
+fn before_or_all(text: String, separator: String) String in text {
+    let cut: ?std::Cut = text.cut(separator)
+    if cut != null {
+        return cut.before
+    }
+    return text
+}
+
+fn (program: SystemProgram).link_failure(
+    o: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    env: []String,
+    ran: host::RunResult,
+    object: []u8,
+    definitions: mut Map<String, Definitions>,
+) SystemLinkError {
+    let raw = String.over(ran.stderr)
+    var lines: List<LinkLine> = link_lines(raw)
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let members: List<LinkMember> = reported_members(lines, raw, o.c.libs)
+    let headers: Map<String, HeaderDefinition> = header_definitions(m, tables)
+    var reported = Set<String>.new()
+    let phrases: [2]String = [GNU_DUPLICATE, LLD_DUPLICATE]
+    if members.len() != 0 {
+        let first: usize = program.package_objects.len() + program.std_objects.len()
+        for i, member in members {
+            for name in member.symbols {
+                add_definition(
+                    mut definitions,
+                    name,
+                    link::ExternalSymbolKind.Strong,
+                    first + i,
+                    true,
+                )
+            }
+        }
+        let kova: usize = first + members.len()
+        // The program's object now counts for names introduced by members too.
+        add_object_definitions(mut definitions, object, kova, false)
+        for entry in definitions.entries() {
+            if !entry.value.clashes() {
+                continue
+            }
+            // The report accounts for a duplicate even when it has no source,
+            // header, export or library location for a diagnostic.
+            reported->add(entry.key.clone())
+            find_link_note(mut lines, raw, phrases, entry.key)
+            program.duplicate(
+                mut diags,
+                o,
+                m,
+                tables,
+                headers,
+                entry.key,
+                entry.value.slots(kova),
+                members,
+            )
+        }
+    }
+    o.missing_libraries(mut diags, mut lines, raw, env)
+    undefined_functions(mut diags, mut lines, raw, m, tables)
+    for entry in headers.entries() {
+        if reported.contains(entry.key) {
+            continue
+        }
+        let note: ?String = find_link_note(mut lines, raw, phrases, entry.key)
+        if note == null {
+            continue
+        }
+        let d: HeaderDefinition = entry.value
+        let h: checked::HeaderUse = m.header_rows()[d.header]
+        let t: c_table::Table = tables[usize(h.table)]
+        let shown = String.over(m.text(h.shown))
+        let name = String.over(t.bytes(d.name))
+        table_diagnostic(
+            mut diags,
+            m,
+            h,
+            t,
+            d.at,
+            "c-link",
+            "the linker finds `${name}` defined more than once: `${shown}` defines it with a symbol, and each C file that includes `${shown}` defines it again, a source of `[c] sources` or the one kova compiles to call its inline functions",
+            o.header_fix(h, shown, d.duplicate_fix(shown)),
+            "  the linker: ${duplicate_detail(note)}\n",
+        )
+    }
+    var text = ""
+    if diags.items.len() == 0 {
+        text->append("error[c-link]: cannot link the native program\n")
+    } else {
+        diags->render_captured(mut text)
+        if ran.stdout.len() == 0 && !has_unreported(lines, raw) {
+            return SystemLinkError.Diagnostic{ text: own text }
+        }
+        text->append("\nlinker output:\n")
+    }
+    text->append(String.over(ran.stdout))
+    text->append(raw)
+    return SystemLinkError.Diagnostic{ text: own text }
+}
+
+fn duplicate_detail(note: String) String in note {
+    let first_definition: ?std::Cut = note.cut("; ")
+    if first_definition != null {
+        return first_definition.before
+    }
+    return before_or_all(note, " in:")
+}
+
+fn (o: LinkOrigins).missing_libraries(
+    diags: mut diag::DiagnosticList,
+    lines: mut []LinkLine,
+    raw: String,
+    env: []String,
+) {
+    let paths: ?String = host::env_value(host::tool_env(env), "LIBRARY_PATH")
+    let search: String
+    if paths == null || paths == "" {
+        search = "its own directories, and `LIBRARY_PATH` is not set"
+    } else {
+        search = "its own directories and `LIBRARY_PATH`'s, `${paths}`"
+    }
+    for lib in o.c.libs {
+        let note: ?String = find_link_note(
+            mut lines,
+            raw,
+            [
+                "cannot find -l",
+                "unable to find library -l",
+                "library not found for -l",
+                "library not found: ",
+                "library '",
+            ],
+            lib.name,
+        )
+        if note == null {
+            continue
+        }
+        for asked in lib.asked {
+            let p: package::Package = o.owner(asked.owner)
+            let fix: String
+            if p.dep {
+                fix = "install the library `${lib.name}`, which the dependency `${p.name}` ${p.version} links, as its documentation says; where the linker doesn't look, add its directory to `LIBRARY_PATH`"
+            } else {
+                fix = "install the library with its development files; where the linker doesn't look, add the directory that holds `lib${lib.name}.so` or `lib${lib.name}.a` to `LIBRARY_PATH`; or correct the name"
+            }
+            diags->add_detail(
+                source_manifest(p),
+                asked.at,
+                "c-lib",
+                "the linker finds no C library `${lib.name}` in ${search}",
+                own fix,
+                "  the linker: ${note}\n",
+            )
+        }
+    }
+}
+
+fn undefined_functions(
+    diags: mut diag::DiagnosticList,
+    lines: mut []LinkLine,
+    raw: String,
+    m: checked::Module,
+    tables: []c_table::Table,
+) {
+    for h in m.header_rows() {
+        let t: c_table::Table = tables[usize(h.table)]
+        for x in m.extern_run(h.externs) {
+            let name: ?usize = extern_function(m, t, x)
+            if name == null {
+                continue
+            }
+            let f: c_table::Named<c_table::Function> = t.functions()[name]
+            let symbol = String.over(t.bytes(f.value.symbol))
+            let note: ?String = find_link_note(
+                mut lines,
+                raw,
+                ["undefined reference to `", "undefined symbol: "],
+                symbol,
+            )
+            if note == null {
+                continue
+            }
+            let spelling = String.over(t.bytes(f.name))
+            let message: String
+            let fix: String
+            if x.wraps != null {
+                message = "the linker finds no `${spelling}`, which `c.h` defines `inline` and not `static`: C makes no symbol of such a definition, and no C file declares it `extern`"
+                fix = "define it `static inline` in `c.h`"
+            } else {
+                message = "the linker finds no `${spelling}`, which `c.h` declares and the program calls: no library `[c] libs` lists and no source of `[c] sources` defines it"
+                fix = "list the library that defines it in `kova.toml`'s `[c]`, as `libs = [\"z\"]` for zlib's, or the C file that does in `sources`"
+            }
+            table_diagnostic(
+                mut diags,
+                m,
+                h,
+                t,
+                f.value.at,
+                "c-link",
+                own message,
+                own fix,
+                "  the linker: ${note}\n",
+            )
+        }
+    }
+}
+
+fn extern_function(m: checked::Module, t: c_table::Table, x: checked::Extern) ?usize {
+    let wraps: ?checked::Text = x.wraps
+    if wraps != null {
+        return function_named(t, String.over(m.text(wraps)))
+    }
+    for i, f in t.functions() {
+        if t.bytes(f.value.symbol) == m.text(x.symbol) {
+            return i
+        }
+    }
+    return null
+}

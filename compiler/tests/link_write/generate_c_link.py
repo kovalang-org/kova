@@ -45,6 +45,11 @@ def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=F
     capture.rename(reference)
     capture.mkdir()
 
+    input_image(work)
+    label_stages(reference, std)
+
+
+def input_image(work):
     # Only the request, image and aliases are inputs. Keep later sections out
     # of the file that the port opens before it runs.
     ksx = (work / 'seam/system-0.ksx').read_bytes()
@@ -52,7 +57,6 @@ def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=F
     for _ in range(5):  # object directory, object bytes, then three row sections
         at += 4 + struct.unpack_from('<I', ksx, at)[0]
     (work / 'system-input.ksx').write_bytes(ksx[:at])
-    label_stages(reference, std)
 
 
 def label_stages(reference, std):
@@ -166,35 +170,41 @@ def append(path, text):
         f.write(text)
 
 
+def copy_case(cases, root, key, name):
+    work = root / key
+    pkg = work / 'package'
+    shutil.copytree(cases / name, pkg, ignore=shutil.ignore_patterns('expected.txt', '*.test.kova', 'tests.txt'))
+    return work, pkg
+
+
+def record_failure(kova, cc, work, pkg, *, extra='', diagnoses, linked=False, settings=None):
+    for folder in ('capture', 'seam', 'port-out', 'tmp'):
+        (work / folder).mkdir()
+    capture = work / 'capture'
+    env = dict(PATH='/usr/bin:/bin', CC=f'{cc}{extra}', HOME=str(work), TMPDIR=str(work / 'tmp'),
+               RECORD_C_TOOL=str(capture), LC_ALL='C', KOVA_INTERNAL_NO_STD_PACK='1',
+               KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'),
+               KOVA_INTERNAL_CHECKED_BODIES=str(work / 'seam/bodies.tsv'),
+               KOVA_INTERNAL_CORE_GRAPHS=str(work / 'seam/graphs.tsv'),
+               KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'seam/graphs.rows'))
+    env.update(settings or {})
+    (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
+    ran = subprocess.run([kova, 'build', f'--out-dir={work / "zig-out"}', '.'], cwd=pkg,
+                         env=env, capture_output=True)
+    launched = (capture / 'link.argv').is_file()
+    if (ran.returncode != 1 or ran.stdout or launched != linked
+            or not (work / 'seam/core-0.ksc').is_file()
+            or any(marker.encode() not in ran.stderr for marker in diagnoses)):
+        raise SystemExit(f'{work.name}: expected {diagnoses} (link launch: {linked}): {ran}')
+    if linked:
+        input_image(work)
+    capture.rename(work / 'objects')
+    capture.mkdir()
+    (work / 'stderr').write_bytes(ran.stderr)
+
+
 def record_origins(kova, cases, root, cc):
-    def prepare(key, original):
-        work = root / key
-        pkg = work / 'package'
-        shutil.copytree(cases / original, pkg, ignore=shutil.ignore_patterns('expected.txt', '*.test.kova', 'tests.txt'))
-        return work, pkg
-
-    def build(work, pkg, *, diagnoses, extra=''):
-        for folder in ('capture', 'seam', 'port-out', 'tmp'):
-            (work / folder).mkdir()
-        capture = work / 'capture'
-        env = dict(PATH='/usr/bin:/bin', CC=f'{cc}{extra}', HOME=str(work), TMPDIR=str(work / 'tmp'),
-                   RECORD_C_TOOL=str(capture), LC_ALL='C', KOVA_INTERNAL_NO_STD_PACK='1',
-                   KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'),
-                   KOVA_INTERNAL_CHECKED_BODIES=str(work / 'seam/bodies.tsv'),
-                   KOVA_INTERNAL_CORE_GRAPHS=str(work / 'seam/graphs.tsv'),
-                   KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'seam/graphs.rows'))
-        (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
-        ran = subprocess.run([kova, 'build', f'--out-dir={work / "zig-out"}', '.'], cwd=pkg,
-                             env=env, capture_output=True)
-        if (ran.returncode != 1 or ran.stdout or (capture / 'link.argv').exists()
-                or not (work / 'seam/core-0.ksc').is_file()
-                or any(marker.encode() not in ran.stderr for marker in diagnoses)):
-            raise SystemExit(f'{work.name}: expected pre-link diagnostics {diagnoses}: {ran}')
-        capture.rename(work / 'objects')
-        capture.mkdir()
-        (work / 'stderr').write_bytes(ran.stderr)
-
-    work, pkg = prepare('runtime-origins', 'err_c_name_runtime')
+    work, pkg = copy_case(cases, root, 'runtime-origins', 'err_c_name_runtime')
     append(pkg / 'c.h', '''
 #ifdef LINK_NAMES_WITNESS
 void kova_free_alloc(void);
@@ -232,22 +242,22 @@ fn main() {
     append(pkg / 'uses.c', 'void kova_copy_run_fail(void);\n'
            'void use_declared_runtime(void) { kova_copy_run_fail(); }\n'
            'int duplicate = 2;\n')
-    build(work, pkg, extra=' -DLINK_NAMES_WITNESS', diagnoses=(
+    record_failure(kova, cc, work, pkg, extra=' -DLINK_NAMES_WITNESS', diagnoses=(
         'the C name of this export', 'the symbol `c.h` gives `counted`',
         'the C kova compiles to call `c.h`', 'the C source `names.c` defines',
         'the C source `uses.c` uses', 'the symbol `dep@0.1.0/c.h` gives `named_in_dep`',
         'the C source `dep.c` uses'))
 
-    work, pkg = prepare('header-definitions', 'err_c_link_twice')
+    work, pkg = copy_case(cases, root, 'header-definitions', 'err_c_link_twice')
     append(pkg / 'src/twice.kova', '\nfn main() {\n    doubled_bump()\n}\n')
     append(pkg / 'c.h', '\nextern int declared_only;\n')
     for name in ('a.c', 'b.c'):
         append(pkg / 'vendor' / name, '\nint declared_only;\n')
-    build(work, pkg, diagnoses=('`c.h` defines `doubled` with a symbol',
+    record_failure(kova, cc, work, pkg, diagnoses=('`c.h` defines `doubled` with a symbol',
           '`c.h` defines `counter` with a symbol', '`c.h` declares it',
           "the C file kova compiles to call `c.h`'s inline functions"))
 
-    work, pkg = prepare('export-dependencies', 'err_c_export_std_name')
+    work, pkg = copy_case(cases, root, 'export-dependencies', 'err_c_export_std_name')
     angles = pkg / 'src/angles.kova'
     angles.write_text('import c\n' + angles.read_text())
     append(angles, '\n#c(never_blocks)\nfn main() {\n    call_dep()\n    c::keep_header()\n}\n')
@@ -259,9 +269,126 @@ fn main() {
     append(dep / 'kova.toml', '\n[c]\nsources = ["dep_a.c", "dep_b.c"]\n')
     (dep / 'dep_a.c').write_text('int shared_count, dependency_count;\n')
     (dep / 'dep_b.c').write_text('int dependency_count;\n')
-    build(work, pkg, diagnoses=('the C of `std::math`', 'the definition in `mine.c`',
+    record_failure(kova, cc, work, pkg, diagnoses=('the C of `std::math`', 'the definition in `mine.c`',
           'would reach this export', 'fix the local package at `local/dep`',
           '`mine.c` defines `shared_count`'))
+
+
+def make_archive(output, *sources):
+    objects = []
+    for source in sources:
+        obj = output.parent / (source.stem + '.o')
+        subprocess.run(['/usr/bin/gcc', '-fPIC', '-c', source, '-o', obj], check=True)
+        objects.append(obj)
+    subprocess.run(['/usr/bin/ar', 'rcs', output, *objects], check=True)
+
+
+def record_failed_links(kova, cases, root, cc):
+    for key, extra in [('archive-gnu', ''), ('archive-lld', ' -fuse-ld=lld')]:
+        if extra and not shutil.which('ld.lld', path='/usr/bin:/bin'):
+            continue
+        work, pkg = copy_case(cases, root, key, 'err_c_lib_defined_twice')
+        append(pkg / 'src/lib_twice.kova', '\n#c(never_blocks)\nfn main() {\n    counted()\n    c::another()\n}\n')
+        append(pkg / 'c.h', '\nint another(void);\n')
+        libs = pkg / 'libs'
+        # tally.o is earlier in the archive, but another.o sorts first by
+        # name. Both clashes have the same manifest location.
+        other = libs / 'tally/another.c'
+        other.write_text('int shared_again = 1; int another(void) { return 1; }\n')
+        append(libs / 'more/more.c', '\nint shared_again = 2;\n')
+        make_archive(libs / 'libtally.a', libs / 'tally/tally.c', libs / 'tally/spare.c', other)
+        make_archive(libs / 'libmore.a', libs / 'more/more.c')
+        record_failure(kova, cc, work, pkg, extra=extra, linked=True,
+                       settings={'LIBRARY_PATH': str(libs)},
+                       diagnoses=('libtally.a(tally.o)', 'libtally.a(another.o)', 'libmore.a(more.o)',
+                                  'the C name of this export', '4 errors'))
+
+    work, pkg = copy_case(cases, root, 'undefined-c', 'err_c_link')
+    append(pkg / 'src/inline.kova', '\nfn main() {\n    checksum_twice()\n    checksum()\n}\n')
+    record_failure(kova, cc, work, pkg, linked=True,
+                   diagnoses=('which `c.h` declares', 'which `c.h` defines `inline`', '2 errors'))
+
+    work, pkg = copy_case(cases, root, 'missing-c-libs', 'err_c_lib')
+    src = pkg / 'src/absent.kova'
+    src.write_text('import dep\n\n' + src.read_text() + '\nfn main() {\n    dep::value()\n}\n')
+    manifest = pkg / 'kova.toml'
+    manifest.write_text(manifest.read_text().replace('["kova_absent"]', '["kova_absent-long", "kova_absent"]')
+                        + '\n[deps]\ndep = { path = "local/dep" }\n')
+    dep = pkg / 'local/dep'
+    (dep / 'src').mkdir(parents=True)
+    (dep / 'kova.toml').write_text('name = "dep"\nversion = "0.1.0"\n\n[c]\nlibs = ["kova_absent"]\n')
+    (dep / 'src/value.kova').write_text('pub fn value() i32 {\n    return 1\n}\n')
+    record_failure(kova, cc, work, pkg, linked=True,
+                   diagnoses=('no C library `kova_absent`', 'no C library `kova_absent-long`',
+                              'which the dependency `dep`', '3 errors'))
+
+    work, pkg = copy_case(cases, root, 'partial-link-report', 'err_c_lib')
+    append(pkg / 'src/absent.kova', '\nfn main() {}\n')
+    # The unlisted library's name extends the listed one. GNU ld says both.
+    record_failure(kova, cc, work, pkg, extra=' -lkova_absent-long', linked=True,
+                   settings={'LIBRARY_PATH': str(pkg)},
+                   diagnoses=('no C library `kova_absent`', 'linker output:', 'cannot find -lkova_absent-long'))
+
+    work, pkg = copy_case(cases, root, 'linker-stdout', 'err_c_lib')
+    append(pkg / 'src/absent.kova', '\nfn main() {}\n')
+    # Even fully explained stderr cannot hide bytes the driver sends to stdout.
+    driver = work / 'driver'
+    driver.write_text(f'''#!/bin/sh
+for arg do
+    if [ "$arg" = -pie ]; then printf 'driver stdout before failure\\n'; break; fi
+done
+exec "{cc}" "$@"
+''')
+    driver.chmod(0o755)
+    record_failure(kova, driver, work, pkg, linked=True,
+                   diagnoses=('no C library `kova_absent`', 'linker output:', 'driver stdout before failure'))
+
+    work, pkg = copy_case(cases, root, 'raw-link-report', 'err_c_lib')
+    append(pkg / 'src/absent.kova', '\nfn main() {}\n')
+    record_failure(kova, cc, work, pkg, extra=' -Wl,--unrecognized-kova-link-option', linked=True,
+                   diagnoses=('error[c-link]: cannot link the native program', '--unrecognized-kova-link-option'))
+
+    work = root / 'header-link-definition'
+    pkg = work / 'package'
+    (pkg / 'src').mkdir(parents=True)
+    (pkg / 'kova.toml').write_text('name = "link_header"\nversion = "0.1.0"\n\n[c]\nsources = ["body.c"]\n')
+    (pkg / 'c.h').write_text('int header_value(void) { return 1; }\nvoid call_body(void);\n')
+    (pkg / 'body.c').write_text('#include "c.h"\nvoid call_body(void) {}\n')
+    (pkg / 'other.c').write_text('int header_value(void) { return 2; }\n')
+    (pkg / 'src/main.kova').write_text('import c\n\n#c(never_blocks)\nfn main() {\n    c::call_body()\n}\n')
+    archive = pkg / 'libother.a'
+    make_archive(archive, pkg / 'other.c')
+    record_failure(kova, cc, work, pkg, extra=f' -Wl,--whole-archive,{archive},--no-whole-archive',
+                   linked=True, diagnoses=('the linker finds `header_value` defined more than once', '1 error'))
+
+    work, pkg = copy_case(cases, root, 'report-boundaries', 'err_c_lib_defined_twice')
+    append(pkg / 'src/lib_twice.kova', '\n#c(never_blocks)\nfn main() {\n    counted()\n}\n')
+    append(pkg / 'c.h', '\nint header_value(void) { return 1; }\n')
+    # Controlled linker input: a tab is not LLD archive padding, and a blank
+    # line ends the run of context. The first-definition suffix takes priority
+    # over an earlier ` in:` when choosing the header's detail text.
+    report = work / 'report'
+    report.write_text("/usr/bin/ld: multiple definition of `header_value' in: detail; first definition\n"
+                      '>>> context for the explained line\n'
+                      '\n'
+                      '>>> context without an explained line\n'
+                      'ld.lld: error: duplicate symbol: bump\n'
+                      '>>> tally.o:(.text+0x0) in archive /libtally.a\t\n')
+    driver = work / 'driver'
+    driver.write_text(f'''#!/bin/sh
+for arg do
+    if [ "$arg" = -pie ]; then
+        "{cc}" "$@" -Wl,--unrecognized-kova-link-option 2>/dev/null && exit 0
+        cat "{report}" >&2
+        exit 1
+    fi
+done
+exec "{cc}" "$@"
+''')
+    driver.chmod(0o755)
+    record_failure(kova, driver, work, pkg, linked=True,
+                   diagnoses=("  the linker: multiple definition of `header_value' in: detail\n",
+                              '1 error', 'linker output:', 'context without an explained line'))
 
 
 root, kova, repo = map(Path, sys.argv[1:])
@@ -281,3 +408,5 @@ if sys.platform == 'linux' and platform.machine() == 'x86_64':
     record(kova, plain, root / 'c-plain', cc, std)
     record_diagnostics(kova, root, cc)
     record_origins(kova, repo / 'tests/cases/c-abi', root, cc)
+
+    record_failed_links(kova, repo / 'tests/cases/c-abi', root, cc)
