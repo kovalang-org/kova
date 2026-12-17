@@ -1,0 +1,124 @@
+// Field stores: `=` and `op=` to a field or an item reached from a local,
+// a `mut` parameter or lock data, whatever the field's type. One mechanism
+// for all of them (`places.projected_value` starts it, `places.field_store`
+// finishes it):
+//
+// - `=` stores any value a local of the field's type could hold by value:
+//   a scalar, a `String`, a `List`, a record, an optional or a result. The
+//   value moves in as into a whole local (`move_out`, the take named by the
+//   place), the old value is the place's to drop, and a field moved out
+//   before is there again (`restore_part`).
+// - `op=` stores into an integer, with the operand checks of an integer
+//   local's compound assignment (shift width, operand types, zero divisor).
+//   A `bool` takes no bitwise compound operator, whose fix writes the
+//   logical one out.
+//
+// What has no by-value storage here (a capability, a slice, a handle, a
+// type parameter) and compound stores to other types stay refused, each
+// with its own reason.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Whether `place op= value`, or `place = value` for a null `op`, to a field
+// of type `t` is a store this mechanism checks.
+fn (input: BodyInput).field_store_type(t: checked::Type, op: ?ast::BinOp) bool {
+    if op != null {
+        return t.is_int()
+    }
+    return (
+        scalar(t)
+        || t.is_float()
+        || input.local_type(t)
+        || input.copyable_buffer(t)
+        || input.stored_value_transport(t)
+        || input.plain_call_value(t)
+        || input.copy_optional(t)
+    )
+}
+
+// Why a store to a field of type `t` is outside the mechanism.
+fn field_store_gap(t: checked::Type, op: ?ast::BinOp) String {
+    if op == null {
+        return "a field assignment of a value without by-value storage"
+    }
+    if t.is_float() {
+        return "a compound assignment to a float field"
+    }
+    return "a compound assignment to a field other than an integer"
+}
+
+// Whether the value moves into the place as into a whole local: every `=`
+// of a value that is no scalar.
+fn field_takes(t: checked::Type, op: ?ast::BinOp) bool {
+    return op == null && !scalar(t)
+}
+
+// The operands of `place op= value`, as an integer local's compound
+// assignment hands them to the binary checks.
+fn (a: PendingAssign).field_operands(op: ast::BinOp, t: checked::Type) PendingBinary {
+    return PendingBinary{
+        node: a.place,
+        op: op,
+        at: a.at,
+        want: t,
+        lhs: a.place,
+        rhs: a.value,
+        side: Sides.Neither,
+        errors: a.errors,
+        compound: true,
+    }
+}
+
+// A shift by a known amount too wide for the field: reported before the
+// operand types, as the reference does. True when it reported.
+fn (w: mut BodyWorkspace)->field_shift(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: PendingAssign,
+    t: checked::Type,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let op: ?ast::BinOp = a.op
+    if op == null || !t.is_int() {
+        return false
+    }
+    let operands: PendingBinary = a.field_operands(op, t)
+    return w->wide_shift(out, src, arena, operands, input.types, t, v, mut diags)
+}
+
+// A divisor known to be zero, once the operands have one type. True when
+// it reported.
+fn (w: mut BodyWorkspace)->field_divisor(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: PendingAssign,
+    t: checked::Type,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let op: ?ast::BinOp = a.op
+    if op == null || !t.is_int() {
+        return false
+    }
+    let operands: PendingBinary = a.field_operands(op, t)
+    return w->zero_divisor(out, src, arena, operands, input.types, v, mut diags)
+}
+
+// A `String` a store takes from a name: it moves in as any owner does, so
+// the take reports what the name can't give (a parameter, a view, a
+// missing `own`). A loop's item and lock data are no such name.
+fn (w: BodyWorkspace).assigned_text(out: checked::Bodies, v: checked::ExprId) bool {
+    let local: ?usize = w.read_of(out, v)
+    if local == null {
+        return false
+    }
+    let from: LocalDecl = w.decls[local]
+    return from.item == null && from.locked == null
+}

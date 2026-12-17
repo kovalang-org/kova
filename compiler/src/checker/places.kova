@@ -267,28 +267,8 @@ fn (w: mut BodyWorkspace)->projected_value(
 ) !BodyError {
     let local: LocalDecl = w.decls[decl]
     let t: checked::Type = projection.type
-    let owning: bool = (
-        !projection.indexed
-        && a.op == null
-        && input.part_record(local.type) != null
-        && input.part_owner(t)
-    )
-    let plain_result: bool = (
-        !projection.indexed
-        && a.op == null
-        && input.plain_type(local.type)
-        && input.plain_call_value(t)
-    )
-    let boolean_op: ?String = projection.indexed_bool_op(a.op)
-    if (
-        (!scalar(t) && !owning && !plain_result)
-        || (
-            a.op != null
-            && boolean_op == null
-            && (!t.is_int() || (a.op != ast::BinOp.AddWrap && a.op != ast::BinOp.SubWrap))
-        )
-    ) {
-        w.refused = "a field assignment outside the scalar, plain call result or owning part slice"
+    if !input.field_store_type(t, a.op) && projection.bool_op(a.op) == null {
+        w.refused = field_store_gap(t, a.op)
         return BodyError.OutsideSlice
     }
     let item: ?LoopItem = local.item
@@ -331,15 +311,18 @@ fn (w: mut BodyWorkspace)->projected_value(
             },
         },
     )
-    // An owning field takes its RHS like a whole assignment.
-    if !owning && past_own(arena, a.value).index != a.value.index {
+    // A field that takes its value takes it like a whole local.
+    let takes: bool = field_takes(t, a.op)
+    if !takes && past_own(arena, a.value).index != a.value.index {
         w.refused = "an explicit `own` in a field assignment"
         return BodyError.OutsideSlice
     }
     // Give an untyped literal expression its type, without treating a
     // typed RHS as an error before the store checks write permission.
+    // A value that moves in is fitted to the place (an optional's or a
+    // result's tag) as for a whole local.
     let hint: ?checked::Type
-    if parser::needs_context(a.value, arena) {
+    if takes || parser::needs_context(a.value, arena) {
         hint = t
     } else {
         hint = null
@@ -445,20 +428,9 @@ fn (w: mut BodyWorkspace)->field_store(
     let place: ast::Expr = arena.expr(a.place.strip_parens(arena))
     let actual: checked::Type = out.expr(v).type
     let wanted: checked::Type = projection.type
-    let replaces_owner: bool = actual == wanted && input.part_owner(wanted)
-    if (
-        actual != checked::ERR
-        && !replaces_owner
-        && input.plain_call_value(wanted)
-        && !input.copy_optional(wanted)
-        && !input.plain_named_result(src, arena, a.value, out.expr(v))
-    ) {
-        w.refused = "a non-scalar plain field assignment not supplied by a fresh named call"
-        return BodyError.OutsideSlice
-    }
     // Transfer the RHS before changing the destination. If both touch the
     // same view, its next read must name the take, not the subsequent store.
-    if replaces_owner {
+    if actual == wanted && field_takes(wanted, a.op) {
         let target: diag::Spelling = diag::Spelling.span(place.start, place.end)
         try w->move_out(mut out, src, arena, input, a.taken(arena, target), v, mut diags)
     }
@@ -488,7 +460,7 @@ fn (w: mut BodyWorkspace)->field_store(
     if actual == checked::ERR {
         return
     }
-    let boolean_op: ?String = projection.indexed_bool_op(a.op)
+    let boolean_op: ?String = projection.bool_op(a.op)
     let op: ?ast::BinOp = a.op
     if boolean_op != null && op != null {
         let symbol: String = op.symbol()
@@ -512,12 +484,18 @@ fn (w: mut BodyWorkspace)->field_store(
         )
         return
     }
+    if w->field_shift(out, src, arena, input, a, wanted, v, mut diags) {
+        return
+    }
     if actual != wanted {
-        if !scalar(actual) {
+        if !scalar(actual) || !scalar(wanted) {
             w.refused = "a field assignment of a mismatched non-scalar value"
             return BodyError.OutsideSlice
         }
         scalar_store_mismatch(src, arena, input, a, wanted, actual, mut diags)
+        return
+    }
+    if w->field_divisor(out, src, arena, input, a, wanted, v, mut diags) {
         return
     }
     w->append(
@@ -579,8 +557,8 @@ fn scalar_store_mismatch(
 }
 
 // The bitwise spellings have no compound logical counterpart.
-fn (projection: AssignedProjection).indexed_bool_op(op: ?ast::BinOp) ?String {
-    if !projection.indexed || projection.type != checked::BOOL || op == null {
+fn (projection: AssignedProjection).bool_op(op: ?ast::BinOp) ?String {
+    if projection.type != checked::BOOL || op == null {
         return null
     }
     match op {
