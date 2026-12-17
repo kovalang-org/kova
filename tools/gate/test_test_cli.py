@@ -211,13 +211,15 @@ class Fast(unittest.TestCase):
         self.assertTrue({'release-build', 'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
     def test_a_kova_only_compiler_change_runs_only_kova_checks(self):
-        planned, notes = steps(Diff(('compiler/src/core/graph.kova',)))
+        # A MIR edit reaches some receipt drivers, but not all of them.
+        changed = Diff(('compiler/src/mir/allocate.kova',))
+        planned, notes = steps(changed)
         self.assertEqual(set(planned) - set(t.LINTS),
                          {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts'})
         self.assertTrue(notes)
         self.assertTrue(all(n.endswith(': not run: unaffected') for n in notes))
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
-        self.assertEqual(t.python_suites(Diff(('compiler/src/core/graph.kova',))), {})
+        self.assertEqual(t.python_suites(changed), {})
         self.assertIn('selfhost-units', steps(Diff(('tools/selfhost/oracle.py',)))[0])
         # A ReleaseFast compiler of this tree's Zig sources, from the shared store, on heavy.sh's build token on a miss;
         # the Kova steps run with it on the test class, which takes no token.
@@ -232,13 +234,12 @@ class Fast(unittest.TestCase):
         # The same copy of compiler/ each run, so the build and pass caches hit; the pass cache unless cold.
         package = str(t.COMPILER_SCRATCH / 'compiler')
         self.assertEqual(build.argv[-1], package)
-        self.assertEqual(steps(Diff(('compiler/src/core/graph.kova',)), scratch=Path('/elsewhere'))[0]['compiler-build'].argv,
-                         build.argv)
+        self.assertEqual(steps(changed, scratch=Path('/elsewhere'))[0]['compiler-build'].argv, build.argv)
         self.assertEqual(tests.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
                                           str(t.ROOT / 'tools/selfhost/routing.py')])
         self.assertEqual(tests.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
-        self.assertIn('src/core', tests.argv[8:])
-        cold = steps(Diff(('compiler/src/core/graph.kova',)), cold=True)[0]['compiler-tests']
+        self.assertIn('src/mir', tests.argv[8:])
+        cold = steps(changed, cold=True)[0]['compiler-tests']
         self.assertEqual(cold.argv, [*tests.argv, '--no-cache'])
 
     def test_the_formatter_comparison_runs_for_what_the_formatter_reads(self):
