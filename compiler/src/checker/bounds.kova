@@ -1,0 +1,689 @@
+//! A call's type arguments against the bounds of its type parameters
+//! (Zig's `constraintsMet`). One predicate proves a bound for every caller
+//! that needs positive evidence; at a call, an unmet bound gets Zig's
+//! `unmet-constraint` error, and a bound whose rule or message isn't ported
+//! is refused by name.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The interfaces of `std` in the order Zig checks them (`StdIface`).
+const FORMAT_TAG: u8 = 3
+const THREAD_TAG: u8 = 4
+const STD_ORDER: [6]u8 = [0, 1, 2, 3, 4, 5]
+
+// Whether type argument `arg` meets the bounds of type parameter `param`
+// that aren't an interface of a module: Yes, No, or Unknown where the rule
+// isn't ported. An argument that is an interface, a slice or a capability
+// gets its own error, which isn't ported.
+fn (s: TypeStore).bounds_met(param: checked::Type, arg: checked::Type) Has {
+    if (
+        arg == checked::ERR
+        || s.iface_in(arg) != null
+        || s.slice_in(arg) != null
+        || s.capability_in(arg) != null
+    ) {
+        return Has.Unknown
+    }
+    if s.unconstrained_param(param) {
+        return Has.Yes
+    }
+    let bound: ?TypeRow = s.at(param)
+    if bound == null || !bound.param || bound.constraint_error || bound.constraints.len() != 0 {
+        return Has.Unknown
+    }
+    if !s.lanes_met(bound, arg) {
+        return Has.No
+    }
+    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, s.numeric_bounds(arg)) {
+        return Has.No
+    }
+    var out: Has = Has.Yes
+    for tag in STD_ORDER {
+        if (bound.std_ifaces & std_bit(tag)) != 0 {
+            out = out.and(s.std_bound_met(arg, tag))
+        }
+    }
+    if bound.is_error && !s.is_error(arg) {
+        return Has.No
+    }
+    return out
+}
+
+// Whether `arg` has the interface of `std` of `tag`: the numbers and
+// `String` by what they are, a type parameter by its constraints, any
+// other type by its line and its type arguments.
+fn (s: TypeStore).std_bound_met(arg: checked::Type, tag: u8) Has {
+    let numeric: u8 = s.numeric_bounds(arg)
+    if tag == FORMAT_TAG {
+        return Has.Yes
+    }
+    if tag == THREAD_TAG {
+        return has_of(s.task_thread_bound(arg) == null)
+    }
+    if (
+        (tag == EQ_TAG || tag == ORD_TAG)
+        && (arg.is_number() || numeric != 0 || arg == checked::STRING)
+    ) {
+        return Has.Yes
+    }
+    if (
+        (tag == EQ_TAG || tag == HASH_TAG)
+        && (scalar(arg) || arg == checked::STRING || (numeric & INTEGER_BOUND) != 0)
+    ) {
+        return Has.Yes
+    }
+    let actual: ?TypeRow = s.at(arg)
+    if actual != null && actual.param && (actual.std_ifaces & std_bit(tag)) != 0 {
+        return Has.Yes
+    }
+    if tag == CLONE_TAG && (arg.base() == checked::STRING || s.is_plain(arg)) {
+        return Has.Yes
+    }
+    return s.meets(arg, Target.Std{ tag: tag })
+}
+
+// At a call: whether type argument `arg` meets the bounds of `param`. An
+// unmet one is reported as Zig does, and the call is dropped (false);
+// one this port can't prove or report is refused.
+fn (w: mut BodyWorkspace)->call_bounds_met(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    param: checked::Type,
+    arg: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let met: Has = input.types.bounds_met(param, arg)
+    if met == Has.Yes {
+        return true
+    }
+    if met == Has.No {
+        if (
+            input.numeric_argument_error(src, arena, call, param, arg, mut diags)
+            || input.numeric_param_error(src, arena, call, param, arg, mut diags)
+        ) {
+            return false
+        }
+        if try w->unmet_bound(src, arena, input, call, param, arg, mut diags) {
+            return false
+        }
+    }
+    w.refused = "a generic argument without proved bounds or value transport"
+    return BodyError.OutsideSlice
+}
+
+// Zig's report of the first bound of `param` that `arg` doesn't meet, for
+// a call of a function of the file; false where its message isn't ported.
+fn (w: mut BodyWorkspace)->unmet_bound(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    param: checked::Type,
+    arg: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    match call.target {
+        CallRef.Named => {}
+        _ => return false
+    }
+    let bound: TypeRow = input.types.row(param.named_index() ?? 0)
+    // `std::simd`'s habits report a vector bound first, and a numeric
+    // bound's own message is `numeric_param_error`'s.
+    if !input.types.lanes_met(bound, arg) {
+        return false
+    }
+    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, input.types.numeric_bounds(arg)) {
+        return false
+    }
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let p: String = input.types.type_name(param)
+    let is: String = input.type_arg_is(p, arg)
+    for tag in STD_ORDER {
+        if (bound.std_ifaces & std_bit(tag)) == 0 {
+            continue
+        }
+        let has: Has = input.types.std_bound_met(arg, tag)
+        if has == Has.Yes {
+            continue
+        }
+        if has == Has.Unknown {
+            return false
+        }
+        let why: ?String = try w->lack_why(input, arg, tag)
+        let fix: ?String = try w->std_unmet_fix(input, arg, tag)
+        if why == null || fix == null {
+            return false
+        }
+        diags->add(
+            src,
+            arena.expr(call.node).start,
+            "unmet-constraint",
+            "`${name}` takes ${diag::an(p)} that ${std_meeting(tag)}, and ${is}, which doesn't${why}",
+            own fix,
+        )
+        return true
+    }
+    if bound.is_error && !input.types.is_error(arg) {
+        diags->add(
+            src,
+            arena.expr(call.node).start,
+            "unmet-constraint",
+            "`${name}` takes ${diag::an(p)} that implements `std::Error`, and ${is}, which doesn't",
+            "pass an error type, an enum or a struct that declares `implements std::Error`",
+        )
+        return true
+    }
+    return false
+}
+
+// What a call makes type parameter `p`, for a message (Zig's `typeArgIs`).
+fn (input: BodyInput).type_arg_is(p: String, arg: checked::Type) String {
+    let row: ?TypeRow = input.types.at(arg)
+    if row != null && row.param {
+        return "this call gives `${p}` the caller's type parameter `${input.type_text(arg)}`"
+    }
+    return "`${p}` is ${diag::an(input.type_text(arg))} in this call"
+}
+
+fn std_meeting(tag: u8) String {
+    if tag == EQ_TAG {
+        return "implements `std::Equality`"
+    } else if tag == ORD_TAG {
+        return "implements `std::Order`"
+    } else if tag == HASH_TAG {
+        return "implements `std::Hash`"
+    } else if tag == THREAD_TAG {
+        return "has `std::AnyThread`"
+    }
+    return "has `clone`"
+}
+
+// Why `t` lacks the interface of `tag`, said after "which doesn't" (Zig's
+// `lackText` and `threadWhy`): empty, or starting ": ". Null where the
+// reason isn't ported.
+fn (w: mut BodyWorkspace)->lack_why(input: BodyInput, t: checked::Type, tag: u8) ?String!BodyError {
+    if tag == THREAD_TAG {
+        let bound: ?ThreadBound = input.types.task_thread_bound(t)
+        if bound == null {
+            return null
+        }
+        return ": ${input.thread_why(bound)}"
+    }
+    if tag != EQ_TAG && tag != HASH_TAG && tag != CLONE_TAG {
+        return ""
+    }
+    let none: String
+    if tag == EQ_TAG {
+        none = "`==`"
+    } else if tag == CLONE_TAG {
+        none = "`clone`"
+    } else {
+        none = "hash"
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return ""
+    }
+    let row: TypeRow = input.types.row(i)
+    if row.array != null && row.generic != i {
+        return ": its items are `${input.type_text(row.args[0])}`s, which have no ${none}"
+    }
+    if !row.param && row.iface == null && row.generic != null {
+        let decl: TypeRow = input.types.row(row.decl(i))
+        if (decl.std_ifaces & std_bit(tag)) != 0 {
+            return try w->condition_why(input, row, decl, tag)
+        }
+    }
+    if tag != CLONE_TAG {
+        return ""
+    }
+    let u: ?checked::Type = try w->clone_lack(input.types, t)
+    if u == null {
+        return null
+    }
+    if u != t.base() {
+        return ": it holds ${diag::an(input.type_text(u))}, which has no `clone`"
+    }
+    let k: u32 = u.named_index() ?? 0
+    let r: TypeRow = input.types.row(k)
+    if r.param || r.iface != null {
+        return ""
+    }
+    if input.types.mutex_info(u) != null {
+        return ": a copy of a lock is never wanted"
+    }
+    if input.types.handle(k) || input.types.c_owner(k) {
+        return null
+    }
+    if r.drops {
+        return ": it implements `std::Cleanup` and writes no `clone`: a resource has no meaningful copy"
+    }
+    return ""
+}
+
+// Why instance `row` lacks the interface of `tag` its declaration names
+// under a condition (Zig's `conditionWhy`): "`List` has `clone` if `T:
+// std::Clone`, and its `T` is a `Socket`, which has no `clone`". Only a
+// condition that names an interface of `std` is ported.
+fn (w: mut BodyWorkspace)->condition_why(
+    input: BodyInput,
+    row: TypeRow,
+    decl: TypeRow,
+    tag: u8,
+) ?String!BodyError {
+    let on = Target.Std{ tag: tag }
+    var said: String = ""
+    var last: ?u32 = null
+    for c in decl.conditions {
+        if c.on != on {
+            continue
+        }
+        let bound_name: String
+        match c.bound {
+            Target.Std => bound_name = STD_TAG_NAMES[usize(c.bound.tag)].clone()
+            Target.Iface => return null
+        }
+        if last != c.parameter {
+            if last != null {
+                said->append(" && ")
+            }
+            said->append("${input.types.type_name(decl.args[usize(c.parameter)])}:")
+        } else {
+            said->append(" &")
+        }
+        said->append(" ${bound_name}")
+        last = c.parameter
+    }
+    for c in decl.conditions {
+        if c.on != on || usize(c.parameter) >= row.args.len() {
+            continue
+        }
+        let a: checked::Type = row.args[usize(c.parameter)]
+        var blocker: ?checked::Type = null
+        let bound_tag: u8
+        match c.bound {
+            Target.Std => bound_tag = c.bound.tag
+            Target.Iface => return null
+        }
+        if bound_tag == CLONE_TAG {
+            blocker = try w->clone_lack(input.types, a)
+        } else {
+            let has: Has = input.types.meets(a, c.bound)
+            if has == Has.Unknown {
+                return null
+            }
+            if has == Has.No {
+                // The type in `a` that lacks it isn't found here.
+                let ar: ?TypeRow = input.types.at(a)
+                if ar != null && ar.args.len() != 0 {
+                    return null
+                }
+                blocker = a
+            }
+        }
+        if blocker == null {
+            continue
+        }
+        let lacks: String
+        if bound_tag == EQ_TAG {
+            lacks = "has no `==`"
+        } else if bound_tag == HASH_TAG {
+            lacks = "has no hash"
+        } else if bound_tag == CLONE_TAG {
+            lacks = "has no `clone`"
+        } else if bound_tag == ORD_TAG {
+            lacks = "has no order"
+        } else {
+            lacks = "lacks it"
+        }
+        let has: String
+        if tag == EQ_TAG {
+            has = "has `==`"
+        } else if tag == HASH_TAG {
+            has = "has a hash"
+        } else if tag == CLONE_TAG {
+            has = "has `clone`"
+        } else if tag == ORD_TAG {
+            has = "has `<`"
+        } else {
+            has = "has it"
+        }
+        let p: String = input.types.type_name(decl.args[usize(c.parameter)])
+        let ar: ?TypeRow = input.types.at(a)
+        let is: String
+        if ar != null && ar.param {
+            is = "the type parameter `${input.type_text(a)}`"
+        } else {
+            is = "${diag::an(input.type_text(a))}"
+        }
+        let holds: String
+        if blocker != a {
+            holds = ": it holds ${diag::an(input.type_text(blocker))}"
+        } else {
+            holds = ""
+        }
+        return ": `${decl.name}` ${has} if `${said}`, and its `${p}` is ${is}, which ${lacks}${holds}"
+    }
+    return null
+}
+
+// The first type a clone of `t` can't copy (Zig's `CloneWalk`): `t`
+// itself, one of its fields' types or a type argument a written hook's
+// condition names; null when it has `clone`.
+fn (w: mut BodyWorkspace)->clone_lack(types: TypeStore, t: checked::Type) ?checked::Type!BodyError {
+    var seen = Set<u32>.new()
+    return try w->clone_lack_in(types, t, mut seen)
+}
+
+fn (w: mut BodyWorkspace)->clone_lack_in(
+    types: TypeStore,
+    t: checked::Type,
+    seen: mut Set<u32>,
+) ?checked::Type!BodyError {
+    if t == checked::ERR {
+        return null
+    }
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?checked::Type = try w->clone_lack_in(types, b.union_value(), mut seen)
+        if value != null {
+            return value
+        }
+        return try w->clone_lack_in(types, b.union_error(), mut seen)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if row.param {
+        if (
+            row.constraint_error
+            || (row.std_ifaces & std_bit(CLONE_TAG)) != 0
+            || row.numeric != 0
+            || row.lanes != null
+        ) {
+            return null
+        }
+        return b
+    }
+    if row.iface != null || types.is_slice(b) {
+        return b
+    }
+    if row.pointer || row.func != null || seen.contains(i) {
+        return null
+    }
+    seen->add(i)
+    if row.drops {
+        let decl: TypeRow = types.row(row.decl(i))
+        if (decl.std_ifaces & std_bit(CLONE_TAG)) == 0 {
+            return b
+        }
+        let on = Target.Std{ tag: CLONE_TAG }
+        for c in decl.conditions {
+            if c.on != on || usize(c.parameter) >= row.args.len() {
+                continue
+            }
+            if c.bound != on {
+                w.refused = "an unmet clone bound under another condition of a cleanup hook"
+                return BodyError.OutsideSlice
+            }
+            let found: ?checked::Type = try w->clone_lack_in(
+                types,
+                row.args[usize(c.parameter)],
+                mut seen,
+            )
+            if found != null {
+                return found
+            }
+        }
+        return null
+    }
+    if types.handle(i) || types.c_owner(i) {
+        return b
+    }
+    for k in 0..<row.lists() {
+        for f in row.list(k) {
+            let found: ?checked::Type = try w->clone_lack_in(types, f.type, mut seen)
+            if found != null {
+                return found
+            }
+        }
+    }
+    return null
+}
+
+// The fix for `t`, which lacks the interface of `tag` (Zig's
+// `stdUnmetFix`); null where it isn't ported.
+fn (w: mut BodyWorkspace)->std_unmet_fix(
+    input: BodyInput,
+    t: checked::Type,
+    tag: u8,
+) ?String!BodyError {
+    if tag == THREAD_TAG {
+        let bound: ?ThreadBound = input.types.task_thread_bound(t)
+        if bound == null {
+            return null
+        }
+        return input.thread_fix(bound)
+    }
+    if tag == CLONE_TAG {
+        let u: ?checked::Type = try w->clone_lack(input.types, t)
+        if u == null {
+            return null
+        }
+        let r: ?TypeRow = input.types.at(u)
+        if r != null && r.param {
+            // Zig's `cloneBoundFix` edit on the caller's header.
+            return null
+        }
+        return "pass a value that has `clone`, or borrow or move the original where it is needed instead of copying it"
+    }
+    let row: ?TypeRow = input.types.at(t)
+    if row != null && row.param {
+        if t.depth() != 0 || (tag == HASH_TAG && row.numeric != 0) {
+            return null
+        }
+        let name: String = input.type_text(t)
+        return "constrain `${name}` by it, as in `${name}: ${STD_TAG_NAMES[usize(tag)]}` where `${name}` is declared"
+    }
+    if tag == ORD_TAG {
+        if t.is_lanes() {
+            return null
+        }
+        let i: ?u32 = t.named_index()
+        if i == null {
+            return "`std::Order` is implemented by the numbers, `String`, and each struct or enum that names it and writes `<`: pass one of those"
+        }
+        return try w->order_fix(input, i)
+    }
+    if tag == EQ_TAG {
+        let i: ?u32 = t.named_index()
+        if i == null || t.depth() != 0 {
+            return null
+        }
+        return try w->equality_fix(input, i)
+    }
+    return null
+}
+
+// Zig's `orderFix` for a struct or an enum of this file.
+fn (w: mut BodyWorkspace)->order_fix(input: BodyInput, i: u32) ?String!BodyError {
+    let row: TypeRow = input.types.row(i)
+    let d: u32 = row.decl(i)
+    let decl: TypeRow = input.types.row(d)
+    if (
+        decl.src.in_std()
+        || decl.iface != null
+        || decl.pointer
+        || decl.func != null
+        || decl.array != null
+        || decl.c_record != null
+    ) {
+        if row.generic != null || decl.src != input.source_ref {
+            return null
+        }
+        return "`${row.name}` has no order: compare the values its functions or fields give, or wrap it in a type with `std::Order`"
+    }
+    if decl.src != input.source_ref || row.generic != null || !input.imports("std") {
+        return null
+    }
+    let line: String = try w->implements_line(input, d, "std::Order")
+    return "give `${decl.name}` an order: `${line}`, and `fn (a: ${decl.name}) < (b: ${decl.name}) bool { … }`, true when `a` comes before `b`"
+}
+
+// Zig's `equalityFix` for a struct or an enum of this file.
+fn (w: mut BodyWorkspace)->equality_fix(input: BodyInput, i: u32) ?String!BodyError {
+    let row: TypeRow = input.types.row(i)
+    let d: u32 = row.decl(i)
+    let decl: TypeRow = input.types.row(d)
+    if row.generic != null || decl.src != input.source_ref || row.c_record != null {
+        return null
+    }
+    if row.func != null {
+        return "`${row.name}` is a function type, which has no `==`: to tell functions apart, hold an enum with a variant for each, and `match` on it"
+    }
+    if row.iface != null {
+        return "`${row.name}` is an interface, whose value has only its functions: compare what one of them gives"
+    }
+    if row.pointer || row.array != null {
+        return null
+    }
+    var fields: bool = true
+    let variants: ?List<Variant> = decl.variants
+    if variants != null {
+        fields = false
+        for v in variants {
+            if v.fields.len() != 0 {
+                fields = true
+            }
+        }
+    }
+    let how: String
+    if variants == null {
+        how = "the fields"
+    } else if fields {
+        how = "the variants and their fields"
+    } else {
+        how = "the variants"
+    }
+    let line: String = try w->implements_line(input, d, "std::Equality")
+    return "add `std::Equality` to `${decl.name}`'s line: `${line}`; the compiler then writes its `==`, which compares ${how}"
+}
+
+// Zig's `numeric.unmet` for a type argument that is the caller's own type
+// parameter, whose numeric constraints admit a number `param`'s don't.
+fn (input: BodyInput).numeric_param_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: PendingCall,
+    param: checked::Type,
+    arg: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let wanted: u8 = input.types.numeric_bounds(param)
+    let theirs: u8 = input.types.numeric_bounds(arg)
+    let row: ?TypeRow = input.types.at(arg)
+    if wanted == 0 || arg.is_number() || numeric_meets(wanted, arg, theirs) {
+        return false
+    }
+    match call.target {
+        CallRef.Named => {}
+        _ => return false
+    }
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let p: String = input.types.type_name(param)
+    let a: String = input.type_text(arg)
+    let now: String = numeric_spelling(wanted)
+    let both: u8 = numeric_reduced(wanted | theirs)
+    var any: bool = false
+    for k in 0..<(checked::INTEGERS.len() + checked::FLOATS.len()) {
+        any = any || numeric_admits(both, builtin_number(k))
+    }
+    let fix: String
+    if row == null || !row.param || arg.depth() != 0 {
+        var example: checked::Type = checked::TYPE_U64
+        for t in [checked::TYPE_F64, checked::TYPE_I64, checked::TYPE_U64] {
+            if numeric_admits(wanted, t) {
+                example = t
+                break
+            }
+        }
+        fix = "pass ${numeric_choices(wanted)}, as `${number_name(example)}`: only the built-in numbers meet `${now}`"
+    } else if !any {
+        fix = "no type meets both `${numeric_spelling(theirs)}` and `${now}`: call `${name}` where the type is known, in the caller of this function"
+    } else if (both & theirs) != theirs {
+        fix = "constrain `${a}` by `${numeric_spelling(both)}` in place of `${numeric_spelling(theirs)}`, where the caller declares it"
+    } else {
+        fix = "constrain `${a}` by `${now}` too, as in `${a}: ${numeric_spelling(both)}` where the caller declares it"
+    }
+    diags->add(
+        src,
+        arena.expr(call.node).start,
+        "unmet-constraint",
+        "`${name}` takes ${diag::an(p)} under `${now}`, ${numeric_choices(wanted)}, and ${input.type_arg_is(p, arg)}",
+        own fix,
+    )
+    return true
+}
+
+// Numeric constraints less what another of them extends (Zig's
+// `numeric.reduced`): `std::Number` beside any other, `std::Signed` beside
+// `std::Float`.
+fn numeric_reduced(s: u8) u8 {
+    var r: u8 = s
+    if (s & (s - 1)) != 0 {
+        r &= ~u8(1)
+    }
+    if (s & FLOAT_BOUND) != 0 {
+        r &= ~SIGNED_BOUND
+    }
+    return r
+}
+
+// A type parameter of `std::simd` under a vector constraint and nothing
+// else, whose type argument the call gives as a scalar one is given.
+fn (types: TypeStore).lanes_parameter(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        row != null
+        && row.param
+        && row.lanes != null
+        && row.constraints.len() == 0
+        && row.numeric == 0
+        && row.std_ifaces == 0
+        && !row.constraint_error
+        && !row.is_error
+    )
+}
+
+// Whether `arg` meets the vector constraint of `bound`, if it has one
+// (Zig's `Lanes.meets` and `Lanes.implied`): every vector, the float ones,
+// the float and signed ones, or the integer ones.
+fn (types: TypeStore).lanes_met(bound: TypeRow, arg: checked::Type) bool {
+    let l: ?u8 = bound.lanes
+    if l == null {
+        return true
+    }
+    let have: ?TypeRow = types.at(arg)
+    if have != null && have.param && have.lanes != null {
+        let h: u8 = have.lanes
+        return l == h || l == 0 || (l == 2 && h == 1)
+    }
+    if !arg.is_vector() {
+        return false
+    }
+    let lane: checked::Type = arg.lane()
+    if l == 1 {
+        return lane.is_float()
+    } else if l == 2 {
+        return lane.is_float() || lane.is_signed()
+    } else if l == 3 {
+        return lane.is_int()
+    }
+    return true
+}
