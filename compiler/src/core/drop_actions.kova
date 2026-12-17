@@ -152,19 +152,33 @@ fn (w: mut BodyLowering)->run_actions(
             checked::ActionKind.DropRemainder => {
                 try w->drop_run_remainder(m, body, plan, action, point.at)
             }
-            checked::ActionKind.ReleaseStorage => {
-                let target: checked::Target = action.target
-                let box: ?ValueId = point.taken_box
-                if point.role != checked::PointRole.Take || box == null {
-                    return Form.Cleanup.unsupported()
-                }
-                match target {
-                    checked::Target.Part => w.graph->free(mut w.payloads, box)
-                    _ => return Form.Cleanup.unsupported()
-                }
-            }
+            checked::ActionKind.ReleaseStorage => try w->release_storage(point, action)
             _ => return Form.Cleanup.unsupported()
         }
+    }
+}
+
+fn (w: mut BodyLowering)->release_storage(point: DropPoint, action: checked::Action) !LowerFault {
+    let target: checked::Target = action.target
+    match target {
+        checked::Target.Storage => {
+            let backing: ?RunBacking = w.ownership.run_backing.get(target.place.index)
+            if backing == null || action.guard != checked::Guard.Always {
+                return Form.Cleanup.unsupported()
+            }
+            let allocation: ?ValueId = backing.allocation
+            if allocation != null {
+                w.graph->free(mut w.payloads, allocation)
+            }
+        }
+        checked::Target.Part => {
+            let box: ?ValueId = point.taken_box
+            if point.role != checked::PointRole.Take || box == null {
+                return Form.Cleanup.unsupported()
+            }
+            w.graph->free(mut w.payloads, box)
+        }
+        _ => return Form.Cleanup.unsupported()
     }
 }
 
@@ -176,32 +190,40 @@ fn (w: mut BodyLowering)->drop_run_remainder(
     action: checked::Action,
     at: ?checked::Loc,
 ) !LowerFault {
+    if !w.image_planned {
+        return Form.Cleanup.unsupported()
+    }
     let target: checked::Target = action.target
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let ty: ?checked::ValueType = remainder_type(rows, body.facts, action)
+    if ty == null || ty.mode != checked::Mode.ItemRun {
+        return Form.Cleanup.unsupported()
+    }
+    if !try w.owning_drop_type(m, ty) {
+        return
+    }
+    let home: PendingHome
     match target {
         checked::Target.Binding => {
-            let i: u32 = target.binding.index
-            if i >= body.bindings {
+            if target.binding.index >= body.bindings {
                 return LowerFault.BadFacts
             }
-            let cell: Cell = w.cells[usize(i)]
-            let ty: checked::ValueType = cell.stored
-            if ty.mode != checked::Mode.ItemRun || !w.image_planned {
-                return Form.Cleanup.unsupported()
-            }
-            if !try w.owning_drop_type(m, ty) {
-                return
-            }
+            let cell: Cell = w.cells[usize(target.binding.index)]
             let address: ?ValueId = cell.address
             if address == null {
                 return LowerFault.BadFacts
             }
-            let done: ?BlockId = try w->guard_drop(action.guard, cell.flag)
-            try w->drop_home(m, plan, ty, address, at)
-            if done != null {
-                w.graph->close(done)
-            }
+            home = PendingHome{ address: address, done: try w->guard_drop(action.guard, cell.flag) }
         }
-        _ => return Form.Cleanup.unsupported()
+        checked::Target.Temporary => {
+            let row: ?PendingDrop = w.ownership.pending.get(target.site.index)
+            home = try w->pending_home(row, action.guard, null)
+        }
+        _ => return LowerFault.BadFacts
+    }
+    try w->drop_home(m, plan, ty, home.address, at)
+    if home.done != null {
+        w.graph->close(home.done)
     }
 }
 
@@ -512,39 +534,20 @@ fn (w: mut BodyLowering)->drop_pending(
     if !try w.owning_drop_type(m, ty) {
         return
     }
+    var original: ?ValueId = null
     let row: ?PendingDrop = w.ownership.pending.get(site.index)
-    if row == null {
-        return LowerFault.BadFacts
-    }
-    var address: ?ValueId = row.address
-    let done: ?BlockId
-    if guard == checked::Guard.Live {
-        let flag: ?ValueId = row.flag
-        if flag == null {
-            return LowerFault.BadFacts
-        }
-        let held: ValueId = w->read(Lane.Ptr, flag)
-        address = held
-        let nil: ValueId = w.graph->null_address()
-        done = w.graph->when(w.graph->compare(Comparison.Ne, held, nil))
-    } else {
-        done = null
-    }
-    // Choose the address for this checked drop, not a second cleanup. Only
-    // a whole raw take at its statement end can still use the pointee. Other
-    // points use the snapshot, read through the live flag when guarded.
-    if row.pointee != null && point.role == checked::PointRole.ExpressionEnd {
+    // A whole raw take at its statement end can still use the pointee.
+    if row != null && row.pointee != null && point.role == checked::PointRole.ExpressionEnd {
         let at: ?checked::Occurrence = rows.occurrence(body.facts, site)
         if at == null {
             return LowerFault.BadFacts
         }
         if at.parent == point.site {
-            address = row.pointee
+            original = row.pointee
         }
     }
-    if address == null {
-        return Form.Cleanup.unsupported()
-    }
+    let home: PendingHome = try w->pending_home(row, guard, original)
+    let address: ValueId = home.address
     let root: ?checked::PlaceId = rows.temporary_home(body.facts, site)
     if root == null {
         try w->drop_home(m, plan, ty, address, point.at)
@@ -560,9 +563,45 @@ fn (w: mut BodyLowering)->drop_pending(
             point.at,
         )
     }
-    if done != null {
-        w.graph->close(done)
+    if home.done != null {
+        w.graph->close(home.done)
     }
+}
+
+struct PendingHome {
+    address: ValueId,
+    done: ?BlockId,
+}
+
+/// A guarded temporary's flag holds the address that dominates its cleanup.
+fn (w: mut BodyLowering)->pending_home(
+    row: ?PendingDrop,
+    guard: checked::Guard,
+    original: ?ValueId,
+) PendingHome!LowerFault {
+    if row == null {
+        return LowerFault.BadFacts
+    }
+    if guard == checked::Guard.Live {
+        let flag: ?ValueId = row.flag
+        if flag == null {
+            return LowerFault.BadFacts
+        }
+        let held: ValueId = w->read(Lane.Ptr, flag)
+        let nil: ValueId = w.graph->null_address()
+        let done: BlockId = w.graph->when(w.graph->compare(Comparison.Ne, held, nil))
+        return PendingHome{ address: original ?? held, done: done }
+    }
+    let address: ?ValueId
+    if original != null {
+        address = original
+    } else {
+        address = row.address
+    }
+    if address == null {
+        return Form.Cleanup.unsupported()
+    }
+    return PendingHome{ address: address, done: null }
 }
 
 fn (w: mut BodyLowering)->call_drop(

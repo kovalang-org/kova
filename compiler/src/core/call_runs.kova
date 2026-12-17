@@ -1,0 +1,184 @@
+//! A synchronous owning-run call takes the items, never their allocation.
+
+import kova_selfhost::checked
+
+struct RunBacking {
+    /// Absent for a snapshot permitted to borrow its source through the call.
+    allocation: ?ValueId,
+}
+
+fn (w: mut BodyLowering)->record_run_backing(
+    place: checked::PlaceId,
+    allocation: ?ValueId,
+) !LowerFault {
+    if w.ownership.run_backing.get(place.index) != null {
+        return LowerFault.BadFacts
+    }
+    w.ownership.run_backing->put(place.index, RunBacking{ allocation: allocation })
+}
+
+fn (w: mut BodyLowering)->acquire_list_backing(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for row in rows.boundaries_at(body.facts, site) {
+        let items: ?checked::ItemAdaptation = row.items
+        if items == null {
+            continue
+        }
+        match items {
+            checked::ItemAdaptation.List => {
+                let owner: ?checked::OccId = list_backing_owner(rows, body.facts, site, items.items)
+                if owner == null || items.items.record != null {
+                    return LowerFault.BadFacts
+                }
+                let value: checked::ValueRow = try value_of(m.bodies, body, owner)
+                let home: ?PendingDrop = w.ownership.pending.get(owner.index)
+                let decl: ?checked::TypeDecl = declaration(m, value.source)
+                let run: ?RunLayout = w.types->lower_run(m, value.source, value.mode)
+                if home == null || home.address == null {
+                    return LowerFault.BadFacts
+                }
+                if decl == null || decl.fields.count != 4 || run == null || run.stride == null {
+                    return Form.Layout.unsupported()
+                }
+                let gap_index: ?u32 = field_named(m, decl, "gap")
+                if gap_index == null {
+                    return Form.Layout.unsupported()
+                }
+                let gap: ?Member = w.types->field(m, value.source, gap_index)
+                if gap == null || gap.type != checked::USIZE || gap.boxed {
+                    return Form.Layout.unsupported()
+                }
+                // The descriptor can begin in the middle of the allocation.
+                let start: ValueId = w->run_items(run, home.address)
+                let skipped: ValueId = w->read(WORD, w->item_address(home.address, gap.offset))
+                let zero: ValueId = w.graph->constant(WORD, 0)
+                let back: ValueId = w->arithmetic(WORD, Arithmetic.Sub, [zero, skipped])
+                let allocation: ValueId = w->offset_item(start, back, run.stride)
+                try w->record_run_backing(items.items.backing, allocation)
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->snapshot_run(
+    m: checked::Module,
+    body: Lowered,
+    call: CallTurn,
+    row: checked::Boundary,
+    input: checked::ValueRow,
+    mode: checked::Mode,
+    value: Repr,
+    place: checked::PlaceId,
+) ValueId!LowerFault {
+    let storage: ?checked::Storage = m.bodies.fact_rows().storage_at(body.facts, place)
+    if (
+        storage == null
+        || storage.begin.site != row.input
+        || storage.begin.role != checked::PointRole.Acquisition
+    ) {
+        return LowerFault.BadFacts
+    }
+    let how: checked::Acquisition = storage.acquisition
+    match how {
+        checked::Acquisition.SnapshotBacking => {
+            if how.site != row.input {
+                return LowerFault.BadFacts
+            }
+        }
+        _ => return LowerFault.BadFacts
+    }
+    let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+    let home: ?ValueId = value.address()
+    if (
+        row.adjustment != checked::Adjustment.Take
+        || mode != checked::Mode.ItemRun
+        || run == null
+        || run.inline_count != null
+        || home == null
+    ) {
+        return Form.CallOperand.unsupported()
+    }
+    let callee: ?u32 = call.direct
+    if callee == null {
+        return Form.CallOperand.unsupported()
+    }
+    let func: checked::Function!PlanFault = w.types.plan.function_row(m, callee)
+    if func.error != null {
+        return Form.CallOperand.unsupported()
+    }
+    let layout: ?Layout = w.types->layout(m, input.source, mode)
+    if layout == null || try w.owning_drop_type(m, run.item) {
+        return Form.Layout.unsupported()
+    }
+    let count: ValueId = w->run_count(run, home)
+    let from: ValueId = w->run_items(run, home)
+    let to: ValueId
+    if (
+        borrows_text_bytes(m.bodies, body, call, row)
+        || borrows_run(m, func, row.ordinal, run.item.source)
+    ) {
+        to = from
+        try w->record_run_backing(place, null)
+    } else {
+        let item: Extent = try w->pointer_extent(m, run.item)
+        let nil: ValueId = w.graph->null_address()
+        to = try w->resize_items(nil, count, item, nil)
+        let bytes: ValueId = w->pointer_bytes(count, item.size)
+        w->move_bytes(to, from, bytes)
+        try w->record_run_backing(place, to)
+    }
+    let extent: Extent = layout.extent()
+    let descriptor: ValueId = w.graph->storage(extent.size, extent.alignment)
+    w->write(w->item_address(descriptor, run.items_offset), to)
+    w->write(w->item_address(descriptor, run.count_offset), count)
+    return descriptor
+}
+
+/// With no later operand and no user callback between reads, these std
+/// callees can consume a snapshot in place. The checker excludes overlaps.
+fn borrows_run(m: checked::Module, f: checked::Function, ordinal: u32, item: checked::Type) bool {
+    if !f.in_std || ordinal + 1 != f.params {
+        return false
+    }
+    let file: []u8 = m.text(f.file)
+    let name: []u8 = m.text(f.name)
+    if file == "std/list.kova".bytes() {
+        return name == "append".bytes() || name == "from".bytes()
+    }
+    return (
+        (item.is_number() || item == checked::BOOL)
+        && (
+            (file == "std/heap.kova".bytes() && name == "append".bytes())
+            || (file == "std/set.kova".bytes() && name == "from".bytes())
+        )
+    )
+}
+
+/// Literal bytes are static. The checked home of a freshly evaluated String
+/// keeps its bytes alive through a synchronous call, including later operands.
+fn borrows_text_bytes(
+    b: checked::Bodies,
+    body: Lowered,
+    call: CallTurn,
+    row: checked::Boundary,
+) bool {
+    let expr: checked::Expr = b.expr(b.item_run(call.args)[usize(row.ordinal)])
+    let kind: checked::ExprKind = expr.kind
+    match kind {
+        checked::ExprKind.StrBytes => {
+            match b.expr(kind.operand).kind {
+                checked::ExprKind.String => return true
+                _ => {
+                    let text = checked::OccId{ index: row.input.index + 1 }
+                    return b.fact_rows().temporary_home(body.facts, text) != null
+                }
+            }
+        }
+        _ => return false
+    }
+}
