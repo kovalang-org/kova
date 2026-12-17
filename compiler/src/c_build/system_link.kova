@@ -1,0 +1,127 @@
+//! System C-driver link for a native Linux x86-64 program. The caller owns
+//! the private output paths and has selected the runtime and C inputs.
+
+import std
+import std::fs
+import kova_selfhost::c_table
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+pub struct SystemProgram {
+    pub output: String,
+    pub kova_object: String,
+    pub runtime: String,
+    /// Package sources, then any generated side objects, in build order.
+    pub package_objects: List<String>,
+    /// Joined objects in std module-slot order.
+    pub std_objects: List<StdObject>,
+    pub libraries: List<String>,
+}
+
+pub enum SystemLinkError implements std::Error {
+    Unsupported,
+    Object {
+        why: link::ObjectError,
+    },
+    File {
+        why: std::IoError,
+    },
+    Tool {
+        why: host::RunError,
+    },
+}
+
+/// Write the laid Kova image as a PIC object and give it to the system driver.
+/// A driver's nonzero exit is a result, not a failure to launch it.
+pub fn (program: SystemProgram).system_link(
+    machine: target::Target,
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
+    let here: c_table::Target = host_target()
+    if (
+        machine != target::LINUX_X86_64
+        || here.os != c_table::Os.Linux
+        || here.arch != c_table::Arch.X8664
+        || flags.library
+        || flags.machine.len() != 0
+    ) {
+        return SystemLinkError.Unsupported
+    }
+    match flags.sanitizer {
+        core::Sanitizer.None => {}
+        _ => return SystemLinkError.Unsupported
+    }
+    let object: List<u8>!link::ObjectError = link::write_elf_object(fragments, machine.arch, names)
+    if object.error != null {
+        return SystemLinkError.Object{ why: object.error }
+    }
+    let wrote: !std::IoError = write_link_input(program.kova_object, object, io)
+    if wrote.error != null {
+        return SystemLinkError.File{ why: wrote.error }
+    }
+    let argv: List<String> = program.system_words(flags, fragments)
+    let run: host::RunResult!host::RunError = host::run_tool(
+        argv,
+        host::RunOptions{ env: env, .. },
+        io,
+    )
+    if run.error != null {
+        return SystemLinkError.Tool{ why: run.error }
+    }
+    return run
+}
+
+fn (program: SystemProgram).system_words(
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+) List<String> {
+    var argv: List<String> = flags.link_words()
+    let rows: image::Image = fragments.rows
+    for frag in rows.fragments() {
+        for symbol in rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Exported => {
+                    let name: image::Name = symbol.linkage.definition.name
+                    if fragments.bytes(name.scope) == "C".bytes() {
+                        let label = String.over(fragments.bytes(name.spelling))
+                        argv->push("-Wl,--undefined=${label}")
+                        argv->push("-Wl,--export-dynamic-symbol=${label}")
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    argv->append([
+        "-Wl,--gc-sections",
+        "-Wl,-z,nostart-stop-gc",
+        "-Wl,-z,text",
+        "-Wl,-z,relro",
+        "-pie",
+        "-o",
+        program.output.clone(),
+        program.kova_object.clone(),
+        program.runtime.clone(),
+    ])
+    target::append_c_flags(mut argv, program.package_objects)
+    for object in program.std_objects {
+        argv->push(object.path.clone())
+    }
+    for library in program.libraries {
+        argv->push("-l${library}")
+    }
+    argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    return argv
+}
+
+fn write_link_input(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
+    try file->write(bytes, io)
+}

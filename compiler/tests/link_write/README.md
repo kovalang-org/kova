@@ -20,4 +20,14 @@ compiler/tests/link_write/kova-out/release/link_write receipt --bin zig-out/bin 
 rm -r -- "$work"
 ```
 
+## Cold system C link
+
+On Linux x86-64, the receipt also runs `--cold CAPTURES STD` with captures from `generate_c_link.py` and the source tree at `lib/std`. The generator builds each input with a fresh cache and a GCC observer. The port reads the package manifest, takes the laid image and aliases from KSX, and uses the install's runtime object as an input. It does not use the recorded C objects, driver argv or outcome to make the program.
+
+- `c-narrow` compares export roots and the retained C code.
+- `c-link-dev` and `c-link-release` add a second C source and a `std::math` call to `c_link`. They cover package source order, two std slots supplied in reverse order, the multi-member math join, and `-lz` before the driver trailing flags.
+- `c-link-absent` compares the driver's nonzero exit and both streams, with no product.
+
+The observer captures actual argv and environment on both sides, including the bare driver name at joins and at the system link. Private paths become source, module, object or output labels; argv order, the driver name and the installed runtime path are compared as written. Environment rows are sorted by entry because the tool receives a map. The receipt checks that every source has compiled before any join launches, then compares join and link launch order. It compares the source and joined objects, `kova-code.o`, and each written executable byte for byte, and rejects reordered argv and altered environment, outcome and byte rows. Header-check compilations belong to C declaration checking and are not link inputs. The port runs from an input-only KSX and an installed runtime before opening the expected rows. Other targets report the four cold-link cases as skipped before opening their captures.
+
 `seam_corpus.py` captures every row that reaches the written link or the system link; `--host macos` captures Mach-O links and objects (the `c-*` rows). The fast receipt records on this host only, so it compares ELF objects; a Mach-O object is compared from a macOS capture. The receipt reads a capture from any host on Linux, and a Linux install carries every target's runtime archives and indexes. The runtime objects are compared with the install at `--bin`, though, and an arm64 Linux install builds its own arm64 Linux runtime with outlined atomics where an x86-64 install inlines them: for an arm64 Linux capture, give `--bin` that install's `kova-runtime/aarch64-linux-musl` (a macOS capture matches an x86-64 Linux install's macOS runtime).

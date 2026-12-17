@@ -61,9 +61,15 @@ struct Counts {
     unmatched: usize = 0,
 }
 
-/// A `KSX` fixture's object: its target, then its fragments as one image-wire
-/// run and the C namespace's renames.
-fn system_object(f: seam::Fixture) List<u8>!seam::WireError {
+/// The input of either system object writer, independent of the expected
+/// objects, argv and driver outcome in the last three sections.
+struct SystemInput {
+    machine: target::Target,
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+}
+
+fn read_system(f: seam::Fixture) SystemInput!seam::WireError {
     let request: []u8 = try f.row(0, checker::row_kind("driver.system_fixture.Request"), 0)
     if request.len() != 5 {
         return seam::WireError.BadFixture
@@ -78,7 +84,12 @@ fn system_object(f: seam::Fixture) List<u8>!seam::WireError {
     if request[1] > 1 {
         return seam::WireError.BadFixture
     }
-    let macos: bool = request[1] == 1
+    let os: target::Os
+    if request[1] == 1 {
+        os = target::Os.Macos
+    } else {
+        os = target::Os.Linux
+    }
     if try f.rows(1) != 1 {
         return seam::WireError.BadFixture
     }
@@ -100,11 +111,20 @@ fn system_object(f: seam::Fixture) List<u8>!seam::WireError {
     if fragments.error != null {
         return seam::WireError.BadFixture
     }
+    return SystemInput{
+        machine: target::Target{ arch: arch, os: os },
+        fragments: own fragments,
+        names: own names,
+    }
+}
+
+fn system_object(f: seam::Fixture) List<u8>!seam::WireError {
+    let input: SystemInput = try read_system(f)
     let written: List<u8>!link::ObjectError
-    if !macos {
-        written = link::write_elf_object(fragments, arch, names)
-    } else if arch == target::Arch.Arm64 {
-        written = link::write_macho_object(fragments, names)
+    if input.machine.os == target::Os.Linux {
+        written = link::write_elf_object(input.fragments, input.machine.arch, input.names)
+    } else if input.machine.arch == target::Arch.Arm64 {
+        written = link::write_macho_object(input.fragments, input.names)
     } else {
         // macOS's system link is arm64's alone.
         written = link::ObjectError.Unsupported
@@ -361,18 +381,26 @@ fn indexes_made(bin: String, io: std::Io) Counts!std::IoError {
     return c
 }
 
-/// `link_write receipt FILE...`: one line per recorded object, then the
+/// One line per recorded object, then the
 /// counts of expected, matched, skipped and unmatched files; fails if one is
 /// unmatched.
 fn receipt(args: []String, io: std::Io) !std::IoError {
     if args.len() < 5 || args[1] != "receipt" || args[2] != "--bin" {
-        panic("usage: link_write receipt --bin BIN FILE...")
+        panic("usage: link_write receipt --bin BIN [--cold CAPTURES STD] FILE...")
     }
     let bin: String = args[3]
+    var first: usize = 4
+    if args[first] == "--cold" {
+        if args.len() < 8 {
+            panic("missing cold-link inputs or recorded objects")
+        }
+        try cold_links(args[5], args[6], bin, io)
+        first = 7
+    }
     var objects = Counts{ .. }
     var images = Counts{ .. }
     var indexes = Counts{ .. }
-    for k in 4..<args.len() {
+    for k in first..<args.len() {
         let path: String = args[k]
         if ends_with(path, ".ksl") {
             images.expected += 1

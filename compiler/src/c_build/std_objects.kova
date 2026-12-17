@@ -1,0 +1,195 @@
+//! Cold std C from a supplied source tree. Compile the one ordered batch
+//! before joining any module, so a source failure always precedes a join.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::package
+import kova_selfhost::target
+
+pub struct StdObject {
+    pub module: String,
+    pub path: String,
+}
+
+pub enum StdBuild {
+    Made {
+        objects: List<StdObject>,
+    },
+    Rejected {
+        at: String,
+        text: String,
+    },
+}
+
+/// The std modules of an image's direct C imports. A build with checked
+/// bodies or installed packs supplies their full C reach set to `std_c`.
+pub fn std_c_imports(fragments: image::Packet<image::Image>) List<String> {
+    var modules = List<String>.new()
+    let rows: image::Image = fragments.rows
+    for frag in rows.fragments() {
+        for symbol in rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let scope = String.over(fragments.bytes(symbol.linkage.name.scope))
+                    if scope.starts_with(image::STD_C_PREFIX) {
+                        let module: String = scope[image::STD_C_PREFIX.len()..]
+                        if !modules.contains(module) {
+                            modules->push(module.clone())
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return modules
+}
+
+/// `called` is a reach set, not a requested order. Std slots follow the
+/// sorted paths of their `c.h` files; the manifest orders each slot's sources.
+pub fn (batch: mut Objects)->std_c(
+    root: String,
+    called: []String,
+    flags: Flags,
+    io: std::Io,
+) StdBuild!CompileError {
+    var products = List<StdObject>.new()
+    if called.len() == 0 {
+        return StdBuild.Made{ objects: own products }
+    }
+    let manifest: String!std::IoError = std_c_manifest(root, io)
+    if manifest.error != null {
+        return CompileError.File{ why: manifest.error }
+    }
+    let modules: List<String> = std_slot_order(called)
+    var by_module = List<List<String>>.new()
+    for _ in modules {
+        by_module->push(List<String>.new())
+    }
+    for source in package::c_sources(manifest) {
+        let found: ?String!std::IoError = std_c_owner(root, source, io)
+        if found.error != null {
+            return CompileError.File{ why: found.error }
+        }
+        let owner: ?String = own found
+        if owner != null {
+            let slot: ?usize = modules.index_of(owner)
+            if slot != null {
+                by_module[slot]->push(source.clone())
+            }
+        }
+    }
+    var jobs = List<SourceJob>.new()
+    for i, module in modules {
+        let inputs: []String = by_module[i]
+        if inputs.len() == 0 {
+            return StdBuild.Rejected{
+                at: module.clone(),
+                text: "no C sources are listed for this std module",
+            }
+        }
+        var includes = List<String>.new()
+        for source in inputs {
+            add_include(mut includes, path::dirname(source))
+        }
+        add_include(mut includes, module)
+        includes->push("--include=${module.replace_all("/", "_")}_names.h")
+        for source in inputs {
+            jobs->push(
+                SourceJob{ dir: root.clone(), path: source.clone(), flags: includes.clone(), .. },
+            )
+        }
+    }
+    let compiled: BatchResult = try batch->compile(flags.object_words(Flavor.Std), jobs, io)
+    match compiled {
+        BatchResult.Rejected => {
+            return StdBuild.Rejected{
+                at: "std/${jobs[compiled.source].path}",
+                text: own compiled.text,
+            }
+        }
+        BatchResult.Made => {
+            var offset: usize = 0
+            for i, module in modules {
+                let count: usize = by_module[i].len()
+                var members = List<String>.new()
+                for object in compiled.objects[offset..<(offset + count)] {
+                    members->push(object.path.clone())
+                }
+                offset += count
+                let output = "${batch.dir}/.joined-${batch.next}.o"
+                batch.next += 1
+                let argv: List<String> = flags.std_join_words(output, members)
+                let run: host::RunResult!host::RunError = host::run_tool(
+                    argv,
+                    host::RunOptions{ env: batch.env, .. },
+                    io,
+                )
+                if run.error != null {
+                    return CompileError.Tool{ why: run.error }
+                }
+                if run.term != host::Term.Exited{ code: 0 } {
+                    var text = String.from(own run.stdout)
+                    text->append(String.over(run.stderr))
+                    return StdBuild.Rejected{ at: module.clone(), text: own text }
+                }
+                products->push(StdObject{ module: module.clone(), path: own output })
+            }
+        }
+    }
+    return StdBuild.Made{ objects: own products }
+}
+
+fn std_slot_order(called: []String) List<String> {
+    var headers = List<String>.new()
+    for name in called {
+        let header = "${name}/c.h"
+        if !headers.contains(header) {
+            headers->push(own header)
+        }
+    }
+    headers->sort()
+    var modules = List<String>.new()
+    for header in headers {
+        modules->push(path::dirname(header).clone())
+    }
+    return modules
+}
+
+fn (flags: Flags).std_join_words(output: String, members: []String) List<String> {
+    var argv: List<String> = flags.cc.clone()
+    target::append_c_flags(mut argv, target::C_JOIN)
+    target::append_c_flags(mut argv, flags.machine)
+    argv->append(["-o", output.clone()])
+    target::append_c_flags(mut argv, members)
+    return argv
+}
+
+fn add_include(includes: mut List<String>, dir: String) {
+    let word = "-I${dir}"
+    if !includes.contains(word) {
+        includes->push(own word)
+    }
+}
+
+fn std_c_manifest(root: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(package::join(root, "kova.toml"), io)
+    return try file->read_all(4 << 20, io)
+}
+
+/// The nearest parent directory with a c.h owns this source even if it is
+/// not called. A parent's call never pulls in a nested module's C files.
+fn std_c_owner(root: String, source: String, io: std::Io) ?String!std::IoError {
+    var dir: String = path::dirname(source).clone()
+    for dir != "." {
+        let found: ?fs::Stat = try fs::lstat("${root}/${dir}/c.h", io)
+        if found != null && found.kind == fs::Kind.File {
+            return dir
+        }
+        dir = path::dirname(dir).clone()
+    }
+    return null
+}
