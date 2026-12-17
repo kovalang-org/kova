@@ -1,4 +1,4 @@
-//! Direct calls and the copies their private ABI takes at the operand turn.
+//! Private calls and the copies their ABI takes at the operand turn.
 
 import kova_selfhost::checked
 
@@ -40,31 +40,13 @@ fn (w: mut BodyLowering)->call(
     }
     let base = u32(w.operands.len())
     let ty: ?checked::ValueType = target.result_home
-    let home: ?Repr
+    let forwarded: ?ValueId
     if ty != null {
-        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-        if layout == null || !returnable_home(m, ty, layout) {
-            return Form.ResultHome.unsupported()
-        }
-        let forwarded: ?ValueId = w.try_call_target(b, body, ty, value)
-        let extent: Extent = layout.extent()
-        let bounded: bool = (
-            !plan.compact_copies
-            && plan.sanitizer == 0
-            && extent.size >= BOUNDED_COPY_BYTES
-            && pending_result(m, body, site)
-        )
-        let address: ValueId = forwarded ?? w->call_home(ty, extent, site, bounded)
-        home = Repr.Object{
-            address: address,
-            reusable: (!ty.source.is_union() && plain_object(m, plan, ty, layout))
-            || (forwarded == null && !bounded && adopts_owner_home(m, plan, ty, layout)),
-            snapshot: false,
-        }
-        w.operands->push(address)
+        forwarded = w.try_call_target(b, body, ty, value)
     } else {
-        home = null
+        forwarded = null
     }
+    let home: ?Repr = try w->call_result_home(m, body, plan, ty, site, forwarded, true)
     let turn = CallTurn{
         value: value,
         site: site,
@@ -75,6 +57,42 @@ fn (w: mut BodyLowering)->call(
         ..
     }
     w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: base, address: false })
+}
+
+/// Install the result address first for either ABI, before context and
+/// operands. For an indirect call the callee expression has already run.
+/// Only a direct call can donate a wide owning result home to a binding.
+fn (w: mut BodyLowering)->call_result_home(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    ty: ?checked::ValueType,
+    site: checked::OccId,
+    forwarded: ?ValueId,
+    direct: bool,
+) ?Repr!LowerFault {
+    if ty == null {
+        return null
+    }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || !returnable_home(m, ty, layout) {
+        return Form.ResultHome.unsupported()
+    }
+    let extent: Extent = layout.extent()
+    let bounded: bool = (
+        !plan.compact_copies
+        && plan.sanitizer == 0
+        && extent.size >= BOUNDED_COPY_BYTES
+        && pending_result(m, body, site)
+    )
+    let address: ValueId = forwarded ?? w->call_home(ty, extent, site, bounded)
+    w.operands->push(address)
+    return Repr.Object{
+        address: address,
+        reusable: (!ty.source.is_union() && plain_object(m, plan, ty, layout))
+        || (direct && forwarded == null && !bounded && adopts_owner_home(m, plan, ty, layout)),
+        snapshot: false,
+    }
 }
 
 /// The next turn of a call: lower operand `next`, or, with every operand on
@@ -115,7 +133,7 @@ fn (w: mut BodyLowering)->call_turn(
         ) {
             return Form.CallOperand.unsupported()
         }
-        let place: bool = try w->address_argument(m, body, row, plan)
+        let place: bool = try w->address_argument(m, body, row, c, plan)
         w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base, address: place })
         w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
         return null
@@ -179,33 +197,55 @@ fn (w: mut BodyLowering)->call_turn(
     return try w->finish_expression(m, body, mut cursor, value, plan, out ?? Repr.Unit)
 }
 
+/// The destination of an indirect operand is the callable's formal. The
+/// boundary still supplies the adjustment and its checked lifetime facts.
+fn (w: BodyLowering).call_formal(
+    call: CallTurn,
+    row: checked::Boundary,
+    source: checked::Type,
+) checked::ValueType!LowerFault {
+    let dest: checked::Destination = row.destination
+    match dest {
+        checked::Destination.Mode => {
+            let through: ?IndirectTurn = call.through
+            if through == null {
+                return checked::ValueType{ source: source, mode: dest.mode }
+            }
+            let ty: checked::ValueType = (
+                w.types.plan.closures.formals[usize(through.formals.start + row.ordinal)]
+            )
+            if ty.source != source {
+                return Form.CallOperand.unsupported()
+            }
+            return ty
+        }
+        _ => return Form.CallOperand.unsupported()
+    }
+}
+
 /// An addressed formal can take an existing place without making a copy.
 /// The call turn excludes write-back and escaping borrows before this test.
 fn (w: mut BodyLowering)->address_argument(
     m: checked::Module,
     body: Lowered,
     row: checked::Boundary,
+    call: CallTurn,
     plan: BodyPlan,
 ) bool!LowerFault {
-    let dest: checked::Destination = row.destination
-    match dest {
-        checked::Destination.Mode => {
-            if row.adjustment != checked::Adjustment.Borrow || row.materialize_argument {
-                return false
-            }
-            let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
-            if (
-                dest.mode == checked::Mode.WritePlace
-                && (input.mode != checked::Mode.WritePlace || plan.sanitizer != 0)
-            ) {
-                return false
-            }
-            let layout: ?Layout = w->value_layout(m, plan, input.source, dest.mode)
-            if layout == Layout.Address{ stored: input.source } {
-                return try w->place_read(m, body, plan, row.input)
-            }
-        }
-        _ => {}
+    if row.adjustment != checked::Adjustment.Borrow || row.materialize_argument {
+        return false
+    }
+    let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+    let ty: checked::ValueType = try w.call_formal(call, row, input.source)
+    if (
+        ty.mode == checked::Mode.WritePlace
+        && (input.mode != checked::Mode.WritePlace || plan.sanitizer != 0)
+    ) {
+        return false
+    }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == Layout.Address{ stored: ty.source } {
+        return try w->place_read(m, body, plan, row.input)
     }
     return false
 }
@@ -215,23 +255,18 @@ fn (w: mut BodyLowering)->address_argument(
 fn (w: mut BodyLowering)->push_call_operand(
     m: checked::Module,
     body: Lowered,
-    site: checked::OccId,
+    call: CallTurn,
     ordinal: u32,
     v: Repr,
     plan: BodyPlan,
     address: bool,
 ) !LowerFault {
-    let rows: []checked::Boundary = m.bodies.fact_rows().boundaries_at(body.facts, site)
-    let row: checked::Boundary = rows[usize(ordinal)]
-    let dest: checked::Destination = row.destination
-    let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
-    let mode: checked::Mode
-    match dest {
-        checked::Destination.Mode => mode = dest.mode
-        _ => return Form.CallOperand.unsupported()
-    }
+    let b: checked::Bodies = m.bodies
+    let row: checked::Boundary = b.fact_rows().boundaries_at(body.facts, call.site)[usize(ordinal)]
+    let input: checked::ValueRow = try value_of(b, body, row.input)
+    let ty: checked::ValueType = try w.call_formal(call, row, input.source)
     if row.items != null {
-        let carrier: ValueId = try w->item_run_operand(m, row, input, mode, v, plan)
+        let carrier: ValueId = try w->item_run_operand(m, row, input, ty.mode, v, plan)
         w.operands->push(carrier)
         return
     }
@@ -242,33 +277,38 @@ fn (w: mut BodyLowering)->push_call_operand(
         }
         return
     }
-    if mode == checked::Mode.Callback {
-        try w->push_callback(input.source, row.adjustment, v)
+    if ty.mode == checked::Mode.Callback {
+        try w->push_callback(ty.source, row.adjustment, v)
         return
     }
-    let operand: ValueId = try w->plain_call_operand(m, row, input.source, mode, v, plan)
+    let operand: ValueId = try w->plain_call_operand(m, row, ty, v, plan, call.through != null)
     w.operands->push(operand)
 }
 
 fn (w: mut BodyLowering)->plain_call_operand(
     m: checked::Module,
     row: checked::Boundary,
-    source: checked::Type,
-    mode: checked::Mode,
+    ty: checked::ValueType,
     v: Repr,
     plan: BodyPlan,
+    through_value: bool,
 ) ValueId!LowerFault {
-    let ty = checked::ValueType{ source: source, mode: mode }
-    let decl: ?checked::TypeDecl = declaration(m, source)
-    // Taking a bare function value only copies its code lane.
-    let take_code: bool = (
-        row.adjustment == checked::Adjustment.Take
-        && decl != null
-        && decl.func != null
+    let source: checked::Type = ty.source
+    let mode: checked::Mode = ty.mode
+    // Concrete owned objects can be installed in the caller's operand home.
+    // Wrapper and run conversions still need their own argument rules.
+    let take_owner: bool = (
+        through_value
         && mode == checked::Mode.Value
+        && row.adjustment == checked::Adjustment.Take
+        && !source.is_optional()
+        && !source.is_union()
+    )
+    let copy_string: bool = (
+        through_value && source == checked::STRING && mode == checked::Mode.ReadView
     )
     if (
-        !take_code
+        !take_owner
         && row.adjustment != checked::Adjustment.Pass
         && row.adjustment != checked::Adjustment.Copy
         && !(row.adjustment == checked::Adjustment.Borrow && mode == checked::Mode.ReadView)
@@ -297,18 +337,19 @@ fn (w: mut BodyLowering)->plain_call_operand(
             }
         }
         Layout.Object => {
-            if !plain_object(m, plan, value_mode(ty), layout) {
+            let plain: bool = plain_object(m, plan, value_mode(ty), layout)
+            if !plain && !take_owner && !copy_string {
                 return Form.CallOperand.unsupported()
             }
             match v {
                 Repr.Object => {
-                    if v.snapshot {
+                    if plain && v.snapshot {
                         return v.address
                     }
                 }
                 _ => {}
             }
-            let home: ValueId = w->operand_home(ty, layout.extent(), row, plan)
+            let home: ValueId = w->operand_home(ty, layout.extent(), row, plan, through_value)
             try w->install(m, ty, layout, home, v)
             return home
         }
@@ -321,11 +362,13 @@ fn (w: mut BodyLowering)->operand_home(
     extent: Extent,
     row: checked::Boundary,
     plan: BodyPlan,
+    through_value: bool,
 ) ValueId {
     // Write-back, escaping borrows and writable views are not handled by
     // this path. A passing operand is not a call-scoped borrow or copy.
     let bounded: bool = (
-        !plan.compact_copies
+        !through_value
+        && !plan.compact_copies
         && extent.size >= BOUNDED_COPY_BYTES
         && (
             row.adjustment == checked::Adjustment.Borrow

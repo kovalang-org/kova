@@ -1,6 +1,7 @@
 //! Private function values: bare code, or scoped code and context. Call
 //! prototypes and closure ordinals come from the same Plan as the entries.
 
+import std::mem
 import kova_selfhost::checked
 
 pub const CLOSURE_SCOPE: String = "core closure"
@@ -66,9 +67,7 @@ pub fn (w: mut BodyLowering)->lower_closure(
         return LowerFault.BadPlan
     }
     if lexical != null {
-        if proto.home {
-            return Form.ResultHome.unsupported()
-        }
+        settings.result_home = proto.result_home()
         try image.lexical_formals(m, lexical, proto)
         settings.function = lexical.site.function
         w.lexical = entry
@@ -80,7 +79,13 @@ pub fn (w: mut BodyLowering)->lower_closure(
         try w->lower_planned_job(m, id, settings, targets, mut image)
         return
     }
-    try w->lower_adapter(image, entry, settings, proto)
+    mem::swap(mut w.types.plan, mut image)
+    let lowered: !LowerFault = w->lower_adapter(m, entry, settings, proto)
+    mem::swap(mut w.types.plan, mut image)
+    if lowered.error != null {
+        w->drop_graph()
+        return lowered.error
+    }
 }
 
 fn (p: Plan).lexical_formals(
@@ -110,12 +115,12 @@ fn (p: Plan).lexical_formals(
 }
 
 fn (w: mut BodyLowering)->lower_adapter(
-    p: Plan,
+    m: checked::Module,
     entry: u32,
     settings: BodyPlan,
     proto: CallablePlan,
 ) !LowerFault {
-    let named: ?NamedAdapter = p.closures.rows[usize(entry)].named
+    let named: ?NamedAdapter = w.types.plan.closures.rows[usize(entry)].named
     let context: u32 = callable_context(proto.home)
     let code: ?ValueId
     let prototype: ?u32
@@ -123,9 +128,9 @@ fn (w: mut BodyLowering)->lower_adapter(
     if named == null {
         callee = 0
         code = ValueId{ index: context }
-        prototype = w.prototypes->copy_shape(p.shapes, proto.bare)
+        prototype = w.prototypes->copy_shape(w.types.plan.shapes, proto.bare)
     } else {
-        let target: ?u32 = p.entry_of(named.target)
+        let target: ?u32 = w.types.plan.entry_of(named.target)
         if target == null {
             return Form.Call.unsupported()
         }
@@ -135,6 +140,7 @@ fn (w: mut BodyLowering)->lower_adapter(
     }
     w.graph->start(settings.inputs)
     w.graph.checked = settings.checked
+    var owners = List<AdapterOwner>.new()
     for i in 0..<context {
         w.operands->push(ValueId{ index: i })
     }
@@ -147,34 +153,50 @@ fn (w: mut BodyLowering)->lower_adapter(
             w.operands->push(ValueId{ index: i })
         }
     } else {
-        for i, adaptation in named.arguments {
-            let formal: checked::ValueType = p.closures.formals[usize(proto.formals.start) + i]
+        let count: usize = named.arguments.len()
+        for i in 0..<count {
+            let adapter: ?NamedAdapter = w.types.plan.closures.rows[usize(entry)].named
+            if adapter == null {
+                return LowerFault.BadPlan
+            }
+            let adaptation: OfferedFormal = adapter.arguments[i]
+            let offered: checked::ValueType = (
+                w.types.plan.closures.formals[usize(proto.formals.start) + i]
+            )
+            let input = ValueId{ index: next }
+            next += 1
             match adaptation {
                 OfferedFormal.Identity => {
-                    w.operands->push(ValueId{ index: next })
-                    next += 1
-                    if formal.mode == checked::Mode.Callback {
+                    w.operands->push(input)
+                    if offered.mode == checked::Mode.Callback {
                         w.operands->push(ValueId{ index: next })
                         next += 1
                     }
                 }
-                OfferedFormal.Callback => {
-                    let ordinal: ?u32 = p.closures.rows[usize(adaptation.entry)].ordinal
-                    if ordinal == null {
-                        return LowerFault.BadPlan
-                    }
-                    let addr: ValueId = w.graph->emit(Lane.Ptr, Op.ClosureAddr{ ordinal: ordinal })
-                    w.operands->append([addr, ValueId{ index: next }])
-                    next += 1
+                OfferedFormal.ReadHome => {
+                    let formal = checked::ValueType{ source: offered.source, mode: adaptation.mode }
+                    let address: ValueId = try w->read_offered_home(m, formal, offered, input)
+                    w.operands->push(address)
                 }
-                _ => return Form.CallOperand.unsupported()
+                OfferedFormal.Callback => {
+                    let addr: ValueId = try w->closure_code(adaptation.entry)
+                    w.operands->append([addr, input])
+                }
+                OfferedFormal.BorrowOwner => {
+                    let formal = checked::ValueType{ source: offered.source, mode: adaptation.mode }
+                    let address: ValueId = try w->borrow_offered_owner(m, settings, formal, input)
+                    w.operands->push(address)
+                    owners->push(AdapterOwner{ type: offered, address: input })
+                }
             }
         }
-        let target_shape: ?u32 = p.entry_rows()[usize(callee)].shape
+        let target_shape: ?u32 = w.types.plan.entry_rows()[usize(callee)].shape
         if target_shape == null {
             return Form.Call.unsupported()
         }
-        let params: []Lane = p.shapes.param_lanes(p.shapes.shape(target_shape))
+        let params: []Lane = w.types.plan.shapes.param_lanes(
+            w.types.plan.shapes.shape(target_shape),
+        )
         if (
             usize(next) + 1 != settings.inputs.len()
             || !w.graph.call_lanes_fit(params, w.operands[0..])
@@ -190,11 +212,79 @@ fn (w: mut BodyLowering)->lower_adapter(
     } else {
         out = try v.lane()
     }
+    for owners.len() != 0 {
+        let owner: AdapterOwner = owners[owners.len() - 1]
+        owners->pop()
+        try w->drop_home(m, settings, owner.type, owner.address, null)
+    }
     w.graph->end(Term.Ret{ value: out })
     try w->verify_callable_graph(
         Signature{ inputs: u32(settings.inputs.len()), result: settings.result },
     )
     w.verified = true
+}
+
+struct AdapterOwner {
+    type: checked::ValueType,
+    address: ValueId,
+}
+
+/// A nullable view points into the offered home, which lives until return.
+/// For tagged storage the payload starts at the home and the tag follows it.
+fn (w: mut BodyLowering)->read_offered_home(
+    m: checked::Module,
+    formal: checked::ValueType,
+    offered: checked::ValueType,
+    input: ValueId,
+) ValueId!LowerFault {
+    let p: Plan = w.types.plan
+    let dest: ?ValueLayout!PlanFault = p.value_layout(m, formal)
+    if dest.error != null || dest != ValueLayout.NullableAddress || !offered.source.is_optional() {
+        return Form.CallOperand.unsupported()
+    }
+    let payload = checked::ValueType{ source: offered.source.item(), mode: offered.mode }
+    let view = checked::ValueType{ source: formal.source.item(), mode: formal.mode }
+    let held: ?ValueLayout!PlanFault = p.value_layout(m, payload)
+    let niche: Niche!PlanFault = p.niche(m, payload)
+    let same: bool!PlanFault = p.same_repr(m, value_mode(view), payload)
+    if (
+        held.error != null
+        || held == null
+        || niche.error != null
+        || niche != Niche.None
+        || same.error != null
+        || !same
+    ) {
+        return Form.CallOperand.unsupported()
+    }
+    let absent: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
+    let at: ValueId = w->item_address(input, u32(held.extent().size))
+    let present: ValueId = w->read(Lane.Bool, at)
+    return w.graph->emit(Lane.Ptr, Op.Select{ cond: present, yes: input, no: absent })
+}
+
+fn (w: mut BodyLowering)->borrow_offered_owner(
+    m: checked::Module,
+    settings: BodyPlan,
+    formal: checked::ValueType,
+    input: ValueId,
+) ValueId!LowerFault {
+    let layout: ?Layout = w->value_layout(m, settings, formal.source, formal.mode)
+    if layout == null {
+        return Form.CallOperand.unsupported()
+    }
+    match layout {
+        Layout.Address => return input
+        _ => {}
+    }
+    // A String view gets a detached descriptor with zero capacity. Do not
+    // use a byte copy for an owning record with non-owning view fields.
+    if formal.source != checked::STRING || formal.mode != checked::Mode.ReadView {
+        return Form.CallOperand.unsupported()
+    }
+    let view: ValueId = w->reserve(formal, layout)
+    try w->install(m, formal, layout, view, Repr.Place{ address: input })
+    return view
 }
 
 fn (w: mut BodyLowering)->emit_callable_call(
@@ -470,6 +560,7 @@ fn (w: mut BodyLowering)->bind_captures(
 struct IndirectTurn {
     code: ?ValueId = null,
     prototype: u32,
+    formals: Run<checked::ValueType>,
     scoped: bool,
     callee_start: u32,
     callee_end: u32,
@@ -502,23 +593,7 @@ fn (w: mut BodyLowering)->start_indirect(
     if proto == null || proto.formals.count != c.args.count {
         return Form.Call.unsupported()
     }
-    if proto.home {
-        return Form.ResultHome.unsupported()
-    }
     let scoped: bool = fact.mode == checked::Mode.Callback
-    for k in 0..<proto.formals.count {
-        let formal: checked::ValueType = (
-            w.types.plan.closures.formals[usize(proto.formals.start + k)]
-        )
-        let layout: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, formal)
-        if layout.error != null || layout == null {
-            return Form.CallOperand.unsupported()
-        }
-        match layout {
-            ValueLayout.Lane, ValueLayout.Callback => {}
-            _ => return Form.CallOperand.unsupported()
-        }
-    }
     let shape_id: u32
     if scoped {
         shape_id = proto.scoped
@@ -533,9 +608,15 @@ fn (w: mut BodyLowering)->start_indirect(
             turn: CallTurn{
                 value: value,
                 site: site,
-                target: CallTarget{ entry: 0, result: shape.result, .. },
+                target: CallTarget{
+                    entry: 0,
+                    result: shape.result,
+                    result_home: proto.result_home(),
+                    ..
+                },
                 through: IndirectTurn{
                     prototype: prototype,
+                    formals: proto.formals,
                     scoped: scoped,
                     callee_start: start,
                     callee_end: end,
@@ -565,6 +646,16 @@ fn (w: mut BodyLowering)->resume_callee(
         return LowerFault.BadFacts
     }
     let base = u32(w.operands.len())
+    var call: CallTurn = turn
+    call.home = try w->call_result_home(
+        m,
+        body,
+        plan,
+        call.target.result_home,
+        call.site,
+        null,
+        false,
+    )
     if through.scoped {
         match v {
             Repr.Callable => {
@@ -576,7 +667,6 @@ fn (w: mut BodyLowering)->resume_callee(
     } else {
         through.code = try w->lane_of(Lane.Ptr, v)
     }
-    var call: CallTurn = turn
     call.through = through
     cursor.next = operands.next
     return try w->call_turn(m, body, mut cursor, call, 0, base, plan)

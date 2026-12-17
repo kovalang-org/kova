@@ -46,3 +46,32 @@ done
 ```
 
 The sort callback in `bench/loc/kova` also checks that the lexical entry reserves the pointer-sized inherited task-group binding even though it captures nothing. Its control is `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness bench/loc/kova/src/main.kova closure/collect LOC_DEV_ONE`.
+
+`input/callable_homes.kova` requires bare and scoped calls with hidden result homes, a lexical body returning through its offered home, and a dynamic adapter forwarding that home before its operands. The indirect operand cases pass a 40-byte copy, an existing List backing, and two owned homes. A named adapter borrows the List backing and installs a non-owning String descriptor, then drops the offered owners in reverse order after calling the target. The optional adapter selects the offered array's payload address or null from its tag; the target's nullable-formal body is not part of this witness. Each required row refuses paired deletion in both build modes:
+
+```sh
+source=compiler/tests/lower_slice/input/callable_homes.kova
+for name in bare_home scoped_home lexical_home dynamic_home closure/lexical_home copy_operand borrow_operand owner_operand optional_value; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" HOMES_DEV_ONE HOMES_RELEASE_ONE
+done
+for name in \
+  'd34:F1:R6:borrow2:B3:u64NA0:6:Bundle0:' \
+  'd43:F2:R6:borrow6:borrow3:A5:B3:u64B3:u64B3:u64' \
+  'd41:F1:R6:borrow2:NS3:std4:List1:B3:u64B3:u64' \
+  'd52:F2:R3:own3:own3:NS3:std4:List1:B3:u64B6:stringB3:u64' \
+  'a52:F2:R3:own3:own3:NS3:std4:List1:B3:u64B6:stringB3:u64.FA0:N8:measured' \
+  'a30:F1:R6:borrow2:?A3:B2:u8B4:bool.I21:FA0:N13:optional_head1:A3:B2:u8'; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - "core closure/$name" HOMES_DEV_ONE HOMES_RELEASE_ONE
+done
+```
+
+`input/callable_record_abi.kova` passes 8-, 40- and 72-byte records in detached homes and an 8-byte record containing an array by its original address. It also binds a wide owning result of an indirect call without adopting the caller's temporary, and forwards a `String` owner through an adapter that drops only the borrowed List. The three required rows must survive replay with no recorded Plan rows and refuse paired deletion in both modes:
+
+```sh
+source=compiler/tests/lower_slice/input/callable_record_abi.kova
+for name in record_operands bind_indirect_owner; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" RECORDS_DEV_ONE RECORDS_RELEASE_ONE
+done
+controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - \
+  'core closure/a54:F2:R3:own3:own3:NS3:std4:List1:B2:u8B6:stringB6:string.FA0:N11:consume_one' RECORDS_DEV_ONE RECORDS_RELEASE_ONE
+```
