@@ -275,7 +275,7 @@ fn (w: mut BodyWorkspace)->field_start(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
@@ -295,11 +295,11 @@ fn (w: mut BodyWorkspace)->field_start(
                         if std_only_type(src, input, at, name, mut diags) {
                             return w->err(mut out)
                         }
-                        let static_read: ?checked::ExprId = try w->local_static_field(
+                        let static_read: ?checked::ExprId = try w->static_field(
                             mut out,
                             src,
                             arena,
-                            input,
+                            mut input,
                             kind.object,
                             name,
                             kind.name,
@@ -359,11 +359,11 @@ fn std_only_type(
     return true
 }
 
-fn (w: mut BodyWorkspace)->local_static_field(
+fn (w: mut BodyWorkspace)->static_field(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     object: ast::ExprRef,
     receiver: String,
     written: ast::Name,
@@ -373,8 +373,12 @@ fn (w: mut BodyWorkspace)->local_static_field(
         return null
     }
     let owner: ?u32 = try input.habit_type_row(src, receiver)
-    if owner == null || owner < input.types.frozen_len() {
+    if owner == null {
         return null
+    }
+    let name: String = written.text(src)
+    if owner < input.types.frozen_len() {
+        return try installed_tag(mut out, src, mut input, owner, name)
     }
     let row: TypeRow = input.types.row(owner)
     if (
@@ -388,9 +392,8 @@ fn (w: mut BodyWorkspace)->local_static_field(
     ) {
         return null
     }
-    let name: String = written.text(src)
-    if row.variants != null && row.record_variant(name) != null {
-        // Variant construction, including the payload and result transport, is separate.
+    if row.record_variant(name) != null {
+        // Local enum construction and transport share the result checker's storage rules.
         return null
     }
     let attached: ?u32 = input.attached_on(owner, name)
@@ -424,6 +427,61 @@ fn (w: mut BodyWorkspace)->local_static_field(
         )
     }
     return w->err(mut out)
+}
+
+// Installed fieldless enums have no payload to construct, borrow or drop.
+// Do not infer that storage property from the selected variant alone.
+fn installed_tag(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: mut BodyInput,
+    owner: u32,
+    name: String,
+) ?checked::ExprId!BodyError {
+    let prefix: ?Prefix = input.types.installed()
+    if prefix == null {
+        return null
+    }
+    let row: TypeRow!RowError = prefix.type_row(owner)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    let variants: ?List<Variant> = row.variants
+    if (
+        variants == null
+        || !row.is_decl(owner)
+        || row.generic != null
+        || row.alias != null
+        || row.drops
+        || (!row.public && !input.sees_module(src, row.src))
+        || (row.in_test_file && !input.scope.is_test_file)
+    ) {
+        return null
+    }
+    for variant in variants {
+        if variant.fields.len() != 0 {
+            return null
+        }
+    }
+    let tag: ?u32 = row.record_variant(name)
+    if tag == null {
+        return null
+    }
+    if input.types->demand(owner) == null {
+        return BodyError.PrefixDamage
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(owner),
+            kind: checked::ExprKind.Variant{
+                index: tag,
+                fields: checked::ExprRun{ .. },
+                loc: null,
+                borrowed: false,
+            },
+            ..
+        },
+    )
 }
 
 // The field `node` names, of the value `v`, checked. One the value's
@@ -505,15 +563,15 @@ fn (w: mut BodyWorkspace)->field_read(
         diags.items->push(own tty)
         return w->err(mut out)
     }
-    let field: ?MemberField = try w->member_field(
-        src,
-        arena,
-        input,
-        e,
-        out.expr(v).type,
-        FieldUse.Read,
-        mut diags,
-    )
+    let t: checked::Type = out.expr(v).type
+    let use: FieldUse
+    let formal: ?ReferencePlace = inline_place(out, v, false)
+    if formal != null && w.decls[usize(formal.local)].param == ParamMode.Borrow {
+        use = FieldUse.Borrowed
+    } else {
+        use = FieldUse.Read
+    }
+    let field: ?MemberField = try w->member_field(src, arena, input, e, t, use, mut diags)
     if field == null {
         return w->err(mut out)
     }
@@ -626,6 +684,7 @@ fn (field: MemberField).project(
 
 enum FieldUse {
     Read,
+    Borrowed,
     Write,
     // A direct read from an already identified handle, passed in place.
     ForeignPointer {
@@ -718,8 +777,9 @@ fn (w: mut BodyWorkspace)->member_field(
     }
     let write: bool
     let s: ?u32
+    var borrowed_record: bool = false
     match use {
-        FieldUse.Read => {
+        FieldUse.Read, FieldUse.Borrowed => {
             let process: ?u32 = input.process_type(t)
             if process != null {
                 let ty: TypeRow = input.types.row(process)
@@ -759,7 +819,18 @@ fn (w: mut BodyWorkspace)->member_field(
             ) {
                 s = record
             } else {
-                s = input.field_holder(t)
+                let held: ?u32 = input.field_holder(t)
+                match use {
+                    FieldUse.Borrowed => borrowed_record = held == null && record != null
+                    _ => {}
+                }
+                // The caller still owns the root. Reading an inline field
+                // does not need the record's whole-value move or drop path.
+                if borrowed_record {
+                    s = record
+                } else {
+                    s = held
+                }
             }
             write = false
         }
@@ -833,6 +904,14 @@ fn (w: mut BodyWorkspace)->member_field(
         return null
     }
     let row: TypeRow = input.types.row(s)
+    if borrowed_record && row.fields[k].is_indirect {
+        w.refused = "a borrowed record field reached through indirect storage"
+        return BodyError.OutsideSlice
+    }
+    if borrowed_record && !row.fields[k].public && !input.sees_module(src, row.src) {
+        w.refused = "access to a private field of a borrowed record in another module"
+        return BodyError.OutsideSlice
+    }
     if row.generic != null && !row.fields[k].public && !input.sees_module(src, row.src) {
         w.refused = "access to a private field of a generic record in another module"
         return BodyError.OutsideSlice
@@ -1101,6 +1180,21 @@ fn (w: mut BodyWorkspace)->method_call(
                 )
                 return value
             }
+            if receiver != null {
+                let flags: ?CallStart = try w->flags_constructor_habit(
+                    src,
+                    arena,
+                    input,
+                    node,
+                    receiver,
+                    e.kind.name,
+                    line,
+                    mut diags,
+                )
+                if flags != null {
+                    return w->habit_started(mut out, arena, flags, line)
+                }
+            }
             let habit: ?CallStart = try w->qualified_habit(src, arena, input, node, line, mut diags)
             if habit != null {
                 return w->habit_started(mut out, arena, habit, line)
@@ -1139,6 +1233,54 @@ fn (w: mut BodyWorkspace)->method_call(
         }
         _ => panic("a dotted call turn on something not a call")
     }
+}
+
+// Report the missing constructor after its arguments get their ordinary checks.
+fn (w: mut BodyWorkspace)->flags_constructor_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    receiver: String,
+    written: ast::Name,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let name: String = written.text(src)
+    if name != "new" && name != "of" && name != "from_args" {
+        return null
+    }
+    if input.type_parameter(receiver) != null {
+        return null
+    }
+    let prefix: ?Prefix = input.types.installed()
+    let owner: ?u32 = try input.habit_type_row(src, receiver)
+    if prefix == null || owner == null || owner >= prefix.type_count() {
+        return null
+    }
+    let row: TypeRow!RowError = prefix.type_row(owner)
+    if row.error != null {
+        return BodyError.PrefixDamage
+    }
+    if row.name != "flags::Parser" || row.alias != null {
+        return null
+    }
+    let args: []ast::ExprRef = call_args(arena, node)
+    let text: String
+    if args.len() == 1 {
+        text = source_of(src, arena, args[0]).clone()
+    } else {
+        text = "args"
+    }
+    let object: String = source_of(src, arena, receiver_of(arena, node))
+    let error: diag::Diagnostic = habit_error(
+        src,
+        written.start,
+        "unknown-function",
+        "`${object}` has no `${name}`: the constructor says whether the first argument is the program name",
+        "write `${object}.with_program(${text})` for main's arguments, or `${object}.without_program(${text})` for arguments without the program name",
+    )
+    return try w->habit_after_args(arena, node, args, line, own error, mut diags)
 }
 
 fn (w: mut BodyWorkspace)->method_on_type(
