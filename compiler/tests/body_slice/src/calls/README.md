@@ -9,3 +9,5 @@ A diagnostic-only generic instance matches by its declaration identity, since it
 An interface's dispatch rows are compared by declaration identity instead of body key. An ordinary function and its writable twin share a span but have distinct body-key roles.
 
 `generic-step-budget` checks that the first initializer still holds a checked add. Its diagnostic receipt checks the next step separately.
+
+[`operators-declare-reject`](../../fixtures/operators-declare-reject/) checks the declaration pass's ordered diagnostics and shows which operator the diagnostic body check finds. Generic constraint resolution is still a signature input.

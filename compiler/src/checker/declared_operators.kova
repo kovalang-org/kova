@@ -6,9 +6,7 @@
 //! reported. `k * v` uses the declared `v * k`, the operands evaluated as
 //! written. A comparison calls `==` or `<` and may negate the result;
 //! reversal changes which parameter receives each operand, not when it runs.
-//!
-//! The declarations are taken as declared: the checks a declaration has of
-//! its own are made where it is declared.
+//! Lookup sees only the declarations admitted by registration.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -20,6 +18,8 @@ pub struct DeclaredOperator {
     /// As messages name it: `Meters + Meters`, `-Meters`.
     pub name: String,
     pub callee: Callee,
+    /// Line of the written symbol, for duplicate diagnostics.
+    pub line: u32 = 0,
 }
 
 /// What `d` returns: an operator returns a value.
@@ -38,35 +38,25 @@ struct Candidate {
     reversed: bool,
 }
 
-/// The declaration of `op` with `left` on the left and `right` on the right
-/// (null for `-`). A number on the right finds the declaration that scales
-/// `left`, whatever its number type.
-fn find(
+/// Registration and use sites look up the same bare pair. Exact operand
+/// types are checked after selection; a numeric RHS selects the scaling slot.
+fn (types: TypeStore).find_operator(
     operators: []DeclaredOperator,
     op: ast::Operator,
     left: checked::Type,
-    right: ?checked::Type,
+    right: checked::Type,
 ) ?usize {
-    if right != null && right.is_number() {
-        return scaling(operators, op, left)
-    }
+    let l: checked::Type = types.operator_bare(left)
+    let r: checked::Type = types.operator_right_key(right)
     for k, d in operators {
-        let params: []ParamType = d.callee.types.params
-        if d.op != op || params[0].type != left {
+        if d.op != op {
             continue
         }
-        if (right == null && params.len() == 1) || (params.len() == 2 && params[1].type == right) {
-            return k
-        }
-    }
-    return null
-}
-
-/// The declaration of `op` that scales `left` by a number.
-fn scaling(operators: []DeclaredOperator, op: ast::Operator, left: checked::Type) ?usize {
-    for k, d in operators {
         let params: []ParamType = d.callee.types.params
-        if d.op == op && params[0].type == left && params.len() == 2 && params[1].type.is_number() {
+        if (
+            types.operator_bare(params[0].type) == l
+            && types.operator_right_key(right_operand(params)) == r
+        ) {
             return k
         }
     }
@@ -75,26 +65,25 @@ fn scaling(operators: []DeclaredOperator, op: ast::Operator, left: checked::Type
 
 /// The declaration `op` uses on `lhs` and `rhs`. Only `*` is commuted, and
 /// only in an expression: `k * v` uses `v * k`.
-fn lookup(
-    operators: []DeclaredOperator,
+fn (input: BodyInput).lookup_operator(
     op: ast::Operator,
     lhs: checked::Type,
     rhs: ?checked::Type,
     commute: bool,
 ) ?Candidate {
-    if operators.len() == 0 || lhs == checked::ERR || rhs == checked::ERR {
+    if input.operators.len() == 0 || lhs == checked::ERR || rhs == checked::ERR {
         return null
     }
     // A declared operand is on one side, even when a number is written first.
     if lhs.named_index() == null && (rhs == null || rhs.named_index() == null) {
         return null
     }
-    let found: ?usize = find(operators, op, lhs, rhs)
+    let found: ?usize = input.types.find_operator(input.operators, op, lhs, rhs ?? checked::VOID)
     if found != null {
         return Candidate{ index: found, reversed: false }
     }
-    if commute && op == ast::Operator.Mul && lhs.is_number() && rhs != null {
-        let scaled: ?usize = find(operators, op, rhs, lhs)
+    if commute && op == ast::Operator.Mul && input.types.operator_number(lhs) && rhs != null {
+        let scaled: ?usize = input.types.find_operator(input.operators, op, rhs, lhs)
         if scaled != null {
             return Candidate{ index: scaled, reversed: true }
         }
@@ -104,21 +93,24 @@ fn lookup(
 
 /// The number type a literal beside an operand of `on` takes from the
 /// declared `*` or `/` that scales `on`: either side of `*`, the right of `/`.
-fn scalar_context(
-    operators: []DeclaredOperator,
+fn (w: mut BodyWorkspace)->scalar_context(
+    input: BodyInput,
     op: ast::BinOp,
     on: checked::Type,
     literal_left: bool,
-) ?checked::Type {
+) ?checked::Type!BodyError {
     let kind: ?ast::Operator = ast::Operator.from_binary(op)
     if kind == null || (kind != ast::Operator.Mul && (kind != ast::Operator.Div || literal_left)) {
         return null
     }
-    let found: ?usize = scaling(operators, kind, on)
+    let found: ?usize = input.types.find_operator(input.operators, kind, on, checked::ERR)
     if found == null {
         return null
     }
-    return operators[found].callee.types.params[1].type
+    let d: DeclaredOperator = input.operators[found]
+    // A scalar's type depends on binding the operand of a generic operator.
+    try w->concrete_operator(d)
+    return d.callee.types.params[1].type
 }
 
 /// The written name of `t`: a number type's, `bool`, or one of the
@@ -137,7 +129,7 @@ fn (input: BodyInput).operand_type_name(t: checked::Type) String!BodyError {
 /// reversed `k * v` gives them in the other order). An operand that differs
 /// from its parameter, a number of another type, is reported. A constant's
 /// value never gets here: its operands are numbers.
-fn resolve(
+fn (w: mut BodyWorkspace)->resolve_operator(
     src: diag::Source,
     input: BodyInput,
     d: DeclaredOperator,
@@ -147,6 +139,7 @@ fn resolve(
     right: ?checked::Type,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
+    try w->concrete_operator(d)
     var given: List<checked::Type> = List<checked::Type>.new()
     if right == null {
         given->push(left)
@@ -161,10 +154,10 @@ fn resolve(
         if given[k] == p.type {
             continue
         }
-        let wanted: String = try input.operand_type_name(p.type)
-        let actual: String = try input.operand_type_name(given[k])
+        let wanted: String = input.types.type_name(p.type)
+        let actual: String = input.types.type_name(given[k])
         let advice: String
-        if given[k].is_number() && p.type.is_number() {
+        if input.types.operator_number(given[k]) && input.types.operator_number(p.type) {
             advice = "convert the scalar to `${wanted}` explicitly, as in `${wanted}(value)`"
         } else {
             advice = "supply ${diag::an(wanted)} instead"
@@ -178,7 +171,24 @@ fn resolve(
         )
         return false
     }
+    if !d.op.is_comparison() && !input.reaches_member(src, d.callee.access) {
+        let fix: String
+        if d.callee.access.visible_from(src) {
+            fix = "mark its declaration `pub` in the operand's module"
+        } else {
+            fix = "move the declaration out of the test file"
+        }
+        diags->add(src, at, "operator-private", "`${d.name}` is not visible here", own fix)
+        return false
+    }
     return true
+}
+
+fn (w: mut BodyWorkspace)->concrete_operator(d: DeclaredOperator) !BodyError {
+    if d.callee.type_params.len() != 0 {
+        w.refused = "binding a generic operator's type parameters"
+        return BodyError.OutsideSlice
+    }
 }
 
 /// The parameter `e` names, through parentheses: its position among the
@@ -286,18 +296,124 @@ fn (w: mut BodyWorkspace)->declared_binary(
     }
     let lt: checked::Type = out.expr(left).type
     let rt: checked::Type = out.expr(right).type
-    let found: ?Candidate = lookup(input.operators, op, lt, rt, true)
+    let found: ?Candidate = input.lookup_operator(op, lt, rt, true)
     if found == null {
         return null
     }
     let d: DeclaredOperator = input.operators[found.index]
-    if !try resolve(src, input, d, found.reversed, b.at, lt, rt, mut diags) {
+    if !try w->resolve_operator(src, input, d, found.reversed, b.at, lt, rt, mut diags) {
         return w->err(mut out)
     }
     if w.applies_itself(src, arena, input, d, b.at, b.lhs, b.rhs, mut diags) {
         return w->err(mut out)
     }
     return w->operator_call(mut out, src, input, d, b.at, [left, right], found.reversed)
+}
+
+/// A concrete local record with a usable numeric field, after lookup found
+/// no operator for a homogeneous pair or a scale. An untyped literal gives
+/// the advice a sample type, not a type for checking that literal.
+fn missing_record_binary(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    b: PendingBinary,
+    lt: ?checked::Type,
+    rt: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let op: ?ast::Operator = ast::Operator.from_binary(b.op)
+    let comparison: ?ast::Comparison = ast::Operator.comparison(b.op)
+    let ordering: bool = comparison != null && comparison.base == ast::Operator.Lt
+    if !ordering && (op == null || op.is_comparison()) {
+        return false
+    }
+    let l: checked::Type = lt ?? scalar_example(arena, b.lhs)
+    let r: checked::Type = rt ?? scalar_example(arena, b.rhs)
+    let commuted: bool = op == ast::Operator.Mul && l.is_number()
+    let object: ast::ExprRef
+    let record_type: checked::Type
+    let other_type: checked::Type
+    if commuted {
+        object = b.rhs
+        record_type = r
+        other_type = l
+    } else {
+        object = b.lhs
+        record_type = l
+        other_type = r
+    }
+    let scaling: bool = (
+        (op == ast::Operator.Mul || op == ast::Operator.Div) && other_type.is_number()
+    )
+    if !scaling && (lt == null || rt == null || l != r) {
+        return false
+    }
+    let record: ?u32 = input.record_row(record_type)
+    if record == null || !input.types.operator_plain(record_type) {
+        return false
+    }
+    let row: TypeRow = input.types.row(record)
+    if !input.sees_module(src, row.src) {
+        return false
+    }
+    var field: ?String = null
+    for f in row.fields {
+        if f.type.is_number() {
+            field = f.name.clone()
+            break
+        }
+        // A prior field may be ordered by a rule beyond the numeric slice.
+        if ordering && f.type != checked::BOOL {
+            return false
+        }
+    }
+    if field == null {
+        return false
+    }
+    let symbol: String = b.op.symbol()
+    let name: String = row.name
+    let value: String = expr_text(src, arena, object)
+    let message: String
+    let fix: String
+    if ordering {
+        if (
+            row.src != input.source_ref
+            || !input.imports("std")
+            || row.std_ifaces != 0
+            || row.implemented.len() != 0
+            || row.is_error
+            || row.written_conditions.len() != 0
+        ) {
+            return false
+        }
+        let declaration: String
+        if row.public {
+            declaration = "pub struct"
+        } else {
+            declaration = "struct"
+        }
+        message = "`${symbol}` compares numbers, `String`s and types that implement `std::Order`, and `${name}` doesn't"
+        fix = "compare a field, as in `${value}.${field} ${symbol} …`; or give `${name}` an order: `${declaration} ${name} implements std::Order {`, and `fn (a: ${name}) < (b: ${name}) bool { … }`, true when `a` comes before `b`"
+    } else {
+        if lt == null || rt == null {
+            message = "`${symbol}` has no declared scaling operator for a `${name}`"
+        } else {
+            message = "`${symbol}` is not declared for `${input.types.type_name(l)}` and `${input.types.type_name(r)}`"
+        }
+        let other: String = input.types.type_name(other_type)
+        fix = "compute with a field, as in `${value}.${field} ${symbol} …`; or declare the operator, as in `fn (a: ${name}) ${symbol} (b: ${other}) ${name}`"
+    }
+    diags->add(src, arena.expr(object).start, "operand-type", own message, own fix)
+    return true
+}
+
+fn scalar_example(arena: ast::Arena, e: ast::ExprRef) checked::Type {
+    match arena.expr(e.strip_parens(arena)).kind {
+        ast::ExprKind.Int => return checked::TYPE_I64
+        ast::ExprKind.Float => return checked::TYPE_F64
+        _ => return checked::ERR
+    }
 }
 
 const EQUALITY_IFACE: u8 = 1 << 0
@@ -407,24 +523,14 @@ fn (w: mut BodyWorkspace)->declared_comparison(
     if failed {
         return w->err(mut out)
     }
-    let found: ?usize = find(input.operators, form.base, t, t)
+    let found: ?usize = input.types.find_operator(input.operators, form.base, t, t)
     if found == null {
         return null
     }
     let d: DeclaredOperator = input.operators[found]
     let callee: Callee = d.callee
-    let params: []ParamType = callee.types.params
-    if (
-        callee.types.ret != checked::BOOL
-        || callee.view != null
-        || callee.place != checked::ResultPlace.None
-        || params[0].owned
-        || params[0].writable
-        || params[1].owned
-        || params[1].writable
-    ) {
-        w.refused = "a comparison signature outside the read-only boolean slice"
-        return BodyError.OutsideSlice
+    if !try w->resolve_operator(src, input, d, form.reversed, b.at, lt, rt, mut diags) {
+        return w->err(mut out)
     }
     if w.in_constant {
         w.refused = "a constant calling a declared comparison"
@@ -479,12 +585,28 @@ fn (w: mut BodyWorkspace)->declared_negation(
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let t: checked::Type = out.expr(v).type
-    let found: ?Candidate = lookup(input.operators, ast::Operator.Neg, t, null, true)
+    let found: ?Candidate = input.lookup_operator(ast::Operator.Neg, t, null, true)
     if found == null {
-        return null
+        let record: ?u32 = input.record_row(t)
+        if (
+            record == null
+            || !input.types.operator_plain(t)
+            || !input.sees_module(src, input.types.row(record).src)
+        ) {
+            return null
+        }
+        let name: String = input.types.type_name(t)
+        diags->add(
+            src,
+            arena.expr(operand).start,
+            "operand-type",
+            "unary `-` is not declared for `${name}`",
+            "declare the operator, as in `fn -(a: ${name}) ${name}`",
+        )
+        return w->err(mut out)
     }
     let d: DeclaredOperator = input.operators[found.index]
-    if !try resolve(src, input, d, false, at, t, null, mut diags) {
+    if !try w->resolve_operator(src, input, d, false, at, t, null, mut diags) {
         return w->err(mut out)
     }
     if w.applies_itself(src, arena, input, d, at, operand, null, mut diags) {
@@ -505,10 +627,10 @@ fn reversed_division(
     rhs: checked::Type,
     diags: mut diag::DiagnosticList,
 ) bool {
-    if b.op != ast::BinOp.Div || (lhs != null && !lhs.is_number()) {
+    if b.op != ast::BinOp.Div || (lhs != null && !input.types.operator_number(lhs)) {
         return false
     }
-    if scaling(input.operators, ast::Operator.Div, rhs) == null {
+    if input.types.find_operator(input.operators, ast::Operator.Div, rhs, checked::ERR) == null {
         return false
     }
     diags->add(
@@ -524,17 +646,17 @@ fn reversed_division(
 /// The type a compound assignment's value `value` is checked against, on a
 /// place of the file's type `place`: a literal takes the number type that
 /// scales it, or the place's type; anything else has its own.
-fn compound_hint(
+fn (w: mut BodyWorkspace)->compound_hint(
     arena: ast::Arena,
     input: BodyInput,
     op: ast::BinOp,
     place: checked::Type,
     value: ast::ExprRef,
-) ?checked::Type {
+) ?checked::Type!BodyError {
     if !literal_only(arena, value) {
         return null
     }
-    let scaled: ?checked::Type = scalar_context(input.operators, op, place, false)
+    let scaled: ?checked::Type = try w->scalar_context(input, op, place, false)
     if scaled != null {
         return scaled
     }
@@ -562,14 +684,14 @@ fn (w: mut BodyWorkspace)->declared_assignment(
     if kind == null || kind.is_comparison() {
         found = null
     } else {
-        found = lookup(input.operators, kind, left, right, false)
+        found = input.lookup_operator(kind, left, right, false)
     }
     if found == null {
         w.refused = "a compound assignment no declared operator takes"
         return BodyError.OutsideSlice
     }
     let d: DeclaredOperator = input.operators[found.index]
-    if !try resolve(src, input, d, false, at, left, right, mut diags) {
+    if !try w->resolve_operator(src, input, d, false, at, left, right, mut diags) {
         return null
     }
     let result: checked::Type = d.result()

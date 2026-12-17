@@ -33,7 +33,7 @@ fn roots_main(roots: checker::MainRoots, src: diag::Source) bool {
     }
 }
 
-fn body_source(units: []seam::UnitRow, io: std::Io) u32!std::IoError {
+fn body_source(units: []seam::UnitRow) u32 {
     if units.len() == 1 {
         return 0
     }
@@ -44,25 +44,6 @@ fn body_source(units: []seam::UnitRow, io: std::Io) u32!std::IoError {
                 panic("more than one root file in a body fixture")
             }
             root = u32(i)
-            continue
-        }
-        var source: diag::Source = u.src.clone()
-        var messages = diag::DiagnosticList{ .. }
-        let read: ast::File!parser::Error = parser::parse(mut source, mut messages, io)
-        if read.error != null || messages.items.len() != 0 {
-            panic("invalid declaration source in a body fixture")
-        }
-        for d in read.decls {
-            match d {
-                ast::Decl.Struct => {}
-                ast::Decl.Func => {
-                    let op: ?ast::Operator = d.value.operator
-                    if op == null || !op.is_comparison() {
-                        panic("a supporting module may only declare records and their comparisons")
-                    }
-                }
-                _ => panic("a supporting module may only declare records and their comparisons")
-            }
         }
     }
     if root == null {
@@ -73,6 +54,7 @@ fn body_source(units: []seam::UnitRow, io: std::Io) u32!std::IoError {
 
 fn module_unit(src: diag::Source, erred: []ast::Name) checker::Unit {
     var site = diag::Source.empty()
+    site.name = src.name.clone()
     site.module = src.module.clone()
     site.root = src.root
     site.in_std = src.in_std
@@ -91,6 +73,93 @@ fn module_unit(src: diag::Source, erred: []ast::Name) checker::Unit {
             ..
         },
         ..
+    }
+}
+
+/// Supporting files supply declarations but not bodies to this driver.
+fn operator_support(src: mut diag::Source, io: std::Io) ast::File!std::IoError {
+    var messages = diag::DiagnosticList{ .. }
+    let read: ast::File!parser::Error = parser::parse(mut src, mut messages, io)
+    if read.error != null || messages.items.len() != 0 {
+        panic("invalid declaration source in a supporting file")
+    }
+    for d in read.decls {
+        match d {
+            ast::Decl.Struct => {}
+            ast::Decl.Func => {
+                if d.value.operator == null {
+                    panic("a supporting file may only declare records and operators")
+                }
+            }
+            _ => panic("a supporting file may only declare records and operators")
+        }
+    }
+    return read
+}
+
+fn register_operators(
+    operators: mut List<checker::DeclaredOperator>,
+    types: checker::TypeStore,
+    units: []checker::Unit,
+    modules: checker::Modules,
+    type_names: checker::Names,
+    src: diag::Source,
+    file: ast::File,
+    decls: seam::Declarations,
+    file_index: u32,
+    prefix_functions: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    var scope = checker::FileScope{ is_test_file: false, .. }
+    for row in decls.scopes {
+        if row.name == src.name {
+            scope = row.scope.clone()
+            break
+        }
+    }
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                let op: ?ast::Operator = d.value.operator
+                if op == null {
+                    continue
+                }
+                let at: ?usize = signature_at(decls, file_index, d.value.name.start, false)
+                if at == null {
+                    panic("${src.name}:${d.value.name.start}: missing resolved operator signature")
+                }
+                let sig: seam::SignatureRow = decls.signatures[at]
+                if (
+                    types.check_operator_scope(
+                        src,
+                        d.value,
+                        units,
+                        modules,
+                        type_names,
+                        scope,
+                        mut diags,
+                    ).error
+                    != null
+                ) {
+                    panic("${src.name}: damaged operator operand type names")
+                }
+                checker::register_operator(
+                    mut operators,
+                    types,
+                    units,
+                    src,
+                    d.value,
+                    checker::DeclaredOperator{
+                        op: op,
+                        name: sig.name.clone(),
+                        callee: recorded_callee(prefix_functions + u32(at), sig),
+                        ..
+                    },
+                    mut diags,
+                )
+            }
+            _ => {}
+        }
     }
 }
 
@@ -114,12 +183,13 @@ fn one(
     var front: seam::Recorded = try common::read_front(dir, check, io)
     // Replay one body-bearing file. In a refused package, other modules
     // can provide record declarations for member lookup.
-    let file_index: u32 = try body_source(front.units, io)
+    let file_index: u32 = body_source(front.units)
     let recorded: seam::UnitRow = mem::replace(
         mut front.units[usize(file_index)],
         seam::UnitRow{ src: diag::Source.init("", ""), typed: false },
     )
     var src: diag::Source = own recorded.src
+    src.source_index = usize(file_index)
     let recorded_text: String = src.text.clone()
     let main_roots: checker::MainRoots = front.request.main_roots
     let partial_tests: bool = (
@@ -208,7 +278,6 @@ fn one(
     }
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
-    var operators = List<checker::DeclaredOperator>.new()
     // A function's slot follows the installed prefix's functions, in the
     // order of the package's signatures.
     let prefix_functions: u32
@@ -220,24 +289,6 @@ fn one(
         prefix_functions = u32(count)
     } else {
         prefix_functions = 0
-    }
-    for at, sig in decls.signatures {
-        let op: ?ast::Operator = sig.operator
-        if (
-            op != null
-            && sig.in_file
-            && !sig.written
-            && checker::SignatureKind.of_tag(sig.kind) == checker::SignatureKind.Declared
-            && (sig.file == file_index || op.is_comparison())
-        ) {
-            operators->push(
-                checker::DeclaredOperator{
-                    op: op,
-                    name: sig.name.clone(),
-                    callee: recorded_callee(prefix_functions + u32(at), sig),
-                },
-            )
-        }
     }
     var attached = List<checker::Callee>.new()
     var jobs = List<BodyJob>.new()
@@ -316,15 +367,8 @@ fn one(
     for sig in decls.signatures {
         signatures->push(common::published_signature(sig))
     }
-    // Recoverable parser diagnostics do not stop declaration conformance.
-    let conformed: checker::Conformance = table.conformance(signatures, src, file, mut diagnostics)
-    let declarations_erred: bool = diagnostics.items.len() != parse_diagnostics
-    try stdout::print(
-        "${dir} check ${check}: conformance checked, ${conformed.left_out.len()} records outside the slice [${common::join(conformed.left_out)}], ${diagnostics.items.len()} diagnostics\n",
-        io,
-    )
-    // The module index comes from the check's ordered sources, not from the
-    // functions that happened to reach it.
+    // Module identity and operator registration follow the check's source order,
+    // independent of which bodies reach the image.
     var units = List<checker::Unit>.new()
     for k, u in front.units {
         if k == usize(file_index) {
@@ -333,7 +377,54 @@ fn one(
             units->push(module_unit(u.src, []))
         }
     }
+    var type_names = checker::Names.over(std_assets::PrefixSection.TypeByName)
+    for i, name in decls.types {
+        if type_names->claim(prefix, name, table.frozen_len() + u32(i)).error != null {
+            panic("invalid prefix type name table")
+        }
+    }
     let modules: checker::Modules = checker::Modules.of(front.request.std_modules, units)
+    var operators = List<checker::DeclaredOperator>.new()
+    for k, unit in front.units {
+        if k == usize(file_index) {
+            register_operators(
+                mut operators,
+                table,
+                units,
+                modules,
+                type_names,
+                src,
+                file,
+                decls,
+                u32(k),
+                prefix_functions,
+                mut diagnostics,
+            )
+        } else {
+            var source: diag::Source = unit.src.clone()
+            source.source_index = k
+            let supporting: ast::File = try operator_support(mut source, io)
+            register_operators(
+                mut operators,
+                table,
+                units,
+                modules,
+                type_names,
+                source,
+                supporting,
+                decls,
+                u32(k),
+                prefix_functions,
+                mut diagnostics,
+            )
+        }
+    }
+    let conformed: checker::Conformance = table.conformance(signatures, src, file, mut diagnostics)
+    let declarations_erred: bool = diagnostics.items.len() != parse_diagnostics
+    try stdout::print(
+        "${dir} check ${check}: conformance checked, ${conformed.left_out.len()} records outside the slice [${common::join(conformed.left_out)}], ${diagnostics.items.len()} diagnostics\n",
+        io,
+    )
     for imp in file.imports {
         file_scope.last_import = imp.start
     }
@@ -355,12 +446,6 @@ fn one(
         }
         if function_names->claim(prefix, key, prefix_functions + u32(i)).error != null {
             panic("invalid prefix function name table")
-        }
-    }
-    var type_names = checker::Names.over(std_assets::PrefixSection.TypeByName)
-    for i, name in decls.types {
-        if type_names->claim(prefix, name, table.frozen_len() + u32(i)).error != null {
-            panic("invalid prefix type name table")
         }
     }
     // What every body of the file reads; each function's own inputs are set
@@ -565,7 +650,12 @@ fn one(
         input.place = place
         input.fixed_by = conformed.fixed_by[at].clone()
         if input.fixed_by == null && sig.operator != null {
-            input.fixed_by = input.types.comparison_interface(sig.operator, params[0])
+            for declared_operator in input.operators {
+                if declared_operator.callee.slot == input.fact_key.ordinal {
+                    input.fixed_by = input.types.comparison_interface(sig.operator, params[0])
+                    break
+                }
+            }
         }
         let before: usize = diagnostics.items.len()
         let outcome: checker::BodyOutcome!checker::BodyError
@@ -791,6 +881,19 @@ fn one(
                     io,
                 )
             }
+            if fixture == "operators-declare-reject" {
+                let refused: usize = calls::check_operator_declarations(
+                    mut diagnostics.items,
+                    expected,
+                    kept.skipped,
+                    checked_fns,
+                    last,
+                )
+                try stdout::print(
+                    "${dir} check ${check}: ${refused} operator diagnostic controls refused\n",
+                    io,
+                )
+            }
             ownership::check_projected_diagnostics(fixture, mut diagnostics.items, expected, last)
             if fixture == "projected-ownership-reject" && last {
                 ownership::check_projected_loops(checked_fns)
@@ -935,7 +1038,13 @@ fn one(
     if erred || !last || core_rows == null {
         if diagnostics.items.len() != 0 {
             var rendered = ""
-            let sources: [_]diag::Source = [own src]
+            front.units[usize(file_index)].src = own src
+            var sources = List<diag::Source>.new()
+            for k in 0..<front.units.len() {
+                var source: diag::Source = mem::replace(mut front.units[k].src, diag::Source.empty())
+                source.source_index = k
+                sources->push(own source)
+            }
             diag::render(mut rendered, mut diagnostics.items, sources)
             stderr::print(rendered, io)
         }

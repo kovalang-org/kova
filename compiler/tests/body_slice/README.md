@@ -16,7 +16,7 @@ Add a fixture under [`fixtures/`](fixtures) with its program, its README and any
 | Fact sealing | [seal](src/seal/README.md) |
 | Lowering and graph comparisons | [lowering](src/lowering/README.md) |
 
-A refused fixture may include other modules that provide records and comparison signatures for lookup. The driver checks only the root file's bodies. Each package's notes should say what it checks and what remains outside the slice.
+A refused fixture may include other modules that provide records and operator declarations for lookup. The driver checks only the root file's bodies. Each package's notes should say what it checks and what remains outside the slice.
 
 From the repository root, with a host install built from this tree and its C reader archive:
 

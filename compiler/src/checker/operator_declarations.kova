@@ -1,0 +1,416 @@
+//! Build the local operator index from written headers and resolved signatures.
+//! A rejected declaration still has a function signature (and can have its
+//! body checked), but does not participate in operator lookup.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const NAMED_OPERATOR_FIX: String = "use a named function for an operation that needs this signature"
+
+/// Check which written operands can introduce type parameters. The resolved
+/// signature supplies the resulting parameter slots and merged constraints.
+pub fn (types: TypeStore).check_operator_scope(
+    src: diag::Source,
+    f: ast::Fn,
+    units: []Unit,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    for p in f.params {
+        let written: String = p.type_name.text(src)
+        let base: String = ast::attachment_base(written)
+        if base.len() == written.len() {
+            continue
+        }
+        let i: ?u32 = try names.type_index(types.installed(), modules, src, scope, base)
+        if i == null || types.row(i).generic != i || !types.operator_home(units, src, i) {
+            if written.contains(": ") {
+                diags->add(
+                    src,
+                    p.type_name.start,
+                    "operator-constraint",
+                    "an operator can add constraints only to a local generic operand's own parameters",
+                    "write `${ast::without_type_constraints(written)}` without constraints, using concrete type arguments for a type declared in another module",
+                )
+            }
+            continue
+        }
+        let args: []checked::Type = types.row(i).args
+        let listed: String = written[(base.len() + 1)..<(written.len() - 1)]
+        if !types.same_operand_parameters(args, listed) {
+            diags->add(
+                src,
+                p.type_name.start,
+                "operator-specialisation",
+                "an operator on its module's generic type is declared for the type's own parameters, not for one instance",
+                "write `${base}<${types.args_text(args)}>`, or use a named function for a particular instance",
+            )
+        }
+    }
+}
+
+fn (types: TypeStore).same_operand_parameters(args: []checked::Type, written: String) bool {
+    var n: usize = 0
+    for parameter in written.split(", ") {
+        if n == args.len() {
+            return false
+        }
+        let colon: usize = parameter.index_of(": ") ?? parameter.len()
+        let id: u32 = args[n].named_index() ?? 0
+        if parameter[..<colon] != types.row(id).name {
+            return false
+        }
+        n += 1
+    }
+    return n == args.len()
+}
+
+fn (types: TypeStore).operator_nominal(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if (
+        row.param
+        || row.iface != null
+        || row.array != null
+        || row.pointer
+        || row.func != null
+        || row.c_record != null
+        || (types.slice_item(t) != null && !row.src.in_std())
+    ) {
+        return null
+    }
+    return row.decl(i)
+}
+
+fn (types: TypeStore).operator_number(t: checked::Type) bool {
+    if t.is_number() {
+        return true
+    }
+    let i: ?u32 = t.named_index()
+    return i != null && types.row(i).param && types.row(i).numeric != 0
+}
+
+fn (types: TypeStore).operator_plain(t: checked::Type) bool {
+    return (
+        t != checked::VOID
+        && !t.is_optional()
+        && !t.is_union()
+        && types.iface_in(t) == null
+        && types.capability_in(t) == null
+        && types.is_plain(t)
+    )
+}
+
+fn (types: TypeStore).operator_bare(t: checked::Type) checked::Type {
+    let nominal: ?u32 = types.operator_nominal(t)
+    if nominal != null {
+        return checked::Type.of_named(nominal)
+    }
+    let i: ?u32 = t.named_index()
+    if i != null {
+        let row: TypeRow = types.row(i)
+        // Ptr<T> is a family without a source declaration. AnyPtr is distinct.
+        if row.pointer && row.args[0] != checked::VOID {
+            return checked::Type.of_named(row.decl(i))
+        }
+    }
+    return t
+}
+
+fn (types: TypeStore).local_operand(units: []Unit, src: diag::Source, t: checked::Type) ?u32 {
+    let i: ?u32 = types.operator_nominal(t)
+    if i != null && types.operator_home(units, src, i) {
+        return i
+    }
+    return null
+}
+
+fn (types: TypeStore).operator_home(units: []Unit, src: diag::Source, i: u32) bool {
+    let origin: SourceRef = types.row(i).src
+    match origin {
+        SourceRef.File => return same_module(src, units[usize(origin.index)].src)
+        SourceRef.Std => {
+            let prefix: ?Prefix = types.installed()
+            if prefix != null {
+                return src.in_std && src.module == prefix.std_files().at(usize(origin.index)).module
+            }
+            return false
+        }
+        _ => return false
+    }
+}
+
+fn report_operator_mode(
+    src: diag::Source,
+    p: ast::Param,
+    mode: ast::Mode,
+    comparison: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let word: String
+    if mode.kind == ast::ModeKind.Mut {
+        word = "mut"
+    } else {
+        word = "own"
+    }
+    let form: String
+    if comparison {
+        form = "a comparison"
+    } else {
+        form = "an arithmetic operator"
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: mode.start, end: p.type_name.start, text: "", .. })
+    diags->add_edit(
+        src,
+        mode.start,
+        "operator-mode",
+        "${form} reads its operands; it can't change or take them",
+        "remove `${word}`, leaving `${p.name.text(src)}: ${p.type_name.text(src)}`",
+        own pieces,
+    )
+}
+
+/// Register in declaration order, with the first valid declaration winning.
+/// `d` supplies resolved types and the signature's display name, not the
+/// outcome of resolving the operator. Generic scope construction precedes
+/// this pass; the signature's parameters carry its resolved constraints.
+/// Like signature resolution, this runs even after a written scope diagnostic.
+/// Such a diagnostic fails the check, but does not by itself reserve or bar a key.
+pub fn register_operator(
+    operators: mut List<DeclaredOperator>,
+    types: TypeStore,
+    units: []Unit,
+    src: diag::Source,
+    f: ast::Fn,
+    d: own DeclaredOperator,
+    diags: mut diag::DiagnosticList,
+) {
+    let params: []ParamType = d.callee.types.params
+    let l: checked::Type = params[0].type
+    let r: checked::Type = right_operand(params)
+    let out: checked::Type = d.callee.types.ret ?? checked::VOID
+    let at: u32 = f.name.start
+    let ret: ?ast::Name = f.ret
+    let ret_at: u32
+    if ret != null {
+        ret_at = ret.start
+    } else {
+        ret_at = at
+    }
+    let comparison: bool = d.op.is_comparison()
+    let before: usize = diags.items.len()
+    for i, p in params {
+        let written: ast::Param = f.params[i]
+        let mode: ?ast::Mode = written.mode
+        if mode != null {
+            report_operator_mode(src, written, mode, comparison, mut diags)
+        }
+        if comparison {
+            continue
+        }
+        if p.type == checked::BOOL {
+            diags->add(
+                src,
+                written.type_name.start,
+                "operator-operand",
+                "a `bool` is not an arithmetic operand",
+                "use a named function for a boolean choice, or scale by a number after an explicit conversion",
+            )
+        }
+        if p.type != checked::ERR && !types.operator_plain(p.type) {
+            diags->add(
+                src,
+                written.type_name.start,
+                "operator-operand",
+                "an arithmetic operand must be plain data, not an optional, result, view or capability",
+                NAMED_OPERATOR_FIX.clone(),
+            )
+        }
+    }
+    let returns_view: bool = f.view != null || f.place != null
+    if comparison {
+        if l != checked::ERR && r != checked::ERR && l != r {
+            diags->add(
+                src,
+                f.params[1].type_name.start,
+                "operator-operand",
+                "a comparison reads two operands of the same type",
+                "give both operands the same type, or ${NAMED_OPERATOR_FIX}",
+            )
+        }
+        if out != checked::ERR && (out != checked::BOOL || returns_view) {
+            diags->add(
+                src,
+                ret_at,
+                "operator-result",
+                "a comparison returns a `bool` value",
+                "write `bool` as the result, or ${NAMED_OPERATOR_FIX}",
+            )
+        }
+    } else if out != checked::ERR && (!types.operator_plain(out) || returns_view) {
+        diags->add(
+            src,
+            ret_at,
+            "operator-result",
+            "an arithmetic operator returns plain data, not an optional, result or view",
+            "return a plain-data value, or ${NAMED_OPERATOR_FIX}",
+        )
+    }
+    if (
+        diags.items.len() != before || l == checked::ERR || r == checked::ERR || out == checked::ERR
+    ) {
+        return
+    }
+    let scalar_right: bool = types.operator_number(r)
+    if (
+        !comparison
+        && (
+            types.operator_number(l)
+            || (scalar_right && d.op != ast::Operator.Mul && d.op != ast::Operator.Div)
+        )
+    ) {
+        diags->add(
+            src,
+            at,
+            "operator-scalar",
+            "a number can only be the right operand of a declared `*` or `/`, scaling the left value",
+            "declare `fn (v: T) * (k: N) T` or `fn (v: T) / (k: N) T`; the multiplication also accepts `k * v`",
+        )
+        return
+    }
+    let left_home: ?u32 = types.local_operand(units, src, l)
+    let right_home: ?u32 = types.local_operand(units, src, r)
+    if left_home == null && right_home == null {
+        diags->add(
+            src,
+            at,
+            "operator-home",
+            "an operator is declared in the module that declares one of its operand types",
+            "move the declaration to an operand's module, or ${NAMED_OPERATOR_FIX}",
+        )
+        return
+    }
+    if !comparison {
+        let reason: ?String = operator_result_shape(d.op, l, r, out, scalar_right)
+        if reason != null {
+            diags->add(
+                src,
+                at,
+                "operator-result",
+                reason.clone(),
+                "use the required type in the signature, or ${NAMED_OPERATOR_FIX}",
+            )
+            return
+        }
+    }
+    let homes: [2]?u32 = [left_home, right_home]
+    for i, p in params {
+        if !types.operator_operand_scope(src, f.params[i], p.type, homes[i], mut diags) {
+            return
+        }
+    }
+    let duplicate: ?usize = types.find_operator(operators, d.op, l, r)
+    if duplicate != null {
+        let first: DeclaredOperator = operators[duplicate]
+        let what: String
+        if scalar_right {
+            what = "only one number type can scale a given left type with this operator"
+        } else {
+            what = "an operator can be declared once for a pair of bare operand types; type arguments don't distinguish declarations"
+        }
+        let origin: SourceRef = first.callee.access.src
+        let first_file: String
+        match origin {
+            SourceRef.File => first_file = units[usize(origin.index)].src.name.clone()
+            _ => panic("a local operator without a source file")
+        }
+        diags->add(
+            src,
+            at,
+            "duplicate-operator",
+            "${what}; `${first.name}` is already declared at ${first_file}:${first.line}",
+            "keep one declaration, or give the other operation a function name",
+        )
+        return
+    }
+    var accepted: DeclaredOperator = own d
+    accepted.line = src.line_col(at).line
+    operators->push(own accepted)
+}
+
+fn right_operand(params: []ParamType) checked::Type {
+    if params.len() == 1 {
+        return checked::VOID
+    }
+    return params[1].type
+}
+
+fn (types: TypeStore).operator_right_key(t: checked::Type) checked::Type {
+    if types.operator_number(t) {
+        return checked::ERR
+    }
+    return types.operator_bare(t)
+}
+
+fn operator_result_shape(
+    op: ast::Operator,
+    left: checked::Type,
+    right: checked::Type,
+    out: checked::Type,
+    scale: bool,
+) ?String {
+    if out == left {
+        return null
+    }
+    if scale {
+        return "scaling by a number must return the left operand's type"
+    }
+    if op == ast::Operator.Neg {
+        return "unary `-` must return its operand's type"
+    }
+    if op == ast::Operator.Add && out != right {
+        return "`+` must return one of its operand types"
+    }
+    return null
+}
+
+fn (types: TypeStore).operator_operand_scope(
+    src: diag::Source,
+    written: ast::Param,
+    t: checked::Type,
+    local: ?u32,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let open: bool = types.is_open(t)
+    if local != null {
+        let row: TypeRow = types.row(local)
+        let spelling: String = written.type_name.text(src)
+        if row.generic != null && !open && ast::attachment_base(spelling) == spelling {
+            diags->add(
+                src,
+                written.type_name.start,
+                "operator-specialisation",
+                "a type alias can't specialise an operator on its module's generic type",
+                "write `${row.name}` with its own type parameters, or use a named function for the concrete instance",
+            )
+            return false
+        }
+    } else if open && !types.operator_number(t) {
+        diags->add(
+            src,
+            written.type_name.start,
+            "operator-specialisation",
+            "a generic operand can use type parameters only on a type this module declares",
+            "give that operand a concrete type, or ${NAMED_OPERATOR_FIX}",
+        )
+        return false
+    }
+    return true
+}
