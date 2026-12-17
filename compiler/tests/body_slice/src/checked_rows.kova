@@ -1,0 +1,485 @@
+//! Compare checked bodies, dispatch rows and sealed fact packets.
+
+import std
+import std::hex
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::seam
+import body_slice::common
+import body_slice::calls
+import body_slice::seal
+import body_slice::concurrency
+import body_slice::control
+
+fn checked_receipt(
+    module: mut checked::Module,
+    fns: []common::Checked,
+    input: checker::BodyInput,
+    layouts: checker::Layouts,
+    signatures: []seam::SignatureRow,
+    witnesses: checker::WitnessReplay,
+    assisted: bool,
+    instance_keys: []String,
+    f: seam::Fixture,
+    src: diag::Source,
+    dir: String,
+    fixture: String,
+    expect: mut common::ReceiptExpect,
+    io: std::Io,
+) u32!std::IoError {
+    let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    // The recorded body key of each function row, joined to a function.
+    var claimed = List<bool>.new()
+    for _ in 0..<count {
+        claimed->push(false)
+    }
+    var equal: u32 = 0
+    var fact_equal: u32 = 0
+    var facts_excluded: u32 = 0
+    var differ: u32 = 0
+    var mine_unmatched: u32 = 0
+    var skipped: u32 = 0
+    var recorded: ?seam::CheckedImage = null
+    if instance_keys.len() != 0 {
+        let image: seam::CheckedImage!seam::WireError = f.read_checked()
+        if image.error != null {
+            panic("invalid image for generic witness receipt")
+        }
+        recorded = own image
+    }
+    for fn_ in fns {
+        let label: String
+        if fn_.role == checked::BodyRole.Writable {
+            label = "${fn_.owner}->${fn_.name}"
+        } else {
+            label = fn_.name.clone()
+        }
+        let sig: ?usize = fn_.signature
+        let base_key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
+        let template: bool = sig != null && signatures[sig].type_params != 0
+        let fate: common::Fate = fn_.fate
+        let keyed: ?usize
+        if template {
+            // Templates have no executable body key in the checked image.
+            keyed = common::identity_row(f, common::plain_identity(label))
+        } else {
+            keyed = common::function_row_for_key(f, base_key)
+        }
+        var found: ?usize = keyed
+        // Only the Kova walk can decide that a published body has no key.
+        let local_keyless: bool
+        match fate {
+            common::Fate.Published => local_keyless = !fn_.reached
+            common::Fate.Skipped => local_keyless = true
+        }
+        if found == null && !template && local_keyless {
+            if recorded == null {
+                let read: seam::CheckedImage!seam::WireError = f.read_checked()
+                if read.error != null {
+                    panic("invalid checked image while decoding unkeyed function rows")
+                }
+                recorded = own read
+            }
+            found = common::unkeyed_function_row(recorded.module, fn_, src)
+        }
+        let symbolic: bool = template || (sig != null && witnesses.has_instance_calls(sig))
+        if found != null {
+            if claimed[found] {
+                panic("duplicate function row for ${base_key}")
+            }
+            claimed[found] = true
+            if symbolic && common::function_reached(f, found) != fn_.reached {
+                differ += 1
+                try stdout::print("${dir}: ${label} function reach DIFFERS\n", io)
+                continue
+            }
+        }
+        let id: checked::BodyId
+        match fate {
+            common::Fate.Published => id = fate.body
+            common::Fate.Skipped => {
+                if found != null {
+                    skipped += 1
+                    let key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
+                    try stdout::print(
+                        "${dir}: ${label} checked row SKIPPED: ${key} (${fate.why})\n",
+                        io,
+                    )
+                }
+                continue
+            }
+        }
+        if found == null {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: ${label} checked row UNMATCHED: no recorded row for its body key\n",
+                io,
+            )
+            continue
+        }
+        if symbolic {
+            let why: String
+            if template {
+                why = "generic template's full row is not encoded"
+            } else {
+                if sig == null || recorded == null {
+                    panic("symbolic calls without a concrete image to compare")
+                }
+                let image: checked::Module = recorded.module
+                var reader = checker::WitnessReplay.new(0, 1)
+                reader->add_body(0, image.bodies, image.function_rows()[found].body, true)
+                let calls: List<String> = calls::instance_call_rows(
+                    witnesses,
+                    module.bodies,
+                    sig,
+                    instance_keys,
+                    null,
+                    null,
+                )
+                if !try calls::compare_instance_calls(calls, reader, image, dir, base_key, io) {
+                    differ += 1
+                    continue
+                }
+                why = "only the concrete call targets are compared; the full row needs instance slots"
+            }
+            skipped += 1
+            try stdout::print("${dir}: ${label} checked row skipped: ${why}\n", io)
+            continue
+        }
+        let body: checked::Body = module.bodies.body(id)
+        let sealed: bool = body.facts != null
+        let gap: ?checked::Text = body.fact_gap
+        if !sealed {
+            try seal::fact_refusal(module.bodies, gap, base_key, dir, io)
+        }
+        let end: ?checked::Loc = body.end
+        if end == null {
+            panic("a checked body has no end")
+        }
+        let name_at: diag::LineCol = src.line_col(fn_.name_at)
+        // An operator's identity names its operand types the file declares.
+        var operands = List<String>.new()
+        if fn_.operator != null {
+            for t in fn_.params {
+                let i: ?u32 = t.named_index()
+                if i != null && i >= input.types.frozen_len() {
+                    operands->push(input.types.type_name(t))
+                }
+            }
+        }
+        var decl = seam::FunctionRow{
+            name: fn_.name.clone(),
+            owner: fn_.owner.clone(),
+            on_value: fn_.on_value,
+            package: "root",
+            path: src.name.clone(),
+            loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
+            span: fn_.span,
+            role: fn_.role,
+            formals: u32(fn_.params.len()),
+            reached: fn_.reached,
+            result: fn_.result,
+            view: fn_.view,
+            place: fn_.place,
+            operator: fn_.operator,
+            operands: own operands,
+            ..
+        }
+        var mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::SECTION_FUNCTIONS,
+            row_key,
+            found,
+        )
+        if compared.error != null {
+            panic("invalid checked image object")
+        }
+        let first: ?seam::Departure = compared.first
+        if first != null {
+            differ += 1
+            try stdout::print(
+                "${dir}: ${label} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+                io,
+            )
+        } else {
+            try concurrency::check_group_rows(
+                fixture,
+                mut module.bodies,
+                id,
+                decl,
+                mut mine,
+                f,
+                row_key,
+                found,
+                base_key,
+                dir,
+                io,
+            )
+            if sealed {
+                if compared.opaque != 0 {
+                    panic("sealed facts encoded as opaque rows")
+                }
+                fact_equal += 1
+                equal += 1
+            } else {
+                facts_excluded += 1
+            }
+            let target: String = fn_.expectation_name()
+            if !sealed && gap != null {
+                seal::match_refusal(module.bodies, gap, target, mut expect.fact_refusals)
+            }
+            let needs_facts: ?bool = expect.targets.get(target)
+            if expect.independent && needs_facts != null {
+                control::check_reach(mut decl, module.bodies, id, f, row_key, found, target)
+            }
+            if needs_facts == true && sealed {
+                mine->require_fact_control(f, seam::SECTION_FUNCTIONS, row_key, found)
+            }
+            if needs_facts != null && (!needs_facts || sealed) {
+                expect.targets->remove(target)
+            }
+            if sealed {
+                try stdout::print(
+                    "${dir}: ${label} checked row and facts equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                    io,
+                )
+            } else {
+                try stdout::print("${dir}: ${label} checked tree matched; facts excluded\n", io)
+            }
+        }
+    }
+    // Dispatch slots have no body key. Join them by their declaration
+    // identity, including the interface on inherited slots like `format`.
+    var dispatches = Map<String, usize>.new()
+    for i, c in claimed {
+        if !c {
+            let row: []u8!seam::WireError = f.row(seam::SECTION_FUNCTIONS, row_key, i)
+            if row.error != null {
+                panic("invalid checked image row ${i}")
+            }
+            let identity: ?String = common::row_identity(row)
+            if identity != null && identity.starts_with("V") {
+                dispatches->put(identity.clone(), i)
+            }
+        }
+    }
+    for i, sig in signatures {
+        let owner: ?u32 = sig.owner
+        if (
+            owner == null
+            || owner < input.types.frozen_len()
+            || checker::SignatureKind.of_tag(sig.kind) != checker::SignatureKind.Dispatch
+        ) {
+            continue
+        }
+        let name: String = input.types.row(owner).name
+        let external: ?seam::SignatureSite = sig.dispatch_site
+        let site: seam::SignatureSite
+        let namespace: String
+        if external != null {
+            site = external.clone()
+            namespace = "S${site.module.len()}:${site.module}"
+        } else {
+            let at: diag::LineCol = src.line_col(sig.name_start)
+            site = seam::SignatureSite{
+                path: src.name.clone(),
+                module: "",
+                line: at.line,
+                col: at.col,
+                in_std: false,
+            }
+            namespace = "A0:"
+        }
+        let identity: String = "V${namespace}MA0:${name.len()}:${name}${sig.short.len()}:${sig.short}"
+        let found: ?usize = dispatches.get(identity)
+        if found == null || claimed[found] {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} UNMATCHED: no recorded dispatch row\n",
+                io,
+            )
+            continue
+        }
+        claimed[found] = true
+        let reached: bool = witnesses.reached(i)
+        let loc = checked::Loc{
+            file: module->intern(site.path),
+            line: site.line,
+            col: site.col,
+            in_std: site.in_std,
+        }
+        let function: checked::Function = input.dispatch_function(
+            mut module,
+            layouts,
+            common::published_signature(sig),
+            identity,
+            loc,
+            reached,
+        )
+        let mine: seam::Encoded = seam::encode_dispatch_function(module, function)
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::SECTION_FUNCTIONS,
+            row_key,
+            found,
+        )
+        if compared.error != null {
+            panic("invalid dispatch row ${found}")
+        }
+        let first: ?seam::Departure = compared.first
+        if first == null {
+            equal += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
+                io,
+            )
+        } else {
+            differ += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} dispatch row DIFFERS at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded}\n",
+                io,
+            )
+        }
+    }
+    if instance_keys.len() != 0 && recorded != null {
+        let result: [3]u32 = try calls::witness_receipt(
+            witnesses,
+            module.bodies,
+            signatures,
+            instance_keys,
+            recorded.module,
+            f,
+            mut claimed,
+            dir,
+            io,
+        )
+        skipped += result[0]
+        differ += result[1]
+        mine_unmatched += result[2]
+    }
+    var recorded_unmatched: u32 = 0
+    var elsewhere: u32 = 0
+    for i, c in claimed {
+        if c {
+            continue
+        }
+        if recorded == null {
+            let read: seam::CheckedImage!seam::WireError = f.read_checked()
+            if read.error != null {
+                panic("invalid checked image while decoding unclaimed function keys")
+            }
+            recorded = own read
+        }
+        let constraint: ?String = constraint_row(recorded.module, i, src, input.types, signatures)
+        if constraint != null {
+            skipped += 1
+            try stdout::print(
+                "${dir}: ${constraint} checked row skipped: constraint dispatch not encoded\n",
+                io,
+            )
+            continue
+        }
+        let row: checked::Function = recorded.module.function_rows()[i]
+        let key: ?checked::BodyKey = row.key
+        if key != null && std_instance(recorded.module.bodies, key) {
+            let text: String = String.over(recorded.module.text(key.text))
+            if expect.std_skips.contains(text) {
+                expect.std_skips->remove(text)
+                elsewhere += 1
+                try stdout::print(
+                    "${dir}: ${text} SKIPPED (unported std demand of this fixture)\n",
+                    io,
+                )
+                continue
+            }
+        }
+        recorded_unmatched += 1
+        let shown: String
+        if key != null {
+            shown = String.over(recorded.module.text(key.text)).clone()
+        } else {
+            shown = "no body key"
+        }
+        try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${shown}\n", io)
+    }
+    let independent: u32
+    let carried: u32
+    if assisted {
+        independent = 0
+        carried = equal
+    } else {
+        independent = equal
+        carried = 0
+    }
+    try stdout::print(
+        "${dir}: function rows: ${count} recorded, ${independent} fully equal, ${carried} matched with recorded body inputs, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
+        io,
+    )
+    return differ + recorded_unmatched + mine_unmatched
+}
+
+/// An unkeyed placeholder declaration in the image, not an executable
+/// body. Its owning type parameter and slot name come from the signatures.
+fn constraint_row(
+    m: checked::Module,
+    i: usize,
+    src: diag::Source,
+    types: checker::TypeStore,
+    sigs: []seam::SignatureRow,
+) ?String {
+    let f: checked::Function = m.function_rows()[i]
+    let owner: ?checked::Text = f.owner
+    if f.key != null || f.identity != null || owner == null || m.text(f.file) != src.name.bytes() {
+        return null
+    }
+    for sig in sigs {
+        let p: ?u32 = sig.owner
+        if (
+            p != null
+            && checker::SignatureKind.of_tag(sig.kind) == checker::SignatureKind.Constraint
+            && m.text(f.name) == sig.short.bytes()
+        ) {
+            let name: String = types.row(p).name
+            if m.text(owner) == name.bytes() {
+                return "${name}.${sig.short}"
+            }
+        }
+    }
+    return null
+}
+
+fn where(object: ?u32) String {
+    if object == null {
+        return "the row"
+    }
+    return "object ${object}"
+}
+
+/// Check the key against the decoded origin before consuming a declared skip.
+fn std_instance(b: checked::Bodies, key: checked::BodyKey) bool {
+    let arguments: ?checked::Text = key.arguments
+    if (
+        arguments == null
+        || key.role != checked::BodyRole.Function
+        || key.span.start >= key.span.end
+        || String.over(b.text(key.package)) != "std"
+        || b.text(key.lexical).len() != 0
+    ) {
+        return false
+    }
+    let path: []u8 = b.text(key.path)
+    let args: []u8 = b.text(arguments)
+    return (
+        path.len() != 0
+        && args.len() != 0
+        && String.over(b.text(key.text))
+            == "${hex::encode("std")}\t${hex::encode(path)}\t${key.span.start}\t${key.span.end}\tfunction\tconcrete${hex::encode(args)}"
+    )
+}

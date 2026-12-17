@@ -27,29 +27,6 @@ TEMPLATES = {
     'list_eq': ('list', b'fn (a: List<T: std::Equality>) == (b: List<T>) bool {'),
 }
 
-BYTE_EQUALITY = set('''
-accept array-runs borrows calls choices enums exprs field-places in-results items loop-chunks loops
-match-optional match-optional-wide match-payload members moves operators
-ordered-runs parameter-flow parameter-modes pointers run-item-views scalar-iterators small
-statements strings tasks typed-locals view-locals views
-'''.split())
-
-LIST_STORAGE = '''new tail_room allocation grown_room move_allocation reserve make_tail_room
-clear cleanup'''.split()
-LIST_VALUES = 'push append_copies clone list_eq slice_eq slice_clone'.split()
-
-EXTRA = {
-    'array-runs': {'u64': ['slice_eq']},
-    'in-results': {'u8': ['slice_len']},
-    'items': {'u64': ['slice_eq'], 'bool': ['slice_eq']},
-    'list-chunk-type': {'i16': LIST_STORAGE + LIST_VALUES},
-    'nested-loop-passes': {'i16': ['slice_eq']},
-    'loop-chunks': {'u64': LIST_STORAGE + LIST_VALUES + ['from', 'append']},
-    'ordered-runs': {t: LIST_STORAGE + LIST_VALUES + ['from', 'append'] for t in ('u64', 'bool')},
-    'run-item-views': {'Res': LIST_STORAGE + ['from', 'append']},
-}
-
-
 def declaration_keys(std):
     keys = {}
     for name, (module, header) in TEMPLATES.items():
@@ -61,9 +38,14 @@ def declaration_keys(std):
     return keys
 
 
-def expected_keys(fixture, keys):
-    required = [keys['slice_eq'] + b'1:B2:u8'.hex()] if fixture in BYTE_EQUALITY else []
-    for typ, templates in EXTRA.get(fixture, {}).items():
+def expected_keys(fixture, demands, keys):
+    if not isinstance(demands, dict) or any(
+        not isinstance(templates, list) or any(not isinstance(t, str) or t not in keys for t in templates)
+        for templates in demands.values()
+    ):
+        raise ValueError(f'{fixture}: std_skips must map type names to lists of known std templates')
+    required = []
+    for typ, templates in demands.items():
         arg = f'1:B{len(typ)}:{typ}' if typ != 'Res' else f'1:NA0:L{len(typ)}:{typ}0:'
         required.extend(keys[t] + arg.encode().hex() for t in templates)
     if len(set(required)) != len(required):

@@ -17,6 +17,9 @@ checks, and optionally a `fixture.toml`:
   [fact_refusals]         # first fact gap required for named checked bodies
   unsealed = "a reason"
 
+  [std_skips]             # unported concrete std demands, by type argument and template name
+  u8 = ["slice_eq"]      # byte slice equality, also demanded by stdout output
+
   [diagnostic_exclusions] # bodies whose recorded diagnostics may be skipped, and why
   func = "outside the slice: …"
 
@@ -70,7 +73,7 @@ def main():
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
         unknown = set(spec) - {
             'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals',
-            'independent', 'parse_refusal',
+            'independent', 'parse_refusal', 'std_skips',
         }
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
@@ -97,7 +100,8 @@ def main():
             (config / filename).write_text(
                 ''.join(f'{body}\t{reason}\n' for body, reason in reasons.items()), encoding='utf-8')
         (config / 'std_skips.tsv').write_text(
-            ''.join(f'{key}\n' for key in standard_skips.expected_keys(fixture.name, std_keys)), encoding='utf-8')
+            ''.join(f'{key}\n' for key in standard_skips.expected_keys(fixture.name, spec.get('std_skips', {}), std_keys)),
+            encoding='utf-8')
         targets = {}
         for kind, marker in (('body_targets', ''), ('fact_targets', '+')):
             entries = spec.get(kind, [])
@@ -115,7 +119,7 @@ def main():
         flags = spec.get('flags', [])
         if spec.get('parse_refusal', False):
             if '--invalid' not in flags or package.is_dir() or any(spec.get(key) for key in (
-                'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals', 'independent',
+                'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals', 'independent', 'std_skips',
             )):
                 sys.exit(f'{declared}: parse_refusal requires one invalid source and no body expectations')
             (config / 'parse_refusal').touch()

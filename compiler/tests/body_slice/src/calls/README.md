@@ -1,0 +1,11 @@
+# Calls, generics and witnesses
+
+Use this area for `calls*`, `members*`, `operators*`, `interfaces*`, `twins*`, `fn-pointer*` and `generic-*` fixtures. Mutable-call and borrowed-result expectations live with the [ownership fixtures](../ownership/README.md).
+
+Some compared bytes are not the port's own results. A call target's slot is its declaration position after the prefix functions.
+
+A diagnostic-only generic instance matches by its declaration identity, since it has no executable body key. Both template and instance reach are compared even when their full body rows are outside the slice.
+
+An interface's dispatch rows are compared by declaration identity instead of body key. An ordinary function and its writable twin share a span but have distinct body-key roles.
+
+`generic-step-budget` checks that the first initializer still holds a checked add. Its diagnostic receipt checks the next step separately.

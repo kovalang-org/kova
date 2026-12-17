@@ -1,0 +1,381 @@
+//! Compare lowered bodies against recorded, verified graph frames.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::seam
+import body_slice::common
+import body_slice::concurrency
+import body_slice::control
+import body_slice::ownership
+
+/// The missing root could reach any function. Account for each row without
+/// treating its recorded reach bit (or the presence of a graph) as a root.
+pub fn skip_reach_rows(f: seam::Fixture, dir: String, why: String, io: std::Io) !std::IoError {
+    let read: seam::CheckedImage!seam::WireError = f.read_checked()
+    if read.error != null {
+        panic("invalid checked image for reach refusal")
+    }
+    for i, row in read.module.function_rows() {
+        let name: String = String.over(read.module.text(row.name))
+        try stdout::print("${dir}: function row ${i} `${name}`: reach unverified (${why})\n", io)
+    }
+    let graph_index: String = try common::load("${dir}/graphs.tsv", io)
+    for line in graph_index.lines() {
+        let frame: ?Frame = pre_opt_frame(line)
+        if frame != null {
+            try stdout::print(
+                "${dir}: graph frame 0:${frame.ordinal} [${frame.key}]: reach unverified (${why})\n",
+                io,
+            )
+        }
+    }
+}
+
+pub fn empty_plan(f: common::Checked) core::BodyPlan {
+    var lanes = List<core::Lane>.new()
+    for _ in f.params {
+        lanes->push(core::WORD)
+    }
+    lanes->push(core::Lane.Ptr)
+    return core::BodyPlan{
+        inputs: own lanes,
+        result: core::WORD,
+        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        checked: true,
+        compact_copies: true,
+        snapshot_copies: false,
+        split_record_init: false,
+        ..
+    }
+}
+
+/// Lower each accepted body and compare its verified graph with its frame
+/// in `graphs.rows`. A body whose statements lowering does not take yet, or
+/// whose facts are not sealed yet, is skipped, and named. Returns how many frames differ or are unmatched,
+/// on either side.
+pub fn graphs(
+    module: checked::Module,
+    lower: mut core::BodyLowering,
+    fns: []common::Checked,
+    types: checker::TypeStore,
+    src: diag::Source,
+    options: seam::OptionsRow,
+    assisted: bool,
+    instance_keys: []String,
+    dir: String,
+    receipt: bool,
+    io: std::Io,
+) u32!std::IoError {
+    let graph_index: String = try common::load("${dir}/graphs.tsv", io)
+    let rows: String = try common::load("${dir}/graphs.rows", io)
+    let owners: List<core::EmptyOwnerLayout> = ownership::cleanup_bindings(types, graph_index)
+    var equal: u32 = 0
+    var recorded_inputs: u32 = 0
+    var differ: u32 = 0
+    let package: String = hex::encode("root")
+    var frames = List<Frame>.new()
+    var recorded: u32 = 0
+    var unmatched: u32 = 0
+    if receipt {
+        // Reject bad joins before any comparison or refusal can claim the row.
+        var ordinals = Set<u32>.new()
+        var root_keys = Set<String>.new()
+        for line in graph_index.lines() {
+            let frame: ?Frame = pre_opt_frame(line)
+            if frame == null {
+                continue
+            }
+            recorded += 1
+            let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
+            let duplicate: bool = ordinals.contains(frame.ordinal)
+            ordinals->add(frame.ordinal)
+            if !core::has_verified_frame(rows, 0, frame.ordinal) {
+                unmatched += 1
+                try stdout::print("${site} UNMATCHED: no verified frame in graphs.rows\n", io)
+            } else if duplicate {
+                unmatched += 1
+                try stdout::print("${site} UNMATCHED: duplicate ordinal\n", io)
+            } else if frame.package == package && root_keys.contains(frame.key) {
+                unmatched += 1
+                try stdout::print("${site} UNMATCHED: duplicate body and variant\n", io)
+            } else {
+                if frame.package == package {
+                    root_keys->add(frame.key.clone())
+                }
+                frames->push(own frame)
+            }
+        }
+    }
+    var refusals = Map<String, String>.new()
+    for key in instance_keys {
+        refusals->put("${key}\tbase", "generic instance body and facts are not materialized")
+    }
+    var mine_unmatched: u32 = 0
+    var claimed = Set<u32>.new()
+    for f in fns {
+        let key: String = "${seam::ordinary_body_key("root", src.name, f.span, f.role)}\tbase"
+        let fate: common::Fate = f.fate
+        let id: checked::BodyId
+        match fate {
+            common::Fate.Published => id = fate.body
+            common::Fate.Skipped => {
+                if fate.by_checker {
+                    refusals->put(own key, "${f.name}: checker refused (${fate.why})")
+                }
+                continue
+            }
+        }
+        if !f.reached {
+            continue  // not admitted to lowering
+        }
+        let body: checked::Body = module.bodies.body(id)
+        if body.facts == null {
+            let gap: ?checked::Text = body.fact_gap
+            if gap != null {
+                let reason: String = String.over(module.bodies.text(gap))
+                refusals->put(own key, "${f.name}: fact sealing refused (${reason})")
+            } else {
+                refusals->put(own key, "${f.name}: checked body has errors")
+            }
+            continue
+        }
+        let result: ?checked::Type = f.result
+        var lanes = List<core::Lane>.new()
+        var why: ?String = null
+        let locals: []checked::Local = module.bodies.local_run(body.locals)
+        for i, param in f.params {
+            let lane: ?core::Lane = core::scalar_lane(param)
+            if locals[i].by_ref {
+                why = "parameter passed by address"
+                break
+            }
+            if lane == null {
+                why = "non-scalar parameter"
+                break
+            }
+            lanes->push(lane)
+        }
+        let result_lane: ?core::Lane
+        if result != null {
+            result_lane = core::scalar_lane(result)
+            if why == null && result_lane == null {
+                why = "non-scalar result"
+            }
+        } else {
+            result_lane = null
+        }
+        if why != null {
+            refusals->put(own key, "${f.name}: lowering refused (${why})")
+            continue
+        }
+        // The ordinary convention passes the caller's site after the formals.
+        lanes->push(core::Lane.Ptr)
+        let trace_name: ?String
+        if options.trace {
+            trace_name = f.name.clone()
+        } else {
+            trace_name = null
+        }
+        let plan = core::BodyPlan{
+            inputs: own lanes,
+            result: result_lane,
+            result_home: null,
+            empty_owners: owners.clone(),
+            checked: options.checks,
+            compact_copies: !options.release,
+            // forward-snapshots, path-leaves or memory
+            snapshot_copies: (options.passes & 0x68) != 0,
+            split_record_init: false,
+            sanitizer: options.sanitizer,
+            trace: options.trace,
+            trace_name: own trace_name,
+            literal_switches: (options.settings & 2) != 0,
+            // simplify with its places rule; hoist-invariants
+            input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
+            hoist_invariants: (options.passes & 0x1000) != 0,
+        }
+        let lowered: !core::LowerFault = lower->lower(module, id, plan, core::CallTargets.new())
+        if lowered.error != null {
+            match lowered.error {
+                core::LowerFault.Unsupported => {
+                    refusals->put(
+                        own key,
+                        "${f.name}: lowering refused (${lowered.error.form.text()})",
+                    )
+                    continue
+                }
+                _ => panic("invalid lowering for ${f.name}: ${lowered.error}")
+            }
+        }
+        let facts_id: ?checked::FactsId = module.bodies.body(id).facts
+        if facts_id == null {
+            panic("an unsealed body was lowered")
+        }
+        let facts: checked::Template = (
+            module.bodies
+            .fact_rows()
+            .template(module.bodies.fact_rows().facts(facts_id).template)
+        )
+        let graph: core::Graph = lower.verified_graph()
+        try stdout::print(
+            "${dir}: ${f.name} lowered, occurrences=${facts.occurrences.count} blocks=${graph.block_rows().len()} insts=${graph.inst_rows().len()} check=${f.peaks[0]} fold=${f.peaks[3]} seal=${f.peaks[2]} lower=${lower.peak_resume_rows()}\n",
+            io,
+        )
+        if !receipt {
+            continue
+        }
+        let ordinal: ?u32 = graph_row(frames, key)
+        if ordinal == null {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: ${f.name} graph UNMATCHED: no recorded pre-optimisation frame\n",
+                io,
+            )
+            continue
+        }
+        claimed->add(ordinal)
+        let sig_row = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+        // This driver supplies no direct call targets, only the cleanup book
+        // bindings joined from the recording.
+        let recorded_bindings: bool = graph.references_entries()
+        let compared: core::FrameComparison = core::compare_lowered_graph(
+            rows,
+            0,
+            ordinal,
+            graph,
+            sig_row,
+            lower.payload_rows(),
+            lower.verified_index(),
+            core::Prototypes.new(),
+            recorded_bindings,
+        )
+        if !compared.found {
+            panic("a validated graph frame is absent: ${ordinal}")
+        }
+        if compared.first != null {
+            differ += 1
+            // Write the compared graph and index bytes for inspection.
+            let out: ?String = env::get("KOVA_SLICE_FRAME", io)
+            if out != null {
+                var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
+                try w->write(compared.written[0..<compared.written.len()], io)
+            }
+            try stdout::print(
+                "${dir}: ${f.name} graph frame ${ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
+                io,
+            )
+        } else if recorded_bindings || assisted {
+            recorded_inputs += 1
+        } else {
+            equal += 1
+        }
+    }
+    if !receipt {
+        return 0
+    }
+    // A refusal can account for one real frame of the exact body and variant.
+    var generated: u32 = 0
+    var elsewhere: u32 = 0
+    var not_lowered: u32 = 0
+    for frame in frames {
+        if claimed.contains(frame.ordinal) {
+            continue
+        }
+        let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
+        if frame.package == "-" {
+            generated += 1
+            try stdout::print("${site} skipped: generated graph has no deferred source body\n", io)
+        } else if frame.package != package {
+            elsewhere += 1
+        } else {
+            let why: ?String = refusals.get(frame.key)
+            let by_variant: ?String = frame.generated
+            if by_variant != null {
+                generated += 1
+                try stdout::print("${site} skipped: ${by_variant}\n", io)
+            } else if frame.test_body {
+                not_lowered += 1
+                try stdout::print(
+                    "${site} skipped: test entry and test body lowering are not built here\n",
+                    io,
+                )
+            } else if why != null {
+                not_lowered += 1
+                try stdout::print("${site} skipped: ${why}\n", io)
+            } else {
+                unmatched += 1
+                try stdout::print("${site} UNMATCHED: no comparison or refusal for this key\n", io)
+            }
+        }
+    }
+    try stdout::print(
+        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${recorded_inputs} matched with recorded inputs, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
+        io,
+    )
+    return differ + unmatched + mine_unmatched
+}
+
+/// A lane-0 pre-optimisation `graph` row of `graphs.tsv`. The key holds
+/// package, path, span, role, instance and variant, in receipt order.
+struct Frame {
+    ordinal: u32,
+    package: String,
+    key: String,
+    generated: ?String,
+    test_body: bool,
+}
+
+fn pre_opt_frame(line: String) ?Frame {
+    if !line.starts_with("graph\t0\t") {
+        return null
+    }
+    var fields = List<String>.new()
+    for part in line.split("\t") {
+        fields->push(part.clone())
+        if fields.len() == 11 {
+            break
+        }
+    }
+    if fields.len() < 11 || fields[10] != "pre-opt" {
+        return null
+    }
+    let ordinal: ?u32 = u32.parse(fields[2])
+    if ordinal == null {
+        panic("invalid graph row: ${line}")
+    }
+    return Frame{
+        ordinal: ordinal,
+        package: fields[3].clone(),
+        key: "${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}",
+        generated: generated_variant(fields[9]),
+        test_body: fields[7] == "test_body",
+    }
+}
+
+/// These generated bodies have the enclosing body's span but their own
+/// reserved variants, not the graph of the enclosing body.
+fn generated_variant(variant: String) ?String {
+    if control::iterator_outline(variant) {
+        return "generated iterator pass continuation"
+    }
+    if concurrency::task_wrapper(variant) {
+        return "generated task wrapper"
+    }
+    return null
+}
+
+fn graph_row(frames: []Frame, key: String) ?u32 {
+    for frame in frames {
+        if frame.key == key {
+            return frame.ordinal
+        }
+    }
+    return null
+}

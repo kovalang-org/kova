@@ -1,0 +1,256 @@
+//! Row identities and lookups shared by checked-row comparisons.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::seam
+
+/// What became of one function of the file.
+pub enum Fate {
+    Published {
+        body: checked::BodyId,
+    },
+    /// Not checked, for `why`.
+    Skipped {
+        why: String,
+        by_checker: bool,
+    },
+}
+
+pub struct Checked {
+    /// Its own name: after the dot, of one attached to a record.
+    pub name: String,
+    /// The record it is attached to, as the file writes it.
+    pub owner: ?String = null,
+    pub on_value: bool = false,
+    pub name_at: u32,
+    pub params: List<checked::Type>,
+    pub result: ?checked::Type,
+    /// Its result is a view, marked `in`.
+    pub view: bool = false,
+    pub reached: bool = false,
+    pub signature: ?usize = null,
+    pub role: checked::BodyRole = checked::BodyRole.Function,
+    pub place: checked::ResultPlace = checked::ResultPlace.None,
+    pub span: checked::Span,
+    /// The opening brace of the body, if checked.
+    pub body_open: ?u32 = null,
+    /// The operator it declares.
+    pub operator: ?ast::Operator = null,
+    pub fate: Fate,
+    /// The check's deepest frame stack, local count, sealing stack and
+    /// fold stack.
+    pub peaks: [4]usize = [0, 0, 0, 0],
+}
+
+/// Its written name, qualified when declared on a record.
+fn (f: Checked).qualified_name() String {
+    if f.owner != null {
+        return "${f.owner}.${f.name}"
+    }
+    return f.name.clone()
+}
+
+/// A recorded signature as conformance reads it.
+pub fn published_signature(sig: seam::SignatureRow) checker::PublishedSignature {
+    var params = List<checker::ParamType>.new()
+    for param in sig.params {
+        params->push(
+            checker::ParamType{
+                name: param.name.clone(),
+                type: param.type,
+                writable: param.writable,
+                owned: param.owned,
+                start: param.start ?? 0,
+            },
+        )
+    }
+    let kind: ?checker::SignatureKind = checker::SignatureKind.of_tag(sig.kind)
+    if kind == null {
+        panic("a recorded signature of no kind")
+    }
+    return checker::PublishedSignature{
+        name: sig.name.clone(),
+        short: sig.short.clone(),
+        public: sig.public,
+        owner: sig.owner,
+        on_value: sig.on_value,
+        operator: sig.operator,
+        kind: kind,
+        params: own params,
+        ret: sig.result,
+        view: sig.view,
+        iterator_: sig.iterator_,
+        place: sig.place,
+        misdeclared: sig.misdeclared,
+        type_params: sig.type_params,
+        single_type_param: sig.single_type_param,
+        owner_type_params: sig.owner_type_params,
+        twin: sig.twin,
+        pair: sig.pair,
+        written: sig.written,
+        in_file: sig.in_file && sig.file == 0,
+        name_start: sig.name_start,
+    }
+}
+
+pub fn join(parts: []String) String {
+    var out = ""
+    for p in parts {
+        if out.len() != 0 {
+            out->append(", ")
+        }
+        out->append(p)
+    }
+    return out
+}
+
+pub fn skip_reasons(fns: []Checked) String {
+    var out = ""
+    for f in fns {
+        let fate: Fate = f.fate
+        match fate {
+            Fate.Skipped => {
+                if out.len() != 0 {
+                    out->append(", ")
+                }
+                out->append("${f.name}: ${fate.why}")
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+/// A free declaration in the anonymous root module.
+pub fn plain_identity(name: String) String {
+    return "FA0:N${name.len()}:${name}"
+}
+
+pub fn function_reached(f: seam::Fixture, i: usize) bool {
+    let row: []u8!seam::WireError = f.row(
+        seam::SECTION_FUNCTIONS,
+        seam::section_row_kind(seam::SECTION_FUNCTIONS),
+        i,
+    )
+    if row.error != null {
+        panic("invalid checked image row ${i}")
+    }
+    let reached: bool!seam::WireError = seam::function_reached(row)
+    if reached.error != null {
+        panic("invalid checked function header ${i}")
+    }
+    return reached
+}
+
+pub fn identity_row(f: seam::Fixture, identity: String) ?usize {
+    let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    for i in 0..<count {
+        let row: []u8!seam::WireError = f.row(
+            seam::SECTION_FUNCTIONS,
+            seam::section_row_kind(seam::SECTION_FUNCTIONS),
+            i,
+        )
+        if row.error != null {
+            panic("invalid template row ${i}")
+        }
+        if row_identity(row) == identity {
+            return i
+        }
+    }
+    return null
+}
+
+/// A recorded function row's identity: after its absent pack flags, the
+/// first counted text.
+pub fn row_identity(row: []u8) ?String {
+    if row.len() < 6 || row[0] != 0 || row[1] != 1 {
+        return null
+    }
+    let n = usize(u32.from_little_endian(row[2..<6]))
+    if 6 + n > row.len() {
+        return null
+    }
+    return String.over(row[6..<(6 + n)]).clone()
+}
+
+/// The recorded function row whose body key is this file and span.
+/// An unreached nongeneric function has no body key. Source site and role
+/// identify its row without reading its reach bit, which the receipt compares.
+pub fn unkeyed_function_row(m: checked::Module, f: Checked, src: diag::Source) ?usize {
+    let at: diag::LineCol = src.line_col(f.name_at)
+    for i, row in m.function_rows() {
+        let loc: ?checked::Loc = row.loc
+        if (
+            row.key == null
+            && !row.dispatch
+            && !row.generic
+            && row.twin == (f.role == checked::BodyRole.Writable)
+            && row.iterator_ == (f.role == checked::BodyRole.Iterator)
+            && loc != null
+            && !loc.in_std
+            && loc.line == at.line
+            && loc.col == at.col
+            && m.text(loc.file) == src.name.bytes()
+            && m.text(row.name) == f.name.bytes()
+        ) {
+            return i
+        }
+    }
+    return null
+}
+
+pub fn function_row(
+    f: seam::Fixture,
+    path: String,
+    span: checked::Span,
+    role: checked::BodyRole,
+) ?usize {
+    return function_row_for_key(f, seam::ordinary_body_key("root", path, span, role))
+}
+
+pub fn function_row_for_key(f: seam::Fixture, key: String) ?usize {
+    let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
+    let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    var found: ?usize = null
+    for i in 0..<count {
+        let row: []u8!seam::WireError = f.row(seam::SECTION_FUNCTIONS, row_key, i)
+        if row.error != null {
+            panic("invalid checked image row ${i}")
+        }
+        if ends_with_key(row, key) {
+            found = i
+        }
+    }
+    return found
+}
+
+fn ends_with_key(row: []u8, key: String) bool {
+    let text: []u8 = key
+    if row.len() < text.len() + 4 {
+        return false
+    }
+    let at: usize = row.len() - text.len()
+    return (
+        row[at..<row.len()] == text && row[(at - 4)..<at] == u32.to_little_endian(u32(text.len()))
+    )
+}
+
+/// The writable half of a pair shares a declaration but not a receipt name.
+pub fn (f: Checked).expectation_name() String {
+    if f.role == checked::BodyRole.Writable {
+        let owner: ?String = f.owner
+        if owner == null {
+            panic("a writable twin without a receiver type")
+        }
+        return "${owner}->${f.name}"
+    }
+    return f.qualified_name()
+}

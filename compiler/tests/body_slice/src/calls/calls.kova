@@ -1,0 +1,302 @@
+//! Required checked generic operations and comparisons of concrete calls and witnesses.
+
+import std
+import std::math
+import std::hex
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::seam
+import body_slice::common
+
+pub fn check_budget_step(fixture: String, bodies: checked::Bodies, fns: []common::Checked) {
+    if fixture == "generic-step-budget" {
+        assert_budget_step_retained(bodies, fns[0].fate)
+    }
+}
+
+/// The first initializer still holds a checked `+`, not a constant, wrapping
+/// add, or error node. The diagnostic receipt checks the next step separately.
+fn assert_budget_step_retained(bodies: checked::Bodies, fate: common::Fate) {
+    match fate {
+        common::Fate.Published => {
+            let body: checked::Body = bodies.body(fate.body)
+            if body.stmts.count != 0 {
+                let first: checked::Stmt = bodies.stmt(checked::StmtId{ index: body.stmts.start })
+                match first {
+                    checked::Stmt.Local => {
+                        let value: ?checked::ExprId = first.value
+                        if value != null {
+                            let expr: checked::Expr = bodies.expr(value)
+                            match expr.kind {
+                                checked::ExprKind.Binary => {
+                                    if (
+                                        expr.type == checked::TYPE_U8
+                                        && expr.kind.op == ast::BinOp.Add
+                                    ) {
+                                        return
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    panic("the budget-exhausted step did not retain its checked add")
+}
+
+/// Construct concrete keys from the template's source and the inferred type,
+/// before opening any concrete function row. The one-file body slice only
+/// infers ordinary nominal types declared in its anonymous root module.
+pub fn witness_keys(
+    walk: checker::WitnessReplay,
+    fns: []common::Checked,
+    types: checker::TypeStore,
+    path: String,
+) List<String> {
+    var keys = List<String>.new()
+    for instance in walk.instance_rows() {
+        let named: ?u32 = instance.argument.named_index()
+        if named == null || named < types.frozen_len() || !types.row(named).is_decl(named) {
+            panic("a generic witness argument outside the receipt's nominal type keys")
+        }
+        let name: String = types.row(named).name
+        let nominal: String = "${name.len()}:${name}0:"
+        var found: bool = false
+        for f in fns {
+            if f.signature == instance.signature {
+                if instance.reached {
+                    let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
+                    let args: String = "1:NA0:L${nominal}"
+                    keys->push("${ordinary.trim_suffix("ordinary")}concrete${hex::encode(args)}")
+                } else {
+                    let parent: String = common::plain_identity(f.name)
+                    keys->push("I${parent.len()}:${parent}1:NA0:${nominal}")
+                }
+                found = true
+                break
+            }
+        }
+        if !found {
+            panic("a witness instance without a local source key")
+        }
+    }
+    return keys
+}
+
+/// The port's ordered source sites and concrete target keys, before any
+/// instance body is published. A template call can forward its own bare T.
+pub fn instance_call_rows(
+    walk: checker::WitnessReplay,
+    bodies: checked::Bodies,
+    signature: usize,
+    keys: []String,
+    parameter: ?checked::Type,
+    substituted: ?checked::Type,
+) List<String> {
+    var rows = List<String>.new()
+    for call in walk.call_sites(signature) {
+        let arg: ?checked::Type = call.argument
+        let loc: ?checked::LocId = call.loc
+        if arg == null || loc == null {
+            continue
+        }
+        var concrete: checked::Type = arg
+        if parameter == arg && substituted != null {
+            concrete = substituted
+        }
+        let index: ?usize = walk.instance_index(call.slot, concrete)
+        let at: checked::Loc = bodies.loc(loc)
+        if index == null {
+            rows->push("${at.line}:${at.col}\t(no admitted instance)")
+        } else {
+            rows->push("${at.line}:${at.col}\t${keys[index]}")
+        }
+    }
+    return rows
+}
+
+/// Project the same ordered sites from a captured body, resolving its
+/// concrete slots through KSC keys. Do not deduplicate calls to one target.
+pub fn compare_instance_calls(
+    mine: []String,
+    reader: checker::WitnessReplay,
+    image: checked::Module,
+    dir: String,
+    caller: String,
+    io: std::Io,
+) bool!std::IoError {
+    let meta: ?checked::Image = image.image
+    if meta == null {
+        panic("a checked image without its prefix count")
+    }
+    var want = List<String>.new()
+    let functions: []checked::Function = image.function_rows()
+    for call in reader.call_sites(0) {
+        if (
+            call.slot < meta.prefix_functions
+            || usize(call.slot - meta.prefix_functions) >= functions.len()
+        ) {
+            continue
+        }
+        let target: checked::Function = functions[usize(call.slot - meta.prefix_functions)]
+        let key: ?checked::BodyKey = target.key
+        let loc: ?checked::LocId = call.loc
+        if loc == null || target.in_std {
+            continue
+        }
+        let at: checked::Loc = image.bodies.loc(loc)
+        // Diagnostic-only instances have no executable key. They still have
+        // an identity and still appear in an unreachable body's call row.
+        if key != null && key.arguments != null {
+            want->push("${at.line}:${at.col}\t${String.over(image.text(key.text))}")
+        } else if key == null && target.identity != null {
+            let identity: String = String.over(image.text(target.identity))
+            if identity.starts_with("I") {
+                want->push("${at.line}:${at.col}\t${identity}")
+            }
+        }
+    }
+    let common: usize = math::min(mine.len(), want.len())
+    var equal: usize = 0
+    for i in 0..<common {
+        if mine[i] != want[i] {
+            try stdout::print(
+                "${dir}: ${caller}: concrete call ${i} DIFFERS: ${mine[i]} produced, ${want[i]} recorded\n",
+                io,
+            )
+        } else {
+            equal += 1
+        }
+    }
+    if mine.len() != 0 || want.len() != 0 {
+        try stdout::print(
+            "${dir}: ${caller}: concrete calls: ${want.len()} recorded, ${equal} equal, ${common - equal} differ, ${mine.len() + want.len() - 2 * common} unmatched\n",
+            io,
+        )
+    }
+    return equal == mine.len() && equal == want.len()
+}
+
+/// Compare the (interface, substituted operand type, selected table) words
+/// in each concrete KSC body. The rest of the concrete body is not encoded
+/// by this slice. Returns skipped full rows, differing projections and
+/// unmatched concrete keys, respectively.
+pub fn witness_receipt(
+    mine: checker::WitnessReplay,
+    bodies: checked::Bodies,
+    signatures: []seam::SignatureRow,
+    keys: []String,
+    image: checked::Module,
+    fixture: seam::Fixture,
+    claimed: mut List<bool>,
+    dir: String,
+    io: std::Io,
+) [3]u32!std::IoError {
+    var reader = checker::WitnessReplay.new(0, 1)
+    var outcomes: [3]u32 = [0, 0, 0]
+    var expected: usize = 0
+    var equal: usize = 0
+    var differ: usize = 0
+    var unmatched: usize = 0
+    for i, instance in mine.instance_rows() {
+        let key: String = keys[i]
+        let row: ?usize
+        if instance.reached {
+            row = common::function_row_for_key(fixture, key)
+        } else {
+            row = common::identity_row(fixture, key)
+        }
+        if row == null || claimed[row] {
+            outcomes[2] += 1
+            try stdout::print("${dir}: generic witness body UNMATCHED: ${key}\n", io)
+            continue
+        }
+        claimed[row] = true
+        let function: checked::Function = image.function_rows()[row]
+        if function.reached != instance.reached || (function.key != null) != instance.reached {
+            outcomes[1] += 1
+            try stdout::print("${dir}: ${key}: generic instance reach DIFFERS\n", io)
+            continue
+        }
+        if !instance.reached {
+            // Diagnostic-only rows point back to the symbolic template.
+            // There are no concrete witness sites to compare in that body.
+            outcomes[0] += 1
+            try stdout::print(
+                "${dir}: ${key}: reach equal; witness body skipped (diagnostic-only template)\n",
+                io,
+            )
+            continue
+        }
+        reader->add_body(0, image.bodies, function.body, true)
+        let calls: List<String> = instance_call_rows(
+            mine,
+            bodies,
+            instance.signature,
+            keys,
+            signatures[instance.signature].single_type_param,
+            instance.argument,
+        )
+        let calls_equal: bool = try compare_instance_calls(calls, reader, image, dir, key, io)
+        let sites: List<checked::ExprId> = reader.borrow_sites(0)
+        let selections: []checker::WitnessSelection = mine.selection_rows(instance.selections)
+        expected += sites.len()
+        let common: usize = math::min(sites.len(), selections.len())
+        var differs: bool = sites.len() != selections.len()
+        if differs {
+            unmatched += sites.len() + selections.len() - 2 * common
+            try stdout::print(
+                "${dir}: generic witness count DIFFERS for ${key}: ${selections.len()} produced, ${sites.len()} recorded\n",
+                io,
+            )
+        }
+        for j in 0..<common {
+            let e: checked::Expr = image.bodies.expr(sites[j])
+            let iface: ?u32 = e.type.named_index()
+            match e.kind {
+                checked::ExprKind.Dyn => {
+                    if iface == null {
+                        panic("recorded borrow with no interface")
+                    }
+                    let want = checker::WitnessSelection{
+                        iface: iface,
+                        impl: image.bodies.expr(e.kind.operand).type,
+                        table: e.kind.table,
+                    }
+                    if selections[j] != want {
+                        differs = true
+                        differ += 1
+                        try stdout::print(
+                            "${dir}: generic witness ${j} DIFFERS for ${key}: table ${selections[j].table} produced, ${want.table} recorded\n",
+                            io,
+                        )
+                    } else {
+                        equal += 1
+                    }
+                }
+                _ => panic("recorded witness site with no borrow")
+            }
+        }
+        if differs || !calls_equal {
+            outcomes[1] += 1
+        } else {
+            outcomes[0] += 1
+            try stdout::print(
+                "${dir}: ${key}: ${sites.len()} generic witness rows equal; full body skipped (instance body and facts are not materialized)\n",
+                io,
+            )
+        }
+    }
+    try stdout::print(
+        "${dir}: generic witness rows: ${expected} recorded, ${equal} equal, ${differ} differ, ${unmatched} unmatched\n",
+        io,
+    )
+    return outcomes
+}
