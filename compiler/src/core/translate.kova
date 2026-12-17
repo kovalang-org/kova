@@ -390,6 +390,12 @@ enum LowerFrame {
         loc: checked::Loc,
         left: ?ValueId,
     },
+    TagCompare {
+        occurrence: checked::OccId,
+        equal: bool,
+        right: checked::ExprId,
+        left: ?ValueId,
+    },
     StringCompare {
         occurrence: checked::OccId,
         kind: Comparison,
@@ -1098,6 +1104,39 @@ fn (w: mut BodyLowering)->resume(
             )
             w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
         }
+        LowerFrame.TagCompare => {
+            // Operands must have been evaluated into stable homes: the
+            // right operand runs before either tag is read.
+            let address: ValueId
+            match v {
+                Repr.Object => address = v.address
+                _ => return Form.Expression.unsupported()
+            }
+            let left: ?ValueId = frame.left
+            if left == null {
+                w.frames->push(
+                    LowerFrame.TagCompare{
+                        occurrence: frame.occurrence,
+                        equal: frame.equal,
+                        right: frame.right,
+                        left: address,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+                return null
+            }
+            let first: ValueId = w->read(ENUM_TAG, left)
+            let second: ValueId = w->read(ENUM_TAG, address)
+            let out: ValueId = w->equal_lanes([first, second], frame.equal)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                frame.occurrence,
+                plan,
+                Repr.Lane{ value: out },
+            )
+        }
         LowerFrame.StringCompare => {
             let home: ?ValueId = v.address()
             if home == null {
@@ -1745,6 +1784,27 @@ fn (w: mut BodyLowering)->expression(
                 )
                 if child.source == checked::STRING {
                     w->text_compare_turn(b, plan, at, kind, node.kind.lhs, node.kind.rhs)
+                    return null
+                }
+                let decl: ?checked::TypeDecl = declaration(m, child.source)
+                if (
+                    (kind == Comparison.Eq || kind == Comparison.Ne)
+                    && !child.source.is_optional()
+                    && !child.source.is_union()
+                    && decl != null
+                    && decl.equality
+                    && decl.eq == null
+                    && tag_only(m, decl)
+                ) {
+                    w.frames->push(
+                        LowerFrame.TagCompare{
+                            occurrence: at,
+                            equal: kind == Comparison.Eq,
+                            right: node.kind.rhs,
+                            left: null,
+                        },
+                    )
+                    w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
                     return null
                 }
                 if child.source.is_optional() && (kind == Comparison.Eq || kind == Comparison.Ne) {

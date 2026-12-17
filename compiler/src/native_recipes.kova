@@ -1,64 +1,92 @@
-//! Generated display entries use Plan's private ordinals. Bind the whole
-//! set up front: a parent display can call children emitted after it.
+//! Display definitions use Plan's private ordinals. Bind the whole set
+//! before emitting any of it: a parent can address a later visit or child.
 
+import std::hex
 import kova_selfhost::checked
 import kova_selfhost::core
 
-fn (b: mut NativeBackend)->bind_displays(p: core::Plan) {
-    let rows: []core::DisplayEntry = p.display.entry_rows()
-    if rows.len() == 0 {
-        return
+fn (b: mut NativeBackend)->bind_displays(jobs: []core::DisplayJob) {
+    for job in jobs {
+        // A fragment probe can jump across other, unported recipe families.
+        for _ in b.bindings.count(core::BindingSpace.Private)..<usize(job.row) {
+            b.bindings->add(core::BindingSpace.Private, "", "")
+        }
+        b.bindings->add(core::BindingSpace.Private, job.scope, job.name)
+        b.inputs->bind_display_job(job)
     }
-    let base: u32 = p.display_base()
-    // Only the fragment probe can jump across unported keys and clones.
-    for _ in b.bindings.count(core::BindingSpace.Private)..<usize(base) {
-        b.bindings->add(core::BindingSpace.Private, "", "")
-    }
-    for entry in rows {
-        b.bindings->add(core::BindingSpace.Private, core::DISPLAY_SCOPE, entry.name)
-    }
-    b.inputs->bind_display_entries(base, u32(rows.len()))
 }
 
 fn (w: mut NativePipeline)->compile_display(
     m: checked::Module,
     settings: NativeSettings,
     targets: core::CallTargets,
-    index: u32,
+    job: core::DisplayJob,
     out: mut ImageBuild,
 ) !NativeFault {
-    let entry: core::DisplayEntry = w.plan.display.entry_rows()[usize(index)]
-    let row: u32 = w.plan.display_base() + index
-    if entry.visit != null {
-        return NativeFault.Refused{ row: row, reason: "recursive display needs a walk runner" }
-    }
-    if settings.plan.transport {
-        return NativeFault.Refused{ row: row, reason: "display with lane transport" }
-    }
+    let sanitizer: u8 = settings.plan.sanitizer
     var calls = core::Prototypes.new()
-    let lowered: core::Signature!core::LowerFault = w.lower->lower_display(
-        m,
-        w.plan,
-        entry,
-        targets,
+    let lowered: core::Signature!core::LowerFault
+    match job.kind {
+        core::DisplayJobKind.Entry => {
+            let entry: core::DisplayEntry = w.plan.display.entry_rows()[usize(job.kind.index)]
+            lowered = w.lower->lower_display(m, w.plan, entry, targets, sanitizer, false, mut calls)
+        }
+        core::DisplayJobKind.Runner => {
+            lowered = w.lower->lower_display_runner(w.plan, sanitizer, mut calls)
+        }
+        core::DisplayJobKind.Visit => {
+            let entry: core::DisplayEntry = w.plan.display.entry_rows()[usize(job.kind.index)]
+            lowered = w.lower->lower_display(m, w.plan, entry, targets, sanitizer, true, mut calls)
+        }
+    }
+    if lowered.error != null {
+        return NativeFault.Lower{ row: job.row, fault: lowered.error }
+    }
+    try w->emit_display(job.row, calls, settings.record_transport, mut out)
+}
+
+fn (w: mut NativePipeline)->compile_format_dispatch(
+    settings: NativeSettings,
+    job: core::PlanEntry,
+    row: u32,
+    out: mut ImageBuild,
+) !NativeFault {
+    var calls = core::Prototypes.new()
+    let lowered: core::Signature!core::LowerFault = w.lower->lower_format_dispatch(
+        job,
         settings.plan.sanitizer,
-        false,
         mut calls,
     )
     if lowered.error != null {
         return NativeFault.Lower{ row: row, fault: lowered.error }
     }
-    if calls.rows.len() != 0 {
-        return NativeFault.Refused{ row: row, reason: "display with indirect calls" }
-    }
+    try w->emit_display(row, calls, settings.record_transport, mut out)
+}
+
+fn (w: mut NativePipeline)->emit_display(
+    row: u32,
+    calls: core::Prototypes,
+    record: bool,
+    out: mut ImageBuild,
+) !NativeFault {
     let id: ?u32 = w.native.inputs.entries.get(row)
     if id == null {
         panic("a planned display has no prototype")
     }
+    // Generated display has a fixed signature, but a written formatter
+    // it calls can transport its receiver. Verify against physical ABIs.
+    let rewritten: bool = w.lower->transport_to(w.plan, null, mut w.physical)
+    let graph: core::Graph
+    if rewritten {
+        graph = w.physical
+    } else {
+        graph = w.lower.verified_graph()
+    }
     w.native.inputs.rules.after_pass = false
-    try w.native->compile(
-        w.lower.verified_graph(),
+    let compiled: !NativeFault = w.native->compile_body(
+        graph,
         w.lower.payload_rows(),
+        calls,
         core::NoLayouts{},
         id,
         core::BindingSpace.Private,
@@ -66,4 +94,26 @@ fn (w: mut NativePipeline)->compile_display(
         null,
         mut out,
     )
+    if rewritten {
+        if compiled.error == null && record {
+            let name: core::BindingName = w.native.bindings.name(core::BindingSpace.Private, row)
+            let scope: String = hex::encode(w.native.bindings.text_of(name.scope))
+            let spelling: String = hex::encode(w.native.bindings.text_of(name.spelling))
+            let payloads: core::Payloads = w.lower.payload_rows()
+            let shapes: core::Prototypes = w.native.inputs.shapes
+            w.transported->push(
+                NativeTransport{
+                    key: "-\t-\t0\t0\tgenerated\tordinary\t${scope}:${spelling}",
+                    translated: w.lower
+                    .verified_graph()
+                    .recipe_transport_part(payloads, shapes, id, calls),
+                    physical: graph.recipe_transport_part(payloads, shapes, id, calls),
+                },
+            )
+        }
+        w.physical->reset()
+    }
+    if compiled.error != null {
+        return compiled.error
+    }
 }
