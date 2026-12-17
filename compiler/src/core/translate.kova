@@ -91,7 +91,7 @@ pub enum Form implements std::Equality {
     InFormal,
     /// Assignment through an index, a bound place or a declared operator.
     PlaceAssignment,
-    /// A `match` on an optional or a string.
+    /// A match subject without a lowered dispatch.
     Match,
     /// A call through a value, with reversed operands, or to a callee without a lane entry.
     Call,
@@ -119,7 +119,7 @@ pub fn (f: Form).text() String {
         Form.Anonymous => return "an anonymous function"
         Form.InFormal => return "an `in` formal"
         Form.PlaceAssignment => return "an assignment through an index or operator"
-        Form.Match => return "a `match` on an optional or a string"
+        Form.Match => return "a `match` on an optional or unsupported subject"
         Form.Call => return "a call through a value or to a callee without a lane entry"
         Form.CallOperand => return "a call operand not passed by value"
         Form.Callback => return "a function value as a formal"
@@ -290,6 +290,14 @@ enum LowerFrame {
         right: checked::ExprId,
         loc: checked::Loc,
         left: ?ValueId,
+    },
+    StringCompare {
+        occurrence: checked::OccId,
+        kind: Comparison,
+        right: checked::ExprId,
+        left: ?ValueId,
+        literal: ?checked::Text,
+        literal_on_right: bool,
     },
     /// `&&` or `||` waiting for its right operand, evaluated only on the
     /// edge that needs it; `done` joins both edges.
@@ -841,6 +849,42 @@ fn (w: mut BodyLowering)->resume(
             )
             w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
         }
+        LowerFrame.StringCompare => {
+            let home: ?ValueId = v.address()
+            if home == null {
+                return LowerFault.BadFacts
+            }
+            let left: ?ValueId = frame.left
+            if left == null {
+                w.frames->push(
+                    LowerFrame.StringCompare{
+                        occurrence: frame.occurrence,
+                        kind: frame.kind,
+                        right: frame.right,
+                        left: home,
+                        literal: frame.literal,
+                        literal_on_right: frame.literal_on_right,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.right, place: false })
+                return null
+            }
+            let value: ValueId
+            let literal: ?checked::Text = frame.literal
+            if literal != null {
+                let tested: ValueId
+                if frame.literal_on_right {
+                    tested = left
+                } else {
+                    tested = home
+                }
+                value = w->equal_text_literal(tested, b.text(literal), frame.kind)
+            } else {
+                value = w->compare_text(left, home, frame.kind)
+            }
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return Repr.Lane{ value: value }
+        }
         LowerFrame.Logic => {
             let lane: ValueId = try v.lane()
             if w.graph.lane(lane) != Lane.Bool {
@@ -1219,13 +1263,18 @@ fn (w: mut BodyLowering)->expression(
             if node.kind.op == ast::BinOp.Default {
                 return Form.Expression.unsupported()
             }
-            if node.kind.op == ast::BinOp.Eq || node.kind.op == ast::BinOp.Ne {
+            let kind: ?Comparison = comparison(node.kind.op)
+            if kind != null {
                 let child: checked::ValueRow = try value_of(
                     b,
                     body,
                     checked::OccId{ index: cursor.next },
                 )
-                if child.source.is_optional() {
+                if child.source == checked::STRING {
+                    w->text_compare_turn(b, plan, at, kind, node.kind.lhs, node.kind.rhs)
+                    return null
+                }
+                if child.source.is_optional() && (kind == Comparison.Eq || kind == Comparison.Ne) {
                     w.frames->push(
                         LowerFrame.OptionalTest{
                             turn: OptionalTest{

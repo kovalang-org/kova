@@ -36,13 +36,15 @@ struct RangeState {
     reversed: bool,
 }
 
-/// An open `match` on a scalar.
+/// An open `match`: scalar tests interleave with arms, while a switch or
+/// string dispatch tests all its keys before emitting any arm.
 struct MatchState {
     site: checked::OccId,
     values: checked::Run<checked::Values>,
     arms: checked::Run<u32>,
     blocks: checked::Run<checked::Block>,
-    /// The next value to test.
+    strings: checked::Run<checked::Text>,
+    /// The next value to test, or the next arm when dispatch is complete.
     next: u32,
     scalar: ?ValueId = null,
     join: ?BlockId = null,
@@ -52,8 +54,7 @@ struct MatchState {
     last: bool = false,
     /// The bindings chosen before the arm.
     chosen: u32 = 0,
-    /// A switch dispatches to each arm but the last from its own block,
-    /// these blocks in arm order and then the last arm's.
+    /// A prebuilt dispatch's contiguous arm blocks, including the default.
     arms_from: ?BlockId = null,
 }
 
@@ -152,6 +153,7 @@ fn (w: mut BodyLowering)->control(
                     values: x.values,
                     arms: x.arms,
                     blocks: x.blocks,
+                    strings: x.strings,
                     next: 0,
                     ..
                 },
@@ -482,7 +484,7 @@ fn (w: mut BodyLowering)->range_end(
     try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
 }
 
-/// A `match` subject, as the scalar its arms test.
+/// Dispatch a string subject, or get the scalar that the arms test.
 fn (w: mut BodyLowering)->match_subject(
     m: checked::Module,
     body: Lowered,
@@ -496,6 +498,15 @@ fn (w: mut BodyLowering)->match_subject(
         body,
         checked::OccId{ index: site.index + 1 },
     )
+    if subject.source == checked::STRING {
+        let home: ?ValueId = v.address()
+        if home == null {
+            return LowerFault.BadFacts
+        }
+        try w->match_strings(m.bodies, state, home)
+        try w->match_next(m, body, state, false, plan)
+        return
+    }
     let tested: ValueId
     match v {
         Repr.Lane => tested = v.value
@@ -729,11 +740,6 @@ fn (w: mut BodyLowering)->match_next(
         w.frames->push(LowerFrame.Block{ stmts: arm_block.stmts, end: arm_block.end })
         return
     }
-    let tested: ?ValueId = st.scalar
-    if tested == null {
-        return LowerFault.BadFacts
-    }
-    let lane: Lane = w.graph.lane(tested)
     let values: []checked::Values = m.bodies.values_run(st.values)
     let arms: []u32 = m.bodies.word_run(st.arms)
     if values.len() != arms.len() {
@@ -746,6 +752,11 @@ fn (w: mut BodyLowering)->match_next(
     }
     var block: u32 = last
     if at < values.len() {
+        let tested: ?ValueId = st.scalar
+        if tested == null {
+            return LowerFault.BadFacts
+        }
+        let lane: Lane = w.graph.lane(tested)
         block = arms[at]
         if block > last {
             return LowerFault.BadFacts
@@ -822,7 +833,7 @@ fn (w: mut BodyLowering)->deliver(
                 if from.source != home.source || from.mode != home.mode {
                     return Form.ResultHome.unsupported()
                 }
-                try w->install(m, home.source, layout, ValueId{ index: 0 }, v)
+                try w->install(m, home, layout, ValueId{ index: 0 }, v)
             } else if result != null {
                 lane = try w->lane_of(result, v)
                 if w.graph.lane(lane) != result {
@@ -964,7 +975,7 @@ fn (w: mut BodyLowering)->assign_value(
         let bits: ValueId = w->widen(value, lane, store)
         w->write(place.address, bits)
     } else {
-        try w->install(m, ty.source, layout, place.address, v)
+        try w->install(m, ty, layout, place.address, v)
     }
     try w->actions(m.bodies, body, site, checked::PointRole.Install, plan, x.loc)
 }

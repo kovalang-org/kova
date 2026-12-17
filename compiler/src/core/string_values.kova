@@ -1,6 +1,10 @@
 //! The text descriptor shared with the runtime: an address, a count and
 //! a capacity. Literals have no allocation to release.
 
+import kova_selfhost::checked
+
+const STRING_COUNT_OFFSET: u32 = 8
+const INLINE_TEXT_LIMIT: u32 = 16
 const STRING_EXTENT: Extent = Extent{ size: u32(STRING_BYTES), alignment: 8 }
 const STRING_CAP_OFFSET: u32 = 16
 
@@ -24,11 +28,296 @@ fn (w: mut BodyLowering)->text_literal(bytes: []u8) Repr {
     let home: ValueId = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
     let items: ValueId = w->text_address(bytes)
     w->write(home, items)
-    let count_at: ValueId = w->item_address(home, 8)
+    let count_at: ValueId = w->item_address(home, STRING_COUNT_OFFSET)
     let count: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(bytes.len()) })
     w->write(count_at, count)
     let capacity_at: ValueId = w->item_address(home, STRING_CAP_OFFSET)
     let capacity: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
     w->write(capacity_at, capacity)
     return Repr.Object{ address: home, reusable: false, snapshot: false }
+}
+
+fn (w: mut BodyLowering)->text_count(home: ValueId) ValueId {
+    return w->read(WORD, w->item_address(home, STRING_COUNT_OFFSET))
+}
+
+fn short_text(b: checked::Bodies, expr: checked::ExprId) ?checked::Text {
+    let kind: checked::ExprKind = b.expr(expr).kind
+    match kind {
+        checked::ExprKind.String => {
+            if kind.text.count() <= INLINE_TEXT_LIMIT {
+                return kind.text
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: mut BodyLowering)->text_compare_turn(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    at: checked::OccId,
+    kind: Comparison,
+    left: checked::ExprId,
+    right: checked::ExprId,
+) {
+    // Unsanitized release compares a short literal in place, but still
+    // evaluates both operands and runs their checked actions in order.
+    var literal: ?checked::Text = null
+    let on_right: bool
+    if (
+        !plan.compact_copies
+        && plan.sanitizer == 0
+        && (kind == Comparison.Eq || kind == Comparison.Ne)
+    ) {
+        literal = short_text(b, right)
+        on_right = literal != null
+        if !on_right {
+            literal = short_text(b, left)
+        }
+    } else {
+        on_right = false
+    }
+    w.frames->push(
+        LowerFrame.StringCompare{
+            occurrence: at,
+            kind: kind,
+            right: right,
+            left: null,
+            literal: literal,
+            literal_on_right: on_right,
+        },
+    )
+    w.frames->push(LowerFrame.Expr{ expr: left, place: false })
+}
+
+fn (w: mut BodyLowering)->compare_text(left: ValueId, right: ValueId, kind: Comparison) ValueId {
+    if kind != Comparison.Eq && kind != Comparison.Ne {
+        let a: [2]ValueId = w->text_lanes(left)
+        let b: [2]ValueId = w->text_lanes(right)
+        return w->runtime_text_compare(runtime("compare_string"), [a[0], a[1], b[0], b[1]], kind)
+    }
+    let count: ValueId = w->text_count(left)
+    let count2: ValueId = w->text_count(right)
+    let done: BlockId = w.graph->block([Lane.Bool])
+    let differ: BlockId = w.graph->block([])
+    let same_count: ValueId = w->equal_lanes([count, count2], true)
+    let compare: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: same_count, yes: compare, no: differ })
+    w.graph->begin(compare)
+    let a: ValueId = w->read(Lane.Ptr, left)
+    let b: ValueId = w->read(Lane.Ptr, right)
+    let same: ValueId = w->equal_byte_runs(a, b, count)
+    w->jump_with(done, same)
+    w.graph->begin(differ)
+    w->text_comparison_exit(done, false)
+    w.graph->begin(done)
+    let result = ValueId{ index: w.graph.basic(done).params.start }
+    if kind == Comparison.Eq {
+        return result
+    }
+    let no: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+    return w->equal_lanes([result, no], true)
+}
+
+fn (w: mut BodyLowering)->equal_byte_runs(left: ValueId, right: ValueId, count: ValueId) ValueId {
+    return w->runtime_text_compare(RUNTIME_BYTES_EQUAL, [left, right, count], Comparison.Eq)
+}
+
+fn (w: mut BodyLowering)->runtime_text_compare(
+    callee: u32,
+    args: []ValueId,
+    kind: Comparison,
+) ValueId {
+    let result: ?ValueId = w->runtime_value(TEXT_COMPARE_RESULT, callee, args)
+    if result == null {
+        panic("text comparison must return an ordering")
+    }
+    let zero: ValueId = w.graph->emit(TEXT_COMPARE_RESULT, Op.Iconst{ bits: 0 })
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [result, zero] })
+}
+
+fn (w: mut BodyLowering)->equal_text_literal(home: ValueId, bytes: []u8, kind: Comparison) ValueId {
+    let count: ValueId = w->text_count(home)
+    let len: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(bytes.len()) })
+    if bytes.len() == 0 {
+        return w.graph->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [count, len] })
+    }
+    let same_count: ValueId = w->equal_lanes([count, len], true)
+    let compare: BlockId = w.graph->block([])
+    let hit: BlockId = w.graph->block([])
+    let miss: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([Lane.Bool])
+    w.graph->end(Term.Branch{ cond: same_count, yes: compare, no: miss })
+    w.graph->begin(compare)
+    let items: ValueId = w->read(Lane.Ptr, home)
+    let run: LiteralRun = w->literal_run(items, bytes.len())
+    w->branch_literal(run, bytes, hit, miss)
+    w.graph->begin(hit)
+    w->text_comparison_exit(done, kind == Comparison.Eq)
+    w.graph->begin(miss)
+    w->text_comparison_exit(done, kind == Comparison.Ne)
+    w.graph->begin(done)
+    return ValueId{ index: w.graph.basic(done).params.start }
+}
+
+fn (w: mut BodyLowering)->text_comparison_exit(done: BlockId, value: bool) {
+    let bits: u64
+    if value {
+        bits = 1
+    } else {
+        bits = 0
+    }
+    let yes: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: bits })
+    w->jump_with(done, yes)
+}
+
+/// The first load is shared by all literals on the same nonempty length edge.
+struct LiteralRun {
+    items: ValueId,
+    head: ValueId,
+    width: usize,
+}
+
+fn (w: mut BodyLowering)->literal_run(items: ValueId, len: usize) LiteralRun {
+    var width = usize(WORD.bytes())
+    for width > len {
+        width /= 2
+    }
+    let lane = Lane.Int{ bits: u8(width * 8), signed: false }
+    let head: ValueId = w->read(lane, items)
+    return LiteralRun{ items: items, head: head, width: width }
+}
+
+fn (w: mut BodyLowering)->branch_literal(
+    run: LiteralRun,
+    bytes: []u8,
+    hit: BlockId,
+    miss: BlockId,
+) {
+    let prefix: ValueId = w->equal_literal_word(run.head, bytes[0..<run.width])
+    if bytes.len() == run.width {
+        w.graph->end(Term.Branch{ cond: prefix, yes: hit, no: miss })
+        return
+    }
+    let tail: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: prefix, yes: tail, no: miss })
+    w.graph->begin(tail)
+    let fits: ValueId
+    if bytes.len() <= usize(INLINE_TEXT_LIMIT) {
+        // An overlapping load is safe: it ends at the last byte.
+        let offset: usize = bytes.len() - run.width
+        let word: ValueId = w->read(w.graph.lane(run.head), w->item_address(run.items, u32(offset)))
+        fits = w->equal_literal_word(word, bytes[offset..])
+    } else {
+        let literal: ValueId = w->text_address(bytes[run.width..])
+        let items: ValueId = w->item_address(run.items, u32(run.width))
+        let len: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(bytes.len() - run.width) })
+        fits = w->equal_byte_runs(items, literal, len)
+    }
+    w.graph->end(Term.Branch{ cond: fits, yes: hit, no: miss })
+}
+
+/// A length bucket's chain of pattern indices, in checked order.
+struct TextBucket {
+    length: u32,
+    first: usize,
+    last: usize,
+}
+
+fn (w: mut BodyLowering)->match_strings(b: checked::Bodies, state: u32, home: ValueId) !LowerFault {
+    let st: MatchState = w.matches[usize(state)]
+    let values: []checked::Values = b.values_run(st.values)
+    let arms: []u32 = b.word_run(st.arms)
+    let strings: []checked::Text = b.text_run(st.strings)
+    if values.len() != arms.len() {
+        return LowerFault.BadFacts
+    }
+    if values.len() == 0 {
+        return
+    }
+    // Group by first occurrence of each length, preserving key order within
+    // it. The links share one buffer rather than allocating for each length.
+    var lengths = Map<u32, usize>.new()
+    var groups = List<TextBucket>.new()
+    let end: usize = values.len()
+    var links = List<usize>.filled(end, end)
+    for i, key in values {
+        if (
+            key.min != key.max
+            || key.min.high != 0
+            || key.min.low >= u64(strings.len())
+            || arms[i] >= st.blocks.count
+        ) {
+            return LowerFault.BadFacts
+        }
+        let length: u32 = strings[usize(key.min.low)].count()
+        let bucket: ?usize = lengths.get(length)
+        if bucket != null {
+            links[groups[bucket].last] = i
+            groups[bucket].last = i
+        } else {
+            lengths->put(length, groups.len())
+            groups->push(TextBucket{ length: length, first: i, last: i })
+        }
+    }
+
+    // Emit all dispatch tests before the arms, but consume the arm facts in
+    // their original order, as for an integer switch.
+    let first: u32 = u32(w.graph.block_rows().len())
+    for _ in 0..<st.blocks.count {
+        w.graph->block([])
+    }
+    let fallback = BlockId{ index: first + st.blocks.count - 1 }
+    w.matches[usize(state)].arms_from = BlockId{ index: first }
+    let count: ValueId = w->text_count(home)
+    for bucket, group in groups {
+        let same_length: BlockId
+        if group.length == 0 {
+            same_length = BlockId{ index: first + arms[group.first] }
+        } else {
+            same_length = w.graph->block([])
+        }
+        var next_length: BlockId = fallback
+        if bucket + 1 != groups.len() {
+            next_length = w.graph->block([])
+        }
+        let len: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(group.length) })
+        let same: ValueId = w->equal_lanes([count, len], true)
+        w.graph->end(Term.Branch{ cond: same, yes: same_length, no: next_length })
+        if group.length != 0 {
+            w.graph->begin(same_length)
+            let items: ValueId = w->read(Lane.Ptr, home)
+            let run: LiteralRun = w->literal_run(items, usize(group.length))
+            var i: usize = group.first
+            for i != end {
+                let following: usize = links[i]
+                var miss: BlockId = fallback
+                if following != end {
+                    miss = w.graph->block([])
+                }
+                let hit = BlockId{ index: first + arms[i] }
+                let bytes: []u8 = b.text(strings[usize(values[i].min.low)])
+                w->branch_literal(run, bytes, hit, miss)
+                if following != end {
+                    w.graph->begin(miss)
+                }
+                i = following
+            }
+        }
+        if next_length != fallback {
+            w.graph->begin(next_length)
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->equal_literal_word(word: ValueId, bytes: []u8) ValueId {
+    // The supported cores are little-endian.
+    var bits: u64 = 0
+    for i, byte in bytes {
+        bits = bits | (u64(byte) << (u64(i) * 8))
+    }
+    let literal: ValueId = w.graph->emit(w.graph.lane(word), Op.Iconst{ bits: bits })
+    return w->equal_lanes([word, literal], true)
 }
