@@ -477,11 +477,18 @@ fn (input: CheckInput).attempt(
     var units: List<checker::Unit> = own parsed
     var rewrites = List<SourceRewrite>.new()
     var formatter = parser::FormatWorkspace.new()
+    // What only emission lacks refuses after the check, and only a check
+    // without errors: an erroneous package's report needs no image.
+    var emission_gap: ?checker::CheckGap = null
     for u in mut units {
-        if input.program && u.src.is_program() {
-            if !inv.enabled {
-                return check_refusal(u.src.name, "cmd program emission")
+        if input.program && u.src.is_program() && !inv.enabled && emission_gap == null {
+            emission_gap = checker::CheckGap{
+                reason: "cmd program emission",
+                file: u.src.name.clone(),
+                at: diag::LineCol{ line: 1, col: 1 },
             }
+        }
+        if input.program && u.src.is_program() && inv.enabled {
             inv->skip("cmd program emission", u.src.name, "program declarations and bodies")
             // An omitted program supplies neither declarations nor C imports.
             u.file.decls->clear()
@@ -541,11 +548,8 @@ fn (input: CheckInput).attempt(
     if input.test_filter != null {
         project_tests(mut units, input.test_filter)
     }
-    if input.program {
-        let unsupported: ?checker::CheckGap = program_gap(units, input.tests)
-        if unsupported != null {
-            return CheckAttempt.Refused{ gap: unsupported.clone() }
-        }
+    if input.program && emission_gap == null {
+        emission_gap = program_gap(units, input.tests)
     }
     if read.packages.root == null {
         for u in units {
@@ -597,6 +601,20 @@ fn (input: CheckInput).attempt(
     }
     diag::sort(mut reports.items)
     diag::drop_hidden(mut reports.items)
+    // A development test reaches no program's `main`, whose errors Zig then
+    // reports as warnings; this check keeps them errors. A focused test reads
+    // only the modules its files reach, and this check reads them all.
+    let dev_program: bool = emission_gap != null && emission_gap.reason == "cmd program emission"
+    if (
+        emission_gap != null
+        && (
+            !checker::has_error(reports.items)
+            || (dev_program && input.tests && !input.release)
+            || input.test_filter != null
+        )
+    ) {
+        return CheckAttempt.Refused{ gap: emission_gap.clone() }
+    }
     let has_main: bool = image.main != null
     var pack: ?std_assets::Pack = null
     let module: ?checked::Module

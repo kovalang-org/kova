@@ -3,6 +3,8 @@
 import std
 import std::fs
 import std::path
+import std::stderr
+import std::stdout
 import kova_selfhost::diag
 import kova_selfhost::package
 
@@ -16,6 +18,11 @@ struct CommandTarget {
 
 enum TargetSelection {
     MissingManifest,
+    // A manifest that stops file discovery: its diagnostics, rendered, are the
+    // whole report, as Zig's `noFiles` prints them.
+    Diagnosed {
+        output: String,
+    },
     Selected {
         target: CommandTarget,
     },
@@ -120,10 +127,22 @@ fn select_package(
     tests: bool,
     io: std::Io,
 ) TargetSelection!std::IoError {
-    var reports = diag::DiagnosticList{ .. }
+    var reports = diag::DiagnosticList.capturing_lines()
     var layout = package::Layout.new()
     let local: package::Local = try package::local_files(dir, programs, mut layout, mut reports, io)
     let manifest: ?package::Manifest = local.manifest
+    // Zig prints such a report this way for a whole package from its root
+    // only; elsewhere, or for a focused test, it writes it all to stderr.
+    if (
+        local.files.len() == 0
+        && reports.items.len() != 0
+        && scope.whole_package()
+        && try fs::realpath(".", io) == root
+    ) {
+        var shown = ""
+        reports->render_captured(mut shown)
+        return TargetSelection.Diagnosed{ output: own shown }
+    }
     if manifest == null || reports.items.len() != 0 {
         return TargetSelection.Refused{ reason: "package layout or manifest diagnostics" }
     }
@@ -146,4 +165,22 @@ fn select_package(
             test_scope: scope.clone(),
         },
     }
+}
+
+fn (scope: TestScope).whole_package() bool {
+    match scope {
+        TestScope.All => return true
+        _ => return false
+    }
+}
+
+// `kova test` prints a manifest's report on stdout, `build` and `run` on
+// stderr; each exits 1.
+fn diagnosed_target(output: String, on_stdout: bool, io: std::Io) u8!std::IoError {
+    if on_stdout {
+        try stdout::print(output, io)
+    } else {
+        stderr::print(output, io)
+    }
+    return 1
 }
