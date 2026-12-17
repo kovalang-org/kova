@@ -10,10 +10,8 @@
 //! Each name used is recorded for the header's published row
 //! (`header_rows`), which the side file checks against `c.h`.
 //!
-//! What this port doesn't check yet leaves the body outside the slice: a C
-//! pointer used as a value, structs and function pointers, a function's
-//! address, a variadic argument a literal or a pointer gives, and `mut`
-//! arguments.
+//! Unported forms leave the body outside the slice: a C function's address,
+//! function pointers, writable borrows and some C record fields.
 
 import std::ascii
 import std::math
@@ -41,6 +39,7 @@ pub struct ForeignHeader {
     macros: Map<String, u32> = Map<String, u32>.new(),
     globals: Map<String, u32> = Map<String, u32>.new(),
     enums: Map<String, u32> = Map<String, u32>.new(),
+    records: Map<String, u32> = Map<String, u32>.new(),
 }
 
 pub fn ForeignHeader.of(
@@ -77,6 +76,9 @@ pub fn ForeignHeader.of(
     }
     for k, row in h.table.enums() {
         h.enums->put(h.text(row.name), u32(k))
+    }
+    for k, row in h.table.records() {
+        h.records->put(h.text(row.name), u32(k))
     }
     return h
 }
@@ -411,27 +413,6 @@ fn scientific(x: f64) String {
 
 // ---- Names in a body ----
 
-/// A C name a body used, and whether its use declares it: the order and
-/// values the type job is given when the body is published.
-pub struct ForeignUse {
-    pub name: String,
-    pub declares: bool,
-}
-
-/// Records, in the job's store, the names a body's read made literals,
-/// directly in the published header as reading the body does, then those
-/// its check used, in a job published with the body.
-pub fn (store: mut TypeStore)->publish_c_uses(header: u32, literals: []String, uses: []ForeignUse) {
-    for name in literals {
-        store->use_c_name(header, name, true)
-    }
-    let job: JobMark = store->begin()
-    for u in uses {
-        store->use_c_name(header, u.name, u.declares)
-    }
-    store->publish(job)
-}
-
 /// A call of a C function waiting for its argument `next`'s value. The
 /// checked arguments before it are on the argument stack from `base`.
 struct PendingForeign {
@@ -551,9 +532,15 @@ fn (w: mut BodyWorkspace)->c_value(
         )
         return w->err(mut out)
     }
-    if h.record_spelling(p.name) != null {
-        w.refused = "a C struct's name as a value"
-        return BodyError.OutsideSlice
+    let spelling: ?String = h.record_spelling(p.name)
+    if spelling != null {
+        if w->schedule_alone(
+            arena,
+            AloneArgs{ node: node, next: 0, line: false, then: AloneThen.ForeignRecord, .. },
+        ) {
+            return null
+        }
+        return try w->record_conversion(mut out, src, arena, mut input, node, mut diags)
     }
     let td: ?u32 = h.typedefs.get(p.name)
     if td != null {
@@ -595,7 +582,7 @@ fn (w: mut BodyWorkspace)->c_value(
             return w->alone(mut out, src, arena, node, null, true, mut diags)
         }
         let target: ?checked::Type = h.type_of(row.type_)
-        w->use_c(p.name, true)
+        input.types->use_c_name(h.number, p.name, true)
         // An alias: `c::uLong(n)` is `u64(n)` on this target.
         try w->conversion_to(arena, input.types, target, p.module_at, p.run)
         return null
@@ -611,6 +598,43 @@ fn (w: mut BodyWorkspace)->c_value(
         mut w.refused,
     )
     return w->alone(mut out, src, arena, node, own error, true, mut diags)
+}
+
+/// Report use of a record's name as a value or as a conversion.
+fn (w: mut BodyWorkspace)->record_conversion(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C record conversion without its header")
+    }
+    let p: ForeignPath = c_path(src, arena, node)
+    let spelling: ?String = h.record_spelling(p.name)
+    if spelling == null {
+        panic("a C record conversion without a record")
+    }
+    let e: ast::Expr = arena.expr(node)
+    let t: checked::Type = try w->c_record_type(mut input, spelling, e.start)
+    let record: ?ForeignLayout = input.types.record_layout(t)
+    let what: String
+    if p.value {
+        what = "not a value"
+    } else {
+        what = "which converts no value"
+    }
+    let fix: String
+    if record != null && record.unbuilt != null {
+        fix = "hold the pointer C hands over, `?Ptr<c::${p.name}>`"
+    } else {
+        fix = "make one with every byte zero, `c::${p.name}.zero()`, then assign its fields"
+    }
+    diags->add(src, e.start, "not-a-value", "`c::${p.name}` is a C struct type, ${what}", own fix)
+    return w->err(mut out)
 }
 
 /// `c::name(args)`, `node`, on a line of its own, in the block `scope`.
@@ -659,7 +683,7 @@ fn (w: mut BodyWorkspace)->c_statement(
     if v != null {
         let top: CheckFrame = w.frames->pop(0)
         match top {
-            CheckFrame.Dropped => try w->dropped(out, v)
+            CheckFrame.Dropped => try w->dropped(out, src, arena, node, v, mut diags)
             _ => panic("a dropped value's frame under another")
         }
     }
@@ -675,12 +699,34 @@ fn (w: mut BodyWorkspace)->no_c_in_operator(p: ForeignPath) !BodyError {
     }
 }
 
-/// The value of a `c::` path on a line of its own: an error has had its
-/// report; a value nothing reads has a warning this port doesn't write.
-fn (w: mut BodyWorkspace)->dropped(out: checked::Bodies, v: checked::ExprId) !BodyError {
-    if out.expr(v).type != checked::ERR {
-        w.refused = "a value on a line of its own"
-        return BodyError.OutsideSlice
+/// A successful C type method gives a value, not a call that can be run
+/// for its effects. An error already has its own report.
+fn (w: mut BodyWorkspace)->dropped(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    if out.expr(v).type == checked::ERR {
+        return
+    }
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            diags->add(
+                src,
+                e.start,
+                "unused-value",
+                "this value is not used",
+                "bind it with `let`, or check it with `testing::expect`",
+            )
+        }
+        _ => {
+            w.refused = "a value on a line of its own"
+            return BodyError.OutsideSlice
+        }
     }
 }
 
@@ -828,7 +874,7 @@ fn (w: mut BodyWorkspace)->c_arguments(
         }
         return
     }
-    let made: checked::ExprId = w->c_called(mut out, src, arena, input, rest, mut diags)
+    let made: checked::ExprId = w->c_called(mut out, src, arena, mut input, rest, mut diags)
     if rest.line {
         w->drop_c_result(mut out, src, arena, rest.node, made)
         return
@@ -971,7 +1017,7 @@ fn (w: mut BodyWorkspace)->c_called(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     call: PendingForeign,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId {
@@ -984,7 +1030,7 @@ fn (w: mut BodyWorkspace)->c_called(
         w.c_args.items()[usize(call.base)..],
     )
     w.c_args->cut(usize(call.base))
-    w->use_c(p.name, true)
+    input.types->use_c_name(h.number, p.name, true)
     let at: u32 = arena.expr(call.node).start
     w->foreign_call(at, p.name)
     for arg in args {
@@ -1028,11 +1074,6 @@ fn (w: mut BodyWorkspace)->c_called(
 /// test's on a simulated world too, doesn't reach it through C.
 fn c_entry_of(name: String) String {
     return "`c::${name}` is the C entry of this package's `export fn ${name}`, which gives it the real `io`, and only C's own call of it by name may get that one"
-}
-
-/// Records a use of `c.h`'s `name`.
-fn (w: mut BodyWorkspace)->use_c(name: String, declares: bool) {
-    w.c_used->push(ForeignUse{ name: name.clone(), declares: declares })
 }
 
 /// Notes the body's call of C at `at`; the first by source order is kept,
@@ -1099,14 +1140,6 @@ fn (w: mut BodyWorkspace)->alone(
     } else {
         held_at = null
     }
-    let args: []ast::ExprRef = c_path(src, arena, node).args(arena)
-    if args.len() == 0 {
-        w.release(held_at, mut diags)
-        if value {
-            return w->err(mut out)
-        }
-        return null
-    }
     let alone = AloneArgs{
         node: node,
         next: 0,
@@ -1114,8 +1147,7 @@ fn (w: mut BodyWorkspace)->alone(
         then: AloneThen.Held{ report: held_at },
         ..
     }
-    w->push_alone(arena, alone, args[0])
-    return null
+    return w->alone_next(mut out, src, arena, alone, mut diags)
 }
 
 /// The held error `at`, now in its place among the body's errors.

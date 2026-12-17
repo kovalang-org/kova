@@ -135,7 +135,10 @@ fn (image: Installed).open_prefix() checker::Prefix {
 /// prefix's rows, then the package's rows recorded in the declarations
 /// fixture `ksd`, made by the store's own interning where declaration
 /// collection interned them, then given their recorded columns.
-fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
+fn (image: Installed).type_store(
+    ksd: own String,
+    header: checker::ForeignHeader,
+) checker::TypeStore {
     var store = checker::TypeStore.new(image.open_prefix())
     if store.prefix_status().error != null {
         return store
@@ -175,7 +178,14 @@ fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
         recorded->push(own r)
     }
     for k, r in recorded {
-        store->edit(first + u32(k), r.clone())
+        let i: u32 = first + u32(k)
+        store->edit(i, r.clone())
+        if r.c_record != null {
+            let registered: !seam::WireError = f.replay_c_record(mut store, header, i, r)
+            if registered.error != null {
+                panic("invalid C record identity for `${r.name}` at ${i}")
+            }
+        }
     }
     store.ready = true
     return store
@@ -340,7 +350,7 @@ fn one(
         name: "",
         params: List<checked::Type>.new(),
         result: null,
-        types: image.type_store(own decls_bytes),
+        types: image.type_store(own decls_bytes, header),
         c: own header,
         ..
     }
@@ -382,8 +392,9 @@ fn one(
     }
     let package_name: String = owner.name
     if package_name == "fresh" {
-        try fresh_rows(mut input, mut src, mut file, decls, number, dir, io)
+        try fresh_rows(mut input, mut src, mut file, decls, dir, io)
     }
+    let before: u32 = input.types.published_len()
     let fns: List<Checked> = try check_file(
         mut bodies,
         mut workspace,
@@ -393,12 +404,39 @@ fn one(
         decls,
         package_name,
         core != null,
-        number,
         check,
         mut diagnostics,
         dir,
         io,
     )
+    if package_name == "record_errors" {
+        let h: ?checker::ForeignHeader = input.c
+        if h == null {
+            panic("missing C header")
+        }
+        let seed: ?u32!checker::RowError = input.types.c_record_index(h, "struct seed")
+        let opaque: ?u32!checker::RowError = input.types.c_record_index(h, "struct opaque")
+        let aborted: ?u32!checker::RowError = input.types.c_record_index(h, "struct aborted")
+        if (
+            seed.error != null
+            || opaque.error != null
+            || aborted.error != null
+            || seed == null
+            || seed >= before
+            || opaque != before
+            || aborted != null
+        ) {
+            panic("C row replay or publication differs: the declaration reuses its slot, the erred body publishes, and the aborted body does not")
+        }
+        if check != 0 {
+            let inner: ?u32!checker::RowError = input.types.c_record_index(h, "struct inner")
+            let outer: ?u32!checker::RowError = input.types.c_record_index(h, "struct outer")
+            if inner.error != null || outer.error != null || inner == null || outer != inner + 1 {
+                panic("a record conversion reserved the outer row before its argument")
+            }
+        }
+    }
+    input.types.report_c_sizes(src, input.source_ref, mut diagnostics)
     // The check is accepted when it reports no error.
     var erred: bool = false
     for d in diagnostics.items {
@@ -469,6 +507,18 @@ fn one(
         panic("the header left its check")
     }
     tally->add(try header_rows(h, input.types, checked_image.module, src, file, dir, io))
+    let layouts: Tally = try record_layout_rows(
+        h,
+        input.types,
+        checked_image.module,
+        package_name,
+        dir,
+        io,
+    )
+    if package_name == "records" && layouts.matched == 0 {
+        panic("the C layout witness did not compare any layout")
+    }
+    tally->add(layouts)
     return tally
 }
 
@@ -527,7 +577,6 @@ fn check_file(
     decls: seam::Declarations,
     package_name: String,
     accepted: bool,
-    number: u32,
     check: u32,
     diagnostics: mut diag::DiagnosticList,
     dir: String,
@@ -643,6 +692,8 @@ fn check_file(
         input.params = own params
         input.result = sig.result
         input.view = sig.view
+        let first_type: u32 = input.types.published_len()
+        let first_diag: usize = diagnostics.items.len()
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut bodies,
             mut src,
@@ -652,8 +703,21 @@ fn check_file(
             mut diagnostics,
             io,
         )
-        // A body's read made its numbers literals whatever its check.
-        let literals: []String = workspace.c_literal_names()
+        if package_name == "record_errors" && name == "abort" {
+            match outcome.error {
+                checker::BodyError.OutsideSlice => {}
+                null => panic("the record rollback body was not refused")
+                _ => panic("the record rollback body returned an unexpected error")
+            }
+            if (
+                workspace.refused != "an expression of a form outside the slice"
+                || input.types.published_len() != first_type
+                || diagnostics.items.len() != first_diag
+            ) {
+                panic("record rollback did not abandon the body at the array read")
+            }
+            continue
+        }
         var body: ?checked::BodyId = null
         if outcome.error != null {
             match outcome.error {
@@ -673,12 +737,10 @@ fn check_file(
                 checked::BodyRole.Function,
             )
             try stdout::print("${dir}: ${package_name}.${name} skipped: ${key} (${why})\n", io)
-            input.types->publish_c_uses(number, literals, [])
         } else {
             match outcome {
                 checker::BodyOutcome.Published => {
                     body = outcome.body
-                    input.types->publish_c_uses(number, literals, workspace.c_uses())
                     if bodies.body(outcome.body).erred {
                         erred = true
                     }
@@ -740,7 +802,6 @@ fn fresh_rows(
     src: mut diag::Source,
     file: mut ast::File,
     decls: seam::Declarations,
-    number: u32,
     dir: String,
     io: std::Io,
 ) !std::IoError {
@@ -768,7 +829,6 @@ fn fresh_rows(
         decls,
         "fresh",
         false,
-        number,
         0,
         mut diagnostics,
         dir,
@@ -811,6 +871,21 @@ fn call_mark(m: ?ast::CcallMark) ?checked::CallMark {
     }
 }
 
+/// Only this source body has checked nodes but not field/binding facts.
+fn fact_gap_pin(pkg: ?String, name: String) ?String {
+    if pkg == "records" && name == "main" {
+        return "a plain-record binding"
+    }
+    return null
+}
+
+fn packet_matches(pin: ?String, reason: ?String, opaque: u32) bool {
+    if pin == null {
+        return reason == null && opaque == 0
+    }
+    return reason != null && reason == pin && opaque == 1
+}
+
 /// Compare each accepted body's checked-image function row with the row of
 /// the image that has its body key, and account for every recorded row.
 fn function_rows(
@@ -850,19 +925,31 @@ fn function_rows(
         }
         let body: checked::Body = bodies.body(id)
         let sealed: bool = body.facts != null
+        let pin: ?String = fact_gap_pin(package_name, fn_.name)
+        let gap: ?checked::Text = body.fact_gap
+        let reason: ?String
+        if gap == null {
+            reason = null
+        } else {
+            reason = String.over(bodies.text(gap)).clone()
+        }
+        let packets: u32
+        if sealed {
+            packets = 0
+        } else {
+            packets = 1
+        }
+        if !packet_matches(pin, reason, packets) {
+            panic("${dir}: ${fn_.name} changed its fact packet admission")
+        }
         if !sealed {
-            let gap: ?checked::Text = body.fact_gap
-            if gap == null {
-                panic("an accepted C body without facts or a refusal")
-            }
-            let reason: String = String.over(bodies.text(gap))
             let key: String = seam::ordinary_body_key(
                 "root",
                 src.name,
                 fn_.span,
                 checked::BodyRole.Function,
             )
-            try stdout::print("${dir}: facts SKIPPED: ${key} (${reason})\n", io)
+            try stdout::print("${dir}: facts kind only: ${key} (${reason})\n", io)
         }
         let end: ?checked::Loc = body.end
         if end == null {
@@ -914,6 +1001,13 @@ fn function_rows(
             }
             tally.matched += 1
         } else {
+            if (
+                !packet_matches(pin, reason, compared.opaque)
+                || packet_matches(pin, reason, 0)
+                || packet_matches(null, reason, 1)
+            ) {
+                panic("a missing packet or missing fact pin was accepted")
+            }
             tally.checked_only += 1
         }
     }
@@ -944,8 +1038,194 @@ fn function_rows(
         tally.unmatched += 1
         try stdout::print("${dir}: missing std function row ${expected_std}\n", io)
     }
+    if package_name == "records" && tally.checked_only != 1 {
+        panic("the pinned records.main checked tree did not compare")
+    }
     try stdout::print("${dir}: ${tally.line("function rows")}\n", io)
     return tally
+}
+
+/// Compare record layouts at their independently interned type slots.
+fn record_layout_rows(
+    h: checker::ForeignHeader,
+    store: checker::TypeStore,
+    recorded: checked::Module,
+    package_name: String,
+    dir: String,
+    io: std::Io,
+) Tally!std::IoError {
+    var tally = Tally{ .. }
+    var m = checked::Module.new()
+    let first: u32 = store.frozen_len()
+    let theirs: []checked::TypeDecl = recorded.type_rows()
+    let end: u32 = first + u32(theirs.len())
+    let last: u32
+    if end > store.len() {
+        last = end
+    } else {
+        last = store.len()
+    }
+    var members = List<checked::Type>.new()
+    for i in first..<last {
+        let actual: ?checked::TypeDecl
+        if i < store.len() {
+            actual = store.c_layout_row(h, i, mut m)
+        } else {
+            actual = null
+        }
+        var expected: ?checked::TypeDecl = null
+        if i < end {
+            let other: checked::TypeDecl = theirs[usize(i - first)]
+            if actual != null || other.c_record != null {
+                expected = other
+            }
+        }
+        if actual == null && expected == null {
+            continue
+        }
+        tally.expected += 1
+        if actual != null {
+            for f in m.field_run(actual.fields) {
+                members->push(f.type)
+            }
+            let mine: List<u8> = seam::encode_c_layout(m, actual)
+            if expected != null && equal_c_layout(mine[0..], recorded, expected) {
+                tally.matched += 1
+                var changed: checked::TypeDecl = expected
+                changed.generic = !changed.generic
+                if (
+                    equal_c_layout(mine[0..], recorded, changed)
+                    || equal_c_layout(mine[0..], recorded, null)
+                ) {
+                    panic("the layout comparison accepted a tampered or deleted row")
+                }
+                try stdout::print(
+                    "${dir}: C layout ${i} `${String.over(m.text(actual.name))}` equal (${mine.len()} bytes)\n",
+                    io,
+                )
+                continue
+            }
+            if expected != null {
+                let other: List<u8> = seam::encode_c_layout(recorded, expected)
+                try stdout::print(
+                    "  mine ${hex::encode(mine[0..])}\n  recorded ${hex::encode(other[0..])}\n",
+                    io,
+                )
+            }
+        }
+        tally.unmatched += 1
+        try stdout::print("${dir}: C layout at type slot ${i} DIFFERENT or UNMATCHED\n", io)
+    }
+    if package_name == "records" {
+        // Both field indices must stay distinct even though they share a place.
+        let choice: ?u32!checker::RowError = store.c_record_index(h, "union choice")
+        let packet: ?u32!checker::RowError = store.c_record_index(h, "struct packet")
+        if (
+            choice.error != null
+            || packet.error != null
+            || choice == null
+            || packet == null
+            || !store.same_field_place(checked::Type.of_named(choice), 0, 1)
+            || store.same_field_place(checked::Type.of_named(packet), 0, 1)
+        ) {
+            panic("only the union's distinct fields share a place")
+        }
+    }
+    tally->add(try member_type_rows(store, recorded, package_name, dir, own members, io))
+    if tally.expected != 0 {
+        try stdout::print("${dir}: ${tally.line("C layout rows")}\n", io)
+    }
+    return tally
+}
+
+/// Compare the independently interned local pointer/array instances reached
+/// from the C field types, including an instance reached through another one.
+struct StorageItem implements std::Equality {
+    count: ?u64,
+    item: checked::Type,
+}
+
+fn member_type_rows(
+    store: checker::TypeStore,
+    recorded: checked::Module,
+    package_name: String,
+    dir: String,
+    members: own List<checked::Type>,
+    io: std::Io,
+) Tally!std::IoError {
+    var pending: List<checked::Type> = own members
+    var seen = Map<u32, bool>.new()
+    var tally = Tally{ .. }
+    var arrays: usize = 0
+    var pointers: usize = 0
+    for pending.len() != 0 {
+        let next: ?checked::Type = pending->pop()
+        if next == null {
+            panic("a lost C member type")
+        }
+        let t: checked::Type = next.base()
+        let i: ?u32 = t.named_index()
+        if i == null || i < store.frozen_len() || seen.get(i) != null {
+            continue
+        }
+        seen->put(i, true)
+        let r: checker::TypeRow = store.row(i)
+        let ptr: ?checked::Type = store.pointee(t)
+        let mine: StorageItem
+        if ptr != null {
+            mine = StorageItem{ count: null, item: ptr }
+            pointers += 1
+        } else if r.array != null && r.is_instance(i) {
+            mine = StorageItem{ count: r.array, item: r.args[0] }
+            arrays += 1
+        } else {
+            continue
+        }
+        pending->push(mine.item)
+        tally.expected += 1
+        let their_rows: []checked::TypeDecl = recorded.type_rows()
+        let slot: usize = usize(i - store.frozen_len())
+        var other: ?StorageItem = null
+        if slot < their_rows.len() {
+            let decl: checked::TypeDecl = their_rows[slot]
+            if decl.pointee != null {
+                other = StorageItem{ count: null, item: decl.pointee }
+            } else if decl.array != null && decl.fields.count == 1 {
+                other = StorageItem{
+                    count: decl.array,
+                    item: recorded.field_run(decl.fields)[0].type,
+                }
+            }
+        }
+        if mine.matches(other) {
+            if (
+                mine.matches(null)
+                || mine.matches(StorageItem{ count: mine.count, item: checked::ERR })
+            ) {
+                panic("member type comparison accepted a deleted or tampered row")
+            }
+            tally.matched += 1
+        } else {
+            try stdout::print("${dir}: C member type at ${i} (`${r.name}`) differs\n", io)
+            tally.unmatched += 1
+        }
+    }
+    if package_name == "records" && (arrays == 0 || pointers == 0) {
+        panic("both C member type shapes must compare")
+    }
+    return tally
+}
+
+fn (mine: StorageItem).matches(recorded: ?StorageItem) bool {
+    return recorded != null && mine == recorded
+}
+
+fn equal_c_layout(bytes: []u8, recorded: checked::Module, expected: ?checked::TypeDecl) bool {
+    if expected == null {
+        return false
+    }
+    let row: List<u8> = seam::encode_c_layout(recorded, expected)
+    return bytes == row[0..]
 }
 
 /// Compare the header rows the check publishes with the image's.

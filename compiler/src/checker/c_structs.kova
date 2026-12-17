@@ -1,0 +1,1020 @@
+//! C records are interned by header and tag, not by the spelling of a use.
+//! Reserve the type before reading its fields, so a pointer can name the
+//! record under construction. The work list preserves first-use order.
+
+import std::math
+import kova_selfhost::ast
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// The C table owns member spellings, offsets and sizes. The type row owns
+/// the fields that have a Kova type. An unbuilt record has neither fields
+/// nor layout, but still has an identity for pointers to it.
+struct ForeignLayout {
+    header: u32,
+    spelling: String,
+    record: ?u32,
+    layout: ?checked::Layout = null,
+    union_: bool = false,
+    unbuilt: ?String = null,
+}
+
+fn (s: TypeStore).record_layout(t: checked::Type) ?ForeignLayout in s {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    var k: usize = s.jobs.len()
+    for k > 0 {
+        k -= 1
+        let record: ?ForeignLayout = s.jobs[k].records.get(i)
+        if record != null {
+            return record
+        }
+    }
+    return s.records.get(i)
+}
+
+fn (s: mut TypeStore)->finish_record(i: u32, layout: own ForeignLayout, fields: own List<Field>) {
+    var row: TypeRow = s.row(i).clone()
+    row.fields = own fields
+    row.settled = true
+    s->edit(i, own row)
+    if s.jobs.len() == 0 {
+        s.records->put(i, own layout)
+    } else {
+        s.jobs[s.jobs.len() - 1].records->put(i, own layout)
+    }
+}
+
+/// Reinstall the declaration's C identity alongside its recorded type row.
+/// Header/table identity is supplied by the file, not by the row's display name.
+pub fn (s: mut TypeStore)->replay_c_record(
+    h: ForeignHeader,
+    row: u32,
+    spelling: String,
+    layout: ?checked::Layout,
+    union_: bool,
+    unbuilt: own ?String,
+) bool {
+    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() }
+    if s.jobs.len() != 0 || s.row(row).c_record == null || s->found(key) != null {
+        return false
+    }
+    let record: ?u32 = h.records.get(spelling)
+    if layout != null && record == null {
+        return false
+    }
+    s->intern(own key, row)
+    s.records->put(
+        row,
+        ForeignLayout{
+            header: h.number,
+            spelling: spelling.clone(),
+            record: record,
+            layout: layout,
+            union_: union_,
+            unbuilt: own unbuilt,
+        },
+    )
+    if layout != null {
+        let name: String = s.row(row).name[3..].clone()
+        s->use_c_name(h.number, name, true)
+    }
+    return true
+}
+
+/// The local row that owns this record identity, if it has been published.
+pub fn (s: TypeStore).c_record_index(h: ForeignHeader, spelling: String) ?u32!RowError {
+    return try s.find(Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() })
+}
+
+/// Two direct fields of a C union name the same storage. Keep the actual
+/// field index in checked nodes for typing and lowering; use this relation
+/// when comparing place projections of the same holder.
+pub fn (s: TypeStore).same_field_place(holder: checked::Type, a: u32, b: u32) bool {
+    if a == b {
+        return true
+    }
+    return s.c_union(holder)
+}
+
+fn (s: TypeStore).c_union(t: checked::Type) bool {
+    let c: ?ForeignLayout = s.record_layout(t)
+    return c != null && c.union_
+}
+
+/// The first typedef of this tag without a leading underscore.
+fn (h: ForeignHeader).record_alias(spelling: String) ?String {
+    for row in h.table.typedefs() {
+        let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+        match ct {
+            c_table::Ctype.Record => {
+                let name: []u8 = h.table.bytes(row.name)
+                if name.len() > 0 && name[0] != '_' && h.table.bytes(ct.name) == spelling.bytes() {
+                    return "c::${String.over(name)}"
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (h: ForeignHeader).pointer_name(spelling: String) ?String {
+    if h.record_alias(spelling) != null {
+        return null
+    }
+    for row in h.table.typedefs() {
+        let ct: c_table::Ctype = h.table.type_at(row.value.type_)
+        match ct {
+            c_table::Ctype.Pointer => {
+                let item: c_table::Ctype = h.table.type_at(ct.to)
+                match item {
+                    c_table::Ctype.Record => {
+                        let name: []u8 = h.table.bytes(row.name)
+                        if (
+                            name.len() > 0
+                            && name[0] != '_'
+                            && h.table.bytes(item.name) == spelling.bytes()
+                        ) {
+                            return "c::${String.over(name)}"
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+struct RecordTurn {
+    row: u32,
+    data: ForeignLayout,
+    next: usize = 0,
+    fields: List<Field> = List<Field>.new(),
+}
+
+fn (s: mut TypeStore)->start_record(
+    h: ForeignHeader,
+    src: SourceRef,
+    spelling: String,
+    at: u32,
+    turns: mut List<RecordTurn>,
+) u32!BodyError {
+    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: spelling.clone() }
+    let found: ?u32 = s->found(key)
+    if s.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    if found != null {
+        return found
+    }
+    let i: u32 = s.len()
+    let alias: ?String = h.record_alias(spelling)
+    let name: String
+    if alias == null {
+        name = "c::${spelling.replace_all(" ", "_")}"
+    } else {
+        name = own alias
+    }
+    s->append(
+        TypeRow{
+            name: own name,
+            src: src,
+            public: true,
+            c_record: ObjectRef{ id: i },
+            seen: Seen{ src: src, at: at, written: false },
+            ..
+        },
+    )
+    s->intern(own key, i)
+    turns->push(
+        RecordTurn{
+            row: i,
+            data: ForeignLayout{
+                header: h.number,
+                spelling: spelling.clone(),
+                record: h.records.get(spelling),
+                ..
+            },
+            ..
+        },
+    )
+    return i
+}
+
+/// Can the native layout be restated in C as packed or unpacked, possibly
+/// with explicit alignment on members or the record? Match offsets before
+/// tail padding, including the offsets of named bit-fields.
+fn representable_record(r: c_table::Record) bool {
+    // This simulation counts bits. Leave room for scaling, adding and
+    // rounding the table's byte counts; the language's size limit is a
+    // separate check on the resulting layout.
+    let bound: u64 = u64.MAX / 32
+    if r.alignment == 0 || r.alignment > bound || r.size > bound {
+        return false
+    }
+    for pack in [false, true] {
+        var end: u64 = 0
+        var most: u64 = 1
+        var fits = true
+        for f in r.fields {
+            if f.alignment > bound || f.size > bound || f.offset_bits > bound * 8 {
+                return false
+            }
+            let width: ?u32 = f.bits
+            if width != null {
+                let unit: u64 = math::max(f.alignment, u64(1)) * 8
+                let offset: u64
+                if r.union_ {
+                    offset = 0
+                } else if width == 0 || (!pack && end / unit != (end + u64(width) - 1) / unit) {
+                    offset = align_forward(end, unit)
+                } else {
+                    offset = end
+                }
+                if f.name.len != 0 && offset != f.offset_bits {
+                    fits = false
+                    break
+                }
+                end = math::max(end, offset + u64(width))
+                if !pack && width > 0 && f.name.len != 0 {
+                    most = math::max(most, f.alignment)
+                }
+                continue
+            }
+            let off: u64 = f.offset_bits / 8
+            var align: u64 = 1
+            if !pack {
+                align = math::max(f.alignment, u64(1))
+            }
+            let after: u64 = (end + 7) / 8
+            let expected: u64
+            if !r.union_ {
+                expected = align_forward(after, align)
+            } else {
+                expected = 0
+            }
+            if off != expected {
+                if off < expected || r.union_ {
+                    fits = false
+                    break
+                }
+                align = off & (0 -% off)
+                if align_forward(after, align) != off {
+                    fits = false
+                    break
+                }
+            }
+            most = math::max(most, align)
+            end = math::max(end, (off + f.size) * 8)
+        }
+        if fits && r.alignment >= most && align_forward((end + 7) / 8, r.alignment) == r.size {
+            return true
+        }
+    }
+    return false
+}
+
+fn (d: ForeignLayout).why(h: ForeignHeader, name: String) ?String {
+    let k: ?u32 = d.record
+    if k == null {
+        return "`${name}` is a C struct `c.h` declares without its fields, so it is reached only through a pointer C hands over, and its value is"
+    }
+    let r: c_table::Record = h.table.records()[usize(k)].value
+    let kind: String
+    if r.union_ {
+        kind = "union"
+    } else {
+        kind = "struct"
+    }
+    if r.fields.len() == 0 {
+        return "`${name}` has no fields, and a C ${kind} with none is"
+    }
+    if !representable_record(r) {
+        return "C lays `${name}` out as ${r.size} bytes aligned to ${r.alignment}, which its fields' types and C's attributes don't restate; such a C ${kind} is"
+    }
+    return null
+}
+
+/// For a row we can reach by value: a flexible tail and bit-fields are not
+/// reachable fields. Their ABI entries are distinct from the field list.
+fn (h: ForeignHeader).is_flexible(field: c_table::Field, last: bool) bool {
+    if last && field.size == 0 {
+        match h.table.type_at(field.type_) {
+            c_table::Ctype.Unsupported => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Classify storage before making any Kova type. Once a declarator reaches
+/// a pointer, only pointer layers may follow: a pointer to an array is
+/// held as C spells it, not exposed as a pointer to a Kova array.
+enum MemberForm {
+    Reachable,
+    Bits,
+    Bools,
+    Pointer,
+    Volatile,
+    Opaque {
+        spelling: c_table::Span,
+    },
+    Unsupported {
+        what: String,
+    },
+    Callback,
+}
+
+fn (h: ForeignHeader).member_form(f: c_table::Field) MemberForm {
+    if f.bits != null {
+        if h.type_of(f.type_) == null {
+            return MemberForm.Unsupported{ what: "a bit-field of a type with no form here" }
+        }
+        return MemberForm.Bits
+    }
+    var ct: c_table::Ctype = h.table.type_at(f.type_)
+    var array = false
+    for {
+        match ct {
+            c_table::Ctype.Array => {
+                array = true
+                ct = h.table.type_at(ct.item)
+            }
+            _ => break
+        }
+    }
+    if f.volatile_ {
+        match ct {
+            c_table::Ctype.Pointer,
+            c_table::Ctype.Bool,
+            c_table::Ctype.Int,
+            c_table::Ctype.Float => return MemberForm.Volatile
+            _ => return MemberForm.Unsupported{ what: "a `volatile` type" }
+        }
+    }
+    match ct {
+        c_table::Ctype.Unsupported => {
+            if f.plain != null {
+                return MemberForm.Opaque{ spelling: ct.spelling }
+            }
+            return MemberForm.Unsupported{ what: h.text(ct.spelling) }
+        }
+        c_table::Ctype.Bool => {
+            if array {
+                return MemberForm.Bools
+            }
+        }
+        c_table::Ctype.Pointer => {
+            for {
+                match ct {
+                    c_table::Ctype.Pointer => ct = h.table.type_at(ct.to)
+                    c_table::Ctype.Function => return MemberForm.Callback
+                    c_table::Ctype.Array, c_table::Ctype.Unsupported => return MemberForm.Pointer
+                    _ => break
+                }
+            }
+        }
+        _ => {}
+    }
+    return MemberForm.Reachable
+}
+
+fn (form: MemberForm).held_why(h: ForeignHeader) ?String {
+    match form {
+        MemberForm.Bits => return "a bit-field"
+        MemberForm.Bools => return "an array of C `bool`s, and reading or assigning one is"
+        MemberForm.Pointer => {
+            return "a C pointer to a type with no form here, which is held, and reading or assigning one is"
+        }
+        MemberForm.Volatile => return "a `volatile` field"
+        MemberForm.Opaque => return "a field of ${h.text(form.spelling)}"
+        _ => return null
+    }
+}
+
+fn (form: MemberForm).no_form() bool {
+    match form {
+        MemberForm.Bits, MemberForm.Volatile, MemberForm.Opaque => return true
+        _ => return false
+    }
+}
+
+enum MemberLayer {
+    Pointer,
+    Array {
+        count: u64,
+    },
+}
+
+fn (w: mut BodyWorkspace)->c_record_type(
+    input: mut BodyInput,
+    spelling: String,
+    at: u32,
+) checked::Type!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C record without its header")
+    }
+    let src: SourceRef = input.source_ref
+    var turns = List<RecordTurn>.new()
+    let root: u32 = try input.types->start_record(h, src, spelling, at, mut turns)
+    var layers = List<MemberLayer>.new()
+    for turns.len() != 0 {
+        let k: usize = turns.len() - 1
+        let row: u32 = turns[k].row
+        if turns[k].next == 0 {
+            let name: String = input.types.row(row).name
+            let why: ?String = turns[k].data.why(h, name)
+            if why != null {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                pending.data.unbuilt = own why
+                input.types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+        }
+        let record: ?u32 = turns[k].data.record
+        if record == null {
+            panic("a C record without fields reached layout")
+        }
+        let r: c_table::Record = h.table.records()[usize(record)].value
+        let next: usize = turns[k].next
+        if next == r.fields.len() {
+            var pending: ?RecordTurn = turns->pop()
+            if pending == null {
+                panic("a C record turn was lost")
+            }
+            pending.data.layout = checked::Layout{ size: r.size, align: r.alignment }
+            pending.data.union_ = r.union_
+            input.types->finish_record(row, own pending.data, own pending.fields)
+            let name: String = input.types.row(row).name[3..].clone()
+            input.types->use_c_name(h.number, name, true)
+            continue
+        }
+        let f: c_table::Field = r.fields[next]
+        if h.is_flexible(f, next + 1 == r.fields.len()) {
+            turns[k].next += 1
+            continue
+        }
+        let form: MemberForm = h.member_form(f)
+        match form {
+            MemberForm.Reachable => {}
+            MemberForm.Callback => {
+                w.refused = "a C callback member"
+                return BodyError.OutsideSlice
+            }
+            MemberForm.Unsupported => {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                let name: String = input.types.row(row).name
+                let kind: String
+                if r.union_ {
+                    kind = "union"
+                } else {
+                    kind = "struct"
+                }
+                if f.bits != null {
+                    pending.data.unbuilt = "`${name}` has a bit-field of a type with no form here, and a C ${kind} with one is"
+                } else {
+                    pending.data.unbuilt = "`${name}` has a field `${h.text(f.name)}` of ${form.what}, which has no form here, and a C ${kind} with one is"
+                }
+                input.types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+            _ => {
+                turns[k].next += 1
+                continue
+            }
+        }
+        if f.name.len == 0 {
+            w.refused = "an anonymous C member"
+            return BodyError.OutsideSlice
+        }
+        layers->clear()
+        var inner: c_table::TypeId = f.type_
+        var pointer = false
+        var t: ?checked::Type = null
+        for {
+            let ct: c_table::Ctype = h.table.type_at(inner)
+            match ct {
+                c_table::Ctype.Pointer => {
+                    layers->push(MemberLayer.Pointer)
+                    pointer = true
+                    inner = ct.to
+                }
+                c_table::Ctype.Array => {
+                    layers->push(MemberLayer.Array{ count: ct.len })
+                    inner = ct.item
+                }
+                c_table::Ctype.Record => {
+                    let named: String = h.text(ct.name)
+                    let member: u32 = try input.types->start_record(h, src, named, at, mut turns)
+                    t = checked::Type.of_named(member)
+                    break
+                }
+                _ => {
+                    t = h.type_of(inner)
+                    break
+                }
+            }
+        }
+        if turns.len() != k + 1 {
+            // Finish the newly discovered type before resuming this field.
+            continue
+        }
+        if t == null || (!pointer && t == checked::VOID) {
+            w.refused = "a C member of a type with no supported form"
+            return BodyError.OutsideSlice
+        }
+        var value: checked::Type = t
+        if !pointer {
+            let nested: ?ForeignLayout = input.types.record_layout(value)
+            if nested != null && nested.unbuilt != null {
+                var pending: ?RecordTurn = turns->pop()
+                if pending == null {
+                    panic("a C record turn was lost")
+                }
+                let name: String = input.types.row(row).name
+                pending.data.unbuilt = "`${name}` holds a C struct in its field `${h.text(f.name)}`, and ${nested.unbuilt}"
+                input.types->finish_record(row, own pending.data, List<Field>.new())
+                continue
+            }
+        }
+        for l in 0..<layers.len() {
+            let layer: MemberLayer = layers[layers.len() - 1 - l]
+            match layer {
+                MemberLayer.Pointer => value = try input.types->c_pointer(value)
+                MemberLayer.Array => value = input.types->array(layer.count, value)
+            }
+        }
+        turns[k].fields->push(
+            Field{ name: h.text(f.name), start: 0, type: value, public: true, .. },
+        )
+        turns[k].next += 1
+    }
+    return checked::Type.of_named(root)
+}
+
+/// C tag spellings count as type receivers even when the tag is misspelled.
+fn (input: BodyInput).c_type_receiver(
+    src: diag::Source,
+    arena: ast::Arena,
+    object: ast::ExprRef,
+) bool {
+    let h: ?ForeignHeader = input.c
+    if h == null || !is_c_path(src, arena, object) {
+        return false
+    }
+    let p: ForeignPath = c_path(src, arena, object)
+    return (
+        p.value
+        && (
+            h.typedefs.get(p.name) != null
+            || p.name.starts_with("struct_")
+            || p.name.starts_with("union_")
+            || p.name.starts_with("enum_")
+        )
+    )
+}
+
+fn (h: ForeignHeader).record_name_at(id: c_table::TypeId) ?String {
+    let ct: c_table::Ctype = h.table.type_at(id)
+    match ct {
+        c_table::Ctype.Record => return h.text(ct.name)
+        _ => return null
+    }
+}
+
+/// Resolve a C type for its type method, with the written-type error before
+/// any argument errors. A bad method name is reported *after* its arguments.
+fn (w: mut BodyWorkspace)->c_method_type(
+    input: mut BodyInput,
+    src: diag::Source,
+    p: ForeignPath,
+    diags: mut diag::DiagnosticList,
+) checked::Type!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C type method without a header")
+    }
+    let spelling: ?String = h.record_spelling(p.name)
+    if spelling != null {
+        return try w->c_record_type(mut input, spelling, p.module_at)
+    }
+    let td: ?u32 = h.typedefs.get(p.name)
+    let id: c_table::TypeId
+    if td != null {
+        id = h.table.typedefs()[usize(td)].value.type_
+    } else {
+        let slot: ?u32
+        if p.name.starts_with("enum_") {
+            slot = h.enums.get("enum ${p.name[5..]}")
+        } else {
+            slot = null
+        }
+        if slot == null {
+            let error: ?diag::Diagnostic = try h.not_found(
+                src,
+                p.at,
+                p.name,
+                false,
+                true,
+                0,
+                "",
+                mut w.refused,
+            )
+            if error != null {
+                diags.items->push(own error)
+            }
+            return checked::ERR
+        }
+        id = h.table.enums()[usize(slot)].value.type_
+    }
+    var to: c_table::TypeId = id
+    var pointers: usize = 0
+    for {
+        let ct: c_table::Ctype = h.table.type_at(to)
+        match ct {
+            c_table::Ctype.Pointer => {
+                to = ct.to
+                pointers += 1
+            }
+            _ => break
+        }
+    }
+    let record: ?String = h.record_name_at(to)
+    let base: checked::Type
+    match h.table.type_at(to) {
+        c_table::Ctype.Record => base = checked::ERR
+        c_table::Ctype.Function => {
+            w.refused = "a C function pointer's typedef"
+            return BodyError.OutsideSlice
+        }
+        _ => {
+            if !h.allowed(src, p.at, p.name, to, mut diags) {
+                return checked::ERR
+            }
+            base = h.type_of(to) ?? checked::ERR
+        }
+    }
+    let header: u32 = h.number
+    var t: checked::Type = base
+    if record != null {
+        t = try w->c_record_type(mut input, record, p.module_at)
+    }
+    for _ in 0..<pointers {
+        t = try input.types->c_pointer(t)
+    }
+    if td != null {
+        input.types->use_c_name(header, p.name, true)
+    }
+    return t
+}
+
+fn (w: mut BodyWorkspace)->c_type_method(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let call: ast::ExprKind = arena.expr(node).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let p: ForeignPath = c_path(src, arena, call.object)
+            let t: checked::Type = try w->c_method_type(mut input, src, p, mut diags)
+            if t == checked::ERR {
+                return w->alone(mut out, src, arena, node, null, true, mut diags)
+            }
+            let name: String = "c::${p.name}"
+            let called: String = call.name.text(src)
+            if called != "zero" || call.args.count != 0 || call.arrow {
+                let join: String
+                if call.arrow {
+                    join = "->"
+                } else {
+                    join = "."
+                }
+                var fix: String = "write `${name}.zero()`"
+                let row: ?u32 = t.named_index()
+                if row != null && input.types.row(row).fields.len() != 0 {
+                    let field: String = input.types.row(row).fields[0].name
+                    let v: String = w.fresh_name(src, input, "v")
+                    fix = "write `var ${v} = ${name}.zero()`, then assign the fields that aren't zero, as `${v}.${field} = …`"
+                }
+                let error: diag::Diagnostic = held_error(
+                    src,
+                    call.name.start,
+                    "unknown-function",
+                    "a type of `c.h` has one function, `zero()`, which gives a value of it with every byte zero, and `${name}${join}${called}(…)` is not it",
+                    own fix,
+                )
+                return w->alone(mut out, src, arena, node, own error, true, mut diags)
+            }
+            let record: ?ForeignLayout = input.types.record_layout(t)
+            if record != null && record.unbuilt != null {
+                diags->add(
+                    src,
+                    p.at,
+                    "not-built",
+                    "${record.unbuilt} not built yet",
+                    "until it is, hold the pointer C hands over, `?Ptr<${name}>`, or wrap it in C: a function of the package's C sources, declared in `c.h`, that takes and gives the numbers of its fields",
+                )
+                return w->err(mut out)
+            }
+            let kind: checked::ExprKind
+            if t.is_optional() {
+                kind = checked::ExprKind.Null
+            } else if record != null {
+                kind = checked::ExprKind.ZeroRecord
+            } else if t == checked::BOOL {
+                kind = checked::ExprKind.Bool{ value: false }
+            } else if t.is_float() {
+                kind = checked::ExprKind.Float{ bits: 0 }
+            } else {
+                kind = checked::ExprKind.Int{ value: checked::Int128.of_u64(0) }
+            }
+            return out->add_expr(checked::Expr{ type: t, kind: kind, .. })
+        }
+        _ => panic("a C type method on something that is not a method call")
+    }
+}
+
+/// Report oversized records after checking bodies, in first-use order.
+/// A record reached inside another oversized value is covered by the holder.
+pub fn (s: TypeStore).report_c_sizes(
+    src: diag::Source,
+    source_ref: SourceRef,
+    diags: mut diag::DiagnosticList,
+) {
+    var held = Map<u32, bool>.new()
+    for i in s.frozen_len()..<s.published_len() {
+        let c: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+        if c == null || c.layout == null || c.layout.size < MAX_SIZE {
+            continue
+        }
+        for field in s.row(i).fields {
+            var t: checked::Type = field.type
+            for {
+                let k: ?u32 = t.named_index()
+                if k == null {
+                    break
+                }
+                let component: TypeRow = s.row(k)
+                if component.c_record != null {
+                    held->put(k, true)
+                    break
+                }
+                if component.array == null || component.args.len() != 1 {
+                    break
+                }
+                t = component.args[0]
+            }
+        }
+    }
+    for i in s.frozen_len()..<s.published_len() {
+        let c: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+        if c == null || c.layout == null || c.layout.size < MAX_SIZE || held.get(i) != null {
+            continue
+        }
+        let row: TypeRow = s.row(i)
+        let seen: ?Seen = row.seen
+        if seen != null && seen.src == source_ref {
+            diags->add(
+                src,
+                seen.at,
+                "type-too-big",
+                "`${row.name}` takes ${c.layout.size} bytes, 2^50 bytes (1 PiB) or more, past any machine's memory, and no value may",
+                "hold the pointer C hands over, `?Ptr<${row.name}>`",
+            )
+        }
+    }
+}
+
+/// The error of a C field that no checked node can name.
+fn (h: ForeignHeader).missing_c_field(
+    data: ForeignLayout,
+    row: TypeRow,
+    src: diag::Source,
+    object: String,
+    field: ast::Name,
+    write: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = field.text(src)
+    let k: ?u32 = data.record
+    if k == null {
+        panic("a missing field of an unbuilt C record")
+    }
+    let r: c_table::Record = h.table.records()[usize(k)].value
+    for f in r.fields {
+        if h.table.bytes(f.name) != name.bytes() {
+            continue
+        }
+        let form: MemberForm = h.member_form(f)
+        let reason: ?String = form.held_why(h)
+        if reason == null {
+            break
+        }
+        if !form.no_form() {
+            diags->add(
+                src,
+                field.start,
+                "not-built",
+                "`${object}.${name}` is ${reason} not built yet",
+                "until it is, read and assign it in C: a function of the package's C sources, declared in `c.h`, that takes the struct",
+            )
+            return
+        }
+        let ct: String = h.text(f.c_type)
+        let description: String
+        let access_type: String
+        match form {
+            MemberForm.Bits => {
+                let width: u32 = f.bits ?? 0
+                description = "a bit-field, `${ct} ${name} : ${width}`,"
+                access_type = ct.clone()
+            }
+            MemberForm.Volatile => {
+                description = "a `volatile` field, `volatile ${ct} ${name}`,"
+                access_type = ct.clone()
+            }
+            _ => {
+                description = "a `${ct}`,"
+                if ct.starts_with("long double") {
+                    access_type = "double"
+                } else {
+                    access_type = "T"
+                }
+            }
+        }
+        let holder: String = data.spelling
+        let space: ?usize = holder.index_of(" ")
+        let tag: String
+        if space == null {
+            tag = holder.clone()
+        } else {
+            tag = holder[(space + 1)..].clone()
+        }
+        let note: String
+        if access_type == "T" {
+            note = ", with a type the language has for `T`,"
+        } else {
+            note = ""
+        }
+        let fix: String
+        if write {
+            fix = "add to `c.h` `static inline void ${tag}_set_${name}(${holder} *s, ${access_type} v) { s->${name} = v; }`${note} and write `c::${tag}_set_${name}(mut ${object}, …)`"
+        } else {
+            fix = "add to `c.h` `static inline ${access_type} ${tag}_${name}(const ${holder} *s) { return s->${name}; }`${note} and write `c::${tag}_${name}(${object})`"
+        }
+        diags->add(
+            src,
+            field.start,
+            "c-field",
+            "`${object}.${name}` is ${description} which has no form here: the rest of `${row.name}` is reached, and this field is read and assigned in C",
+            own fix,
+        )
+        return
+    }
+    var near = Nearest.of(name)
+    var names = List<String>.new()
+    for f in row.fields {
+        near->add(f.name, "${object}.${f.name}")
+        names->push(f.name.clone())
+    }
+    let nearest: ?String = near.fix()
+    let fix: String
+    if nearest == null {
+        fix = "the fields of `${row.name}` are ${names_list(names)}"
+    } else {
+        fix = own nearest
+    }
+    diags->add(src, field.start, "unknown-field", "`${row.name}` has no field `${name}`", own fix)
+}
+
+/// Project a record to the checked layout columns. Reachability and C ABI
+/// entry selection are separate from this projection.
+pub fn (s: TypeStore).c_layout_row(
+    h: ForeignHeader,
+    i: u32,
+    m: mut checked::Module,
+) ?checked::TypeDecl {
+    let data: ?ForeignLayout = s.record_layout(checked::Type.of_named(i))
+    if data == null || data.header != h.number {
+        return null
+    }
+    let row: TypeRow = s.row(i)
+    let name: checked::Text = m->intern(row.name)
+    let layout: ?checked::Layout = data.layout
+    let k: ?u32 = data.record
+    if layout == null || k == null {
+        return checked::TypeDecl{
+            name: name,
+            generic: true,
+            fields: m->add_fields([]),
+            variants: null,
+            ..
+        }
+    }
+    let r: c_table::Record = h.table.records()[usize(k)].value
+    var fields = List<checked::Field>.new()
+    var members = List<checked::Member>.new()
+    for j, f in r.fields {
+        if h.is_flexible(f, j + 1 == r.fields.len()) {
+            continue
+        }
+        let text: checked::Text = m->intern(h.table.bytes(f.name))
+        let offset: u64 = f.offset_bits / 8
+        let field: ?u32
+        let form: MemberForm = h.member_form(f)
+        let held: ?String = form.held_why(h)
+        let why: checked::Text
+        if held == null {
+            why = m->intern("")
+            field = u32(fields.len())
+            fields->push(
+                checked::Field{
+                    name: text,
+                    type: row.fields[usize(field)].type,
+                    c_at: checked::FieldOffset{ offset: offset, alignment: f.alignment },
+                    ..
+                },
+            )
+        } else {
+            field = null
+            why = m->intern(held)
+        }
+        var long_double: ?checked::LongDouble = null
+        match form {
+            MemberForm.Opaque => {
+                if h.table.bytes(form.spelling) == "`long double`".bytes() {
+                    let target: c_table::Target = h.table.target()
+                    let item: u8
+                    if target.arch == c_table::Arch.Arm64 && target.os != c_table::Os.Linux {
+                        item = 8
+                    } else {
+                        item = 16
+                    }
+                    long_double = checked::LongDouble{ size: f.size, item: item }
+                }
+            }
+            _ => {}
+        }
+        let bit_shift: u8
+        if f.bits != null {
+            bit_shift = u8(f.offset_bits % 8)
+        } else {
+            bit_shift = 0
+        }
+        members->push(
+            checked::Member{
+                name: text,
+                offset: offset,
+                field: field,
+                why: why,
+                bits: f.bits,
+                bit_shift: bit_shift,
+                long_double: long_double,
+                c_type: m->intern(h.table.bytes(f.c_type)),
+                no_form: form.no_form(),
+            },
+        )
+    }
+    let shown: ?String = h.pointer_name(data.spelling)
+    let pointer_shown: ?checked::Text
+    if shown != null {
+        pointer_shown = m->intern(shown)
+    } else {
+        pointer_shown = null
+    }
+    let record = checked::ForeignRecord{
+        spelling: m->intern(data.spelling),
+        header: m->intern(h.path),
+        size: layout.size,
+        alignment: layout.align,
+        natural_alignment: r.natural_alignment,
+        members: m->add_members(members[0..]),
+        pointer_shown: pointer_shown,
+        union_: r.union_,
+        ..
+    }
+    return checked::TypeDecl{
+        name: name,
+        fields: m->add_fields(fields[0..]),
+        variants: null,
+        c_record: m->add_record(record),
+        ..
+    }
+}

@@ -5,6 +5,7 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
+import std
 import std::math
 
 fn (input: BodyInput).param_text(
@@ -319,19 +320,38 @@ fn (w: mut BodyWorkspace)->call_mut_word(
     diags->add_edit(src, e.start, "missing-mut", own message, own fix, own pieces)
 }
 
-/// Overlap for ordinary field paths: either path is a prefix of the other.
-fn shared_fields(a: []checked::PathStep, b: []checked::PathStep) bool {
+/// One path is a prefix of the other, with a C union's fields sharing
+/// storage even when the typed field indices differ.
+fn (types: TypeStore).shared_fields(
+    root: checked::Type,
+    a: []checked::PathStep,
+    b: []checked::PathStep,
+) bool {
+    var left_holder: checked::Type = root
+    var right_holder: checked::Type = root
     let n: usize = math::min(a.len(), b.len())
     for k in 0..<n {
         let left: checked::PathStep = a[k]
         let right: checked::PathStep = b[k]
+        let x: ?u32 = left_holder.named_index()
+        let y: ?u32 = right_holder.named_index()
+        if x == null || y == null {
+            return false
+        }
         match left {
             checked::PathStep.Field => {
                 match right {
                     checked::PathStep.Field => {
-                        if left.field != right.field {
+                        let lf: Field = types.row(x).fields[usize(left.field)]
+                        let rf: Field = types.row(y).fields[usize(right.field)]
+                        if (
+                            lf.name != rf.name
+                            && !(types.c_union(left_holder) && types.c_union(right_holder))
+                        ) {
                             return false
                         }
+                        left_holder = lf.type
+                        right_holder = rf.type
                     }
                     _ => return false
                 }
@@ -381,8 +401,13 @@ fn (w: mut BodyWorkspace)->alone_place(
     return w->err(mut out)
 }
 
-/// A syntactically named argument, even if a field has not resolved. Fields
-/// are spans into the source in root-first order, in one run for this call.
+struct WrittenField {
+    spelling: diag::Spelling,
+    holder: checked::Type,
+    index: ?u32,
+}
+
+/// A syntactically named argument, even if a field has not resolved.
 struct WrittenCallPlace {
     arg: ast::ExprRef,
     operand: ast::ExprRef,
@@ -399,7 +424,7 @@ fn (w: BodyWorkspace).written_call_place(
     input: BodyInput,
     arg: ast::ExprRef,
     param: Formal,
-    names: mut List<diag::Spelling>,
+    names: mut List<WrittenField>,
 ) ?WrittenCallPlace {
     let marked: ?ast::ExprRef = borrowed_mut(arena, arg)
     if (param.writable != (marked != null)) || param.owned {
@@ -422,7 +447,6 @@ fn (w: BodyWorkspace).written_call_place(
         let k: ast::ExprKind = arena.expr(path[path.len() - i - 1]).kind
         match k {
             ast::ExprKind.Field => {
-                names->push(k.name.spelling)
                 let row: ?u32 = input.member_index(t)
                 let field: ?usize
                 if row != null {
@@ -430,6 +454,15 @@ fn (w: BodyWorkspace).written_call_place(
                 } else {
                     field = null
                 }
+                let field_index: ?u32
+                if field == null {
+                    field_index = null
+                } else {
+                    field_index = u32(field)
+                }
+                names->push(
+                    WrittenField{ spelling: k.name.spelling, holder: t, index: field_index },
+                )
                 if row != null && field != null {
                     t = input.types.row(row).fields[field].type
                 } else {
@@ -450,20 +483,39 @@ fn (w: BodyWorkspace).written_call_place(
     }
 }
 
-fn (a: WrittenCallPlace).meets(
+enum PlaceMeeting implements std::Equality {
+    Separate,
+    Prefix,
+    Union,
+}
+
+fn (a: WrittenCallPlace).meeting(
     b: WrittenCallPlace,
     src: diag::Source,
-    names: []diag::Spelling,
-) bool {
+    types: TypeStore,
+    names: []WrittenField,
+) PlaceMeeting {
     if a.local != b.local {
-        return false
+        return PlaceMeeting.Separate
     }
+    var meeting = PlaceMeeting.Prefix
     for i in 0..<math::min(a.count, b.count) {
-        if src.spelling(names[a.start + i]) != src.spelling(names[b.start + i]) {
-            return false
+        let left: WrittenField = names[a.start + i]
+        let right: WrittenField = names[b.start + i]
+        if src.spelling(left.spelling) == src.spelling(right.spelling) {
+            continue
         }
+        if (
+            left.index == null
+            || right.index == null
+            || !types.c_union(left.holder)
+            || !types.c_union(right.holder)
+        ) {
+            return PlaceMeeting.Separate
+        }
+        meeting = PlaceMeeting.Union
     }
-    return true
+    return meeting
 }
 
 fn (input: BodyInput).call_hold_label(
@@ -490,7 +542,7 @@ fn (w: mut BodyWorkspace)->duplicate_mut_args(
 ) bool!BodyError {
     let args: []ast::ExprRef = call_args(arena, call.node)
     var paths = List<?WrittenCallPlace>.new()
-    var names = List<diag::Spelling>.new()
+    var names = List<WrittenField>.new()
     for i, arg in args {
         paths->push(
             w.written_call_place(
@@ -508,7 +560,11 @@ fn (w: mut BodyWorkspace)->duplicate_mut_args(
             continue
         }
         for j, b in paths {
-            if i == j || b == null || (b.writes && j < i) || !a.meets(b, src, names) {
+            if i == j || b == null || (b.writes && j < i) {
+                continue
+            }
+            let meeting: PlaceMeeting = a.meeting(b, src, input.types, names)
+            if meeting == PlaceMeeting.Separate {
                 continue
             }
             if !b.writes && b.type != checked::ERR && input.types.primitive(b.type) {
@@ -520,7 +576,15 @@ fn (w: mut BodyWorkspace)->duplicate_mut_args(
             let pb: String = input.call_hold_label(src, arena, call, j)
             let name: String = input.call_name(src, arena, call.node, call.target)
             let at: u32 = math::max(arena.expr(a.arg).start, arena.expr(b.arg).start)
-            if b.writes {
+            if b.writes && meeting == PlaceMeeting.Union {
+                diags->add(
+                    src,
+                    at,
+                    "same-place",
+                    "`${name}` borrows `${x}` with `mut` ${pa}, and borrows `${y}` with `mut` ${pb} in the same call: they are fields of one C union, which share their bytes, so the call would change one place through two names",
+                    "pass one field of the union per call, and another place ${pb}",
+                )
+            } else if b.writes {
                 let outer: ast::ExprRef
                 if a.count <= b.count {
                     outer = a.operand
@@ -568,6 +632,7 @@ const CALL_BORROW_BYTES: usize = 16
 
 fn (w: BodyWorkspace).called_arg_copied(
     out: checked::Bodies,
+    types: TypeStore,
     read: ReferencePlace,
     from: usize,
     through: usize,
@@ -575,7 +640,9 @@ fn (w: BodyWorkspace).called_arg_copied(
 ) bool {
     for b in w.call_borrows.items()[from..<through] {
         if (
-            b.local == read.local && b.at >= after && shared_fields(out.step_run(b.path), read.path)
+            b.local == read.local
+            && b.at >= after
+            && types.shared_fields(w.decls[usize(read.local)].type, out.step_run(b.path), read.path)
         ) {
             return true
         }
@@ -631,12 +698,20 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         }
         let changed_later: bool = w.called_arg_copied(
             out,
+            input.types,
             read,
             call.borrow_mark,
             nested,
             arena.expr(written).end,
         )
-        let also_borrowed: bool = w.called_arg_copied(out, read, nested, w.call_borrows.len(), 0)
+        let also_borrowed: bool = w.called_arg_copied(
+            out,
+            input.types,
+            read,
+            nested,
+            w.call_borrows.len(),
+            0,
+        )
         if !changed_later && !also_borrowed {
             continue
         }

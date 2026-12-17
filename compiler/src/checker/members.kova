@@ -90,6 +90,10 @@ struct LayoutStep {
 /// its fields hold, on a worklist, as records nest as deep as the source
 /// writes them. One held in itself, an error of its declaration, is none.
 fn (input: BodyInput).member_layout(t: checked::Type) ?checked::Layout {
+    let c: ?ForeignLayout = input.types.record_layout(t)
+    if c != null {
+        return c.layout
+    }
     if !input.plain_type(t) {
         return null
     }
@@ -325,6 +329,7 @@ fn value_name(type_name: String) String {
 fn (w: mut BodyWorkspace)->field_start(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     node: ast::ExprRef,
 ) !BodyError {
     let kind: ast::ExprKind = arena.expr(node).kind
@@ -339,7 +344,15 @@ fn (w: mut BodyWorkspace)->field_start(
                 w.refused = "a read of `.error`"
                 return BodyError.OutsideSlice
             }
-            try w->member_object(src, arena, kind.object)
+            let object: ast::ExprKind = arena.expr(kind.object.strip_parens(arena)).kind
+            match object {
+                ast::ExprKind.MethodCall => {
+                    if !input.c_type_receiver(src, arena, object.object) {
+                        try w->member_object(src, arena, kind.object)
+                    }
+                }
+                _ => try w->member_object(src, arena, kind.object)
+            }
             w.frames->push(CheckFrame.Member{ node: node })
             w.frames->push(CheckFrame.Expr{ node: kind.object, hint: null, cond: false })
         }
@@ -468,8 +481,33 @@ fn (w: mut BodyWorkspace)->member_field(
         w.refused = "a field of a value other than a record of plain data whose fields are integers, `bool`s or such records"
         return BodyError.OutsideSlice
     }
+    let c: ?ForeignLayout = input.types.record_layout(t)
+    let h: ?ForeignHeader = input.c
+    if c != null {
+        if h == null || h.number != c.header || c.record == null {
+            w.refused = "a field of a C record whose header is not in the file"
+            return BodyError.OutsideSlice
+        }
+        let macro: ?u32 = h.macros.get(name)
+        if macro != null && !h.table.macros()[usize(macro)].value.function_like {
+            w.refused = "a C field macro"
+            return BodyError.OutsideSlice
+        }
+    }
     let k: ?usize = input.field_on(s, name)
     if k == null {
+        if c != null && h != null {
+            h.missing_c_field(
+                c,
+                input.types.row(s),
+                src,
+                source_of(src, arena, object),
+                written,
+                write,
+                mut diags,
+            )
+            return null
+        }
         try w->no_field(src, input, e, s, source_of(src, arena, object), written, write, mut diags)
         return null
     }

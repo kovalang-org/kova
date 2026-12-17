@@ -70,6 +70,7 @@ pub struct BodyInput {
     pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
     /// The file's `c.h`, where it imports `c`.
     pub c: ?ForeignHeader = null,
+    pub source_ref: SourceRef = SourceRef.File{ index: 0 },
     /// The package's `export fn`s that take `io`, by name: C's entry of one
     /// is no `c::` name Kova code calls.
     pub io_exports: List<String> = List<String>.new(),
@@ -602,10 +603,6 @@ pub struct BodyWorkspace {
     in_constant: bool = false,
     /// Errors held until the arguments written before them are checked.
     held: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
-    /// The names of `c.h` the body's check used, in order, and those its
-    /// read made literals.
-    c_used: List<ForeignUse> = List<ForeignUse>.new(),
-    c_literals: List<String> = List<String>.new(),
     /// The checked arguments of the C calls being checked, as C receives
     /// them; each call's from where it began.
     c_args: work::Work<checked::ForeignArg>,
@@ -646,23 +643,12 @@ pub struct BodyWorkspace {
     pub refused: String = "",
 }
 
-/// The names of `c.h` the last body's check used, in order, which its type
-/// job publishes.
-pub fn (w: BodyWorkspace).c_uses() []ForeignUse in w {
-    return w.c_used
-}
-
 /// The types the last body's check would write, each after the name of an
 /// untyped `let` or `var` whose value doesn't show it, in the order the
 /// locals were checked. A development build writes them where the whole
 /// check found no error; a release build reports each (`untyped-local`).
 pub fn (w: BodyWorkspace).typed_locals() []diag::Piece in w {
     return w.typed
-}
-
-/// The names of `c.h` the last body's read made literals, in order.
-pub fn (w: BodyWorkspace).c_literal_names() []String in w {
-    return w.c_literals
 }
 
 pub fn BodyWorkspace.new() BodyWorkspace {
@@ -722,8 +708,6 @@ fn (w: mut BodyWorkspace)->reset() {
     w.borrows_reported->clear()
     w.refused = ""
     w.held->clear()
-    w.c_used->clear()
-    w.c_literals->clear()
     w.typed->clear()
     w.c_args->reset(C_ARG_BYTES, CHECK_KEEP_BYTES)
     w.foreign = null
@@ -802,7 +786,10 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     // one that doesn't parse whole too: the header's row names them.
     let header: ?ForeignHeader = input.c
     if pending != null && header != null {
-        w.c_literals = header.body_literals(mut source, mut file.arena, block.stmts)
+        let uses: List<String> = header.body_literals(mut source, mut file.arena, block.stmts)
+        for name in uses {
+            input.types->use_c_name(header.number, name, true)
+        }
     }
     if block.incomplete {
         return BodyOutcome.Unparsed
@@ -1336,7 +1323,13 @@ fn (w: mut BodyWorkspace)->statement(
                     )
                 }
                 ast::ExprKind.MethodCall => {
-                    try w->method_statement(source, arena, scope, stmt.value)
+                    if input.c_type_receiver(source, arena, node.kind.object) {
+                        w.frames->push(CheckFrame.Scope{ scope: scope })
+                        w.frames->push(CheckFrame.Dropped{ node: stmt.value })
+                        w.frames->push(CheckFrame.Expr{ node: stmt.value, hint: null, cond: false })
+                    } else {
+                        try w->method_statement(source, arena, scope, stmt.value)
+                    }
                 }
                 ast::ExprKind.Match => {
                     try w->match_statement(
@@ -1733,7 +1726,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut diagnostics,
             )
         }
-        CheckFrame.Dropped => try w->dropped(out, v)
+        CheckFrame.Dropped => try w->dropped(out, source, arena, frame.node, v, mut diagnostics)
         CheckFrame.FnPointerHead => {
             value.* = try w->fn_pointer_head(
                 mut out,
@@ -1778,7 +1771,21 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Alone => {
             var rest: AloneArgs = frame.alone
             rest.next += 1
-            value.* = w->alone_next(mut out, source, arena, rest, mut diagnostics)
+            match rest.then {
+                AloneThen.ForeignRecord => {
+                    if !w->schedule_alone(arena, rest) {
+                        value.* = try w->record_conversion(
+                            mut out,
+                            source,
+                            arena,
+                            mut input,
+                            rest.node,
+                            mut diagnostics,
+                        )
+                    }
+                }
+                _ => value.* = w->alone_next(mut out, source, arena, rest, mut diagnostics)
+            }
         }
         CheckFrame.Member => {
             value.* = try w->field_read(
