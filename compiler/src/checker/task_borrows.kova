@@ -159,13 +159,15 @@ fn (w: mut BodyWorkspace)->task_within(
     let x: ast::Expr = arena.expr(arg.written.strip_parens(arena))
     var at: checked::ExprId = arg.value
     var projected: bool = false
+    var field: bool = false
     for {
         let kind: checked::ExprKind = out.expr(at).kind
         match kind {
             checked::ExprKind.Local => break
             checked::ExprKind.Field => {
-                w.refused = "a task borrowing a field of a place"
-                return BodyError.OutsideSlice
+                field = true
+                projected = true
+                at = kind.object
             }
             checked::ExprKind.ListIndex => {
                 projected = true
@@ -207,6 +209,13 @@ fn (w: mut BodyWorkspace)->task_within(
         _ => {}
     }
     let d: LocalDecl = w.decls[usize(root)]
+    // A field of a read-only item lies in what the item lies in; a field of
+    // a place would be borrowed apart from its siblings, which this slice
+    // doesn't track.
+    if field && (d.item == null || d.writable_in != null || d.lies.count == 0) {
+        w.refused = "a task borrowing a field of a place"
+        return BodyError.OutsideSlice
+    }
     if d.writable_in != null && d.item == null {
         if !w.storage_whole(out, root) {
             w.refused = "a task borrowing a writable name of a field"
@@ -335,8 +344,10 @@ fn (w: mut BodyWorkspace)->borrowed_by_task(
                     }
                 }
                 if d.locked != null {
-                    w.refused = "a task borrowing the data of a `lock` inside its block"
-                    return BodyError.OutsideSlice
+                    let written: ast::Expr = arena.expr(arg.written)
+                    let text: String = source.text[usize(inner.start)..<usize(inner.end)]
+                    w.locked_borrow(source, written.start, i, site.group, text, mut diagnostics)
+                    return null
                 }
                 try w->short_task_borrow(
                     out,
@@ -536,8 +547,8 @@ fn (w: mut BodyWorkspace)->task_borrow_mut(
             return try w->borrow_item(out, source, arena, site, run, row, at, mut diagnostics)
         }
         if d.locked != null {
-            w.refused = "a task borrowing a lock's data with `mut`"
-            return BodyError.OutsideSlice
+            w.locked_borrow(source, at, local, site.group, text, mut diagnostics)
+            return null
         }
         if d.writable_in != null {
             w.refused = "a task borrowing a writable name of its block with `mut`"
@@ -703,4 +714,85 @@ fn (w: BodyWorkspace).changed_through_item(access: TaskAccess, b: TaskBorrow) ?u
         return null
     }
     return d.start
+}
+
+// Whether a use in an open block, by a call its line does not spawn, meets
+// what the block's tasks borrow (Zig `endViews` -> `borrowMet`): a `mut` or
+// `->` borrow of an argument once every argument is evaluated. A spawned
+// call's arguments met the block's borrows where each was checked.
+fn (w: mut BodyWorkspace)->group_use_met(
+    source: diag::Source,
+    input: BodyInput,
+    access: TaskAccess,
+    node: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    return !w.is_task(node) && w->borrow_met(source, input, access, mut diagnostics)
+}
+
+// The fix for a move of what a task borrows (Zig `reportBorrow` with
+// `copyOf`): give the task a copy of the argument it borrows, when the
+// borrowed place's type has one. A copy this slice can't classify refuses
+// at the next frame.
+fn (w: mut BodyWorkspace)->moved_borrow_fix(input: BodyInput, arg: String, b: TaskBorrow) String {
+    let fix = "move it after the `}` of the block, where its tasks have ended"
+    let t: checked::Type = w.decls[usize(b.decl)].type
+    if !input.types.moves(t) {
+        return "${fix}; or give the task a copy of its own: `own ${arg}`"
+    }
+    let blocked: bool!BodyError = w->item_no_copy(input.types, t)
+    if blocked.error != null {
+        return fix
+    }
+    if blocked {
+        return fix
+    }
+    if arg.contains("??") {
+        w.refused = "a task's copy fix of an expression with `??`"
+        return fix
+    }
+    return "${fix}; or give the task a copy of its own: `own ${arg}.clone()`"
+}
+
+// Reports `arg`, at `at`, borrowed by a task of `group` and lying in `local`,
+// the data a `lock` inside the block gives: the `lock` unlocks before the
+// block's `}`, which the task's borrow lasts to (Zig `lockedBorrow`).
+fn (w: BodyWorkspace).locked_borrow(
+    source: diag::Source,
+    at: u32,
+    local: u32,
+    group: u32,
+    arg: String,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let d: LocalDecl = w.decls[usize(local)]
+    let name: String = local_name(source, d)
+    let lies: String
+    if arg == name {
+        lies = "`${arg}` is"
+    } else {
+        lies = "`${arg}` lies in `${name}`,"
+    }
+    let data: ?LockData = d.locked
+    let word: String
+    if data != null && data.mut_ != null {
+        word = "mut "
+    } else {
+        word = ""
+    }
+    let g: ?GroupDecl = w.decls[usize(group)].group
+    var cap: String = "io"
+    if g != null {
+        let named: ?checked::Span = g.cap_name
+        if named != null {
+            cap = source.text[usize(named.start)..<usize(named.end)].clone()
+        }
+    }
+    diagnostics->add(
+        source,
+        at,
+        "spawn-borrow",
+        "${lies} the data of a `lock`, which unlocks before the `}` of ${w.block_name(group)}, and the task borrows it until that `}`",
+        "open the block inside the `lock`'s block, so that its tasks end first: `lock ${word}${name} { taskgroup (${cap}) { … } }`",
+    )
 }

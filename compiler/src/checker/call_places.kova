@@ -74,10 +74,6 @@ fn (w: mut BodyWorkspace)->push_call_arg(
         return
     }
     let task: bool = w.is_task(call.node)
-    if operand != written && w.open_groups.len() != 0 && !task {
-        w.refused = "an argument marked `mut` or `own` at a generic call or in a taskgroup"
-        return BodyError.OutsideSlice
-    }
     var pending: PendingCall = call
     pending.arg_errors = diags.items.len()
     let mark: ?ast::ExprRef = own_mark(arena, written)
@@ -175,10 +171,6 @@ fn (w: mut BodyWorkspace)->call_place(
     let inner: ast::ExprRef = place.strip_parens(arena)
     let at: u32 = arena.expr(inner).start
     if l.locked != null {
-        if w.is_task(call.node) || w.task_probe == call.node {
-            w.refused = "a task borrowing a lock's data with `mut`"
-            return BodyError.OutsideSlice
-        }
         let callee: ?Callee = input.callee(src, arena, call.node, call.target)
         if callee != null && callee.view != null {
             w.refused = "borrowing a lock's data through a call that returns a view"
@@ -480,10 +472,6 @@ fn (w: mut BodyWorkspace)->prepare_receiver(
     }
     if callee.view != null && !input.fixed_place_call(callee) && !read_from_argument {
         w.refused = "a receiver mode on a call returning a view"
-        return BodyError.OutsideSlice
-    }
-    if w.open_groups.len() != 0 && !w.takes_task_result(node) {
-        w.refused = "a receiver mode in a taskgroup"
         return BodyError.OutsideSlice
     }
     // The receiver is the first formal: the same mode tests as the others.
@@ -1508,17 +1496,15 @@ fn (w: mut BodyWorkspace)->own_argument(
         w.refused = "an owning call with generic substitution or returned provenance"
         return BodyError.OutsideSlice
     }
-    if task || w.open_groups.len() != 0 {
-        if task && input.owner_type(ty) {
-            return
-        }
-        w.refused = "giving ${diag::an(input.type_text(ty))} to a call in a taskgroup"
-        return BodyError.OutsideSlice
+    if input.owned_formal(ty) || input.own_items_formal(ty) || (task && input.owner_type(ty)) {
+        return
     }
-    if !input.owned_formal(ty) && !input.own_items_formal(ty) {
+    if task {
+        w.refused = "giving ${diag::an(input.type_text(ty))} to a spawned task"
+    } else {
         w.refused = "passing ${diag::an(input.type_text(ty))} to an owning parameter"
-        return BodyError.OutsideSlice
     }
+    return BodyError.OutsideSlice
 }
 
 // Move an argument of the exact formal type. A rejected conversion must
@@ -1567,7 +1553,10 @@ fn (w: mut BodyWorkspace)->call_take(
     if given {
         into = Sink.Task
         match out.expr(v).kind {
-            checked::ExprKind.StructLit, checked::ExprKind.Call, checked::ExprKind.Interp => {
+            checked::ExprKind.StructLit,
+            checked::ExprKind.Call,
+            checked::ExprKind.Interp,
+            checked::ExprKind.Clone => {
                 if (
                     input.formal(
                         src,
@@ -1869,7 +1858,9 @@ fn (w: mut BodyWorkspace)->start_call_borrow(
     target: ?CallRef,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    w->change_place(out, source, input, access, out.step_run(path), end, mut diagnostics)
+    if !w->group_use_met(source, input, access, node, mut diagnostics) {
+        w->change_place(out, source, input, access, out.step_run(path), end, mut diagnostics)
+    }
     w->note_call_borrow(access, path, node, operand, target)
 }
 
