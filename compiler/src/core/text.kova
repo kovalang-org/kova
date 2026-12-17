@@ -16,6 +16,11 @@ fn (w: mut BodyLowering)->append_text(out: ValueId, bytes: []u8) {
     w->runtime_value(null, runtime("text_put"), [out, address, count])
 }
 
+fn (w: mut BodyLowering)->append_string(out: ValueId, input: ValueId) {
+    let bytes: [2]ValueId = w->text_lanes(input)
+    w->runtime_value(null, runtime("text_put"), [out, bytes[0], bytes[1]])
+}
+
 /// A display entry has no formatting options other than literal style.
 /// Its scalar input is held at `input`, not passed in a lane.
 fn (w: mut BodyLowering)->display_scalar(
@@ -25,55 +30,52 @@ fn (w: mut BodyLowering)->display_scalar(
     recipe: TextRecipe,
 ) !LowerFault {
     match recipe {
-        TextRecipe.Bytes => {
-            let bytes: [2]ValueId = w->text_lanes(input)
-            w->runtime_value(null, runtime("text_put"), [out, bytes[0], bytes[1]])
-        }
+        TextRecipe.Bytes => w->append_string(out, input)
         TextRecipe.LiteralString => w->runtime_value(null, runtime("text_lit_string"), [out, input])
-        TextRecipe.Boolean => {
-            let value: ValueId = w->read(Lane.Bool, input)
-            w->runtime_value(null, runtime("text_bool"), [out, value])
-        }
-        TextRecipe.Integer => return try w->display_integer(out, input, source, false)
-        TextRecipe.LiteralInteger => return try w->display_integer(out, input, source, true)
-        TextRecipe.Shortest => {
+        TextRecipe.Boolean, TextRecipe.Integer, TextRecipe.Shortest, TextRecipe.LiteralInteger => {
             let lane: ?Lane = scalar_lane(source)
-            if lane == Lane.F32 {
-                let narrow: ValueId = w->read(Lane.F32, input)
-                let wide: ValueId = w.graph->emit(
-                    Lane.F64,
-                    Op.NumericConvert{ value: narrow, checked_at: null },
-                )
-                let single: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
-                let no_dot_zero: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
-                w->runtime_value(null, runtime("text_float"), [out, wide, single, no_dot_zero])
-            } else if lane == Lane.F64 {
-                let wide: ValueId = w->read(Lane.F64, input)
-                // The shortest-float recipe emits the precision flag even
-                // when the f64 runtime entry does not take it.
-                w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
-                w->runtime_value(null, runtime("text_f64"), [out, wide])
-            } else {
+            if lane == null {
                 return LowerFault.BadPlan
+            }
+            let value: ValueId = w->read(lane, input)
+            match recipe {
+                TextRecipe.LiteralInteger => try w->append_integer(out, value, true)
+                _ => try w->append_scalar(out, value)
             }
         }
         _ => return Form.Display.unsupported()
     }
 }
 
-fn (w: mut BodyLowering)->display_integer(
-    out: ValueId,
-    input: ValueId,
-    source: checked::Type,
-    literal: bool,
-) !LowerFault {
-    let lane: ?Lane = scalar_lane(source)
-    if lane == null {
-        return LowerFault.BadPlan
+/// The plain spelling of a scalar already read into a lane.
+fn (w: mut BodyLowering)->append_scalar(out: ValueId, value: ValueId) !LowerFault {
+    let lane: Lane = w.graph.lane(value)
+    match lane {
+        Lane.Bool => w->runtime_value(null, runtime("text_bool"), [out, value])
+        Lane.Int => try w->append_integer(out, value, false)
+        Lane.F32 => {
+            let wide: ValueId = w.graph->emit(
+                Lane.F64,
+                Op.NumericConvert{ value: value, checked_at: null },
+            )
+            let single: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+            let no_dot_zero: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+            w->runtime_value(null, runtime("text_float"), [out, wide, single, no_dot_zero])
+        }
+        Lane.F64 => {
+            // The shortest-float recipe emits the precision flag even
+            // when the f64 runtime entry does not take it.
+            w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+            w->runtime_value(null, runtime("text_f64"), [out, value])
+        }
+        Lane.Ptr => return LowerFault.BadFacts
     }
+}
+
+fn (w: mut BodyLowering)->append_integer(out: ValueId, value: ValueId, literal: bool) !LowerFault {
+    let lane: Lane = w.graph.lane(value)
     match lane {
         Lane.Int => {
-            let value: ValueId = w->read(lane, input)
             let wide: ValueId = w.graph->emit(
                 Lane.Int{ bits: 64, signed: lane.signed },
                 Op.Convert{ value: value },
@@ -81,13 +83,7 @@ fn (w: mut BodyLowering)->display_integer(
             if literal {
                 let word: ValueId = w.graph->emit(WORD, Op.Convert{ value: wide })
                 let width: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(lane.bits) })
-                let sign: u64
-                if lane.signed {
-                    sign = 1
-                } else {
-                    sign = 0
-                }
-                let signed: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: sign })
+                let signed: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(lane.signed) })
                 w->runtime_value(null, runtime("text_lit_int"), [out, word, width, signed])
             } else if lane.signed {
                 w->runtime_value(null, runtime("text_i64"), [out, wide])
@@ -95,7 +91,7 @@ fn (w: mut BodyLowering)->display_integer(
                 w->runtime_value(null, runtime("text_u64"), [out, wide])
             }
         }
-        _ => return LowerFault.BadPlan
+        _ => return LowerFault.BadFacts
     }
 }
 

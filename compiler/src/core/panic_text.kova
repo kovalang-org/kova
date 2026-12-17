@@ -1,0 +1,150 @@
+//! A panic with an interpolated reason. Its text is built on the failing
+//! edge and passed to the terminator; that edge does not unwind.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct PanicText {
+    loc: checked::Loc,
+    occurrence: checked::OccId,
+    pieces: checked::Run<checked::Piece>,
+    home: ValueId,
+    /// Piece values share the operand stack with any calls that compute them.
+    base: usize,
+}
+
+fn (w: mut BodyLowering)->panic_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    loc: checked::Loc,
+    message: checked::ExprId,
+    plan: BodyPlan,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let kind: checked::ExprKind = b.expr(message).kind
+    match kind {
+        checked::ExprKind.Interp => {
+            if kind.out != null {
+                return Form.Statement.unsupported()
+            }
+            let expr: checked::OccId = try cursor->take(b, body, checked::Role.Expression)
+            let home: ValueId = w->text_home("")
+            let text = PanicText{
+                loc: loc,
+                occurrence: expr,
+                pieces: kind.pieces,
+                home: home,
+                base: w.operands.len(),
+            }
+            try w->panic_piece(m, body, mut cursor, plan, text, 0)
+        }
+        _ => return Form.Statement.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->panic_read(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    text: PanicText,
+    next: u32,
+    lane: Lane,
+    value: Repr,
+) !LowerFault {
+    if lane == Lane.Ptr {
+        // String is not copied at its turn; the checker keeps its backing live.
+        let home: ?ValueId = value.address()
+        if home == null {
+            return LowerFault.BadFacts
+        }
+        w.operands->push(home)
+    } else {
+        w.operands->push(try w->lane_of(lane, value))
+    }
+    try w->panic_piece(m, body, mut cursor, plan, text, next)
+}
+
+fn (w: mut BodyLowering)->panic_piece(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    text: PanicText,
+    next: u32,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let pieces: []checked::Piece = b.piece_run(text.pieces)
+    // Evaluate and read each operand at its turn, before writing any text.
+    for i in next..<text.pieces.count {
+        let piece: checked::Piece = pieces[usize(i)]
+        match piece {
+            checked::Piece.Bytes => {}
+            checked::Piece.Value => {
+                if piece.width != null || piece.places != null {
+                    return Form.Statement.unsupported()
+                }
+                let lane: ?Lane = plain_panic_lane(b.expr(piece.expr).type, piece.spec)
+                if lane == null {
+                    return Form.Statement.unsupported()
+                }
+                w.frames->push(LowerFrame.PanicPiece{ text: text, next: i + 1, lane: lane })
+                w.frames->push(LowerFrame.Expr{ expr: piece.expr, place: false })
+                return
+            }
+        }
+    }
+    var operand: usize = text.base
+    for piece in pieces {
+        match piece {
+            checked::Piece.Bytes => w->append_text(text.home, b.text(piece.text))
+            checked::Piece.Value => {
+                let value: ValueId = w.operands[operand]
+                if w.graph.lane(value) == Lane.Ptr {
+                    w->append_string(text.home, value)
+                } else {
+                    try w->append_scalar(text.home, value)
+                }
+                operand += 1
+            }
+        }
+    }
+    w.operands->keep_first(text.base)
+    try w->actions(m, body, text.occurrence, checked::PointRole.ExpressionFinish, plan, null)
+    try w->finish_expression(
+        m,
+        body,
+        mut cursor,
+        text.occurrence,
+        plan,
+        Repr.Object{ address: text.home, reusable: false, snapshot: false },
+    )
+    let address: ValueId = w->read(Lane.Ptr, text.home)
+    w->end_panic(b, text.loc, PanicReason.Dynamic{ address: address })
+}
+
+/// Only undecorated scalar values and String homes have a writer here.
+fn plain_panic_lane(source: checked::Type, spec: checked::Spec) ?Lane {
+    if (
+        spec.form != ast::SpecForm.Plain
+        || spec.literal
+        || spec.alt
+        || spec.plus
+        || spec.zero
+        || spec.width != 0
+        || spec.places != null
+    ) {
+        return null
+    }
+    if source == checked::STRING {
+        return Lane.Ptr
+    }
+    return scalar_lane(source)
+}
+
+fn (w: mut BodyLowering)->end_panic(b: checked::Bodies, loc: checked::Loc, reason: PanicReason) {
+    let site: SiteId = w->site(b, loc)
+    let row: PanicId = w.payloads->add_panic(PanicRow{ site: site, reason: reason })
+    w.graph->end(Term.Panic{ payload: row })
+}
