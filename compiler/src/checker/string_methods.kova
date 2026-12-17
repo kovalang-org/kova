@@ -1,0 +1,565 @@
+// The functions the compiler gives a `String` beside those `std` attaches
+// to it (Zig's `stringMethod`): `bytes()`, a view of its bytes, and the
+// errors of another language's spellings of `len()`, an emptiness test,
+// a number parse or a copy. A call these don't cover leaves the slice.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// Check the call `node` of a function `std` doesn't attach to `String` on
+// `v`, a `String`.
+fn (w: mut BodyWorkspace)->string_method(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let written: ast::Name
+    let object: ast::ExprRef
+    let arrow: bool
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            written = e.kind.name
+            object = e.kind.object
+            arrow = e.kind.arrow
+        }
+        _ => panic("a call on a value that is no such call")
+    }
+    let name: String = written.text(src)
+    let args: []ast::ExprRef = call_args(arena, node)
+    let reason: String = "`${name}` without a supported built-in or attached signature for `String`"
+    if written_call_types(arena, node) != null || own_mark(arena, object) != null {
+        w.refused = own reason
+        return BodyError.OutsideSlice
+    }
+    let x: String = source_of(src, arena, object)
+    let error: diag::Diagnostic
+    if name == "length" || name == "size" || name == "len_bytes" || name == "byte_len" {
+        let fix: HabitFix = HabitFix.whole(src, arena, node, "${x}.len()")
+        error = string_error(
+            src,
+            written,
+            "a `String` has no `${name}()`: its length in bytes is `len()`",
+            own fix,
+            args.len() == 0,
+        )
+    } else if name == "is_empty" || name == "empty" {
+        // `!s.is_empty()` is `s.len() != 0`.
+        let before: String = trim_blank_end(src.text[..<usize(e.start)])
+        let fix: HabitFix
+        if before.ends_with("!") {
+            fix = HabitFix.region(src, u32(before.len() - 1), e.end, "${x}.len() != 0")
+        } else {
+            fix = HabitFix.whole(src, arena, node, "${x}.len() == 0")
+        }
+        error = string_error(
+            src,
+            written,
+            "a `String` has no `${name}()`: it is empty where its length, `len()`, is 0",
+            own fix,
+            args.len() == 0,
+        )
+    } else if name == "to_f64" || name == "parse_float" {
+        error = habit_error(
+            src,
+            written.start,
+            "unknown-function",
+            "a `String` has no `${name}()`: text becomes an `f64` through `f64.parse(text)`, a function on the number type",
+            "write `f64.parse(${x})`",
+        )
+    } else if (name == "to_string" || name == "to_owned" || name == "as_str") && !x.contains("??") {
+        error = habit_error(
+            src,
+            written.start,
+            "unknown-function",
+            "a `String` has no `${name}()`: it is one already",
+            "write `${x}` to borrow it, or `${x}.clone()` for a copy of your own",
+        )
+    } else if name == "bytes" && arrow {
+        error = habit_error(
+            src,
+            written.start,
+            "extra-arrow",
+            "`bytes` only reads the `String` it is called on, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            "write `${x}.bytes()`",
+        )
+    } else if name == "bytes" && args.len() != 0 {
+        error = habit_error(
+            src,
+            e.start,
+            "argument-count",
+            "`bytes` takes no values besides the `String` it is called on, but is given ${args.len()}",
+            "write `${x}.bytes()`; a run of them is a slice of it, `${x}.bytes()[a..<b]`",
+        )
+    } else if name == "bytes" && !line {
+        // `fn (s: String).bytes() []u8 in s`: a view of the bytes, lying
+        // where the `String` does.
+        let bytes: checked::Type = input.types->slice(checked::TYPE_U8)
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        let view: checked::ExprId = out->add_expr(
+            checked::Expr{ type: bytes, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
+        )
+        try w->fits(out, arena, node, view, want)
+        value.* = view
+        return
+    } else {
+        w.refused = own reason
+        return BodyError.OutsideSlice
+    }
+    let start: CallStart = try w->habit_after_args(arena, node, args, line, own error, mut diags)
+    try w->call_started(
+        mut out,
+        src,
+        arena,
+        base,
+        input,
+        node,
+        start,
+        want,
+        line,
+        mut value,
+        mut diags,
+    )
+}
+
+// An `unknown-function` error at `written` whose fix is the edit of `fix`
+// only where the call has no arguments (Zig's `fixIf`); its words always.
+fn string_error(
+    src: diag::Source,
+    written: ast::Name,
+    message: String,
+    fix: own HabitFix,
+    exact: bool,
+) diag::Diagnostic {
+    var error: diag::Diagnostic = habit_error(
+        src,
+        written.start,
+        "unknown-function",
+        message,
+        fix.words,
+    )
+    if exact {
+        error.kept = fix.kept
+        error.edit = own fix.edit
+    }
+    return error
+}
+
+fn trim_blank_end(text: String) String in text {
+    var n: usize = text.len()
+    for n > 0 && (text[n - 1] == ' ' || text[n - 1] == '\t') {
+        n -= 1
+    }
+    return text[..<n]
+}
+
+// `x` of `node` when it is written `x.bytes()`, else null (Zig's
+// `stringOfBytes`).
+fn string_of_bytes(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) ?ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(node.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if (
+                kind.arrow
+                || kind.type_args != null
+                || arena.operands.get(kind.args).len() != 0
+                || kind.name.text(src) != "bytes"
+            ) {
+                return null
+            }
+            return kind.object
+        }
+        _ => return null
+    }
+}
+
+// Whether `v` is the view `x.bytes()` gives, written `node`.
+fn bytes_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    out: checked::Bodies,
+    node: ast::ExprRef,
+    v: checked::ExprId,
+) bool {
+    match out.expr(v).kind {
+        checked::ExprKind.StrBytes => return string_of_bytes(src, arena, node) != null
+        _ => return false
+    }
+}
+
+// `x.bytes()`, `v`, where `want`, a `[]u8` or an optional of one, is
+// taken: there `x` itself is borrowed as its bytes, and `.bytes()` says
+// nothing (Zig's `bytesBorrowed`). The value stays as it is. Zig reports
+// it for an argument (`bytes_argument`), a `let` with its type written
+// and a `return`; elsewhere this leaves the slice.
+fn (w: mut BodyWorkspace)->bytes_to_place(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    if want == null || !bytes_call(src, arena, out, node, v) || !input.takes_bytes(want) {
+        return
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node.strip_parens(arena))
+    if parent != null {
+        match parent {
+            CheckFrame.Call => return
+            CheckFrame.Local, CheckFrame.Ret => {
+                whole_bytes(src, arena, node, mut diags)
+                return
+            }
+            _ => {}
+        }
+    }
+    w.refused = "`x.bytes()` where a `[]u8` is taken outside an argument, a `let` or a `return`"
+    return BodyError.OutsideSlice
+}
+
+// `x.bytes()`, `v`, the argument `written` of a parameter `p` that reads
+// a `[]u8`: Zig's `borrowedSlice` and `ownItems` report `whole-bytes`.
+fn bytes_argument(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    written: ast::ExprRef,
+    p: Formal,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) {
+    if !p.writable && bytes_call(src, arena, out, written, v) && input.takes_bytes(p.type) {
+        whole_bytes(src, arena, written, mut diags)
+    }
+}
+
+fn (input: BodyInput).takes_bytes(want: checked::Type) bool {
+    var t: checked::Type = want
+    if t.is_optional() {
+        t = t.item()
+    }
+    return input.types.is_slice(t) && input.types.slice_item(t) == checked::TYPE_U8
+}
+
+fn whole_bytes(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) {
+    let inner: ast::ExprRef = node.strip_parens(arena)
+    let call: ast::Expr = arena.expr(inner)
+    let x: String = source_of(src, arena, string_of_bytes(src, arena, inner) ?? inner)
+    var at: u32 = call.start
+    match call.kind {
+        ast::ExprKind.MethodCall => at = call.kind.name.start
+        _ => {}
+    }
+    diags->add_edit(
+        src,
+        at,
+        "whole-bytes",
+        "`${x}.bytes()` says what `${x}` says here: a `String` is borrowed as its bytes wherever a read-only `[]u8` is taken",
+        "write `${x}`",
+        List<diag::Piece>.from([
+            diag::Piece{ start: call.start, end: call.end, text: x.clone(), .. },
+        ]),
+    )
+}
+
+// The `String` a byte view of `v` lies in when nothing names it as a run:
+// `v` is `x.bytes()` or `x` itself, a read-only `String` local or a string
+// literal, a static (`local` null). Null for any other value.
+struct BytesSource {
+    local: ?usize,
+}
+
+fn (w: BodyWorkspace).string_bytes_source(out: checked::Bodies, v: checked::ExprId) ?BytesSource {
+    var at: checked::ExprId = v
+    let kind: checked::ExprKind = out.expr(at).kind
+    match kind {
+        checked::ExprKind.StrBytes => at = kind.operand
+        _ => {}
+    }
+    let row: checked::Expr = out.expr(at)
+    if row.type != checked::STRING {
+        return null
+    }
+    match row.kind {
+        checked::ExprKind.String => return BytesSource{ local: null }
+        _ => {}
+    }
+    let local: ?usize = w.read_of(out, at)
+    if local == null || w.decls[local].writable_in != null {
+        return null
+    }
+    return BytesSource{ local: local }
+}
+
+// What the byte view `v` lies in (`string_bytes_source`): where its
+// `String` does.
+fn (w: mut BodyWorkspace)->string_bytes_lies(out: checked::Bodies, v: checked::ExprId) ?Lies {
+    let source: ?BytesSource = w.string_bytes_source(out, v)
+    if source == null {
+        return null
+    }
+    let local: ?usize = source.local
+    if local == null {
+        return w.views->add([Within.Static])
+    }
+    if w.decls[local].lies.count != 0 {
+        return w.decls[local].lies
+    }
+    return w.views->add([Within.Place{ local: u32(local) }])
+}
+
+// The `byte-read` error of `e`, a read through `x.bytes()`, `bytes`, of
+// a byte the `String` reads itself: the fix drops `.bytes()` (Zig's
+// `byteRead`). `bytes` is such a call (`string_of_bytes`).
+fn byte_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    bytes: ast::ExprRef,
+) diag::Diagnostic {
+    let object: ast::ExprRef = string_of_bytes(src, arena, bytes) ?? bytes
+    let call: ast::Expr = arena.expr(bytes.strip_parens(arena))
+    let whole: ast::Expr = arena.expr(e)
+    let text: String = src.text
+    let fixed: String = "${text[usize(whole.start)..<usize(arena.expr(object).end)]}${text[usize(call.end)..<usize(whole.end)]}"
+    var at: u32 = call.start
+    match call.kind {
+        ast::ExprKind.MethodCall => at = call.kind.name.start
+        _ => {}
+    }
+    let fix: HabitFix = HabitFix.whole(src, arena, e, fixed)
+    var error: diag::Diagnostic = habit_error(
+        src,
+        at,
+        "byte-read",
+        "a `String` already reads by byte offset, so `.bytes()` is redundant here",
+        fix.words,
+    )
+    error.kept = fix.kept
+    error.edit = own fix.edit
+    return error
+}
+
+// A call on `x.bytes()`, `v`, that std's habits for a run of bytes catch
+// (Zig's `getItem` and `lastByte`): `get(i)` and `get_last()` read a byte
+// the `String` reads itself, and `get(x.len() - 1)` looks as if it gave
+// null on an empty one. False for any other call. A search a habit reads
+// the argument of leaves the slice.
+fn (w: mut BodyWorkspace)->bytes_receiver(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let object: ast::ExprRef = receiver_of(arena, node)
+    if !bytes_call(src, arena, out, object, v) {
+        return false
+    }
+    let name: String = callee_text(src, arena, node)
+    let args: []ast::ExprRef = call_args(arena, node)
+    if receiver_arrow(arena, node) || written_call_types(arena, node) != null {
+        return false
+    }
+    if parser::is_one_of(
+        name,
+        ["starts_with", "ends_with", "index_of", "contains", "binary_search"],
+    ) {
+        for a in args {
+            match arena.expr(a.strip_parens(arena)).kind {
+                ast::ExprKind.Name,
+                ast::ExprKind.Field,
+                ast::ExprKind.Index,
+                ast::ExprKind.Call,
+                ast::ExprKind.MethodCall => {}
+                ast::ExprKind.Char => {
+                    if name == "starts_with" || name == "ends_with" || name == "binary_search" {
+                        w.refused = "a search of `x.bytes()` whose argument a habit reads"
+                        return BodyError.OutsideSlice
+                    }
+                }
+                _ => {
+                    w.refused = "a search of `x.bytes()` whose argument a habit reads"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+        return false
+    }
+    let error: diag::Diagnostic
+    if name == "get" && args.len() == 1 {
+        let last: ?diag::Diagnostic = get_last_habit(src, arena, node, object, args[0])
+        if last != null {
+            error = own last
+        } else {
+            error = byte_read(src, arena, node, object)
+        }
+    } else if name == "get_last" && args.len() == 0 {
+        error = byte_read(src, arena, node, object)
+    } else {
+        return false
+    }
+    let start: CallStart = try w->habit_after_args(arena, node, args, line, own error, mut diags)
+    try w->call_started(
+        mut out,
+        src,
+        arena,
+        base,
+        input,
+        node,
+        start,
+        want,
+        line,
+        mut value,
+        mut diags,
+    )
+    return true
+}
+
+// `x.bytes().get(x.len() - 1)`, `node`, both `x` one place: the last
+// byte is `x.get_last()` (Zig's `getLast`). Null for any other call.
+fn get_last_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    bytes: ast::ExprRef,
+    arg: ast::ExprRef,
+) ?diag::Diagnostic {
+    let k: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+    let lhs: ast::ExprRef
+    match k {
+        ast::ExprKind.Binary => {
+            let one: ast::ExprKind = arena.expr(k.rhs).kind
+            if k.op != ast::BinOp.Sub {
+                return null
+            }
+            match one {
+                ast::ExprKind.Int => {
+                    if one.magnitude != 1 || one.negative {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            lhs = k.lhs.strip_parens(arena)
+        }
+        _ => return null
+    }
+    let len: ast::ExprKind = arena.expr(lhs).kind
+    let counted: ast::ExprRef
+    match len {
+        ast::ExprKind.MethodCall => {
+            if len.arrow || arena.operands.get(len.args).len() != 0 || len.name.text(src) != "len" {
+                return null
+            }
+            counted = len.object.strip_parens(arena)
+        }
+        _ => return null
+    }
+    let object: ast::ExprRef = string_of_bytes(src, arena, bytes) ?? bytes
+    let place: ast::ExprRef = string_of_bytes(src, arena, counted) ?? counted
+    if !plain_place(arena, object) {
+        return null
+    }
+    let x: String = source_of(src, arena, object.strip_parens(arena))
+    if x != source_of(src, arena, place.strip_parens(arena)) {
+        return null
+    }
+    let fix: HabitFix = HabitFix.whole(
+        src,
+        arena,
+        node,
+        "${source_of(src, arena, object)}.get_last()",
+    )
+    var error: diag::Diagnostic = habit_error(
+        src,
+        arena.expr(node).start,
+        "get-last",
+        "`${source_of(src, arena, node)}` looks as if it gives null where `${source_of(src, arena, object)}` is empty, but there `${source_of(src, arena, object)}.len() - 1` is `0 - 1`, which panics first: the last byte, or null where there is none, is `get_last`",
+        fix.words,
+    )
+    error.kept = fix.kept
+    error.edit = own fix.edit
+    return error
+}
+
+// A place as written (Zig's `isPlace`): a name, or a field or an item of
+// one.
+fn plain_place(arena: ast::Arena, e: ast::ExprRef) bool {
+    let k: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match k {
+        ast::ExprKind.Name => return true
+        ast::ExprKind.Field => return plain_place(arena, k.object)
+        ast::ExprKind.Index => {
+            // Zig's `callFree` index; only the plainest are taken here.
+            match arena.expr(k.index.strip_parens(arena)).kind {
+                ast::ExprKind.Name, ast::ExprKind.Int => return plain_place(arena, k.object)
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// `x.bytes()[i]`, `node`, whose object `object` is checked: a byte the
+// `String` reads itself (Zig's `byteRead` after `indexRead`'s checks).
+// True when reported. An index read as a borrowed place leaves the slice.
+fn (w: mut BodyWorkspace)->bytes_index(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    object: checked::ExprId,
+    place: bool,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let k: ast::ExprKind = arena.expr(node).kind
+    let written: ast::ExprRef
+    match k {
+        ast::ExprKind.Index => written = k.object
+        _ => return false
+    }
+    if !bytes_call(src, arena, out, written, object) {
+        return false
+    }
+    if place {
+        w.refused = "an item of `x.bytes()` read as a borrowed place"
+        return BodyError.OutsideSlice
+    }
+    diags.items->push(byte_read(src, arena, node, written))
+    return true
+}
+
+// A list or an array of `String`s, which a read-only slice method reads
+// as a `[]String` of all its items, as an argument does (Zig's
+// `listAsSlice` and `arrayReceiver`).
+fn (input: BodyInput).text_run(t: checked::Type) bool {
+    return t.depth() == 0 && input.types.buffer_item(t) == checked::STRING
+}
