@@ -69,6 +69,44 @@ fn (w: mut BodyWorkspace)->drop_call_error(
     return true
 }
 
+// A pull tests absence only after `try` (or an explicit test) separates
+// the result's error from its optional success.
+fn (w: BodyWorkspace).pull_result(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    local: ast::Local,
+    value: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let e: ast::Expr = arena.expr(value)
+    let name: String = local.name.text(src)
+    let text: String = expr_text(src, arena, value)
+    let ty: String = input.type_text(t)
+    let message: String = "`${text}` is ${diag::an(ty)}, whose error is tested before its null, and `for let` loops until its value is null"
+    let loop: String = "write the loop out, `for {` with `let ${name}: ${ty} = ${text}` first in its body, then its error tested, `if ${name}.error != null { … }`, then `if ${name} == null { break }`"
+    if w.can_try_result(input, t) {
+        let fix: String = "try ${text}"
+        diags->add_edit(
+            src,
+            e.start,
+            "pull-value",
+            own message,
+            "pass its error up: write `${fix}`; or, to handle it here, ${loop}",
+            List<diag::Piece>.from([diag::Piece{ start: e.start, end: e.end, text: own fix, .. }]),
+        )
+    } else {
+        diags->add(src, e.start, "pull-value", own message, own loop)
+    }
+    return checked::ERR
+}
+
+fn (w: BodyWorkspace).can_try_result(input: BodyInput, t: checked::Type) bool {
+    let ret: ?checked::Type = input.result
+    return w.test_body || (ret != null && ret.is_union() && ret.union_error() == t.union_error())
+}
+
 fn (input: BodyInput).written_scalar_result(
     src: diag::Source,
     text: String,
@@ -216,7 +254,7 @@ fn (w: mut BodyWorkspace)->read_error(
         w.refused = "a redundant error read outside a match head"
         return BodyError.OutsideSlice
     }
-    if input.scalar_result(t) {
+    if t.is_union() && (input.scalar_result(t) || input.value_transport(t)) {
         let error_type: checked::Type = t.union_error()
         let projection: checked::ExprId = out->add_expr(
             checked::Expr{

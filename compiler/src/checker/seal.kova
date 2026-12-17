@@ -71,6 +71,8 @@ enum SealFrame {
         site: checked::OccId,
         input: checked::OccId,
         step: checked::Step,
+        take: bool,
+        drop_success: bool,
     },
     IndexEnd {
         site: checked::OccId,
@@ -205,12 +207,11 @@ struct SealBinding {
     drops: bool,
 }
 
-// Resolved signature data needed by the occurrence walk. Only adapted
-// calls get a row, keyed by their nonempty argument run. The checked tree
-// and its wire encoding don't carry this scratch table.
+// Resolved call modes, keyed by nonempty argument run and kept out of the
+// checked tree. A borrowed result is known even without sealed arguments.
 struct CallFlow {
-    start: u32,
-    origin: ?u32,
+    start: ?u32 = null,
+    origin: ?u32 = null,
     result: checked::Mode,
 }
 
@@ -324,7 +325,7 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
 // Whether `value` makes a value its destination owns: a new record, or one
 // moved out of a local. A local read in place borrows, and a scalar is plain
 // data, which nobody drops.
-fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bool {
+fn (w: SealWork).owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bool {
     // A tag does not create an owner. Only the injected payload can owe a drop.
     var payload: ?checked::ExprId = value
     for payload != null {
@@ -340,18 +341,28 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         return false
     }
     let node: checked::Expr = out.expr(payload)
-    if owns_text_temporary(node) {
+    if w.owns_text_temporary(node) {
         return true
     }
     if types.is_plain(node.type) || types.is_slice(node.type) {
         return false
     }
     match node.kind {
-        checked::ExprKind.Call => return node.intent.output == checked::OutputIntent.ByValue
+        checked::ExprKind.Call => {
+            return (
+                w.call_result_mode(node.kind.call) == checked::Mode.Value
+                || (node.type.is_union() && !types.is_plain(node.type.union_error()))
+            )
+        }
         checked::ExprKind.Payload, checked::ExprKind.ErrorOf => return node.intent.take
         checked::ExprKind.String,
         checked::ExprKind.StrSlice,
         checked::ExprKind.BytesStr,
+        checked::ExprKind.ListIndex,
+        checked::ExprKind.PtrAt,
+        checked::ExprKind.Upcast,
+        checked::ExprKind.BorrowedSlice,
+        checked::ExprKind.BorrowedItems,
         checked::ExprKind.Null,
         checked::ExprKind.Local,
         checked::ExprKind.Field,
@@ -361,13 +372,19 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         checked::ExprKind.Dyn,
         checked::ExprKind.Func => return false
         checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
+        checked::ExprKind.Variant => return !node.kind.borrowed
+        checked::ExprKind.ArrayLit => return !node.constant_array && node.kind.items.count != 0
         _ => return true
     }
 }
 
 // The adjustment of a value handed to an owning destination.
-fn handed(out: checked::Bodies, types: TypeStore, value: checked::ExprId) checked::Adjustment {
-    if owns_value(out, types, value) {
+fn (w: SealWork).handed(
+    out: checked::Bodies,
+    types: TypeStore,
+    value: checked::ExprId,
+) checked::Adjustment {
+    if w.owns_value(out, types, value) {
         return checked::Adjustment.Take
     }
     return checked::Adjustment.Pass
@@ -686,7 +703,15 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Stmt => w->statement(mut out, mut s, types, frame.stmt)
             SealFrame.StmtEnd => {
-                s->end_statement(mut out, types, frame.stmt, frame.id, frame.input, frame.before)
+                w.end_statement(
+                    mut s,
+                    mut out,
+                    types,
+                    frame.stmt,
+                    frame.id,
+                    frame.input,
+                    frame.before,
+                )
             }
             SealFrame.Block => {
                 let before: ?checked::TailId = s.tail
@@ -778,12 +803,13 @@ fn (w: mut SealWork)->body(
                 }
                 match frame.step {
                     checked::Step.Payload, checked::Step.ErrorArm => {
-                        seal_conversion(
-                            mut out,
-                            frame.site,
-                            frame.input,
-                            checked::Adjustment.Unwrap,
-                        )
+                        let conversion: checked::Adjustment
+                        if frame.take {
+                            conversion = checked::Adjustment.Take
+                        } else {
+                            conversion = checked::Adjustment.Unwrap
+                        }
+                        seal_conversion(mut out, frame.site, frame.input, conversion)
                         match frame.step {
                             checked::Step.ErrorArm => {
                                 s.point(
@@ -794,14 +820,45 @@ fn (w: mut SealWork)->body(
                                     [],
                                     s.tail,
                                 )
-                                s.point(
-                                    mut out,
-                                    frame.site,
-                                    checked::PointRole.Absent,
-                                    0,
-                                    [],
-                                    s.tail,
-                                )
+                                if frame.drop_success {
+                                    let success: checked::PlaceId = (
+                                        out
+                                        ->fact_rows()
+                                        ->add_place(
+                                            s.mark,
+                                            s.locals.count,
+                                            checked::Place.Projected{
+                                                projection: checked::Projection{
+                                                    base: projection_base,
+                                                    step: checked::Step.Payload,
+                                                    ..
+                                                },
+                                            },
+                                        )
+                                    )
+                                    let drop = checked::Action{
+                                        target: checked::Target.Projection{ place: success },
+                                        kind: checked::ActionKind.Drop,
+                                        ..
+                                    }
+                                    s.point(
+                                        mut out,
+                                        frame.site,
+                                        checked::PointRole.Absent,
+                                        0,
+                                        [drop],
+                                        s.tail,
+                                    )
+                                } else {
+                                    s.point(
+                                        mut out,
+                                        frame.site,
+                                        checked::PointRole.Absent,
+                                        0,
+                                        [],
+                                        s.tail,
+                                    )
+                                }
                             }
                             _ => {}
                         }
@@ -894,7 +951,7 @@ fn (w: mut SealWork)->body(
                 }
             }
             SealFrame.StoreEnd => {
-                s->store_end(mut out, types, frame.assign, frame.dest, frame.input)
+                w.store_end(mut s, mut out, types, frame.assign, frame.dest, frame.input)
             }
             SealFrame.MatchBlocks => {
                 // A plain subject keeps no temporary. The null block is last.
@@ -965,10 +1022,16 @@ fn (w: mut SealWork)->body(
                     )
                     let flow: ?CallFlow = w.calls.get(frame.args.start)
                     let mode: checked::Mode
+                    let start: ?u32
                     if flow == null {
+                        start = null
+                    } else {
+                        start = flow.start
+                    }
+                    if start == null {
                         mode = checked::Mode.Copy
                     } else {
-                        mode = w.argument_modes[usize(flow.start + frame.next)]
+                        mode = w.argument_modes[usize(start + frame.next)]
                     }
                     w.frames->push(
                         SealFrame.ArgumentEnd{
@@ -989,7 +1052,8 @@ fn (w: mut SealWork)->body(
                 s->close(mut out, frame.site)
             }
             SealFrame.ArgumentEnd => {
-                s->call_argument(
+                w.call_argument(
+                    mut s,
                     mut out,
                     types,
                     frame.site,
@@ -1236,7 +1300,12 @@ fn (w: mut SealWork)->statement(
             w->call(mut out, mut s, task.call, binding_id(task.group))
         }
         checked::Stmt.Call => w->call(mut out, mut s, row.call, null)
-        checked::Stmt.Eval => w.frames->push(SealFrame.Expr{ expr: row.value })
+        checked::Stmt.Eval => {
+            match out.expr(row.value).kind {
+                checked::ExprKind.Try => w->borrow_run(out, types, row.value, input)
+                _ => w.frames->push(SealFrame.Expr{ expr: row.value })
+            }
+        }
         checked::Stmt.DebugPrint => w.frames->push(SealFrame.Expr{ expr: row.line })
         checked::Stmt.PtrWrite => {
             w.frames->push(SealFrame.Expr{ expr: row.value })
@@ -1468,7 +1537,7 @@ fn (w: mut SealWork)->destination(
         checked::Stmt.Assign => {
             let a: checked::Assign = row.assign
             let consumed: bool = (
-                a.path.count != 0 && a.op == null && owns_value(out, types, a.value)
+                a.path.count != 0 && a.op == null && w.owns_value(out, types, a.value)
             )
             let before: ?checked::TailId = s.tail
             if consumed {
@@ -1502,7 +1571,8 @@ fn (w: mut SealWork)->destination(
     }
 }
 
-fn (s: mut Seal)->store_end(
+fn (w: SealWork).store_end(
+    s: mut Seal,
     out: mut checked::Bodies,
     types: TypeStore,
     a: checked::Assign,
@@ -1523,7 +1593,7 @@ fn (s: mut Seal)->store_end(
             role: checked::BoundaryRole.Store,
             input: from,
             destination: checked::Destination.Place{ site: id },
-            adjustment: handed(out, types, a.value),
+            adjustment: w.handed(out, types, a.value),
             ..
         },
     )
@@ -1546,7 +1616,7 @@ fn (s: mut Seal)->store_end(
             mut out,
             checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
             local,
-            owns_value(out, types, a.value),
+            w.owns_value(out, types, a.value),
         )
     } else if (
         s.bindings[usize(local)].mode == checked::Mode.WritePlace
@@ -1564,7 +1634,8 @@ fn (s: mut Seal)->store_end(
     }
 }
 
-fn (s: mut Seal)->end_statement(
+fn (w: SealWork).end_statement(
+    s: mut Seal,
     out: mut checked::Bodies,
     types: TypeStore,
     stmt: checked::StmtId,
@@ -1605,7 +1676,7 @@ fn (s: mut Seal)->end_statement(
                     mut out,
                     checked::Point{ site: id, role: checked::PointRole.Install, ordinal: 0 },
                     binding,
-                    value != null && owns_value(out, types, value),
+                    value != null && w.owns_value(out, types, value),
                 )
                 s->owns(mut out, binding)
             }
@@ -1630,7 +1701,7 @@ fn (s: mut Seal)->end_statement(
                 if s.result != checked::Mode.Value {
                     adjustment = checked::Adjustment.Borrow
                 } else {
-                    adjustment = handed(out, types, row.value)
+                    adjustment = w.handed(out, types, row.value)
                 }
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
@@ -1652,7 +1723,7 @@ fn (s: mut Seal)->end_statement(
                     role: checked::BoundaryRole.Yielded,
                     input: input,
                     destination: checked::Destination.Mode{ mode: s.result },
-                    adjustment: handed(out, types, row.value),
+                    adjustment: w.handed(out, types, row.value),
                     ..
                 },
             )
@@ -1756,7 +1827,10 @@ fn (w: mut SealWork)->prepare_call_flow(
             ) {
                 return "a call with a non-scalar result"
             }
-        } else if result.is_optional() || result.is_union() {
+        } else if (
+            (result.is_optional() || result.is_union())
+            && (callee == null || !input.transport_error_projection(callee, result))
+        ) {
             return "a call returning a borrowed sum"
         }
     }
@@ -1764,7 +1838,7 @@ fn (w: mut SealWork)->prepare_call_flow(
     for k, id in out.item_run(args) {
         let formal: Formal = input.resolved_formal(callee, target, kind.formal_index(k))
         let arg: checked::Expr = out.expr(id)
-        if formal.owned && !constructor && !input.part_owner(arg.type) {
+        if formal.owned && !constructor && !input.owned_formal(arg.type) {
             return "an owning call argument outside fixed records"
         }
         var generic_formal: bool = false
@@ -1795,6 +1869,7 @@ fn (w: mut SealWork)->prepare_call_flow(
                 formal.type.is_union()
                 || (formal.type.is_optional() && !scalar_optional(formal.type) && !fresh_optional)
             )
+            && !input.stored_value_transport(arg.type)
         ) {
             return "a call with a non-copy argument"
         }
@@ -1858,24 +1933,14 @@ fn (w: mut SealWork)->prepare_call_flow(
         }
         if (
             (mode == checked::Mode.ReadView || mode == checked::Mode.ReadPlace)
-            && owns_value(out, input.types, id)
+            && w.owns_value(out, input.types, id)
+            && (
+                mode != checked::Mode.ReadView
+                || (callee != null && callee.iterator_)
+                || !input.value_transport(arg.type)
+            )
         ) {
-            match arg.kind {
-                checked::ExprKind.Call => {
-                    if (
-                        w.call_result_mode(arg.kind.call) == checked::Mode.Value
-                        && !borrows_text_call(arg, mode, callee)
-                    ) {
-                        return "a call borrowing a temporary owner"
-                    }
-                }
-                checked::ExprKind.Interp => {
-                    if mode != checked::Mode.ReadView || (callee != null && callee.iterator_) {
-                        return "an interpolation borrowed for longer than the expression"
-                    }
-                }
-                _ => return "a call borrowing a temporary owner"
-            }
+            return "a call borrowing a temporary owner"
         }
         if w.argument_modes.len() != start {
             w.argument_modes->push(mode)
@@ -1899,6 +1964,14 @@ fn (w: mut SealWork)->prepare_call_flow(
     return null
 }
 
+// Calls that won't seal (such as calls yielding writable places) still
+// need their result mode during checking.
+fn (w: mut SealWork)->remember_borrowed_result(call: checked::Call, mode: checked::Mode) {
+    if call.args.count != 0 && !w.calls.contains(call.args.start) {
+        w.calls->put(call.args.start, CallFlow{ result: mode, .. })
+    }
+}
+
 fn (w: SealWork).call_result_mode(call: checked::Call) checked::Mode {
     if call.args.count != 0 {
         let flow: ?CallFlow = w.calls.get(call.args.start)
@@ -1919,7 +1992,8 @@ fn (w: SealWork).plain_call_operand(arg: checked::Expr) bool {
 // A call argument's place is known only after its owning edges have run.
 // A place-less lane (or descriptor) can be materialized at its turn. A
 // borrowed aggregate needs an explicit cell for its copy instead.
-fn (s: mut Seal)->call_argument(
+fn (w: SealWork).call_argument(
+    s: mut Seal,
     out: mut checked::Bodies,
     types: TypeStore,
     site: checked::OccId,
@@ -1947,7 +2021,7 @@ fn (s: mut Seal)->call_argument(
         checked::Mode.Callback => edge.adjustment = checked::Adjustment.AdaptCallback
         checked::Mode.Value => {
             edge.adjustment = checked::Adjustment.Take
-            if owns_value(out, types, value) {
+            if w.owns_value(out, types, value) {
                 s.owner_home(mut out, input)
                 let target = checked::Target.Temporary{ site: input }
                 s->keep(
@@ -1971,7 +2045,7 @@ fn (s: mut Seal)->call_argument(
             edge.borrow_result = parent
         }
     }
-    if mode == checked::Mode.ReadView && owns_text_temporary(arg) {
+    if mode == checked::Mode.ReadView && w.owns_value(out, types, value) {
         s->borrow_owner(mut out, input)
     }
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.ReadView {
@@ -2258,11 +2332,7 @@ fn (w: mut SealWork)->borrow_run(
     value: checked::ExprId,
     input: checked::OccId,
 ) {
-    if (
-        !types.is_slice(out.expr(value).type)
-        && owns_value(out, types, value)
-        && !w.borrowed_call_result(out.expr(value))
-    ) {
+    if w.owns_value(out, types, value) {
         w.frames->push(SealFrame.BorrowEnd{ input: input })
     }
     w.frames->push(SealFrame.Expr{ expr: value })
@@ -2303,7 +2373,21 @@ fn (w: SealWork).expression_mode(
                 injected = true
                 leaf = payload
             }
-            checked::ExprKind.Payload => leaf = kind.operand
+            checked::ExprKind.Payload => {
+                if !types.is_plain(node.type) {
+                    if node.intent.take {
+                        return checked::Mode.Value
+                    }
+                    return checked::Mode.ReadView
+                }
+                leaf = kind.operand
+            }
+            checked::ExprKind.ErrorOf => {
+                if !node.intent.take && !types.is_plain(node.type) {
+                    return checked::Mode.ReadView
+                }
+                break
+            }
             checked::ExprKind.Try => leaf = kind.operand
             _ => break
         }
@@ -2409,7 +2493,15 @@ fn (w: mut SealWork)->expression(
                     },
                 }
             }
-            w.frames->push(SealFrame.ProjectionEnd{ site: id, input: first, step: step })
+            w.frames->push(
+                SealFrame.ProjectionEnd{
+                    site: id,
+                    input: first,
+                    step: step,
+                    take: false,
+                    drop_success: false,
+                },
+            )
             if original || (returned && s.result == checked::Mode.WritePlace) {
                 w.frames->push(SealFrame.ResultBase{ expr: node.kind.object })
             } else {
@@ -2418,7 +2510,13 @@ fn (w: mut SealWork)->expression(
         }
         checked::ExprKind.PtrRead => {
             w.frames->push(
-                SealFrame.ProjectionEnd{ site: id, input: first, step: checked::Step.Indirection },
+                SealFrame.ProjectionEnd{
+                    site: id,
+                    input: first,
+                    step: checked::Step.Indirection,
+                    take: false,
+                    drop_success: false,
+                },
             )
             w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
         }
@@ -2495,19 +2593,41 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.Payload, checked::ExprKind.ErrorOf => {
             let step: checked::Step
             let operand: checked::ExprId
+            let error_arm: bool
             match node.kind {
                 checked::ExprKind.Payload => {
                     step = checked::Step.Payload
                     operand = node.kind.operand
+                    error_arm = false
                 }
                 checked::ExprKind.ErrorOf => {
                     step = checked::Step.ErrorArm
                     operand = node.kind.operand
+                    error_arm = true
                 }
                 _ => panic("not a sum projection")
             }
-            w.frames->push(SealFrame.ProjectionEnd{ site: id, input: first, step: step })
-            w.frames->push(SealFrame.Expr{ expr: operand })
+            let source: checked::Type = out.expr(operand).type
+            let drop_success: bool = (
+                node.intent.take
+                && source.is_union()
+                && error_arm
+                && !types.is_plain(source.union_value())
+            )
+            w.frames->push(
+                SealFrame.ProjectionEnd{
+                    site: id,
+                    input: first,
+                    step: step,
+                    take: node.intent.take,
+                    drop_success: drop_success,
+                },
+            )
+            if node.intent.take {
+                w.frames->push(SealFrame.Expr{ expr: operand })
+            } else {
+                w->borrow_run(out, types, operand, first)
+            }
         }
         checked::ExprKind.Call => {
             w.frames->push(SealFrame.ExprEnd{ id: id })

@@ -724,6 +724,7 @@ fn (w: mut BodyWorkspace)->call_target(
                 && input.fixed_read_parameter(p.type)
             )
             && input.types.capability(p.type) == null
+            && !(!generic && !task && input.stored_value_transport(p.type))
             && !(task && (input.plain_type(p.type) || p.type == checked::STRING))
             && !(w.open_groups.len() == 0 && !task && input.fixed_plain_value(callee, p.type))
             && !(
@@ -1120,6 +1121,13 @@ fn (w: mut BodyWorkspace)->check_call_result(
         )
         || input.fixed_signature_result(callee, result, line, generic, task)
         || w.installed_result_read(src, arena, input, node, callee, target, result, line)
+        || (
+            !line
+            && !task
+            && callee != null
+            && input.transport_error_projection(callee, result)
+            && w.projects_call_error(src, arena, node)
+        )
     ) {
         return
     }
@@ -1824,50 +1832,38 @@ fn (w: mut BodyWorkspace)->finish_call(
 
 // The admitted String call results are by value, not results tied to an
 // origin. Their buffer needs an owner until it is handed on or dropped.
-fn owned_text_call(value: checked::Expr) bool {
-    if value.type != checked::STRING || value.intent.output != checked::OutputIntent.ByValue {
-        return false
-    }
-    match value.kind {
-        checked::ExprKind.Call => return true
-        _ => return false
-    }
+fn (w: SealWork).owned_text_call(value: checked::Expr) bool {
+    return value.type == checked::STRING && w.plain_call_operand(value)
 }
 
-// A text temporary can be borrowed until the end of the expression,
-// but cannot be the origin of a view or outlive the call in an iterator.
-fn borrows_text_call(value: checked::Expr, mode: checked::Mode, callee: ?Callee) bool {
-    return (
-        mode == checked::Mode.ReadView
-        && owned_text_call(value)
-        && (callee == null || !callee.iterator_)
-    )
-}
-
-fn owns_text_temporary(value: checked::Expr) bool {
+fn (w: SealWork).owns_text_temporary(value: checked::Expr) bool {
     match value.kind {
         checked::ExprKind.Interp => return true
-        _ => return owned_text_call(value)
+        _ => return w.owned_text_call(value)
     }
 }
 
 // A temporary on the left stays live to the end of the comparison. A call
 // on the right must not run while reading the left from a place it may change.
-fn checked_text_compare(out: checked::Bodies, left: checked::ExprId, right: checked::ExprId) bool {
+fn (w: SealWork).checked_text_compare(
+    out: checked::Bodies,
+    left: checked::ExprId,
+    right: checked::ExprId,
+) bool {
     if plain_text_compare(out, left, right) {
         return true
     }
     let lhs: checked::Expr = out.expr(left)
     let rhs: checked::Expr = out.expr(right)
-    if owned_text_call(lhs) {
+    if w.owned_text_call(lhs) {
         match rhs.kind {
             checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {
                 return true
             }
-            _ => return owned_text_call(rhs)
+            _ => return w.owned_text_call(rhs)
         }
     }
-    if owned_text_call(rhs) {
+    if w.owned_text_call(rhs) {
         match lhs.kind {
             checked::ExprKind.String, checked::ExprKind.Interp => return true
             _ => {}
@@ -1899,6 +1895,10 @@ fn (w: mut BodyWorkspace)->call_value(
             "call it on a line of its own",
         )
         return w->err(mut out)
+    }
+    // The callee's result mode is not the intent of a return in this body.
+    if callee != null && callee.view != null {
+        w.seal->remember_borrowed_result(call, result_mode(callee.view, callee.place, result))
     }
     let value: checked::ExprId = out->add_expr(
         checked::Expr{ type: result, kind: checked::ExprKind.Call{ call: call }, .. },

@@ -846,7 +846,7 @@ fn (input: BodyInput).copyable_buffer(t: checked::Type) bool {
 }
 
 fn (input: BodyInput).owned_formal(t: checked::Type) bool {
-    return input.part_owner(t) || input.optional_parts(t) || input.copyable_buffer(t)
+    return input.names_owner(t) || input.optional_parts(t) || input.copyable_buffer(t)
 }
 
 // Whether a local of `t` is in the slice, excluding records held only to drop.
@@ -1014,7 +1014,12 @@ fn (w: mut BodyWorkspace)->move_out(
         Sink.Call => call_buffer = input.copyable_buffer(value.type)
         _ => call_buffer = false
     }
-    if call_buffer {
+    // A sum payload is checked at the whole binding, not as a standalone buffer.
+    let sum: ?checked::ExprId = sum_projection(out, v)
+    let take_sum: bool = (
+        sum != null && input.types.moves(value.type) && input.value_transport(value.type)
+    )
+    if !take_sum && call_buffer {
         match value.kind {
             checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {}
             _ => {
@@ -1024,21 +1029,22 @@ fn (w: mut BodyWorkspace)->move_out(
                 }
             }
         }
-    } else if value.type == checked::STRING {
+    } else if !take_sum && value.type == checked::STRING {
         match value.kind {
             checked::ExprKind.String,
             checked::ExprKind.Interp,
             checked::ExprKind.Clone,
             checked::ExprKind.Try => {}
             _ => {
-                if !buffer_return && !owned_text_call(value) {
+                if !buffer_return && !w.seal.owned_text_call(value) {
                     w.refused = "a transfer of a String place that may need a clone"
                     return BodyError.OutsideSlice
                 }
             }
         }
     } else if (
-        !(mark == null && owned_aggregate(value, true))
+        !take_sum
+        && !(mark == null && owned_aggregate(value, true))
         && !buffer_return
         && !input.types.fresh_list(value)
         && !try w->moves_type(input, value.type)
@@ -1090,59 +1096,89 @@ fn (w: mut BodyWorkspace)->move_out(
     }
     let inner: ast::ExprRef = past_own(arena, t.written).strip_parens(arena)
     var taken: bool = false
-    match arena.expr(inner).kind {
-        ast::ExprKind.Name => {
-            match value.kind {
-                checked::ExprKind.Local => {
-                    let decl = usize(value.kind.local)
-                    let local: LocalDecl = w.decls[decl]
-                    if local.writable_in != null {
-                        try w->move_writable_name(source, arena, input, t, local, mut diagnostics)
-                        return
+    if sum != null && take_sum {
+        taken = try w->take_sum_local(
+            mut out,
+            source,
+            input,
+            t,
+            inner,
+            arena,
+            v,
+            sum,
+            mut diagnostics,
+        )
+    } else {
+        match arena.expr(inner).kind {
+            ast::ExprKind.Name => {
+                match value.kind {
+                    checked::ExprKind.Local => {
+                        let decl = usize(value.kind.local)
+                        let local: LocalDecl = w.decls[decl]
+                        if local.writable_in != null {
+                            try w->move_writable_name(
+                                source,
+                                arena,
+                                input,
+                                t,
+                                local,
+                                mut diagnostics,
+                            )
+                            return
+                        }
+                        if local.borrowed_param() {
+                            try w->move_parameter(
+                                source,
+                                input,
+                                arena,
+                                t,
+                                arena.expr(inner),
+                                decl,
+                                mut diagnostics,
+                            )
+                            return
+                        }
+                        if call_buffer && (local.item != null || local.locked != null) {
+                            w.refused = "taking a buffer borrowed by a loop or lock"
+                            return BodyError.OutsideSlice
+                        }
+                        let copy_call: ?checked::Span
+                        if call_buffer {
+                            copy_call = t.span
+                        } else {
+                            copy_call = null
+                        }
+                        let move = Move{
+                            at: arena.expr(inner).start,
+                            end: arena.expr(inner).end,
+                            into: t.into,
+                            copy_call: copy_call,
+                            ..
+                        }
+                        w->take(mut out, source, input, move, v, mut diagnostics)
+                        taken = true
                     }
-                    if local.borrowed_param() {
-                        try w->move_parameter(
-                            source,
-                            input,
-                            arena,
-                            t,
-                            arena.expr(inner),
-                            decl,
-                            mut diagnostics,
-                        )
-                        return
-                    }
-                    if call_buffer && (local.item != null || local.locked != null) {
-                        w.refused = "taking a buffer borrowed by a loop or lock"
-                        return BodyError.OutsideSlice
-                    }
-                    let copy_call: ?checked::Span
-                    if call_buffer {
-                        copy_call = t.span
-                    } else {
-                        copy_call = null
-                    }
-                    let move = Move{
-                        at: arena.expr(inner).start,
-                        end: arena.expr(inner).end,
-                        into: t.into,
-                        copy_call: copy_call,
-                        ..
-                    }
-                    w->take(mut out, source, input, move, v, mut diagnostics)
-                    taken = true
+                    _ => {}
                 }
-                _ => {}
             }
+            ast::ExprKind.Field => {
+                taken = try w->take_field(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    t,
+                    inner,
+                    v,
+                    mut diagnostics,
+                )
+            }
+            ast::ExprKind.Index => {
+                w.refused = "taking an item of a run, whose replacement fix depends on the holder"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
         }
-        ast::ExprKind.Field => {
-            taken = try w->take_field(mut out, source, arena, input, t, inner, v, mut diagnostics)
-        }
-        ast::ExprKind.Index => {
-            w.refused = "taking an item of a run, whose replacement fix depends on the holder"
-            return BodyError.OutsideSlice
-        }
-        _ => {}
     }
     // A take whose value had an error of its own gets no other.
     if diagnostics.items.len() > t.errors {
@@ -1182,6 +1218,90 @@ fn (w: mut BodyWorkspace)->move_out(
             drop_own(source, arena, mark),
         )
     }
+}
+
+fn sum_projection(out: checked::Bodies, value: checked::ExprId) ?checked::ExprId {
+    var at: checked::ExprId = value
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.ErrorOf => at = kind.operand
+            _ => {
+                if at == value {
+                    return null
+                }
+                return at
+            }
+        }
+    }
+}
+
+fn (input: BodyInput).names_sum_payload(out: checked::Bodies, v: checked::ExprId) bool {
+    let t: checked::Type = out.expr(v).type
+    return sum_projection(out, v) != null && input.types.moves(t) && input.value_transport(t)
+}
+
+fn (w: BodyWorkspace).owner_place_root(out: checked::Bodies, v: checked::ExprId) ?usize {
+    let sum: ?checked::ExprId = sum_projection(out, v)
+    if sum != null {
+        return w.read_of(out, sum)
+    }
+    return w.view_root(out, v)
+}
+
+fn (w: mut BodyWorkspace)->take_sum_local(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    taken: Taken,
+    written: ast::ExprRef,
+    arena: ast::Arena,
+    value: checked::ExprId,
+    sum: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let node: ast::Expr = arena.expr(written)
+    let kind: checked::ExprKind = out.expr(sum).kind
+    match kind {
+        checked::ExprKind.Local => {
+            let local: LocalDecl = w.decls[usize(kind.local)]
+            if (
+                local.borrowed_param()
+                || local.writable_in != null
+                || local.lies.count != 0
+                || local.item != null
+                || local.locked != null
+            ) {
+                w.refused = "a take of a sum payload through a borrowed place"
+                return BodyError.OutsideSlice
+            }
+            let k = usize(kind.local)
+            if k < w.moves.flows.len() && w.moves.flows[k].fields.count != 0 {
+                w.refused = "a take of a partially moved sum"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {
+            // `.error` of an unnamed result is read but cannot be taken.
+            w.refused = "taking a payload outside a named sum"
+            return BodyError.OutsideSlice
+        }
+    }
+    let move = Move{ at: node.start, end: node.end, into: taken.into, .. }
+    w->take(mut out, src, input, move, sum, mut diags)
+    var at: checked::ExprId = value
+    for at != sum {
+        var row: checked::Expr = out.expr(at)
+        row.intent.take = true
+        out->set_expr(at, row)
+        match row.kind {
+            checked::ExprKind.Payload => at = row.kind.operand
+            checked::ExprKind.ErrorOf => at = row.kind.operand
+            _ => panic("no sum projection")
+        }
+    }
+    return true
 }
 
 // The value `own` stands before, as written.

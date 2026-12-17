@@ -1,6 +1,43 @@
 // A by-value boundary can carry a tag when it can carry each of its
 // payloads. This says nothing about borrowing, projection or partial moves.
+import kova_selfhost::ast
 import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).transport_error_projection(callee: Callee, t: checked::Type) bool {
+    return (
+        callee.access.src.in_std()
+        && callee.view != null
+        && callee.place == checked::ResultPlace.None
+        && !callee.iterator_
+        && t.is_union()
+        && input.value_transport(t.union_error())
+    )
+}
+
+fn (w: BodyWorkspace).projects_call_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Member => {
+            let kind: ast::ExprKind = arena.expr(parent.node).kind
+            match kind {
+                ast::ExprKind.Field => {
+                    return !kind.colons && kind.arrow == null && kind.name.text(src) == "error"
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
 
 fn (input: BodyInput).value_transport(t: checked::Type) bool {
     var pending = List<checked::Type>.from([t])
@@ -43,7 +80,7 @@ fn (input: BodyInput).value_transport(t: checked::Type) bool {
             row.open
             || row.pending
             || row.param
-            || row.generic != null
+            || (row.generic != null && row.decl(i) >= input.types.frozen_len())
             || row.alias != null
             || row.iface != null
             || row.func != null
@@ -55,11 +92,15 @@ fn (input: BodyInput).value_transport(t: checked::Type) bool {
         }
         // A handle's pointer fields impose ownership rules beyond their
         // storage shape. Leave foreign owners on their existing path too.
-        if (
-            input.types.handle(i)
-            || input.types.c_owner(i)
-            || (row.drops && !input.part_owner(base))
-        ) {
+        if input.types.handle(i) || input.types.c_owner(i) {
+            return false
+        }
+        if row.drops && row.decl(i) < input.types.frozen_len() {
+            // An installed cleanup contract owns the private representation.
+            // Transport the finished value, not a collection of its fields.
+            continue
+        }
+        if row.drops && !input.part_owner(base) {
             return false
         }
         // Whole inline aggregates have no independent place to carry for
@@ -99,10 +140,15 @@ fn (input: BodyInput).whole_record_transport(t: checked::Type) bool {
 }
 
 fn (input: BodyInput).stored_value_transport(t: checked::Type) bool {
-    if t.is_union() {
+    if t.base().is_union() || t.is_optional() {
         return input.value_transport(t)
     }
-    return input.whole_record_transport(t)
+    let row: ?TypeRow = input.types.at(t)
+    return (
+        input.value_transport(t)
+        && row != null
+        && (row.drops || row.fields.len() != 0 || row.variants != null)
+    )
 }
 
 fn (input: BodyInput).names_owner(t: checked::Type) bool {
