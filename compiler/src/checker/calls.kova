@@ -100,6 +100,7 @@ struct PendingCall {
     ok: bool,
     // On a line of its own: the finished call is a statement with no value.
     line: bool,
+    check_result: bool = false,
     bindings: checked::Range = checked::Range{ .. },
     missing: ?checked::Type = null,
     scalar_generic: bool = false,
@@ -624,7 +625,6 @@ fn (w: mut BodyWorkspace)->call_target(
     if callee != null && callee.iterator_ && w.iterator_header != node {
         return try w->iterator_as_value(src, arena, input, node, target, line, mut diags)
     }
-    let e: ast::Expr = arena.expr(node)
     let args: []ast::ExprRef = call_args(arena, node)
     let skip: usize = target.skipped()
     let count: usize = input.formal_count(src, arena, node, target)
@@ -780,23 +780,19 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
     }
-    var self_result: bool = false
-    if callee != null && callee.kind == SignatureKind.Constraint && !callee.on_value {
-        let owner: ?u32 = callee.owner
-        if owner != null {
-            self_result = result == checked::Type.of_named(owner)
-        }
-    }
-    if result != null && input.types.is_open(result) && !self_result && missing == null {
+    if (
+        result != null
+        && input.types.is_open(result)
+        && !constraint_self_result(callee, result)
+        && missing == null
+    ) {
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
     let missing_import: bool = (
         callee != null && w.static_call_import(src, arena, input, node, target, callee, mut diags)
     )
-    if result != null && !applied && !place_call && missing == null && !missing_import {
-        try w->check_call_result(src, arena, input, node, target, callee, result, self_result, line)
-    }
+    let check_result: bool = !applied && !place_call && missing == null
     for arg in args {
         match arena.expr(arg).kind {
             ast::ExprKind.NamedArg => {
@@ -809,6 +805,7 @@ fn (w: mut BodyWorkspace)->call_target(
     var written: ?checked::Type = null
     let explicit: ?ast::TypeArgs = written_call_types(arena, node)
     if explicit != null {
+        let e: ast::Expr = arena.expr(node)
         let leaf: ast::Name = call_leaf(e)
         let name_end: u32 = leaf.start + u32(leaf.text(src).len())
         if !generic {
@@ -869,6 +866,7 @@ fn (w: mut BodyWorkspace)->call_target(
         take_mark: w.moves.takes,
         ok: !missing_import,
         line: line,
+        check_result: check_result,
         missing: missing,
         scalar_generic: scalar_generic,
         ..
@@ -1000,24 +998,18 @@ fn (w: mut BodyWorkspace)->call_target(
             w.args->cut(usize(base))
             return CallStart.Failed
         }
-        if line && !task && try w->drop_call_error(src, arena, input, node, target, mut diags) {
-            w.type_bindings->cut(usize(pending.bindings.start))
+        let made: ?checked::Call = try w->finish_call(
+            mut out,
+            src,
+            arena,
+            input,
+            pending,
+            mut diags,
+        )
+        if made == null {
             return CallStart.Failed
         }
-        return CallStart.Done{
-            call: w->made_call(
-                mut out,
-                src,
-                arena,
-                input,
-                node,
-                target,
-                base,
-                e.start,
-                pending.bindings,
-            ),
-            target: target,
-        }
+        return CallStart.Done{ call: made, target: target }
     }
     if scalar_generic && missing == null {
         seek_generic_argument(arena, args, mut pending)
@@ -1077,6 +1069,14 @@ fn (w: BodyWorkspace).static_call_import(
     return true
 }
 
+fn constraint_self_result(callee: ?Callee, result: checked::Type) bool {
+    if callee == null || callee.kind != SignatureKind.Constraint || callee.on_value {
+        return false
+    }
+    let owner: ?u32 = callee.owner
+    return owner != null && result == checked::Type.of_named(owner)
+}
+
 // An ordinary by-value result needs no origin loan. Reuse the same
 // copy and result shapes that the body and its fact builder understand.
 fn (input: BodyInput).ordinary_call_result(callee: ?Callee, t: checked::Type) bool {
@@ -1086,11 +1086,12 @@ fn (input: BodyInput).ordinary_call_result(callee: ?Callee, t: checked::Type) bo
     return (
         t.is_float()
         || t.is_lanes()
+        || t == checked::STRING
         || (callee == null && input.plain_call_value(t))
         || input.fixed_plain_value(callee, t)
         || (
             t.is_union()
-            && (error_only(t) || scalar(t.union_value()))
+            && (error_only(t) || scalar_success(t))
             && input.types.task_error_supported(t.union_error())
         )
     )
@@ -1104,7 +1105,6 @@ fn (w: mut BodyWorkspace)->check_call_result(
     target: CallRef,
     callee: ?Callee,
     result: checked::Type,
-    self_result: bool,
     line: bool,
 ) !BodyError {
     let task: bool = w.is_task(node)
@@ -1130,20 +1130,19 @@ fn (w: mut BodyWorkspace)->check_call_result(
         w.refused = "a task result without supported storage or error transport"
         return BodyError.OutsideSlice
     }
-    if line && error_only(result) && (callee == null || callee.view == null) {
-        // The error will be diagnosed after the operands; no value is stored.
-        return
-    }
     // Pointer expressions can be checked even where standalone call facts
     // for transporting the result are not emitted yet.
-    if input.pointer_data(result) || input.ordinary_call_result(callee, result) {
+    if (
+        input.pointer_data(result)
+        || (!(line && result == checked::STRING) && input.ordinary_call_result(callee, result))
+    ) {
         return
     }
     if callee != null {
         if (
             target.skipped() == 0
             && callee.owner != null
-            && (self_result || input.record_row(result) != null)
+            && (constraint_self_result(callee, result) || input.record_row(result) != null)
             && (!line || input.plain_type(result))
         ) {
             return
@@ -1704,17 +1703,16 @@ fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked
 fn (w: mut BodyWorkspace)->made_call(
     out: mut checked::Bodies,
     src: diag::Source,
-    arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
     target: CallRef,
     base: u32,
+    callee: ?Callee,
     at: u32,
     bindings: checked::Range,
 ) checked::Call {
     let items: checked::ExprRun = out->add_items(w.args.items()[usize(base)..])
     w.args->cut(usize(base))
-    let callee: ?Callee = input.callee(src, arena, node, target)
     if callee != null && input.fixed_place_call(callee) {
         w->note_fact_gap("a call handing out a writable place")
     }
@@ -1753,6 +1751,115 @@ fn (w: mut BodyWorkspace)->made_call(
             return checked::Call{ func: callee.slot, args: items, type_args: types, loc: loc, .. }
         }
     }
+}
+
+// Reporting an unseen error does not need a home for the success. Do not
+// bypass the separate checks for results that may need to be kept.
+fn discardable_success(result: checked::Type) bool {
+    return error_only(result) || scalar_success(result) || result.union_value() == checked::STRING
+}
+
+// Only a call that fit its operands and is not rejected needs call facts.
+fn (w: mut BodyWorkspace)->finish_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    diags: mut diag::DiagnosticList,
+) ?checked::Call!BodyError {
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    let result: ?checked::Type = input.resolved_result(callee, call.target)
+    let drops_error: bool = (
+        result != null
+        && result.is_union()
+        && call.line
+        && !w.is_task(call.node)
+        && w.task_probe != call.node
+        && (callee == null || (callee.view == null && !callee.iterator_))
+    )
+    if call.check_result && result != null && !(drops_error && discardable_success(result)) {
+        try w->check_call_result(
+            src,
+            arena,
+            input,
+            call.node,
+            call.target,
+            callee,
+            result,
+            call.line,
+        )
+    }
+    if drops_error && try w->drop_call_error(src, arena, input, call.node, call.target, mut diags) {
+        w.args->cut(usize(call.base))
+        w.type_bindings->cut(usize(call.bindings.start))
+        return null
+    }
+    return w->made_call(
+        mut out,
+        src,
+        input,
+        call.node,
+        call.target,
+        call.base,
+        callee,
+        arena.expr(call.node).start,
+        call.bindings,
+    )
+}
+
+// The admitted String call results are by value, not results tied to an
+// origin. Their buffer needs an owner until it is handed on or dropped.
+fn owned_text_call(value: checked::Expr) bool {
+    if value.type != checked::STRING || value.intent.output != checked::OutputIntent.ByValue {
+        return false
+    }
+    match value.kind {
+        checked::ExprKind.Call => return true
+        _ => return false
+    }
+}
+
+// A text temporary can be borrowed until the end of the expression,
+// but cannot be the origin of a view or outlive the call in an iterator.
+fn borrows_text_call(value: checked::Expr, mode: checked::Mode, callee: ?Callee) bool {
+    return (
+        mode == checked::Mode.ReadView
+        && owned_text_call(value)
+        && (callee == null || !callee.iterator_)
+    )
+}
+
+fn owns_text_temporary(value: checked::Expr) bool {
+    match value.kind {
+        checked::ExprKind.Interp => return true
+        _ => return owned_text_call(value)
+    }
+}
+
+// A temporary on the left stays live to the end of the comparison. A call
+// on the right must not run while reading the left from a place it may change.
+fn checked_text_compare(out: checked::Bodies, left: checked::ExprId, right: checked::ExprId) bool {
+    if plain_text_compare(out, left, right) {
+        return true
+    }
+    let lhs: checked::Expr = out.expr(left)
+    let rhs: checked::Expr = out.expr(right)
+    if owned_text_call(lhs) {
+        match rhs.kind {
+            checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {
+                return true
+            }
+            _ => return owned_text_call(rhs)
+        }
+    }
+    if owned_text_call(rhs) {
+        match lhs.kind {
+            checked::ExprKind.String, checked::ExprKind.Interp => return true
+            _ => {}
+        }
+    }
+    return false
 }
 
 // A call as a value: of a function that returns nothing, reported.
@@ -2058,7 +2165,6 @@ fn (w: mut BodyWorkspace)->call_argument(
     value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
-    let e: ast::Expr = arena.expr(call.node)
     let args: []ast::ExprRef = call_args(arena, call.node)
     let skip: usize = call.target.skipped()
     let k = usize(call.next)
@@ -2290,26 +2396,10 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
         return
     }
-    if (
-        rest.line
-        && !w.is_task(call.node)
-        && try w->drop_call_error(src, arena, input, call.node, call.target, mut diags)
-    ) {
-        w.args->cut(usize(rest.base))
-        w.type_bindings->cut(usize(rest.bindings.start))
+    let made: ?checked::Call = try w->finish_call(mut out, src, arena, input, rest, mut diags)
+    if made == null {
         return
     }
-    let made: checked::Call = w->made_call(
-        mut out,
-        src,
-        arena,
-        input,
-        call.node,
-        call.target,
-        rest.base,
-        e.start,
-        rest.bindings,
-    )
     if w.is_task(call.node) {
         value.* = try w->task_result(
             mut out,
@@ -2625,6 +2715,16 @@ fn (w: mut BodyWorkspace)->mismatch(
     let optional: bool = (
         call.scalar_generic && scalar_optional(expected) && (scalar(t) || scalar_optional(t))
     )
+    let item: ?checked::Type = input.types.array_item(expected)
+    let integer_arrays: bool = (
+        !p.owned
+        && !p.writable
+        && item != null
+        && item.is_int()
+        && input.types.array_item(t) == item
+        && expected.depth() == 0
+        && t.depth() == 0
+    )
     let plain_records: bool = (
         !p.owned
         && !p.writable
@@ -2636,6 +2736,7 @@ fn (w: mut BodyWorkspace)->mismatch(
     if (
         !optional
         && !plain_records
+        && !integer_arrays
         && (!scalar(expected) || !scalar(t))
         && !((inferred != null || p.owned) && record != null)
     ) {
@@ -2658,6 +2759,8 @@ fn (w: mut BodyWorkspace)->mismatch(
         fix = scalar_fix.clone()
     } else if optional {
         fix = "pass ${diag::an(wanted)}; there is no conversion from `${actual}`"
+    } else if integer_arrays {
+        fix = "pass ${diag::an(wanted)}, as in `${wanted}.filled(0)`; there is no conversion from `${actual}`"
     } else if record != null {
         let fields: List<Field> = input.types.row(record).fields
         var literal: String = "${wanted}{"
