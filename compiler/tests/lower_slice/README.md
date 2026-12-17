@@ -13,7 +13,7 @@ Plan admits the image before the driver reads any graph rows. The driver fills m
 
 The driver lowers against logical prototypes, rewrites the entry and its calls as needed, then verifies the rewritten graph against physical prototypes and builds a fresh index. Zig records pre-opt after that rewrite. Recorded transport rows do not decide which graphs are rewritten or compared.
 
-An image with replayed body summaries (`warm-0.ksw`) is not admitted: materializing those summaries is not part of this driver. Generated display covers scalar text and literal recipes, fixed names, and enums without payloads. A display that calls a written formatter uses the formatter's checked formal; a by-value home copy is limited to plain scalar records and enums stored as just their tags. Displays that need child calls, dynamic dispatch or other typed installs are not lowered here.
+An image with replayed body summaries (`warm-0.ksw`) is not admitted: materializing those summaries is not part of this driver. Generated display covers scalar and fixed text, plus acyclic records, enums, addresses, optionals, results, arrays, slices and lists. Child calls use the completed Plan's entry ordinals. Calls to written formatters use the checked formal, including the typed copy of a copy-view enum. Recursive walks, vector and mask runs, dynamic dispatch and other typed formatter copies are not lowered here.
 
 `--require=NAME[,NAME...]` before a capture makes named witnesses mandatory. Each must compare equal exactly once in the Plan-admitted bucket. Use the function name for a written body or `SCOPE/NAME` for a generated display.
 
@@ -37,8 +37,9 @@ done
 controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - 'core display/text.value.20:NA0:11:WindowError0:' TRANSPORT_DISPLAY_RELEASE_ONE
 ```
 
+`input/display_leaves.kova` requires a named enum, raw pointer, booleans, signed and unsigned integers, both float widths and strings, plus the surrounding record and optional recipes. It also checks the enum display that copies its tag into a written formatter's formal; release transports that formal in a lane.
 
-`input/display_leaves.kova` requires generated graph matches in each mode: a named enum, signed and unsigned integers, booleans, both float widths and strings in both styles, and a raw pointer's fixed `*` spelling. Development also requires the enum display that copies its tag into a written formatter's formal; release transports that formal in a lane. The surrounding record and optional recipes make the leaves reachable but are not themselves witnesses. For paired deletion, use `--delete-witness - 'core display/text.value.12:NA0:4:Mode0:' DISPLAY_DEV_ONE DISPLAY_RELEASE_ONE`.
+`input/display_parts.kova` requires the generated graphs for a padded and an empty record, a payload enum, a nullable addressed record with an indirect field, optional tags and niches, empty and nonempty inline arrays, a slice and a list. `input/display_result.kova` requires both child recipes and the result's tag dispatch through development's `debug_print`. Paired deletion uses the `core display/…` witness names from `receipt.toml`.
 
 `input/ordinary_drops.kova` requires five Plan-admitted graph matches in each mode: replacing a String binding, dropping a record in field order, freeing plain list backing, running cleanup for an owning list inside a record, and skipping the runner for an unallocated owning list in release. `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness input/ordinary_drops.kova drop_list DROPS_DEV_ONE DROPS_RELEASE_ONE` removes both the row and its binary frame; both captures must refuse the missing witness.
 

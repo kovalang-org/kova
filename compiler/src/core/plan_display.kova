@@ -24,9 +24,9 @@ struct Shown {
     literal: bool,
 }
 
-/// What a display entry writes; its children are the entries of the parts
-/// it writes, in the order it writes them.
-pub enum DisplayStep {
+/// What a display entry writes. Its children are booked in reference order:
+/// result value before error, variant arms in declaration order.
+enum DisplayStep {
     /// A number, `bool`, string or pointer, by its text recipe.
     Scalar {
         recipe: TextRecipe,
@@ -47,7 +47,7 @@ pub enum DisplayStep {
     Variants,
     /// `[`, the items, `]`; an inline array of none has no item child.
     Run {
-        items: bool,
+        layout: RunLayout,
     },
     /// The type's written `format`.
     Custom {
@@ -66,9 +66,9 @@ pub struct DisplayEntry {
     pub ty: checked::ValueType,
     pub literal: bool,
     /// Null where the recipe has no plan.
-    pub step: ?DisplayStep,
+    step: ?DisplayStep,
     /// The entries of its parts, a run of `DisplayBook.children`.
-    pub children: Run<u32>,
+    children: Run<u32>,
 }
 
 /// An entry whose children are still being interned; its pending keys
@@ -108,8 +108,16 @@ pub fn (b: DisplayBook).entry_rows() []DisplayEntry in b {
     return b.entries[0..]
 }
 
-pub fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
+fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
     return b.children[usize(r.start)..<r.end()]
+}
+
+/// Display entries follow the written entries, cleanup, keys and clones.
+/// Only a completed image plan can bind these calls to entry ordinals.
+fn (p: Plan).display_base() u32 {
+    return u32(
+        p.entries.len() + p.cleanup.entry_count() + p.keys.recipes.len() + p.clones.recipes.len()
+    )
 }
 
 fn display_key(ty: checked::ValueType, literal: bool) DisplayKey {
@@ -298,14 +306,13 @@ fn (p: mut Plan)->plan_display(m: checked::Module, shown: Shown) ?DisplayStep!Pl
     }
     let run: ?RunLayout = try p.run_layout(m, ty)
     if run != null {
-        if run.inline_count == 0 {
-            return DisplayStep.Run{ items: false }
+        if run.inline_count != 0 {
+            if run.stride == null {
+                return null
+            }
+            p.display.pending->push(Shown{ ty: run.item, literal: true })
         }
-        if run.stride == null {
-            return null
-        }
-        p.display.pending->push(Shown{ ty: run.item, literal: true })
-        return DisplayStep.Run{ items: true }
+        return DisplayStep.Run{ layout: run }
     }
     // A copy view's members are views too.
     var mode: checked::Mode = checked::Mode.Value
@@ -366,41 +373,10 @@ fn (p: Plan).display_formal(
         return null
     }
     let formal = checked::ValueType{ source: first.source, mode: first.mode }
-    if formal.source != ty.source {
+    if formal.source != ty.source || !try p.read_argument_covered(m, formal, ty, true) {
         return null
     }
-    let dest: ?ValueLayout = try p.value_layout(m, formal)
-    if dest == null {
-        return null
-    }
-    match dest {
-        // A view of the value's own storage reads it in place.
-        ValueLayout.Address => {
-            if ty.mode == checked::Mode.Value {
-                return formal
-            }
-            return null
-        }
-        ValueLayout.Lane => return formal
-        // A home takes a copy of the value's bytes.
-        ValueLayout.Home => {
-            let given: ?ValueLayout = try p.value_layout(m, ty)
-            if given == null {
-                return null
-            }
-            if given == dest {
-                return formal
-            }
-            if (
-                given == ValueLayout.Address
-                && try p.value_layout(m, checked::ValueType{ source: ty.source, .. }) == dest
-            ) {
-                return formal
-            }
-            return null
-        }
-        _ => return p.unported(PlanForm.Display)
-    }
+    return formal
 }
 
 /// Enumerate the formatters a display of `ty` reaches that can't be

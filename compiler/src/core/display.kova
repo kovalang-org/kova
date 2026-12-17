@@ -9,7 +9,7 @@ pub fn display_signature() Signature {
     return Signature{ inputs: u32(DISPLAY_INPUTS.len()), .. }
 }
 
-/// Lower one display entry: a leaf recipe or a written formatter wrapper.
+/// Lower an acyclic display entry of a completed Plan.
 pub fn (w: mut BodyLowering)->lower_display(
     m: checked::Module,
     plan: Plan,
@@ -25,18 +25,37 @@ pub fn (w: mut BodyLowering)->lower_display(
     if step == null {
         return Form.Display.unsupported()
     }
+    let children: []u32 = plan.display.child_run(entry.children)
+    let base: u32 = plan.display_base()
     w.graph->start(DISPLAY_INPUTS[0..])
     let out: ValueId = entry_input(0)
     let input: ValueId = entry_input(1)
     match step {
         DisplayStep.Scalar => try w->display_scalar(out, input, entry.ty.source, step.recipe)
         DisplayStep.Name => w->append_text(out, step.text)
-        DisplayStep.Variants => {
-            if entry.children.count != 0 {
-                return Form.Display.unsupported()
-            }
-            try w->display_enum(m, plan, entry.ty, out, input)
+        DisplayStep.Address => w->display_call(base + children[0], out, w->read(Lane.Ptr, input))
+        DisplayStep.Optional, DisplayStep.Result => {
+            try w->display_sum(m, plan, entry.ty, out, input, base, children)
         }
+        DisplayStep.Record => {
+            let decl: ?checked::TypeDecl = declaration(m, entry.ty.source)
+            if decl == null {
+                return LowerFault.BadPlan
+            }
+            try w->display_arm(
+                m,
+                plan,
+                out,
+                input,
+                base,
+                String.over(m.text(decl.name)),
+                decl.fields,
+                children,
+                true,
+            )
+        }
+        DisplayStep.Variants => try w->display_enum(m, plan, entry.ty, out, input, base, children)
+        DisplayStep.Run => try w->display_run(step.layout, out, input, base, children)
         DisplayStep.Custom => {
             let target: ?CallTarget = targets.get(step.function)
             if target == null || target.result != null || target.result_home != null {
@@ -47,37 +66,43 @@ pub fn (w: mut BodyLowering)->lower_display(
             }
             // The wrapper's output and input are reversed for the formatter.
             let self: ValueId = try w->display_operand(m, plan, entry.ty, step.formal, input)
-            let call: CallId = w.payloads->add_call(
-                CallRow{ callee: target.entry, args: w.payloads->add_values([self, out]), .. },
-            )
-            w.graph->effect(Op.Call{ call: call })
+            w->display_call(target.entry, self, out)
         }
         _ => return Form.Display.unsupported()
     }
     try w->finish_recipe(display_signature(), null)
 }
 
-/// An enum without payloads writes the matching qualified name. As in the
-/// reference graph, a tag not matched by any arm writes nothing.
+fn (w: mut BodyLowering)->display_call(callee: u32, first: ValueId, second: ValueId) {
+    let args: Run<ValueId> = w.payloads->add_values([first, second])
+    let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: args, .. })
+    w.graph->effect(Op.Call{ call: call })
+}
+
+/// The first matching arm writes its qualified name, then its payload.
+/// A tag that matches no arm writes nothing.
 fn (w: mut BodyLowering)->display_enum(
     m: checked::Module,
     plan: Plan,
     ty: checked::ValueType,
     out: ValueId,
     input: ValueId,
+    base: u32,
+    children: []u32,
 ) !LowerFault {
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
     if decl == null {
         return LowerFault.BadPlan
     }
     let variants: ?checked::Run<checked::Variant> = decl.variants
-    let extent: checked::Layout!PlanFault = plan.held_extent(m, ty)
-    if variants == null || extent.error != null {
+    let tag_at: ValueId!PlanFault = w.graph->sum_tag(plan, m, ty, input)
+    if variants == null || tag_at.error != null {
         return LowerFault.BadPlan
     }
-    let tag: ValueId = w->read(ENUM_TAG, w->item_address(input, sum_tag_offset(extent)))
+    let tag: ValueId = w->read(ENUM_TAG, tag_at)
     let done: BlockId = w.graph->block([])
     let name: String = String.over(m.text(decl.name))
+    var child: usize = 0
     for i, variant in m.variant_run(variants) {
         let choice: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(i) })
         let test_: ValueId = w.graph->emit(
@@ -89,11 +114,181 @@ fn (w: mut BodyLowering)->display_enum(
         w.graph->end(Term.Branch{ cond: test_, yes: hit, no: next })
         w.graph->begin(hit)
         let label: String = "${name}.${String.over(m.text(variant.name))}"
-        w->append_text(out, label)
+        let end: usize = child + usize(variant.fields.count)
+        try w->display_arm(
+            m,
+            plan,
+            out,
+            input,
+            base,
+            label,
+            variant.fields,
+            children[child..<end],
+            false,
+        )
+        child = end
         w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
         w.graph->begin(next)
     }
     w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+}
+
+/// A record or a variant's field offsets reset at the start of the arm.
+/// An indirect field stores a pointer to the child, not the child itself.
+fn (w: mut BodyLowering)->display_arm(
+    m: checked::Module,
+    plan: Plan,
+    out: ValueId,
+    input: ValueId,
+    base: u32,
+    name: String,
+    fields: checked::Run<checked::Field>,
+    children: []u32,
+    record: bool,
+) !LowerFault {
+    w->append_text(out, name)
+    if fields.count == 0 {
+        if record {
+            w->append_text(out, "{}")
+        }
+        return
+    }
+    w->append_text(out, "{")
+    var end: u64 = 0
+    for i, field in m.field_run(fields) {
+        let extent: ?checked::Layout!PlanFault = plan.field_extent(m, field)
+        if extent.error != null || extent == null {
+            return LowerFault.BadPlan
+        }
+        let offset: u64 = align_to(end, extent.align)
+        end = offset + extent.size
+        let comma: String
+        if i == 0 {
+            comma = ""
+        } else {
+            comma = ","
+        }
+        let label = "${comma} ${String.over(m.text(field.name))}: "
+        w->append_text(out, label)
+        var at: ValueId = w->item_address(input, u32(offset))
+        if field.indirect_ {
+            at = w->read(Lane.Ptr, at)
+        }
+        w->display_call(base + children[i], out, at)
+    }
+    w->append_text(out, " }")
+}
+
+/// A result reads its error tag; an optional reads its payload's presence
+/// flag or niche. Both give the child the address of the payload at offset 0.
+fn (w: mut BodyLowering)->display_sum(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    out: ValueId,
+    input: ValueId,
+    base: u32,
+    children: []u32,
+) !LowerFault {
+    let present: BlockId = w.graph->block([])
+    let other: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let result: bool = ty.source.is_union()
+    let yes: ValueId!PlanFault = w.graph->display_present(plan, m, ty, input)
+    if yes.error != null {
+        return LowerFault.BadPlan
+    }
+    w.graph->end(Term.Branch{ cond: yes, yes: present, no: other })
+    w.graph->begin(present)
+    if result {
+        w->append_text(out, "error ")
+        w->display_call(base + children[1], out, input)
+    } else {
+        w->display_call(base + children[0], out, input)
+    }
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(other)
+    if result {
+        w->display_call(base + children[0], out, input)
+    } else {
+        w->append_text(out, "null")
+    }
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+}
+
+fn (g: mut Graph)->display_present(
+    p: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    input: ValueId,
+) ValueId!PlanFault {
+    if ty.source.is_union() {
+        let tag: ValueId = try g->sum_tag(p, m, ty, input)
+        return g->read(Lane.Bool, tag)
+    }
+    if try p.value_layout(m, ty) == ValueLayout.NullableAddress {
+        // A nullable place is itself a pointer lane. The display ABI puts
+        // that lane in a cell; its child (an address recipe) reads that cell.
+        let pointer: ValueId = g->read(Lane.Ptr, input)
+        let nil: ValueId = g->null_address()
+        return g->compare(Comparison.Ne, pointer, nil)
+    }
+    return try g->present(p, m, ty, input)
+}
+
+/// The descriptor (or inline array's constant count) is read once. The
+/// loop carries only the index and writes a separator before nonfirst items.
+fn (w: mut BodyLowering)->display_run(
+    run: RunLayout,
+    out: ValueId,
+    input: ValueId,
+    base: u32,
+    children: []u32,
+) !LowerFault {
+    let items: ValueId = w->run_items(run, input)
+    let count: ValueId = w->run_count(run, input)
+    w->append_text(out, "[")
+    if children.len() != 0 {
+        let stride: ?u32 = run.stride
+        if stride == null {
+            return LowerFault.BadPlan
+        }
+        w->display_items(out, items, count, stride, base + children[0])
+    }
+    w->append_text(out, "]")
+}
+
+fn (w: mut BodyLowering)->display_items(
+    out: ValueId,
+    items: ValueId,
+    count: ValueId,
+    stride: u32,
+    child: u32,
+) {
+    let zero: ValueId = w.graph->constant(WORD, 0)
+    let one: ValueId = w.graph->constant(WORD, 1)
+    let head: BlockId = w.graph->block([WORD])
+    let next: BlockId = w.graph->block([])
+    let comma: BlockId = w.graph->block([])
+    let item: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w->jump_with(head, zero)
+    w.graph->begin(head)
+    let index = ValueId{ index: w.graph.basic(head).params.start }
+    let more: ValueId = w.graph->compare(Comparison.Lt, index, count)
+    w.graph->end(Term.Branch{ cond: more, yes: next, no: done })
+    w.graph->begin(next)
+    let first: ValueId = w.graph->compare(Comparison.Eq, index, zero)
+    w.graph->end(Term.Branch{ cond: first, yes: item, no: comma })
+    w.graph->begin(comma)
+    w->append_text(out, ", ")
+    w.graph->end(Term.Jump{ to: item, args: Run<ValueId>{ .. } })
+    w.graph->begin(item)
+    let address: ValueId = w->offset_item(items, index, stride)
+    w->display_call(child, out, address)
+    w->jump_with(head, w->arithmetic(WORD, Arithmetic.Add, [index, one]))
     w.graph->begin(done)
 }
 
@@ -110,47 +305,54 @@ fn (w: mut BodyLowering)->display_operand(
         // Display planning already checked both representations.
         return LowerFault.BadPlan
     }
+    if layout == ValueLayout.Address {
+        return input
+    }
     let source: ValueId
     match stored {
         ValueLayout.Address => source = w->read(Lane.Ptr, input)
         _ => source = input
     }
     match layout {
-        ValueLayout.Address => return input
         ValueLayout.Lane => return w->read(layout.lane, source)
         ValueLayout.Home => {
             // Equal extents do not make copy views representation-compatible.
-            // Typed installation is needed for a view that normalizes fields.
+            // Reject copies that need field-by-field view normalization.
             let extent = Extent{ size: u32(layout.size), alignment: u32(layout.alignment) }
-            if !plain_formatter_home(m, shown, formal, extent) {
+            if !display_copy_admitted(m, shown, formal, extent) {
                 return Form.Display.unsupported()
             }
-            // The display borrows its caller's input. Like an ordinary call
-            // with no detached snapshot, a home formal gets a fresh typed copy.
-            let home: ValueId = w->reserve(formal, Layout.Object{ extent: extent })
-            try w->copy_object(m, home, source, formal.source, extent)
+            // Unlike a detached argument snapshot, the incoming address
+            // belongs to the display's caller. A value formal takes a copy.
+            let dest = Layout.Object{ extent: extent }
+            let home: ValueId = w->reserve(formal, dest)
+            try w->install(m, formal, dest, home, Repr.Place{ address: source })
             return home
         }
         _ => return Form.Display.unsupported()
     }
 }
 
-/// An enum stored as just its tag, or a record of inline scalar lanes,
-/// has the same bytes in a value and a read view.
-fn plain_formatter_home(
+/// A copy-view enum uses the typed sum copy, including its payload bytes.
+/// Other borrowed homes that need per-field view installation stay refused.
+fn display_copy_admitted(
     m: checked::Module,
     shown: checked::ValueType,
     formal: checked::ValueType,
     extent: Extent,
 ) bool {
     let decl: ?checked::TypeDecl = declaration(m, formal.source)
-    if decl == null || decl.needs_drop || shown.source != formal.source {
+    if decl == null || shown.source != formal.source {
         return false
     }
     if decl.variants != null {
-        return extent.size == ENUM_TAG.bytes() && extent.alignment == ENUM_TAG.bytes()
+        let only_tag: bool = extent.size == ENUM_TAG.bytes() && extent.alignment == ENUM_TAG.bytes()
+        return (
+            (decl.copies_view && formal.mode == checked::Mode.ReadView)
+            || (!decl.needs_drop && only_tag)
+        )
     }
-    if !field_wise(m, decl) {
+    if decl.needs_drop || !field_wise(m, decl) {
         return false
     }
     for field in m.field_run(decl.fields) {
