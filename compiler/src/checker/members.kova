@@ -415,7 +415,7 @@ fn (w: mut BodyWorkspace)->member_field(
         if input.own_functions(iface) == 0 {
             fix = "read `${name}` where the value's type is known, in the caller, and pass it in: `${named}` has only `format`, which every interface has"
         } else {
-            fix = "call a function that gives `${name}`; ${input.interface_list(iface)}"
+            fix = "call a function that gives `${name}`; ${input.attached_functions_list(iface)}"
         }
         diags->add(
             src,
@@ -580,32 +580,242 @@ fn receiver_of(arena: ast::Arena, node: ast::ExprRef) ast::ExprRef {
     }
 }
 
-/// `x.name(args)` where its value is used: the value it is called on first.
-fn (w: mut BodyWorkspace)->method_call(
+/// A bare type before the dot binds no argument. A local wins over a type
+/// name, and a type parameter wins over a type declared in the module.
+fn (w: BodyWorkspace).type_receiver(
     src: diag::Source,
     arena: ast::Arena,
-    node: ast::ExprRef,
-    want: ?checked::Type,
-) !BodyError {
-    try w->method_form(src, arena, node)
-    w.frames->push(CheckFrame.Receiver{ node: node, want: want, line: false })
-    w.frames->push(
-        CheckFrame.Expr{ node: past_own(arena, receiver_of(arena, node)), hint: null, cond: false },
-    )
+    input: BodyInput,
+    object: ast::ExprRef,
+) ?u32 {
+    let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(kind.text)
+            if !ast::is_type_shaped(name) || w.find_local(src, name) != null {
+                return null
+            }
+            let param: ?checked::Type = input.type_parameter(name)
+            if param != null {
+                return param.named_index()
+            }
+            return input.local_type_named(name)
+        }
+        _ => return null
+    }
 }
 
-/// `x.name(args)` on a line of its own, in the block `scope`.
-fn (w: mut BodyWorkspace)->method_statement(
+/// Start a dotted call. A value must be checked before its method can be
+/// selected. A type supplies a signature immediately, with no receiver.
+fn (w: mut BodyWorkspace)->method_call(
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    scope: ScopeState,
+    base: usize,
+    input: BodyInput,
     node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprRef = e.kind.object
+            let owner: ?u32 = w.type_receiver(src, arena, input, object)
+            let k: ?u32
+            if owner != null {
+                k = input.attached_on(owner, e.kind.name.text(src))
+            } else {
+                k = null
+            }
+            if owner != null && (k != null || input.types.row(owner).param) {
+                let start: CallStart = try w->method_on_type(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    node,
+                    owner,
+                    k,
+                    want,
+                    line,
+                    mut diags,
+                )
+                var value: ?checked::ExprId = null
+                try w->call_started(
+                    mut out,
+                    src,
+                    arena,
+                    base,
+                    input,
+                    node,
+                    start,
+                    want,
+                    line,
+                    mut value,
+                    mut diags,
+                )
+                return value
+            }
+            let habit: ?CallStart = try w->qualified_habit(src, arena, input, node, line, mut diags)
+            if habit != null {
+                return w->habit_started(mut out, arena, habit, line)
+            }
+            try w->method_form(src, arena, node)
+            w.frames->push(CheckFrame.Receiver{ node: node, want: want, line: line })
+            w.frames->push(
+                CheckFrame.Expr{ node: past_own(arena, object), hint: null, cond: false },
+            )
+            return null
+        }
+        _ => panic("a dotted call turn on something not a call")
+    }
+}
+
+fn (w: mut BodyWorkspace)->method_on_type(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    owner: u32,
+    k: ?u32,
+    want: ?checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let written: ast::Name = kind.name
+            let name: String = written.text(src)
+            if k == null {
+                if (
+                    !copy_word(name)
+                    && name != "format"
+                    && name != "hash"
+                    && !kind.arrow
+                    && kind.type_args == null
+                ) {
+                    try w->missing_constraint_member(src, input, owner, written, null, mut diags)
+                    return CallStart.Failed
+                }
+                w.refused = "a call on a type with no attached signature in the slice"
+                return BodyError.OutsideSlice
+            }
+            let callee: Callee = input.attached[usize(k)]
+            if callee.kind == SignatureKind.Required {
+                try w->required_method(src, input, owner, written, callee, null, mut diags)
+                return CallStart.Failed
+            }
+            if (
+                kind.arrow
+                || kind.type_args != null
+                || callee.type_params != 0
+                || callee.on_value
+                || !input.reaches_member(src, callee.access)
+            ) {
+                w.refused = "a call on a type with type arguments, `->`, or a generic, non-static or inaccessible target"
+                return BodyError.OutsideSlice
+            }
+            return try w->call_target(
+                mut out,
+                src,
+                arena,
+                input,
+                node,
+                CallRef.Attached{ k: k, receiver: false },
+                want,
+                line,
+                mut diags,
+            )
+        }
+        _ => panic("a dotted call turn on something not a call")
+    }
+}
+
+/// An interface's associated signature is a requirement, never a callable
+/// slot on the interface itself or in the table of an interface value.
+fn (w: mut BodyWorkspace)->required_method(
+    src: diag::Source,
+    input: BodyInput,
+    owner: u32,
+    written: ast::Name,
+    callee: Callee,
+    object: ?String,
+    diags: mut diag::DiagnosticList,
 ) !BodyError {
-    try w->method_form(src, arena, node)
-    w.frames->push(CheckFrame.Scope{ scope: scope })
-    w.frames->push(CheckFrame.Receiver{ node: node, want: null, line: true })
-    w.frames->push(
-        CheckFrame.Expr{ node: past_own(arena, receiver_of(arena, node)), hint: null, cond: false },
+    let header: ?String = callee.required_header
+    if header == null {
+        w.refused = "an associated requirement declared outside the file"
+        return BodyError.OutsideSlice
+    }
+    let iface: String = input.types.row(owner).name
+    let name: String = written.text(src)
+    if object == null {
+        diags->add(
+            src,
+            written.start,
+            "unknown-function",
+            "`${iface}` is an interface, and `${name}` a function it requires of each type that implements it, `${header}`: it is called on such a type, not on the interface",
+            "call it on a type parameter, `T.${name}` with `T: ${iface}`, or on the type itself where it is known",
+        )
+    } else {
+        diags->add(
+            src,
+            written.start,
+            "unknown-function",
+            "`${object}` is ${diag::an(iface)}, an interface value, which has the functions `${iface}` declares on a value: `${name}` is one it requires of the type itself, `${header}`",
+            "take the value's type as a type parameter, `<T: ${iface}>` with `${object}: T`, and call `T.${name}`; or call it on the type itself where it is known",
+        )
+    }
+}
+
+fn (w: mut BodyWorkspace)->missing_constraint_member(
+    src: diag::Source,
+    input: BodyInput,
+    owner: u32,
+    written: ast::Name,
+    object: ?String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let row: TypeRow = input.types.row(owner)
+    let name: String = written.text(src)
+    if row.numeric != 0 || row.std_ifaces != 0 || row.is_error {
+        w.refused = "a missing member of a non-interface constraint"
+        return BodyError.OutsideSlice
+    }
+    if row.constraints.len() == 0 {
+        let subject: String
+        let header: String
+        if object == null {
+            subject = "`${row.name}`"
+            header = "fn Self."
+        } else {
+            subject = "`${object}` is ${diag::an(row.name)}, and `${row.name}`"
+            header = "fn (x: Self)."
+        }
+        diags->add(
+            src,
+            written.start,
+            "type-parameter",
+            "${subject} is a type parameter, which has no functions: a body can move or drop a value of it, and needs `std::Clone` to copy it",
+            "constrain `${row.name}` by an interface that has `${name}`, as in `${row.name}: Shape` with `interface Shape { ${header}${name}(…) … }`; or call `${name}` where the type is known, in the caller, and pass the result in",
+        )
+        return
+    }
+    var bounds = List<String>.new()
+    for bound in row.constraints {
+        bounds->push(input.types.row(bound).name.clone())
+    }
+    let subject: String = object.clone() ?? row.name.clone()
+    diags->add(
+        src,
+        written.start,
+        "unknown-function",
+        "`${subject}` is ${diag::an(row.name)}, and the functions of `${row.name}` are those its constraints grant, ${names_list(bounds)}: none is `${name}`",
+        input.attached_functions_list(owner),
     )
 }
 
@@ -700,11 +910,27 @@ fn (w: mut BodyWorkspace)->method_on(
         w.refused = "a mode mark on an unresolved receiver"
         return BodyError.OutsideSlice
     }
-    // A call on an interface's value calls through the table of the value
-    // it borrows: the interface's function of that name, which takes it.
+    // An interface value calls through its table. A type parameter's
+    // constraint instead gives a symbolic target for each concrete type.
     let iface: ?u32 = input.interface_of(t)
     let s: ?u32
-    if iface != null {
+    if nominal != null && t.depth() == 0 && !t.is_optional() && input.types.row(nominal).param {
+        s = nominal
+        if k == null && name != "format" && name != "hash" {
+            try w->missing_constraint_member(
+                src,
+                input,
+                nominal,
+                written,
+                source_of(src, arena, receiver_of(arena, node)),
+                mut diags,
+            )
+            if !line {
+                value.* = w->err(mut out)
+            }
+            return
+        }
+    } else if iface != null {
         s = iface
     } else if k != null && input.owner_type(t) {
         s = nominal
@@ -726,7 +952,7 @@ fn (w: mut BodyWorkspace)->method_on(
         if input.own_functions(iface) == 0 {
             fix = "call `${name}` where the value's type is known, in the caller, and pass the result in: `${named}` has only `format`, which every interface has"
         } else {
-            fix = input.interface_list(iface)
+            fix = input.attached_functions_list(iface)
         }
         diags->add(
             src,
@@ -778,6 +1004,21 @@ fn (w: mut BodyWorkspace)->method_on(
         }
     }
     let callee: Callee = input.attached[usize(chosen)]
+    if callee.kind == SignatureKind.Required {
+        try w->required_method(
+            src,
+            input,
+            s,
+            written,
+            callee,
+            source_of(src, arena, receiver_of(arena, node)),
+            mut diags,
+        )
+        if !line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
     if !callee.on_value || callee.short == "cleanup" {
         w.refused = "a call on a value of a function declared on the type, or of `cleanup`"
         return BodyError.OutsideSlice
@@ -791,7 +1032,7 @@ fn (w: mut BodyWorkspace)->method_on(
         receiver = v
     }
     w.args->push(receiver)
-    let target = CallRef.Attached{ k: chosen }
+    let target = CallRef.Attached{ k: chosen, receiver: true }
     let start: CallStart = try w->call_target(
         mut out,
         src,

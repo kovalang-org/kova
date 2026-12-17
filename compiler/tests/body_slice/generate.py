@@ -12,6 +12,7 @@ checks, and optionally a `fixture.toml`:
 
   body_targets = ["func"] # function rows that must compare equal in the checked image
   fact_targets = ["func"] # the same, but also require a fully compared facts packet
+  constraint_sites = 8   # require this many concrete calls resolved through constraints
   independent = true     # no recorded body inputs, reach flags or fact ordinals
   source_graph_gaps = true # every unlowered graph key must have a source-backed refusal
   parse_refusal = true   # compare parser diagnostics only, with no body replay
@@ -74,7 +75,7 @@ def main():
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
         unknown = set(spec) - {
             'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals',
-            'independent', 'parse_refusal', 'std_skips', 'source_graph_gaps',
+            'independent', 'parse_refusal', 'std_skips', 'source_graph_gaps', 'constraint_sites',
         }
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
@@ -115,6 +116,11 @@ def main():
                 targets[body] = marker
         (config / 'body_targets.txt').write_text(
             ''.join(f'{marker}{body}\n' for body, marker in targets.items()), encoding='utf-8')
+        if 'constraint_sites' in spec:
+            count = spec['constraint_sites']
+            if type(count) is not int or count <= 0 or not spec.get('independent', False):
+                sys.exit(f'{declared}: constraint_sites requires a positive count and independent replay')
+            (config / 'constraint_sites').write_text(str(count), encoding='utf-8')
         if spec.get('independent', False):
             (config / 'independent').touch()
         if spec.get('source_graph_gaps', False):

@@ -37,6 +37,8 @@ pub struct Callee {
     pub view: ?u32 = null,
     pub place: checked::ResultPlace = checked::ResultPlace.None,
     pub twin: bool = false,
+    pub kind: SignatureKind = SignatureKind.Declared,
+    pub required_header: ?String = null,
     pub access: MemberAccess = MemberAccess{ .. },
 }
 
@@ -44,9 +46,10 @@ pub struct Callee {
 enum CallRef {
     /// The file's function the call names.
     Named,
-    /// `input.attached[k]`, called on a value, which it takes first.
+    /// `input.attached[k]`, with an implicit first argument on a value.
     Attached {
         k: u32,
+        receiver: bool,
     },
     /// The function value `value`, of the function type `func` (its row).
     Through {
@@ -317,7 +320,7 @@ fn (input: BodyInput).call_name(
 /// on one is called on.
 fn (target: CallRef).skipped() usize {
     match target {
-        CallRef.Attached => return 1
+        CallRef.Attached => return usize(target.receiver)
         _ => return 0
     }
 }
@@ -343,13 +346,17 @@ fn (input: BodyInput).type_call_name(name: String) bool {
     if !ast::is_type_shaped(name) {
         return false
     }
+    return input.local_type_named(name) != null
+}
+
+fn (input: BodyInput).local_type_named(name: String) ?u32 {
     for i in input.types.frozen_len()..<input.types.published_len() {
         let row: TypeRow = input.types.row(i)
         if row.name == name && row.is_decl(i) {
-            return true
+            return i
         }
     }
-    return false
+    return null
 }
 
 /// Whether the call written `node` runs a function: one by its name, not a
@@ -599,7 +606,14 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
     }
-    if result != null && input.types.is_open(result) {
+    var self_result: bool = false
+    if callee != null && callee.kind == SignatureKind.Constraint && !callee.on_value {
+        let owner: ?u32 = callee.owner
+        if owner != null {
+            self_result = result == checked::Type.of_named(owner)
+        }
+    }
+    if result != null && input.types.is_open(result) && !self_result {
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
@@ -609,7 +623,14 @@ fn (w: mut BodyWorkspace)->call_target(
             && result.is_union()
             && (error_only(result) || scalar(result.union_value()))
         )
-        if !task_result_type {
+        let record_result: bool = (
+            callee != null
+            && target.skipped() == 0
+            && callee.owner != null
+            && (self_result || input.record_row(result) != null)
+            && (!line || input.plain_type(result))
+        )
+        if !task_result_type && !record_result {
             w.refused = "a call of a function that returns a type other than an integer, a `bool` or a raw pointer, or a task with another result type"
             return BodyError.OutsideSlice
         }
@@ -857,15 +878,20 @@ fn (input: BodyInput).call_count(
     let head: String
     match e.kind {
         ast::ExprKind.MethodCall => {
-            let takes: String
-            if n == 0 {
-                takes = "no values"
+            var join: String = "."
+            if skip == 0 {
+                message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
             } else {
-                takes = "${n} ${values}"
+                let takes: String
+                if n == 0 {
+                    takes = "no values"
+                } else {
+                    takes = "${n} ${values}"
+                }
+                let receiver: Formal = input.formal(src, arena, node, target, 0)
+                join = method_join(receiver.writable)
+                message = "`${name}` takes ${takes} besides the `${input.types.type_name(receiver.type)}` it is called on, but is given ${args.len()}"
             }
-            let on: checked::Type = input.formal(src, arena, node, target, 0).type
-            message = "`${name}` takes ${takes} besides the `${input.types.type_name(on)}` it is called on, but is given ${args.len()}"
-            let join: String = method_join(input.formal(src, arena, node, target, 0).writable)
             head = "${source_of(src, arena, e.kind.object)}${join}${e.kind.name.text(src)}"
         }
         ast::ExprKind.Call => {

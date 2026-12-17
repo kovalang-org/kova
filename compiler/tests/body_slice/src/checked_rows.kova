@@ -151,8 +151,6 @@ fn checked_receipt(
                     module.bodies,
                     sig,
                     instance_keys,
-                    null,
-                    null,
                 )
                 if !try calls::compare_instance_calls(calls, reader, image, dir, base_key, io) {
                     differ += 1
@@ -372,13 +370,13 @@ fn checked_receipt(
         let result: [4]u32 = try calls::witness_receipt(
             witnesses,
             module.bodies,
-            signatures,
             fns,
             src,
             instance_keys,
             recorded.module,
             f,
             mut claimed,
+            mut expect,
             dir,
             io,
         )
@@ -401,16 +399,22 @@ fn checked_receipt(
             }
             recorded = own read
         }
-        let constraint: ?String = constraint_row(recorded.module, i, src, input.types, signatures)
-        if constraint != null {
+        let row: checked::Function = recorded.module.function_rows()[i]
+        let placeholder: ?String = placeholder_reason(
+            recorded.module,
+            i,
+            src,
+            input.types,
+            signatures,
+        )
+        if placeholder != null {
             skipped += 1
             try stdout::print(
-                "${dir}: ${constraint} checked row skipped: constraint dispatch not encoded\n",
+                "${dir}: declaration slot ${i} checked row skipped: ${placeholder}\n",
                 io,
             )
             continue
         }
-        let row: checked::Function = recorded.module.function_rows()[i]
         let key: ?checked::BodyKey = row.key
         if key != null && std_instance(recorded.module.bodies, key) {
             let text: String = String.over(recorded.module.text(key.text))
@@ -449,34 +453,45 @@ fn checked_receipt(
     return differ + recorded_unmatched + mine_unmatched
 }
 
-/// An unkeyed placeholder declaration in the image, not an executable
-/// body. Its owning type parameter and slot name come from the signatures.
-fn constraint_row(
+/// Declaration collection names non-executable placeholders by slot.
+/// Template checking can reach one, but it has no identity or body key.
+fn placeholder_reason(
     m: checked::Module,
     i: usize,
     src: diag::Source,
     types: checker::TypeStore,
     sigs: []seam::SignatureRow,
 ) ?String {
-    let f: checked::Function = m.function_rows()[i]
-    let owner: ?checked::Text = f.owner
-    if f.key != null || f.identity != null || owner == null || m.text(f.file) != src.name.bytes() {
+    if i >= sigs.len() {
         return null
     }
-    for sig in sigs {
-        let p: ?u32 = sig.owner
-        if (
-            p != null
-            && checker::SignatureKind.of_tag(sig.kind) == checker::SignatureKind.Constraint
-            && m.text(f.name) == sig.short.bytes()
-        ) {
-            let name: String = types.row(p).name
-            if m.text(owner) == name.bytes() {
-                return "${name}.${sig.short}"
-            }
-        }
+    let sig: seam::SignatureRow = sigs[i]
+    let owner: ?u32 = sig.owner
+    let kind: ?checker::SignatureKind = checker::SignatureKind.of_tag(sig.kind)
+    if (
+        owner == null
+        || (kind != checker::SignatureKind.Constraint && kind != checker::SignatureKind.Required)
+    ) {
+        return null
     }
-    return null
+    let name: String = types.row(owner).name
+    let f: checked::Function = m.function_rows()[i]
+    let row_owner: ?checked::Text = f.owner
+    if (
+        f.key != null
+        || f.identity != null
+        || f.dispatch
+        || row_owner == null
+        || m.text(f.file) != src.name.bytes()
+        || m.text(f.name) != sig.short.bytes()
+        || m.text(row_owner) != name.bytes()
+    ) {
+        return null
+    }
+    if kind == checker::SignatureKind.Required {
+        return "`${name}.${sig.short}` is an associated requirement with no executable body"
+    }
+    return "`${name}.${sig.short}` is a symbolic constraint signature with no executable body"
 }
 
 fn where(object: ?u32) String {

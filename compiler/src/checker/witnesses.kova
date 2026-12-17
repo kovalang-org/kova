@@ -14,6 +14,7 @@ pub struct WitnessCall {
     pub slot: u32,
     pub argument: ?checked::Type,
     pub loc: ?checked::LocId,
+    pub operands: u32,
 }
 
 /// Only the edges that affect the local witness walk.
@@ -53,6 +54,15 @@ pub struct WitnessInstance {
     pub reached: bool,
     pub selections: checked::Range = checked::Range{ .. },
     pub body: ?checked::BodyId = null,
+    calls: checked::Range = checked::Range{ .. },
+}
+
+/// The target used by reach replay, or null for a call it cannot resolve.
+pub struct ResolvedWitnessCall {
+    pub slot: ?u32,
+    pub loc: ?checked::LocId,
+    pub operands: u32,
+    pub constraint: bool,
 }
 
 struct VisitRow {
@@ -74,6 +84,7 @@ pub struct WitnessReplay {
     by_argument: Map<[2]u64, usize> = Map<[2]u64, usize>.new(),
     pending: List<usize> = List<usize>.new(),
     selections: List<WitnessSelection> = List<WitnessSelection>.new(),
+    resolved_calls: List<ResolvedWitnessCall> = List<ResolvedWitnessCall>.new(),
     held: Set<u32> = Set<u32>.new(),
     pending_types: List<u32> = List<u32>.new(),
     frames: work::Work<WitnessFrame>,
@@ -403,29 +414,29 @@ fn (w: mut WitnessReplay)->admit_call(
     slot: u32,
     argument: ?checked::Type,
     live: bool,
-) {
+) ?u32 {
     if argument == null {
         if live {
             w->reach_call(slot)
         }
-        return
+        return slot
     }
-    if argument == checked::ERR || slot < w.prefix || usize(slot - w.prefix) >= sigs.len() {
-        return
-    }
-    let signature: usize = usize(slot - w.prefix)
-    if sigs[signature].single_type_param == null {
-        return
+    let signature: ?usize = w.local_slot(slot)
+    if argument == checked::ERR || signature == null || sigs[signature].single_type_param == null {
+        return null
     }
     let key: [2]u64 = [u64(signature), argument.word()]
-    if w.by_argument.get(key) == null {
-        let i: usize = w.instances.len()
-        w.by_argument->put(key, i)
-        w.instances->push(
-            WitnessInstance{ signature: signature, argument: argument, reached: live, .. },
-        )
-        w.pending->push(i)
+    let found: ?usize = w.by_argument.get(key)
+    if found != null {
+        return w.instance_slot(found)
     }
+    let i: usize = w.instances.len()
+    w.by_argument->put(key, i)
+    w.instances->push(
+        WitnessInstance{ signature: signature, argument: argument, reached: live, .. },
+    )
+    w.pending->push(i)
+    return w.instance_slot(i)
 }
 
 // Each declared visit drains the instances it admitted, last admitted
@@ -451,16 +462,22 @@ fn (w: mut WitnessReplay)->visit_instances(
             w->hold_type(types->subst(ret, [param], [f.argument]))
         }
         let start: u32 = u32(w.selections.len())
+        let calls: u32 = u32(w.resolved_calls.len())
         let run: checked::Range = w.rows[f.signature].demands
         for k in run.start..<(run.start + run.len) {
             let d: WitnessDemand = w.demands[usize(k)]
             match d {
                 WitnessDemand.Call => {
-                    var arg: ?checked::Type = d.call.argument
-                    if arg != null {
-                        arg = types->subst(arg, [param], [f.argument])
+                    let target: ResolvedWitnessCall = w->resolve_instance_call(
+                        mut types,
+                        sigs,
+                        f,
+                        param,
+                        d.call,
+                    )
+                    if f.reached && target.loc != null {
+                        w.resolved_calls->push(target)
                     }
-                    w->admit_call(sigs, d.call.slot, arg, f.reached)
                 }
                 WitnessDemand.Borrow => {
                     let impl: checked::Type = types->subst(d.impl, [param], [f.argument])
@@ -473,6 +490,10 @@ fn (w: mut WitnessReplay)->visit_instances(
                     }
                 }
             }
+        }
+        w.instances[next].calls = checked::Range{
+            start: calls,
+            len: u32(w.resolved_calls.len()) - calls,
         }
         w.instances[next].selections = checked::Range{
             start: start,
@@ -496,9 +517,101 @@ fn (w: mut WitnessReplay)->visit_instances(
     }
 }
 
+/// Resolve a symbolic constraint slot to a local nongeneric implementation.
+/// Builtins and instantiations of generic owners remain outside this slice.
+fn (w: WitnessReplay).constraint_target(
+    types: TypeStore,
+    sigs: []PublishedSignature,
+    param: checked::Type,
+    arg: checked::Type,
+    from: PublishedSignature,
+) ?u32 {
+    let owner: ?u32 = arg.named_index()
+    if owner == null || arg != checked::Type.of_named(owner) || param.named_index() != from.owner {
+        return null
+    }
+    let impl: TypeRow = types.row(owner)
+    if impl.param || impl.open || !impl.is_decl(owner) {
+        return null
+    }
+    let found: ?u32 = method(sigs, impl.decl(owner), from.short)
+    if found == null {
+        return null
+    }
+    var slot: u32 = w.prefix + found
+    let declared: PublishedSignature = sigs[usize(found)]
+    if declared.on_value != from.on_value || declared.params.len() != from.params.len() {
+        return null
+    }
+    if (
+        from.on_value
+        && from.params.len() != 0
+        && declared.params[0].writable != from.params[0].writable
+    ) {
+        let pair: ?u32 = declared.pair
+        if pair == null || w.local_slot(pair) == null {
+            return null
+        }
+        slot = pair
+    }
+    let target: PublishedSignature = sigs[usize(slot - w.prefix)]
+    var result: ?checked::Type = from.ret
+    if !from.on_value && result == param {
+        result = arg
+    }
+    if target.type_params != 0 || target.erred() || !target.same_shape(from, result) {
+        return null
+    }
+    return slot
+}
+
+/// Resolve the symbolic head once, then admit it on the same path as a
+/// written or inferred generic call.
+fn (w: mut WitnessReplay)->resolve_instance_call(
+    types: mut TypeStore,
+    sigs: []PublishedSignature,
+    f: WitnessInstance,
+    param: checked::Type,
+    call: WitnessCall,
+) ResolvedWitnessCall {
+    let local: ?usize = w.local_slot(call.slot)
+    if local != null && sigs[local].kind == SignatureKind.Constraint {
+        var slot: ?u32 = w.constraint_target(types, sigs, param, f.argument, sigs[local])
+        if slot != null {
+            slot = w->admit_call(sigs, slot, null, f.reached)
+        }
+        return ResolvedWitnessCall{
+            slot: slot,
+            loc: call.loc,
+            operands: call.operands,
+            constraint: true,
+        }
+    }
+    var arg: ?checked::Type = call.argument
+    if arg != null {
+        arg = types->subst(arg, [param], [f.argument])
+    }
+    let slot: ?u32 = w->admit_call(sigs, call.slot, arg, f.reached)
+    return ResolvedWitnessCall{
+        slot: slot,
+        loc: call.loc,
+        operands: call.operands,
+        constraint: false,
+    }
+}
+
 /// Allocation is in discovery order; body publication follows the drain.
 pub fn (w: WitnessReplay).instance_slot(at: usize) u32 {
     return w.prefix + u32(w.rows.len() + at)
+}
+
+/// The instance at a concrete slot, not a declaration or a prefix slot.
+pub fn (w: WitnessReplay).instance_at_slot(slot: u32) ?usize {
+    let first: u32 = w.instance_slot(0)
+    if slot < first || usize(slot - first) >= w.instances.len() {
+        return null
+    }
+    return usize(slot - first)
 }
 
 pub fn (w: WitnessReplay).published_instances() []usize in w {
@@ -507,6 +620,10 @@ pub fn (w: WitnessReplay).published_instances() []usize in w {
 
 pub fn (w: WitnessReplay).instance_rows() []WitnessInstance in w {
     return w.instances[0..]
+}
+
+pub fn (w: WitnessReplay).resolved_call_rows(f: WitnessInstance) []ResolvedWitnessCall in w {
+    return w.resolved_calls[usize(f.calls.start)..<usize(f.calls.start + f.calls.len)]
 }
 
 pub fn (w: WitnessReplay).selection_rows(r: checked::Range) []WitnessSelection in w {
@@ -753,6 +870,7 @@ fn (w: mut WitnessReplay)->target_edge(
     slot: u32,
     args: checked::Run<checked::Type>,
     loc: ?checked::LocId,
+    operands: u32,
 ) {
     let argument: ?checked::Type
     if args.count == 1 {
@@ -761,13 +879,15 @@ fn (w: mut WitnessReplay)->target_edge(
         argument = null
     }
     w.demands->push(
-        WitnessDemand.Call{ call: WitnessCall{ slot: slot, argument: argument, loc: loc } },
+        WitnessDemand.Call{
+            call: WitnessCall{ slot: slot, argument: argument, loc: loc, operands: operands },
+        },
     )
 }
 
 fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call) {
     if call.through == null {
-        w->target_edge(b, call.func, call.type_args, call.loc)
+        w->target_edge(b, call.func, call.type_args, call.loc, call.args.count)
     }
     w->expr_edge(call.through)
     w->items_edges(b.item_run(call.args))
@@ -796,7 +916,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
             let a: checked::Assign = s.assign
             let func: ?u32 = a.func
             if func != null {
-                w->target_edge(b, func, a.type_args, null)
+                w->target_edge(b, func, a.type_args, null, 0)
             }
             let rhs_first: bool = a.op == null || a.bind != null
             if !rhs_first {
@@ -896,7 +1016,7 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
             w->expr_edge(k.operand)
         }
         checked::ExprKind.Call => w->call_edges(b, k.call)
-        checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null)
+        checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null, 0)
         checked::ExprKind.Binary => w->items_edges([k.lhs, k.rhs])
         checked::ExprKind.Select => w->items_edges([k.mask, k.a, k.b])
         checked::ExprKind.PlaceBound => w->items_edges([k.call, k.then])

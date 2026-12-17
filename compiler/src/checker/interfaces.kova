@@ -189,7 +189,7 @@ fn (g: PublishedSignature).erred() bool {
 
 /// Declared with the shape `want` gives: on a value or not, each parameter's
 /// mode and type (the value's own aside), the result and its view.
-fn (g: PublishedSignature).same_shape(want: PublishedSignature) bool {
+fn (g: PublishedSignature).same_shape(want: PublishedSignature, result: ?checked::Type) bool {
     if g.on_value != want.on_value || g.misdeclared || g.params.len() != want.params.len() {
         return false
     }
@@ -205,15 +205,7 @@ fn (g: PublishedSignature).same_shape(want: PublishedSignature) bool {
             return false
         }
     }
-    let r: ?checked::Type = g.ret
-    let s: ?checked::Type = want.ret
-    if (r == null) != (s == null) {
-        return false
-    }
-    if r != null && s != null && r != s {
-        return false
-    }
-    return g.view == want.view
+    return g.ret == result && g.view == want.view
 }
 
 /// What conformance found, by signature position.
@@ -243,6 +235,17 @@ fn slots_of(sigs: []PublishedSignature, k: u32) List<u32> {
     return out
 }
 
+/// Conformance checks table slots first, then associated requirements.
+fn requirements(sigs: []PublishedSignature, k: u32) List<u32> {
+    var out: List<u32> = slots_of(sigs, k)
+    for i, g in sigs {
+        if g.owner == k && g.kind == SignatureKind.Required {
+            out->push(u32(i))
+        }
+    }
+    return out
+}
+
 /// The function of type `s` named `short`, declared on it or on its value.
 fn method(sigs: []PublishedSignature, s: u32, short: String) ?u32 {
     for i, g in sigs {
@@ -254,7 +257,7 @@ fn method(sigs: []PublishedSignature, s: u32, short: String) ?u32 {
 }
 
 /// The function the file declares at `name_start`.
-fn declared_fn(file: ast::File, name_start: u32) ?ast::Fn in file {
+pub fn declared_fn(file: ast::File, name_start: u32) ?ast::Fn in file {
     for d in file.decls {
         match d {
             ast::Decl.Func => {
@@ -350,23 +353,19 @@ fn (types: TypeStore).outside_conformance(
             if f.marks.len() != 0 || f.iterator_ || f.place != null || f.operator != null {
                 return "it implements an interface with a function that has a mark, a place or an operator, or is an iterator"
             }
-            if f.on_self(src) {
-                return "it implements an interface that requires a function of the type itself"
-            }
-            // `Self` beyond the value is bound where it is implemented.
+            // Bare `Self` on an associated result binds to this record.
             let ret: ?ast::Name = f.ret
-            if ret != null && ret.text(src).contains("Self") {
-                return "it implements an interface with a function whose result names `Self`"
+            if (
+                ret != null
+                && ret.text(src).contains("Self")
+                && !(f.on_self(src) && ret.text(src) == "Self")
+            ) {
+                return "it implements an interface with a result that embeds `Self`"
             }
-            for i in 1..<f.params.len() {
+            for i in usize(f.on_value)..<f.params.len() {
                 if f.params[i].type_name.text(src).contains("Self") {
                     return "it implements an interface with a function whose parameter names `Self`"
                 }
-            }
-        }
-        for g in sigs {
-            if g.owner == k && g.kind != SignatureKind.Dispatch {
-                return "it implements an interface with a function on the type itself"
             }
         }
     }
@@ -375,8 +374,9 @@ fn (types: TypeStore).outside_conformance(
 
 /// A header as a fix writes it, from its parts' texts.
 struct HeaderText {
-    value: String,
-    arrow: bool,
+    value: ?String = null,
+    owner: String,
+    arrow: bool = false,
     name: String,
     params: List<String> = List<String>.new(),
     ret: ?String = null,
@@ -384,13 +384,16 @@ struct HeaderText {
 }
 
 fn (h: HeaderText).render() String {
-    var out = "fn (${h.value})"
-    if h.arrow {
-        out->append("->")
+    let value: ?String = h.value
+    let start: String
+    if value == null {
+        start = "fn ${h.owner}."
+    } else if h.arrow {
+        start = "fn (${value})->"
     } else {
-        out->append(".")
+        start = "fn (${value})."
     }
-    out->append("${h.name}(")
+    var out: String = "${start}${h.name}("
     for k, p in h.params {
         if k > 0 {
             out->append(", ")
@@ -462,7 +465,7 @@ pub fn (types: TypeStore).conformance(
         for j, k in r.implemented {
             let at: Path = r.implements_at[j]
             let iface: String = types.row(k).name
-            for x in slots_of(sigs, k) {
+            for x in requirements(sigs, k) {
                 let want: PublishedSignature = sigs[usize(x)]
                 // Every type has a `format`, its own or the compiler's.
                 if !want.in_file {
@@ -474,15 +477,21 @@ pub fn (types: TypeStore).conformance(
                 }
                 // The function as `t` would declare it, its types as its
                 // file writes them.
-                let value_param: ast::Param = slot.params[0]
-                var shown_value: String = value_name(t_name)
-                var expected = HeaderText{
-                    value: "",
-                    arrow: value_param.is_mut(),
-                    name: want.short.clone(),
-                    ..
+                let found: ?u32 = method(sigs, s, want.short)
+                var expected = HeaderText{ owner: t_name.clone(), name: want.short.clone(), .. }
+                if want.on_value {
+                    let value_param: ast::Param = slot.params[0]
+                    var shown_value: String = value_name(t_name)
+                    if found != null && sigs[usize(found)].on_value {
+                        shown_value = sigs[usize(found)].params[0].name.clone()
+                    }
+                    expected.value = param_text(value_param, shown_value, t_name)
+                    expected.arrow = value_param.is_mut()
+                    if want.view == 0 {
+                        expected.view = own shown_value
+                    }
                 }
-                for i in 1..<slot.params.len() {
+                for i in usize(want.on_value)..<slot.params.len() {
                     let p: ast::Param = slot.params[i]
                     let q: ParamType = want.params[i]
                     var shown: String = p.type_name.text(src).clone()
@@ -492,22 +501,20 @@ pub fn (types: TypeStore).conformance(
                     expected.params->push(param_text(p, p.name.text(src).clone(), shown))
                 }
                 let ret_written: ?ast::Name = slot.ret
+                var result: ?checked::Type = want.ret
                 if ret_written != null {
-                    var shown: String = ret_written.text(src).clone()
-                    let ret: ?checked::Type = want.ret
-                    if ret != null && ret != checked::ERR {
-                        shown = types.type_name(ret)
+                    if !want.on_value && ret_written.text(src) == "Self" {
+                        result = checked::Type.of_named(s)
                     }
-                    expected.ret = own shown
+                    if result != null && result != checked::ERR {
+                        expected.ret = types.type_name(result)
+                    } else {
+                        expected.ret = ret_written.text(src).clone()
+                    }
                 }
-                let found: ?u32 = method(sigs, s, want.short)
                 if found == null {
                     // A function whose signature had an error has that error.
                     if !want.erred() {
-                        expected.value = param_text(value_param, shown_value, t_name)
-                        if want.view == 0 {
-                            expected.view = shown_value.clone()
-                        }
                         diags->add(
                             src,
                             at.start,
@@ -520,16 +527,9 @@ pub fn (types: TypeStore).conformance(
                 }
                 out.fixed_by[usize(found)] = iface.clone()
                 let g: PublishedSignature = sigs[usize(found)]
-                if g.on_value {
-                    shown_value = g.params[0].name.clone()
-                }
-                expected.value = param_text(value_param, shown_value, t_name)
-                if want.view == 0 {
-                    expected.view = shown_value.clone()
-                }
                 // A call through the interface writes no type arguments, so
                 // the function has none of its own.
-                if g.same_shape(want) && u64(g.type_params) == g.owner_type_params {
+                if g.same_shape(want, result) && u64(g.type_params) == g.owner_type_params {
                     continue
                 }
                 if g.erred() || want.erred() {
@@ -563,12 +563,6 @@ fn (input: BodyInput).interface_of(t: checked::Type) ?u32 {
     if r.iface == null || !r.is_decl(i) || r.generic != null {
         return null
     }
-    // One that requires a function of the type itself is a later step's.
-    for callee in input.attached {
-        if callee.owner == i && !callee.on_value {
-            return null
-        }
-    }
     return i
 }
 
@@ -600,10 +594,9 @@ fn (input: BodyInput).interface_bound(t: checked::Type) ?u32 {
     return input.interface_of(checked::Type.of_named(k))
 }
 
-/// The functions of interface `k`, for a fix: `the functions of `Shape` are
-/// `area` and `format``.
-fn (input: BodyInput).interface_list(k: u32) String {
-    let iface: String = input.types.row(k).name
+/// The functions of an interface or type parameter, in signature order.
+fn (input: BodyInput).attached_functions_list(k: u32) String {
+    let name: String = input.types.row(k).name
     var names = List<String>.new()
     for callee in input.attached {
         if callee.owner == k {
@@ -611,9 +604,9 @@ fn (input: BodyInput).interface_list(k: u32) String {
         }
     }
     if names.len() == 0 {
-        return "`${iface}` has no functions"
+        return "`${name}` has no functions"
     }
-    return "the functions of `${iface}` are ${names_list(names)}"
+    return "the functions of `${name}` are ${names_list(names)}"
 }
 
 /// How many functions interface `k` declares itself, its `format` aside.

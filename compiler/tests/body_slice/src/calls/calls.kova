@@ -101,15 +101,12 @@ pub fn witness_keys(
     return keys
 }
 
-/// The port's ordered source sites and concrete target keys, before any
-/// instance body is published. A template call can forward its own bare T.
+/// Calls from a non-template body to admitted generic instances.
 pub fn instance_call_rows(
     walk: checker::WitnessReplay,
     bodies: checked::Bodies,
     signature: usize,
     keys: []String,
-    parameter: ?checked::Type,
-    substituted: ?checked::Type,
 ) List<String> {
     var rows = List<String>.new()
     for call in walk.call_sites(signature) {
@@ -118,11 +115,7 @@ pub fn instance_call_rows(
         if arg == null || loc == null {
             continue
         }
-        var concrete: checked::Type = arg
-        if parameter == arg && substituted != null {
-            concrete = substituted
-        }
-        let index: ?usize = walk.instance_index(call.slot, concrete)
+        let index: ?usize = walk.instance_index(call.slot, arg)
         let at: checked::Loc = bodies.loc(loc)
         if index == null {
             rows->push("${at.line}:${at.col}\t(no admitted instance)")
@@ -157,21 +150,14 @@ pub fn compare_instance_calls(
             continue
         }
         let target: checked::Function = functions[usize(call.slot - meta.prefix_functions)]
-        let key: ?checked::BodyKey = target.key
         let loc: ?checked::LocId = call.loc
         if loc == null || target.in_std {
             continue
         }
         let at: checked::Loc = image.bodies.loc(loc)
-        // Diagnostic-only instances have no executable key. They still have
-        // an identity and still appear in an unreachable body's call row.
-        if key != null && key.arguments != null {
-            want->push("${at.line}:${at.col}\t${String.over(image.text(key.text))}")
-        } else if key == null && target.identity != null {
-            let identity: String = String.over(image.text(target.identity))
-            if identity.starts_with("I") {
-                want->push("${at.line}:${at.col}\t${identity}")
-            }
+        let key: ?String = instance_target_key(image, target)
+        if key != null {
+            want->push("${at.line}:${at.col}\t${key}")
         }
     }
     let common: usize = math::min(mine.len(), want.len())
@@ -195,19 +181,136 @@ pub fn compare_instance_calls(
     return equal == mine.len() && equal == want.len()
 }
 
+/// Diagnostic-only instances have no executable key but still have an
+/// identity and can be called from an unreachable body.
+fn instance_target_key(image: checked::Module, target: checked::Function) ?String {
+    let key: ?checked::BodyKey = target.key
+    if key != null && key.arguments != null {
+        return String.over(image.text(key.text)).clone()
+    }
+    if key == null && target.identity != null {
+        let identity: String = String.over(image.text(target.identity))
+        if identity.starts_with("I") {
+            return identity.clone()
+        }
+    }
+    return null
+}
+
+/// In a concrete instance compare actual replay targets. When constraints
+/// are involved, compare every local call, including generic neighbours in
+/// the same sequence; a missing or unresolved target cannot match a slot.
+fn compare_resolved_calls(
+    walk: checker::WitnessReplay,
+    bodies: checked::Bodies,
+    keys: []String,
+    instance: checker::WitnessInstance,
+    reader: checker::WitnessReplay,
+    image: checked::Module,
+    key: String,
+    expect: mut common::ReceiptExpect,
+    dir: String,
+    io: std::Io,
+) bool!std::IoError {
+    let calls: []checker::ResolvedWitnessCall = walk.resolved_call_rows(instance)
+    var constraints: usize = 0
+    for call in calls {
+        if call.constraint {
+            constraints += 1
+        }
+    }
+    let compare_all: bool = constraints != 0 || expect.constraint_sites != null
+    let meta: ?checked::Image = image.image
+    if meta == null {
+        panic("a checked image without its prefix count")
+    }
+    var mine = List<String>.new()
+    for call in calls {
+        let loc: ?checked::LocId = call.loc
+        let slot: ?u32 = call.slot
+        if loc == null || (slot != null && slot < meta.prefix_functions) {
+            continue
+        }
+        let at: checked::Loc = bodies.loc(loc)
+        let index: ?usize
+        if slot == null {
+            index = null
+        } else {
+            index = walk.instance_at_slot(slot)
+        }
+        if index != null {
+            mine->push("${at.line}:${at.col}\t${keys[index]}\t${call.operands}")
+        } else if slot == null || compare_all {
+            mine->push("${at.line}:${at.col}\t${slot}\t${call.operands}")
+        }
+    }
+    let functions: []checked::Function = image.function_rows()
+    var want = List<String>.new()
+    for call in reader.call_sites(0) {
+        let loc: ?checked::LocId = call.loc
+        if loc == null || call.slot < meta.prefix_functions {
+            continue
+        }
+        let target: checked::Function = functions[usize(call.slot - meta.prefix_functions)]
+        if target.in_std {
+            continue
+        }
+        let at: checked::Loc = image.bodies.loc(loc)
+        let instance_key: ?String = instance_target_key(image, target)
+        if instance_key != null {
+            want->push("${at.line}:${at.col}\t${instance_key}\t${call.operands}")
+        } else if compare_all && !target.generic {
+            want->push("${at.line}:${at.col}\t${call.slot}\t${call.operands}")
+        }
+    }
+    if !same_call_rows(mine, want) {
+        try stdout::print(
+            "${dir}: ${key}: replay call rows DIFFER: [${common::join(mine)}] produced, [${common::join(want)}] recorded\n",
+            io,
+        )
+        return false
+    }
+    expect.matched_constraints += constraints
+    if want.len() != 0 {
+        try stdout::print(
+            "${dir}: ${key}: ${want.len()} replay call sites equal (${constraints} constraint selections)\n",
+            io,
+        )
+    }
+    if constraints != 0 && expect.constraint_sites != null {
+        if same_call_rows(mine, want[1..]) {
+            panic("constraint call receipt accepted a deleted recorded site")
+        }
+        try stdout::print("${dir}: ${key}: deleted recorded call site refused\n", io)
+    }
+    return true
+}
+
+fn same_call_rows(mine: []String, want: []String) bool {
+    if mine.len() != want.len() {
+        return false
+    }
+    for i, row in mine {
+        if row != want[i] {
+            return false
+        }
+    }
+    return true
+}
+
 /// Compare sealed scalar leaves in full; otherwise project call targets and
 /// (interface, substituted operand type, selected table) rows. Returns skipped
 /// full rows, differences, unmatched concrete keys and fully matched leaves.
 pub fn witness_receipt(
     mine: checker::WitnessReplay,
     bodies: checked::Bodies,
-    signatures: []seam::SignatureRow,
     fns: []common::Checked,
     src: diag::Source,
     keys: []String,
     image: checked::Module,
     fixture: seam::Fixture,
     claimed: mut List<bool>,
+    expect: mut common::ReceiptExpect,
     dir: String,
     io: std::Io,
 ) [4]u32!std::IoError {
@@ -269,15 +372,18 @@ pub fn witness_receipt(
             continue
         }
         reader->add_body(0, image.bodies, function.body, true)
-        let calls: List<String> = instance_call_rows(
+        let calls_equal: bool = try compare_resolved_calls(
             mine,
             bodies,
-            instance.signature,
             keys,
-            signatures[instance.signature].single_type_param,
-            instance.argument,
+            instance,
+            reader,
+            image,
+            key,
+            mut expect,
+            dir,
+            io,
         )
-        let calls_equal: bool = try compare_instance_calls(calls, reader, image, dir, key, io)
         let sites: List<checked::ExprId> = reader.borrow_sites(0)
         let selections: []checker::WitnessSelection = mine.selection_rows(instance.selections)
         expected += sites.len()
