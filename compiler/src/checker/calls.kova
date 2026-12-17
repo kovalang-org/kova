@@ -96,7 +96,7 @@ struct PendingCall {
     borrow_mark: usize,
     take_mark: usize = 0,
     arg_errors: usize = 0,
-    /// No argument has failed or mismatched so far.
+    /// The target and the arguments checked so far have not rejected the call.
     ok: bool,
     /// On a line of its own: the finished call is a statement with no value.
     line: bool,
@@ -788,7 +788,10 @@ fn (w: mut BodyWorkspace)->call_target(
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
-    if result != null && !applied && !place_call && missing == null {
+    let missing_import: bool = (
+        callee != null && w.static_call_import(src, arena, input, node, target, callee, mut diags)
+    )
+    if result != null && !applied && !place_call && missing == null && !missing_import {
         try w->check_call_result(src, arena, input, node, target, callee, result, self_result, line)
     }
     for arg in args {
@@ -861,7 +864,7 @@ fn (w: mut BodyWorkspace)->call_target(
         writable_args: writable_args,
         borrow_mark: w.call_borrows.len(),
         take_mark: w.moves.takes,
-        ok: true,
+        ok: !missing_import,
         line: line,
         missing: missing,
         scalar_generic: scalar_generic,
@@ -880,7 +883,7 @@ fn (w: mut BodyWorkspace)->call_target(
             id,
             mut diags,
         )
-        pending.ok = diags.items.len() == before
+        pending.ok = pending.ok && diags.items.len() == before
         if place != null {
             w.args->cut(usize(base))
             w.args->push(place)
@@ -994,6 +997,10 @@ fn (w: mut BodyWorkspace)->call_target(
             w.args->cut(usize(base))
             return CallStart.Failed
         }
+        if line && !task && try w->drop_call_error(src, arena, input, node, target, mut diags) {
+            w.type_bindings->cut(usize(pending.bindings.start))
+            return CallStart.Failed
+        }
         return CallStart.Done{
             call: w->made_call(
                 mut out,
@@ -1015,6 +1022,58 @@ fn (w: mut BodyWorkspace)->call_target(
     return CallStart.Args{ pending: pending }
 }
 
+/// A recovered module binding resolves the ordinary signature for operand
+/// checking. Its rejected call does not need a result destination.
+fn (w: BodyWorkspace).static_call_import(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    callee: Callee,
+    diags: mut diag::DiagnosticList,
+) bool {
+    match target {
+        CallRef.Qualified => {
+            if target.receiver || callee.owner == null || callee.on_value {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let object: ast::ExprRef = receiver_of(arena, node).strip_parens(arena)
+    let written: ?String = w.unshadowed_receiver(src, arena, input, object)
+    if written == null {
+        return false
+    }
+    let head: String = written[..<(written.index_of("<") ?? written.len())]
+    let sep: ?usize = head.last_index_of("::")
+    if sep == null {
+        return false
+    }
+    let qualifier: String = head[..<sep]
+    if qualifier.contains("::") {
+        return false
+    }
+    let m: ?u32 = input.scope.lookup(input.modules, qualifier)
+    if m == null || m == ROOT_MODULE || input.scope.imported(m) {
+        return false
+    }
+    if !can_import(src, input.modules, m, input.packages) {
+        return false
+    }
+    input.scope.habit_missing_import(
+        input.modules,
+        input.packages,
+        src,
+        arena.expr(object).start,
+        qualifier,
+        m,
+        mut diags,
+    )
+    return true
+}
+
 /// An ordinary by-value result needs no origin loan. Reuse the same
 /// copy and result shapes that the body and its fact builder understand.
 fn (input: BodyInput).ordinary_call_result(callee: ?Callee, t: checked::Type) bool {
@@ -1026,8 +1085,11 @@ fn (input: BodyInput).ordinary_call_result(callee: ?Callee, t: checked::Type) bo
         || t.is_lanes()
         || (callee == null && input.plain_call_value(t))
         || input.fixed_plain_value(callee, t)
-        || input.scalar_result(t)
-        || (error_only(t) && input.enum_row(t.union_error(), false) != null)
+        || (
+            t.is_union()
+            && (error_only(t) || scalar(t.union_value()))
+            && input.types.task_error_supported(t.union_error())
+        )
     )
 }
 
@@ -1063,6 +1125,10 @@ fn (w: mut BodyWorkspace)->check_call_result(
         }
         w.refused = "a task result without supported storage or error transport"
         return BodyError.OutsideSlice
+    }
+    if line && error_only(result) && (callee == null || callee.view == null) {
+        // The error will be diagnosed after the operands; no value is stored.
+        return
     }
     // Pointer expressions can be checked even where standalone call facts
     // for transporting the result are not emitted yet.
@@ -1188,19 +1254,31 @@ fn first_call_number(arena: ast::Arena, args: []ast::ExprRef) ?ast::Expr {
     return null
 }
 
-/// Fixed read-only transport also covers by-value plain data and an already
-/// borrowed run of String owners. It does not imply an implicit adaptation.
+/// Pass plain data or borrow a buffer with known item storage. This does
+/// not by itself authorize an implicit adaptation.
 fn (input: BodyInput).fixed_read_parameter(t: checked::Type) bool {
     return (
         t.depth() == 0
         && !t.is_union()
-        && (input.types.is_plain(t) || input.types.slice_item(t) == checked::STRING)
         && input.types.iface_in(t) == null
+        && (
+            input.types.is_plain(t)
+            || input.types.slice_item(t) == checked::STRING
+            || input.copyable_buffer(t)
+            || input.borrowed_owner_run(t)
+        )
     )
 }
 
 fn (input: BodyInput).call_read_run(t: checked::Type) bool {
-    return t.depth() == 0 && input.array_run_item(input.types.buffer_item(t) ?? checked::ERR)
+    if t.depth() != 0 {
+        return false
+    }
+    let item: ?checked::Type = input.types.buffer_item(t)
+    return (
+        item != null
+        && (input.array_run_item(item) || (item == checked::STRING && input.types.is_slice(t)))
+    )
 }
 
 /// The ordinary wrong-arity diagnostic, including after probing a possible callback.
@@ -1756,9 +1834,7 @@ fn (w: mut BodyWorkspace)->call_started(
                     mut diags,
                 )
             } else if line {
-                if !try w->drop_call_error(src, arena, input, node, start.target, mut diags) {
-                    w->append(base, checked::Stmt.Call{ call: start.call })
-                }
+                w->append(base, checked::Stmt.Call{ call: start.call })
             } else {
                 value.* = try w->call_value(
                     mut out,
@@ -2206,6 +2282,15 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
         return
     }
+    if (
+        rest.line
+        && !w.is_task(call.node)
+        && try w->drop_call_error(src, arena, input, call.node, call.target, mut diags)
+    ) {
+        w.args->cut(usize(rest.base))
+        w.type_bindings->cut(usize(rest.bindings.start))
+        return
+    }
     let made: checked::Call = w->made_call(
         mut out,
         src,
@@ -2231,9 +2316,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         return
     }
     if rest.line {
-        if !try w->drop_call_error(src, arena, input, rest.node, rest.target, mut diags) {
-            w->append(base, checked::Stmt.Call{ call: made })
-        }
+        w->append(base, checked::Stmt.Call{ call: made })
         return
     }
     value.* = try w->call_value(
