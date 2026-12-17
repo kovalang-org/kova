@@ -348,6 +348,10 @@ enum CheckFrame {
         binary: PendingBinary,
         turn: BinaryTurn,
     },
+    FormatPiece {
+        state: PendingFormat,
+        turn: FormatTurn,
+    },
     /// Read constant `k` at `node` once its value is worked out.
     ConstRead {
         node: ast::ExprRef,
@@ -400,6 +404,15 @@ enum CheckFrame {
         end: u32,
         diagnostic: usize,
     },
+    /// A wrong-arity call waiting for the possible callback.
+    Beside {
+        probe: BesideCall,
+    },
+    /// Read a parameter of function type where a call wants a callback.
+    CallbackRead {
+        node: ast::ExprRef,
+        hint: ?checked::Type,
+    },
     /// A call waiting for its next argument's value.
     Call {
         call: PendingCall,
@@ -426,6 +439,11 @@ enum CheckFrame {
     Receiver {
         node: ast::ExprRef,
         want: ?checked::Type,
+        line: bool,
+    },
+    /// `ptr::call` waiting for the pointer value.
+    FnPointerHead {
+        node: ast::ExprRef,
         line: bool,
     },
     /// A dereference or a call of a function of `std::ptr` waiting for its
@@ -510,6 +528,9 @@ pub struct BodyWorkspace {
     /// Arguments of the open calls, innermost last; a call's are published as
     /// one item run when it ends.
     args: work::Work<checked::ExprId>,
+    /// Pieces of the open interpolations and their body's format demands.
+    format_pieces: work::Work<checked::Piece>,
+    formats: List<checked::Type> = List<checked::Type>.new(),
     /// The call allowed to name an iterator, while its header is checked.
     iterator_header: ?ast::ExprRef = null,
     iterator_body: bool = false,
@@ -616,6 +637,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         match_strings: work::Work<String>.new(),
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
+        format_pieces: work::Work<checked::Piece>.new(),
         seal: SealWork.new(),
         moves: MoveState.new(),
         fold: FoldWork.new(),
@@ -643,6 +665,8 @@ fn (w: mut BodyWorkspace)->reset() {
     w.match_strings->reset(MATCH_STRING_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
+    w.format_pieces->reset(FORMAT_PIECE_BYTES, CHECK_KEEP_BYTES)
+    w.formats->clear()
     w.seal->reset()
     w.moves->reset()
     w.views->reset()
@@ -818,12 +842,14 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     } else {
         foreign_call = null
     }
+    let formats: checked::Run<checked::Type> = out->add_types(w.formats)
     let body: checked::BodyId = out->publish(
         checked::Body{
             facts: facts,
             locals: locals,
             stmts: root.stmts,
             end: root.end,
+            formats: formats,
             calls_c: w.calls_c,
             foreign_call: foreign_call,
             erred: erred,
@@ -869,6 +895,7 @@ fn (w: mut BodyWorkspace)->abandon(
     w.match_strings->cut(0)
     w.pending->cut(0)
     w.args->cut(0)
+    w.format_pieces->cut(0)
     diagnostics.items->keep_first(first_diag)
     out->rollback(mark)
 }
@@ -1005,7 +1032,7 @@ fn (w: mut BodyWorkspace)->walk(
             continue
         }
         match frame {
-            CheckFrame.Expr => {
+            CheckFrame.Expr, CheckFrame.CallbackRead => {
                 value = try w->start(mut out, source, arena, input, frame, mut diagnostics)
             }
             CheckFrame.Scope => {
@@ -1529,6 +1556,18 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, input, frame, v, mut diagnostics)
         }
+        CheckFrame.FormatPiece => {
+            value.* = try w->format_resume(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.state,
+                frame.turn,
+                v,
+                mut diagnostics,
+            )
+        }
         CheckFrame.Foreign => {
             try w->c_argument(
                 mut out,
@@ -1542,6 +1581,18 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Dropped => try w->dropped(out, v)
+        CheckFrame.FnPointerHead => {
+            value.* = try w->fn_pointer_head(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.node,
+                frame.line,
+                v,
+                mut diagnostics,
+            )
+        }
         CheckFrame.Pointer => {
             try w->pointer_value(
                 mut out,
@@ -1554,6 +1605,9 @@ fn (w: mut BodyWorkspace)->resume(
                 mut value,
                 mut diagnostics,
             )
+        }
+        CheckFrame.Beside => {
+            value.* = w->beside_read(mut out, source, arena, input, frame.probe, v, mut diagnostics)
         }
         CheckFrame.Call => {
             try w->call_argument(
@@ -1569,7 +1623,9 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Alone => {
-            w->alone_argument(mut out, source, arena, frame.alone, mut value, mut diagnostics)
+            var rest: AloneArgs = frame.alone
+            rest.next += 1
+            value.* = w->alone_next(mut out, source, arena, rest, mut diagnostics)
         }
         CheckFrame.Member => {
             value.* = try w->field_read(

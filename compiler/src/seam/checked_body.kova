@@ -106,6 +106,9 @@ enum Pending {
     Loc {
         id: checked::LocId,
     },
+    SpecName {
+        id: checked::SpecNameId,
+    },
     Packet,
     Template,
     /// An expression item run; every empty run is one object.
@@ -399,7 +402,10 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     }
     e->statements(b, body.stmts)
     e->maybe_loc(b, body.end)
-    e->word(0)  // formats
+    e->word(body.formats.count)
+    for t in b.type_run(body.formats) {
+        e->wide(t.word())
+    }
     e->word(0)  // anons
     e->flag(body.calls_c)
     let foreign_call: ?checked::ForeignCall = body.foreign_call
@@ -441,6 +447,14 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
             Pending.Loc => {
                 name = LOC
                 e->loc(b, b.loc(next.id))
+            }
+            Pending.SpecName => {
+                name = "ast.Expr"
+                let n: checked::SpecName = b.spec_name(next.id)
+                e->word(n.start)
+                e->word(n.end)
+                e->byte(7)  // name
+                e->text(b.text(n.name))
             }
             Pending.Packet => {
                 name = PACKET
@@ -837,6 +851,27 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->byte(1)
             e->text(b.text(node.kind.text))
         }
+        checked::ExprKind.Interp => {
+            e->byte(2)
+            e->maybe_body_expr(node.kind.out)
+            e->word(node.kind.pieces.count)
+            for piece in b.piece_run(node.kind.pieces) {
+                match piece {
+                    checked::Piece.Bytes => {
+                        e->byte(0)
+                        e->text(b.text(piece.text))
+                    }
+                    checked::Piece.Value => {
+                        e->byte(1)
+                        e->ref(Pending.Expr{ id: piece.expr })
+                        e->format_spec(piece.spec)
+                        e->maybe_body_expr(piece.width)
+                        e->maybe_body_expr(piece.places)
+                        e->maybe_loc(b, piece.loc)
+                    }
+                }
+            }
+        }
         checked::ExprKind.Bool => {
             e->byte(25)
             e->flag(node.kind.value)
@@ -978,6 +1013,39 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
         e->flag(true)
         e->ref(Pending.Loc{ id: origin })
     }
+}
+
+fn (e: mut Enc)->maybe_body_expr(id: ?checked::ExprId) {
+    e->flag(id != null)
+    if id != null {
+        e->ref(Pending.Expr{ id: id })
+    }
+}
+
+fn (e: mut Enc)->maybe_format_name(id: ?checked::SpecNameId) {
+    e->flag(id != null)
+    if id != null {
+        e->ref(Pending.SpecName{ id: id })
+    }
+}
+
+fn (e: mut Enc)->format_spec(s: checked::Spec) {
+    let fill: [4]u8 = u32.to_little_endian(s.fill)
+    e.out.bytes->append(fill[0..<3])
+    e->byte(checked::tag_of(ALIGNS, s.align))
+    e->flag(s.plus)
+    e->flag(s.alt)
+    e->flag(s.zero)
+    e->word(s.width)
+    e->maybe_format_name(s.width_name)
+    let places: ?u32 = s.places
+    e->flag(places != null)
+    if places != null {
+        e->word(places)
+    }
+    e->maybe_format_name(s.places_name)
+    e->byte(checked::tag_of(SPEC_FORMS, s.form))
+    e->flag(s.literal)
 }
 
 /// A call of a function by its slot, or through a function value: no type

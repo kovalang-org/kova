@@ -15,10 +15,10 @@
 //! this slice doesn't hold leaves it: the address of an item or a view, or
 //! with `mut` of a read-only place, an argument given with `own`, the
 //! string, bytes and casts a pointer gives, and a copy between a pointer and
-//! a slice. Calls of `ptr::call` and pointer habits not yet checked here
-//! also leave the slice.
+//! a slice. The head of `ptr::call` is checked in `fn_pointers`.
 
 import std
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -262,6 +262,9 @@ fn (w: mut BodyWorkspace)->pointer_call(
 ) ?checked::ExprId!BodyError {
     try w->ptr_call(src, arena, input, node)
     let name: String = ptr_name(arena, node).text(src)
+    if name == "call" {
+        return w->fn_pointer_start(mut out, src, arena, node, line, mut diags)
+    }
     let args: []ast::ExprRef = ptr_args(arena, node)
     for a in args {
         // `ptr::of(mut place)` takes the address of a place to change.
@@ -276,10 +279,6 @@ fn (w: mut BodyWorkspace)->pointer_call(
     let form: ?PtrForm = ptr_form(name)
     var p = PendingPointer{ node: node, rule: PtrRule.Count, line: line, .. }
     if form == null {
-        if name == "call" {
-            w.refused = "a call of `ptr::call`"
-            return BodyError.OutsideSlice
-        }
         if std_only_fix(name) == null {
             // Another language's name the habits read, or no function.
             return try w->pointer_habit(mut out, src, arena, input, node, line, mut diags)
@@ -1104,18 +1103,35 @@ fn (w: BodyWorkspace).returned_address(
 /// `base`, or `base` and a number, whichever no name of the function's text,
 /// local, function or constant of the file, or import of `std::ptr` has.
 fn (w: BodyWorkspace).fresh_name(src: diag::Source, input: BodyInput, base: String) String {
+    return w.fresh_name_avoiding(src, input, base, List<String>.new())
+}
+
+/// As `fresh_name`, also avoiding other names introduced by this fix.
+fn (w: BodyWorkspace).fresh_name_avoiding(
+    src: diag::Source,
+    input: BodyInput,
+    base: String,
+    taken: List<String>,
+) String {
     let text: String = src.text[usize(input.span.start)..<usize(input.span.end)]
+    let sep: String
+    if ascii::is_digit(base[base.len() - 1]) {
+        sep = "_"
+    } else {
+        sep = ""
+    }
     var k: u32 = 1
     for {
         let name: String
         if k > 1 {
-            name = "${base}${k}"
+            name = "${base}${sep}${k}"
         } else {
             name = base.clone()
         }
         let bound: ?String = input.ptr_bound
         let free: bool = (
-            !written_in(text, name)
+            !taken.contains(name)
+            && !written_in(text, name)
             && input.functions.get(name) == null
             && w.constants.find(name) == null
             && w.find_local(src, name) == null

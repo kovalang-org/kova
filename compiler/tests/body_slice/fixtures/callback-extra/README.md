@@ -1,0 +1,1 @@
+A call with too many arguments reads a possible callback before it checks the other arguments. A matching arity gets the anonymous-function fix; a mismatched arity gets the ordinary argument-count error instead. The receipt compares named and parameter callback fixes, including an unknown extra value reported first.

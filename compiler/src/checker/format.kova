@@ -1,0 +1,567 @@
+//! Interpolation checks each value, then its named width and places, before
+//! moving to the next piece. Nested strings use the same expression stack.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const FORMAT_PIECE_BYTES: usize = 80
+
+struct PendingFormat {
+    pieces: ast::Run<ast::Piece>,
+    base: usize,
+    next: usize = 0,
+    erred: bool = false,
+    /// A string read in place still has to be there when the string is written.
+    reads_string: bool = false,
+    value: ?checked::ExprId = null,
+    width: ?checked::ExprId = null,
+}
+
+enum FormatTurn {
+    Value,
+    Width,
+    Places,
+}
+
+/// Take literal pieces until the next expression. At the end, publish the
+/// run together, leaving the staged pieces of any enclosing string alone.
+fn (w: mut BodyWorkspace)->format_next(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    state: PendingFormat,
+) ?checked::ExprId!BodyError {
+    var s: PendingFormat = state
+    let pieces: []ast::Piece = arena.pieces.get(s.pieces)
+    for s.next < pieces.len() {
+        let piece: ast::Piece = pieces[s.next]
+        match piece {
+            ast::Piece.Bytes => {
+                let text: checked::Text = out->intern(src.spelling(piece.bytes))
+                w.format_pieces->push(checked::Piece.Bytes{ text: text })
+                s.next += 1
+            }
+            ast::Piece.Value => {
+                if s.reads_string {
+                    // The later-use check for reads of a place is not ported
+                    // here. Plain reads and literals have no side effects.
+                    let value: ast::ExprKind = arena.expr(piece.expr.strip_parens(arena)).kind
+                    match value {
+                        ast::ExprKind.Name, ast::ExprKind.String, ast::ExprKind.Bool => {}
+                        _ => {
+                            w.refused = "a later interpolation value after a read of a String place"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                }
+                w->format_child(s, FormatTurn.Value, piece.expr)
+                return null
+            }
+        }
+    }
+    let value: checked::ExprId
+    if s.erred {
+        value = w->err(mut out)
+    } else {
+        let run: checked::Run<checked::Piece> = out->add_pieces(w.format_pieces.items()[s.base..])
+        value = out->add_expr(
+            checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.Interp{ out: null, pieces: run },
+                ..
+            },
+        )
+        // The checked pieces are published; their occurrences and text
+        // recipes are not sealed or lowered by this slice.
+        w.unsealed = true
+    }
+    w.format_pieces->cut(s.base)
+    return value
+}
+
+fn (w: mut BodyWorkspace)->format_child(s: PendingFormat, turn: FormatTurn, e: ast::ExprRef) {
+    w.frames->push(CheckFrame.FormatPiece{ state: s, turn: turn })
+    w.frames->push(CheckFrame.Expr{ node: e, hint: null, cond: false })
+}
+
+fn (w: mut BodyWorkspace)->format_resume(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: PendingFormat,
+    turn: FormatTurn,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    var s: PendingFormat = state
+    let p: ast::Piece = arena.pieces.get(s.pieces)[s.next]
+    match p {
+        ast::Piece.Value => {
+            let t: checked::Type = out.expr(v).type
+            var ok: bool = t != checked::ERR
+            var places: ?checked::ExprId = null
+            if ok {
+                match turn {
+                    FormatTurn.Value => {
+                        let ptr: bool = input.types.pointee(t) != null
+                        if !t.is_number() && t != checked::BOOL && t != checked::STRING && !ptr {
+                            w.refused = "interpolation of a value other than a number, bool, String or raw pointer"
+                            return BodyError.OutsideSlice
+                        }
+                        ok = format_spec(
+                            src,
+                            arena,
+                            p.expr,
+                            p.spec,
+                            p.spec_start,
+                            input,
+                            t,
+                            ptr,
+                            mut diags,
+                        )
+                        s.value = v
+                        if ok && p.spec.width_name != null {
+                            w->format_child(s, FormatTurn.Width, p.spec.width_name)
+                            return null
+                        }
+                    }
+                    FormatTurn.Width => {
+                        ok = format_count(
+                            src,
+                            arena,
+                            input,
+                            p,
+                            p.spec.width_name ?? p.expr,
+                            t,
+                            true,
+                            mut diags,
+                        )
+                        s.width = v
+                    }
+                    FormatTurn.Places => {
+                        ok = format_count(
+                            src,
+                            arena,
+                            input,
+                            p,
+                            p.spec.places_name ?? p.expr,
+                            t,
+                            false,
+                            mut diags,
+                        )
+                        places = v
+                    }
+                }
+            }
+            if ok {
+                match turn {
+                    FormatTurn.Places => {}
+                    _ => {
+                        if p.spec.places_name != null {
+                            w->format_child(s, FormatTurn.Places, p.spec.places_name)
+                            return null
+                        }
+                    }
+                }
+                if p.spec.form == ast::SpecForm.NoDotZero && p.spec.has_places() {
+                    format_no_dot(src, arena, p.expr, p.spec, p.spec_start, mut diags)
+                    ok = false
+                }
+            }
+            if ok {
+                let value: checked::ExprId = s.value ?? v
+                let ty: checked::Type = out.expr(value).type
+                if !w.formats.contains(ty) {
+                    w.formats->push(ty)
+                }
+                if ty == checked::STRING {
+                    match out.expr(value).kind {
+                        checked::ExprKind.Interp, checked::ExprKind.String => {}
+                        _ => s.reads_string = true
+                    }
+                }
+                var at: u32 = p.spec_start
+                if at == 0 {
+                    at = arena.expr(p.expr).start
+                }
+                let spec: checked::Spec = resolved_spec(mut out, src, arena, p.spec)
+                w.format_pieces->push(
+                    checked::Piece.Value{
+                        expr: value,
+                        spec: spec,
+                        width: s.width,
+                        places: places,
+                        loc: w.loc(src, at),
+                    },
+                )
+            } else {
+                s.erred = true
+            }
+            s.next += 1
+            s.value = null
+            s.width = null
+        }
+        _ => panic("an interpolation value turn for literal bytes")
+    }
+    return try w->format_next(mut out, src, arena, s)
+}
+
+fn resolved_spec(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    s: ast::Spec,
+) checked::Spec {
+    let width: ?checked::SpecNameId = format_name(mut out, src, arena, s.width_name)
+    let places: ?checked::SpecNameId = format_name(mut out, src, arena, s.places_name)
+    return checked::Spec{
+        fill: s.fill,
+        align: s.align_,
+        plus: s.plus,
+        alt: s.alt,
+        zero: s.zero,
+        width: s.width,
+        places: s.places,
+        form: s.form,
+        literal: s.literal,
+        width_name: width,
+        places_name: places,
+    }
+}
+
+fn format_name(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ?ast::ExprRef,
+) ?checked::SpecNameId {
+    if e == null {
+        return null
+    }
+    let n: ast::Expr = arena.expr(e)
+    let name: checked::Text = out->intern(src.text[usize(n.start)..<usize(n.end)])
+    return out->add_spec_name(checked::SpecName{ start: n.start, end: n.end, name: name })
+}
+
+fn format_options(src: diag::Source, at: u32) String in src {
+    if at == 0 {
+        return ""
+    }
+    let tail: String = src.text[usize(at)..]
+    return tail[0..<(tail.index_of("}") ?? 0)]
+}
+
+fn format_count(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    piece: ast::Piece,
+    name: ast::ExprRef,
+    t: checked::Type,
+    width: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if t == checked::USIZE {
+        return true
+    }
+    match piece {
+        ast::Piece.Value => {
+            let at: u32 = arena.expr(name).start
+            let n: String = source_of(src, arena, name)
+            let x: String = source_of(src, arena, piece.expr.strip_parens(arena))
+            let options: String = format_options(src, piece.spec_start)
+            let type_: String = input.types.type_name(t)
+            let what: String
+            let subject: String
+            let example: String
+            if width {
+                what = "width"
+                subject = "a width from a name is"
+                example = "<6"
+            } else {
+                what = "places"
+                subject = "places from a name are"
+                example = ".2"
+            }
+            if !width && options.ends_with("no_dot_zero") {
+                let dot: usize = options.last_index_of(".") ?? 0
+                diags->add(
+                    src,
+                    at,
+                    "format-spec",
+                    "a name that sets places must be a `usize`; `${n}` is ${diag::an(type_)}",
+                    "for fixed places, omit `no_dot_zero` and use a `usize`; to omit `.0` instead, write `\${${x}:${options[0..<dot]}no_dot_zero}`",
+                )
+                return false
+            }
+            let message: String = "${subject} a `usize`, and `${n}` is ${diag::an(type_)}"
+            let fix: String
+            if t.is_int() {
+                var local: String = what.clone()
+                if n == what {
+                    local = "${n}_usize"
+                }
+                let named: String = options.replace_all("${n}$", "${local}$")
+                fix = "convert it in a `let` before the string, `let ${local} = usize(${n})`, and write `\${${x}:${named}}`"
+            } else {
+                fix = "name a `usize` before the `$`, or write a number, as in `\${${x}:${example}}`"
+            }
+            diags->add(src, at, "format-spec", own message, own fix)
+            return false
+        }
+        _ => panic("a named count for literal bytes")
+    }
+}
+
+fn format_spec(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    s: ast::Spec,
+    at: u32,
+    input: BodyInput,
+    t: checked::Type,
+    pointer: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if at == 0 {
+        return true
+    }
+    let options: String = format_options(src, at)
+    let source: ast::ExprRef = e.strip_parens(arena)
+    let node: ast::Expr = arena.expr(source)
+    let x: String = src.text[usize(node.start)..<usize(node.end)]
+    if s.literal {
+        if s.form == ast::SpecForm.Plain || !t.is_signed() {
+            return true
+        }
+        diags->add(
+            src,
+            at,
+            "format-spec",
+            "`${options}` writes the integers of a literal form in hex, and ${input.format_what(x, t)}, which may be negative: hex has no one way to write a sign",
+            signed_format_fix(t, x, options),
+        )
+        return false
+    }
+    match s.form {
+        ast::SpecForm.Hex, ast::SpecForm.UpperHex, ast::SpecForm.Octal, ast::SpecForm.Bin => {
+            let letter: String = options[(options.len() - 1)..]
+            let base: String
+            match s.form {
+                ast::SpecForm.Octal => base = "octal"
+                ast::SpecForm.Bin => base = "binary"
+                _ => base = "hex"
+            }
+            if !t.is_int() {
+                var fix: String = "remove `${letter}`"
+                if t.is_float() {
+                    fix = "convert it, as in `\${u64(${x}):${letter}}`, which drops the fraction; or remove `${letter}`"
+                }
+                diags->add(
+                    src,
+                    at,
+                    "format-spec",
+                    "`${letter}` writes an unsigned integer in ${base}, and ${input.format_what(x, t)}",
+                    own fix,
+                )
+                return false
+            }
+            if t.is_signed() {
+                diags->add(
+                    src,
+                    at,
+                    "format-spec",
+                    "`${letter}` writes an unsigned integer in ${base}, and ${input.format_what(x, t)}, which may be negative: ${base} has no one way to write a sign",
+                    signed_format_fix(t, x, options),
+                )
+                return false
+            }
+        }
+        ast::SpecForm.Exp, ast::SpecForm.UpperExp => {
+            if !t.is_number() {
+                let letter: String = options[(options.len() - 1)..]
+                diags->add(
+                    src,
+                    at,
+                    "format-spec",
+                    "`${letter}` writes a number with an exponent, and ${input.format_what(x, t)}",
+                    "remove `${letter}`",
+                )
+                return false
+            }
+        }
+        ast::SpecForm.Pointer => {
+            if !pointer {
+                diags->add(
+                    src,
+                    at,
+                    "format-spec",
+                    "`p` writes the address a raw pointer holds, and ${input.format_what(x, t)}",
+                    "remove `p`",
+                )
+                return false
+            }
+        }
+        ast::SpecForm.NoDotZero => {
+            if t.is_float() {
+                return true
+            }
+            let end: u32 = at + u32(options.len())
+            let suffix: u32 = end - u32("no_dot_zero".len())
+            let message: String = "`no_dot_zero` is only for floats; ${input.format_what(x, t)}"
+            if (
+                (!t.is_number() && (s.plus || (s.zero && !pointer)))
+                || (s.has_places() && t != checked::STRING)
+            ) {
+                let fix: String = "write `\${${x}}` with no options; to pad it, write a side and width, as in `\${${x}:>6}`"
+                if s.width_name == null && s.places_name == null {
+                    diags->add_edit(
+                        src,
+                        suffix,
+                        "format-spec",
+                        own message,
+                        own fix,
+                        List<diag::Piece>.from([
+                            diag::Piece{ start: at - 1, end: end, text: "", .. },
+                        ]),
+                    )
+                } else {
+                    diags->add(src, suffix, "format-spec", own message, own fix)
+                }
+            } else {
+                let fixed: String
+                let start: u32
+                if suffix == at {
+                    fixed = "`\${${x}}`"
+                    start = at - 1
+                } else {
+                    fixed = "`\${${x}:${options[0..<usize(suffix - at)]}}`"
+                    start = suffix
+                }
+                diags->add_edit(
+                    src,
+                    suffix,
+                    "format-spec",
+                    own message,
+                    "remove `no_dot_zero`: ${fixed}",
+                    List<diag::Piece>.from([diag::Piece{ start: start, end: end, text: "", .. }]),
+                )
+            }
+            return false
+        }
+        ast::SpecForm.Plain => {}
+    }
+    if s.plus && !t.is_number() {
+        diags->add(
+            src,
+            at,
+            "format-spec",
+            "`+` writes a sign before a number that isn't negative, and ${input.format_what(x, t)}",
+            "remove `+`",
+        )
+        return false
+    }
+    if s.zero && !t.is_number() && !pointer {
+        let i: usize = options.index_of("0") ?? 0
+        let spaced: String = "${options[0..<i]}${options[(i + 1)..]}"
+        diags->add(
+            src,
+            at,
+            "format-spec",
+            "`0` pads a number with zeros after its sign, and ${input.format_what(x, t)}",
+            "write a side in place of the `0`, as in `\${${x}:<${spaced}}` or `\${${x}:>${spaced}}`: a width pads any other value with spaces",
+        )
+        return false
+    }
+    if s.has_places() {
+        let places: String
+        if s.places != null {
+            places = ".${s.places}"
+        } else {
+            places = ".${source_of(src, arena, s.places_name ?? e)}$"
+        }
+        let number: bool = (
+            t.is_float()
+            || (t.is_int() && (s.form == ast::SpecForm.Exp || s.form == ast::SpecForm.UpperExp))
+        )
+        if !number && !(t == checked::STRING && s.form == ast::SpecForm.Plain) {
+            var fix: String = "remove `${places}`"
+            if t.is_int() {
+                fix = "convert it, as in `\${f64(${x}):${places}}`; an integer has no places after the point"
+            }
+            diags->add(
+                src,
+                at,
+                "format-spec",
+                "`${places}` sets the places after the point of a float, or the columns of a `String` to keep, and ${input.format_what(x, t)}",
+                own fix,
+            )
+            return false
+        }
+        if number && (s.places ?? 0) > 100 {
+            diags->add(
+                src,
+                at,
+                "format-spec",
+                "`${places}` is more places after the point than a number holds",
+                "write at most 100; an `f64` holds about 17 significant digits",
+            )
+            return false
+        }
+    }
+    return true
+}
+
+fn (input: BodyInput).format_what(x: String, t: checked::Type) String {
+    return "`${x}` is ${diag::an(input.types.type_name(t))}"
+}
+
+fn signed_format_fix(t: checked::Type, x: String, options: String) String {
+    let unsigned: String
+    if t == checked::ISIZE {
+        unsigned = "usize"
+    } else {
+        unsigned = "u${t.bits()}"
+    }
+    return "convert it: `\${${unsigned}(${x}):${options}}` where `${x}` is never negative, which checks that; or `\${${unsigned}.wrap(${x}):${options}}` for its bits, where -1 is all ones"
+}
+
+fn format_no_dot(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    spec: ast::Spec,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let options: String = format_options(src, at)
+    let end: u32 = at + u32(options.len())
+    let suffix: usize = options.len() - "no_dot_zero".len()
+    let dot: usize = options[0..<suffix].last_index_of(".") ?? 0
+    let x: String = source_of(src, arena, e.strip_parens(arena))
+    let places: String = options[dot..<suffix]
+    let message: String = "`${places}` sets the number of decimal places; `no_dot_zero` can't be used with it"
+    let fix: String
+    let start: u32
+    let stop: u32
+    if spec.places_name != null {
+        start = at + u32(suffix)
+        stop = end
+        fix = "remove `no_dot_zero`: `\${${x}:${options[0..<suffix]}}` keeps the named places"
+    } else {
+        start = at + u32(dot)
+        stop = at + u32(suffix)
+        fix = "remove `${places}`: `\${${x}:${options[0..<dot]}no_dot_zero}` drops only a whole float's `.0`"
+    }
+    diags->add_edit(
+        src,
+        at + u32(suffix),
+        "format-spec",
+        own message,
+        own fix,
+        List<diag::Piece>.from([diag::Piece{ start: start, end: stop, text: "", .. }]),
+    )
+}

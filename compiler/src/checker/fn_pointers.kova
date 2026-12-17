@@ -1,0 +1,85 @@
+//! The head of `ptr::call`: read the address before checking the values
+//! passed to it. The refusal path also checks those values on their own.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (w: mut BodyWorkspace)->fn_pointer_start(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId {
+    let args: []ast::ExprRef = call_args(arena, node)
+    if args.len() == 0 {
+        diags->add(
+            src,
+            arena.expr(node).start,
+            "argument-count",
+            "`ptr::call` takes the function pointer, then the arguments it is called with",
+            "write `ptr::call(f, …)`",
+        )
+        if !line {
+            return w->err(mut out)
+        }
+        return null
+    }
+    w.frames->push(CheckFrame.FnPointerHead{ node: node, line: line })
+    w.frames->push(CheckFrame.Expr{ node: args[0], hint: null, cond: false })
+    return null
+}
+
+fn (w: mut BodyWorkspace)->fn_pointer_head(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(value).type
+    let args: []ast::ExprRef = call_args(arena, node)
+    let error: ?diag::Diagnostic
+    if t == checked::ERR {
+        error = null
+    } else {
+        let native: bool = input.function_type(t) != null
+        // A pointer to a scalar or another pointer is not callable. Use
+        // the raw type query, not the rules for reading through a pointer.
+        // Leave other addresses to the C signature check.
+        let to: ?checked::Type = input.types.pointee(t)
+        let data_pointer: bool = to != null && (scalar(to) || input.types.pointee(to) != null)
+        if !native && !scalar(t) && !data_pointer {
+            w.refused = "a C function pointer call whose signature is outside the slice"
+            return BodyError.OutsideSlice
+        }
+        let first: ast::ExprRef = args[0]
+        let x: String = source_of(src, arena, first.strip_parens(arena))
+        let fix: String
+        if native {
+            var rest: String = ""
+            for k in 1..<args.len() {
+                if k > 1 {
+                    rest->append(", ")
+                }
+                rest->append(source_of(src, arena, args[k]))
+            }
+            fix = "a function value is called by its name: `${x}(${rest})`"
+        } else {
+            fix = "give it a C function pointer: a value of an `export fn` type, or of a typedef of `c.h` of one"
+        }
+        error = held_error(
+            src,
+            arena.expr(first).start,
+            "type-mismatch",
+            "`ptr::call` calls a C function pointer, and `${x}` is ${diag::an(input.types.type_name(t))}",
+            own fix,
+        )
+    }
+    return w->args_after_value(mut out, src, arena, node, 0, line, true, own error, mut diags)
+}

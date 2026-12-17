@@ -1,0 +1,1 @@
+`ptr::call` first needs an address, not a number or a Kova function value. If the head fails, the other arguments still have their own check, and the wrong-type diagnostic follows those errors. Calls through an actual C function pointer are outside this slice.

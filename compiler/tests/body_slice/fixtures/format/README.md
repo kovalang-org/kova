@@ -1,0 +1,1 @@
+Interpolation keeps literal bytes and checked values in source order, including a named width and a nested interpolation. Repeating a value's type does not repeat its format demand. The receipt compares the checked pieces and format demands, not their lowered text recipes.

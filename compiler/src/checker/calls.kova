@@ -88,6 +88,10 @@ enum CallStart {
         first: ast::ExprRef,
         hint: ?checked::Type,
     },
+    /// Read the possible callback before the other arguments of a wrong-arity call.
+    Beside {
+        probe: BesideCall,
+    },
     /// It calls no function: its arguments are checked alone, for their own
     /// errors, and then it is reported.
     Alone {
@@ -113,6 +117,14 @@ enum AloneThen {
     /// The error of the call of local `decl`, which holds no function.
     NotCallable {
         decl: u32,
+    },
+    /// Argument `at` was already checked. Give the call's error, if any,
+    /// after the other arguments' own errors.
+    AfterValue {
+        at: u32,
+        report: ?u32,
+        /// `ptr::call` leaves a `null` argument without a parameter unchecked.
+        skip_null: bool,
     },
     /// The error held at `report`, if any, of a `c::` path.
     Held {
@@ -467,64 +479,27 @@ fn (w: mut BodyWorkspace)->call_target(
         }
     }
     let base: u32 = u32(w.args.len()) - u32(skip)
-    // More values than it takes, the last parameter a function type and the
-    // value in its place a name or a field: the existing compiler first
-    // reads it as a callback given its arguments beside it.
     if args.len() + skip > count && count > skip {
-        if input.function_type(input.formal(src, arena, node, target, count - 1).type) != null {
-            match arena.expr(args[count - skip - 1].strip_parens(arena)).kind {
-                ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.PathCall => {
-                    w.refused = "a call given more values than it takes, a name or a field in the place of its last parameter, of a function type"
-                    return BodyError.OutsideSlice
-                }
-                _ => {}
+        let callback: ?u32 = input.function_type(
+            input.formal(src, arena, node, target, count - 1).type,
+        )
+        let at: usize = count - skip - 1
+        if callback != null && callback_candidate(arena, args[at]) {
+            return CallStart.Beside{
+                probe: BesideCall{
+                    node: node,
+                    target: target,
+                    at: u32(at),
+                    callback: callback,
+                    base: base,
+                    line: line,
+                    errors: diags.items.len(),
+                },
             }
         }
     }
     if args.len() + skip != count {
-        // The call as a fix writes it: its name, then each parameter's.
-        var example: String = ""
-        for k in skip..<count {
-            if k > skip {
-                example->append(", ")
-            }
-            let p: String = input.formal_name(src, arena, node, target, k)
-            if p == "_" {
-                example->append("…")
-            } else {
-                example->append(p)
-            }
-        }
-        let n: usize = count - skip
-        let values: String
-        if n == 1 {
-            values = "value"
-        } else {
-            values = "values"
-        }
-        let name: String = input.call_name(src, arena, node, target)
-        let message: String
-        let head: String
-        match e.kind {
-            ast::ExprKind.MethodCall => {
-                let takes: String
-                if n == 0 {
-                    takes = "no values"
-                } else {
-                    takes = "${n} ${values}"
-                }
-                let on: checked::Type = input.formal(src, arena, node, target, 0).type
-                message = "`${name}` takes ${takes} besides the `${input.types.type_name(on)}` it is called on, but is given ${args.len()}"
-                head = "${source_of(src, arena, e.kind.object)}.${e.kind.name.text(src)}"
-            }
-            ast::ExprKind.Call => {
-                message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
-                let end: u32 = e.kind.callee.start + u32(e.kind.callee.text(src).len())
-                head = src.text[usize(e.start)..<usize(end)]
-            }
-            _ => panic("a call turn on something not a call")
-        }
-        diags->add(src, e.start, "argument-count", own message, "write `${head}(${example})`")
+        input.call_count(src, arena, node, target, count, mut diags)
         w.args->cut(usize(base))
         return CallStart.Failed
     }
@@ -548,6 +523,63 @@ fn (w: mut BodyWorkspace)->call_target(
         first: args[0],
         hint: arg_hint(arena, args[0], input.formal(src, arena, node, target, skip).type),
     }
+}
+
+/// The ordinary wrong-arity diagnostic, including after probing a possible callback.
+fn (input: BodyInput).call_count(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    target: CallRef,
+    count: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let e: ast::Expr = arena.expr(node)
+    let args: []ast::ExprRef = call_args(arena, node)
+    let skip: usize = target.skipped()
+    // The call as a fix writes it: its name, then each parameter's.
+    var example: String = ""
+    for k in skip..<count {
+        if k > skip {
+            example->append(", ")
+        }
+        let p: String = input.formal_name(src, arena, node, target, k)
+        if p == "_" {
+            example->append("…")
+        } else {
+            example->append(p)
+        }
+    }
+    let n: usize = count - skip
+    let values: String
+    if n == 1 {
+        values = "value"
+    } else {
+        values = "values"
+    }
+    let name: String = input.call_name(src, arena, node, target)
+    let message: String
+    let head: String
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            let takes: String
+            if n == 0 {
+                takes = "no values"
+            } else {
+                takes = "${n} ${values}"
+            }
+            let on: checked::Type = input.formal(src, arena, node, target, 0).type
+            message = "`${name}` takes ${takes} besides the `${input.types.type_name(on)}` it is called on, but is given ${args.len()}"
+            head = "${source_of(src, arena, e.kind.object)}.${e.kind.name.text(src)}"
+        }
+        ast::ExprKind.Call => {
+            message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
+            let end: u32 = e.kind.callee.start + u32(e.kind.callee.text(src).len())
+            head = src.text[usize(e.start)..<usize(end)]
+        }
+        _ => panic("a call turn on something not a call")
+    }
+    diags->add(src, e.start, "argument-count", own message, "write `${head}(${example})`")
 }
 
 /// `f(args)`, where `f` is the local `decl`: the value it holds is read
@@ -624,35 +656,52 @@ fn alone_hint(arena: ast::Arena, arg: ast::ExprRef) ?checked::Type {
     return null
 }
 
-/// Take the value of the argument `alone.next`, checked alone, then push
-/// the next one's turn, or report the call once the last is checked.
-fn (w: mut BodyWorkspace)->alone_argument(
+/// Push the next independent argument check, or report the call once all
+/// arguments have been visited.
+fn (w: mut BodyWorkspace)->alone_next(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     alone: AloneArgs,
-    value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
-) {
+) ?checked::ExprId {
     let args: []ast::ExprRef = call_args(arena, alone.node)
     var rest: AloneArgs = alone
-    rest.next += 1
-    for usize(rest.next) < args.len() && skips_argument(rest.skip, usize(rest.next)) {
+    for usize(rest.next) < args.len() && rest.skip_alone(arena, args[usize(rest.next)]) {
         rest.next += 1
     }
     if usize(rest.next) < args.len() {
         let next: ast::ExprRef = args[usize(rest.next)]
-        w.frames->push(CheckFrame.Alone{ alone: rest })
-        w.frames->push(CheckFrame.Expr{ node: next, hint: alone_hint(arena, next), cond: false })
-        return
+        w->push_alone(arena, rest, next)
+        return null
     }
     let ending: AloneThen = rest.then
     match ending {
         AloneThen.NotCallable => w.not_callable(src, arena, rest.node, ending.decl, mut diags)
         AloneThen.Held => w.release(ending.report, mut diags)
+        AloneThen.AfterValue => w.release(ending.report, mut diags)
     }
     if !rest.line {
-        value.* = w->err(mut out)
+        return w->err(mut out)
+    }
+    return null
+}
+
+fn (args: AloneArgs).skip_alone(arena: ast::Arena, arg: ast::ExprRef) bool {
+    match args.then {
+        AloneThen.AfterValue => {
+            if args.next == args.then.at {
+                return true
+            }
+            if args.then.skip_null {
+                match arena.expr(arg.strip_parens(arena)).kind {
+                    ast::ExprKind.Null => return true
+                    _ => {}
+                }
+            }
+            return false
+        }
+        _ => return skips_argument(args.skip, usize(args.next))
     }
 }
 
@@ -818,6 +867,11 @@ fn (w: mut BodyWorkspace)->call_started(
             w.frames->push(CheckFrame.Call{ call: start.pending })
             w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
         }
+        CallStart.Beside => {
+            let args: []ast::ExprRef = call_args(arena, start.probe.node)
+            w.frames->push(CheckFrame.Beside{ probe: start.probe })
+            w.frames->push(CheckFrame.CallbackRead{ node: args[usize(start.probe.at)], hint: null })
+        }
         CallStart.Alone => w->push_alone(arena, start.alone, start.first)
     }
 }
@@ -825,7 +879,42 @@ fn (w: mut BodyWorkspace)->call_started(
 /// Push the turn of the first argument of a call checked alone.
 fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first: ast::ExprRef) {
     w.frames->push(CheckFrame.Alone{ alone: alone })
-    w.frames->push(CheckFrame.Expr{ node: first, hint: alone_hint(arena, first), cond: false })
+    let hint: ?checked::Type = alone_hint(arena, first)
+    match alone.then {
+        AloneThen.AfterValue => w.frames->push(CheckFrame.CallbackRead{ node: first, hint: hint })
+        _ => w.frames->push(CheckFrame.Expr{ node: first, hint: hint, cond: false })
+    }
+}
+
+/// Give the arguments other than `at` an independent check, then report the
+/// call's error. This is shared by calls with an invalid C pointer head and
+/// calls giving too many arguments when a callback was already read.
+fn (w: mut BodyWorkspace)->args_after_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    at: u32,
+    line: bool,
+    skip_null: bool,
+    error: own ?diag::Diagnostic,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId {
+    let held_at: ?u32
+    if error != null {
+        held_at = u32(w.held.len())
+        w.held->push(own error)
+    } else {
+        held_at = null
+    }
+    let state = AloneArgs{
+        node: node,
+        next: 0,
+        line: line,
+        then: AloneThen.AfterValue{ at: at, report: held_at, skip_null: skip_null },
+        ..
+    }
+    return w->alone_next(mut out, src, arena, state, mut diags)
 }
 
 /// Start the call `node` where its value is used. Null when its first
