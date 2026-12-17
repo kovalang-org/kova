@@ -12,11 +12,10 @@
 //! The error of a `try spawn` leaves through the block's `}`.
 //!
 //! Not in this slice: a `spawn` as a method's argument, a capability
-//! given to a task or read other than as a header, arguments given with
-//! `own` or `mut`, a function value or
-//! an interface value given to a task, a `spawn` in an anonymous function
-//! or a `hold` of its block, and a place written from a loop or a branch
-//! of its block. Task facts are not sealed here.
+//! given to a task or read other than as a header, `own` or `mut` task
+//! arguments, borrows through views or across passes of a loop, function or
+//! interface values given to tasks, and `spawn` in an anonymous function or
+//! a `hold` of its block. Task facts are not sealed here.
 
 import std
 import kova_selfhost::ast
@@ -33,8 +32,6 @@ struct GroupDecl {
     cpu: bool,
     cap_value: ?checked::ExprId,
     limit: ?checked::ExprId,
-    /// Its tasks' first borrow in `task_borrows`.
-    borrows: u32,
     /// All `try spawn` lines in a function must pass up its one error type.
     error_type: ?checked::Type = null,
 }
@@ -72,17 +69,83 @@ struct TaskLine {
 struct TaskOut {
     call: checked::Call,
     fails: bool,
+    borrows: checked::Run<TaskBorrow>,
 }
 
-/// A place a task borrows until its block's `}`: the local a `spawn`
-/// writes there, `arg` as written.
+/// A local a task reads or its group writes at the `}`. The run that holds
+/// this row belongs to the group's flow, not to the borrowed local's flow.
 struct TaskBorrow {
-    group: u32,
     decl: u32,
     at: u32,
     /// The task's call and the place, as written.
     call: checked::Span,
     arg: checked::Span,
+    write: bool,
+}
+
+const TASK_BORROW_BYTES: usize = 28
+
+fn (m: MoveState).task_rows(run: checked::Run<TaskBorrow>) []TaskBorrow in m {
+    return m.task_borrows.items()[usize(run.start)..<usize(run.end())]
+}
+
+fn (m: mut MoveState)->add_task_borrow(
+    run: checked::Run<TaskBorrow>,
+    row: TaskBorrow,
+) checked::Run<TaskBorrow> {
+    var start: u32 = run.start
+    if usize(run.end()) != m.task_borrows.len() {
+        start = u32(m.task_borrows.len())
+        for i in run.start..<run.end() {
+            let prior: TaskBorrow = m.task_borrows.at(usize(i))
+            m.task_borrows->push(prior)
+        }
+    }
+    m.task_borrows->push(row)
+    return checked::Run<TaskBorrow>{ start: start, count: run.count + 1 }
+}
+
+/// Union in path order, keeping the first witness for each spawn and place.
+/// Saved flows only hold runs; adding rows never changes one of their entries.
+fn (m: mut MoveState)->join_task_borrows(
+    a: checked::Run<TaskBorrow>,
+    b: checked::Run<TaskBorrow>,
+) checked::Run<TaskBorrow> {
+    if a.count == 0 {
+        return b
+    }
+    if b.count == 0 {
+        return a
+    }
+    if a.start == b.start {
+        if a.count >= b.count {
+            return a
+        }
+        return b
+    }
+    var joined: checked::Run<TaskBorrow> = a
+    for i in b.start..<b.end() {
+        let row: TaskBorrow = m.task_borrows.at(usize(i))
+        if !has_task_row(m.task_rows(a), row) {
+            joined = m->add_task_borrow(joined, row)
+        }
+    }
+    return joined
+}
+
+fn has_task_row(rows: []TaskBorrow, row: TaskBorrow) bool {
+    for prior in rows {
+        if prior.at == row.at && prior.decl == row.decl {
+            return true
+        }
+    }
+    return false
+}
+
+fn (w: mut BodyWorkspace)->commit_task_borrows(task: TaskLine, rows: checked::Run<TaskBorrow>) {
+    if !w.moves.dead {
+        w.moves.flows[usize(task.group)].task_borrows = rows
+    }
 }
 
 /// The text naming the block on local `gi` in a message.
@@ -92,14 +155,11 @@ fn (w: BodyWorkspace).block_name(gi: u32) String {
 
 /// The open block a `spawn` here belongs to, by its local: the innermost.
 fn (w: BodyWorkspace).inner_group() ?u32 {
-    var i: usize = w.decls.len()
-    for i != 0 {
-        i -= 1
-        if w.decls[i].group != null && !w.decls[i].hidden {
-            return u32(i)
-        }
+    let n: usize = w.open_groups.len()
+    if n == 0 {
+        return null
     }
-    return null
+    return w.open_groups[n - 1]
 }
 
 /// The `spawn` of `e`, as written: `spawn f()` or `try spawn f()`.
@@ -445,14 +505,15 @@ fn (w: mut BodyWorkspace)->open_group(
                 cpu: pending.cpu,
                 cap_value: pending.cap,
                 limit: limit,
-                borrows: u32(w.task_borrows.len()),
                 ..
             },
             ..
         },
     )
-    w.open_groups += 1
-    w->open_scope(g.body, Completion.Group{ decl: u32(w.decls.len() - 1) }, errors)
+    let group: u32 = u32(w.decls.len() - 1)
+    w.open_groups->push(group)
+    w.moves->declared(w.decls.len())
+    w->open_scope(g.body, Completion.Group{ decl: group }, errors)
 }
 
 /// End the block of the group on local `gi`, whose statements are `done`:
@@ -468,12 +529,13 @@ fn (w: mut BodyWorkspace)->end_group(
 ) {
     var parent: ScopeState = w->pop_scope(base)
     w.decls[usize(gi)].hidden = true
-    w.open_groups -= 1
+    if w.open_groups->pop() != gi {
+        panic("task groups must close in scope order")
+    }
     let g: ?GroupDecl = w.decls[usize(gi)].group
     if g == null {
         panic("a block's end on no block's local")
     }
-    w.task_borrows->keep_first(usize(g.borrows))
     let cap: ?checked::ExprId = g.cap_value
     if g.ok && cap != null {
         let error_type: ?checked::Type = g.error_type
@@ -683,15 +745,8 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
             return false
         }
-        // A write in a branch of the block would borrow its place on that
-        // path alone.
-        let top: bool
-        match scope.resume {
-            Completion.Group => top = scope.resume.decl == gi
-            _ => top = false
-        }
-        if !top {
-            w.refused = "a `spawn` that writes a place from a branch of its block"
+        if l.writable_in != null || l.item != null {
+            w.refused = "a `spawn` that writes through a writable `let` or a loop item"
             return BodyError.OutsideSlice
         }
         dest = u32(local)
@@ -973,6 +1028,15 @@ fn (w: mut BodyWorkspace)->task_result(
             return BodyError.OutsideSlice
         }
     }
+    let borrows: ?checked::Run<TaskBorrow> = try w->task_read_borrows(
+        source,
+        arena,
+        input,
+        node,
+        target,
+        task,
+        mut diagnostics,
+    )
     let ret: ?checked::Type = input.result_of(source, arena, node, target)
     let tried: bool = is_try_spawn(arena, task.written)
     var gives: checked::Type = ret ?? checked::VOID
@@ -1005,10 +1069,89 @@ fn (w: mut BodyWorkspace)->task_result(
     // The task transports the whole call result; the delayed write receives its success payload.
     var call: checked::Call = made
     call.facts_result = ret
-    w.task_out = TaskOut{ call: call, fails: tried }
+    if borrows == null {
+        return w->err(mut out)
+    }
+    w.task_out = TaskOut{ call: call, fails: tried, borrows: borrows }
     return out->add_expr(
         checked::Expr{ type: gives, kind: checked::ExprKind.TaskResult{ value: tried }, .. },
     )
+}
+
+/// The call checker admits read-only arguments of the supported owning
+/// records to a task. Record them only for a successful spawn statement;
+/// a malformed statement never leaves a task running on its path.
+fn (w: mut BodyWorkspace)->task_read_borrows(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    task: TaskLine,
+    diagnostics: mut diag::DiagnosticList,
+) ?checked::Run<TaskBorrow>!BodyError {
+    var run: checked::Run<TaskBorrow> = w.moves.flows[usize(task.group)].task_borrows
+    var ok: bool = true
+    let call: ast::Expr = arena.expr(node)
+    for k, arg in call_args(arena, node) {
+        let p: Formal = input.formal(source, arena, node, target, k + target.skipped())
+        if !input.owner_type(p.type) {
+            continue
+        }
+        let group: ?GroupDecl = w.decls[usize(task.group)].group
+        if group == null {
+            panic("a task borrowing outside its group")
+        }
+        if w.moves.loops.len() > usize(group.loops) {
+            w.refused = "a task borrow from a loop of its block"
+            return BodyError.OutsideSlice
+        }
+        let inner: ast::Expr = arena.expr(arg.strip_parens(arena))
+        match inner.kind {
+            ast::ExprKind.Name => {
+                let name: String = source.spelling(inner.kind.text)
+                let local: ?usize = w.find_local(source, name)
+                if local == null {
+                    w.refused = "a task borrowing a non-local owning record"
+                    return BodyError.OutsideSlice
+                }
+                let decl: LocalDecl = w.decls[local]
+                if decl.lies.count != 0 || decl.writable_in != null || decl.item != null {
+                    w.refused = "a task borrowing through a view or a loop item"
+                    return BodyError.OutsideSlice
+                }
+                if local > usize(task.group) {
+                    diagnostics->add(
+                        source,
+                        arena.expr(arg).start,
+                        "spawn-borrow",
+                        "`${name}` is declared inside ${w.block_name(task.group)}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task",
+                        "give the task a value of its own, which it drops when it ends: `own ${name}`",
+                    )
+                    ok = false
+                    continue
+                }
+                run = w.moves->add_task_borrow(
+                    run,
+                    TaskBorrow{
+                        decl: u32(local),
+                        at: task.at,
+                        call: checked::Span{ start: call.start, end: call.end },
+                        arg: checked::Span{ start: inner.start, end: inner.end },
+                        write: false,
+                    },
+                )
+            }
+            _ => {
+                w.refused = "a task borrowing an owning record other than a local name"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    if !ok {
+        return null
+    }
+    return run
 }
 
 /// Only fieldless enum variants need no payload transport check.
@@ -1122,6 +1265,7 @@ fn (w: mut BodyWorkspace)->spawned_line(
     }
     let gives: checked::Type = out.expr(v).type
     if gives == checked::VOID {
+        w->commit_task_borrows(task, done.borrows)
         w->append(base, w.spawn_row(mut out, source, task, done, null))
         return
     }
@@ -1223,15 +1367,17 @@ fn (w: mut BodyWorkspace)->spawn_written(
     w->append(base, w.spawn_row(mut out, source, task, done, write))
     let call: ast::Expr = arena.expr(task.call)
     let arg: ast::Expr = arena.expr(target.strip_parens(arena))
-    w.task_borrows->push(
+    let borrows: checked::Run<TaskBorrow> = w.moves->add_task_borrow(
+        done.borrows,
         TaskBorrow{
-            group: task.group,
             decl: dest,
             at: task.at,
             call: checked::Span{ start: call.start, end: call.end },
             arg: checked::Span{ start: arg.start, end: arg.end },
+            write: true,
         },
     )
+    w->commit_task_borrows(task, borrows)
 }
 
 /// Report a use at `at` of local `decl` that meets what the tasks of an
@@ -1249,41 +1395,76 @@ fn (w: mut BodyWorkspace)->borrow_met(
     if w.moves.dead {
         return false
     }
-    for b in w.task_borrows {
-        if usize(b.decl) != decl || (skip != null && b.group == skip) {
+    for k in 0..<w.open_groups.len() {
+        let gi: u32 = w.open_groups[k]
+        if skip == gi {
             continue
         }
-        for r in w.borrows_reported {
-            if r == at {
+        let run: checked::Run<TaskBorrow> = w.moves.flows[usize(gi)].task_borrows
+        for i in run.start..<run.end() {
+            let b: TaskBorrow = w.moves.task_borrows.at(usize(i))
+            if usize(b.decl) == decl && (b.write || how != null) {
+                w->report_task_borrow(source, gi, b, at, how, mut diagnostics)
                 return true
             }
         }
-        w.borrows_reported->push(at)
-        let name: String = local_name(source, w.decls[decl])
-        let line: u32 = source.line_col(b.at).line
-        let arg: String = source.text[usize(b.arg.start)..<usize(b.arg.end)].clone()
-        let what: String
-        if arg != name {
-            what = "`${arg}`"
-        } else {
-            what = "it"
+    }
+    return false
+}
+
+fn (w: BodyWorkspace).has_task_borrows() bool {
+    for gi in w.open_groups {
+        if w.moves.flows[usize(gi)].task_borrows.count != 0 {
+            return true
         }
-        var done: String = "read"
-        let fix: String
+    }
+    return false
+}
+
+fn (w: mut BodyWorkspace)->report_task_borrow(
+    source: diag::Source,
+    gi: u32,
+    b: TaskBorrow,
+    at: u32,
+    how: ?String,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    for r in w.borrows_reported {
+        if r == at {
+            return
+        }
+    }
+    w.borrows_reported->push(at)
+    let name: String = local_name(source, w.decls[usize(b.decl)])
+    let line: u32 = source.line_col(b.at).line
+    let arg: String = source.text[usize(b.arg.start)..<usize(b.arg.end)]
+    let call: String = source.text[usize(b.call.start)..<usize(b.call.end)]
+    let block: String = w.block_name(gi)
+    let what: String
+    if arg == name {
+        what = "it"
+    } else {
+        what = "`${arg}`"
+    }
+    let done: String = how.clone() ?? "read"
+    let message: String
+    let fix: String
+    if b.write {
+        message = "`${name}` can't be ${done} here: the `spawn` on line ${line} writes ${what} at the `}` of ${block}, the result of `${call}`, and nothing looks at it before then"
         if how == null {
             fix = "read it after the `}`, or before the `spawn` on line ${line}"
         } else {
-            done = how.clone()
             fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
         }
-        diagnostics->add(
-            source,
-            at,
-            "borrowed-by-task",
-            "`${name}` can't be ${done} here: the `spawn` on line ${line} writes ${what} at the `}` of ${w.block_name(b.group)}, the result of `${source.text[usize(b.call.start)..<usize(b.call.end)]}`, and nothing looks at it before then",
-            own fix,
-        )
-        return true
+    } else {
+        message = "`${name}` can't be ${done} here: the task `${call}`, spawned on line ${line}, borrows ${what}, and reads it until the `}` of ${block}"
+        if done.starts_with("moved") {
+            fix = "move it after the `}` of the block, where its tasks have ended"
+        } else if w.task != null {
+            fix = "change it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
+        } else {
+            fix = "make the change after the `}` of the block, where its tasks have ended, or before the `spawn` on line ${line}"
+        }
     }
-    return false
+    diagnostics->add(source, at, "borrowed-by-task", own message, own fix)
 }

@@ -114,6 +114,8 @@ struct Flow {
     /// unchanged since: a use of it is a use each later pass makes too.
     pending: ?u32 = null,
     non_null: ?NonNull = null,
+    /// On a group's synthetic local: borrows of its tasks on paths reaching here.
+    task_borrows: checked::Run<TaskBorrow> = checked::Run<TaskBorrow>{ .. },
 }
 
 /// A loop being checked, whose body is at depth `depth`: rows `base..base +
@@ -151,8 +153,8 @@ struct Branch {
     after: ?bool = null,
 }
 
-/// One saved flow is about five words.
-const FLOW_BYTES: usize = 48
+/// Approximate stride of a saved flow.
+const FLOW_BYTES: usize = 56
 
 const BRANCH_BYTES: usize = 16
 
@@ -183,6 +185,7 @@ pub struct MoveState {
     reported: List<u64> = List<u64>.new(),
     /// Every flow's changes, a range each (`views.kova`).
     changes: ChangeRows = ChangeRows{ .. },
+    task_borrows: work::Work<TaskBorrow>,
 }
 
 pub fn MoveState.new() MoveState {
@@ -191,6 +194,7 @@ pub fn MoveState.new() MoveState {
         branches: work::Work<Branch>.new(),
         loops: work::Work<LoopRows>.new(),
         uses: work::Work<PendingUse>.new(),
+        task_borrows: work::Work<TaskBorrow>.new(),
         ..
     }
 }
@@ -206,6 +210,7 @@ fn (m: mut MoveState)->reset() {
     m.loops->reset(LOOP_BYTES, MOVE_KEEP_BYTES)
     m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
     m.changes->reset()
+    m.task_borrows->reset(TASK_BORROW_BYTES, MOVE_KEEP_BYTES)
     m.reported->clear()
     m.dead = false
     m.takes = 0
@@ -237,6 +242,13 @@ fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
         out.pending = x
     }
     return out
+}
+
+fn (m: mut MoveState)->join_saved(into: usize, b: Flow) {
+    let a: Flow = m.saved.at(into)
+    var flow: Flow = a.join(b, mut m.changes)
+    flow.task_borrows = m->join_task_borrows(a.task_borrows, b.task_borrows)
+    m.saved->at(into).* = flow
 }
 
 /// Start an `if` where `locals` are declared.
@@ -278,7 +290,8 @@ fn (m: mut MoveState)->arrive() {
         return
     }
     for i in 0..<usize(b.n) {
-        m.saved->at(ends + i).* = m.saved.at(ends + i).join(m.flows[i], mut m.changes)
+        let flow: Flow = m.flows[i]
+        m->join_saved(ends + i, flow)
     }
 }
 
@@ -368,7 +381,8 @@ fn (m: mut MoveState)->leave_loop(out: bool) {
         }
         for i in 0..<usize(l.n) {
             if had {
-                m.saved->at(rows + i).* = m.saved.at(rows + i).join(m.flows[i], mut m.changes)
+                let flow: Flow = m.flows[i]
+                m->join_saved(rows + i, flow)
             } else {
                 m.saved->at(rows + i).* = m.flows[i]
             }
@@ -397,7 +411,8 @@ fn (m: mut MoveState)->join_rows(
         return state
     }
     for i in 0..<n {
-        m.saved->at(into + i).* = m.saved.at(into + i).join(m.saved.at(from + i), mut m.changes)
+        let flow: Flow = m.saved.at(from + i)
+        m->join_saved(into + i, flow)
     }
     return false
 }
@@ -425,11 +440,8 @@ fn (w: mut BodyWorkspace)->loop_end(
     if l.continues {
         if !w.moves.dead {
             for i in 0..<n {
-                w.moves.saved->at(back + i).* = (
-                    w.moves.saved
-                    .at(back + i)
-                    .join(w.moves.flows[i], mut w.moves.changes)
-                )
+                let flow: Flow = w.moves.flows[i]
+                w.moves->join_saved(back + i, flow)
             }
         }
         back_dead = false
@@ -482,11 +494,7 @@ fn (w: mut BodyWorkspace)->loop_end(
                     earlier.earlier = true
                     from.moved = earlier
                 }
-                w.moves.saved->at(breaks + i).* = (
-                    w.moves.saved
-                    .at(breaks + i)
-                    .join(from, mut w.moves.changes)
-                )
+                w.moves->join_saved(breaks + i, from)
             }
         }
         after = false
@@ -851,7 +859,7 @@ fn (w: mut BodyWorkspace)->move_out(
                         )
                         return
                     }
-                    try w->take(mut out, arena, inner, t.into, v)
+                    w->take(mut out, source, arena, input, inner, t.into, v, mut diagnostics)
                     taken = true
                 }
                 _ => {}
@@ -948,11 +956,14 @@ fn unmarked_take(
 /// moves nothing.
 fn (w: mut BodyWorkspace)->take(
     out: mut checked::Bodies,
+    source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     name: ast::ExprRef,
     into: Sink,
     v: checked::ExprId,
-) !BodyError {
+    diagnostics: mut diag::DiagnosticList,
+) {
     var row: checked::Expr = out.expr(v)
     let local: u32
     match row.kind {
@@ -963,7 +974,19 @@ fn (w: mut BodyWorkspace)->take(
     let decl = usize(local)
     w.moves->declared(w.decls.len())
     let x: ast::Expr = arena.expr(name)
-    w->end_views(decl, x.start, How.Moved{ into: into })
+    if (
+        w.open_groups.len() == 0
+        || !w->borrow_met(
+            source,
+            decl,
+            x.start,
+            "moved ${into_text(source, input, into)}",
+            null,
+            mut diagnostics,
+        )
+    ) {
+        w->end_views(decl, x.start, How.Moved{ into: into })
+    }
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true
     out->set_expr(v, row)

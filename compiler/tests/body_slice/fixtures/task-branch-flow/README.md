@@ -1,0 +1,1 @@
+A delayed write belongs to its branch: the other arm can read the destination and schedule a different write to it. Several tasks may read the same owning record. A branch that returns leaves neither a delayed write nor a read borrow on the surviving path. Closing a group releases its borrows, even before another spawn in an enclosing group.
