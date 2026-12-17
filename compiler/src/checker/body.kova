@@ -440,6 +440,14 @@ enum CheckFrame {
     Call {
         call: PendingCall,
     },
+    AlonePlace {
+        place: ast::ExprRef,
+    },
+    CallPlace {
+        call: PendingCall,
+        param: Formal,
+        place: ast::ExprRef,
+    },
     /// A call of a C function waiting for its next argument's value.
     Foreign {
         call: PendingForeign,
@@ -557,6 +565,8 @@ pub struct BodyWorkspace {
     /// Arguments of the open calls, innermost last; a call's are published as
     /// one item run when it ends.
     args: work::Work<checked::ExprId>,
+    call_borrows: work::Work<CallBorrow>,
+    open_arg_calls: usize = 0,
     /// Pieces of the open interpolations and their body's format demands.
     format_pieces: work::Work<checked::Piece>,
     formats: List<checked::Type> = List<checked::Type>.new(),
@@ -667,6 +677,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         match_scans: work::Work<MatchScan>.new(),
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
+        call_borrows: work::Work<CallBorrow>.new(),
         format_pieces: work::Work<checked::Piece>.new(),
         seal: SealWork.new(),
         moves: MoveState.new(),
@@ -696,6 +707,8 @@ fn (w: mut BodyWorkspace)->reset() {
     w.match_scans->reset(MATCH_SCAN_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
+    w.call_borrows->reset(CALL_BORROW_BYTES, CHECK_KEEP_BYTES)
+    w.open_arg_calls = 0
     w.format_pieces->reset(FORMAT_PIECE_BYTES, CHECK_KEEP_BYTES)
     w.formats->clear()
     w.seal->reset()
@@ -929,6 +942,8 @@ fn (w: mut BodyWorkspace)->abandon(
     w.match_scans->cut(0)
     w.pending->cut(0)
     w.args->cut(0)
+    w.call_borrows->cut(0)
+    w.open_arg_calls = 0
     w.format_pieces->cut(0)
     diagnostics.items->keep_first(first_diag)
     out->rollback(mark)
@@ -1078,6 +1093,45 @@ fn (w: mut BodyWorkspace)->walk(
         match frame {
             CheckFrame.Expr, CheckFrame.CallbackRead => {
                 value = try w->start(mut out, source, arena, mut input, frame, mut diagnostics)
+            }
+            CheckFrame.AlonePlace => {
+                value = try w->alone_place(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    frame.place,
+                    mut diagnostics,
+                )
+                if value == null {
+                    w.frames->push(
+                        CheckFrame.CallbackRead{
+                            node: frame.place,
+                            hint: alone_hint(arena, frame.place),
+                        },
+                    )
+                }
+            }
+            CheckFrame.CallPlace => {
+                value = try w->call_place(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    frame.call,
+                    frame.param,
+                    frame.place,
+                    mut diagnostics,
+                )
+                if value == null {
+                    w.frames->push(
+                        CheckFrame.Expr{
+                            node: frame.place,
+                            hint: arg_hint(arena, frame.place, frame.param.type),
+                            cond: false,
+                        },
+                    )
+                }
             }
             CheckFrame.MatchSubject => {
                 value = try w->match_subject_value(

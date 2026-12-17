@@ -71,6 +71,41 @@ fn reference_place(bodies: checked::Bodies, value: checked::ExprId) ?ReferencePl
     }
 }
 
+/// Resolve an outside-in field chain from its root's type, writing its checked path.
+fn (w: mut BodyWorkspace)->field_steps(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    written: []ast::ExprRef,
+    root_type: checked::Type,
+    write: bool,
+    steps: mut List<checked::PathStep>,
+    diags: mut diag::DiagnosticList,
+) ?checked::Type!BodyError {
+    var t: checked::Type = root_type
+    var j: usize = written.len()
+    for j > 0 {
+        j -= 1
+        let e: ast::Expr = arena.expr(written[j])
+        match e.kind {
+            ast::ExprKind.Field => {
+                if e.kind.colons || e.kind.arrow != null || e.kind.name.text(src) == "error" {
+                    w.refused = "a place through `::`, `->` or `.error` written as a field"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => panic("a non-field in a field path")
+        }
+        let field: ?MemberField = try w->member_field(src, arena, input, e, t, write, mut diags)
+        if field == null {
+            return null
+        }
+        t = field.type
+        steps->push(checked::PathStep.Field{ field: field.index })
+    }
+    return t
+}
+
 /// Start an assignment to a field of a local or parameter. Its fields must
 /// be plain data in this slice; changes to parts of owners need part flow.
 fn (w: mut BodyWorkspace)->field_assignment(
@@ -108,28 +143,20 @@ fn (w: mut BodyWorkspace)->field_assignment(
     }
     let local: LocalDecl = w.decls[decl]
     w->use_local(src, input, decl, root.start, mut diags)
-    var t: checked::Type = local.type
     var steps = List<checked::PathStep>.new()
-    var j: usize = path.len()
-    for j > 0 {
-        j -= 1
-        let e: ast::Expr = arena.expr(path[j])
-        match e.kind {
-            ast::ExprKind.Field => {
-                if e.kind.colons || e.kind.arrow != null || e.kind.name.text(src) == "error" {
-                    w.refused = "an assignment through `::`, `->` or `.error` written as a field"
-                    return BodyError.OutsideSlice
-                }
-            }
-            _ => panic("a non-field in a field path")
-        }
-        let field: ?MemberField = try w->member_field(src, arena, input, e, t, true, mut diags)
-        if field == null {
-            w.decls[decl].writes += 1
-            return
-        }
-        t = field.type
-        steps->push(checked::PathStep.Field{ field: field.index })
+    let t: ?checked::Type = try w->field_steps(
+        src,
+        arena,
+        input,
+        path,
+        local.type,
+        true,
+        mut steps,
+        mut diags,
+    )
+    if t == null {
+        w.decls[decl].writes += 1
+        return
     }
     if (
         !scalar(t)

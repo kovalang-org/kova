@@ -70,6 +70,8 @@ struct PendingCall {
     next: u32,
     base: u32,
     want: ?checked::Type,
+    writable_args: bool,
+    borrow_mark: usize,
     /// No argument has failed or mismatched so far.
     ok: bool,
     /// On a line of its own: the finished call is a statement with no value.
@@ -87,11 +89,9 @@ enum CallStart {
         call: checked::Call,
         target: CallRef,
     },
-    /// Its first argument is `first`, to be checked against `hint`.
+    /// Start evaluating arguments.
     Args {
         pending: PendingCall,
-        first: ast::ExprRef,
-        hint: ?checked::Type,
     },
     /// Read the possible callback before the other arguments of a wrong-arity call.
     Beside {
@@ -120,6 +120,7 @@ struct AloneArgs {
 
 /// What follows the arguments of a call checked alone.
 enum AloneThen {
+    ModeConflict,
     /// The error of the call of local `decl`, which holds no function.
     NotCallable {
         decl: u32,
@@ -476,6 +477,7 @@ fn (w: mut BodyWorkspace)->call_target(
         type_param = null
     }
     var infers: bool = false
+    var writable_args: bool = false
     for k in skip..<count {
         let p: Formal = input.formal(src, arena, node, target, k)
         if p.type == type_param && !p.writable && !p.owned {
@@ -486,8 +488,27 @@ fn (w: mut BodyWorkspace)->call_target(
             w.refused = "an open call parameter other than a bare read-only type parameter"
             return BodyError.OutsideSlice
         }
-        if p.writable || p.owned || !input.passes(p.type, true) {
-            w.refused = "a call of a function that takes a parameter `mut`, `own` or of a type other than an integer, a `bool`, a raw pointer or a function type"
+        if p.writable {
+            writable_args = true
+            if (
+                target.skipped() != 0
+                || type_param != null
+                || (callee != null && callee.view != null)
+                || !(
+                    scalar(p.type)
+                    || input.pointee(p.type) != null
+                    || input.record_row(p.type) != null
+                )
+                || w.open_groups != 0
+            ) {
+                w.refused = "a mutable call argument outside the fixed scalar, pointer or local record signature slice"
+                return BodyError.OutsideSlice
+            }
+        } else if p.owned {
+            w.refused = "a call of a function that takes an `own` parameter"
+            return BodyError.OutsideSlice
+        } else if !input.passes(p.type, true) {
+            w.refused = "a call of a function with a read-only parameter outside the slice"
             return BodyError.OutsideSlice
         }
     }
@@ -502,8 +523,8 @@ fn (w: mut BodyWorkspace)->call_target(
     }
     for arg in args {
         match arena.expr(arg).kind {
-            ast::ExprKind.NamedArg, ast::ExprKind.Give, ast::ExprKind.BorrowMut => {
-                w.refused = "a named, `own` or `mut` argument"
+            ast::ExprKind.NamedArg => {
+                w.refused = "a named call argument"
                 return BodyError.OutsideSlice
             }
             _ => {}
@@ -580,21 +601,20 @@ fn (w: mut BodyWorkspace)->call_target(
         next: 0,
         base: base,
         want: want,
+        writable_args: writable_args,
+        borrow_mark: w.call_borrows.len(),
         ok: true,
         line: line,
         type_param: type_param,
         type_arg: written,
     }
-    return CallStart.Args{
-        pending: pending,
-        first: args[0],
-        hint: inferred_arg_hint(
-            arena,
-            args[0],
-            input.formal(src, arena, node, target, skip).type,
-            type_param,
-        ),
+    if writable_args && try w->duplicate_mut_args(src, arena, input, pending, mut diags) {
+        return CallStart.Alone{
+            alone: AloneArgs{ node: node, next: 0, line: line, then: AloneThen.ModeConflict, .. },
+            first: args[0],
+        }
     }
+    return CallStart.Args{ pending: pending }
 }
 
 /// A bare parameter gives the call its type argument, so remove the spelling
@@ -644,6 +664,9 @@ fn (input: BodyInput).call_count(
             example->append(", ")
         }
         let p: String = input.formal_name(src, arena, node, target, k)
+        if input.formal(src, arena, node, target, k).writable {
+            example->append("mut ")
+        }
         if p == "_" {
             example->append("…")
         } else {
@@ -779,6 +802,7 @@ fn (w: mut BodyWorkspace)->alone_next(
     match ending {
         AloneThen.NotCallable => w.not_callable(src, arena, rest.node, ending.decl, mut diags)
         AloneThen.Held => w.release(ending.report, mut diags)
+        AloneThen.ModeConflict => {}
         AloneThen.AfterValue => w.release(ending.report, mut diags)
     }
     if !rest.line {
@@ -996,27 +1020,37 @@ fn (w: mut BodyWorkspace)->call_started(
             }
         }
         CallStart.Args => {
-            w.frames->push(CheckFrame.Call{ call: start.pending })
-            w.frames->push(CheckFrame.Expr{ node: start.first, hint: start.hint, cond: false })
+            w.open_arg_calls += 1
+            try w->push_call_arg(src, arena, input, start.pending)
         }
         CallStart.Beside => {
             let args: []ast::ExprRef = call_args(arena, start.probe.node)
             w.frames->push(CheckFrame.Beside{ probe: start.probe })
             w.frames->push(CheckFrame.CallbackRead{ node: args[usize(start.probe.at)], hint: null })
         }
-        CallStart.Alone => w->push_alone(arena, start.alone, start.first)
+        CallStart.Alone => value.* = w->alone_next(mut out, src, arena, start.alone, mut diags)
     }
 }
 
-/// Push the turn of the first argument of a call checked alone.
+/// Push the turn of an argument checked alone.
 fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first: ast::ExprRef) {
     w.frames->push(CheckFrame.Alone{ alone: alone })
-    let hint: ?checked::Type = alone_hint(arena, first)
-    // Checking an argument for its own errors permits naming a callback.
+    let place: ?ast::ExprRef = borrowed_mut(arena, first)
+    let operand: ast::ExprRef = place ?? past_own(arena, first)
+    let hint: ?checked::Type = alone_hint(arena, operand)
+    match alone.then {
+        AloneThen.ModeConflict => {
+            if place != null {
+                w.frames->push(CheckFrame.AlonePlace{ place: place })
+                return
+            }
+        }
+        _ => {}
+    }
     if alone.callbacks {
-        w.frames->push(CheckFrame.CallbackRead{ node: first, hint: hint })
+        w.frames->push(CheckFrame.CallbackRead{ node: operand, hint: hint })
     } else {
-        w.frames->push(CheckFrame.Expr{ node: first, hint: hint, cond: false })
+        w.frames->push(CheckFrame.Expr{ node: operand, hint: hint, cond: false })
     }
 }
 
@@ -1138,12 +1172,23 @@ fn (w: mut BodyWorkspace)->call_argument(
     let skip: usize = call.target.skipped()
     let k = usize(call.next)
     var rest: PendingCall = call
-    let t: checked::Type = out.expr(v).type
+    let operand: checked::Expr = out.expr(v)
+    let t: checked::Type = operand.type
     let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
     var arg: checked::ExprId = v
     let iface: ?u32 = input.interface_of(p.type)
+    let written: ast::ExprRef = args[k]
+    let borrow: ?ast::ExprRef = borrowed_mut(arena, written)
     if t == checked::ERR {
         rest.ok = false
+    } else if p.writable || borrow != null {
+        match operand.kind {
+            checked::ExprKind.Ref => {}
+            _ => {
+                try w->call_mut_word(src, arena, input, call, p, written, operand, mut diags)
+                rest.ok = false
+            }
+        }
     } else if p.type == rest.type_param {
         let bound: ?checked::Type = rest.type_arg
         if bound == null {
@@ -1164,21 +1209,15 @@ fn (w: mut BodyWorkspace)->call_argument(
     w.args->push(arg)
     rest.next += 1
     if usize(rest.next) < args.len() {
-        let next: ast::ExprRef = args[usize(rest.next)]
-        w.frames->push(CheckFrame.Call{ call: rest })
-        w.frames->push(
-            CheckFrame.Expr{
-                node: next,
-                hint: inferred_arg_hint(
-                    arena,
-                    next,
-                    input.formal(src, arena, call.node, call.target, usize(rest.next) + skip).type,
-                    rest.type_param,
-                ),
-                cond: false,
-            },
-        )
+        try w->push_call_arg(src, arena, input, rest)
         return
+    }
+    if rest.writable_args || rest.borrow_mark != w.call_borrows.len() {
+        try w->finish_mut_args(mut out, src, arena, input, rest)
+    }
+    w.open_arg_calls -= 1
+    if w.open_arg_calls == 0 {
+        w.call_borrows->cut(0)
     }
     if rest.ok && rest.type_param != null && rest.type_arg != null {
         rest.ok = try w->call_bound(
@@ -1392,13 +1431,7 @@ fn (w: mut BodyWorkspace)->mismatch(
     } else {
         inferred_from = ""
     }
-    let p_name: String = input.formal_name(src, arena, call.node, call.target, k + skip)
-    let param: String
-    if p_name == "_" {
-        param = "its parameter ${k + skip + 1}"
-    } else {
-        param = "`${p_name}`"
-    }
+    let param: String = input.param_text(src, arena, call, k + skip)
     let fix: String
     if converts(t, expected) {
         // A `bool` literal is replaced by the number it gives, not converted.
