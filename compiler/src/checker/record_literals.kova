@@ -17,7 +17,8 @@ struct PendingRecord {
     poisoned: bool = false,
     hidden: bool = false,
     out_of_order: bool = false,
-    unavailable: bool = false,
+    // Checked as owned, then lent to the call it is the receiver of.
+    lent: bool = false,
 }
 
 fn (w: mut BodyWorkspace)->record_literal(
@@ -96,19 +97,25 @@ fn (w: mut BodyWorkspace)->record_literal(
         )
         return w->err(mut out)
     }
-    let unavailable: bool = (
-        !w.owns_record_literal(arena, node)
-        && !w.transfers_record_literal(arena, node, input, ty)
-        && !w.optional_literal_destination(arena, node, input, ty)
-        && fields.len() != 0
-    )
+    var lent: bool = false
+    if fields.len() != 0 {
+        let parts: LiteralParts = w.literal_parts(src, arena, input, node, ty, row)
+        match parts {
+            LiteralParts.Owned => {}
+            LiteralParts.Lent => lent = true
+            LiteralParts.Unported => {
+                w.refused = own parts.reason
+                return BodyError.OutsideSlice
+            }
+        }
+    }
     let pending = PendingRecord{
         row: row,
         variant: variant,
         node: node,
         base: w.args.len(),
         hidden: hidden,
-        unavailable: unavailable,
+        lent: lent,
         ..
     }
     return try w->record_next(mut out, src, arena, input, pending, mut diags)
@@ -201,41 +208,91 @@ fn (row: TypeRow).literal_members(variant: ?u32) []Field in row {
     return row.fields
 }
 
-fn (w: BodyWorkspace).owns_record_literal(arena: ast::Arena, node: ast::ExprRef) bool {
+// How a literal holds its fields (Zig's `Parts`): it owns them wherever it
+// is a value, as a call's argument, a returned or stored value, an operand or
+// a field of another literal, whatever takes it. Only a call that borrows
+// what it is made of leaves the fields where they are: a read-only
+// parameter (`lend_literal`, after the call is known) or the receiver of a
+// read-only method on its type, known here from what is written.
+enum LiteralParts {
+    Owned,
+    Lent,
+    Unported {
+        reason: String,
+    },
+}
+
+fn (w: BodyWorkspace).literal_parts(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    ty: checked::Type,
+    row: u32,
+) LiteralParts {
     let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
     if parent == null {
-        return false
+        return LiteralParts.Owned
     }
     match parent {
-        CheckFrame.Local, CheckFrame.RecordField => return true
-        CheckFrame.Assign => {
-            return w.decls[usize(parent.assign.decl)].once_scope != null && parent.assign.op == null
+        CheckFrame.Receiver => {
+            if !input.lent_receiver(src, arena, parent.node, node, row) {
+                return LiteralParts.Owned
+            }
+            // A plain literal's fields copy: reading them borrowed reads
+            // them owned. Owning parts would stay in their places.
+            if !input.types.is_plain(ty) {
+                return LiteralParts.Unported{
+                    reason: "a literal receiver whose fields a read-only method borrows",
+                }
+            }
+            return LiteralParts.Lent
+        }
+        CheckFrame.ArrayRun => {
+            // An array a call borrows lends its items too.
+            if parent.run.borrowed || parent.run.process || !input.list_item_storage(ty) {
+                return LiteralParts.Unported{ reason: "a record literal item of a borrowed array" }
+            }
+        }
+        CheckFrame.Ret => {
+            if input.view != null {
+                return LiteralParts.Unported{ reason: "a record literal returned as a view" }
+            }
+        }
+        _ => {}
+    }
+    return LiteralParts.Owned
+}
+
+// Zig's `borrowedReceiver`: a literal written right before the `.` of a
+// call of its type's function on a value that takes it read-only. A
+// marked or parenthesised one is just a value.
+fn (input: BodyInput).lent_receiver(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: ast::ExprRef,
+    node: ast::ExprRef,
+    row: u32,
+) bool {
+    let e: ast::Expr = arena.expr(call)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            if e.kind.arrow || e.kind.object != node {
+                return false
+            }
+            let k: ?u32 = input.attached_on(row, e.kind.name.text(src))
+            if k == null {
+                return false
+            }
+            let callee: Callee = input.attached[usize(k)]
+            if !callee.on_value || callee.types.params.len() == 0 {
+                return false
+            }
+            let p: ParamType = callee.types.params[0]
+            return !p.owned && !p.writable
         }
         _ => return false
     }
-}
-
-fn (w: BodyWorkspace).transfers_record_literal(
-    arena: ast::Arena,
-    node: ast::ExprRef,
-    input: BodyInput,
-    ty: checked::Type,
-) bool {
-    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
-    if parent != null {
-        match parent {
-            CheckFrame.Call, CheckFrame.Member => {
-                return input.plain_type(ty) || input.value_transport(ty)
-            }
-            CheckFrame.Ret => return input.view == null
-            CheckFrame.ArrayRun => {
-                return !parent.run.borrowed && !parent.run.process && input.list_item_storage(ty)
-            }
-            CheckFrame.Binary => return parent.binary.op.is_comparison()
-            _ => {}
-        }
-    }
-    return false
 }
 
 fn (w: mut BodyWorkspace)->record_next(
@@ -330,8 +387,8 @@ fn (w: mut BodyWorkspace)->record_next(
         return w->err(mut out)
     }
     let ty: checked::Type = checked::Type.of_named(record.row)
-    if record.unavailable || (!input.value_transport(ty) && input.record_row(ty) == null) {
-        w.refused = "a record literal without by-value storage in this context"
+    if !input.value_transport(ty) && input.record_row(ty) == null {
+        w.refused = "a record literal of a type without by-value storage"
         return BodyError.OutsideSlice
     }
     let loc: checked::Loc = w.loc(src, node.start)
@@ -356,8 +413,9 @@ fn (w: mut BodyWorkspace)->record_next(
     }
     w.args->cut(record.base)
     let variant: ?u32 = record.variant
+    let id: checked::ExprId
     if variant != null {
-        return out->add_expr(
+        id = out->add_expr(
             checked::Expr{
                 type: ty,
                 kind: checked::ExprKind.Variant{
@@ -369,8 +427,13 @@ fn (w: mut BodyWorkspace)->record_next(
                 ..
             },
         )
+    } else {
+        id = constant_struct(mut out, ty, items, loc)
     }
-    return constant_struct(mut out, ty, items, loc)
+    if record.lent {
+        try w->lend_literal(mut out, input, id)
+    }
+    return id
 }
 
 fn (w: mut BodyWorkspace)->record_field(
