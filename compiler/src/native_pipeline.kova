@@ -20,6 +20,8 @@ pub struct NativeSettings {
     pub raw_access_lines: bool = false,
     pub snapshot_copies: bool = false,
     pub split_record_init: bool = false,
+    pub tagged_return_home: bool = false,
+    pub owner_result_home: bool = false,
     pub input_views: bool = false,
     pub hoist_invariants: bool = false,
 }
@@ -148,7 +150,13 @@ pub fn (w: mut NativePipeline)->written_startup(
     w.transported->clear()
     w.native->begin_image(false)
     let root: core::PlanEntry = w.plan.entry_rows()[0]
-    try w.native->bind_private(w.plan, m, root, 0)
+    let f: checked::Function = planned_function(w.plan, m, root.function)
+    let name: ?checked::Text = f.identity
+    let shape: ?u32 = root.shape
+    if shape == null || name == null {
+        return NativeFault.Refused{ row: 0, reason: "no private prototype or identity" }
+    }
+    w.native->bind_private(w.plan, m.text(name), shape, 0)
     w.native.inputs.entry_count = 1
     var out: ImageBuild = new_image(false)
     try w.native->emit_startup(w.plan, m, settings, true, mut out)
@@ -169,20 +177,8 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     try w->plan_image(m, settings.plan)
     w.transported->clear()
     w.native->begin_image(false)
-    var targets = core::CallTargets.new()
     w.native->bind_cleanups(w.plan)
-    for i, job in w.plan.entry_rows() {
-        let row = u32(i)
-        let shape: ?u32 = job.shape
-        if shape == null || planned_function(w.plan, m, job.function).identity == null {
-            // This entry is not callable, but still occupies a Plan ordinal.
-            w.native.bindings->add(core::BindingSpace.Private, "", "")
-        } else {
-            try w.native->bind_private(w.plan, m, job, row)
-            let result: ?core::Lane = w.plan.shapes.shape(shape).result
-            targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
-        }
-    }
+    let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
     var out: ImageBuild = new_image(false)
     try w.native->emit_cleanups(w.plan, m, targets, step, mut out)
@@ -216,7 +212,6 @@ pub fn (w: mut NativePipeline)->written(
     if gap != null {
         return NativeFault.Refused{ row: STARTUP, reason: gap.clone() }
     }
-    var targets = core::CallTargets.new()
     w.transported->clear()
     w.native->begin_image(settings.record_graphs)
     if pack != null && w.plan.cleanup_runner() != null {
@@ -228,15 +223,10 @@ pub fn (w: mut NativePipeline)->written(
     }
     let count: u32 = u32(w.plan.entry_rows().len())
     w.native->bind_cleanups(w.plan)
+    let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     for i, job in w.plan.entry_rows() {
         let f: checked::Function = planned_function(w.plan, m, job.function)
-        let row = u32(i)
-        let shape: u32 = try private_admission(f, job, row, pack != null)
-        try w.native->bind_private(w.plan, m, job, row)
-        // Translate calls with their logical ABI. The transport rewrite
-        // changes both the callers' operands and the bound entries later.
-        let result: ?core::Lane = w.plan.shapes.shape(shape).result
-        targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
+        try private_admission(f, job, u32(i), pack != null, targets.get(job.function))
     }
     w.native->name_cleanups(w.plan)
     w.native->bind_displays(w.plan)
@@ -298,16 +288,16 @@ fn private_admission(
     job: core::PlanEntry,
     row: u32,
     has_pack: bool,
-) u32!NativeFault {
-    let shape: ?u32 = job.shape
-    if shape == null {
+    target: ?core::CallTarget,
+) !NativeFault {
+    if job.shape == null || f.identity == null {
         return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
     }
     if job.dev_operator {
         return NativeFault.Refused{ row: row, reason: "development operator optimisation disabled" }
     }
-    if job.result_home || f.place != checked::ResultPlace.None {
-        return NativeFault.Refused{ row: row, reason: "non-scalar result ABI" }
+    if target == null {
+        return NativeFault.Refused{ row: row, reason: "unported result home or place convention" }
     }
     let flags: ?std_assets::PackFlags = f.pack_flags
     if flags != null {
@@ -324,7 +314,6 @@ fn private_admission(
             }
         }
     }
-    return shape
 }
 
 fn (w: mut NativePipeline)->compile_private(
@@ -360,7 +349,11 @@ fn (w: mut NativePipeline)->compile_private(
     } else if f.runtime != null {
         return NativeFault.Refused{ row: row, reason: "no native entry recipe" }
     } else {
-        lowered = w->lower_written(m, settings, targets, f, shape)
+        let target: ?core::CallTarget = targets.get(job.function)
+        if target == null {
+            panic("an admitted body lost its call target")
+        }
+        lowered = w->lower_written(m, settings, targets, f, shape, target)
     }
     if lowered.error != null {
         return NativeFault.Lower{ row: row, fault: lowered.error }
@@ -411,10 +404,12 @@ fn (w: mut NativePipeline)->lower_written(
     targets: core::CallTargets,
     f: checked::Function,
     shape: core::Shape,
+    target: core::CallTarget,
 ) !core::LowerFault {
     let plan = core::BodyPlan{
         inputs: w.plan.shapes.entry_inputs(shape),
-        result: shape.result,
+        result: target.result,
+        result_home: target.result_home,
         empty_owners: List<core::EmptyOwnerLayout>.new(),
         checked: settings.plan.checks,
         compact_copies: !settings.plan.release,
@@ -422,17 +417,17 @@ fn (w: mut NativePipeline)->lower_written(
         split_record_init: settings.split_record_init,
         trace: settings.plan.trace,
         trace_name: core::trace_name(m, f),
+        entry_loc: f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. },
+        own_lines: !f.in_std || f.own_lines,
+        tagged_return_home: settings.tagged_return_home,
+        owner_result_home: settings.owner_result_home,
         raw_access_lines: settings.checked_heap && settings.raw_access_lines,
         literal_switches: settings.literal_switches,
         input_views: settings.input_views,
         hoist_invariants: settings.hoist_invariants,
         ..
     }
-    if w.plan.cleanup_runner() == null {
-        try w.lower->lower(m, f.body, plan, targets)
-    } else {
-        try w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
-    }
+    try w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
 }
 
 fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Function {
@@ -469,21 +464,47 @@ fn (b: mut NativeBackend)->begin_image(record_graphs: bool) {
     b.bindings->open(core::BindingSpace.Private)
 }
 
-fn (b: mut NativeBackend)->bind_private(
+/// Name every Plan ordinal, including those with no prototype. Callers can
+/// import a supported ABI even when the callee's body is refused.
+fn (b: mut NativeBackend)->bind_private_targets(
     p: core::Plan,
     m: checked::Module,
-    job: core::PlanEntry,
-    row: u32,
-) !NativeFault {
-    let shape: ?u32 = job.shape
-    let name: ?checked::Text = planned_function(p, m, job.function).identity
-    if shape == null || name == null {
-        return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
+) core::CallTargets {
+    var targets = core::CallTargets.new()
+    var types = core::Types.new()
+    for i, job in p.entry_rows() {
+        let row = u32(i)
+        let f: checked::Function = planned_function(p, m, job.function)
+        let shape: ?u32 = job.shape
+        let name: ?checked::Text = f.identity
+        if shape == null || name == null {
+            b.bindings->add(core::BindingSpace.Private, "", "")
+            continue
+        }
+        b->bind_private(p, m.text(name), shape, row)
+        let home: ?checked::ValueType = types->written_result_home(m, f, job)
+        if f.place != checked::ResultPlace.None || (job.result_home && home == null) {
+            continue
+        }
+        // Translate using the logical ABI. Transport rewrites both sides later.
+        targets->put(
+            job.function,
+            core::CallTarget{
+                entry: row,
+                result: p.shapes.shape(shape).result,
+                result_home: home,
+                ..
+            },
+        )
     }
+    return targets
+}
+
+fn (b: mut NativeBackend)->bind_private(p: core::Plan, name: []u8, shape: u32, row: u32) {
     let physical: u32 = p.physical_shape(shape)
     let id: u32 = b.inputs.shapes->copy_shape(p.shapes, physical)
     b.inputs.entries->put(row, id)
-    b.bindings->add(core::BindingSpace.Private, "kova", m.text(name))
+    b.bindings->add(core::BindingSpace.Private, "kova", name)
 }
 
 fn (b: mut NativeBackend)->emit_startup(
