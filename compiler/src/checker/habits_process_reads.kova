@@ -1,0 +1,276 @@
+//! Foreign calls that read this program's environment or process ID. The
+//! replacements take `Io` without adding an error result. A parent's ID
+//! has no replacement.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum ProcessRead implements std::Equality {
+    Pid,
+    ParentPid,
+    Environ,
+    Variable,
+}
+
+/// Keep only the first Io and the first two non-capability arguments. The
+/// second non-capability argument supplies a default only if it is text.
+struct ProcessReadArgs {
+    job: ProcessRead,
+    report: u32,
+    io: ?ast::ExprRef = null,
+    key: ?ast::ExprRef = null,
+    fallback: ?ast::ExprRef = null,
+    saw_default: bool = false,
+    go: bool = false,
+}
+
+fn (w: mut BodyWorkspace)->process_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    job: ProcessRead,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let go: bool = s.name == "Getenv"
+    let why: String
+    match job {
+        ProcessRead.Pid => why = "this program's process id is `process::pid(io)`, a `u32`"
+        ProcessRead.ParentPid => {
+            why = "a pid this program didn't start may be reused under it, so the parent's has no function"
+        }
+        ProcessRead.Environ => {
+            why = "the whole environment is `env::all(io)`, a `Map<String, String>` copied from it; one variable is `env::get(name, io)`"
+        }
+        ProcessRead.Variable => {
+            why = "one variable of this program's environment is `env::get(name, io)`, a `?String`, null where it isn't set"
+        }
+    }
+    let read = ProcessReadArgs{ job: job, report: u32(w.held.len()), go: go, .. }
+    let error: diag::Diagnostic = habit_error(
+        src,
+        s.missing_at(),
+        "unknown-function",
+        "${s.missing()}: ${why}",
+        "",
+    )
+    if args.len() == 0 {
+        diags.items->push(try w->process_read_fix(src, arena, input, s.node, read, own error))
+        return CallStart.Failed
+    }
+    w.held->push(own error)
+    let alone = AloneArgs{
+        node: s.node,
+        next: 0,
+        line: line,
+        then: AloneThen.ProcessRead{ read: read },
+        callbacks: false,
+        ..
+    }
+    return CallStart.Alone{ alone: alone, first: args[0] }
+}
+
+/// The argument itself, not a subexpression, can read a capability or a text
+/// literal even though the ordinary expression slice does not admit them.
+fn (w: BodyWorkspace).is_process_read_operand(arena: ast::Arena, node: ast::ExprRef) bool {
+    for parent in w.frames.items().reversed() {
+        match parent {
+            CheckFrame.Done => continue
+            CheckFrame.Alone => {
+                match parent.alone.then {
+                    AloneThen.ProcessRead => {
+                        let operand: ast::ExprRef = process_read_operand(
+                            arena,
+                            parent.alone,
+                            parent.alone.next,
+                        )
+                        return operand.strip_parens(arena) == node
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return false
+    }
+    return false
+}
+
+fn process_read_operand(arena: ast::Arena, call: AloneArgs, at: u32) ast::ExprRef {
+    return alone_operand(arena, call_args(arena, call.node)[usize(at)])
+}
+
+fn (w: mut BodyWorkspace)->process_read_next(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    rest: AloneArgs,
+    previous: ProcessReadArgs,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    var read: ProcessReadArgs = previous
+    let operand: ast::ExprRef = process_read_operand(arena, rest, rest.next - 1)
+    let cap: ?String = input.types.capability(t)
+    if cap == "std::Io" && read.io == null && read.job != ProcessRead.ParentPid {
+        read.io = operand
+    } else if cap == null && read.job == ProcessRead.Variable {
+        if read.key == null {
+            read.key = operand
+        } else if !read.saw_default {
+            read.saw_default = true
+            if t == checked::STRING {
+                read.fallback = operand
+            }
+        }
+    }
+    var next: AloneArgs = rest
+    next.then = AloneThen.ProcessRead{ read: read }
+    if w->schedule_alone(arena, next) {
+        return null
+    }
+    let error: diag::Diagnostic = w.held[usize(read.report)].clone()
+    diags.items->push(try w->process_read_fix(src, arena, input, rest.node, read, own error))
+    if !rest.line {
+        return w->err(mut out)
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->process_read_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    read: ProcessReadArgs,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    var diagnostic: diag::Diagnostic = own error
+    if read.job == ProcessRead.ParentPid {
+        diagnostic.fix = "give this program what it needs of its parent as an argument or an environment variable; this program's own is `process::pid(io)`"
+        return diagnostic
+    }
+    if read.job == ProcessRead.Variable && read.key == null {
+        diagnostic.fix = "write `env::get(name, io)`, with `import std::env` at the top of the file"
+        return diagnostic
+    }
+    let cap: String
+    let passed: ?ast::ExprRef = read.io
+    if passed != null {
+        cap = source_of(src, arena, passed)
+    } else {
+        cap = "io"
+    }
+    let path: String
+    if read.job == ProcessRead.Pid {
+        path = "std::process"
+    } else {
+        path = "std::env"
+    }
+    let bind: FixModule = input.scope.fix_module(input.modules, path)
+    let text: String
+    var note = ""
+    match read.job {
+        ProcessRead.Pid => text = "${bind.name}::pid(${cap})"
+        ProcessRead.ParentPid => panic("the parent's ID has no replacement")
+        ProcessRead.Environ => text = "${bind.name}::all(${cap})"
+        ProcessRead.Variable => {
+            let key: ?ast::ExprRef = read.key
+            if key == null {
+                panic("a variable read without a key")
+            }
+            let name: String = source_of(src, arena, key)
+            if read.go {
+                diagnostic.message->append("; Go's empty text there is `?? \"\"`")
+            }
+            let fallback: ?ast::ExprRef = read.fallback
+            if fallback != null {
+                text = "${bind.name}::get(${name}, ${cap}) ?? ${source_of(src, arena, fallback)}"
+            } else if read.go {
+                text = "${bind.name}::get(${name}, ${cap}) ?? \"\""
+            } else {
+                text = "${bind.name}::get(${name}, ${cap})"
+                let which: String
+                if name.len() >= 2 && name.starts_with("\"") && name.ends_with("\"") {
+                    which = "`${name[1..<(name.len() - 1)]}`"
+                } else {
+                    which = "it"
+                }
+                note = ", a `?String`, null where ${which} isn't set"
+            }
+        }
+    }
+    var replacement: HabitFix = HabitFix.whole(src, arena, node, text)
+    let has_edit: bool = replacement.edit.len() > 0
+    let declaration: String
+    let add_std: bool
+    let local: ?usize = w.find_local(src, "io")
+    if (
+        passed == null
+        && (local == null || input.types.capability(w.decls[local].type) != "std::Io")
+    ) {
+        let at: ?u32 = w.main_io_at
+        if at == null || local != null {
+            w.refused = "a process read whose fix must find or pass `io` beyond the entry point"
+            return BodyError.OutsideSlice
+        }
+        if has_edit {
+            replacement.edit->insert_at(
+                0,
+                diag::Piece{ start: at, end: at, text: "io: std::Io", .. },
+            )
+        }
+        let result: ?checked::Type = input.result
+        let ret: String
+        if result == null {
+            ret = ""
+        } else {
+            ret = " ${input.types.type_name(result)}"
+        }
+        declaration = ", and declare `io` on `main`: `fn main(io: std::Io)${ret}`"
+        add_std = !input.scope.imported(0)
+    } else {
+        declaration = ""
+        add_std = false
+    }
+    let module_import: ?String = bind.import_line
+    let imports: String
+    if module_import != null && add_std {
+        imports = "${module_import}\nimport std"
+        note->append(", with `${module_import}` and `import std` at the top of the file")
+    } else if module_import != null {
+        imports = module_import.clone()
+        note->append(", with `${module_import}` at the top of the file")
+    } else if add_std {
+        imports = "import std"
+        note->append(", with `import std` at the top of the file")
+    } else {
+        imports = ""
+    }
+    if has_edit && imports != "" {
+        replacement.edit->push(src.import_piece(input.scope.last_import, imports))
+    }
+    diagnostic.fix = "${replacement.words}${note}${declaration}"
+    diagnostic.edit = own replacement.edit
+    return diagnostic
+}
+
+/// On `main` the caller is start-up, so giving it `io` needs no call edits.
+/// This slice changes an empty parameter list; a signature with command-line
+/// arguments is outside the current body checker.
+fn main_io_at(src: diag::Source, f: ast::Fn) ?u32 {
+    if f.params.len() != 0 {
+        return null
+    }
+    let start: usize = usize(f.name.start)
+    let open: ?usize = src.text[start..<usize(f.open)].index_of("(")
+    if open == null {
+        return null
+    }
+    return u32(start + open + 1)
+}
