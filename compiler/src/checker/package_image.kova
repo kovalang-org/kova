@@ -33,6 +33,8 @@ pub struct PackageImage {
     // The std templates the walk specializes, after `functions` (std_instances).
     std_templates: List<StdTemplate> = List<StdTemplate>.new(),
     std_owners: Map<usize, String> = Map<usize, String>.new(),
+    // Each instance's type arguments as its identity spells them.
+    instance_keys: List<?String> = List<?String>.new(),
     // The written std pack of a development build, which instances link
     // from (std_instances); the command takes it back for the link.
     pub pack: ?std_assets::Pack = null,
@@ -141,16 +143,33 @@ fn (image: mut PackageImage)->publish_types(
         return image.gap.clone()
     }
     // Instances may make types, so they are made before the layouts.
-    let walk: WitnessReplay = image->instantiate(mut types, mut templates)
+    let walk: WitnessReplay = image->instantiate(mut types, mut templates, units, packages)
     for instance in walk.instance_rows() {
         let gap: ?InstanceGap = instance.gap
         if instance.reached && gap != null {
             return CheckGap.of(units[0].src, 0, "executable generic instance: ${gap.text()}")
         }
-        for arg in walk.arguments(instance.type_args) {
-            if instance.pack_flags == null && (builtin_name(arg) == null || !instance_scalar(arg)) {
-                return CheckGap.of(units[0].src, 0, "executable generic instance of a named type")
+        // A local template's instance stays in the scalar slice.
+        if instance.signature < image.functions.len() {
+            for arg in walk.arguments(instance.type_args) {
+                if builtin_name(arg) == null || !instance_scalar(arg) {
+                    return CheckGap.of(
+                        units[0].src,
+                        0,
+                        "executable generic instance of a named type",
+                    )
+                }
             }
+        }
+    }
+    image->name_instances(mut types, walk)
+    for i, instance in walk.instance_rows() {
+        if instance.reached && image.instance_keys[i] == null {
+            return CheckGap.of(
+                units[0].src,
+                0,
+                "executable generic instance of a type argument without an identity",
+            )
         }
     }
     if walk.implementing_unreached() {
@@ -160,7 +179,6 @@ fn (image: mut PackageImage)->publish_types(
             "a function that implements an interface, reached by no other",
         )
     }
-    image->name_std_owners(mut types, walk)
     image.walk = own walk
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
@@ -237,8 +255,13 @@ fn local_image_type(
 fn (image: mut PackageImage)->instantiate(
     types: mut TypeStore,
     templates: mut StdTemplates,
+    units: []Unit,
+    packages: package::Packages,
 ) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
+    for unit in units {
+        reach.namespaces->push(image_namespace(unit.src, packages))
+    }
     reach.hashing = image.hashing
     for i, f in image.functions {
         reach->add_body(i, image.module.bodies, f.body, true)
@@ -311,14 +334,14 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
         if owner != null {
             row.owner = m->intern(owner)
         }
+        // Zig's `body_identity.instance`: none for arguments it can't spell.
         let parent: ?checked::Text = row.identity
-        if parent != null {
+        let args: ?String = image.instance_keys[i]
+        if parent != null && args != null {
             let template: String = String.over(m.text(parent)).clone()
-            let args: ?String = instance_argument_key(walk.arguments(instance.type_args))
-            if args == null {
-                panic("an instance argument without a spelling")
-            }
             row.identity = m->intern("I${template.len()}:${template}${args}")
+        } else {
+            row.identity = null
         }
         let body: ?checked::BodyId = instance.body
         row.reached = instance.reached && body != null

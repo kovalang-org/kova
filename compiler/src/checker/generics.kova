@@ -189,6 +189,10 @@ struct InstanceCopy {
     // Substitute compound types (std_instances); a local template keeps the
     // scalar slice's bare and optional parameters.
     compound: bool = false,
+    // The copy hashes a value (`ExprKind.Hash`).
+    hashes: bool = false,
+    // The instance's slot, which keys its facts.
+    slot: u32 = 0,
 }
 
 fn InstanceCopy.new(
@@ -262,12 +266,16 @@ fn (c: mut InstanceCopy)->copy_call(
     original: checked::Call,
     site: DirectSite,
 ) ?checked::Call {
-    if original.through != null {
-        return null
-    }
     var call: checked::Call = original
+    let through: ?checked::ExprId = original.through
     let target: ?u32 = c.targets.get(site.key())
-    if target != null {
+    if through != null {
+        // A call of a function value names no function to specialize.
+        if !c.compound || call.type_args.count != 0 {
+            return null
+        }
+        call.through = c->copy_expr(mut types, mut out, through)
+    } else if target != null {
         call.func = target
     } else if call.type_args.count != 0 {
         return null
@@ -675,9 +683,22 @@ fn (c: mut InstanceCopy)->patch_expr(
         checked::ExprKind.TaskSlot,
         checked::ExprKind.GroupError,
         checked::ExprKind.PtrNull => {}
-        // The compiler writes a hash by the concrete type's own; anonymous
-        // functions are copied with their parent, which the copier doesn't.
-        checked::ExprKind.Hash, checked::ExprKind.Anon => return false
+        // The compiler writes a hash by the concrete type's own: the
+        // walk reaches std's hashes for it, as Zig's `hashed` does.
+        checked::ExprKind.Hash => {
+            if !c.compound {
+                return false
+            }
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+            c.hashes = true
+        }
+        // An anonymous function is its parent's anon of the same index,
+        // copied with the parent's (`anons`).
+        checked::ExprKind.Anon => {
+            if !c.compound {
+                return false
+            }
+        }
         checked::ExprKind.Func => {
             if e.kind.type_args.count != 0 {
                 return false
@@ -923,6 +944,11 @@ fn (c: mut InstanceCopy)->copy_tree(
     if stmts == null {
         return false
     }
+    let anons: ?checked::Run<checked::Anon> = c->anons(mut types, mut out, body.anons)
+    if anons == null {
+        return false
+    }
+    body.anons = anons
     for c.pending.len() != 0 {
         let e: checked::ExprId = c.pending->pop(0)
         if !c->patch_expr(mut types, mut out, e) {
@@ -932,6 +958,85 @@ fn (c: mut InstanceCopy)->copy_tree(
     body.locals = out->add_locals(locals)
     body.stmts = stmts
     return true
+}
+
+// The anonymous functions of a copied body, in their order (an `Anon`
+// expression names its parent's by index): each body's locals, statements
+// and own anons copied, its facts the template's with the type overlay.
+fn (c: mut InstanceCopy)->anons(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::Anon>,
+) ?checked::Run<checked::Anon> {
+    if run.count == 0 {
+        return run
+    }
+    let copied: checked::Run<checked::Anon> = out->reserve_anons(run.count)
+    for i in 0..<run.count {
+        var anon: checked::Anon = out.anon_run(run)[usize(i)]
+        var body: checked::Body = out.body(anon.body)
+        let facts: ?checked::FactsId = body.facts
+        if facts == null {
+            return null
+        }
+        var locals = List<checked::Local>.new()
+        for original in out.local_run(body.locals) {
+            var local: checked::Local = original
+            local.type = c->concrete(mut types, local.type)
+            locals->push(local)
+        }
+        let stmts: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, body.stmts)
+        if stmts == null {
+            return null
+        }
+        let nested: ?checked::Run<checked::Anon> = c->anons(mut types, mut out, body.anons)
+        if nested == null || body.formats.count != 0 || body.calls_c {
+            return null
+        }
+        var captures = List<checked::AnonCapture>.new()
+        for k in 0..<anon.captures.count {
+            var copy: checked::AnonCapture = out.anon_capture_run(anon.captures)[usize(k)]
+            copy.value = c->copy_expr(mut types, mut out, copy.value)
+            captures->push(copy)
+        }
+        body.locals = out->add_locals(locals)
+        body.stmts = stmts
+        body.anons = nested
+        body.facts = c->overlay(mut types, mut out, facts)
+        anon.body = out->add_body(body)
+        anon.captures = out->add_anon_captures(captures)
+        let ret: ?checked::Type = anon.ret
+        if ret != null {
+            anon.ret = c->concrete(mut types, ret)
+        }
+        out->set_anon(copied.start + i, anon)
+    }
+    return copied
+}
+
+// The template's facts `facts` as the instance's: each value's type made
+// concrete in an overlay, keyed by the instance's slot.
+fn (c: mut InstanceCopy)->overlay(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    facts: checked::FactsId,
+) checked::FactsId {
+    var packet: checked::Facts = out.fact_rows().facts(facts)
+    let template: checked::Template = out.fact_rows().template(packet.template)
+    var overlay = List<checked::TypeEdit>.new()
+    for i, value in out.fact_rows().value_rows(template) {
+        let concrete: checked::Type = c->concrete(mut types, value.source)
+        if concrete != value.source {
+            overlay->push(checked::TypeEdit{ value: u32(i), type: concrete })
+        }
+    }
+    packet.key.instance = c.slot
+    packet.type_edits = out->fact_rows()->push_type_edits(overlay)
+    let published: checked::FactsId!checked::FactError = out->fact_rows()->publish_facts(packet)
+    if published.error != null {
+        panic("an invalid specialization overlay")
+    }
+    return published
 }
 
 fn (c: mut InstanceCopy)->publish(
@@ -958,7 +1063,7 @@ fn (c: mut InstanceCopy)->publish(
         sig.owner != null
         || (sig.view != null && !c.compound)
         || sig.place != 0
-        || sig.iterator_
+        || (sig.iterator_ && !c.compound)
         || (
             result != null
             && !c.compound
@@ -966,31 +1071,19 @@ fn (c: mut InstanceCopy)->publish(
             && !scalar_optional(c->concrete(mut types, result))
         )
         || body.formats.count != 0
-        || body.anons.count != 0
+        || (body.anons.count != 0 && !c.compound)
         || body.calls_c
     ) {
         return InstanceGap.BodyForm
     }
-    var packet: checked::Facts = out.fact_rows().facts(facts)
+    let packet: checked::Facts = out.fact_rows().facts(facts)
     let template: checked::Template = out.fact_rows().template(packet.template)
+    c.slot = slot
     let mark: checked::BodyMark = out->mark()
     if !c->copy_tree(mut types, mut out, mut body, template) {
         out->rollback(mark)
         return InstanceGap.BodyForm
     }
-    var overlay = List<checked::TypeEdit>.new()
-    for i, value in out.fact_rows().value_rows(template) {
-        let concrete: checked::Type = c->concrete(mut types, value.source)
-        if concrete != value.source {
-            overlay->push(checked::TypeEdit{ value: u32(i), type: concrete })
-        }
-    }
-    packet.key.instance = slot
-    packet.type_edits = out->fact_rows()->push_type_edits(overlay)
-    let published: checked::FactsId!checked::FactError = out->fact_rows()->publish_facts(packet)
-    if published.error != null {
-        panic("an invalid specialization overlay")
-    }
-    body.facts = published
+    body.facts = c->overlay(mut types, mut out, facts)
     return out->publish(body)
 }

@@ -243,10 +243,13 @@ fn (image: PackageImage).std_template(signature: usize) ?StdTemplate {
     return image.std_templates[signature - image.functions.len()]
 }
 
-// The owner type names of the published std instances, made while the
-// type store is alive.
-fn (image: mut PackageImage)->name_std_owners(types: mut TypeStore, walk: WitnessReplay) {
+// Each instance's type arguments as its identity spells them, and the
+// owner type names of the published std instances, made while the type
+// store is alive.
+fn (image: mut PackageImage)->name_instances(types: mut TypeStore, walk: WitnessReplay) {
     for i, instance in walk.instance_rows() {
+        let key: ?String = walk.instance_argument_key(mut types, walk.arguments(instance.type_args))
+        image.instance_keys->push(own key)
         let template: ?StdTemplate = image.std_template(instance.signature)
         if template == null || instance.body == null {
             continue
@@ -300,24 +303,144 @@ fn (image: PackageImage).std_link(
     return StdLink{ slot: slot, parent: own parent, params: own params, function: f }
 }
 
+// The type arguments an instance is copied with. A std template's takes
+// any concrete type, as Zig's sealed specialization does: the copy keeps
+// the template's facts under a type overlay, and a call of a constraint's
+// function is refused (`std_constraint_call`). A local template's stays in
+// the scalar slice.
+fn (w: WitnessReplay).admits_arguments(
+    types: TypeStore,
+    signature: usize,
+    params: []checked::Type,
+    args: []checked::Type,
+) bool {
+    if signature >= w.declared {
+        return params.len() == args.len()
+    }
+    return types.instance_arguments(params, args)
+}
+
+// A call of a function a constraint of `std` grants (`T: std::Clone`'s
+// `clone`) or an interface requires of the type: Zig's `callVia` calls the
+// type argument's own, which this port doesn't resolve yet, so the call
+// has no concrete target.
+fn (w: WitnessReplay).std_constraint_call(types: TypeStore, slot: u32) bool {
+    let library: ?Prefix = types.installed()
+    if slot >= w.prefix || library == null {
+        return false
+    }
+    let sig: PublishedSignature!RowError = library.table_signature(slot)
+    if sig.error != null {
+        return true
+    }
+    let read: PublishedSignature = sig
+    return read.kind == SignatureKind.Constraint || read.kind == SignatureKind.Required
+}
+
+// A reached instance that hashes reaches std's hashes, as Zig's `hashed`
+// makes `instantiate` reach them: of integers, of strings and their mix.
+fn (w: WitnessReplay).hash_demands(slots: mut Set<u32>) {
+    let hashing: ?checked::Hashing = w.hashing
+    if w.std_hashes && hashing != null {
+        slots->add(hashing.int)
+        slots->add(hashing.string)
+        slots->add(hashing.mix)
+    }
+}
+
 // `args` as an instance identity spells them (Zig's `body_identity`
-// `arguments`), for arguments the walk can spell before the image's rows
-// exist: built-in types, optional or not. Null for any other.
-fn instance_argument_key(args: []checked::Type) ?String {
+// `arguments`, not a receipt's). Null when one has no spelling there: an
+// open type, a parameter, a function or C type, or `err`.
+fn (w: WitnessReplay).instance_argument_key(types: mut TypeStore, args: []checked::Type) ?String {
     var key: String = "${args.len()}:"
     for t in args {
-        var at: checked::Type = t
-        for at.is_optional() {
-            key->append("?")
-            at = at.item()
-        }
-        if at.named_index() != null || at.is_union() || at == checked::ERR || at == checked::VOID {
+        if !w.spell_type(mut types, t, mut key) {
             return null
         }
-        let name: String = checked::BUILTIN_NAMES[usize(at.word())]
-        key->append("B${name.len()}:${name}")
     }
     return key
+}
+
+// `t` as Zig's `body_identity.writeType` spells it: a built-in by name, a
+// named type by its declaration's namespace and name, then its arguments.
+fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mut String) bool {
+    if t.is_optional() {
+        out->append("?")
+        return w.spell_type(mut types, t.item(), mut out)
+    }
+    if t.is_union() {
+        out->append("!")
+        return (
+            w.spell_type(mut types, t.union_value(), mut out)
+            && w.spell_type(mut types, t.union_error(), mut out)
+        )
+    }
+    if t == checked::ERR {
+        return false
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        let name: String = checked::BUILTIN_NAMES[usize(t.word())]
+        out->append("B${name.len()}:${name}")
+        return true
+    }
+    if types->demand_type(t) == checked::ERR {
+        return false
+    }
+    let row: TypeRow = types.row(i)
+    if row.open || row.param || row.c_record != null || row.func != null {
+        return false
+    }
+    let args: List<checked::Type> = row.args.clone()
+    let count: ?u64 = row.array
+    let pointer: bool = row.pointer
+    let decl: u32 = row.decl(i)
+    if pointer || count != null {
+        if count != null {
+            out->append("A${count}:")
+        } else {
+            out->append("*")
+        }
+        return args.len() == 1 && w.spell_type(mut types, args[0], mut out)
+    }
+    if types->demand_type(checked::Type.of_named(decl)) == checked::ERR {
+        return false
+    }
+    let origin: TypeRow = types.row(decl)
+    let name: String = origin.declared_name.clone() ?? origin.name.clone()
+    let space: ?String = w.type_namespace(types, origin.src)
+    if space == null {
+        return false
+    }
+    out->append("N${space}${name.len()}:${name}${args.len()}:")
+    for a in args {
+        if !w.spell_type(mut types, a, mut out) {
+            return false
+        }
+    }
+    return true
+}
+
+// Zig's `body_identity.namespace` of a declaration's file: `S` and the
+// module for a file of `std`, the package's own (`namespaces`) for one of
+// the package's files.
+fn (w: WitnessReplay).type_namespace(types: TypeStore, src: SourceRef) ?String {
+    match src {
+        SourceRef.File => {
+            if usize(src.index) < w.namespaces.len() {
+                return w.namespaces[usize(src.index)].clone()
+            }
+        }
+        SourceRef.Std => {
+            let prefix: ?Prefix = types.installed()
+            if prefix != null && usize(src.index) < prefix.std_files().len() {
+                let module: String = prefix.std_files().at(usize(src.index)).module.clone()
+                return "S${module.len()}:${module}"
+            }
+        }
+        SourceRef.Object => {}
+    }
+    return null
 }
 
 // A development build links an instance of a std template the written pack
@@ -338,7 +461,7 @@ fn (w: mut WitnessReplay)->link_std_instance(
     }
     let link: StdLink = w.std_links[f.signature - w.declared]
     let parent: ?String = link.parent
-    let key: ?String = instance_argument_key(w.arguments(f.type_args))
+    let key: ?String = w.instance_argument_key(mut types, w.arguments(f.type_args))
     if parent == null || key == null {
         return false
     }
