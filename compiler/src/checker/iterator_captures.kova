@@ -1,5 +1,8 @@
-//! Collect free locals from a checked iterator pass. Reuse a nested pass's
-//! captures, walking only its call here, so a deep walk does not re-scan
+//! Collect the free locals of a checked iterator pass and their uses, as
+//! one walk over every checked form. Reads, borrows and moves come from
+//! the operands. Writes come from the write counts the check of the pass
+//! moved, so no form needs its own write rule. A nested pass's captures
+//! are reused, walking only its call here, so a deep walk does not re-scan
 //! every nested pass for every enclosing pass.
 
 import kova_selfhost::checked
@@ -10,6 +13,7 @@ enum CaptureTurn {
         run: checked::Run<checked::Stmt>,
         next: u32,
     },
+    // `borrow`: the walk reaches the base of a place, not only its value.
     Expr {
         id: checked::ExprId,
         borrow: bool,
@@ -20,6 +24,8 @@ struct CaptureWalk {
     first: u32,
     uses: Map<u32, checked::Uses> = Map<u32, checked::Uses>.new(),
     todo: work::Work<CaptureTurn>,
+    // A call argument the check recorded no parameter mode for.
+    unrecorded: bool = false,
 }
 
 fn (c: mut CaptureWalk)->note(local: u32, use: checked::Uses) {
@@ -37,9 +43,22 @@ fn (c: mut CaptureWalk)->note(local: u32, use: checked::Uses) {
     }
 }
 
-fn (c: mut CaptureWalk)->expression(id: ?checked::ExprId, borrow: bool) {
+fn (c: mut CaptureWalk)->expression(id: ?checked::ExprId) {
     if id != null {
-        c.todo->push(CaptureTurn.Expr{ id: id, borrow: borrow })
+        c.todo->push(CaptureTurn.Expr{ id: id, borrow: false })
+    }
+}
+
+// A borrow reaches the base of a place, not the values used to find it.
+fn (c: mut CaptureWalk)->borrow(id: ?checked::ExprId) {
+    if id != null {
+        c.todo->push(CaptureTurn.Expr{ id: id, borrow: true })
+    }
+}
+
+fn (c: mut CaptureWalk)->expressions(ids: []checked::ExprId) {
+    for id in ids {
+        c->expression(id)
     }
 }
 
@@ -49,169 +68,411 @@ fn (c: mut CaptureWalk)->statements(run: checked::Run<checked::Stmt>) {
     }
 }
 
-fn (c: mut CaptureWalk)->capture_stmt(
+fn (c: mut CaptureWalk)->statement(id: ?checked::StmtId) {
+    if id != null {
+        c->statements(checked::Run<checked::Stmt>{ start: id.index, count: 1 })
+    }
+}
+
+fn (c: mut CaptureWalk)->blocks(blocks: []checked::Block) {
+    for block in blocks {
+        c->statements(block.stmts)
+        c->expression(block.value)
+    }
+}
+
+fn (c: mut CaptureWalk)->steps(steps: []checked::PathStep) {
+    for step in steps {
+        match step {
+            checked::PathStep.Item => c->expression(step.at.index)
+            _ => {}
+        }
+    }
+}
+
+fn (c: mut CaptureWalk)->slicing(s: checked::Slicing) {
+    c->borrow(s.object)
+    c->expression(s.start)
+    c->expression(s.end)
+}
+
+fn (c: mut CaptureWalk)->foreign(args: []checked::ForeignArg) {
+    for a in args {
+        match a {
+            checked::ForeignArg.Value => c->expression(a.value)
+            checked::ForeignArg.Null => {}
+            checked::ForeignArg.Pointer => c->expression(a.value)
+            checked::ForeignArg.Read => c->expression(a.value)
+            checked::ForeignArg.Borrowed => c->expression(a.value)
+            checked::ForeignArg.Context => c->expression(a.value)
+            checked::ForeignArg.Items => c->expression(a.value)
+            checked::ForeignArg.String => c->expression(a.value)
+            checked::ForeignArg.Counted => c->expression(a.value)
+        }
+    }
+}
+
+// Items of a borrowed literal: a primitive is read, anything else borrowed.
+fn (c: mut CaptureWalk)->borrow_items(
     out: checked::Bodies,
-    decls: []LocalDecl,
+    types: TypeStore,
+    items: checked::ExprRun,
+) {
+    for item in out.item_run(items) {
+        if types.primitive(out.expr(item).type) {
+            c->expression(item)
+        } else {
+            c->borrow(item)
+        }
+    }
+}
+
+// The check recorded, by argument, whether a call borrows it: a read-only
+// parameter given a value that isn't copied, or the one its view result
+// lies in. A copied argument is read whatever its mode.
+fn (c: mut CaptureWalk)->call(
+    out: checked::Bodies,
+    types: TypeStore,
+    modes: Map<u32, bool>,
+    call: checked::Call,
+) {
+    for arg in out.item_run(call.args) {
+        let borrowed: ?bool = modes.get(arg.index)
+        if borrowed == null {
+            if !types.primitive(out.expr(arg).type) {
+                c.unrecorded = true
+            }
+            c->expression(arg)
+        } else if borrowed {
+            c->borrow(arg)
+        } else {
+            c->expression(arg)
+        }
+    }
+    c->expression(call.through)
+}
+
+fn (w: BodyWorkspace).capture_stmt(
+    c: mut CaptureWalk,
+    out: checked::Bodies,
+    types: TypeStore,
+    view: bool,
     stmt: checked::Stmt,
-) bool {
+) {
     match stmt {
-        checked::Stmt.Local => c->expression(stmt.value, decls[usize(stmt.local)].lies.count != 0)
+        checked::Stmt.Local => {
+            let value: ?checked::ExprId = stmt.value
+            // A read-only binding of a non-plain place names the place; an
+            // initializer that produces an owner isn't a place.
+            if (
+                value != null
+                && !w.decls[usize(stmt.local)].mutable
+                && !types.is_plain(out.expr(value).type)
+            ) {
+                c->borrow(value)
+            } else {
+                c->expression(value)
+            }
+        }
         checked::Stmt.Assign => {
             let a: checked::Assign = stmt.assign
-            if a.bind != null {
-                return false
+            c->note(a.local, checked::Uses{ read: a.op != null || a.func != null, .. })
+            if (
+                a.path.count == 0
+                && w.decls[usize(a.local)].once_scope != null
+                && !types.is_plain(out.expr(a.value).type)
+            ) {
+                c->expression(a.bind)
+                c->borrow(a.value)
+            } else {
+                c->steps(out.step_run(a.path))
+                c->expression(a.value)
+                c->expression(a.bind)
             }
-            // A store to a part writes the local; its indices are read here.
-            c->note(a.local, checked::Uses{ read: a.op != null || a.func != null, write: true, .. })
-            for step in out.step_run(a.path) {
-                match step {
-                    checked::PathStep.Item => c->expression(step.at.index, false)
-                    _ => {}
-                }
-            }
-            c->expression(a.value, false)
         }
-        checked::Stmt.Call => return c->capture_call(out, stmt.call)
-        checked::Stmt.Ret => c->expression(stmt.value, false)
-        checked::Stmt.Yield => c->expression(stmt.value, false)
+        checked::Stmt.Call => c->call(out, types, w.capture_args, stmt.call)
+        checked::Stmt.Eval => c->expression(stmt.value)
+        checked::Stmt.Ret => {
+            if view {
+                c->borrow(stmt.value)
+            } else {
+                c->expression(stmt.value)
+            }
+        }
+        checked::Stmt.Yield => {
+            if view {
+                c->borrow(stmt.value)
+            } else {
+                c->expression(stmt.value)
+            }
+        }
         checked::Stmt.If => {
-            for cond in out.item_run(stmt.conds) {
-                c->expression(cond, false)
-            }
-            for arm in out.block_run(stmt.blocks) {
-                c->statements(arm.stmts)
-                c->expression(arm.value, false)
-            }
+            c->expressions(out.item_run(stmt.conds))
+            c->blocks(out.block_run(stmt.blocks))
         }
-        checked::Stmt.Range => {
-            c->expression(stmt.range.start, false)
-            c->expression(stmt.range.end, false)
-            c->statements(stmt.range.body)
+        checked::Stmt.Match => {
+            let m: checked::Match = stmt.match_
+            c->expression(m.subject)
+            c->blocks(out.block_run(m.blocks))
+            let more: ?checked::BlockId = m.null_block
+            if more != null {
+                c->blocks([out.block(more)])
+            }
         }
         checked::Stmt.Loop => {
-            c->expression(stmt.cond, false)
+            c->expression(stmt.cond)
             c->statements(stmt.body)
         }
+        checked::Stmt.Range => {
+            c->expression(stmt.range.start)
+            c->expression(stmt.range.end)
+            c->statements(stmt.range.body)
+        }
+        // A `chunks(n)` count is outside the walk, as Zig's walk has it.
+        checked::Stmt.Each => {
+            c->borrow(stmt.each.list)
+            c->statements(stmt.each.body)
+        }
+        // The nested header runs here; its body's uses are its captures.
         checked::Stmt.Iterate => {
-            for arg in out.item_run(stmt.iterate.call.args) {
-                c->expression(arg, false)
-            }
+            c->call(out, types, w.capture_args, stmt.iterate.call)
             for capture in out.iter_capture_run(stmt.iterate.captures) {
                 c->note(capture.local, capture.uses)
             }
         }
-        checked::Stmt.Each => {
-            if stmt.each.chunk != null {
-                return false
-            }
-            c->expression(stmt.each.list, true)
-            c->statements(stmt.each.body)
-        }
+        checked::Stmt.Break, checked::Stmt.Continue, checked::Stmt.AdoptRun => {}
+        checked::Stmt.Panic => c->expression(stmt.message)
+        checked::Stmt.DebugPrint => c->expression(stmt.line)
         checked::Stmt.Block => c->statements(stmt.stmts)
-        checked::Stmt.Eval => c->expression(stmt.value, false)
-        checked::Stmt.Panic => c->expression(stmt.message, false)
-        checked::Stmt.DebugPrint => c->expression(stmt.line, false)
-        checked::Stmt.Break, checked::Stmt.Continue => {}
+        checked::Stmt.PtrWrite => c->expressions([stmt.ptr, stmt.value])
+        checked::Stmt.PtrFree => c->expression(stmt.ptr)
+        checked::Stmt.PtrCopy => c->expressions([stmt.to, stmt.from, stmt.count])
+        checked::Stmt.CopyRun => {
+            let r: checked::CopyRun = stmt.copy
+            c->note(r.local, checked::Uses{ .. })
+            c->steps(out.step_run(r.path))
+            c->expression(r.start)
+            c->expression(r.end)
+            c->expression(r.src)
+        }
+        checked::Stmt.Group => {
+            let g: checked::Group = stmt.group
+            c->expression(g.cap)
+            c->expression(g.limit)
+            c->statements(g.body)
+            c->expression(g.fail)
+        }
+        checked::Stmt.Spawn => {
+            let s: checked::Spawn = stmt.spawn_
+            c->note(s.group, checked::Uses{ borrow: true, .. })
+            c->call(out, types, w.capture_args, s.call)
+            c->statement(s.write)
+            c->expressions(out.item_run(s.slots))
+        }
+        checked::Stmt.Lock => {
+            c->borrow(stmt.lock_.mutex)
+            c->statements(stmt.lock_.body)
+        }
+    }
+}
+
+// The base a borrow reaches: through fields, payloads and items to a local.
+// Any other operand is walked for its value.
+fn (c: mut CaptureWalk)->capture_borrow(expr: checked::ExprKind) bool {
+    match expr {
+        checked::ExprKind.Local => {
+            c->note(expr.local, checked::Uses{ read: true, borrow: true, .. })
+        }
+        checked::ExprKind.Field => c->borrow(expr.object)
+        checked::ExprKind.Payload => c->borrow(expr.operand)
+        checked::ExprKind.ErrorOf => c->borrow(expr.operand)
+        checked::ExprKind.Wrap => c->borrow(expr.operand)
+        checked::ExprKind.Ok => c->borrow(expr.operand)
+        checked::ExprKind.PlaceBound => {
+            c->expression(expr.call)
+            c->borrow(expr.then)
+        }
+        checked::ExprKind.ListIndex => {
+            c->expression(expr.at.index)
+            c->borrow(expr.object)
+        }
         _ => return false
     }
     return true
 }
 
-// Follow the environment of a callback passed with scalar copies. Other
-// calls still need the parameter modes and borrowed-result origins here.
-fn (c: mut CaptureWalk)->capture_call(out: checked::Bodies, call: checked::Call) bool {
-    var callback: bool = false
-    c->expression(call.through, false)
-    for arg in out.item_run(call.args) {
-        let value: checked::Expr = out.expr(arg)
-        match value.kind {
-            checked::ExprKind.Anon => callback = true
-            _ => {
-                if !scalar(value.type) {
-                    return false
-                }
-            }
-        }
-        c->expression(arg, false)
-    }
-    return callback
-}
-
-fn (c: mut CaptureWalk)->capture_expr(
+fn (w: BodyWorkspace).capture_expr(
+    c: mut CaptureWalk,
     out: checked::Bodies,
-    children: []checked::Anon,
+    types: TypeStore,
     expr: checked::ExprKind,
-    borrow: bool,
-) bool {
+) {
     match expr {
-        checked::ExprKind.Local => {
-            c->note(expr.local, checked::Uses{ read: true, borrow: borrow, .. })
+        checked::ExprKind.Local => c->note(expr.local, checked::Uses{ read: true, .. })
+        checked::ExprKind.Moved => c->note(expr.local, checked::Uses{ move: true, .. })
+        checked::ExprKind.Taken => {
+            c->note(expr.local, checked::Uses{ move: true, .. })
+            c->expression(expr.projection)
         }
-        checked::ExprKind.Call => return c->capture_call(out, expr.call)
+        checked::ExprKind.Ref => {
+            c->note(expr.local, checked::Uses{ read: true, borrow: true, .. })
+            c->steps(out.step_run(expr.path))
+        }
+        // The anonymous body's locals are in another frame: its checked
+        // captures name the reads at this construction site.
         checked::ExprKind.Anon => {
-            for capture in out.anon_capture_run(children[usize(expr.anon)].captures) {
+            for capture in out.anon_capture_run(w.closures.children[usize(expr.anon)].captures) {
                 c->note(capture.local, checked::Uses{ read: true, borrow: true, .. })
             }
         }
-        checked::ExprKind.Field => c->expression(expr.object, borrow)
-        checked::ExprKind.ListIndex => {
-            c->expression(expr.at.index, false)
-            c->expression(expr.object, borrow)
+        checked::ExprKind.AsSlice => c->borrow(expr.operand)
+        checked::ExprKind.ArraySlice => c->borrow(expr.operand)
+        checked::ExprKind.StrBytes => c->borrow(expr.operand)
+        checked::ExprKind.BytesStr => c->borrow(expr.operand)
+        checked::ExprKind.BorrowedSlice => c->borrow(expr.operand)
+        checked::ExprKind.BorrowedItems => c->borrow_items(out, types, expr.items)
+        checked::ExprKind.StructLit => {
+            if expr.view || expr.borrowed {
+                c->borrow_items(out, types, expr.fields)
+            } else {
+                c->expressions(out.item_run(expr.fields))
+            }
         }
-        checked::ExprKind.ArraySlice => c->expression(expr.operand, true)
-        checked::ExprKind.AsSlice => c->expression(expr.operand, true)
-        checked::ExprKind.StrBytes => c->expression(expr.operand, true)
-        checked::ExprKind.StrLen => c->expression(expr.operand, false)
-        checked::ExprKind.Binary => {
-            c->expression(expr.lhs, false)
-            c->expression(expr.rhs, false)
+        checked::ExprKind.Variant => {
+            if expr.borrowed {
+                c->borrow_items(out, types, expr.fields)
+            } else {
+                c->expressions(out.item_run(expr.fields))
+            }
         }
-        checked::ExprKind.Convert => c->expression(expr.operand, false)
-        checked::ExprKind.Neg => c->expression(expr.operand, false)
-        checked::ExprKind.BitNot => c->expression(expr.operand, false)
-        checked::ExprKind.Not => c->expression(expr.operand, false)
-        checked::ExprKind.Moved => c->note(expr.local, checked::Uses{ move: true, .. })
-        checked::ExprKind.BytesStr => c->expression(expr.operand, true)
-        checked::ExprKind.BorrowedSlice => c->expression(expr.operand, true)
-        checked::ExprKind.Clone => c->expression(expr.operand, false)
-        checked::ExprKind.Wrap => c->expression(expr.operand, borrow)
-        checked::ExprKind.Payload => c->expression(expr.operand, borrow)
-        checked::ExprKind.ErrorOf => c->expression(expr.operand, borrow)
-        checked::ExprKind.Fail => c->expression(expr.operand, false)
-        checked::ExprKind.Try => c->expression(expr.operand, false)
-        checked::ExprKind.Ok => c->expression(expr.operand, borrow)
-        checked::ExprKind.CheckedConvert => c->expression(expr.operand, false)
-        checked::ExprKind.WrapConvert => c->expression(expr.operand, false)
-        checked::ExprKind.BitsConvert => c->expression(expr.operand, false)
-        checked::ExprKind.Parse => c->expression(expr.operand, false)
-        checked::ExprKind.Default => {
-            c->expression(expr.optional, false)
-            c->expression(expr.alt, false)
+        checked::ExprKind.ListSlice => c->slicing(expr.slice)
+        checked::ExprKind.StrSlice => c->slicing(expr.slice)
+        checked::ExprKind.Dyn => c->borrow(expr.operand)
+        checked::ExprKind.Upcast => c->borrow(expr.operand)
+        checked::ExprKind.Call => c->call(out, types, w.capture_args, expr.call)
+        checked::ExprKind.Func => {}
+        // Every other form: its parts, read.
+        checked::ExprKind.Int, checked::ExprKind.String, checked::ExprKind.Float => {}
+        checked::ExprKind.ParamFloat, checked::ExprKind.TypeConstant, checked::ExprKind.Bool => {}
+        checked::ExprKind.Prototype, checked::ExprKind.ZeroRecord, checked::ExprKind.Null => {}
+        checked::ExprKind.TaskResult, checked::ExprKind.TaskSlot, checked::ExprKind.GroupError => {}
+        checked::ExprKind.PtrNull, checked::ExprKind.PtrDrops => {}
+        checked::ExprKind.Interp => {
+            c->expression(expr.out)
+            for p in out.piece_run(expr.pieces) {
+                match p {
+                    checked::Piece.Value => {
+                        c->expression(p.expr)
+                        c->expression(p.width)
+                        c->expression(p.places)
+                    }
+                    checked::Piece.Bytes => {}
+                }
+            }
         }
+        checked::ExprKind.Format => c->expressions([expr.value, expr.out])
+        checked::ExprKind.ListIndex => c->expressions([expr.object, expr.at.index])
+        checked::ExprKind.ArrayLit => c->expressions(out.item_run(expr.items))
+        checked::ExprKind.ArrayFilled => c->expression(expr.value)
+        checked::ExprKind.TakenFrom => c->expression(expr.object)
+        checked::ExprKind.Binary => c->expressions([expr.lhs, expr.rhs])
+        checked::ExprKind.Select => c->expressions([expr.mask, expr.a, expr.b])
+        checked::ExprKind.ForeignCall => c->foreign(out.foreign_arg_run(expr.args))
+        checked::ExprKind.PointerCall => {
+            c->expression(expr.through)
+            c->foreign(out.foreign_arg_run(expr.args))
+        }
+        checked::ExprKind.Field => c->expression(expr.object)
         checked::ExprKind.If => {
-            for cond in out.item_run(expr.conds) {
-                c->expression(cond, false)
-            }
-            for arm in out.block_run(expr.blocks) {
-                c->statements(arm.stmts)
-                c->expression(arm.value, false)
-            }
+            c->expressions(out.item_run(expr.conds))
+            c->blocks(out.block_run(expr.blocks))
         }
-        checked::ExprKind.Int, checked::ExprKind.Bool, checked::ExprKind.String => {}
-        checked::ExprKind.Float, checked::ExprKind.Null => {}
-        _ => return false
+        checked::ExprKind.Default => c->expressions([expr.optional, expr.alt])
+        checked::ExprKind.PlaceBound => c->expressions([expr.call, expr.then])
+        checked::ExprKind.Ok => c->expression(expr.operand)
+        checked::ExprKind.PtrAdd => c->expressions([expr.ptr, expr.index])
+        checked::ExprKind.PtrAt => c->expressions([expr.ptr, expr.index])
+        checked::ExprKind.PtrReadBytes => c->expressions([expr.ptr, expr.count])
+        checked::ExprKind.PtrResize => c->expressions([expr.ptr, expr.count])
+        checked::ExprKind.PtrTryFillBytes => c->expressions([expr.ptr, expr.count, expr.seed])
+        checked::ExprKind.PtrCopyItems => c->foreign(out.foreign_arg_run(expr.args))
+        checked::ExprKind.ListStr => c->expression(expr.operand)
+        checked::ExprKind.StrLen => c->expression(expr.operand)
+        checked::ExprKind.OwnItems => c->expression(expr.operand)
+        checked::ExprKind.Parse => c->expression(expr.operand)
+        checked::ExprKind.CheckedConvert => c->expression(expr.operand)
+        checked::ExprKind.WrapConvert => c->expression(expr.operand)
+        checked::ExprKind.BitsConvert => c->expression(expr.operand)
+        checked::ExprKind.Neg => c->expression(expr.operand)
+        checked::ExprKind.Not => c->expression(expr.operand)
+        checked::ExprKind.BitNot => c->expression(expr.operand)
+        checked::ExprKind.Convert => c->expression(expr.operand)
+        checked::ExprKind.Clone => c->expression(expr.operand)
+        checked::ExprKind.Wrap => c->expression(expr.operand)
+        checked::ExprKind.Payload => c->expression(expr.operand)
+        checked::ExprKind.ErrorOf => c->expression(expr.operand)
+        checked::ExprKind.Fail => c->expression(expr.operand)
+        checked::ExprKind.Try => c->expression(expr.operand)
+        checked::ExprKind.Hash => c->expression(expr.operand)
+        checked::ExprKind.PtrOf => c->expression(expr.operand)
+        checked::ExprKind.AsVoid => c->expression(expr.operand)
+        checked::ExprKind.PtrRead => c->expression(expr.operand)
+        checked::ExprKind.PtrReadString => c->expression(expr.operand)
     }
-    return true
 }
 
-fn iterator_captures(
+// Whether `call`, made in this body, borrows each argument, for the
+// capture walk of a pass around it (Zig `iterator_captures.zig` `callWith`).
+fn (w: mut BodyWorkspace)->note_capture_args(
     out: checked::Bodies,
-    decls: []LocalDecl,
-    children: []checked::Anon,
-    first: u32,
+    input: BodyInput,
+    callee: ?Callee,
+    target: CallRef,
+    args: checked::ExprRun,
+    task: bool,
+) {
+    var known: bool = callee != null
+    let view: ?u32
+    if callee != null {
+        view = callee.view
+    } else {
+        view = null
+    }
+    match target {
+        CallRef.Through => known = true
+        CallRef.Applied => known = true
+        _ => {}
+    }
+    for k, arg in out.item_run(args) {
+        let read_only: bool
+        if known && (callee == null || k < callee.types.params.len()) {
+            let formal: Formal = input.resolved_formal(callee, target, k)
+            read_only = !formal.writable && !formal.owned
+        } else {
+            read_only = false
+        }
+        let t: checked::Type = out.expr(arg).type
+        let copied: bool
+        if task {
+            copied = input.types.is_plain(t)
+        } else {
+            copied = input.types.primitive(t)
+        }
+        w.capture_args->put(arg.index, read_only && (view == u32(k) || !copied))
+    }
+}
+
+// The captures of a pass whose body is `body`, given the write counts of
+// the locals before it, `writes`: by local, sorted. Null when a call in it
+// has an argument with no recorded parameter mode.
+fn (w: BodyWorkspace).iterator_captures(
+    out: checked::Bodies,
+    types: TypeStore,
+    view: bool,
+    writes: []u32,
     body: checked::Run<checked::Stmt>,
 ) ?List<checked::IterCapture> {
-    var walk = CaptureWalk{ first: first, todo: work::Work<CaptureTurn>.new(), .. }
+    var walk = CaptureWalk{ first: u32(writes.len()), todo: work::Work<CaptureTurn>.new(), .. }
     walk->statements(body)
     for walk.todo.len() != 0 {
         let turn: CaptureTurn = walk.todo->pop(0)
@@ -223,16 +484,18 @@ fn iterator_captures(
                 let stmt: checked::Stmt = out.stmt(
                     checked::StmtId{ index: turn.run.start + turn.next },
                 )
-                if !walk->capture_stmt(out, decls, stmt) {
-                    return null
-                }
+                w.capture_stmt(mut walk, out, types, view, stmt)
             }
             CaptureTurn.Expr => {
-                if !walk->capture_expr(out, children, out.expr(turn.id).kind, turn.borrow) {
-                    return null
+                let kind: checked::ExprKind = out.expr(turn.id).kind
+                if !turn.borrow || !walk->capture_borrow(kind) {
+                    w.capture_expr(mut walk, out, types, kind)
                 }
             }
         }
+    }
+    if walk.unrecorded {
+        return null
     }
     var keys = List<u32>.new()
     for entry in walk.uses.entries() {
@@ -241,7 +504,9 @@ fn iterator_captures(
     keys->sort()
     var captures = List<checked::IterCapture>.new()
     for local in keys {
-        let uses: checked::Uses = walk.uses.get(local) ?? checked::Uses{ .. }
+        var uses: checked::Uses = walk.uses.get(local) ?? checked::Uses{ .. }
+        // The check counts each write it met, through any form.
+        uses.write = uses.write || w.decls[usize(local)].writes != writes[usize(local)]
         captures->push(checked::IterCapture{ local: local, uses: uses })
     }
     return captures
