@@ -1,0 +1,301 @@
+//! The equality and hash operations a body needs. Generated entries are
+//! reserved before their children; hash helpers follow the child demands.
+
+import std
+import kova_selfhost::checked
+
+enum KeyOp implements std::Equality {
+    Equal,
+    Hash,
+}
+
+struct KeyId implements std::Equality, std::Hash {
+    source: u64,
+    hash: bool,
+}
+
+enum KeyPlan {
+    Direct,
+    Storage,
+    Written {
+        formal: checked::ValueType,
+    },
+    Open,
+    Missing,
+}
+
+struct KeyRecipe {
+    type: checked::Type,
+    op: KeyOp,
+    name: String,
+}
+
+struct KeyPlans {
+    known: Map<KeyId, KeyPlan> = Map<KeyId, KeyPlan>.new(),
+    recipes: List<KeyRecipe> = List<KeyRecipe>.new(),
+}
+
+enum KeyFrame {
+    Enter {
+        type: checked::Type,
+    },
+    Finish {
+        id: KeyId,
+        tag: bool,
+        mix: bool,
+    },
+}
+
+fn (op: KeyOp).key_id(type: checked::Type) KeyId {
+    return KeyId{ source: type.word(), hash: op == KeyOp.Hash }
+}
+
+fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) KeyPlan!PlanFault {
+    if op == KeyOp.Equal && primitive_equality(type) {
+        return KeyPlan.Direct
+    }
+    let id: KeyId = op.key_id(type)
+    let known: ?KeyPlan = p.keys.known.get(id)
+    if known != null {
+        return known
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return p.bad()
+    }
+    let hashing: ?checked::Hashing = image.hashing
+    var work = List<KeyFrame>.new()
+    work->push(KeyFrame.Enter{ type: type })
+    for let frame = work->pop() {
+        match frame {
+            KeyFrame.Enter => {
+                let input: checked::Type = frame.type
+                if op == KeyOp.Equal && primitive_equality(input) {
+                    continue
+                }
+                let key: KeyId = op.key_id(input)
+                let found: ?KeyPlan = p.keys.known.get(key)
+                if found != null {
+                    match found {
+                        KeyPlan.Open, KeyPlan.Missing => return p.unported(PlanForm.Key)
+                        _ => continue
+                    }
+                }
+                let next: KeyPlan = try p->key_operation(m, op, input, hashing, mut work)
+                match next {
+                    KeyPlan.Missing => {
+                        if key != id {
+                            return p.unported(PlanForm.Key)
+                        }
+                    }
+                    _ => {}
+                }
+                p.keys.known->put(key, next)
+            }
+            KeyFrame.Finish => {
+                if hashing != null {
+                    if frame.tag {
+                        p->request(hashing.int)
+                    }
+                    if frame.mix {
+                        p->request(hashing.mix)
+                    }
+                }
+                p.keys.known->put(frame.id, KeyPlan.Storage)
+            }
+        }
+    }
+    let result: ?KeyPlan = p.keys.known.get(id)
+    if result == null {
+        return p.bad()
+    }
+    return result
+}
+
+fn primitive_equality(type: checked::Type) bool {
+    return type == checked::STRING || scalar_lane(type) != null
+}
+
+fn (p: mut Plan)->key_operation(
+    m: checked::Module,
+    op: KeyOp,
+    type: checked::Type,
+    hashing: ?checked::Hashing,
+    work: mut List<KeyFrame>,
+) KeyPlan!PlanFault {
+    let hashing_key: bool = op == KeyOp.Hash
+    if hashing_key {
+        if hashing == null {
+            return KeyPlan.Missing
+        }
+        if type == checked::STRING {
+            p->request(hashing.string)
+            return KeyPlan.Direct
+        }
+        if type.is_int() || type == checked::BOOL {
+            p->request(hashing.int)
+            return KeyPlan.Direct
+        }
+    } else if type == checked::VOID {
+        return KeyPlan.Direct
+    }
+    let named: ?u32 = type.named_index()
+    let decl: ?checked::TypeDecl
+    if named == null {
+        decl = null
+    } else {
+        decl = try p.type_row(m, named)
+    }
+    let ty = checked::ValueType{ source: type, .. }
+    var run: ?checked::Type = null
+    if decl != null {
+        if !hashing_key {
+            if decl.pointee != null || decl.c_signature != null || decl.export_fn != null {
+                return KeyPlan.Direct
+            }
+            run = try p.list_item(m, decl)
+            let slice: ?checked::Type = decl.slice
+            if slice == checked::TYPE_U8 || run == checked::TYPE_U8 {
+                return KeyPlan.Direct
+            }
+        }
+        if run == null {
+            let written: ?u32
+            if hashing_key {
+                written = decl.hash
+            } else {
+                written = decl.eq
+            }
+            if written != null {
+                p->request(written)
+                let arity: u32
+                let result: checked::Type
+                if hashing_key {
+                    arity = 1
+                    result = checked::TYPE_U64
+                } else {
+                    arity = 2
+                    result = checked::BOOL
+                }
+                let formal: ?checked::ValueType = try p.recipe_formal(
+                    m,
+                    written,
+                    type,
+                    arity,
+                    result,
+                )
+                if formal == null {
+                    return KeyPlan.Missing
+                }
+                return KeyPlan.Written{ formal: formal }
+            }
+            if !hashing_key {
+                run = decl.slice
+            }
+        }
+    }
+    let stored: ?ValueLayout = try p.value_layout(m, ty)
+    if stored == null || !stored.is_home() {
+        return KeyPlan.Missing
+    }
+    if decl != null && (decl.c_record != null || (run == null && !derived_key(decl, op))) {
+        return KeyPlan.Missing
+    }
+    let children_start: usize = work.len()
+    var tag: bool = false
+    var mix: bool = false
+    if type.is_optional() {
+        work->push(KeyFrame.Enter{ type: type.item() })
+    } else if type.is_union() && !hashing_key {
+        work->append([
+            KeyFrame.Enter{ type: type.union_value() },
+            KeyFrame.Enter{ type: type.union_error() },
+        ])
+    } else if run != null {
+        work->push(KeyFrame.Enter{ type: run })
+    } else if decl != null {
+        let count: ?u64 = decl.array
+        let variants: ?checked::Run<checked::Variant> = decl.variants
+        if count != null {
+            if count != 0 {
+                if hashing_key && try p.packed_hash_array(m, type) {
+                    work->push(KeyFrame.Enter{ type: checked::STRING })
+                } else {
+                    key_fields(m, decl.fields, mut work)
+                    mix = hashing_key
+                }
+            }
+        } else if variants != null {
+            if variants.count == 0 {
+                return KeyPlan.Missing
+            }
+            for variant in m.variant_run(variants) {
+                key_fields(m, variant.fields, mut work)
+            }
+            if work.len() == children_start && !hashing_key {
+                return KeyPlan.Direct
+            }
+            tag = hashing_key
+            mix = hashing_key && work.len() != children_start
+        } else {
+            key_fields(m, decl.fields, mut work)
+            mix = hashing_key && work.len() != children_start
+        }
+    } else {
+        return KeyPlan.Missing
+    }
+    let operation: String
+    if hashing_key {
+        operation = "hash"
+    } else {
+        operation = "equal"
+    }
+    var name: String = "${operation}."
+    p.spell_type(m, mut name, type)
+    p.keys.recipes->push(KeyRecipe{ type: type, op: op, name: own name })
+    work->push(KeyFrame.Finish{ id: op.key_id(type), tag: tag, mix: mix })
+    work[children_start..]->reverse()
+    return KeyPlan.Open
+}
+
+fn derived_key(decl: checked::TypeDecl, op: KeyOp) bool {
+    if op == KeyOp.Hash {
+        return decl.derived_hash
+    }
+    return decl.equality
+}
+
+fn key_fields(m: checked::Module, fields: checked::Run<checked::Field>, work: mut List<KeyFrame>) {
+    for field in m.field_run(fields) {
+        work->push(KeyFrame.Enter{ type: field.type })
+    }
+}
+
+fn (p: Plan).packed_hash_array(m: checked::Module, source: checked::Type) bool!PlanFault {
+    var item: checked::Type = source
+    for let named = item.named_index() {
+        let d: checked::TypeDecl = try p.type_row(m, named)
+        if d.array == null || d.fields.count == 0 {
+            return false
+        }
+        item = m.field_run(d.fields)[0].type
+    }
+    return item.is_int() || item == checked::BOOL
+}
+
+fn (p: Plan).key_admits(
+    m: checked::Module,
+    key: KeyPlan,
+    operand: checked::ValueType,
+    home: bool,
+) bool!PlanFault {
+    match key {
+        KeyPlan.Direct => return try p.value_layout(m, operand) != null
+        KeyPlan.Written => return try p.read_argument_covered(m, key.formal, operand, home)
+        KeyPlan.Storage => {
+            return try p.installs(m, checked::ValueType{ source: operand.source, .. }, operand)
+        }
+        KeyPlan.Missing => return false
+        KeyPlan.Open => return p.bad()
+    }
+}

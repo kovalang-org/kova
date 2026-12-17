@@ -90,6 +90,7 @@ pub enum GapReason implements std::Equality {
     UnresolvedCallEntry,
     BlockResult,
     AggregateArrayFill,
+    CloneOperandLayout,
     /// A formal of `main` startup has no value for.
     StartupParameter,
     /// An error `main` returns that startup can't show or clean up.
@@ -113,6 +114,8 @@ pub enum GapReason implements std::Equality {
     TemporaryOwnerDisposition,
     EqualityOperandLayout,
     EqualityOperandType,
+    HashOperandType,
+    HashOperandLayout,
     WrittenOrderingOperandLayout,
     MatchSubject,
     OptionalMatchSubject,
@@ -124,6 +127,12 @@ pub enum GapReason implements std::Equality {
     IterationItemLayout,
     IterationChunkLayout,
     ReversedItemIteration,
+    IteratorPassAbsent,
+    IteratorPassSignature,
+    DiscardedIteratorItem,
+    IteratorCaptureLayout,
+    IteratorCaptureParts,
+    IteratorCaptureCursor,
     BorrowWithWriteBack,
     BorrowErrorProjection,
     AddressedErrorProjectionBacking,
@@ -185,7 +194,7 @@ pub enum PlanForm implements std::Equality {
     /// can't enumerate (a `List` without an item type, an owner without
     /// its checked cleanup).
     Cleanup,
-    /// Anonymous functions, or an `in` formal.
+    /// Anonymous functions.
     Anonymous,
     /// A statement kind this port does not scan.
     Statement,
@@ -215,7 +224,7 @@ pub fn (f: PlanForm).text() String {
         PlanForm.Signature => return "an iterator or foreign-convention signature"
         PlanForm.Layout => return "a value layout not derived here"
         PlanForm.Cleanup => return "a cleanup of live parts or one discovery can't enumerate"
-        PlanForm.Anonymous => return "anonymous functions or an `in` formal"
+        PlanForm.Anonymous => return "anonymous functions"
         PlanForm.Statement => return "a statement form not scanned here"
         PlanForm.Expression => return "an expression form not scanned here"
         PlanForm.Call => return "a call through a value or a function-backed assignment"
@@ -274,6 +283,10 @@ pub struct Plan {
     output_input: ?checked::OccId = null,
     /// Recipes discovery enumerated without planning them, in order.
     discovery: List<String> = List<String>.new(),
+    outlines: List<IteratorOutline> = List<IteratorOutline>.new(),
+    transport: TransportPlans = TransportPlans{ .. },
+    clones: ClonePlans = ClonePlans{ .. },
+    keys: KeyPlans = KeyPlans{ .. },
 }
 
 pub fn Plan.new() Plan {
@@ -445,6 +458,13 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.display->clear()
     p.root_error = false
     p.discovery->clear()
+    p.outlines->clear()
+    p.transport.by_shape->clear()
+    p.transport.homes->clear()
+    p.clones.known->clear()
+    p.clones.recipes->clear()
+    p.keys.known->clear()
+    p.keys.recipes->clear()
     p.text_pieces->clear()
     p.output_input = null
     p.prefix_functions->clear()
@@ -574,18 +594,26 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     let slot: u32 = p.entries[usize(e)].function
     let f: checked::Function = try p.function_row(m, slot)
     p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
-    if f.pack_flags != null {
-        return p.unported(PlanForm.RecipeEntry)
-    }
     if f.runtime == checked::Runtime.Os && !f.generic {
         return try p->os_entry(m, e, f)
     }
-    if f.dispatch || (f.runtime != null && !f.generic) || heap_check(m, f) {
-        return p.unported(PlanForm.RecipeEntry)
+    let recipe: ?EntryRecipe = entry_recipe(m, f)
+    if recipe != null {
+        return try p->intrinsic_entry(m, e, f, recipe)
     }
     if f.generic {
         p->gap_entry(slot, GapReason.EntryRecipe)
         return
+    }
+    if f.runtime != null {
+        p->gap_entry(slot, GapReason.EntryRecipe)
+        return
+    }
+    if f.dispatch {
+        return try p->dispatch_entry(m, e, f)
+    }
+    if heap_check(m, f) {
+        return p.unported(PlanForm.RecipeEntry)
     }
     let row: checked::Body = m.bodies.body(f.body)
     if f.in_std && placeholder(m, row) {
@@ -598,24 +626,21 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
         p->gap_entry(slot, GapReason.BodyFactsAbsent)
         return
     }
-    if f.iterator_ || f.reader_read != null {
+    if f.reader_read != null {
         return p.unported(PlanForm.Signature)
     }
     let facts: checked::Facts = m.bodies.fact_rows().facts(at)
     let template: checked::Template = m.bodies.fact_rows().template(facts.template)
-    if template.signature.in_formal != null || row.anons.count != 0 {
-        return p.unported(PlanForm.Anonymous)
-    }
     let ret: checked::Type = f.ret ?? checked::VOID
-    let result: ?ValueLayout = try p.value_layout(
-        m,
-        checked::ValueType{ source: ret, mode: template.signature.result.mode },
-    )
-    p.entries[usize(e)].result_home = result != null && result.is_home()
-    let shape: ?u32 = try p->entry_shape(m, facts, template, ret, p.settings.transport)
-    p.entries[usize(e)].shape = shape
-    if shape == null {
+    if !try p->declared_entry(m, e, facts, template, ret, p.settings.transport) {
         p->gap_entry(slot, GapReason.EntrySignature)
+    }
+    // Packed code follows its own fixups. There is no body to scan for edges.
+    if f.pack_flags != null {
+        return
+    }
+    if row.anons.count != 0 {
+        return p.unported(PlanForm.Anonymous)
     }
     try p->scan(m, slot, row, facts, template, ret)
 }
@@ -645,6 +670,29 @@ fn (p: mut Plan)->gap_entry(function: u32, reason: GapReason) {
     p.gaps->push(PlanGap{ function: function, occurrence: null, reason: reason })
 }
 
+/// The prototype and result home of an entry with checked binding facts.
+fn (p: mut Plan)->declared_entry(
+    m: checked::Module,
+    e: u32,
+    facts: checked::Facts,
+    template: checked::Template,
+    ret: checked::Type,
+    transported: bool,
+) bool!PlanFault {
+    let result: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ret, mode: template.signature.result.mode },
+    )
+    p.entries[usize(e)].result_home = (
+        template.signature.result_role == checked::ResultRole.Returned
+        && result != null
+        && result.is_home()
+    )
+    let shape: ?u32 = try p->entry_shape(m, facts, template, ret, transported)
+    p.entries[usize(e)].shape = shape
+    return shape != null
+}
+
 /// The private entry's lanes: a home result's address first, then each
 /// formal's lane; a lane result comes back as itself. Null where a formal
 /// or the result has no layout. A `transported` entry carries its small
@@ -657,16 +705,9 @@ fn (p: mut Plan)->entry_shape(
     transported: bool,
 ) ?u32!PlanFault {
     let sig: checked::Signature = template.signature
-    if sig.in_formal != null {
-        return p.unported(PlanForm.Anonymous)
-    }
-    if sig.result_role != checked::ResultRole.Returned {
-        return p.unported(PlanForm.Signature)
-    }
-    let result: ?ValueLayout = try p.value_layout(
-        m,
-        checked::ValueType{ source: ret, mode: sig.result.mode },
-    )
+    let producer: bool = sig.result_role == checked::ResultRole.Yielded
+    let result_type = checked::ValueType{ source: ret, mode: sig.result.mode }
+    let result: ?ValueLayout = try p.value_layout(m, result_type)
     if result == null {
         return null
     }
@@ -675,7 +716,7 @@ fn (p: mut Plan)->entry_shape(
         _ => return null
     }
     let start = u32(p.shapes.lanes.len())
-    let home: bool = result.is_home()
+    let home: bool = result.is_home() && !producer
     if home {
         p.shapes.lanes->push(Lane.Ptr)
     }
@@ -702,25 +743,30 @@ fn (p: mut Plan)->entry_shape(
             return null
         }
         p.shapes.lanes->push(lane)
-        // A transported image carries a small home formal as lanes.
-        if transported && formal.is_home() {
-            return p.unported(PlanForm.Layout)
-        }
-    }
-    if transported && home {
-        return p.unported(PlanForm.Layout)
     }
     let result_lane: ?Lane
-    if home {
+    if producer {
+        p.shapes.lanes->append([Lane.Ptr, Lane.Ptr])
+        result_lane = STATUS
+    } else if home {
         result_lane = null
     } else {
         result_lane = result.lane_for()
     }
+    let shape: u32 = p->finish_shape(start, result_lane)
+    if transported && !producer {
+        try p->plan_transport(m, shape, facts, sig, result_type, home)
+    }
+    return shape
+}
+
+/// Commit the argument lanes appended since `start` as one prototype.
+fn (p: mut Plan)->finish_shape(start: u32, result: ?Lane) u32 {
     let id = u32(p.shapes.rows.len())
     p.shapes.rows->push(
         Shape{
             params: Run<Lane>{ start: start, count: u32(p.shapes.lanes.len()) - start },
-            result: result_lane,
+            result: result,
             ..
         },
     )

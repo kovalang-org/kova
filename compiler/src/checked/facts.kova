@@ -1721,14 +1721,10 @@ pub fn (f: FactRows).occurrence(packet: Facts, id: OccId) ?Occurrence {
     return f.occurrences[usize(t.occurrences.start + id.index)]
 }
 
-/// The value of an occurrence, with the packet's type edits (sorted by value)
-/// applied. A read through an `in` formal's place also needs that formal's
-/// read-origin mode, which no sealed packet here has yet.
+/// The value of an occurrence, with the packet's type edits applied and
+/// optional read origins normalized for the specialized type.
 pub fn (f: FactRows).value(packet: Facts, id: OccId) ?ValueRow {
     let t: Template = f.template(packet.template)
-    if t.signature.in_formal != null {
-        panic("the read-origin mode of an `in` formal is not ported")
-    }
     let occurrence: ?Occurrence = f.occurrence(packet, id)
     if occurrence == null {
         return null
@@ -1756,7 +1752,46 @@ pub fn (f: FactRows).value(packet: Facts, id: OccId) ?ValueRow {
             hi = mid
         }
     }
+    let ordinal: ?u32 = t.signature.in_formal
+    if (
+        ordinal != null
+        && row.mode == Mode.ReadPlace
+        && row.source.is_optional()
+        && row.backing == Backing.Place
+        && f.reads_origin(packet, t, row.place, t.signature.formals.start + ordinal)
+    ) {
+        row.mode = Mode.ReadPlaceLeaf
+    }
     return row
+}
+
+/// A read origin carries presence around the payload's place; it need not
+/// name a stored optional cell. Only payload steps preserve that origin.
+fn (f: FactRows).reads_origin(packet: Facts, t: Template, start: PlaceId, origin: u32) bool {
+    var id: PlaceId = start
+    // A valid path visits at most every projected place once. Bound the walk
+    // even for recorded rows with a cycle.
+    for _ in 0..=t.places.count {
+        let at: Place = f.place(packet, id)
+        match at {
+            Place.Binding => return at.binding.index == origin
+            Place.Selection => return at.binding.index == origin
+            Place.Synthetic => return false
+            Place.Projected => {
+                let projection: Projection = at.projection
+                match projection.step {
+                    Step.Payload => {}
+                    _ => return false
+                }
+                let base: ProjectionBase = projection.base
+                match base {
+                    ProjectionBase.Place => id = base.place
+                    ProjectionBase.Operand => return false
+                }
+            }
+        }
+    }
+    return false
 }
 
 /// The cleanup points at `site`, in (role, ordinal) order; none at a hole.

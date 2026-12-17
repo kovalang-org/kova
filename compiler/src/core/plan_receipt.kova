@@ -34,7 +34,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
     }
     for k, e in p.entries {
         var w = Words{ .. }
-        w->maybe_shape(p.shapes, e.shape)
+        w->entry_shape(p, e.shape)
         w->word(0)  // no blocking handoff
         w->flag(e.covered)
         w->flag(false)  // no replayed summary
@@ -54,8 +54,37 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         out->push(PlanRow{ text: "edge\t${lane}\t${n}\t(${edge[0]},${edge[1]})", .. })
         n += 1
     }
+    for k, outline in p.outlines {
+        let name: String = "${outline.pass.site.index}_${String.over(p.identity(m, outline.function))}"
+        out->push(
+            PlanRow{
+                text: "outline\t${lane}\t${n}\t(${k},(\"core continuation\",${quoted(name)}))",
+                ..
+            },
+        )
+        n += 1
+    }
     for r in p.discovery {
         out->push(PlanRow{ text: "recipe\t${lane}\t${n}\t${quoted(r)}", .. })
+        n += 1
+    }
+    for recipe in p.keys.recipes {
+        var w = Words{ .. }
+        let type: u64 = recipe.type.word()
+        w->word(u32(type & 0xffffffff))
+        w->word(u32(type >> 32))
+        out->push(
+            PlanRow{
+                text: "key-recipe\t${lane}\t${n}\t((\"core key\",${quoted(recipe.name)}),",
+                frame: own w.bytes,
+            },
+        )
+        n += 1
+    }
+    for name in p.clones.recipes {
+        out->push(
+            PlanRow{ text: "clone-recipe\t${lane}\t${n}\t(\"core clone\",${quoted(name)})", .. },
+        )
         n += 1
     }
     for entry in p.display.entry_rows() {
@@ -98,7 +127,15 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
             panic("an admitted plan's entry has no prototype")
         }
         var w = Words{ .. }
-        w->shape(p.shapes, p.shapes.shape(shape))
+        let layout: ?PlannedTransport = p.transport.by_shape.get(shape)
+        let physical: u32
+        if layout == null {
+            physical = shape
+        } else {
+            physical = layout.physical
+        }
+        let bound: Shape = p.shapes.shape(physical)
+        w->shape_fields(bound, p.shapes.param_lanes(bound), p.shapes.result_lanes(bound), null, [])
         let identity: String = String.over(p.identity(m, e.function))
         out->push(
             PlanRow{
@@ -127,6 +164,28 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
             )
             k += 1
         }
+    }
+    for recipe in p.keys.recipes {
+        if recipe.op == KeyOp.Equal {
+            n = internal_binding(
+                mut out,
+                lane,
+                n,
+                k,
+                "core key",
+                recipe.name,
+                DISPLAY_SHAPE[0..],
+                Lane.Bool,
+            )
+        } else {
+            let args: [1]Lane = [Lane.Ptr]
+            n = internal_binding(mut out, lane, n, k, "core key", recipe.name, args, WORD)
+        }
+        k += 1
+    }
+    for name in p.clones.recipes {
+        n = internal_binding(mut out, lane, n, k, "core clone", name, DISPLAY_SHAPE[0..], null)
+        k += 1
     }
     for entry in p.display.entry_rows() {
         n = internal_binding(
@@ -241,6 +300,7 @@ pub fn (r: GapReason).text() String {
         GapReason.UnresolvedCallEntry => return "unresolved call entry"
         GapReason.BlockResult => return "block result"
         GapReason.AggregateArrayFill => return "aggregate array fill"
+        GapReason.CloneOperandLayout => return "clone operand layout"
         GapReason.StartupParameter => return "startup parameter"
         GapReason.StartupErrorDisplay => return "startup error display"
         GapReason.ItemRunPrefixLayout => return "item-run prefix layout"
@@ -260,6 +320,8 @@ pub fn (r: GapReason).text() String {
         GapReason.TemporaryOwnerDisposition => return "temporary owner disposition"
         GapReason.EqualityOperandLayout => return "equality operand layout"
         GapReason.EqualityOperandType => return "equality operand type"
+        GapReason.HashOperandType => return "hash operand type"
+        GapReason.HashOperandLayout => return "hash operand layout"
         GapReason.WrittenOrderingOperandLayout => return "written ordering operand layout"
         GapReason.MatchSubject => return "match subject"
         GapReason.OptionalMatchSubject => return "optional match subject"
@@ -271,6 +333,12 @@ pub fn (r: GapReason).text() String {
         GapReason.IterationItemLayout => return "iteration item layout"
         GapReason.IterationChunkLayout => return "iteration chunk layout"
         GapReason.ReversedItemIteration => return "reversed item iteration"
+        GapReason.IteratorPassAbsent => return "iterator pass fact absent"
+        GapReason.IteratorPassSignature => return "iterator pass signature"
+        GapReason.DiscardedIteratorItem => return "discarded owning iterator item"
+        GapReason.IteratorCaptureLayout => return "iterator capture layout"
+        GapReason.IteratorCaptureParts => return "iterator capture of tracked parts"
+        GapReason.IteratorCaptureCursor => return "iterator capture of item-run cursor"
         GapReason.BorrowWithWriteBack => return "borrow with write-back"
         GapReason.BorrowErrorProjection => return "borrow error projection"
         GapReason.AddressedErrorProjectionBacking => return "addressed error projection backing"
@@ -426,47 +494,78 @@ fn (w: mut Words)->lane(lane: Lane) {
     }
 }
 
-fn (w: mut Words)->maybe_shape(shapes: Prototypes, id: ?u32) {
+fn (w: mut Words)->entry_shape(p: Plan, id: ?u32) {
+    w->flag(id != null)
     if id == null {
-        w->word(0)
         return
     }
-    w->word(1)
-    w->shape(shapes, shapes.shape(id))
-}
-
-/// A prototype: the size of its fields, then its lanes, its result, and
-/// neither transported homes, a C side nor records.
-fn (w: mut Words)->shape(shapes: Prototypes, s: Shape) {
-    w->lanes_of(shapes.param_lanes(s), s.result, s.foreign, s.variadic)
+    let s: Shape = p.shapes.shape(id)
+    let transport: ?PlannedTransport = p.transport.by_shape.get(id)
+    let homes: []?TransportHome
+    if transport == null {
+        homes = []
+    } else {
+        homes = p.transport.homes[usize(transport.params.start)..<transport.params.end()]
+    }
+    w->shape_fields(s, p.shapes.param_lanes(s), p.shapes.result_lanes(s), transport, homes)
 }
 
 /// A private prototype of `params` and `result`.
 fn (w: mut Words)->lanes(params: []Lane, result: ?Lane) {
-    w->lanes_of(params, result, false, false)
+    w->shape_fields(Shape{ result: result, .. }, params, [], null, [])
 }
 
-fn (w: mut Words)->lanes_of(params: []Lane, result: ?Lane, foreign: bool, variadic: bool) {
+fn (w: mut Words)->shape_fields(
+    s: Shape,
+    params: []Lane,
+    results: []Lane,
+    transport: ?PlannedTransport,
+    homes: []?TransportHome,
+) {
     let at: usize = w.bytes.len()
     w->word(0)
     w->word(u32(params.len()))
     for lane in params {
         w->lane(lane)
     }
-    if result == null {
-        w->word(0)
-    } else {
-        w->word(1)
+    let result: ?Lane = s.result
+    w->flag(result != null)
+    if result != null {
         w->lane(result)
     }
-    w->word(0)  // no later result lanes
-    w->word(0)  // no transport
-    w->flag(foreign)
-    w->flag(variadic)
+    w->word(u32(results.len()))
+    for lane in results {
+        w->lane(lane)
+    }
+    w->flag(transport != null)
+    if transport != null {
+        w->transport_home(transport.result)
+        w->word(u32(homes.len()))
+        for h in homes {
+            w->transport_home(h)
+        }
+    }
+    w->flag(s.foreign)
+    w->flag(s.variadic)
     w->word(0)  // no records
     let size = u32(w.bytes.len() - at - 4)
     w.bytes[at] = u8(size & 0xff)
     w.bytes[at + 1] = u8((size >> 8) & 0xff)
     w.bytes[at + 2] = u8((size >> 16) & 0xff)
     w.bytes[at + 3] = u8(size >> 24)
+}
+
+fn (w: mut Words)->transport_home(home: ?TransportHome) {
+    w->flag(home != null)
+    if home == null {
+        return
+    }
+    w->word(home.size)
+    w->word(home.alignment)
+    w->word(u32(home.parts.count))
+    for k in 0..<home.parts.count {
+        let leaf: TransportLeaf = home.parts.leaves[k]
+        w->word(leaf.offset)
+        w->lane(leaf.lane)
+    }
 }

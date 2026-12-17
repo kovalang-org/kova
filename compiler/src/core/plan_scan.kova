@@ -12,6 +12,10 @@ import kova_selfhost::checked
 
 /// One pending turn of the walk.
 enum ScanFrame {
+    Iteration {
+        site: checked::OccId,
+        stmt: checked::StmtId,
+    },
     /// Statements of `run` from `next`.
     Stmts {
         run: checked::Run<checked::Stmt>,
@@ -735,6 +739,7 @@ fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: 
                     }
                 }
             }
+            ScanFrame.Iteration => try p->iterator_pass(m, s, frame.site, frame.stmt)
             ScanFrame.CopyCheck => {
                 try p->run_copy(m, s, frame.site, frame.source, frame.destination)
             }
@@ -809,9 +814,17 @@ fn (p: mut Plan)->statement(
         checked::Stmt.Ret => {
             let value: ?checked::ExprId = st.value
             if value != null {
-                try p->output(m, s, id)
+                try p->output(m, s, id, checked::BoundaryRole.Returned)
                 p.work->push(ScanFrame.Expr{ expr: value })
             }
+        }
+        checked::Stmt.Yield => {
+            try p->output(m, s, id, checked::BoundaryRole.Yielded)
+            p.work->push(ScanFrame.Expr{ expr: st.value })
+        }
+        checked::Stmt.Iterate => {
+            p.work->push(ScanFrame.Iteration{ site: id, stmt: at })
+            try p->call(m, s, mut c, st.iterate.call)
         }
         checked::Stmt.If => {
             p.work->push(ScanFrame.Blocks{ run: st.blocks, next: 0 })
@@ -970,14 +983,11 @@ fn (p: Plan).compound_call(
     if (
         f.iterator_
         || sig.formals.len != 2
-        || sig.result.source != dest.source
+        || f.ret != dest.source
         || try p.needs_drop(m, dest)
         || try p.needs_drop(m, checked::ValueType{ source: rhs.source, .. })
     ) {
         return false
-    }
-    if sig.in_formal != null {
-        return p.unported(PlanForm.Anonymous)
     }
     for k in 0..<u32(2) {
         let input: checked::ValueType
@@ -1005,9 +1015,14 @@ fn (p: Plan).compound_call(
     return true
 }
 
-/// `return` with a value: the boundary to the body's result.
-fn (p: mut Plan)->output(m: checked::Module, s: Scanned, id: checked::OccId) !PlanFault {
-    try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Returned)
+/// A `return` or `yield` with a value: the boundary to the body's result.
+fn (p: mut Plan)->output(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    role: checked::BoundaryRole,
+) !PlanFault {
+    try p->check_boundary(m, s, id, 0, role)
     let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, 0)
     if row == null {
         return
@@ -1149,8 +1164,19 @@ fn (p: mut Plan)->argument(
         return
     }
     let f: checked::Function = try p.function_row(m, callee)
-    if f.dispatch_signature != null {
-        return p.unported(PlanForm.RecipeEntry)
+    let dispatch: ?checked::DispatchSignature = f.dispatch_signature
+    if dispatch != null {
+        if ordinal < dispatch.formals.count {
+            try p->argument_backing(
+                m,
+                s,
+                site,
+                boundary_at(m.bodies.fact_rows(), s.facts, site, ordinal),
+                m.value_type_run(dispatch.formals)[usize(ordinal)],
+                operand,
+            )
+        }
+        return
     }
     let at: ?checked::FactsId = m.bodies.body(f.body).facts
     if at == null {
@@ -1159,11 +1185,6 @@ fn (p: mut Plan)->argument(
     let rows: checked::FactRows = m.bodies.fact_rows()
     let callee_facts: checked::Facts = rows.facts(at)
     let callee_template: checked::Template = rows.template(callee_facts.template)
-    // A formal read through an `in` formal's place has a mode the facts
-    // here don't give.
-    if callee_template.signature.in_formal != null {
-        return p.unported(PlanForm.Anonymous)
-    }
     let formals: checked::Range = callee_template.signature.formals
     if ordinal >= formals.len {
         return
@@ -1396,7 +1417,30 @@ fn (p: mut Plan)->expression(
             }
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
-        checked::ExprKind.Clone => return p.unported(PlanForm.Clone)
+        checked::ExprKind.Clone => {
+            let operand = checked::OccId{ index: c.next }
+            try p->require_owner_disposition(m, s, operand)
+            let given: ?checked::ValueRow = rows.value(s.facts, operand)
+            let result: ?checked::ValueRow = rows.value(s.facts, id)
+            if given == null || result == null {
+                return p.bad()
+            }
+            let dest = checked::ValueType{ source: result.source, mode: result.mode }
+            let source = checked::ValueType{ source: given.source, mode: given.mode }
+            let op: ClonePlan = try p->clone_plan(m, dest.source)
+            if (
+                !try p.clone_admits(
+                    m,
+                    op,
+                    dest,
+                    source,
+                    rows.temporary_home(s.facts, operand) != null,
+                )
+            ) {
+                p->gap(s, id, GapReason.CloneOperandLayout)
+            }
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
         checked::ExprKind.BorrowedSlice => p.work->push(ScanFrame.Expr{ expr: k.operand })
         checked::ExprKind.PtrAdd => p->push_pair(k.ptr, k.index)
         checked::ExprKind.PtrAt => p->push_pair(k.ptr, k.index)
@@ -1422,7 +1466,32 @@ fn (p: mut Plan)->expression(
             try p->pointer_read(m, s, c, id, k)
             p->push_pair(k.ptr, k.count)
         }
-        checked::ExprKind.Hash => return p.unported(PlanForm.Key)
+        checked::ExprKind.Hash => {
+            let operand = checked::OccId{ index: c.next }
+            try p->require_owner_disposition(m, s, operand)
+            let row: ?checked::ValueRow = rows.value(s.facts, operand)
+            if row == null {
+                return p.bad()
+            }
+            let ty = checked::ValueType{ source: row.source, mode: row.mode }
+            let recipe: KeyPlan = try p->key_plan(m, KeyOp.Hash, ty.source)
+            match recipe {
+                KeyPlan.Missing => p->gap(s, id, GapReason.HashOperandType)
+                _ => {
+                    if (
+                        !try p.key_admits(
+                            m,
+                            recipe,
+                            ty,
+                            rows.temporary_home(s.facts, operand) != null,
+                        )
+                    ) {
+                        p->gap(s, id, GapReason.HashOperandLayout)
+                    }
+                }
+            }
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
         // A loop reusing text scratch (`loop_text`) is lowering's choice:
         // no plan row records it.
         checked::ExprKind.Interp => try p->interpolation(m, s, c, id, k.out, k.pieces)
@@ -1768,12 +1837,17 @@ fn (p: mut Plan)->binary_operator(
     if equality && null_test == null {
         let l: checked::ValueType = payload_of(left.type)
         let r: checked::ValueType = payload_of(right.type)
-        if try p.equality_key(m, l.source) {
-            if try p.value_layout(m, l) == null || try p.value_layout(m, r) == null {
-                p->gap(s, id, GapReason.EqualityOperandLayout)
+        let recipe: KeyPlan = try p->key_plan(m, KeyOp.Equal, l.source)
+        match recipe {
+            KeyPlan.Missing => p->gap(s, id, GapReason.EqualityOperandType)
+            _ => {
+                if (
+                    !try p.key_admits(m, recipe, l, left.semantic_home)
+                    || !try p.key_admits(m, recipe, r, right.semantic_home)
+                ) {
+                    p->gap(s, id, GapReason.EqualityOperandLayout)
+                }
             }
-        } else {
-            p->gap(s, id, GapReason.EqualityOperandType)
         }
     } else if order != null {
         p->request(order)
@@ -1784,9 +1858,6 @@ fn (p: mut Plan)->binary_operator(
         if at != null {
             let callee: checked::Facts = rows.facts(at)
             let sig: checked::Signature = rows.template(callee.template).signature
-            if sig.in_formal != null {
-                return p.unported(PlanForm.Anonymous)
-            }
             let formals: checked::Range = sig.formals
             // `>` and `<=` call `<` with the operands swapped.
             let reversed: bool = op == ast::BinOp.Gt || op == ast::BinOp.Le
@@ -1883,46 +1954,6 @@ fn (p: Plan).written_order(
         return null
     }
     return (try p.type_row(m, named)).lt
-}
-
-/// Whether an equality on `ty` has an operation of its own: a lane's, a
-/// byte run's or an enum tag's. One a recipe makes or a written `==`
-/// calls is not planned here.
-fn (p: Plan).equality_key(m: checked::Module, ty: checked::Type) bool!PlanFault {
-    if ty == checked::VOID || ty == checked::STRING || scalar_lane(ty) != null {
-        return true
-    }
-    if ty.is_optional() || ty.is_union() || ty.is_lanes() {
-        return p.unported(PlanForm.Key)
-    }
-    let named: ?u32 = ty.named_index()
-    if named == null {
-        return p.unported(PlanForm.Key)
-    }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    if decl.slice != null && decl.slice == checked::TYPE_U8 {
-        return true
-    }
-    // A C pointer compares its address.
-    if decl.pointee != null || decl.c_signature != null || decl.export_fn != null {
-        return true
-    }
-    if decl.slice != null || decl.list != null || decl.eq != null {
-        return p.unported(PlanForm.Key)
-    }
-    if decl.c_record != null || !decl.equality {
-        return false
-    }
-    let variants: ?checked::Run<checked::Variant> = decl.variants
-    if variants == null || variants.count == 0 {
-        return p.unported(PlanForm.Key)
-    }
-    for arm in m.variant_run(variants) {
-        if arm.fields.count != 0 {
-            return p.unported(PlanForm.Key)
-        }
-    }
-    return true
 }
 
 /// Whether a read-only formal takes the operand as it is read: an

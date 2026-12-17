@@ -1,0 +1,117 @@
+//! Entry signatures for compiler-supplied bodies. No body scan contributes
+//! edges: a runtime recipe takes its operands from the checked signature.
+
+import kova_selfhost::checked
+
+fn (p: mut Plan)->intrinsic_entry(
+    m: checked::Module,
+    e: u32,
+    f: checked::Function,
+    recipe: EntryRecipe,
+) !PlanFault {
+    match recipe {
+        EntryRecipe.CheckedMath => {
+            let proto: ?RecipeEntry = recipe_entry(m, f, recipe)
+            if proto == null {
+                return p.bad()
+            }
+            let start = u32(p.shapes.lanes.len())
+            // The caller's site is added by lowering, not in the plan shape.
+            p.shapes.lanes->append(proto.inputs[0..<(proto.inputs.len() - 1)])
+            p.entries[usize(e)].shape = p->finish_shape(start, proto.result)
+            p.entries[usize(e)].result_home = true
+            return
+        }
+        _ => {}
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at != null {
+        let facts: checked::Facts = rows.facts(at)
+        let template: checked::Template = rows.template(facts.template)
+        if try p->declared_entry(m, e, facts, template, f.ret ?? checked::VOID, false) {
+            return
+        }
+    }
+    p->gap_entry(p.entries[usize(e)].function, GapReason.IntrinsicSignature)
+}
+
+/// A dispatch has no bindings of its own. Its first formal names the
+/// interface, whose slots decide whether this declaration is callable.
+fn (p: mut Plan)->dispatch_entry(m: checked::Module, e: u32, f: checked::Function) !PlanFault {
+    let slot: u32 = p.entries[usize(e)].function
+    let sig: ?checked::DispatchSignature = f.dispatch_signature
+    if sig != null {
+        let formals: []checked::ValueType = m.value_type_run(sig.formals)
+        if formals.len() != 0 {
+            let named: ?u32 = formals[0].source.named_index()
+            if named != null {
+                let iface: ?checked::Interface = (try p.type_row(m, named)).interface_
+                if iface != null {
+                    for candidate in m.bodies.word_run(iface.slots) {
+                        if candidate == slot {
+                            try p->dispatch_shape(m, e, sig.result, formals, m.text(f.name))
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if p.entries[usize(e)].shape == null {
+        p->gap_entry(slot, GapReason.EntryRecipe)
+    }
+    let name: []u8 = m.text(f.identity ?? f.name)
+    p.discovery->push("dispatch:${String.over(name)}")
+}
+
+fn (p: mut Plan)->dispatch_shape(
+    m: checked::Module,
+    e: u32,
+    result: checked::ValueType,
+    formals: []checked::ValueType,
+    name: []u8,
+) !PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, result)
+    if layout == null {
+        return
+    }
+    let start = u32(p.shapes.lanes.len())
+    let home: bool = layout.is_home()
+    if home {
+        p.shapes.lanes->push(Lane.Ptr)
+    }
+    for formal in formals {
+        if formal.mode == checked::Mode.Callback {
+            p.shapes.lanes->append([Lane.Ptr, Lane.Ptr])
+            continue
+        }
+        let l: ?ValueLayout = try p.value_layout(m, formal)
+        if l == null || l.lane_for() == null {
+            p.shapes.lanes->keep_first(usize(start))
+            return
+        }
+        p.shapes.lanes->push(l.lane_for() ?? Lane.Ptr)
+    }
+    let lane: ?Lane
+    if home {
+        lane = null
+    } else {
+        lane = layout.lane_for()
+    }
+    if name == "format".bytes() {
+        if (
+            formals.len() != 2
+            || result.source != checked::VOID
+            || !is_output(formals[1].source, formals[1].mode)
+            || lane != null
+            || p.shapes.lanes[usize(start)] != Lane.Ptr
+            || p.shapes.lanes[usize(start) + 1] != Lane.Ptr
+        ) {
+            p.shapes.lanes->keep_first(usize(start))
+            return
+        }
+    }
+    p.entries[usize(e)].shape = p->finish_shape(start, lane)
+    p.entries[usize(e)].result_home = home
+}

@@ -1,0 +1,193 @@
+//! Discover the bodies a clone needs. A written hook is an ordinary entry;
+//! otherwise each owning aggregate gets a generated recipe, before its parts.
+
+import kova_selfhost::checked
+
+enum ClonePlan {
+    Storage,
+    Written {
+        formal: checked::ValueType,
+    },
+    Open,
+}
+
+struct ClonePlans {
+    known: Map<u64, ClonePlan> = Map<u64, ClonePlan>.new(),
+    recipes: List<String> = List<String>.new(),
+}
+
+enum CloneFrame {
+    Enter {
+        type: checked::Type,
+    },
+    Finish {
+        type: checked::Type,
+    },
+}
+
+fn (p: mut Plan)->clone_plan(m: checked::Module, type: checked::Type) ClonePlan!PlanFault {
+    let found: ?ClonePlan = p.clones.known.get(type.word())
+    if found != null {
+        return found
+    }
+    var work = List<CloneFrame>.new()
+    work->push(CloneFrame.Enter{ type: type })
+    for let frame = work->pop() {
+        match frame {
+            CloneFrame.Enter => try p->clone_type(m, frame.type, mut work)
+            CloneFrame.Finish => p.clones.known->put(frame.type.word(), ClonePlan.Storage)
+        }
+    }
+    let planned: ?ClonePlan = p.clones.known.get(type.word())
+    if planned == null {
+        return p.bad()
+    }
+    return planned
+}
+
+fn (p: mut Plan)->clone_type(
+    m: checked::Module,
+    type: checked::Type,
+    work: mut List<CloneFrame>,
+) !PlanFault {
+    let existing: ?ClonePlan = p.clones.known.get(type.word())
+    if existing != null {
+        match existing {
+            // A recursive recipe also needs a runner and a visit entry.
+            ClonePlan.Open => return p.unported(PlanForm.Clone)
+            _ => return
+        }
+    }
+    let ty = checked::ValueType{ source: type, .. }
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null {
+        return p.unported(PlanForm.Clone)
+    }
+    if type == checked::STRING || !try p.needs_drop(m, ty) {
+        p.clones.known->put(type.word(), ClonePlan.Storage)
+        return
+    }
+    let at: ?u32 = type.named_index()
+    let list_item: ?checked::Type
+    if at != null {
+        let decl: checked::TypeDecl = try p.type_row(m, at)
+        list_item = try p.list_item(m, decl)
+        if list_item == null {
+            let written: ?u32 = decl.clone
+            if written != null {
+                p->request(written)
+                let formal: ?checked::ValueType = try p.recipe_formal(m, written, type, 1, type)
+                if formal == null || !layout.is_home() {
+                    return p.unported(PlanForm.Clone)
+                }
+                p.clones.known->put(type.word(), ClonePlan.Written{ formal: formal })
+                return
+            }
+            if decl.drops || decl.handle || decl.c_record != null {
+                return p.unported(PlanForm.Clone)
+            }
+        }
+    } else {
+        list_item = null
+    }
+    p.clones.known->put(type.word(), ClonePlan.Open)
+    var name: String = "t"
+    p.spell_type(m, mut name, type)
+    p.clones.recipes->push(own name)
+    work->push(CloneFrame.Finish{ type: type })
+    if list_item != null {
+        work->push(CloneFrame.Enter{ type: list_item })
+    } else if type.is_optional() {
+        work->push(CloneFrame.Enter{ type: type.item() })
+    } else if type.is_union() {
+        work->push(CloneFrame.Enter{ type: type.union_error() })
+        work->push(CloneFrame.Enter{ type: type.union_value() })
+    } else if at != null {
+        let decl: checked::TypeDecl = try p.type_row(m, at)
+        let arms: ?checked::Run<checked::Variant> = decl.variants
+        if arms != null {
+            if arms.count == 0 {
+                return p.unported(PlanForm.Clone)
+            }
+            for arm in m.variant_run(arms).reversed() {
+                clone_fields(m, arm.fields, mut work)
+            }
+        } else if decl.array != 0 {
+            clone_fields(m, decl.fields, mut work)
+        }
+    } else {
+        return p.unported(PlanForm.Clone)
+    }
+}
+
+fn clone_fields(
+    m: checked::Module,
+    fields: checked::Run<checked::Field>,
+    work: mut List<CloneFrame>,
+) {
+    for field in m.field_run(fields).reversed() {
+        work->push(CloneFrame.Enter{ type: field.type })
+    }
+}
+
+/// A written recipe takes one or two matching read-only formals.
+fn (p: Plan).recipe_formal(
+    m: checked::Module,
+    slot: u32,
+    source: checked::Type,
+    arity: u32,
+    result: checked::Type,
+) ?checked::ValueType!PlanFault {
+    let f: checked::Function = try p.function_row(m, slot)
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null || f.ret != result {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    match sig.convention {
+        checked::Convention.Kova => {}
+        _ => return null
+    }
+    if sig.formals.len != arity || sig.result.mode != checked::Mode.Value {
+        return null
+    }
+    let row: ?checked::ValueRow = rows.value(facts, binding_occurrence(sig.formals.start))
+    if row == null || row.source != source {
+        return null
+    }
+    let mode: checked::Mode = row.mode
+    if (
+        mode != checked::Mode.ReadView
+        && mode != checked::Mode.ReadPlace
+        && mode != checked::Mode.Copy
+    ) {
+        return null
+    }
+    if arity == 2 {
+        let other: ?checked::ValueRow = rows.value(facts, binding_occurrence(sig.formals.start + 1))
+        if other == null || other.source != source || other.mode != mode {
+            return null
+        }
+    }
+    let formal = checked::ValueType{ source: source, mode: mode }
+    if try p.value_layout(m, formal) == null {
+        return null
+    }
+    return formal
+}
+
+fn (p: Plan).clone_admits(
+    m: checked::Module,
+    op: ClonePlan,
+    dest: checked::ValueType,
+    source: checked::ValueType,
+    home: bool,
+) bool!PlanFault {
+    match op {
+        ClonePlan.Written => return try p.read_argument_covered(m, op.formal, source, home)
+        ClonePlan.Storage => return try p.installs(m, dest, source)
+        ClonePlan.Open => return p.bad()
+    }
+}
