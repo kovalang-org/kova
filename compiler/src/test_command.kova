@@ -1,4 +1,4 @@
-//! Cold tests on x86-64 Linux.
+// Cold tests on x86-64 Linux.
 
 import std
 import std::env
@@ -17,17 +17,31 @@ import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::std_assets
 
+struct TestOptions {
+    release: bool = false,
+    fresh: bool,
+    list: bool = false,
+    name: ?String = null,
+    internals: List<String> = List<String>.new(),
+}
+
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
-    var release = false
     var given: ?String = null
-    var fresh: bool = env::get("KOVA_TEST_FRESH", io) == "1"
+    var opts = TestOptions{ fresh: env::get("KOVA_TEST_FRESH", io) == "1", .. }
     for arg in args {
         if arg == "--no-cache" {
-            fresh = true
+            opts.fresh = true
         } else if arg == "--fixes" || arg == "--target=linux-x86_64" {
             continue
         } else if arg == "--release" {
-            release = true
+            opts.release = true
+        } else if arg == "--list" {
+            opts.list = true
+        } else if arg.starts_with("--name=") {
+            opts.name = arg.trim_prefix("--name=").clone()
+        } else if arg.starts_with("--internals=") {
+            opts.internals->push(arg.trim_prefix("--internals=").clone())
+            opts.fresh = true
         } else if arg.starts_with("-") {
             return print_refusal("test option `${arg}`", "command line", io)
         } else if given != null {
@@ -37,7 +51,7 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = test_selected(exe, input, fresh, release, started, io)
+    let result: u8!std::IoError = test_selected(exe, input, opts, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
@@ -46,6 +60,29 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
 
 fn admitted_test_import(name: String) bool {
     return name == "std::testing" || name.starts_with("std::testing::")
+}
+
+fn test_image_import(src: diag::Source, name: String, units: []checker::Unit) bool {
+    if admitted_test_import(name) {
+        return true
+    }
+    for module in src.internals {
+        if name == module || name.starts_with("${module}::") {
+            return true
+        }
+    }
+    if src.package != null {
+        for unit in units {
+            let module: String = unit.src.module
+            if (
+                unit.src.package == src.package
+                && (name == module || name.starts_with("${module}::"))
+            ) {
+                return true
+            }
+        }
+    }
+    return false
 }
 
 fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
@@ -61,8 +98,7 @@ fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
 fn test_selected(
     exe: String,
     input: String,
-    fresh: bool,
-    release: bool,
+    opts: TestOptions,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
@@ -70,42 +106,106 @@ fn test_selected(
     if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
         return print_refusal("test target other than x86-64 Linux", input, io)
     }
-    let entries: List<String> = host::environment()
-    for entry in entries {
-        if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
-            let cut: ?std::Cut = entry.cut("=")
-            if cut != null && !(release && release_control(cut.before)) {
-                return print_refusal("compiler control `${cut.before}`", input, io)
+    let stdlib: ?checker::Prefix
+    if !opts.list || opts.internals.len() != 0 {
+        stdlib = installed_std(io)
+    } else {
+        stdlib = null
+    }
+    if opts.internals.len() != 0 {
+        if stdlib == null {
+            return print_refusal("std module catalog for test internals", input, io)
+        }
+        let modules: []String = stdlib.std_files().modules()
+        for module in opts.internals {
+            if !modules.contains(module) {
+                stderr::print(
+                    "error: `--internals=${module}` names no module of `std`: write `--internals=std::tls`, a module whose code the tests see as its own files do and whose panics name its own lines\n",
+                    io,
+                )
+                return 2
             }
         }
     }
     let selected: TargetSelection = try select_command_target(input, "test", io)
     let chosen: CommandTarget
     match selected {
+        TargetSelection.MissingManifest => {
+            stderr::print(
+                "error: no `kova.toml` at or above `${input}`; name a file (for example `kova test hello.kova`) or run `kova init`\n",
+                io,
+            )
+            return 1
+        }
         TargetSelection.Refused => return print_refusal(selected.reason, input, io)
         TargetSelection.Selected => chosen = own selected.target
     }
     if chosen.banner != null {
         stderr::print(chosen.banner, io)
     }
-    // A test image links none of the package's C sources and libraries, so it would
-    // skip their checks (c-source, c-lib, c-left-out) and pass where the build fails.
+    var narrowed: bool = opts.name != null
+    match chosen.test_scope {
+        TestScope.All => {}
+        _ => narrowed = true
+    }
+    let filter = TestFilter{ scope: chosen.test_scope.clone(), name: opts.name.clone() }
+    let discovery: ?TestDiscovery
+    if narrowed || opts.list {
+        let found: TestDiscovery = try chosen.discover_tests(filter, input, opts.list, io)
+        if opts.list && found.listing != "" {
+            try stdout::print(found.listing, io)
+        }
+        if found.error_text != null {
+            stderr::print(found.error_text, io)
+            return 1
+        }
+        if opts.list {
+            return 0
+        }
+        discovery = own found
+    } else {
+        discovery = null
+    }
+    let entries: List<String> = host::environment()
+    for entry in entries {
+        if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
+            let cut: ?std::Cut = entry.cut("=")
+            if cut != null && !(opts.release && release_control(cut.before)) {
+                return print_refusal("compiler control `${cut.before}`", input, io)
+            }
+        }
+    }
     let manifest: ?package::Manifest = chosen.local.manifest
+    if manifest != null && manifest.requires.len() != 0 {
+        return print_refusal("test package dependency selection", input, io)
+    }
     if manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0) {
         return print_refusal("test package C linking", input, io)
     }
-    let trial = CheckInput{
+    // The installed declaration rows can grant access without changing layout.
+    // Never use the ordinary installed body of a module that needs own-line traces.
+    if opts.internals[0..].contains("std::testing") {
+        return print_refusal("source std test bodies with own-line traces", input, io)
+    }
+    var trial = CheckInput{
         dir: chosen.dir.clone(),
         local: own chosen.local,
-        release: release,
-        report_format: release,
+        release: opts.release,
+        report_format: opts.release,
         inputs: SourceInputs.new(),
         program: true,
         tests: true,
+        internals: opts.internals.clone(),
         ..
     }
+    if discovery != null {
+        trial.test_filter = CheckedTestSelection{
+            filter: own filter,
+            modules: discovery.modules.clone(),
+        }
+    }
     var inv = checker::CheckInventory{ .. }
-    let attempt: CheckAttempt = trial.run(mut inv, io)
+    let attempt: CheckAttempt = trial.run_with_library(own stdlib, mut inv, io)
     match attempt {
         CheckAttempt.ReadFailed => return attempt.cause
         CheckAttempt.Refused => return show_gap(attempt.gap, mut inv, io)
@@ -125,19 +225,34 @@ fn test_selected(
             if m == null {
                 return print_refusal("checked test image", input, io)
             }
+            if discovery != null && m.test_rows().len() != discovery.selected {
+                return print_refusal("checked test selection", input, io)
+            }
             if m.test_rows().len() == 0 {
                 try stdout::print("0 tests: 0 passed, 0 failed\n", io)
                 return 0
             }
-            if !fresh {
+            if !opts.fresh {
                 return print_refusal("test pass cache; use --no-cache", input, io)
             }
             let absolute: ?String = try fs::realpath(chosen.dir, io)
             if absolute == null {
                 return std::IoError.NotFound
             }
-            let replay = TestReplay{ exe: exe.clone(), dir: absolute.clone(), release: release }
-            return try execute_test_image(m, attempt.pack, input, replay, started.program_env, io)
+            let replay = TestReplay{
+                exe: exe.clone(),
+                dir: absolute.clone(),
+                release: opts.release,
+            }
+            return try execute_test_image(
+                m,
+                attempt.pack,
+                input,
+                replay,
+                discovery,
+                started.program_env,
+                io,
+            )
         }
     }
 }
@@ -147,6 +262,7 @@ fn execute_test_image(
     pack: ?std_assets::Pack,
     site: String,
     replay: TestReplay,
+    discovery: ?TestDiscovery,
     program_env: []String,
     io: std::Io,
 ) u8!std::IoError {
@@ -183,7 +299,16 @@ fn execute_test_image(
         return print_refusal("native test link: ${bytes.error}", site, io)
     }
     let temp: host::Temp = try host::Temp.make(program_env, "kova-test", io)
-    let result: u8!std::IoError = test_temporary(m, temp.path, bytes, replay, program_env, io)
+    let result: u8!std::IoError = test_temporary(
+        m,
+        temp.path,
+        bytes,
+        replay,
+        site,
+        discovery,
+        program_env,
+        io,
+    )
     (own temp).finish(io)
     if result.error != null {
         return result.error
@@ -196,6 +321,8 @@ fn test_temporary(
     dir: String,
     bytes: []u8,
     replay: TestReplay,
+    input: String,
+    discovery: ?TestDiscovery,
     program_env: []String,
     io: std::Io,
 ) u8!std::IoError {
@@ -216,11 +343,7 @@ fn test_temporary(
         let seed: u64 = test_seed(name)
         let want: ?checked::TestPanics = row.panics
         let note = "${dir}/panic-${i}"
-        let writes_note: bool = want != null || m.prefix_function_rows().len() != 0
-        var args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}"])
-        if writes_note {
-            args->push(note.clone())
-        }
+        let args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}", note.clone()])
         let result: host::RunResult!host::RunError = host::run(
             args,
             host::RunOptions{ env: program_env.clone(), program: true, test_timeout: 60, .. },
@@ -235,7 +358,7 @@ fn test_temporary(
             _ => success = false
         }
         let panic_text: String
-        if writes_note && (want != null || !success) && try fs::stat(note, io) != null {
+        if (want != null || !success) && try fs::stat(note, io) != null {
             panic_text = try package::read_file(note, io)
         } else {
             panic_text = ""
@@ -263,16 +386,8 @@ fn test_temporary(
             try replay.write(mut report, source, name, io)
         }
     }
-    let suffix: String
-    if tests.len() == 1 {
-        suffix = ""
-    } else {
-        suffix = "s"
-    }
-    try stdout::print(
-        "${report}${tests.len()} test${suffix}: ${passes} passed, ${tests.len() - passes} failed\n",
-        io,
-    )
+    test_summary(mut report, tests.len(), passes, input, discovery)
+    try stdout::print(report, io)
     if passes != tests.len() {
         return 1
     }

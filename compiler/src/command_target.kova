@@ -1,5 +1,4 @@
-//! Cold source selection shared by native commands. This route supports a
-//! standalone source pair and the root product of a package.
+// Cold source selection shared by native commands.
 
 import std
 import std::fs
@@ -12,9 +11,11 @@ struct CommandTarget {
     name: String,
     local: package::Local,
     banner: ?String = null,
+    test_scope: TestScope = TestScope.All,
 }
 
 enum TargetSelection {
+    MissingManifest,
     Selected {
         target: CommandTarget,
     },
@@ -48,6 +49,18 @@ fn select_command_target(input: String, command: String, io: std::Io) TargetSele
     let root: ?String = try nearest_manifest(absolute, io)
     if root != null {
         let relative: String = absolute[root.len()..].trim_prefix("/")
+        if (
+            command == "test"
+            && (
+                folder
+                || relative == "src"
+                || relative.starts_with("src/")
+                || relative == "cmd"
+                || relative.starts_with("cmd/")
+            )
+        ) {
+            return try select_test_package(dir, root, relative, filename, folder, io)
+        }
         if relative == "src" || relative.starts_with("src/") {
             return TargetSelection.Refused{ reason: "focused package source selection" }
         }
@@ -59,7 +72,7 @@ fn select_command_target(input: String, command: String, io: std::Io) TargetSele
         }
     }
     if folder {
-        return TargetSelection.Refused{ reason: "directory target without a package manifest" }
+        return TargetSelection.MissingManifest
     }
     let stem: String = filename.trim_suffix(".kova").trim_suffix(".test")
     if stem == "" || stem == "." || stem == ".." {
@@ -96,20 +109,25 @@ fn select_root_product(
             return TargetSelection.Refused{ reason: "package with multiple product selections" }
         }
     }
+    return try select_package(dir, root, package::Programs.None, TestScope.All, false, io)
+}
+
+fn select_package(
+    dir: String,
+    root: String,
+    programs: package::Programs,
+    scope: TestScope,
+    tests: bool,
+    io: std::Io,
+) TargetSelection!std::IoError {
     var reports = diag::DiagnosticList{ .. }
     var layout = package::Layout.new()
-    let local: package::Local = try package::local_files(
-        dir,
-        package::Programs.None,
-        mut layout,
-        mut reports,
-        io,
-    )
+    let local: package::Local = try package::local_files(dir, programs, mut layout, mut reports, io)
     let manifest: ?package::Manifest = local.manifest
     if manifest == null || reports.items.len() != 0 {
         return TargetSelection.Refused{ reason: "package layout or manifest diagnostics" }
     }
-    if manifest.requires.len() != 0 {
+    if !tests && manifest.requires.len() != 0 {
         return TargetSelection.Refused{ reason: "package dependency selection" }
     }
     let name: String = manifest.name.clone()
@@ -120,6 +138,12 @@ fn select_root_product(
         banner = null
     }
     return TargetSelection.Selected{
-        target: CommandTarget{ dir: own dir, name: own name, local: own local, banner: own banner },
+        target: CommandTarget{
+            dir: dir.clone(),
+            name: own name,
+            local: own local,
+            banner: own banner,
+            test_scope: scope.clone(),
+        },
     }
 }
