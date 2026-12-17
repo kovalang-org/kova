@@ -125,6 +125,8 @@ struct LocalDecl {
     named: bool = false,
     /// Set for the counter of a range loop.
     counter: ?Counter = null,
+    /// Set for a name a loop over items binds.
+    item: ?LoopItem = null,
     /// A parameter of a function type, which is only called.
     callback: bool = false,
 }
@@ -415,6 +417,10 @@ enum CheckFrame {
         state: ForState,
         turn: BoundTurn,
     },
+    /// A loop over items waiting for its list's value.
+    Items {
+        state: ForState,
+    },
 }
 
 /// The largest frame, a scope, is about sixteen words.
@@ -438,6 +444,9 @@ pub struct BodyWorkspace {
     match_arms: work::Work<ArmInfo>,
     /// The spans of values of the open `match` statements, innermost last.
     match_values: work::Work<ArmValues>,
+    /// The strings of the open `match` statements on a `String`, innermost
+    /// last: value `i` of each is its `i`th.
+    match_strings: work::Work<String>,
     /// Statements of the open blocks, innermost last; a block's are published
     /// as one run when it closes.
     pending: work::Work<checked::Stmt>,
@@ -521,6 +530,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         arms: work::Work<Arm>.new(),
         match_arms: work::Work<ArmInfo>.new(),
         match_values: work::Work<ArmValues>.new(),
+        match_strings: work::Work<String>.new(),
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
         seal: SealWork.new(),
@@ -547,6 +557,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.arms->reset(ARM_BYTES, CHECK_KEEP_BYTES)
     w.match_arms->reset(ARM_INFO_BYTES, CHECK_KEEP_BYTES)
     w.match_values->reset(ARM_VALUES_BYTES, CHECK_KEEP_BYTES)
+    w.match_strings->reset(MATCH_STRING_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.seal->reset()
@@ -742,6 +753,7 @@ fn (w: mut BodyWorkspace)->abandon(
     w.arms->cut(0)
     w.match_arms->cut(0)
     w.match_values->cut(0)
+    w.match_strings->cut(0)
     w.pending->cut(0)
     w.args->cut(0)
     diagnostics.items->keep_first(first_diag)
@@ -793,9 +805,12 @@ fn (w: mut BodyWorkspace)->walk(
                 if (
                     !input.local_type(ty)
                     && input.function_type(ty) == null
+                    && input.enum_row(ty) == null
                     && input.interface_of(ty) == null
+                    && !input.scalar_slice(ty)
+                    && ty != checked::STRING
                 ) {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, an interface of the file or a record of plain data or that moves"
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s or a record of plain data or that moves"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -1361,11 +1376,14 @@ fn (w: mut BodyWorkspace)->resume(
             w.moves.dead = true
         }
         CheckFrame.MatchHead => {
-            try w->match_head(mut out, source, arena, base, frame.node, v, mut diagnostics)
+            try w->match_head(mut out, source, arena, input, base, frame.node, v, mut diagnostics)
         }
         CheckFrame.LoopCond => w->loop_condition(frame.state, v, diagnostics.items.len())
         CheckFrame.Bound => {
             try w->bound(mut out, source, arena, input, frame.state, frame.turn, v, mut diagnostics)
+        }
+        CheckFrame.Items => {
+            try w->items_ready(mut out, source, arena, input, frame.state, v, mut diagnostics)
         }
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
@@ -2107,6 +2125,32 @@ fn (w: mut BodyWorkspace)->warn_unused(
             )
             continue
         }
+        let item: ?LoopItem = l.item
+        if item != null {
+            let list: String = expr_text(source, arena, item.list)
+            // The header's other name, unless it is `_`.
+            let other: String
+            let spelled: ?diag::Spelling = item.other
+            if spelled != null {
+                other = source.spelling(spelled).clone()
+            } else {
+                other = ""
+            }
+            let fix: String
+            let role: String
+            if item.role == ItemRole.Index {
+                role = "index"
+                fix = "remove it: `for ${other} in ${list} {`"
+            } else if other != "" && other != "_" {
+                role = "item"
+                fix = "count the indices with a range: `for ${other} in 0..<${list}.len() {`"
+            } else {
+                role = "item"
+                fix = "name it `_`: `for _ in ${list} {`"
+            }
+            w->warn(source, l.start, "unused-item", "the ${role} `${name}` is never read", fix)
+            continue
+        }
         let counter: ?Counter = l.counter
         if counter != null {
             w->warn(
@@ -2246,10 +2290,12 @@ fn scalar_type_name(ty: checked::Type) String!BodyError {
     return number_name(ty)
 }
 
-/// The name of `ty`, a scalar or a record of the package, as the source
-/// writes it.
+/// The name of `ty`, a scalar or a record, enum or interface of the
+/// package, as the source writes it.
 fn (input: BodyInput).type_text(ty: checked::Type) String {
-    if input.record_row(ty) != null || input.interface_of(ty) != null {
+    if (
+        input.record_row(ty) != null || input.enum_row(ty) != null || input.interface_of(ty) != null
+    ) {
         return input.types.type_name(ty)
     }
     return number_name(ty)

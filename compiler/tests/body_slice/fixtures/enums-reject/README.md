@@ -1,0 +1,5 @@
+# enums-reject
+
+Each body has one error in a `match` on an enum: variants left uncovered (one and two), an arm sharing a variant with an earlier one (in one alternative or two), a variant written without its enum (`Red`, `.Green`; the fix adds it as an edit), a variant the enum lacks (with the nearest name, and without one, where the fix lists the variants), a number, a range and a range missing a bound as patterns, a name that would bind the value, a constant, a variant of another enum of the file and a name the other enum lacks, a struct's name before a variant, a type-shaped name that is no variant, `_` before another arm, a `match` on a struct with fields and on one without (whose open range is reported too), and an arm that ends without the `return` its function needs.
+
+Left out of the slice: a variant written without its enum that the enum matched lacks, whose fix names every enum the body sees with that variant; a type-shaped name as a pattern of a `match` on an integer, for the same reason; a variant of a type the file doesn't declare; Rust's `Shape.Circle(r)`, `Circle(r)` and `Shape.Circle{ r: x }` patterns.

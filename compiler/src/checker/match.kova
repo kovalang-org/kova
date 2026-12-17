@@ -8,9 +8,16 @@
 //! name that would bind the value, is declared as a local with an error
 //! type, so uses of it in the arm add no error of their own.
 //!
-//! This slice matches integers. A `match` on an optional, an enum, a
-//! `String` or a result, `match mut`, a pattern of a variant or a field, a
-//! `null` or `own` pattern, a guard and Go's header leave it.
+//! A `match` on an enum is one on the numbers of its variants, variant `i`
+//! being the number `i`, and one on a `String` is on the numbers of the
+//! distinct strings its patterns write, in order, so one check covers all
+//! three. No arms list every `String`: a `match` on one has a `_`.
+//!
+//! This slice matches integers, `String`s and enums of the package whose
+//! variants hold nothing. A `match` on an optional or a result, `match
+//! mut`, a field as a pattern (`u8.MAX`), a variant called or built as a
+//! pattern, a constant `String`, a `null` or `own` pattern, a guard and
+//! Go's header leave it.
 
 import std
 import kova_selfhost::ast
@@ -137,6 +144,113 @@ fn (a: Added).lines() List<u32> {
     return out
 }
 
+/// What the values of a `match` stand for: numbers; the variants of an
+/// enum, with its name as the file writes it and its variants' names, in
+/// order; or, for a `String`, each distinct string as the patterns first
+/// write it, with its bytes.
+struct Domain {
+    kind: DomainKind,
+    name: String = "",
+    names: List<String> = List<String>.new(),
+    bytes: List<String> = List<String>.new(),
+}
+
+enum DomainKind implements std::Equality {
+    Number,
+    Variants,
+    Strings,
+}
+
+/// The variants of `t`, an enum of the package whose variants hold
+/// nothing; null for any other type.
+fn (input: BodyInput).variants_of(t: checked::Type) ?Domain {
+    let i: ?u32 = input.enum_row(t)
+    if i == null {
+        return null
+    }
+    return input.variants_at(i)
+}
+
+/// The enum of the package named `name`, as the file writes it.
+fn (input: BodyInput).enum_named(name: String) ?Domain {
+    for i in input.types.frozen_len()..<input.types.published_len() {
+        let r: TypeRow = input.types.row(i)
+        if r.variants != null && r.is_decl(i) && r.generic == null && r.name == name {
+            return input.variants_at(i)
+        }
+    }
+    return null
+}
+
+/// The variants of the enum of declaration row `i`.
+fn (input: BodyInput).variants_at(i: u32) Domain {
+    var names = List<String>.new()
+    let vs: ?List<Variant> = input.types.row(i).variants
+    if vs != null {
+        for v in vs {
+            names->push(v.name.text.clone())
+        }
+    }
+    return Domain{
+        kind: DomainKind.Variants,
+        name: input.types.type_name(checked::Type.of_named(i)),
+        names: own names,
+        ..
+    }
+}
+
+/// Value `k`, as the file writes it: a variant, `Color.Red`, or a string.
+fn (v: Domain).full(k: usize) String {
+    if v.kind == DomainKind.Strings {
+        return v.names[k].clone()
+    }
+    return "${v.name}.${v.names[k]}"
+}
+
+/// The number of `bytes`, a string, adding it as `written` if no pattern
+/// wrote it before.
+fn (v: mut Domain)->string(bytes: String, written: String) usize {
+    for k, b in v.bytes {
+        if b == bytes {
+            return k
+        }
+    }
+    v.bytes->push(bytes.clone())
+    v.names->push(written.clone())
+    return v.bytes.len() - 1
+}
+
+/// The variant named `name`, by number.
+fn (v: Domain).find(name: String) ?usize {
+    for k, n in v.names {
+        if n == name {
+            return k
+        }
+    }
+    return null
+}
+
+/// The variants for a fix: ``the variants of `Op` are `Op.Add` and `Op.Sub` ``.
+fn (v: Domain).list() String {
+    let n: usize = v.names.len()
+    if n == 0 {
+        return "`${v.name}` has no variants yet"
+    }
+    var list = ""
+    for k in 0..<n {
+        if k == 0 {} else if k + 1 == n {
+            list->append(" and ")
+        } else {
+            list->append(", ")
+        }
+        list->append("`${v.full(k)}`")
+    }
+    if n == 1 {
+        return "the variant of `${v.name}` is ${list}"
+    }
+    return "the variants of `${v.name}` are ${list}"
+}
+
 /// What a pattern matches: a span of values, every value (`_`), or nothing
 /// known after its error.
 enum PatternValue {
@@ -183,6 +297,7 @@ struct MatchState {
     blocks: u32,
     infos: u32,
     values: u32,
+    strings: u32,
     every_arm_leaves: bool = true,
     fall: ?FallOff = null,
     /// The code before the `match` couldn't be reached.
@@ -192,6 +307,8 @@ struct MatchState {
 const ARM_INFO_BYTES: usize = 2
 
 const ARM_VALUES_BYTES: usize = 72
+
+const MATCH_STRING_BYTES: usize = 24
 
 /// Start the `match` statement `e`, the next statement of `scope`. Its value
 /// is checked first.
@@ -268,20 +385,24 @@ fn (w: mut BodyWorkspace)->pattern_part(
                 return
             }
         }
-        ast::ExprKind.Char, ast::ExprKind.Bool => return
-        ast::ExprKind.String => {
-            // A one-byte string on a byte has a fix of its own.
-            if source.spelling(kind.bytes).len() != 1 {
+        // A one-byte string on a byte has a fix of its own, which the
+        // `match` on an integer leaves the slice at.
+        ast::ExprKind.Char, ast::ExprKind.Bool, ast::ExprKind.String, ast::ExprKind.Interp => return
+        ast::ExprKind.Name => {
+            if !source.spelling(kind.text).contains("::") {
                 return
             }
         }
-        ast::ExprKind.Name => {
-            let name: String = source.spelling(kind.text)
-            if name == "_" || w.constants.find(name) != null {
-                return
-            }
-            if !ast::is_type_shaped(name) && !name.contains("::") {
-                return
+        // A variant, as `Color.Red` or `.Red`: a `match` on an integer
+        // leaves the slice at the first, and reports the second as no
+        // pattern of it.
+        ast::ExprKind.DotVariant => return
+        ast::ExprKind.Field => {
+            if kind.arrow == null && !kind.colons {
+                match arena.expr(kind.object.strip_parens(arena)).kind {
+                    ast::ExprKind.Name => return
+                    _ => {}
+                }
             }
         }
         _ => {}
@@ -296,6 +417,7 @@ fn (w: mut BodyWorkspace)->match_head(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     base: usize,
     e: ast::ExprRef,
     subject: checked::ExprId,
@@ -315,10 +437,20 @@ fn (w: mut BodyWorkspace)->match_head(
         blocks: u32(w.arms.len()),
         infos: u32(w.match_arms.len()),
         values: u32(w.match_values.len()),
+        strings: u32(w.match_strings.len()),
         unreached: w.unreached,
         ..
     }
-    state.built = try w->match_arms_of(out, source, arena, node.start, m, subject, mut diagnostics)
+    state.built = try w->match_arms_of(
+        out,
+        source,
+        arena,
+        input,
+        node.start,
+        m,
+        subject,
+        mut diagnostics,
+    )
     w.moves->branch_start(w.decls.len())
     w->next_match_arm(mut out, source, arena, base, state, diagnostics.items.len())
 }
@@ -331,6 +463,7 @@ fn (w: mut BodyWorkspace)->match_arms_of(
     out: checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     at: u32,
     m: ast::Match,
     subject: checked::ExprId,
@@ -354,11 +487,43 @@ fn (w: mut BodyWorkspace)->match_arms_of(
         w->unchecked_arms(source, arena, m, mut diagnostics)
         return false
     }
-    if !t.is_int() {
-        w.refused = "a `match` on a value of a type other than an integer"
+    let variants: ?Domain = input.variants_of(t)
+    var domain = Domain{ kind: DomainKind.Number, .. }
+    let all: ValueSpan
+    if t == checked::STRING {
+        domain = Domain{ kind: DomainKind.Strings, name: "String", .. }
+        all = ValueSpan{ lo: Exact.of_u64(0), hi: Exact.magnitude(I128_MAX_HIGH, ~u64(0)) }
+    } else if variants != null {
+        if variants.names.len() == 0 {
+            w.refused = "a `match` on an enum with no variants"
+            return BodyError.OutsideSlice
+        }
+        all = ValueSpan{ lo: Exact.of_u64(0), hi: Exact.of_u64(u64(variants.names.len() - 1)) }
+        domain = variants.clone()
+    } else if t.is_int() {
+        all = ValueSpan{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()) }
+    } else if input.record_row(t) != null {
+        let r: TypeRow = input.types.row(input.record_row(t) ?? 0)
+        let name: String = input.types.type_name(t)
+        let fix: String
+        if r.fields.len() > 0 {
+            fix = "compare its fields with `if`, as in `if ${text}.${r.fields[0].name} == … {`"
+        } else {
+            fix = "compare it with `if`, as in `if ${text} == … {`"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "match-type",
+            "`${text}` is ${diag::an(name)}, a struct, and a `match` works on an enum, an integer or a `String`",
+            own fix,
+        )
+        w->unchecked_arms(source, arena, m, mut diagnostics)
+        return false
+    } else {
+        w.refused = "a `match` on a value of a type other than an integer or an enum of the package"
         return BodyError.OutsideSlice
     }
-    let all = ValueSpan{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()) }
     var alternatives = List<Alternative>.new()
     var covered = Coverage{ .. }
     var explicit = Coverage{ .. }
@@ -376,7 +541,16 @@ fn (w: mut BodyWorkspace)->match_arms_of(
         let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
         for pat in patterns {
             let line: u32 = source.line_col(pat.start).line
-            let p: PatternValue = try w->pattern(source, arena, pat, t, m.subject, mut diagnostics)
+            let p: PatternValue = try w->pattern(
+                source,
+                arena,
+                input,
+                pat,
+                t,
+                mut domain,
+                m.subject,
+                mut diagnostics,
+            )
             var state: Alternative = Alternative.Dead
             match p {
                 PatternValue.Values => {
@@ -386,7 +560,7 @@ fn (w: mut BodyWorkspace)->match_arms_of(
                     }
                     let shared: Added = explicit->add(p.span, line)
                     if shared.shared.len() != 0 {
-                        overlap(source, pat.start, shared, mut diagnostics)
+                        overlap(source, pat.start, shared, domain, mut diagnostics)
                         reported = true
                     }
                 }
@@ -432,11 +606,19 @@ fn (w: mut BodyWorkspace)->match_arms_of(
                             // values, and the error gives what is left of them.
                             state = Alternative.Values{ span: values }
                         } else if added.new.len() == 0 {
+                            let what: String
+                            if domain.kind == DomainKind.Variants {
+                                what = "list every variant of `${domain.name}`"
+                            } else if domain.kind == DomainKind.Strings {
+                                what = "cover every value of `String`"
+                            } else {
+                                what = "cover every value of `${number_name(t)}`"
+                            }
                             w->warn(
                                 source,
                                 pat.start,
                                 "unreachable-arm",
-                                "this `_` never matches: the arms before it cover every value of `${number_name(t)}`",
+                                "this `_` never matches: the arms before it ${what}",
                                 "remove it",
                             )
                         } else if is_values {
@@ -487,7 +669,7 @@ fn (w: mut BodyWorkspace)->match_arms_of(
     if wildcard == null {
         let gaps: List<ValueSpan> = covered.missing(all)
         if gaps.len() > 0 {
-            incomplete(source, at, gaps, mut diagnostics)
+            incomplete(source, at, gaps, domain, mut diagnostics)
             return false
         }
     }
@@ -515,6 +697,9 @@ fn (w: mut BodyWorkspace)->match_arms_of(
         if has_block {
             block_index += 1
         }
+    }
+    for b in domain.bytes {
+        w.match_strings->push(b.clone())
     }
     return true
 }
@@ -551,15 +736,66 @@ fn (w: mut BodyWorkspace)->unchecked_arms(
     }
 }
 
-/// Check the pattern `pat` of a `match` on `subject`, of the integer type `t`.
+/// Check the pattern `pat` of a `match` on `subject`, of type `t`: an
+/// integer type, or the enum whose variants are `domain`.
 fn (w: mut BodyWorkspace)->pattern(
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     pat: ast::Pattern,
     t: checked::Type,
+    domain: mut Domain,
     subject: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) PatternValue!BodyError {
+    if domain.kind == DomainKind.Strings {
+        match pat.kind {
+            ast::PatternKind.Range => {
+                string_range(source, arena, pat, pat.kind.value, subject, mut diagnostics)
+                return PatternValue.Bad
+            }
+            ast::PatternKind.Value => {
+                return try w->string_pattern(
+                    source,
+                    arena,
+                    pat.kind.value.strip_parens(arena),
+                    mut domain,
+                    subject,
+                    mut diagnostics,
+                )
+            }
+        }
+    }
+    if domain.kind == DomainKind.Variants {
+        match pat.kind {
+            ast::PatternKind.Range => {
+                let r: ast::PatternRange = pat.kind.value
+                if r.start == null || r.end == null {
+                    open_range(source, arena, pat, r, null, mut diagnostics)
+                } else {
+                    not_a_variant(
+                        source,
+                        pat.start,
+                        source.text[usize(pat.start)..<usize(pat.end)],
+                        domain,
+                        mut diagnostics,
+                    )
+                }
+                return PatternValue.Bad
+            }
+            ast::PatternKind.Value => {
+                return try w->variant_pattern(
+                    source,
+                    arena,
+                    input,
+                    pat.kind.value.strip_parens(arena),
+                    domain,
+                    subject,
+                    mut diagnostics,
+                )
+            }
+        }
+    }
     match pat.kind {
         ast::PatternKind.Range => {
             let r: ast::PatternRange = pat.kind.value
@@ -580,6 +816,12 @@ fn (w: mut BodyWorkspace)->pattern(
                         return PatternValue.Wildcard
                     }
                     let k: ?u32 = w.constants.find(name)
+                    if k == null && ast::is_type_shaped(name) {
+                        // Its error depends on whether an enum the body sees
+                        // has a variant of that name.
+                        w.refused = "a variant's name as a pattern of a `match` on an integer"
+                        return BodyError.OutsideSlice
+                    }
                     if k == null {
                         match arena.expr(subject.strip_parens(arena)).kind {
                             ast::ExprKind.Name => {}
@@ -637,12 +879,337 @@ fn (w: mut BodyWorkspace)->pattern(
                         return BodyError.OutsideSlice
                     }
                 }
+                ast::ExprKind.Field => {
+                    // `u8.MAX` or a variant: the existing compiler reads it
+                    // as a constant of a type first.
+                    w.refused = "a field or a variant as a pattern of a `match` on an integer"
+                    return BodyError.OutsideSlice
+                }
                 _ => {}
             }
             not_a_pattern(source, x.start, written, t, mut diagnostics)
             return PatternValue.Bad
         }
     }
+}
+
+/// Check `e`, a pattern of a `match` on `subject`, an enum whose variants
+/// are `domain`: a variant written with its enum's name, or `_`. A variant
+/// written without it is reported with the fix that adds it, and matches.
+fn (w: mut BodyWorkspace)->variant_pattern(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    domain: Domain,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) PatternValue!BodyError {
+    let x: ast::Expr = arena.expr(e)
+    let written: String = source.text[usize(x.start)..<usize(x.end)]
+    match x.kind {
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(x.kind.text)
+            if name == "_" {
+                return PatternValue.Wildcard
+            }
+            let v: ?usize = domain.find(name)
+            if v != null {
+                bare_variant(source, x, name, domain, mut diagnostics)
+                return one_variant(v)
+            }
+            if !ast::is_type_shaped(name) {
+                if w.constants.find(name) == null {
+                    match arena.expr(subject.strip_parens(arena)).kind {
+                        ast::ExprKind.Name => {}
+                        _ => {
+                            w.refused = "a name as a pattern of a `match` on a value no name holds"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    pattern_name(source, arena, x.start, name, subject, mut diagnostics)
+                    return PatternValue.Bad
+                }
+            }
+        }
+        ast::ExprKind.DotVariant => {
+            let name: String = x.kind.name.text(source)
+            let v: ?usize = domain.find(name)
+            if v == null {
+                // Its fix names each enum the body sees with that variant.
+                w.refused = "a variant written without its enum that the enum matched lacks"
+                return BodyError.OutsideSlice
+            }
+            bare_variant(source, x, ".${name}", domain, mut diagnostics)
+            return one_variant(v)
+        }
+        ast::ExprKind.Field => {
+            let object: ast::Expr = arena.expr(x.kind.object.strip_parens(arena))
+            let owner: String
+            match object.kind {
+                ast::ExprKind.Name => owner = source.spelling(object.kind.text)
+                _ => panic("a variant pattern of a field of no name")
+            }
+            if w.find_local(source, owner) == null {
+                let name: String = x.kind.name.text(source)
+                if owner == domain.name {
+                    let v: ?usize = domain.find(name)
+                    if v != null {
+                        return one_variant(v)
+                    }
+                    var near = Nearest.of(name)
+                    for k, n in domain.names {
+                        near->add(n, domain.full(k))
+                    }
+                    var fix: ?String = near.fix()
+                    if fix == null {
+                        fix = domain.list()
+                    }
+                    diagnostics->add(
+                        source,
+                        x.kind.name.start,
+                        "unknown-variant",
+                        "`${domain.name}` has no variant `${name}`",
+                        own fix,
+                    )
+                    return PatternValue.Bad
+                }
+                // Another enum or struct of the package. Any other name
+                // the existing compiler resolves among every type the body
+                // sees.
+                let other: ?Domain = input.enum_named(owner)
+                if other != null && other.find(name) != null {
+                    diagnostics->add(
+                        source,
+                        x.start,
+                        "type-mismatch",
+                        "`${written}` is ${diag::an(other.name)}, and this `match` is on ${diag::an(domain.name)}",
+                        domain.list(),
+                    )
+                    return PatternValue.Bad
+                }
+                if other == null && input.record_named(owner) == null {
+                    w.refused = "a variant of a type of no enum or struct of the package as a pattern"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.StructLit => {
+            w.refused = "a variant called or built as a pattern"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    not_a_variant(source, x.start, written, domain, mut diagnostics)
+    return PatternValue.Bad
+}
+
+/// Check `e`, a pattern of a `match` on `subject`, a `String`: a string
+/// literal or `_`. Each distinct string is a value of `domain`.
+fn (w: mut BodyWorkspace)->string_pattern(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    domain: mut Domain,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) PatternValue!BodyError {
+    let x: ast::Expr = arena.expr(e)
+    let written: String = source.text[usize(x.start)..<usize(x.end)]
+    match x.kind {
+        ast::ExprKind.String => {
+            return one_variant(domain->string(source.spelling(x.kind.bytes), written))
+        }
+        ast::ExprKind.Interp => {
+            diagnostics->add(
+                source,
+                x.start,
+                "pattern-interpolation",
+                "`${written}` is not a pattern: a string in a pattern is a literal, and `\${}` computes it when the line runs",
+                "compare it with `if`, as in `if ${expr_text(source, arena, subject)} == ${written} {`, before the `match` or inside its `_` arm; for fixed text, write it without `\${}`, or a constant of type `String`",
+            )
+            return PatternValue.Bad
+        }
+        ast::ExprKind.Char => {
+            // The character between double quotes: `'\''` is `"'"`, and
+            // `'"'` is `"\""`.
+            let inner: String = written[1..<(written.len() - 1)]
+            let in_string: String
+            if inner == "\\'" {
+                in_string = "'"
+            } else if inner == "\"" {
+                in_string = "\\\""
+            } else {
+                in_string = inner.clone()
+            }
+            diagnostics->add(
+                source,
+                x.start,
+                "type-mismatch",
+                "`${written}` is a `u8`, and the value matched is a `String`",
+                "a string is written in double quotes: `\"${in_string}\" =>`",
+            )
+            return PatternValue.Bad
+        }
+        ast::ExprKind.Int => {
+            diagnostics->add(
+                source,
+                x.start,
+                "type-mismatch",
+                "`${written}` is an integer, and the value matched is a `String`",
+                "a string is written in double quotes: `\"${written}\" =>`",
+            )
+            return PatternValue.Bad
+        }
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(x.kind.text)
+            if name == "_" {
+                return PatternValue.Wildcard
+            }
+            let k: ?u32 = w.constants.find(name)
+            if k == null && ast::is_type_shaped(name) {
+                // Its error depends on whether an enum the body sees has a
+                // variant of that name.
+                w.refused = "a variant's name as a pattern of a `match` on a `String`"
+                return BodyError.OutsideSlice
+            }
+            if k == null {
+                match arena.expr(subject.strip_parens(arena)).kind {
+                    ast::ExprKind.Name => {}
+                    _ => {
+                        w.refused = "a name as a pattern of a `match` on a value no name holds"
+                        return BodyError.OutsideSlice
+                    }
+                }
+                pattern_name(source, arena, x.start, name, subject, mut diagnostics)
+                return PatternValue.Bad
+            }
+            let c: Constant = w.constants.rows[usize(k)]
+            if c.state == ConstState.Refused || c.type == checked::STRING {
+                w.refused = "a constant as a pattern of a `match` on a `String`"
+                return BodyError.OutsideSlice
+            }
+            if c.type == checked::ERR {
+                return PatternValue.Bad
+            }
+            diagnostics->add(
+                source,
+                x.start,
+                "type-mismatch",
+                "`${written}` is ${diag::an(number_name(c.type))}, and the value matched is a `String`",
+                "a pattern of a `match` on a `String` is a string literal, a constant of type `String`, or `_`",
+            )
+            return PatternValue.Bad
+        }
+        ast::ExprKind.Field, ast::ExprKind.DotVariant => {
+            w.refused = "a field or a variant as a pattern of a `match` on a `String`"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    diagnostics->add(
+        source,
+        x.start,
+        "type-mismatch",
+        "`${written}` is not a pattern of a `match` on a `String`, whose patterns are string literals, constants, and `_`",
+        "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value",
+    )
+    return PatternValue.Bad
+}
+
+/// Report `p`, the range `r`, as a pattern of a `match` on `subject`, a
+/// `String`: a range is of numbers or characters.
+fn string_range(
+    source: diag::Source,
+    arena: ast::Arena,
+    p: ast::Pattern,
+    r: ast::PatternRange,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let written: String = source.text[usize(p.start)..<usize(p.end)]
+    let start: ?ast::ExprRef = r.start
+    let end: ?ast::ExprRef = r.end
+    let fix: String
+    if start != null && end != null && is_string(arena, start) && is_string(arena, end) {
+        let x: String = expr_text(source, arena, subject)
+        let op: String
+        if r.inclusive {
+            op = "<="
+        } else {
+            op = "<"
+        }
+        fix = "compare it with `if`, as in `if ${x} >= ${expr_text(source, arena, start)} && ${x} ${op} ${expr_text(source, arena, end)} {`, before the `match` or inside its `_` arm"
+    } else {
+        fix = "write a string, as in `\"GET\" =>`, a constant, or `_ =>` for every other value"
+    }
+    diagnostics->add(
+        source,
+        p.start,
+        "pattern-range",
+        "`${written}` is not a pattern of a `match` on a `String`: a range in a pattern is of numbers or characters",
+        own fix,
+    )
+}
+
+fn is_string(arena: ast::Arena, e: ast::ExprRef) bool {
+    match arena.expr(e.strip_parens(arena)).kind {
+        ast::ExprKind.String => return true
+        _ => return false
+    }
+}
+
+/// The largest `i128`'s high word: no list of strings reaches it.
+const I128_MAX_HIGH: u64 = 0x7fffffffffffffff
+
+/// The pattern that matches variant `v`.
+fn one_variant(v: usize) PatternValue {
+    let at: Exact = Exact.of_u64(u64(v))
+    return PatternValue.Values{ span: ValueSpan{ lo: at, hi: at } }
+}
+
+/// Report the variant `x` of `domain`, `written` without its enum's name,
+/// with the edit that adds it.
+fn bare_variant(
+    source: diag::Source,
+    x: ast::Expr,
+    written: String,
+    domain: Domain,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let name: String
+    match x.kind {
+        ast::ExprKind.DotVariant => name = x.kind.name.text(source)
+        _ => name = written
+    }
+    let full: String = "${domain.name}.${name}"
+    let piece = diag::Piece{ start: x.start, end: x.end, text: full.clone(), .. }
+    diagnostics->add_edit(
+        source,
+        x.start,
+        "bare-variant",
+        "a variant is written after the name of its enum, and `${written}` doesn't name one",
+        "write `${full}`",
+        List<diag::Piece>.from([own piece]),
+    )
+}
+
+/// Report `written`, at `at`, which is no pattern of a `match` on the enum
+/// whose variants are `domain`.
+fn not_a_variant(
+    source: diag::Source,
+    at: u32,
+    written: String,
+    domain: Domain,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    diagnostics->add(
+        source,
+        at,
+        "type-mismatch",
+        "`${written}` is not a pattern of a `match` on ${diag::an(domain.name)}, whose patterns are its variants and `_`",
+        domain.list(),
+    )
 }
 
 /// The value of constant `k`, read at `e` as a pattern or a bound of a range
@@ -1027,8 +1594,9 @@ fn not_a_pattern(
     )
 }
 
-/// Spans of values for a message, each as a pattern: `7`, or `1..=9` and `20`.
-fn spans_text(list: []ValueSpan) String {
+/// Spans of values for a message, each as a pattern: `7`, or `1..=9` and
+/// `20`, or a variant of the enum whose variants are `domain`, each span one.
+fn spans_text(list: []ValueSpan, domain: Domain) String {
     var out = ""
     for k, v in list {
         if k == 0 {} else if k + 1 == list.len() {
@@ -1036,7 +1604,9 @@ fn spans_text(list: []ValueSpan) String {
         } else {
             out->append(", ")
         }
-        if v.lo == v.hi {
+        if domain.kind != DomainKind.Number {
+            out->append("`${domain.full(usize(v.lo.lo))}`")
+        } else if v.lo == v.hi {
             out->append("`${v.lo.text()}`")
         } else {
             out->append("`${v.lo.text()}..=${v.hi.text()}`")
@@ -1056,7 +1626,13 @@ fn count_word(n: usize) String {
 
 /// Report the pattern at `at`, which shares values with earlier arms as
 /// `added` finds. The fix is the pattern with the shared values taken out.
-fn overlap(source: diag::Source, at: u32, added: Added, diagnostics: mut diag::DiagnosticList) {
+fn overlap(
+    source: diag::Source,
+    at: u32,
+    added: Added,
+    domain: Domain,
+    diagnostics: mut diag::DiagnosticList,
+) {
     var shared = List<ValueSpan>.new()
     let one: Exact = Exact.of_u64(1)
     for p in added.shared {
@@ -1084,50 +1660,67 @@ fn overlap(source: diag::Source, at: u32, added: Added, diagnostics: mut diag::D
     if added.new.len() == 0 {
         fix = "remove it"
     } else if added.new.len() == 1 {
-        fix = "write ${spans_text(added.new)}"
+        fix = "write ${spans_text(added.new, domain)}"
     } else {
-        fix = "write it as ${count_word(added.new.len())} arms, ${spans_text(added.new)}"
+        fix = "write it as ${count_word(added.new.len())} arms, ${spans_text(added.new, domain)}"
     }
     diagnostics->add(
         source,
         at,
         "overlapping-arms",
-        "this arm shares ${spans_text(shared)} with ${arms}: two explicit patterns of a `match` never share a value",
+        "this arm shares ${spans_text(shared, domain)} with ${arms}: two explicit patterns of a `match` never share a value",
         own fix,
     )
 }
 
-/// Report the `match` at `at` on a number, which doesn't cover `gaps`, with
-/// an arm to add for each: past three, it lists the first three and counts
-/// the rest.
+/// Report the `match` at `at` on a number or the enum whose variants are
+/// `domain`, which doesn't cover `gaps`, with an arm to add for each: past
+/// three, a `match` on a number lists the first three and counts the rest.
 fn incomplete(
     source: diag::Source,
     at: u32,
     gaps: []ValueSpan,
+    domain: Domain,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    let count: usize = gaps.len()
+    if domain.kind == DomainKind.Strings {
+        diagnostics->add_detail(
+            source,
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover every `String`: no list of strings holds them all, so a `match` on a `String` has a `_`",
+            "add a `_` arm for the other strings; write `_ => {}` if they need nothing:",
+            "    _ => { … }\n",
+        )
+        return
+    }
+    var names = List<String>.new()
+    for g in gaps {
+        if domain.kind == DomainKind.Variants {
+            for v in usize(g.lo.lo)..=usize(g.hi.lo) {
+                names->push(domain.full(v))
+            }
+        } else if g.lo == g.hi {
+            names->push(g.lo.text())
+        } else {
+            names->push("${g.lo.text()}..=${g.hi.text()}")
+        }
+    }
+    let count: usize = names.len()
     var shown: usize = count
-    if shown > 3 {
+    if domain.kind == DomainKind.Number && shown > 3 {
         shown = 3
     }
     var missing = ""
     var detail = ""
     for k in 0..<shown {
-        let g: ValueSpan = gaps[k]
-        let name: String
-        if g.lo == g.hi {
-            name = g.lo.text()
-        } else {
-            name = "${g.lo.text()}..=${g.hi.text()}"
-        }
         if k == 0 {} else if k + 1 == count {
             missing->append(" and ")
         } else {
             missing->append(", ")
         }
-        missing->append("`${name}`")
-        detail->append("    ${name} => { … }\n")
+        missing->append("`${names[k]}`")
+        detail->append("    ${names[k]} => { … }\n")
     }
     if shown < count {
         missing->append(" and ${count - shown} more")
@@ -1139,11 +1732,17 @@ fn incomplete(
     } else {
         each = "an arm for each"
     }
+    let rule: String
+    if domain.kind == DomainKind.Variants {
+        rule = "a `match` on an enum lists every variant or has a `_`"
+    } else {
+        rule = "a `match` on a number covers every value of its type or has a `_`"
+    }
     diagnostics->add_detail(
         source,
         at,
         "incomplete-match",
-        "this `match` doesn't cover ${missing}: a `match` on a number covers every value of its type or has a `_`",
+        "this `match` doesn't cover ${missing}: ${rule}",
         "add ${each}, or a `_` arm for the rest, using `{}` for a body that does nothing:",
         own detail,
     )
@@ -1396,12 +1995,16 @@ fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, stat
             values->push(checked::Values{ min: v.span.lo.bits(), max: v.span.hi.bits() })
             arms->push(v.arm)
         }
+        var texts = List<checked::Text>.new()
+        for b in w.match_strings.items()[usize(state.strings)..] {
+            texts->push(out->intern(b))
+        }
         let row = checked::Match{
             subject: state.subject,
             values: out->add_values(values),
             arms: out->add_words(arms),
             blocks: out->add_blocks(blocks),
-            strings: checked::Run<checked::Text>{ .. },
+            strings: out->add_text_run(texts),
             ..
         }
         w.pending->push(checked::Stmt.Match{ match_: row })
@@ -1409,6 +2012,7 @@ fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, stat
     w.arms->cut(usize(state.blocks))
     w.match_arms->cut(usize(state.infos))
     w.match_values->cut(usize(state.values))
+    w.match_strings->cut(usize(state.strings))
     if state.every_arm_leaves && state.node.arms.len() > 0 && parent.left == null {
         parent.left = Leave{ at: state.at, kind: LeaveKind.Match }
     }

@@ -118,13 +118,22 @@ enum Inline {
         range: bool,
         prefix: ?u32,
     },
+    /// After the pass of a loop over items: its `}`, where its list is
+    /// written and its index.
+    EachEnd {
+        end: ?checked::Loc,
+        loc: ?checked::Loc,
+        index: ?u32,
+    },
     /// The next arm of an `if` or a `match`.
     Arm {
         block: checked::BlockId,
     },
-    /// After a `match` on a number's blocks: no block for null, and no
-    /// strings.
-    MatchEnd,
+    /// After a `match`'s blocks: no block for null, and the strings of a
+    /// `match` on a `String`.
+    MatchEnd {
+        strings: checked::Run<checked::Text>,
+    },
 }
 
 const EXPR: String = "checked.Expr"
@@ -457,7 +466,10 @@ fn (e: mut Enc)->statements(b: checked::Bodies, run: checked::Run<checked::Stmt>
             Inline.ScopeEnd => e->maybe_loc(b, frame.end)
             Inline.MatchEnd => {
                 e->flag(false)  // null_block
-                e->word(0)  // strings
+                e->word(frame.strings.count)
+                for t in b.text_run(frame.strings) {
+                    e->text(b.text(t))
+                }
             }
             Inline.PassEnd => {
                 e->maybe_loc(b, frame.end)
@@ -470,6 +482,13 @@ fn (e: mut Enc)->statements(b: checked::Bodies, run: checked::Run<checked::Stmt>
                         e->word(prefix)
                     }
                 }
+            }
+            Inline.EachEnd => {
+                e->maybe_loc(b, frame.end)
+                e->flag(false)  // chunk
+                e->flag(false)  // reversed
+                e->maybe_loc(b, frame.loc)
+                e->maybe_word(frame.index)
             }
             Inline.Arm => {
                 let row: checked::Block = b.block(frame.block)
@@ -555,7 +574,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
         }
         checked::Stmt.Match => {
             let m: checked::Match = stmt.match_
-            if m.null_block != null || m.strings.count != 0 {
+            if m.null_block != null {
                 panic("a `match` outside this row writer")
             }
             e->byte(7)
@@ -572,7 +591,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
                 e->word(arm)
             }
             e->word(m.blocks.count)
-            e.inline->push(Inline.MatchEnd)
+            e.inline->push(Inline.MatchEnd{ strings: m.strings })
             var k: u32 = m.blocks.count
             for k > 0 {
                 k -= 1
@@ -610,6 +629,20 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             e.inline->push(Inline.PassEnd{ end: r.body_end, range: true, prefix: r.prefix_run })
             e->word(r.body.count)
             e.inline->push(Inline.Stmts{ run: r.body, next: 0 })
+        }
+        checked::Stmt.Each => {
+            let x: checked::Each = stmt.each
+            if x.chunk != null || x.reversed {
+                panic("a run of a list outside this row writer")
+            }
+            e->byte(10)
+            e->maybe_word(x.item)
+            e->ref(Pending.Expr{ id: x.list })
+            e->word(x.items)
+            e->word(x.count)
+            e.inline->push(Inline.EachEnd{ end: x.body_end, loc: x.loc, index: x.index })
+            e->word(x.body.count)
+            e.inline->push(Inline.Stmts{ run: x.body, next: 0 })
         }
         checked::Stmt.Break => {
             e->byte(12)

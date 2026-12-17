@@ -1,5 +1,6 @@
 //! Loops: `for` with no header, `for cond`, `for i in a..<b` (or `..=`,
-//! reversed), `break` and `continue`, as frames of the body's check stack.
+//! reversed), `for x in xs` and `for i, x in xs` over a slice, `break` and
+//! `continue`, as frames of the body's check stack.
 //!
 //! A loop's pass is a block of its own, inside the loop's scope, where a
 //! range's counter is declared: neither is visible after the loop. The
@@ -9,10 +10,17 @@
 //! start of each pass. The moves a pass makes are joined at the loop's
 //! back edge and after it as the existing compiler does (`moves.kova`).
 //!
-//! Not in this slice, and left to the body's other steps: loops over the
-//! items of a list and over an iterator, with their captures; `for let`;
-//! a bound that is a float or of a type parameter.
+//! A loop over a slice works out the slice once, before the first pass, and
+//! binds each item, and with a first name its index, for the pass. The
+//! items here are numbers and `bool`s, copied, so an item is no view.
+//!
+//! Not in this slice, and left to the body's other steps: loops over a
+//! `List`, an array, a literal, a slice of a place, a run of a slice
+//! (`.reversed()`, `.chunks(n)`) and over an iterator, with their
+//! captures; items that are views; `for x in mut xs`; Go's `range`; `for
+//! let`; a bound that is a float or of a type parameter.
 
+import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -51,6 +59,69 @@ struct RangeHead {
     end: checked::ExprId,
 }
 
+/// The names a loop over the items of a list binds: the item and, as the
+/// first name, its index. Set for the local each declares.
+struct LoopItem {
+    /// The list, as the header writes it.
+    list: ast::ExprRef,
+    role: ItemRole,
+    /// The header's other name.
+    other: ?diag::Spelling,
+}
+
+enum ItemRole implements std::Equality {
+    Item,
+    Index,
+}
+
+/// A loop over the items of a list's checked header: the locals of its
+/// names, body-local, null for `_` or after an error in them, and the list,
+/// written at `at`.
+struct EachHead {
+    item: ?u32,
+    index: ?u32,
+    list: checked::ExprId,
+    at: u32,
+    /// The fields of the list's type that hold its items and their count.
+    items: u32,
+    count: u32,
+}
+
+/// What a loop over the items of a slice of `t` reads: the type of an item
+/// and the fields that hold the items and their count.
+struct SliceItems {
+    item: checked::Type,
+    items: u32,
+    count: u32,
+}
+
+/// The items of `t`, a slice; null for any other type.
+fn (input: BodyInput).slice_items(t: checked::Type) ?SliceItems {
+    if !input.types.is_slice(t) {
+        return null
+    }
+    let r: TypeRow = input.types.row(t.named_index() ?? 0)
+    var items: ?u32 = null
+    var count: ?u32 = null
+    for k, f in r.fields {
+        if f.name == "items" {
+            items = u32(k)
+        } else if f.name == "count" {
+            count = u32(k)
+        }
+    }
+    if items == null || count == null || r.args.len() != 1 {
+        return null
+    }
+    return SliceItems{ item: r.args[0], items: items, count: count }
+}
+
+/// Whether `t` is a slice of numbers or `bool`s.
+fn (input: BodyInput).scalar_slice(t: checked::Type) bool {
+    let found: ?SliceItems = input.slice_items(t)
+    return found != null && scalar(found.item)
+}
+
 /// A `for` being checked, as written.
 struct ForState {
     node: ast::For,
@@ -58,6 +129,17 @@ struct ForState {
     restore: u32,
     cond: ?checked::ExprId = null,
     head: ?RangeHead = null,
+    /// A loop over items whose list has no error.
+    each: ?EachHead = null,
+}
+
+/// The header of a loop over items.
+fn (s: ForState).items_header() ast::Each {
+    let header: ast::ForHeader = s.node.header
+    match header {
+        ast::ForHeader.Each => return header.value
+        _ => panic("an items turn of a loop over no items")
+    }
 }
 
 /// The range of a range loop's header.
@@ -178,10 +260,237 @@ fn (w: mut BodyWorkspace)->for_statement(
             }
         }
         ast::ForHeader.Each => {
-            w.refused = "a loop over the items of a list or an iterator"
+            let x: ast::Each = header.value
+            if x.mut_ != null || x.go_range != null {
+                w.refused = "`for … in mut` or Go's `range`"
+                return BodyError.OutsideSlice
+            }
+            match arena.expr(x.items.strip_parens(arena)).kind {
+                ast::ExprKind.Name => {}
+                _ => {
+                    w.refused = "a loop over the items of other than a name, or over an iterator"
+                    return BodyError.OutsideSlice
+                }
+            }
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w.frames->push(CheckFrame.Items{ state: state })
+            w.frames->push(CheckFrame.Expr{ node: x.items, hint: null, cond: false })
+        }
+    }
+}
+
+/// The list of the loop `state` over its items is checked, `v`: declare
+/// its names and start the loop. The list is worked out once, and may be
+/// empty, so the code after the loop starts from here too.
+fn (w: mut BodyWorkspace)->items_ready(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: ForState,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let x: ast::Each = state.items_header()
+    let t: checked::Type = out.expr(v).type
+    let header: ast::ExprRef = x.items.strip_parens(arena)
+    let text: String = expr_text(source, arena, header)
+    let found: ?SliceItems
+    if t == checked::ERR {
+        found = null
+    } else {
+        found = input.slice_items(t)
+        if found == null {
+            if !t.is_int() && t != checked::BOOL {
+                w.refused = "a loop over a value of a type other than a slice, an integer or a `bool`"
+                return BodyError.OutsideSlice
+            }
+            let fix: String
+            if t.is_int() {
+                fix = "count with a range, as in `for ${x.item.text(source)} in 0..<${parser::range_bound_text(source.text, x.items, arena)} {`"
+            } else {
+                fix = "loop over a `List`, or count with a range, as in `for ${x.item.text(source)} in 0..<n {`"
+            }
+            diagnostics->add(
+                source,
+                arena.expr(x.items).start,
+                "not-iterable",
+                "`${text}` is ${diag::an(try scalar_type_name(t))}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`",
+                own fix,
+            )
+        } else if !scalar(found.item) {
+            w.refused = "a loop over the items of a slice of other than numbers or `bool`s"
             return BodyError.OutsideSlice
         }
     }
+    var ready: ForState = state
+    if found == null {
+        // Their uses add no error of their own.
+        try w->unbound_names(mut out, source, input, x, mut diagnostics)
+    } else {
+        var head = EachHead{
+            item: null,
+            index: null,
+            list: v,
+            at: arena.expr(x.items).start,
+            items: found.items,
+            count: found.count,
+        }
+        if w.loop_names(source, arena, input, state.node, x, text, mut diagnostics) {
+            // Names in the wrong order bind neither: the loop is still one
+            // over the items.
+            try w->unbound_names(mut out, source, input, x, mut diagnostics)
+        } else {
+            let position: ?ast::Name = x.position
+            let other: ?diag::Spelling
+            if position != null {
+                other = position.spelling
+            } else {
+                other = null
+            }
+            head.item = try w->loop_name(
+                mut out,
+                source,
+                input,
+                x.item,
+                found.item,
+                LoopItem{ list: header, role: ItemRole.Item, other: other },
+                mut diagnostics,
+            )
+            if position != null {
+                head.index = try w->loop_name(
+                    mut out,
+                    source,
+                    input,
+                    position,
+                    checked::USIZE,
+                    LoopItem{ list: header, role: ItemRole.Index, other: x.item.spelling },
+                    mut diagnostics,
+                )
+            }
+        }
+        ready.each = head
+    }
+    w->loop_start(input)
+    w.moves->loop_exit()
+    w->open_pass(ready, diagnostics.items.len())
+}
+
+/// Declare the names of the header `x` that would bind, index first, as
+/// locals of an error type.
+fn (w: mut BodyWorkspace)->unbound_names(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    x: ast::Each,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let position: ?ast::Name = x.position
+    if position != null && position.text(source) != "_" {
+        try w->declare(mut out, source, input, position, checked::ERR, true, false, mut diagnostics)
+    }
+    if x.item.text(source) != "_" {
+        try w->declare(mut out, source, input, x.item, checked::ERR, true, false, mut diagnostics)
+    }
+}
+
+/// Declare `written`, a name a loop over items binds as `role`, of type
+/// `t`. Null for `_`.
+fn (w: mut BodyWorkspace)->loop_name(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    written: ast::Name,
+    t: checked::Type,
+    role: LoopItem,
+    diagnostics: mut diag::DiagnosticList,
+) ?u32!BodyError {
+    if written.text(source) == "_" {
+        return null
+    }
+    try w->declare(mut out, source, input, written, t, false, false, mut diagnostics)
+    let k: usize = w.decls.len() - 1
+    w.decls[k].item = role
+    return w.decls[k].local.index - w.locals_base
+}
+
+/// Report the names of `for i, x in xs` in the wrong order: the index comes
+/// first. Whether they are; a first `_`, or a second with a first that
+/// isn't, has its error but leaves the names as they are.
+fn (w: BodyWorkspace).loop_names(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    f: ast::For,
+    x: ast::Each,
+    text: String,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    let first: ?ast::Name = x.position
+    if first == null {
+        return false
+    }
+    let name: String = x.item.text(source)
+    let one: String = first.text(source)
+    let end: u32 = arena.expr(x.items).end
+    if parser::is_position_name(name) {
+        let message: String = "`${name}` names the item here, and reads as the index: in a loop the index comes first, and its item second"
+        if one == "_" {
+            let fix: String = "for ${name} in 0..<${text}.len()"
+            let piece = diag::Piece{ start: f.start, end: end, text: fix.clone(), .. }
+            diagnostics->add_edit(
+                source,
+                x.item.start,
+                "loop-order",
+                own message,
+                "write `${fix}`, for the indices alone",
+                List<diag::Piece>.from([own piece]),
+            )
+        } else if parser::is_position_name(one) {
+            diagnostics->add(
+                source,
+                x.item.start,
+                "loop-order",
+                own message,
+                "give the item a name that doesn't read as an index, as in `for ${one}, ${w.fresh_name(source, input, "x")} in ${text}`: `${one}` reads as one too",
+            )
+        } else {
+            let fix: String = "for ${name}, ${one} in ${text}"
+            let piece = diag::Piece{ start: f.start, end: end, text: fix.clone(), .. }
+            diagnostics->add_edit(
+                source,
+                x.item.start,
+                "loop-order",
+                own message,
+                "write `${fix}`",
+                List<diag::Piece>.from([own piece]),
+            )
+        }
+        return true
+    }
+    if one == "_" {
+        diagnostics->add(
+            source,
+            first.start,
+            "loop-position",
+            "`_` binds no index, so the first name adds nothing",
+            "write `for ${name} in ${text}`",
+        )
+        return false
+    }
+    if name == "_" {
+        let fix: String = "for ${one} in 0..<${text}.len()"
+        let piece = diag::Piece{ start: f.start, end: end, text: fix.clone(), .. }
+        diagnostics->add_edit(
+            source,
+            first.start,
+            "index-loop",
+            "`for ${one}, _ in ${text}` reads no item, only the index, which a range counts",
+            "write `${fix}`",
+            List<diag::Piece>.from([own piece]),
+        )
+    }
+    return false
 }
 
 /// The type a literal bound takes from the other bound, of type `t`.
@@ -406,7 +715,30 @@ fn (w: mut BodyWorkspace)->end_loop(
         }
     }
     let row: checked::Stmt
-    if head != null && r != null {
+    let each: ?EachHead = state.each
+    var items: bool = false
+    match header {
+        ast::ForHeader.Each => items = true
+        _ => {}
+    }
+    if each != null {
+        row = checked::Stmt.Each{
+            each: checked::Each{
+                item: each.item,
+                list: each.list,
+                items: each.items,
+                count: each.count,
+                body: done.stmts,
+                body_end: end,
+                loc: w.loc(source, each.at),
+                index: each.index,
+                ..
+            },
+        }
+    } else if items {
+        // A list with an error leaves no loop in the tree.
+        row = checked::Stmt.Block{ stmts: checked::Run<checked::Stmt>{ .. }, end: null }
+    } else if head != null && r != null {
         row = checked::Stmt.Range{
             range: checked::RangeLoop{
                 counter: head.counter,
