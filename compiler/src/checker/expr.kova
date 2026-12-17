@@ -112,7 +112,15 @@ fn (w: mut BodyWorkspace)->expression(
         }
     }
     w.frames->push(CheckFrame.Done{ node: node, hint: want })
-    return try w->expr_of(mut out, src, arena, mut input, node, want, mut diags)
+    // Literals can take the number type inside a single optional. The
+    // completion turn still sees the optional destination and injects it.
+    let hint: ?checked::Type
+    if want != null && scalar_optional(want) && want.item().is_int() && literal_only(arena, node) {
+        hint = want.item()
+    } else {
+        hint = want
+    }
+    return try w->expr_of(mut out, src, arena, mut input, node, hint, mut diags)
 }
 
 // Whether this expression is the whole value bound, assigned or returned,
@@ -174,12 +182,22 @@ fn (w: mut BodyWorkspace)->expr_of(
                     )
                     return w->err(mut out)
                 }
-                if !input.types.integer_type(want) {
+                if input.types.integer_type(want) {
+                    if w.fold->literal_steps(arena, e, want, input.types, src, mut diags) {
+                        return w->err(mut out)
+                    }
+                } else if want == checked::STRING {
+                    diags->add(
+                        src,
+                        node.start,
+                        "type-mismatch",
+                        "expected a `String`, found a number",
+                        "write a `String`, as in `\"text\"`",
+                    )
+                    return w->err(mut out)
+                } else if !want.is_float() || w.in_constant {
                     w.refused = "a non-integer numeric context other than a supported float literal"
                     return BodyError.OutsideSlice
-                }
-                if w.fold->literal_steps(arena, e, want, input.types, src, mut diags) {
-                    return w->err(mut out)
                 }
             }
         }
@@ -965,8 +983,64 @@ fn (w: mut BodyWorkspace)->done(
             return checked_local
         }
     }
+    if hint != null && scalar_optional(hint) && hint.item() == row.type {
+        let origin: ?checked::LocId
+        if literal_only(arena, e) {
+            origin = out->add_loc(w.loc(src, arena.expr(e).start))
+        } else {
+            origin = null
+        }
+        return out->add_expr(
+            checked::Expr{
+                type: hint,
+                kind: checked::ExprKind.Wrap{ operand: v },
+                origin: origin,
+                ..
+            },
+        )
+    }
+    if hint != null && row.type != hint {
+        let read: ?checked::ExprId = w.implicit_text_bytes(mut out, src, arena, input, e, hint, v)
+        if read != null {
+            return read
+        }
+    }
     try w->fits(out, arena, e, v, hint)
     return v
+}
+
+// The bytes of a static string can feed a read-only slice parameter. A
+// computed string needs a borrow home; an explicit `.bytes()` is checked
+// by the call, which still sees the original form of the argument.
+fn (w: BodyWorkspace).implicit_text_bytes(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    hint: checked::Type,
+    value: checked::ExprId,
+) ?checked::ExprId {
+    if !out.expr(value).intent.static_string || input.types.slice_item(hint) != checked::TYPE_U8 {
+        return null
+    }
+    let call: ?PendingCall = w.direct_call_arg(arena, e.strip_parens(arena))
+    if call == null {
+        return null
+    }
+    let formal: Formal = input.formal(
+        src,
+        arena,
+        call.node,
+        call.target,
+        usize(call.next) + call.target.skipped(),
+    )
+    if formal.type != hint || formal.writable || formal.owned {
+        return null
+    }
+    return out->add_expr(
+        checked::Expr{ type: hint, kind: checked::ExprKind.StrBytes{ operand: value }, .. },
+    )
 }
 
 // Whether a node of `kind` carries its own place.
@@ -1269,6 +1343,10 @@ fn (w: mut BodyWorkspace)->binary_turn(
                         if missing_record_binary(src, arena, input, b, t, null, mut diags) {
                             return w->err(mut out)
                         }
+                        let number: ?checked::Type = number_beside(arena, b.rhs, b.want)
+                        if primitive_operand_error(src, arena, b, b.lhs, t, number, mut diags) {
+                            return w->err(mut out)
+                        }
                         w.refused = "a literal beside an operand of a type that gives it none"
                         return BodyError.OutsideSlice
                     }
@@ -1323,6 +1401,10 @@ fn (w: mut BodyWorkspace)->binary_turn(
                         return w->err(mut out)
                     }
                     if missing_record_binary(src, arena, input, b, null, t, mut diags) {
+                        return w->err(mut out)
+                    }
+                    let number: ?checked::Type = number_beside(arena, b.lhs, b.want)
+                    if primitive_operand_error(src, arena, b, b.rhs, t, number, mut diags) {
                         return w->err(mut out)
                     }
                     w.refused = "a literal beside an operand of a type that gives it none"
@@ -1464,18 +1546,42 @@ fn (w: mut BodyWorkspace)->operator(
         return w->err(mut out)
     }
     let equality: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
+    if lt == checked::BOOL && rt == checked::BOOL && bool_bitwise(src, arena, b, mut diags) {
+        return w->err(mut out)
+    }
     // One error per operator, the left side's first.
-    for t in [lt, rt] {
-        if t != checked::ERR && !input.types.integer_type(t) && !(equality && t == checked::BOOL) {
-            w.refused = "an operand of a type the operator doesn't take here"
-            return BodyError.OutsideSlice
+    let sides: [2]ast::ExprRef = [b.lhs, b.rhs]
+    let types: [2]checked::Type = [lt, rt]
+    for i in 0..<2 {
+        let t: checked::Type = types[i]
+        if t == checked::ERR || input.types.integer_type(t) || (equality && t == checked::BOOL) {
+            continue
         }
+        if t.is_float() && !op.is_integer_only() {
+            continue
+        }
+        if t == checked::STRING && op.is_comparison() {
+            continue
+        }
+        if primitive_operand_error(src, arena, b, sides[i], t, types[1 - i], mut diags) {
+            return w->err(mut out)
+        }
+        w.refused = "an operand of a type the operator doesn't take here"
+        return BodyError.OutsideSlice
     }
     if lt == checked::ERR || rt == checked::ERR {
         return w->err(mut out)
     }
     if lt != rt {
         w.refused = "operands of two types"
+        return BodyError.OutsideSlice
+    }
+    if lt == checked::STRING && !plain_text_compare(out, left, right) {
+        w.refused = "a string comparison with unported operand lifetimes or rewrite checks"
+        return BodyError.OutsideSlice
+    }
+    if lt.is_float() && op.is_comparison() && !plain_float_compare(out, left, right) {
+        w.refused = "a float comparison with unported NaN checks"
         return BodyError.OutsideSlice
     }
     if w->wide_shift(out, src, arena, b, input.types, lt, right, mut diags) {
@@ -1502,6 +1608,177 @@ fn (w: mut BodyWorkspace)->operator(
             ..
         },
     )
+}
+
+// Two booleans use logic, including inequality for exclusive or.
+fn bool_bitwise(
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let instead: String
+    let meaning: String
+    match b.op {
+        ast::BinOp.BitAnd => instead = "&&"
+        ast::BinOp.BitOr => instead = "||"
+        ast::BinOp.BitXor => instead = "!="
+        _ => return false
+    }
+    if b.op == ast::BinOp.BitXor {
+        meaning = "tells whether two `bool`s differ"
+    } else {
+        meaning = "joins two `bool`s"
+    }
+    let text: String = "${source_of(src, arena, b.lhs)} ${instead} ${source_of(src, arena, b.rhs)}"
+    let node: ast::Expr = arena.expr(b.node)
+    var pieces = List<diag::Piece>.new()
+    pieces->push(diag::Piece{ start: node.start, end: node.end, text: text.clone(), .. })
+    diags->add_edit(
+        src,
+        b.at,
+        "operand-type",
+        "`${b.op.symbol()}` works on integers, and `${instead}` ${meaning}",
+        "write `${text}`",
+        own pieces,
+    )
+    return true
+}
+
+fn number_beside(arena: ast::Arena, side: ast::ExprRef, want: ?checked::Type) ?checked::Type {
+    if want != null && want.is_number() {
+        return want
+    }
+    let kind: ast::ExprKind = arena.expr(side.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Int => {
+            if kind.negative {
+                return checked::TYPE_I32
+            }
+            return checked::TYPE_U32
+        }
+        ast::ExprKind.Float => return checked::TYPE_F64
+        _ => return null
+    }
+}
+
+fn primitive_operand_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    b: PendingBinary,
+    e: ast::ExprRef,
+    t: checked::Type,
+    other: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let at: u32 = arena.expr(e).start
+    let op: ast::BinOp = b.op
+    let symbol: String = op.symbol()
+    let numbers: String
+    if op.is_integer_only() {
+        numbers = "integers"
+    } else {
+        numbers = "numbers"
+    }
+    if t == checked::STRING && !op.is_comparison() && op != ast::BinOp.Add {
+        diags->add(
+            src,
+            at,
+            "operand-type",
+            "`${symbol}` works on ${numbers} only, not on a `String`",
+            "to compute with a byte, write `${expr_text(src, arena, e)}[i]`, a `u8`",
+        )
+        return true
+    }
+    if t != checked::BOOL || op == ast::BinOp.Eq || op == ast::BinOp.Ne {
+        return false
+    }
+    let fix: String
+    if op.is_comparison() {
+        fix = "`bool`s compare only with `==` and `!=`"
+    } else if other != null && other.is_number() {
+        let to: String = number_name(other)
+        let written: ast::ExprKind = arena.expr(e).kind
+        match written {
+            ast::ExprKind.Bool => {
+                let n: u8 = u8(written.value)
+                if other.is_float() {
+                    fix = "`bool`s take `&&`, `||` and `!`; write the number, as in `${n}.0`"
+                } else {
+                    fix = "`bool`s take `&&`, `||` and `!`; write the number, as in `${n}`"
+                }
+            }
+            _ => {
+                let shown: String = expr_text(src, arena, e)
+                let replacement: String
+                if other.is_float() {
+                    replacement = "${to}(u8(${shown}))"
+                } else {
+                    replacement = "${to}(${shown})"
+                }
+                fix = "`bool`s take `&&`, `||` and `!`; to count one as 0 or 1, convert it, as in `${replacement}`"
+            }
+        }
+    } else {
+        fix = "`bool`s take `&&`, `||` and `!`"
+    }
+    diags->add(src, at, "operand-type", "`${symbol}` needs ${numbers}, not a `bool`", own fix)
+    return true
+}
+
+// Restrict byte comparisons to values with no prefix or path rewrite and
+// no evaluation that could invalidate the other operand's borrowed place.
+fn plain_text_compare(out: checked::Bodies, left: checked::ExprId, right: checked::ExprId) bool {
+    let lhs: checked::ExprKind = out.expr(left).kind
+    let rhs: checked::ExprKind = out.expr(right).kind
+    match rhs {
+        checked::ExprKind.Local, checked::ExprKind.String => {
+            match lhs {
+                checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {
+                    return true
+                }
+                _ => return false
+            }
+        }
+        checked::ExprKind.Interp => {
+            match lhs {
+                checked::ExprKind.String, checked::ExprKind.Interp => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+// The NaN advice for comparing a place with itself or a named NaN must
+// be checked before admitting comparisons of less direct operands.
+fn plain_float_compare(out: checked::Bodies, left: checked::ExprId, right: checked::ExprId) bool {
+    let lhs: checked::ExprKind = out.expr(left).kind
+    let rhs: checked::ExprKind = out.expr(right).kind
+    match lhs {
+        checked::ExprKind.Local => {
+            match rhs {
+                checked::ExprKind.Local => return lhs.local != rhs.local
+                _ => return float_non_nan(rhs)
+            }
+        }
+        _ => {
+            if !float_non_nan(lhs) {
+                return false
+            }
+            match rhs {
+                checked::ExprKind.Local => return true
+                _ => return float_non_nan(rhs)
+            }
+        }
+    }
+}
+
+fn float_non_nan(kind: checked::ExprKind) bool {
+    match kind {
+        checked::ExprKind.Float => return (kind.bits & 0x7FFFFFFFFFFFFFFF) <= 0x7FF0000000000000
+        _ => return false
+    }
 }
 
 // The integer literal a shift amount writes, through parentheses and `-`.

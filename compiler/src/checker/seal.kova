@@ -54,6 +54,14 @@ enum SealFrame {
     BorrowEnd {
         input: checked::OccId,
     },
+    BorrowValue {
+        operand: checked::ExprId,
+    },
+    TextEnd {
+        site: checked::OccId,
+        builder: checked::PlaceId,
+        before: ?checked::TailId,
+    },
     ResultBase {
         expr: checked::ExprId,
     },
@@ -329,6 +337,10 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         return false
     }
     let node: checked::Expr = out.expr(payload)
+    match node.kind {
+        checked::ExprKind.Interp => return true
+        _ => {}
+    }
     if node.type.named_index() == null || types.is_plain(node.type) {
         return false
     }
@@ -459,11 +471,19 @@ fn (s: mut Seal)->invoke(
     if s.call_transfers.len() == transfers {
         return
     }
+    s->keep_expression_tails(mut out, before)
+    s.point(mut out, site, checked::PointRole.CallInvoke, 0, s.call_transfers[transfers..], s.tail)
+    s.call_transfers->keep_first(transfers)
+}
+
+// Commit the pending destination while keeping borrowed temporaries alive
+// through the full expression.
+fn (s: mut Seal)->keep_expression_tails(out: mut checked::Bodies, before: ?checked::TailId) {
     var kept = List<checked::Range>.new()
     var cursor: ?checked::TailId = s.tail
     for cursor != before {
         if cursor == null {
-            panic("call operands lost their enclosing cleanup path")
+            panic("expression operands lost their enclosing cleanup path")
         }
         let link: checked::Tail = out.fact_rows().open_tail(s.mark, cursor)
         if s.expression_tails.contains(cursor.index) {
@@ -477,8 +497,6 @@ fn (s: mut Seal)->invoke(
         s.tail = tail
         s.expression_tails->add(tail.index)
     }
-    s.point(mut out, site, checked::PointRole.CallInvoke, 0, s.call_transfers[transfers..], s.tail)
-    s.call_transfers->keep_first(transfers)
 }
 
 fn (s: mut Seal)->begin_storage(
@@ -698,6 +716,27 @@ fn (w: mut SealWork)->body(
                 s->close(mut out, frame.site)
             }
             SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input)
+            SealFrame.BorrowValue => {
+                let input: checked::OccId = out.fact_rows().next(s.mark)
+                w->borrow_run(out, types, frame.operand, input)
+            }
+            SealFrame.TextEnd => {
+                s->keep_expression_tails(mut out, frame.before)
+                let transfer = checked::Action{
+                    target: checked::Target.Storage{ place: frame.builder },
+                    kind: checked::ActionKind.Transfer,
+                    ..
+                }
+                s.point(
+                    mut out,
+                    frame.site,
+                    checked::PointRole.ExpressionFinish,
+                    0,
+                    [transfer],
+                    s.tail,
+                )
+                s->close(mut out, frame.site)
+            }
             SealFrame.ProjectionEnd => {
                 let projection_base: checked::ProjectionBase
                 let raw: bool
@@ -1811,6 +1850,11 @@ fn (w: mut SealWork)->prepare_call_flow(
                         return "a call borrowing a temporary owner"
                     }
                 }
+                checked::ExprKind.Interp => {
+                    if mode != checked::Mode.ReadView || (callee != null && callee.iterator_) {
+                        return "an interpolation borrowed for longer than the expression"
+                    }
+                }
                 _ => return "a call borrowing a temporary owner"
             }
         }
@@ -1906,6 +1950,12 @@ fn (s: mut Seal)->call_argument(
         let parent: checked::OccId = out.fact_rows().open_parent(s.mark, site)
         if out.fact_rows().occurrence_role(s.mark, parent) == checked::Role.Expression {
             edge.borrow_result = parent
+        }
+    }
+    if mode == checked::Mode.ReadView {
+        match arg.kind {
+            checked::ExprKind.Interp => s->borrow_owner(mut out, input)
+            _ => {}
         }
     }
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.ReadView {
@@ -2392,6 +2442,7 @@ fn (w: mut SealWork)->expression(
             }
             s->close(mut out, id)
         }
+        checked::ExprKind.Interp => w->seal_interpolation(mut out, mut s, id, node.kind.pieces)
         checked::ExprKind.Binary => {
             let op: ast::BinOp = node.kind.op
             if op == ast::BinOp.And || op == ast::BinOp.Or {
@@ -2413,8 +2464,13 @@ fn (w: mut SealWork)->expression(
             } else {
                 w.frames->push(SealFrame.ExprEnd{ id: id })
             }
-            w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
-            w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
+            if out.expr(node.kind.lhs).type == checked::STRING {
+                w.frames->push(SealFrame.BorrowValue{ operand: node.kind.rhs })
+                w.frames->push(SealFrame.BorrowValue{ operand: node.kind.lhs })
+            } else {
+                w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
+                w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
+            }
         }
         checked::ExprKind.Payload, checked::ExprKind.ErrorOf => {
             let step: checked::Step
@@ -2536,6 +2592,65 @@ fn (w: mut SealWork)->expression(
             w->borrow_run(out, types, operand, first)
         }
         _ => s->close(mut out, id)
+    }
+}
+
+// Fresh text has a builder to release until its finished value takes the
+// allocation. Visit each piece's value, width and precision in written order.
+fn (w: mut SealWork)->seal_interpolation(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    id: checked::OccId,
+    run: checked::Run<checked::Piece>,
+) {
+    let place: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Synthetic{
+                synthetic: checked::Synthetic{
+                    value: id,
+                    role: checked::SyntheticRole.TextBuilder,
+                },
+            },
+        )
+    )
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: place,
+            begin: checked::Point{ site: id, role: checked::PointRole.BeginExpression, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: checked::Acquisition.TextBuilder{ site: id },
+        },
+    )
+    w.frames->push(SealFrame.TextEnd{ site: id, builder: place, before: s.tail })
+    s->keep(
+        mut out,
+        checked::Action{
+            target: checked::Target.Storage{ place: place },
+            kind: checked::ActionKind.ReleaseStorage,
+            ..
+        },
+    )
+    let pieces: []checked::Piece = out.piece_run(run)
+    var i: usize = pieces.len()
+    for i != 0 {
+        i -= 1
+        let piece: checked::Piece = pieces[i]
+        match piece {
+            checked::Piece.Value => {
+                if piece.places != null {
+                    w.frames->push(SealFrame.Expr{ expr: piece.places })
+                }
+                if piece.width != null {
+                    w.frames->push(SealFrame.Expr{ expr: piece.width })
+                }
+                w.frames->push(SealFrame.BorrowValue{ operand: piece.expr })
+            }
+            _ => {}
+        }
     }
 }
 
