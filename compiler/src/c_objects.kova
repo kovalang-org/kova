@@ -1,35 +1,84 @@
-//! The driver's cold C-source build for one selected package.
+//! The driver's cold build of the selected packages' C source slots.
 
 import std
 import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::core
 import kova_selfhost::diag
 import kova_selfhost::package
 
-/// The manifest is the input to both argv order and the diagnostic that names
-/// a failed source. The compiler's own output comes before that diagnostic.
+/// The single-package entry point uses the same slots as a dependency build.
 pub fn compile_package_sources(
     manifest: package::Manifest,
     flags: c_build::Flags,
     objects: mut c_build::Objects,
     io: std::Io,
 ) c_build::BatchResult!c_build::CompileError {
+    let root: package::Package = manifest.package(false)
+    let build: package::Cbuild = package::c_build([root], manifest.dir, io)
+    return try compile_c_sources(build, package::Packages{ root: root, .. }, flags, mut objects, io)
+}
+
+/// Compile the source slots of a cold native build, including dependencies.
+/// Source owners in `build` index `packages` (root row, then dependency rows).
+/// The first failing slot is the first in link order, not the first to finish.
+/// This cold path runs serially; the order of objects and errors does not
+/// depend on the compiler job schedule.
+pub fn compile_c_sources(
+    build: package::Cbuild,
+    packages: package::Packages,
+    flags: c_build::Flags,
+    objects: mut c_build::Objects,
+    io: std::Io,
+) c_build::BatchResult!c_build::CompileError {
+    let here: c_table::Target = c_build::host_target()
+    if (
+        here.os != c_table::Os.Linux
+        || here.arch != c_table::Arch.X8664
+        || flags.machine.len() != 0
+        || flags.cc.len() == 0
+    ) {
+        return c_build::CompileError.Unsupported
+    }
+    match flags.sanitizer {
+        core::Sanitizer.None => {}
+        _ => return c_build::CompileError.Unsupported
+    }
     var sources = List<c_build::SourceJob>.new()
-    for c in manifest.c.sources {
-        sources->push(c_build::SourceJob{ dir: manifest.dir.clone(), path: c.value.clone(), .. })
+    for source in build.sources {
+        let pkg: ?package::Package = packages.get(u32(source.owner))
+        if pkg == null || pkg.c_src == null {
+            panic("C source without a package manifest")
+        }
+        var job = c_build::SourceJob{ dir: source.dir.clone(), path: source.path.clone(), .. }
+        if pkg.dep {
+            job.shown = "${pkg.name}@${pkg.version}"
+        }
+        sources->push(own job)
     }
     let words: List<String> = flags.object_words(c_build::Flavor.Package)
     var result: c_build::BatchResult = try objects->compile(words, sources, io)
     match result {
         c_build::BatchResult.Made => {}
         c_build::BatchResult.Rejected => {
-            let item: package::Citem = manifest.c.sources[result.source]
+            let source: package::Csource = build.sources[result.source]
+            let pkg: ?package::Package = packages.get(u32(source.owner))
+            if pkg == null || pkg.c_src == null {
+                panic("C source without a package manifest")
+            }
+            let fix: String
+            if pkg.dep {
+                fix = "if the errors name a system header the C compiler doesn't find, install that library's development files; else the C is its author's: ${pkg.another_version()}"
+            } else {
+                fix = "correct the C at the lines above: a source is compiled in `kova.toml`'s directory, where it finds a header beside itself or by its path from there; if they name a system header the C compiler doesn't find, install that library's development files"
+            }
             var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
             diags->add(
-                manifest.src,
-                item.at,
+                pkg.c_src,
+                source.at,
                 "c-source",
-                "the C source `${item.value}` doesn't compile: the C compiler's errors are above",
-                "correct the C at the lines above: a source is compiled in `kova.toml`'s directory, where it finds a header beside itself or by its path from there; if they name a system header the C compiler doesn't find, install that library's development files",
+                "the C source `${source.path}` doesn't compile: the C compiler's errors are above",
+                own fix,
             )
             diags->render_captured(mut result.text)
         }

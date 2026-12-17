@@ -10,7 +10,14 @@ import subprocess
 import sys
 
 
-def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=False):
+def checked_env(work):
+    return dict(KOVA_INTERNAL_CHECKED_BODIES=str(work / 'seam/bodies.tsv'),
+                KOVA_INTERNAL_CORE_GRAPHS=str(work / 'seam/graphs.tsv'),
+                KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'seam/graphs.rows'))
+
+
+def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=False,
+           checked=False, source_errors=()):
     package = work / 'package'
     shutil.copytree(source, package)
     if mixed:
@@ -24,6 +31,11 @@ def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=F
         (package / 'extra.c').write_text('unsigned c_link_mask(void) { return 0x9e3779b9u; }\n')
         mix = package / 'mix.c'
         mix.write_text('unsigned c_link_mask(void);\n' + mix.read_text().replace('0x9e3779b9u', 'c_link_mask()'))
+    for i, path in enumerate(source_errors):
+        broken = package / path
+        # Zig schedules larger inputs first, but reports in link-slot order.
+        padding = '\n/*' + ' ' * (1024 * i) + '*/\n' if i else ''
+        broken.write_text(f'#error broken {broken.name}\n' + broken.read_text() + padding)
     for folder in ('capture', 'seam', 'zig-out', 'port-out', 'tmp'):
         (work / folder).mkdir()
     capture = work / 'capture'
@@ -31,22 +43,34 @@ def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=F
                RECORD_C_TOOL=str(capture), LC_ALL='fr_FR.UTF-8', LANG='en_US.UTF-8',
                PWD='/logical-launch', KOVA_INTERNAL_NO_STD_PACK='1',
                KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'))
+    if checked:
+        env.update(checked_env(work))
     (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
-    args = [kova, 'build', f'--out-dir={work / "zig-out"}', str(package)]
+    args = [kova, 'build', f'--out-dir={work / "zig-out"}', '.' if source_errors else str(package)]
     if release:
         args.append('--release')
-    run = subprocess.run(args, env=env, capture_output=True)
-    if run.returncode != int(refused) or not (work / 'seam/system-0.ksx').is_file():
+    run = subprocess.run(args, cwd=package if source_errors else None, env=env, capture_output=True)
+    if source_errors:
+        first = Path(source_errors[0]).name
+        later = [Path(path).name for path in source_errors[1:]]
+        if (run.returncode != 1 or run.stdout or (capture / 'link.argv').exists()
+                or run.stderr.count(b'error[c-source]') != 1 or f'broken {first}'.encode() not in run.stderr
+                or any(f'broken {name}'.encode() in run.stderr for name in later)):
+            raise SystemExit(f'{work.name}: expected one error for {first}, before link: {run}')
+        (work / 'stderr').write_bytes(run.stderr)
+    elif run.returncode != int(refused) or not (work / 'seam/system-0.ksx').is_file():
         raise SystemExit(f'{work.name}: no reference system link ({run.returncode})\n{run.stderr.decode(errors="replace")}')
-    if not refused:
+    if checked and not (work / 'seam/core-0.ksc').is_file():
+        raise SystemExit(f'{work.name}: no checked module for the C link preflight')
+    if not refused and not source_errors:
         product, = run.stdout.decode().splitlines()
         shutil.copyfile(product, work / 'reference.exe')
     reference = work / 'reference'
     capture.rename(reference)
     capture.mkdir()
-
-    input_image(work)
-    label_stages(reference, std)
+    if not source_errors:
+        input_image(work)
+        label_stages(reference, std)
 
 
 def input_image(work):
@@ -183,10 +207,7 @@ def record_failure(kova, cc, work, pkg, *, extra='', diagnoses, linked=False, se
     capture = work / 'capture'
     env = dict(PATH='/usr/bin:/bin', CC=f'{cc}{extra}', HOME=str(work), TMPDIR=str(work / 'tmp'),
                RECORD_C_TOOL=str(capture), LC_ALL='C', KOVA_INTERNAL_NO_STD_PACK='1',
-               KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'),
-               KOVA_INTERNAL_CHECKED_BODIES=str(work / 'seam/bodies.tsv'),
-               KOVA_INTERNAL_CORE_GRAPHS=str(work / 'seam/graphs.tsv'),
-               KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'seam/graphs.rows'))
+               KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'), **checked_env(work))
     env.update(settings or {})
     (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
     ran = subprocess.run([kova, 'build', f'--out-dir={work / "zig-out"}', '.'], cwd=pkg,
@@ -406,6 +427,12 @@ if sys.platform == 'linux' and platform.machine() == 'x86_64':
     plain = root / 'plain-input'
     plain_package(plain, {'z.c': '__attribute__((weak)) int entry = 1;\n', 'a.c': 'int entry = 2;\n'})
     record(kova, plain, root / 'c-plain', cc, std)
+    slots = Path(__file__).resolve().parent / 'fixtures/source-slots'
+    record(kova, slots, root / 'c-dependency-slots', cc, std, checked=True)
+    dep_errors = ('local/dep/vendor/y_dep.c', 'local/dep/vendor/b_tail.c')
+    record(kova, slots, root / 'root-source-error', cc, std,
+           source_errors=('vendor/z_step.S', 'vendor/a_finish.c', *dep_errors))
+    record(kova, slots, root / 'dependency-source-error', cc, std, source_errors=dep_errors)
     record_diagnostics(kova, root, cc)
     record_origins(kova, repo / 'tests/cases/c-abi', root, cc)
 

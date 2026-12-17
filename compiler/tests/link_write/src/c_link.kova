@@ -22,10 +22,11 @@ struct LinkCase {
     refused: bool = false,
     plain: bool = false,
     bad_names: bool = false,
+    dependencies: bool = false,
 }
 
 fn cold_links(root: String, std_root: String, bin: String, io: std::Io) !std::IoError {
-    let cases: [8]LinkCase = [
+    let cases: [9]LinkCase = [
         LinkCase{ key: "c-narrow", .. },
         LinkCase{ key: "c-link-dev", std_c: true, .. },
         LinkCase{ key: "c-link-release", release: true, std_c: true, .. },
@@ -34,6 +35,7 @@ fn cold_links(root: String, std_root: String, bin: String, io: std::Io) !std::Io
         LinkCase{ key: "duplicate-sources", plain: true, bad_names: true, .. },
         LinkCase{ key: "duplicate-std", plain: true, bad_names: true, .. },
         LinkCase{ key: "runtime-name", plain: true, bad_names: true, .. },
+        LinkCase{ key: "c-dependency-slots", dependencies: true, .. },
     ]
     let here: c_table::Target = c_build::host_target()
     if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
@@ -106,12 +108,14 @@ fn (case: LinkCase).cold_link(
     if packet.error != null {
         panic("invalid link fixture for ${case.key}")
     }
-    let input: SystemInput!seam::WireError = read_system(packet)
+    var input: SystemInput!seam::WireError = read_system(packet)
     if input.error != null || input.machine != target::LINUX_X86_64 {
         panic("invalid Linux x86-64 image for ${case.key}")
     }
-    let sources: c_build::BatchResult!c_build::CompileError = kova_selfhost::compile_package_sources(
-        manifest,
+    let origins: c_build::LinkOrigins = try select_c_inputs(pkg, io)
+    let sources: c_build::BatchResult!c_build::CompileError = kova_selfhost::compile_c_sources(
+        origins.c,
+        origins.packages,
         flags,
         mut batch,
         io,
@@ -153,8 +157,8 @@ fn (case: LinkCase).cold_link(
         panic("${case.key}: each reached std module must produce a joined object")
     }
     var libs = List<String>.new()
-    for lib in manifest.c.libs {
-        libs->push(lib.value.clone())
+    for lib in origins.c.libs {
+        libs->push(lib.name.clone())
     }
     // All these programs take the installed auto runtime. Its bytes are an
     // input, not a reproduced object; no KSX object bytes are fed to the link.
@@ -186,6 +190,31 @@ fn (case: LinkCase).cold_link(
             flags,
             input.fragments,
             input.names,
+            batch.env,
+            io,
+        )
+    } else if case.dependencies {
+        let checked_input: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+            try load("${work}/seam/core-0.ksc", io),
+        )
+        if checked_input.error != null {
+            panic("${case.key}: invalid checked input")
+        }
+        let tables: List<c_table::Table> = origin_tables(
+            checked_input.module,
+            checked_input.passed[1],
+        )
+        if origins.packages.dependencies.len() != 1 || origins.c.sources.len() != 5 {
+            panic("${case.key}: expected package and dependency sources")
+        }
+        ran = program.link_package(
+            origins,
+            checked_input.module,
+            tables,
+            input.machine,
+            flags,
+            input.fragments,
+            mut input.names,
             batch.env,
             io,
         )
@@ -231,8 +260,10 @@ fn (case: LinkCase).cold_link(
     if !stage_order.ends_with("link\n") {
         panic("${case.key}: missing reference link stage")
     }
-    let expected_joins = count_lines(stage_order) - 1
-    let expected = 8 + 3 * (count_lines(source_inventory) + expected_joins) + usize(wrote_program)
+    let expected_joins: usize = count_lines(stage_order) - 1
+    let expected: usize = (
+        8 + 3 * (count_lines(source_inventory) + expected_joins) + usize(wrote_program)
+    )
     try rows->c_tools(program, cap, ref, source_inventory, stage_order, io)
     rows->equal(
         "kova-code.o",
@@ -255,7 +286,7 @@ fn (case: LinkCase).cold_link(
         panic("${case.key}: compared ${rows.matched} rows, expected ${expected}")
     }
     try stdout::print(
-        "${case.key}: ${expected} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; inputs: KSX image/aliases, 1 installed runtime\n",
+        "${case.key}: ${expected} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; inputs: laid image/aliases, 1 installed runtime\n",
         io,
     )
 }
@@ -318,7 +349,7 @@ fn (rows: mut LinkRows)->equal(row: String, got: String, want: String, kind: Str
         bad = "!"
     } else {
         var changed = List<u8>.from(want)
-        let last = changed.len() - 1
+        let last: usize = changed.len() - 1
         changed[last] = changed[last] ^ 1
         bad = String.from(own changed)
     }

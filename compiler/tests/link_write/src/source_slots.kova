@@ -1,0 +1,133 @@
+//! Compare a cold C source batch that fails before checking any side files or linking.
+
+import std
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+
+fn select_c_inputs(dir: String, io: std::Io) c_build::LinkOrigins!std::IoError {
+    var pins = package::Pins.new()
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let selected: package::Local = try package::selected_files(
+        dir,
+        package::Programs.None,
+        mut pins,
+        mut diags,
+        io,
+    )
+    (own pins).finish(io)
+    if diags.items.len() != 0 || selected.package == null {
+        panic("invalid package selection: ${dir}")
+    }
+    var pkgs = List<package::Package>.from([selected.package.clone()])
+    var packages = package::Packages{ .. }
+    packages->intern(selected.package.clone())
+    for dep in selected.found {
+        pkgs->push(dep.package.clone())
+        packages->intern(dep.package.clone())
+    }
+    let c: package::Cbuild = package::c_build(pkgs, dir, io)
+    return c_build::LinkOrigins{ packages: own packages, c: own c, .. }
+}
+
+fn source_slot_errors(root: String, io: std::Io) !std::IoError {
+    let here: c_table::Target = c_build::host_target()
+    for key in ["root-source-error", "dependency-source-error"] {
+        if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
+            try stdout::print("skip ${key}: cold source build needs Linux x86-64 and GCC\n", io)
+            continue
+        }
+        try source_slot_error(root, key, io)
+    }
+}
+
+fn source_slot_error(root: String, key: String, io: std::Io) !std::IoError {
+    let work = "${root}/${key}"
+    let cap = "${work}/capture"
+    let ref = "${work}/reference"
+    let origins: c_build::LinkOrigins = try select_c_inputs("${work}/package", io)
+    if origins.packages.dependencies.len() != 1 || origins.c.sources.len() != 5 {
+        panic("${key}: expected both packages' source slots")
+    }
+    let settings: String = try load("${work}/environment", io)
+    var env = List<String>.new()
+    for entry in settings.split("\0") {
+        env->push(entry.clone())
+    }
+    let cc: List<String> = try host::c_command(env, false, false, false, io)
+    let flags = c_build::Flags{ cc: own cc, release: false, .. }
+    var batch = c_build::Objects.new("${work}/port-out", own env)
+    let ran: c_build::BatchResult!c_build::CompileError = kova_selfhost::compile_c_sources(
+        origins.c,
+        origins.packages,
+        flags,
+        mut batch,
+        io,
+    )
+    if ran.error != null {
+        panic("${key}: could not build source batch: ${ran.error}")
+    }
+    match ran {
+        c_build::BatchResult.Made => panic("${key}: accepted a failing source")
+        c_build::BatchResult.Rejected => {
+            var rows = LinkRows{ key: key.clone(), .. }
+            let actual: List<String> = try completed_sources(cap, io)
+            var first_failed: ?usize = null
+            for i, item in origins.c.sources {
+                let name: String = path::basename(item.path)
+                if !actual.contains("${name}.o") {
+                    first_failed = i
+                    break
+                }
+            }
+            if first_failed != ran.source {
+                panic("${key}: expected first failing slot ${first_failed}, reported ${ran.source}")
+            }
+            if try fs::lstat("${cap}/link.argv", io) != null {
+                panic("${key}: launched a link after a source failure")
+            }
+            rows->equal("first source error", ran.text, try load("${work}/stderr", io), "bytes")
+            let expected_sources: List<String> = try completed_sources(ref, io)
+            rows->equal("completed sources", actual.join("\n"), expected_sources.join("\n"), "bytes")
+            // Every source was attempted, even those later than the reported failure.
+            // Derive the row keys from the local manifest slots, not the recording.
+            for item in origins.c.sources {
+                let name: String = path::basename(item.path)
+                for kind in ["argv", "env"] {
+                    let row = "${name}.${kind}"
+                    rows->equal(
+                        row,
+                        try load("${cap}/${row}", io),
+                        try load("${ref}/${row}", io),
+                        kind,
+                    )
+                }
+            }
+            let expected: usize = 2 + 2 * origins.c.sources.len()
+            if rows.matched != expected {
+                panic("${key}: did not compare each source slot")
+            }
+            try stdout::print(
+                "${key}: ${expected} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; no link launch on either side\n",
+                io,
+            )
+        }
+    }
+}
+
+fn completed_sources(dir: String, io: std::Io) List<String>!std::IoError {
+    let files: fs::Dir = try fs::Dir.open(dir, io)
+    var names = List<String>.new()
+    for entry in try files.readdir(io) {
+        if entry.name.ends_with(".o") {
+            names->push(entry.name.clone())
+        }
+    }
+    return names
+}
