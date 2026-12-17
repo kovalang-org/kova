@@ -4,6 +4,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::package
 import kova_selfhost::std_assets
 
 struct FunctionAdmission {
@@ -97,6 +98,7 @@ fn check_function_signature(
         mut diags,
     )
     try types.prefix_status()
+    var poison = false
     for d in diags.items[before..] {
         if d.name == "own-plain" || d.name == "capability-mode" {
             // These errors recover with a borrow. Special headers also
@@ -106,16 +108,18 @@ fn check_function_signature(
                     "parameter mode recovery in a view, iterator or receiver signature",
                 )
             }
+        } else if d.name == "unknown-type" && recoverable_unknown_type(f, src, d) {
+            poison = true
         } else if d.name != "missing-import" {
             return signature_gap("signature type diagnostic `${d.name}` without checked recovery")
         }
     }
     for p in sig.params {
-        if p.type == checked::ERR {
+        if p.type == checked::ERR && !poison {
             return signature_gap("an unresolved parameter type")
         }
     }
-    if !is_main && sig.ret == checked::ERR {
+    if !is_main && sig.ret == checked::ERR && !poison {
         return signature_gap("an unresolved function result type")
     }
     let type_gap: ?String = sig.generic_signature_gap(scope, types)
@@ -125,7 +129,7 @@ fn check_function_signature(
     if is_main && !entry_signature(f, src, sig, types, mut diags) {
         return signature_gap("entry point signature validation")
     }
-    if sig.params.len() != 0 && !f.on_value && operator == null {
+    if sig.params.len() != 0 && !f.on_value && operator == null && f.exported == null {
         let receiver: ?u32 = local_receiver(sig.params[0].type, src, units, types)
         if receiver != null && (owner == null || owner == receiver) {
             return signature_gap("function attachment validation")
@@ -187,8 +191,8 @@ fn check_function_signature(
 }
 
 fn function_gap(src: diag::Source, f: ast::Fn) ?String {
-    if f.exported != null || f.bodyless || f.local != null {
-        return "exported, local or bodyless function admission"
+    if f.bodyless || f.local != null {
+        return "local or bodyless function admission"
     }
     if f.marks.len() != 0 && !admitted_c_mark(f.marks, src) {
         return "a function mark other than a single `#c(never_blocks)`"
@@ -240,7 +244,7 @@ fn (sig: SignatureTypes).check_capability_parameters(
     let first: usize = usize(f.on_value)
     var saw_capability = false
     for k in first..<sig.params.len() {
-        if types.capability(sig.params[k].type) != null {
+        if sig.params[k].ordered_as_capability(types) {
             saw_capability = true
         } else if saw_capability {
             sig.report_parameter_order(f, src, types, k, mut diags)
@@ -320,7 +324,7 @@ fn (sig: SignatureTypes).report_parameter_order(
     fixed.params->clear()
     for rank in 0..<2 {
         for k in first..<sig.params.len() {
-            if usize(types.capability(sig.params[k].type) != null) == rank {
+            if usize(sig.params[k].ordered_as_capability(types)) == rank {
                 fixed.params->push(f.params[k])
             }
         }
@@ -333,6 +337,16 @@ fn (sig: SignatureTypes).report_parameter_order(
         "`${p.render(src)}` is an ordinary parameter, after a capability: a function takes its capability last",
         "write `${fixed.render(src)}`, and each call in that order",
     )
+}
+
+// If reading the type failed, the reserved name still says where the
+// capability belongs in the header. It does not make the type a capability.
+fn (p: ParamType).ordered_as_capability(types: TypeStore) bool {
+    if p.type == checked::ERR {
+        let word: ?String = ast::capability_word(p.name)
+        return word == "io" || word == "cpu" || word == "capability"
+    }
+    return types.capability(p.type) != null
 }
 
 fn capability_param_name(name: String, fallback: String) String {
@@ -400,7 +414,7 @@ fn (input: BodyInput).fixed_signature_result(
     generic: bool,
     task: bool,
 ) bool {
-    if !task && input.fixed_plain_value(callee, result) {
+    if !task && (result == checked::ERR || input.fixed_plain_value(callee, result)) {
         return true
     }
     if line || callee == null || generic || callee.view != null || callee.iterator_ {
@@ -413,6 +427,67 @@ fn (input: BodyInput).fixed_signature_result(
         result.is_float()
         || (error_only(result) && input.types.task_error_supported(result.union_error()))
     )
+}
+
+// A poisoned signature still binds its formals and checks the body, but it
+// cannot supply facts to later stages.
+fn (input: BodyInput).poisoned_signature() bool {
+    return input.result == checked::ERR || input.params.contains(checked::ERR)
+}
+
+// Missing bare names and members of the installed std root can poison
+// a formal or result. Other qualifiers can depend on bindings the cold
+// path still refuses, such as a type from the C header.
+fn recoverable_unknown_type(f: ast::Fn, src: diag::Source, d: diag::Diagnostic) bool {
+    if (
+        f.owner != null
+        || f.operator != null
+        || f.iterator_
+        || f.view != null
+        || f.place != null
+        || f.type_params.len() != 0
+    ) {
+        return false
+    }
+    for p in f.params {
+        if poisonable_type_name(src, p.type_name, d) {
+            return true
+        }
+    }
+    let ret: ?ast::Name = f.ret
+    return ret != null && poisonable_type_name(src, ret, d)
+}
+
+fn poisonable_type_name(src: diag::Source, name: ast::Name, d: diag::Diagnostic) bool {
+    let text: String = name.text(src)
+    let at: u32 = src.line_starts[usize(d.line) - 1] + d.col - 1
+    if at < name.start || at >= name.start + u32(text.len()) {
+        return false
+    }
+    let source: String = src.text[usize(at)..]
+    let std_root: bool = source.starts_with("std::")
+    let start: usize
+    if std_root {
+        start = 5
+    } else {
+        start = 0
+    }
+    var end: usize = start
+    for end < source.len() {
+        let b: u8 = source[end]
+        if (
+            !(
+                (b >= 'a' && b <= 'z')
+                || (b >= 'A' && b <= 'Z')
+                || (b >= '0' && b <= '9')
+                || b == '_'
+            )
+        ) {
+            break
+        }
+        end += 1
+    }
+    return end > start && !source[end..].starts_with("::")
 }
 
 // Body receipts can supply just types, without a collected package signature.
@@ -476,6 +551,7 @@ struct PackageJob {
     span: checked::Span,
     is_main: bool = false,
     test_: bool = false,
+    export_entry: bool = false,
     slot: u32,
     callee: ?Callee = null,
     test_param: ?checked::Type = null,
@@ -499,6 +575,8 @@ struct PackageSignatures {
 fn collect_package_signatures(
     units: []Unit,
     first_slot: u32,
+    packages: package::Packages,
+    native: bool,
     declared: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
@@ -516,6 +594,7 @@ fn collect_package_signatures(
     var value_fns = Map<u32, String>.new()
     var operators = List<DeclaredOperator>.new()
     var methods = Set<String>.new()
+    var exports = Map<String, ExportSite>.new()
     var usage = List<CheckGap>.new()
     var test_names = Set<String>.new()
     // Collect every signature before checking constants or bodies.
@@ -571,6 +650,35 @@ fn collect_package_signatures(
                         }
                         continue
                     }
+                    let exported: ?u32 = f.exported
+                    if exported != null {
+                        let reason: ?String
+                        if native {
+                            reason = "C exports in the native package image"
+                        } else {
+                            reason = check_export_signature(
+                                units,
+                                k,
+                                f,
+                                callee.types,
+                                types,
+                                packages,
+                                mut exports,
+                                mut diags,
+                            )
+                        }
+                        if reason != null {
+                            let gap: CheckGap = CheckGap.of(u.src, exported, reason.clone())
+                            if inventory->stop(gap, "function body") {
+                                return gap
+                            }
+                            diags.items->keep_first(before)
+                            continue
+                        }
+                    }
+                    let export_entry: bool = (
+                        exported != null && !u.src.in_dependency() && diags.items.len() == before
+                    )
                     let operator: ?ast::Operator = f.operator
                     let owner: ?u32 = callee.owner
                     if operator != null {
@@ -650,6 +758,7 @@ fn collect_package_signatures(
                             decl: i,
                             span: checked::Span{ start: f.start, end: f.end + 1 },
                             is_main: main_,
+                            export_entry: export_entry,
                             slot: next_fn,
                             callee: callee.clone(),
                             ..
@@ -997,7 +1106,10 @@ fn entry_signature(
         && (
             sig.params[args].name != "args"
             || f.params[args].mode != null
-            || types.slice_item(sig.params[args].type) != checked::STRING
+            || (
+                sig.params[args].type != checked::ERR
+                && types.slice_item(sig.params[args].type) != checked::STRING
+            )
         )
     ) {
         let p: ast::Param = f.params[args]
@@ -1012,7 +1124,10 @@ fn entry_signature(
         world_at != null
         && (
             sig.params[world_at].name != "io"
-            || types.capability(sig.params[world_at].type) != "std::Io"
+            || (
+                sig.params[world_at].type != checked::ERR
+                && types.capability(sig.params[world_at].type) != "std::Io"
+            )
         )
     ) {
         let p: ast::Param = f.params[world_at]
