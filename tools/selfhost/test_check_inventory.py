@@ -1,0 +1,42 @@
+from base64 import b64encode
+from collections import Counter
+import csv
+from pathlib import Path
+import tempfile
+import unittest
+
+from check_inventory import MARKER, refusal_records, write_reports
+
+
+def record(kind, site, text):
+    return MARKER + kind.encode() + b'\t' + b64encode(site.encode()) + b'\t' + b64encode(text.encode()) + b'\n'
+
+
+class CheckInventory(unittest.TestCase):
+    def test_refusals_keep_location_separate_and_require_completion(self):
+        site = 'a\tb.kova:1:2'
+        reason = 'a name with a\nnewline'
+        payload = record('gap', site, reason) + record('unreached', site, 'rest of body')
+        fields = {'exit': b'3', 'stderr': payload + record('end', '', '3')}
+        rows, ended = refusal_records(fields)
+        self.assertTrue(ended)
+        self.assertEqual(rows, [('gap', site, reason), ('unreached', site, 'rest of body')])
+        partial, ended = refusal_records(fields | {'stderr': payload})
+        self.assertFalse(ended)
+        self.assertEqual(partial[:2], rows)
+        self.assertEqual(partial[-1], ('unreached', 'check action', 'inventory did not finish'))
+        with self.assertRaisesRegex(ValueError, 'invalid inventory record'):
+            refusal_records(fields | {'exit': b'1'})
+
+    def test_observed_single_is_not_sole_when_another_pass_was_unreached(self):
+        cases = {'both': {'generic function admission', 'C header checking'},
+                 'partial': {'C header checking'}, 'sole': {'C header checking'}, 'clean': set()}
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'inventory.md'
+            write_reports(output, cases, {'partial'}, Counter({'rest of check action': 2}), 7, {}, 0)
+            self.assertIn('1 / 2 / 1 / 0', output.read_text())
+            with output.with_suffix('.tsv').open(newline='') as table:
+                c, generic = list(csv.DictReader(table, delimiter='\t'))
+            self.assertEqual((c['Suggested lane'], c['Cases blocked'], c['Sole blocker'], c['Only observed reason']),
+                             ('c', '3', '1', '2'))
+            self.assertEqual(generic['Sole blocker'], '0')

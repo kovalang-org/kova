@@ -38,6 +38,7 @@ pub fn check_package(
     release: bool,
     prefix: own Prefix,
     diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
     image: mut PackageImage,
     io: std::Io,
 ) ?CheckGap!RowError {
@@ -45,7 +46,12 @@ pub fn check_package(
     let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
     image.prefix = first_slot
     var types = TypeStore.new(own prefix)
-    let decl_gap: ?CheckGap = try declaration_gap(units, declared, types.installed())
+    let decl_gap: ?CheckGap = try declaration_gap(
+        mut units,
+        declared,
+        types.installed(),
+        mut inventory,
+    )
     if decl_gap != null {
         return decl_gap
     }
@@ -67,21 +73,24 @@ pub fn check_package(
     var module_id = Map<String, usize>.new()
     var by_module = List<List<usize>>.new()
     var test_ordinal: u32 = 0
-    var usage_gap: ?CheckGap = null
+    var usage = List<CheckGap>.new()
     var test_names = Set<String>.new()
     // Collect every signature before checking constants or bodies.
     for k, u in units {
+        if inventory.enabled && u.src.is_program() {
+            continue  // The command already recorded this omitted unit.
+        }
         for imp in u.file.imports {
             if imp.path == "c" {
                 continue
             }
-            if usage_gap == null {
-                usage_gap = CheckGap.of(u.src, imp.start, "unused import analysis")
+            if usage.len() == 0 || inventory.enabled {
+                usage->push(CheckGap.of(u.src, imp.start, "unused import analysis"))
             }
         }
         let c_at: ?u32 = declared.files[k].c_import
-        if usage_gap == null && c_at != null && !u.file.uses_c {
-            usage_gap = CheckGap.of(u.src, c_at, "unused C import analysis")
+        if (usage.len() == 0 || inventory.enabled) && c_at != null && !u.file.uses_c {
+            usage->push(CheckGap.of(u.src, c_at, "unused C import analysis"))
         }
         for i, d in u.file.decls {
             match d {
@@ -89,29 +98,56 @@ pub fn check_package(
                     let f: ast::Fn = d.value
                     let reason: ?String = function_gap(u.src, f)
                     if reason != null {
-                        return CheckGap.of(u.src, f.start, reason.clone())
+                        let gap: CheckGap = CheckGap.of(u.src, f.start, reason.clone())
+                        let remainder: String
+                        if f.bodyless {
+                            remainder = ""
+                        } else {
+                            remainder = "function body"
+                        }
+                        if inventory->stop(gap, remainder) {
+                            return gap
+                        }
+                        continue
                     }
                     let short: String = f.name.text(u.src)
                     let in_test: bool = is_test_file(u.src.name)
                     let main_: bool = short == "main" && (u.src.root || u.src.is_program())
                     if short == "main" && (!main_ || in_test || f.public) {
-                        return CheckGap.of(
+                        let gap: CheckGap = CheckGap.of(
                             u.src,
                             f.name.start,
                             "entry point placement or visibility",
                         )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     if in_test && named_in_other_file(units, k, short, true) {
-                        return CheckGap.of(u.src, f.name.start, "test-only function visibility")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.name.start,
+                            "test-only function visibility",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     let slot: u32 = first_slot + u32(jobs.len())
-                    let previous: ?u32 = try function_names->claim(
-                        types.installed(),
-                        key_of(u.src.prefix(), short),
-                        slot,
-                    )
+                    let name_key: String = key_of(u.src.prefix(), short)
+                    let previous: ?u32 = try function_names.get(types.installed(), name_key)
                     if previous != null {
-                        return CheckGap.of(u.src, f.name.start, "duplicate function declarations")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.name.start,
+                            "duplicate function declarations",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     let before: usize = diags.items.len()
                     // Do not recover `int!E` as `u8!E`: recovery needs the
@@ -128,30 +164,75 @@ pub fn check_package(
                     )
                     try types.prefix_status()
                     if diags.items.len() != before {
-                        return diagnostic_gap(diags.items[before], "signature type diagnostics")
+                        let gap: CheckGap = diagnostic_gap(
+                            diags.items[before],
+                            "signature type diagnostics",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        diags.items->keep_first(before)
+                        continue
                     }
                     if main_ && !sig.entry_signature(types) {
-                        return CheckGap.of(u.src, f.start, "entry point signature validation")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.start,
+                            "entry point signature validation",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     if (
                         sig.params.len() != 0
                         && local_receiver(sig.params[0].type, u.src, units, types)
                     ) {
-                        return CheckGap.of(u.src, f.start, "function attachment validation")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.start,
+                            "function attachment validation",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     if !sig.plain_signature(types) {
-                        return CheckGap.of(
+                        let gap: CheckGap = CheckGap.of(
                             u.src,
                             f.start,
                             "capability parameter name or order validation",
                         )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     if sig.has_interface_placement(types) {
-                        return CheckGap.of(u.src, f.start, "interface placement in a signature")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.start,
+                            "interface placement in a signature",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
                     if f.public && sig.exposes_private_type(types) {
-                        return CheckGap.of(u.src, f.start, "private type in a public signature")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            f.start,
+                            "private type in a public signature",
+                        )
+                        if inventory->stop(gap, "function body") {
+                            return gap
+                        }
+                        continue
                     }
+                    function_names.package->put(own name_key, slot)
                     let known: ?usize = module_id.get(u.src.module)
                     let m: usize = known ?? by_module.len()
                     if known == null {
@@ -185,11 +266,15 @@ pub fn check_package(
                     let t: ast::Test = d.value
                     let key: String = "${u.src.module}\x00${t.name}"
                     if !is_test_file(u.src.name) || test_names.contains(key) {
-                        return CheckGap.of(
+                        let gap: CheckGap = CheckGap.of(
                             u.src,
                             t.start,
                             "misplaced or duplicate test declaration",
                         )
+                        if inventory->stop(gap, "test body") {
+                            return gap
+                        }
+                        continue
                     }
                     test_names->add(own key)
                     jobs->push(
@@ -204,23 +289,12 @@ pub fn check_package(
                     )
                     test_ordinal += 1
                 }
-                ast::Decl.Struct => {
-                    if !d.value.public && usage_gap == null {
-                        usage_gap = CheckGap.of(u.src, d.value.name.start, "unused type analysis")
-                    }
-                }
-                ast::Decl.Enum => {
-                    if !d.value.public && usage_gap == null {
-                        usage_gap = CheckGap.of(u.src, d.value.name.start, "unused type analysis")
-                    }
-                }
-                ast::Decl.Const => {
-                    if !d.value.public && usage_gap == null {
-                        usage_gap = CheckGap.of(
-                            u.src,
-                            d.value.name.start,
-                            "unused constant analysis",
-                        )
+                ast::Decl.Struct, ast::Decl.Enum, ast::Decl.Const => {
+                    if usage.len() == 0 || inventory.enabled {
+                        let gap: ?CheckGap = unused_decl_gap(u.src, d)
+                        if gap != null {
+                            usage->push(gap.clone())
+                        }
                     }
                 }
                 _ => {}
@@ -264,21 +338,33 @@ pub fn check_package(
         if skipped.len() != 0 {
             for c in workspace.constants.rows {
                 if c.state == ConstState.Refused {
-                    return CheckGap.of(u.src, c.name.start, skipped[0].clone())
+                    if !inventory.enabled {
+                        return CheckGap.of(u.src, c.name.start, skipped[0].clone())
+                    }
+                    let gap: CheckGap = CheckGap.of(u.src, c.name.start, c.why.clone())
+                    inventory->skip(gap.reason, gap.site(), "constant value")
                 }
             }
         }
         for c in workspace.constants.rows {
             if c.public && private_type(c.type, input.types) {
-                return CheckGap.of(u.src, c.name.start, "private type in a public constant")
+                let gap: CheckGap = CheckGap.of(
+                    u.src,
+                    c.name.start,
+                    "private type in a public constant",
+                )
+                if inventory->stop(gap, "constant visibility and dependent checks") {
+                    return gap
+                }
             }
         }
         constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     }
+    let partial_scope: bool = inventory.incomplete
     var used = Set<u32>.new()
     var unit: ?usize = null
     var function_scope: ?usize = null
-    var typing_gap: ?CheckGap = null
+    var typing = List<CheckGap>.new()
     for job in jobs {
         let k: usize = job.unit
         if unit != k {
@@ -331,14 +417,22 @@ pub fn check_package(
             match r.error {
                 BodyError.PrefixDamage => return RowError.Malformed
                 BodyError.OutsideSlice => {
-                    let reason: String = workspace.refused
-                    if reason == "" {
-                        return CheckGap.of(src, job.span.start, "body form outside the checker")
+                    var why: String = workspace.refused.clone()
+                    if why == "" {
+                        why = "body form outside the checker"
                     }
-                    return CheckGap.of(src, job.span.start, reason.clone())
+                    let gap: CheckGap = CheckGap.of(src, job.span.start, own why)
+                    if inventory->stop(gap, "rest of body") {
+                        return gap
+                    }
+                    continue
                 }
                 BodyError.WrongDeclaration => {
-                    return CheckGap.of(src, job.span.start, "body declaration shape")
+                    let gap: CheckGap = CheckGap.of(src, job.span.start, "body declaration shape")
+                    if inventory->stop(gap, "function or test body") {
+                        return gap
+                    }
+                    continue
                 }
             }
         }
@@ -349,11 +443,15 @@ pub fn check_package(
                     workspace.c_mark != null
                     && image.module.bodies.body(outcome.body).foreign_call == null
                 ) {
-                    return CheckGap.of(
+                    let gap: CheckGap = CheckGap.of(
                         src,
                         job.span.start,
                         "C mark reachability without a direct C call",
                     )
+                    if inventory->stop(gap, "C mark and dependent checks") {
+                        return gap
+                    }
+                    continue
                 }
                 if image.keep && !job.test_ {
                     image->publish(src, input, outcome.body)
@@ -362,44 +460,70 @@ pub fn check_package(
                     // Name failures can require habit rules and import fixes
                     // that the body checker does not yet consult here.
                     if d.name == "unknown-name" || d.name == "unknown-function" {
-                        return diagnostic_gap(d, "unresolved name and its fixes")
+                        let gap: CheckGap = diagnostic_gap(d, "unresolved name and its fixes")
+                        if partial_scope {
+                            // An omitted declaration may be the name this body needs.
+                            inventory->unreached(gap.site(), "name resolution and dependent checks")
+                        } else if inventory->stop(gap, "checks that depend on name resolution") {
+                            return gap
+                        }
+                        continue
                     }
                     // In development only a reached body's errors are hard
                     // errors. The package does not yet compute reachability.
                     if !release && !job.is_main && !job.test_ && !d.warning {
-                        return diagnostic_gap(d, "development reachability of a body error")
+                        let gap: CheckGap = diagnostic_gap(
+                            d,
+                            "development reachability of a body error",
+                        )
+                        if inventory->stop(gap, "") {
+                            return gap
+                        }
                     }
                 }
                 let gap: ?String = workspace.fact_gap
                 if gap != null {
-                    return CheckGap.of(src, job.span.start, gap.clone())
+                    let reason: CheckGap = CheckGap.of(src, job.span.start, gap.clone())
+                    if inventory->stop(reason, "body facts") {
+                        return reason
+                    }
                 }
-                if typing_gap == null && workspace.typed_locals().len() != 0 {
-                    typing_gap = CheckGap.of(
-                        src,
-                        workspace.typed_locals()[0].start,
-                        "inserting inferred local types",
-                    )
+                for piece in workspace.typed_locals() {
+                    if !inventory.enabled && typing.len() != 0 {
+                        break
+                    }
+                    typing->push(CheckGap.of(src, piece.start, "inserting inferred local types"))
                 }
             }
             BodyOutcome.Unparsed => {
                 // A syntax error may leave an eager body incomplete. A
                 // deferred read must have reported its error on this read.
                 if diags.items.len() == before && !has_file_error(diags.items, src.name) {
-                    return CheckGap.of(
+                    let gap: CheckGap = CheckGap.of(
                         src,
                         job.span.start,
                         "incomplete body without a parser diagnostic",
                     )
+                    if inventory->stop(gap, "function or test body") {
+                        return gap
+                    }
                 }
             }
         }
         mark_calls(image.module.bodies, job, first_expr, first_stmt, mut used)
     }
     try input.types.prefix_status()
+    if inventory.incomplete {
+        // Missing declarations or bodies can hide uses and errors, so do not
+        // infer package-wide warning or rewrite gaps from the partial result.
+        inventory->unreached("package", "package usage and inferred-type rewrites")
+        return null
+    }
     if !has_check_error(diags.items) {
-        if usage_gap != null {
-            return usage_gap
+        for gap in usage {
+            if inventory->stop(gap, "") {
+                return gap.clone()
+            }
         }
         for job in jobs {
             if job.test_ || job.is_main || used.contains(job.slot) {
@@ -410,13 +534,24 @@ pub fn check_package(
             match decl {
                 ast::Decl.Func => {
                     if !decl.value.public {
-                        return CheckGap.of(u.src, decl.value.name.start, "unused function analysis")
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            decl.value.name.start,
+                            "unused function analysis",
+                        )
+                        if inventory->stop(gap, "") {
+                            return gap
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        return typing_gap
+        for gap in typing {
+            if inventory->stop(gap, "") {
+                return gap.clone()
+            }
+        }
     }
     return null
 }
@@ -507,116 +642,216 @@ fn named_in_other_file(units: []Unit, file: usize, name: String, ordinary_only: 
     return false
 }
 
-// The type pass resolves fields and signatures' written types. Refuse rules
-// it does not check rather than publishing partial declarations.
-fn declaration_gap(units: []Unit, declared: Declared, prefix: ?Prefix) ?CheckGap!RowError {
+// The type pass resolves fields and signatures' written types. In inventory
+// mode project out refused declarations before giving the type pass the units.
+// Unit indexes and the retained declarations' arena references do not change.
+fn declaration_gap(
+    units: mut List<Unit>,
+    declared: Declared,
+    prefix: ?Prefix,
+    inventory: mut CheckInventory,
+) ?CheckGap!RowError {
     var types = Names.over(std_assets::PrefixSection.TypeByName)
+    var omitted = List<Set<u32>>.new()
+    if inventory.enabled {
+        for _ in units {
+            omitted->push(Set<u32>.new())
+        }
+    }
     let heads: List<TypeHead> = type_heads(units)
     for h in heads {
+        if inventory.enabled && units[h.unit].src.is_program() {
+            continue
+        }
         let src: diag::Source = units[h.unit].src
         let name: String = h.declared_name
         if !ast::is_type_name(name) || is_builtin_name(name) || name == "Ptr" || name == "AnyPtr" {
-            return CheckGap.of(src, h.name_start, "type name validation")
+            let gap: CheckGap = CheckGap.of(src, h.name_start, "type name validation")
+            if inventory->stop(gap, "declaration contents") {
+                return gap
+            }
+            omitted[h.unit]->add(h.decl_start)
+            continue
         }
         let previous: ?u32 = try types->claim(prefix, key_of(src.prefix(), h.declared_name), 0)
         if previous != null {
-            return CheckGap.of(src, h.name_start, "duplicate type declarations")
+            let gap: CheckGap = CheckGap.of(src, h.name_start, "duplicate type declarations")
+            if inventory->stop(gap, "declaration contents") {
+                return gap
+            }
+            omitted[h.unit]->add(h.decl_start)
+            continue
         }
         if h.in_test_file && named_in_other_file(units, h.unit, name, true) {
-            return CheckGap.of(src, h.name_start, "test-only type visibility")
+            let gap: CheckGap = CheckGap.of(src, h.name_start, "test-only type visibility")
+            if inventory->stop(gap, "declaration contents") {
+                return gap
+            }
+            omitted[h.unit]->add(h.decl_start)
+            continue
         }
     }
-    for k, u in units {
+    for k in 0..<units.len() {
+        let u: Unit = units[k]
+        if inventory.enabled && u.src.is_program() {
+            units[k].file.decls->clear()
+            continue
+        }
         var constants = Set<String>.new()
-        for d in u.file.decls {
-            match d {
-                ast::Decl.Struct => {
-                    let s: ast::Struct = d.value
-                    if (
-                        s.exported != null
-                        || s.marks.len() != 0
-                        || s.params.len() != 0
-                        || s.conditions.len() != 0
-                        || !plain_implements(s.implements_, declared.imported(u32(k), "std"))
-                    ) {
-                        return CheckGap.of(
-                            u.src,
-                            s.start,
-                            "exported, marked, generic or implementing struct declarations",
-                        )
-                    }
-                    if !plain_fields(s.fields, u.src) {
-                        return CheckGap.of(
-                            u.src,
-                            s.start,
-                            "struct field validation beyond plain scalar fields",
-                        )
-                    }
+        var kept = List<usize>.new()
+        for i, d in u.file.decls {
+            let start: ?u32 = declaration_start(d)
+            if inventory.enabled && start != null && omitted[k].contains(start) {
+                continue
+            }
+            let gap: ?CheckGap = written_declaration_gap(
+                units,
+                k,
+                d,
+                declared.imported(u32(k), "std"),
+                mut constants,
+            )
+            if gap != null {
+                if inventory->stop(gap, "declaration contents") {
+                    return gap
                 }
-                ast::Decl.Enum => {
-                    let e: ast::Enum = d.value
-                    if (
-                        e.marked
-                        || e.params.len() != 0
-                        || e.conditions.len() != 0
-                        || !plain_implements(e.implements_, declared.imported(u32(k), "std"))
-                    ) {
-                        return CheckGap.of(
-                            u.src,
-                            e.start,
-                            "marked, generic or interface-implementing enum declarations",
-                        )
-                    }
-                    if e.variants.len() == 0 {
-                        return CheckGap.of(u.src, e.start, "empty enum validation")
-                    }
-                    var variants = Set<String>.new()
-                    for v in e.variants {
-                        let name: String = v.name.text(u.src)
-                        if (
-                            v.marked
-                            || v.tuple
-                            || !ast::is_type_name(name)
-                            || variants.contains(name)
-                            || !plain_fields(v.fields, u.src)
-                        ) {
-                            return CheckGap.of(
-                                u.src,
-                                v.name.start,
-                                "enum variant validation beyond plain scalar fields",
-                            )
-                        }
-                        variants->add(name.clone())
-                    }
-                }
-                ast::Decl.Interface => {
-                    return CheckGap.of(u.src, d.value.start, "interface declaration admission")
-                }
-                ast::Decl.Alias => return CheckGap.of(u.src, d.value.start, "type alias admission")
-                ast::Decl.Const => {
-                    let c: ast::Const = d.value
-                    let name: String = c.name.text(u.src)
-                    if c.exported != null {
-                        return CheckGap.of(u.src, c.start, "exported constant declarations")
-                    }
-                    if !ast::is_constant_name(name) || constants.contains(name) {
-                        return CheckGap.of(
-                            u.src,
-                            c.name.start,
-                            "invalid or duplicate constant declarations",
-                        )
-                    }
-                    if named_in_other_file(units, k, name, false) {
-                        return CheckGap.of(u.src, c.name.start, "cross-file constant resolution")
-                    }
-                    constants->add(name.clone())
-                }
-                ast::Decl.Builtin => {
-                    return CheckGap.of(u.src, d.value.start, "builtin declarations")
-                }
-                _ => {}
+                continue
+            }
+            if inventory.enabled {
+                kept->push(i)
             }
         }
+        if inventory.enabled && kept.len() != u.file.decls.len() {
+            var retained = List<ast::Decl>.new()
+            for i in kept {
+                retained->push(u.file.decls[i].clone())
+            }
+            units[k].file.decls = own retained
+        }
+    }
+    return null
+}
+
+fn declaration_start(d: ast::Decl) ?u32 {
+    match d {
+        ast::Decl.Struct => return d.value.exported ?? d.value.start
+        ast::Decl.Enum => return d.value.start
+        ast::Decl.Interface => return d.value.start
+        ast::Decl.Alias => return d.value.start
+        _ => return null
+    }
+}
+
+fn unused_decl_gap(src: diag::Source, d: ast::Decl) ?CheckGap {
+    match d {
+        ast::Decl.Struct => {
+            if !d.value.public {
+                return CheckGap.of(src, d.value.name.start, "unused type analysis")
+            }
+        }
+        ast::Decl.Enum => {
+            if !d.value.public {
+                return CheckGap.of(src, d.value.name.start, "unused type analysis")
+            }
+        }
+        ast::Decl.Const => {
+            if !d.value.public {
+                return CheckGap.of(src, d.value.name.start, "unused constant analysis")
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn written_declaration_gap(
+    units: []Unit,
+    k: usize,
+    d: ast::Decl,
+    imports_std: bool,
+    constants: mut Set<String>,
+) ?CheckGap {
+    let src: diag::Source = units[k].src
+    match d {
+        ast::Decl.Struct => {
+            let s: ast::Struct = d.value
+            if (
+                s.exported != null
+                || s.marks.len() != 0
+                || s.params.len() != 0
+                || s.conditions.len() != 0
+                || !plain_implements(s.implements_, imports_std)
+            ) {
+                return CheckGap.of(
+                    src,
+                    s.start,
+                    "exported, marked, generic or implementing struct declarations",
+                )
+            }
+            if !plain_fields(s.fields, src) {
+                return CheckGap.of(
+                    src,
+                    s.start,
+                    "struct field validation beyond plain scalar fields",
+                )
+            }
+        }
+        ast::Decl.Enum => {
+            let e: ast::Enum = d.value
+            if (
+                e.marked
+                || e.params.len() != 0
+                || e.conditions.len() != 0
+                || !plain_implements(e.implements_, imports_std)
+            ) {
+                return CheckGap.of(
+                    src,
+                    e.start,
+                    "marked, generic or interface-implementing enum declarations",
+                )
+            }
+            if e.variants.len() == 0 {
+                return CheckGap.of(src, e.start, "empty enum validation")
+            }
+            var variants = Set<String>.new()
+            for v in e.variants {
+                let name: String = v.name.text(src)
+                if (
+                    v.marked
+                    || v.tuple
+                    || !ast::is_type_name(name)
+                    || variants.contains(name)
+                    || !plain_fields(v.fields, src)
+                ) {
+                    return CheckGap.of(
+                        src,
+                        v.name.start,
+                        "enum variant validation beyond plain scalar fields",
+                    )
+                }
+                variants->add(name.clone())
+            }
+        }
+        ast::Decl.Interface => {
+            return CheckGap.of(src, d.value.start, "interface declaration admission")
+        }
+        ast::Decl.Alias => return CheckGap.of(src, d.value.start, "type alias admission")
+        ast::Decl.Const => {
+            let c: ast::Const = d.value
+            let name: String = c.name.text(src)
+            if c.exported != null {
+                return CheckGap.of(src, c.start, "exported constant declarations")
+            }
+            if !ast::is_constant_name(name) || constants.contains(name) {
+                return CheckGap.of(src, c.name.start, "invalid or duplicate constant declarations")
+            }
+            if named_in_other_file(units, k, name, false) {
+                return CheckGap.of(src, c.name.start, "cross-file constant resolution")
+            }
+            constants->add(name.clone())
+        }
+        ast::Decl.Builtin => return CheckGap.of(src, d.value.start, "builtin declarations")
+        _ => {}
     }
     return null
 }

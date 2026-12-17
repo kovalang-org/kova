@@ -34,13 +34,13 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
         if command == "build" && arg.starts_with("--out-dir=") && out == null {
             let dir: String = arg.trim_prefix("--out-dir=")
             if dir == "" {
-                return refuse("empty build output directory", "command line", io)
+                return print_refusal("empty build output directory", "command line", io)
             }
             out = dir.clone()
         } else if arg.starts_with("-") {
-            return refuse("${command} option `${arg}`", "command line", io)
+            return print_refusal("${command} option `${arg}`", "command line", io)
         } else if given != null {
-            return refuse("${command} arguments after the target", "command line", io)
+            return print_refusal("${command} arguments after the target", "command line", io)
         } else {
             given = arg.clone()
         }
@@ -67,7 +67,7 @@ fn build_standalone(
 ) u8!std::IoError {
     let machine: c_table::Target = c_build::host_target()
     if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
-        return refuse("default build target other than x86-64 Linux", input, io)
+        return print_refusal("default build target other than x86-64 Linux", input, io)
     }
     let entries: List<String> = host::environment()
     for entry in entries {
@@ -76,26 +76,26 @@ fn build_standalone(
         }
         let cut: ?std::Cut = entry.cut("=")
         if cut != null && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS" {
-            return refuse("compiler control `${cut.before}`", input, io)
+            return print_refusal("compiler control `${cut.before}`", input, io)
         }
     }
     let info: ?fs::Stat = try fs::lstat(input, io)
     if info == null || info.kind != fs::Kind.File {
-        return refuse("non-standalone build target", input, io)
+        return print_refusal("non-standalone build target", input, io)
     }
     let name: String = path::basename(input)
     let stem: String = name.trim_suffix(".kova")
     if stem == name || stem == "" || stem == "." || stem == ".." || stem.ends_with(".test") {
-        return refuse("standalone executable source name", input, io)
+        return print_refusal("standalone executable source name", input, io)
     }
     let dir: String = input_dir(input, false)
     let absolute: ?String = try fs::realpath(dir, io)
     if absolute == null {
-        return refuse("standalone source directory", input, io)
+        return print_refusal("standalone source directory", input, io)
     }
     let nearest: ?String = try nearest_manifest(absolute, io)
     if nearest != null || path_in_fixture(absolute) || path_in_fixture(input) {
-        return refuse("package or testdata build target routing", input, io)
+        return print_refusal("package or testdata build target routing", input, io)
     }
     let trial = CheckInput{
         dir: dir.clone(),
@@ -105,21 +105,33 @@ fn build_standalone(
         inputs: SourceInputs.new(),
         program: true,
     }
-    let attempt: CheckAttempt = trial.run(io)
+    let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
+    var inv = checker::CheckInventory{ enabled: file != null, .. }
+    let attempt: CheckAttempt = trial.run(mut inv, io)
     match attempt {
         CheckAttempt.ReadFailed => return attempt.cause
-        CheckAttempt.Refused => return show_gap(attempt.gap, io)
+        CheckAttempt.Refused => {
+            let status: u8 = show_gap(attempt.gap, mut inv, io)
+            return finish_inventory(file, mut inv, status, io)
+        }
         CheckAttempt.Checked => {
+            if inv.records != "" {
+                return finish_inventory(file, mut inv, UNPORTED, io)
+            }
             if attempt.rewrites.len() != 0 {
-                return refuse("build source rewrites", attempt.rewrites[0].name, io)
+                return print_refusal("build source rewrites", attempt.rewrites[0].name, io)
             }
             if attempt.snapshot.diags.len() != 0 {
                 let d: diag::Diagnostic = attempt.snapshot.diags[0]
-                return refuse("build diagnostic `${d.name}`", "${d.file}:${d.line}:${d.col}", io)
+                return print_refusal(
+                    "build diagnostic `${d.name}`",
+                    "${d.file}:${d.line}:${d.col}",
+                    io,
+                )
             }
             let m: ?checked::Module = attempt.module
             if m == null {
-                return refuse("executable needs `fn main`", input, io)
+                return print_refusal("executable needs `fn main`", input, io)
             }
             return try build_image(command, m, dir, stem, out, started, io)
         }
@@ -174,19 +186,19 @@ fn build_image(
     let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
     let site: String = "${name}.kova"
     if probe.error != null {
-        return refuse("native image: ${probe.error}", site, io)
+        return print_refusal("native image: ${probe.error}", site, io)
     }
     for hole in probe.holes {
-        return refuse("native body ${hole.key}: ${hole.fault}", site, io)
+        return print_refusal("native body ${hole.key}: ${hole.fault}", site, io)
     }
     let fault: ?NativeLinkFault = probe.link_fault()
     if fault != null {
-        return refuse("native link: ${fault}", site, io)
+        return print_refusal("native link: ${fault}", site, io)
     }
     if command == "run" {
         let gap: ?String = probe.run_image_gap()
         if gap != null {
-            return refuse(gap, "${site}:main", io)
+            return print_refusal(gap, "${site}:main", io)
         }
     }
     // The declaration image and static runtime are bootstrap install inputs.
@@ -195,7 +207,7 @@ fn build_image(
     let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
     let digest: ?[32]u8 = bootstrap_runtime_digest(io)
     if bin == null || digest == null {
-        return refuse(
+        return print_refusal(
             "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_BIN and KOVA_SELFHOST_RUNTIME_ID",
             site,
             io,
@@ -210,12 +222,12 @@ fn build_image(
         io,
     )
     if product.error != null {
-        return refuse("native link: ${product.error}", site, io)
+        return print_refusal("native link: ${product.error}", site, io)
     }
     if command == "run" {
         let ran: u8!std::IoError = run_written(name, product, started.program_env, io)
         if ran.error != null {
-            return refuse("written program launch: ${ran.error}", site, io)
+            return print_refusal("written program launch: ${ran.error}", site, io)
         }
         return ran
     }
@@ -399,17 +411,17 @@ fn run_temporary(
     )
     let site: String = "${name}.kova:main"
     if result.error != null {
-        return refuse("written program launch: ${result.error}", site, io)
+        return print_refusal("written program launch: ${result.error}", site, io)
     }
     let term: host::Term = result.term
     // Scalar entries cannot write. A runtime panic or fault needs the hosted
     // report path (in particular its frame and source names), not these bytes.
     if result.stderr.len() != 0 || result.stdout.len() != 0 {
-        return refuse("hosted runtime output or panic report", site, io)
+        return print_refusal("hosted runtime output or panic report", site, io)
     }
     match term {
         host::Term.Exited => return term.program_status()
-        _ => return refuse("hosted runtime fault report", site, io)
+        _ => return print_refusal("hosted runtime fault report", site, io)
     }
 }
 

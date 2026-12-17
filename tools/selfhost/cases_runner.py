@@ -213,6 +213,10 @@ def sweep(args, paths):
     return rows, time.monotonic() - started
 
 
+def case_paths(pattern):
+    return sorted(p for p in oracle.CASES.glob('*/*') if p.is_dir() and pattern in p.relative_to(oracle.CASES).as_posix())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('reference', type=Path, nargs='?')
@@ -241,7 +245,7 @@ def main():
     if set(args.candidate_commands.split(',')) - set(COMMANDS):
         parser.error('--candidate-commands must list check, build, run or test')
     args.reference, args.candidate = [p.resolve(strict=True) for p in (args.reference, args.candidate)]
-    paths = sorted(p for p in oracle.CASES.glob('*/*') if p.is_dir() and args.filter in p.relative_to(oracle.CASES).as_posix())
+    paths = case_paths(args.filter)
     if ratchet:
         selected = {entry[0] for entry in ratchet}
         paths = [p for p in paths if p.relative_to(oracle.CASES).as_posix() in selected]

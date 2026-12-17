@@ -23,7 +23,37 @@ import kova_selfhost::store
 const UNPORTED: u8 = 3
 
 pub fn check_command(args: []String, io: std::Io) u8 {
+    let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
+    var inv = checker::CheckInventory{ enabled: file != null, .. }
+    let status: u8 = run_check_command(args, mut inv, io)
+    return finish_inventory(file, mut inv, status, io)
+}
+
+fn finish_inventory(file: ?String, inv: mut checker::CheckInventory, status: u8, io: std::Io) u8 {
+    if file != null && append_inventory(file, mut inv, status, io).error != null {
+        stderr::print("error: could not append check inventory to `${file}`\n", io)
+        return 1
+    }
+    return status
+}
+
+fn append_inventory(
+    file: String,
+    inv: mut checker::CheckInventory,
+    status: u8,
+    io: std::Io,
+) !std::IoError {
+    inv->record("end", "", "${status}")
+    var out: fs::FileWriter = try fs::FileWriter.open(file, fs::IfExists.Append, io)
+    try out->write(inv.records, io)
+}
+
+fn run_check_command(args: []String, inv: mut checker::CheckInventory, io: std::Io) u8 {
     var target = CheckTarget{ .. }
+    if args.len() == 2 && args[0] == "--internal-format-probe" {
+        target.probe = true
+        return target->run(args[1], mut inv, io)
+    }
     var given: ?String = null
     for arg in args {
         if arg == "--release" {
@@ -33,7 +63,7 @@ pub fn check_command(args: []String, io: std::Io) u8 {
         } else if arg == "--no-cache" {
             continue
         } else if arg.starts_with("-") {
-            return refuse("check option `${arg}`", "command line", io)
+            return refuse("check option `${arg}`", "command line", mut inv, io)
         } else if given != null {
             stderr::print("usage: kova check [--release] [--no-cache] [path]\n", io)
             return 2
@@ -41,16 +71,11 @@ pub fn check_command(args: []String, io: std::Io) u8 {
             given = arg.clone()
         }
     }
-    return target->run(own given ?? ".", io)
+    return target->run(own given ?? ".", mut inv, io)
 }
 
-pub fn format_probe_command(input: String, io: std::Io) u8 {
-    var target = CheckTarget{ probe: true, .. }
-    return target->run(input, io)
-}
-
-fn (target: mut CheckTarget)->run(input: String, io: std::Io) u8 {
-    let status: u8!std::IoError = target->resolve_and_check(input, io)
+fn (target: mut CheckTarget)->run(input: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    let status: u8!std::IoError = target->resolve_and_check(input, mut inv, io)
     if status.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -74,12 +99,24 @@ struct CheckTarget {
     banner: bool = false,
 }
 
-fn refuse(reason: String, site: String, io: std::Io) u8 {
+fn refuse(reason: String, site: String, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    if inv.enabled {
+        inv->skip(reason, site, "rest of check action")
+        return UNPORTED
+    }
+    return print_refusal(reason, site, io)
+}
+
+fn print_refusal(reason: String, site: String, io: std::Io) u8 {
     stderr::print("unported: ${reason} at ${site}\n", io)
     return UNPORTED
 }
 
-fn (t: mut CheckTarget)->resolve_and_check(input: String, io: std::Io) u8!std::IoError {
+fn (t: mut CheckTarget)->resolve_and_check(
+    input: String,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) u8!std::IoError {
     let info: ?fs::Stat = try fs::stat(input, io)
     if info == null {
         return std::IoError.NotFound
@@ -100,7 +137,7 @@ fn (t: mut CheckTarget)->resolve_and_check(input: String, io: std::Io) u8!std::I
     }
     let nearest: ?String = try nearest_manifest(absolute, io)
     if path_in_fixture(absolute) || path_in_fixture(input) {
-        return refuse("testdata target routing", input, io)
+        return refuse("testdata target routing", input, mut inv, io)
     }
     if nearest != null {
         let relative: String = absolute[nearest.len()..].trim_prefix("/")
@@ -111,7 +148,7 @@ fn (t: mut CheckTarget)->resolve_and_check(input: String, io: std::Io) u8!std::I
             || relative == "cmd"
             || relative.starts_with("cmd/")
         ) {
-            return refuse("focused package target", input, io)
+            return refuse("focused package target", input, mut inv, io)
         }
         if folder {
             let cwd: ?String = try fs::realpath(".", io)
@@ -142,7 +179,7 @@ fn (t: mut CheckTarget)->resolve_and_check(input: String, io: std::Io) u8!std::I
         )
         return 1
     }
-    return try t.check(input, absolute, io)
+    return try t.check(input, absolute, mut inv, io)
 }
 
 fn input_dir(input: String, folder: bool) String in input {
@@ -179,7 +216,12 @@ fn path_in_fixture(p: String) bool {
     )
 }
 
-fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::IoError {
+fn (t: CheckTarget).check(
+    input: String,
+    absolute: String,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) u8!std::IoError {
     var selection = diag::DiagnosticList.capturing_lines()
     let local: package::Local
     let stem: ?String = t.stem
@@ -188,7 +230,7 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
         for f in files {
             let resolved: ?String = try fs::realpath(package::join(t.dir, f.path), io)
             if resolved != null && path_in_fixture(path::dirname(resolved)) {
-                return refuse("testdata target routing", f.path, io)
+                return refuse("testdata target routing", f.path, mut inv, io)
             }
         }
         local = package::Local{ files: own files, .. }
@@ -203,7 +245,7 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
         )
     }
     if t.probe {
-        return format_probe(t.dir, local, selection, io)
+        return format_probe(t.dir, local, selection, mut inv, io)
     }
     let manifest: ?package::Manifest = local.manifest
     if local.files.len() == 0 {
@@ -214,13 +256,13 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
             try stdout::print(shown, io)
             return 1
         }
-        return refuse("empty package reporting", input, io)
+        return refuse("empty package reporting", input, mut inv, io)
     }
     if selection.items.len() != 0 {
-        return refuse("combined package layout and source diagnostics", input, io)
+        return refuse("combined package layout and source diagnostics", input, mut inv, io)
     }
     if manifest != null && manifest.requires.len() != 0 {
-        return refuse("package dependency checking", "kova.toml:1:1", io)
+        return refuse("package dependency checking", "kova.toml:1:1", mut inv, io)
     }
     // Checking reads c.h with the manifest's package context. Only a build
     // compiles the listed sources or links the listed libraries.
@@ -235,17 +277,27 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
         },
         ..
     }
-    let checked_: CheckAttempt = trial.input.run(io)
+    let checked_: CheckAttempt = trial.input.run(mut inv, io)
     match checked_ {
-        CheckAttempt.ReadFailed => return checked_.cause
-        CheckAttempt.Refused => return show_gap(checked_.gap, io)
+        CheckAttempt.ReadFailed => {
+            if inv.enabled {
+                inv->unreached(input, "source read failed")
+            }
+            return checked_.cause
+        }
+        CheckAttempt.Refused => return show_gap(checked_.gap, mut inv, io)
         CheckAttempt.Checked => {
+            if inv.records != "" {
+                // Partial checks do not publish diagnostics or edit sources.
+                return UNPORTED
+            }
             var snapshot: FixSnapshot = own checked_.snapshot
             for d in snapshot.diags {
                 if d.verify_edit == diag::VerifyEdit.NumericCast && d.edit.len() != 0 {
                     return refuse(
                         "numeric cast fix verification",
                         "${d.file}:${d.line}:${d.col}",
+                        mut inv,
                         io,
                     )
                 }
@@ -265,10 +317,10 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
             )
             let gap: ?checker::CheckGap = trial.gap
             if gap != null {
-                return show_gap(gap, io)
+                return show_gap(gap, mut inv, io)
             }
             if replay.error != null {
-                return refuse("isolated fix replay", input, io)
+                return refuse("isolated fix replay", input, mut inv, io)
             }
             if t.release {
                 for d in mut snapshot.diags {
@@ -300,8 +352,8 @@ fn (t: CheckTarget).announce(manifest: ?package::Manifest, absolute: String, io:
     }
 }
 
-fn show_gap(gap: checker::CheckGap, io: std::Io) u8 {
-    return refuse(gap.reason, "${gap.file}:${gap.at.line}:${gap.at.col}", io)
+fn show_gap(gap: checker::CheckGap, inv: mut checker::CheckInventory, io: std::Io) u8 {
+    return refuse(gap.reason, gap.site(), mut inv, io)
 }
 
 struct CheckTrial implements EditRechecker {
@@ -315,7 +367,8 @@ fn (trial: mut CheckTrial)->recheck(
 ) ?FixSnapshot!host::FileFailure {
     trial.input.report_format = true
     trial.input.inputs.replaced = inputs.replaced.clone()
-    let tried: CheckAttempt = trial.input.run(io)
+    var normal = checker::CheckInventory{ .. }
+    let tried: CheckAttempt = trial.input.run(mut normal, io)
     match tried {
         CheckAttempt.Checked => return tried.snapshot
         CheckAttempt.Refused => {
@@ -364,21 +417,33 @@ fn check_refusal(file: String, reason: own String) CheckAttempt {
     }
 }
 
-fn (input: CheckInput).run(io: std::Io) CheckAttempt {
-    let attempt: CheckAttempt!checker::RowError = check_with_library(
-        installed_std(io),
-        input,
-        CheckInput.attempt,
-        io,
-    )
+fn (input: CheckInput).run(inv: mut checker::CheckInventory, io: std::Io) CheckAttempt {
+    let installed: ?checker::Prefix = installed_std(io)
+    let attempt: CheckAttempt!checker::RowError
+    if inv.enabled {
+        // An inventory can keep the gaps recorded before a damaged row, but
+        // cannot resume the body or keep using that prefix.
+        attempt = input.attempt(own installed, mut inv, io)
+    } else {
+        attempt = check_with_library(own installed, input, CheckInput.normal_attempt, io)
+    }
     if attempt.error != null {
         return check_refusal(input.dir, "std library reading")
     }
     return attempt
 }
 
+fn (input: CheckInput).normal_attempt(
+    stdlib: own ?checker::Prefix,
+    io: std::Io,
+) CheckAttempt!checker::RowError {
+    var normal = checker::CheckInventory{ .. }
+    return try input.attempt(own stdlib, mut normal, io)
+}
+
 fn (input: CheckInput).attempt(
     stdlib: own ?checker::Prefix,
+    inv: mut checker::CheckInventory,
     io: std::Io,
 ) CheckAttempt!checker::RowError {
     if stdlib == null {
@@ -418,7 +483,13 @@ fn (input: CheckInput).attempt(
     var formatter = parser::FormatWorkspace.new()
     for u in mut units {
         if u.src.is_program() {
-            return check_refusal(u.src.name, "cmd program admission")
+            if !inv.enabled {
+                return check_refusal(u.src.name, "cmd program admission")
+            }
+            inv->skip("cmd program admission", u.src.name, "program declarations and bodies")
+            // An omitted program must not require a C header for the remaining units.
+            u.file.imports->clear()
+            continue
         }
         if diagnosed(reports.items, u.src.name) {
             continue
@@ -492,6 +563,7 @@ fn (input: CheckInput).attempt(
         input.release,
         own stdlib,
         mut reports,
+        mut inv,
         mut image,
         io,
     )
@@ -504,7 +576,7 @@ fn (input: CheckInput).attempt(
     diag::sort(mut reports.items)
     diag::drop_hidden(mut reports.items)
     let module: ?checked::Module
-    if input.program && reports.items.len() == 0 && rewrites.len() == 0 {
+    if input.program && inv.records == "" && reports.items.len() == 0 && rewrites.len() == 0 {
         module = (own image).finish()
     } else {
         module = null

@@ -4,6 +4,7 @@ import std
 import std::math
 import std::stdout
 import kova_selfhost::ast
+import kova_selfhost::checker
 import kova_selfhost::diag
 import kova_selfhost::image
 import kova_selfhost::lexer
@@ -14,21 +15,22 @@ fn format_probe(
     dir: String,
     local: package::Local,
     selection: diag::DiagnosticList,
+    inv: mut checker::CheckInventory,
     io: std::Io,
 ) u8 {
     let manifest: ?package::Manifest = local.manifest
     if manifest != null && manifest.requires.len() != 0 {
-        return refuse("format probe dependency selection", "kova.toml:1:1", io)
+        return refuse("format probe dependency selection", "kova.toml:1:1", mut inv, io)
     }
     if local.files.len() == 0 {
         return 0
     }
     if selection.items.len() != 0 {
-        return refuse("format probe package layout", dir, io)
+        return refuse("format probe package layout", dir, mut inv, io)
     }
     let read: Read!std::IoError = read_sources(dir, local.files, local, [], false, io)
     if read.error != null {
-        return refuse("format probe source reading", dir, io)
+        return refuse("format probe source reading", dir, mut inv, io)
     }
     var sources: List<diag::Source> = own read.sources
     var lexed = List<lexer::Lexed>.new()
@@ -44,7 +46,7 @@ fn format_probe(
     var reports = diag::DiagnosticList{ .. }
     var formatter = parser::FormatWorkspace.new()
     var names = List<String>.new()
-    var may_need_types: ?String = null
+    var may_need_types = List<String>.new()
     for i in 0..<sources.len() {
         let before: usize = reports.items.len()
         let file: ast::File!parser::Error = parser::parse_in(
@@ -56,7 +58,20 @@ fn format_probe(
             io,
         )
         if file.error != null {
-            return refuse("format probe could not retain a source tree", sources[i].name, io)
+            if !inv.enabled {
+                return refuse(
+                    "format probe could not retain a source tree",
+                    sources[i].name,
+                    mut inv,
+                    io,
+                )
+            }
+            inv->skip(
+                "format probe could not retain a source tree",
+                sources[i].name,
+                "format probe of source file",
+            )
+            continue
         }
         if reports.items.len() != before {
             continue
@@ -66,22 +81,41 @@ fn format_probe(
         let formatted: parser::Outcome = formatter->checked(mut sources[i], file, mut lexed[i], io)
         match formatted {
             parser::Outcome.Unchanged => {
-                if may_need_types == null && needs_type_check(sources[i], file.arena) {
-                    may_need_types = sources[i].name.clone()
+                if (
+                    (may_need_types.len() == 0 || inv.enabled)
+                    && needs_type_check(sources[i], file.arena)
+                ) {
+                    may_need_types->push(sources[i].name.clone())
                 }
             }
             parser::Outcome.Changed => {
                 names->push(sources[i].name.clone())
-                if may_need_types == null && needs_type_check(formatted.src, formatted.file.arena) {
-                    may_need_types = sources[i].name.clone()
+                if (
+                    (may_need_types.len() == 0 || inv.enabled)
+                    && needs_type_check(formatted.src, formatted.file.arena)
+                ) {
+                    may_need_types->push(sources[i].name.clone())
                 }
             }
-            parser::Outcome.Bug => return refuse("formatter guard", sources[i].name, io)
+            parser::Outcome.Bug => {
+                if !inv.enabled {
+                    return refuse("formatter guard", sources[i].name, mut inv, io)
+                }
+                inv->skip("formatter guard", sources[i].name, "format probe of source file")
+            }
         }
     }
     // Syntax errors prevent type insertion, but don't stop formatting other files.
-    if may_need_types != null && reports.items.len() == 0 {
-        return refuse("format probe inferred local types", may_need_types, io)
+    if reports.items.len() == 0 {
+        for name in may_need_types {
+            if !inv.enabled {
+                return refuse("format probe inferred local types", name, mut inv, io)
+            }
+            inv->skip("format probe inferred local types", name, "format probe type annotations")
+        }
+    }
+    if inv.records != "" {
+        return UNPORTED
     }
     return probe_output(probe_names(names), 0, io)
 }

@@ -65,6 +65,14 @@ For a thin checker that takes its bootstrap std as external inputs, set `KOVA_SE
 
 `fast` checks `cases-ratchet.tsv` when it is nonempty (`--only command-ratchet` runs it alone). Add a row by copying the case, command, fixture and occurrence columns of an equal no-sidecar action. The runner selects just those cases but preserves their preceding actions and edits. Set `KOVA_COMMAND_CANDIDATE` to the candidate executable; set `KOVA_COMMAND_CANDIDATE_COMMANDS` if it implements fewer than four commands. With an empty ratchet no executable or sweep is needed.
 
+## Inventory thin-check refusals
+
+With the same bootstrap std inputs, run `python3 -B tools/selfhost/check_inventory.py path/to/candidate/kova --output check-inventory.md`. On a shared host, prefix the command with `tools/heavy.sh cases --`. The inventory uses the runner's check actions only, without installed std sidecars. `--runner`, `--filter`, `--jobs` and `--scratch` work as in the scoreboard.
+
+This pass counts distinct reasons per case, not the number of actions stopped at the first refusal. It continues at declaration and body boundaries where possible. Unreached records count discarded body tails and other work the partial check could not do. The sole-blocker column excludes cases with unreached work; even without a refusal, the inventory does not establish parity. The scoreboard remains the parity check.
+
+To inspect individual records, set `KOVA_SELFHOST_INVENTORY` to a file when running a single thin `check`. It appends tab-separated `kova-inventory` rows: `gap`, `unreached`, or `end`, then the location and reason (or exit status), both encoded in base64. Leave the variable unset for ordinary checks.
+
 ## Compare program launches
 
 `launch_receipt.py` compares how the Kova port and a Zig-built install start programs: the launch state a `run` takes before its runtime starts, the relay that restores it and executes a written program, the signal scope, qemu-user's relay, the macOS parent guard and the hosted helper's checks. Its probe (`launch_probe/`) writes what it found as it started: arguments, open descriptors with their kinds and close-on-exec flags, ignored, handled and blocked signals, core and open-file limits, the parent-death signal and its process group. Each row compares status, output, error output and the temporary directory or the helper's report byte for byte, and the last line counts expected, matched, unmatched and skipped rows.
