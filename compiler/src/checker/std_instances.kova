@@ -1,0 +1,257 @@
+//! Instances of installed std generic functions, as the existing compiler's
+//! `instantiate` makes them: a call of a std template with type arguments
+//! names an instance slot in the same discovery order as a local template's,
+//! and the instance's body is the template's checked body, loaded from the
+//! prefix image and specialized by the one instance copier. Before the walk,
+//! the templates the image's bodies call, and those their bodies call in
+//! turn, are loaded as signature rows after the declarations; the walk then
+//! admits and specializes them exactly as it does a local template.
+
+import kova_selfhost::checked
+
+// Reads an installed std function's checked template into the image's
+// module: its stub row, with the template's body. The checker can't decode
+// the prefix's checked wire form itself (the reader is the seam's), so the
+// command supplies it. Null when the function has no template body.
+pub interface StdTemplates {
+    fn (t: mut Self)->load(m: mut checked::Module, library: Prefix, slot: u32) ?checked::Function
+}
+
+// A loaded std template: its function row and the declaration its
+// signature is attached to.
+pub struct StdTemplate {
+    pub slot: u32,
+    pub function: checked::Function,
+    owner: ?u32,
+}
+
+// The signature of std template `slot`, as instantiation reads it, in the
+// field order `installed_signature` reads. Null for one outside the copier's
+// reach: an entry point, an operator (never linked, written by the
+// compiler's own rules) or a misdeclared one.
+fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
+    let row: []u8 = try p.signature_bytes(slot)
+    var c = In{ form: RefForm.Image, .. }
+    let name: String = try c->text(row)
+    let public: bool = try c->flag(row)
+    try c->flag(row)  // exported
+    let short: String = try c->text(row)
+    if try c->flag(row) || try c->flag(row) {
+        return null
+    }
+    try c->maybe_word(row)  // owner
+    try c->maybe_text(row)
+    let on_value: bool = try c->flag(row)
+    if try c->flag(row) || try c->flag(row) {
+        return null
+    }
+    try c->source(row)
+    try c->word(row)  // name start
+    try c->word(row)  // line
+    try c->flag(row)  // in a test file
+    var params = List<ParamType>.new()
+    for _ in 0..<try c->count(row) {
+        let param: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        let writable: bool = try c->flag(row)
+        let owned: bool = try c->flag(row)
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        params->push(
+            ParamType{ name: own param, type: ty, writable: writable, owned: owned, start: start },
+        )
+    }
+    let ret: ?checked::Type
+    if try c->flag(row) {
+        ret = try c->type(row)
+    } else {
+        ret = null
+    }
+    try c->maybe_word(row)  // result start
+    let iterates: bool = try c->flag(row)
+    let view: ?u32 = try c->maybe_word(row)
+    try c->flag(row)  // view error
+    let place: u8 = try c->byte(row)
+    try c->flag(row)  // must use
+    if try c->flag(row) {
+        try c->byte(row)  // C call mark
+    }
+    try c->flag(row)  // reader
+    var generic_params = List<checked::Type>.new()
+    for _ in 0..<try c->count(row) {
+        generic_params->push(try c->type(row))
+    }
+    if generic_params.len() == 0 {
+        return null
+    }
+    // The owner is kept out of the walk's signature: it names a local
+    // declaration there (constraint targets), not an installed one.
+    return PublishedSignature{
+        name: own name,
+        short: own short,
+        public: public,
+        on_value: on_value,
+        params: own params,
+        ret: ret,
+        view: view,
+        iterator_: iterates,
+        place: place,
+        type_params: own generic_params,
+        in_file: false,
+        ..
+    }
+}
+
+// A built-in type argument an instance is keyed and copied by: an integer,
+// `bool` or a float. The copier admits a float value only where its forms
+// carry it unchanged (a borrowed formal's items, a field read).
+fn instance_scalar(t: checked::Type) bool {
+    return scalar(t) || t.is_float()
+}
+
+// The std template slots a demand run calls with type arguments.
+fn (w: WitnessReplay).std_template_calls(run: checked::Range, out: mut List<u32>) {
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => {
+                if d.call.slot < w.prefix && d.call.type_args.len != 0 {
+                    out->push(d.call.slot)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Load every std template the image's bodies call, and those the loaded
+// templates call, as rows after the declarations. A template that can't be
+// loaded stays a template slot: its call keeps naming it, and the plan
+// refuses it, as before.
+fn (image: mut PackageImage)->load_std_templates(
+    reach: mut WitnessReplay,
+    library: Prefix,
+    templates: mut StdTemplates,
+) {
+    var calls = List<u32>.new()
+    for row in reach.rows {
+        reach.std_template_calls(row.demands, mut calls)
+    }
+    for row in reach.tests {
+        reach.std_template_calls(row.demands, mut calls)
+    }
+    var tried = Set<u32>.new()
+    var at: usize = 0
+    for at < calls.len() {
+        let slot: u32 = calls[at]
+        at += 1
+        if tried.contains(slot) {
+            continue
+        }
+        tried->add(slot)
+        let read: ?PublishedSignature!RowError = library.template_signature(slot)
+        if read.error != null {
+            continue
+        }
+        let sig: ?PublishedSignature = own read
+        if sig == null {
+            continue
+        }
+        let owner: ?u32 = library.template_owner(slot)
+        let loaded: ?checked::Function = templates->load(mut image.module, library, slot)
+        if loaded == null {
+            continue
+        }
+        let f: checked::Function = loaded
+        let body: checked::Body = image.module.bodies.body(f.body)
+        // A body the compiler writes (a runtime sum) has no checked
+        // statements to specialize; its instance waits for its own copy.
+        if f.runtime != null || f.dispatch || f.pack_flags != null || body.facts == null {
+            continue
+        }
+        let signature: usize = image.sigs.len()
+        image.sigs->push(own sig)
+        image.std_templates->push(StdTemplate{ slot: slot, function: f, owner: owner })
+        reach.rows->push(VisitRow{ .. })
+        reach.std_rows->put(slot, signature)
+        reach->add_body(signature, image.module.bodies, f.body, true)
+        reach.std_template_calls(reach.rows[signature].demands, mut calls)
+        image.generic = true
+    }
+}
+
+// The installed rows the walk reads of each loaded template's signature.
+fn (image: PackageImage).demand_template_types(types: mut TypeStore, first: usize) {
+    for sig in image.sigs[first..] {
+        for p in sig.type_params {
+            types->demand_type(p)
+        }
+        for p in sig.params {
+            types->demand_type(p.type)
+        }
+        let ret: ?checked::Type = sig.ret
+        if ret != null {
+            types->demand_type(ret)
+        }
+    }
+}
+
+fn (library: Prefix).template_owner(slot: u32) ?u32 {
+    let row: []u8!RowError = library.signature_bytes(slot)
+    if row.error != null {
+        return null
+    }
+    var c = In{ form: RefForm.Image, .. }
+    let bytes: []u8 = row
+    let read: ?u32!RowError = c->template_owner_word(bytes)
+    if read.error != null {
+        return null
+    }
+    return read
+}
+
+fn (c: mut In)->template_owner_word(row: []u8) ?u32!RowError {
+    try c->bytes(row)  // name
+    try c->flag(row)  // public
+    try c->flag(row)  // exported
+    try c->bytes(row)  // short name
+    try c->flag(row)  // entry point
+    if try c->flag(row) {
+        try c->byte(row)  // operator
+    }
+    return try c->maybe_word(row)
+}
+
+// The function row of a std instance: its template's, under the instance's
+// identity, owned by the owner type its arguments make, as the existing
+// compiler names it for emission (and traces).
+fn (image: PackageImage).std_template(signature: usize) ?StdTemplate {
+    if signature < image.functions.len() {
+        return null
+    }
+    return image.std_templates[signature - image.functions.len()]
+}
+
+// The owner type names of the published std instances, made while the
+// type store is alive.
+fn (image: mut PackageImage)->name_std_owners(types: mut TypeStore, walk: WitnessReplay) {
+    for i, instance in walk.instance_rows() {
+        let template: ?StdTemplate = image.std_template(instance.signature)
+        if template == null || instance.body == null {
+            continue
+        }
+        let owner: ?u32 = template.owner
+        if owner == null {
+            continue
+        }
+        let open: checked::Type = types->demand_type(checked::Type.of_named(owner))
+        let made: checked::Type = types->subst(
+            open,
+            image.sigs[instance.signature].type_params,
+            walk.arguments(instance.type_args),
+        )
+        let k: ?u32 = made.named_index()
+        if k != null {
+            image.std_owners->put(i, types.row(k).name.clone())
+        }
+    }
+}

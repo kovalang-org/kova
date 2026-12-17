@@ -27,6 +27,9 @@ pub struct PackageImage {
     generic: bool = false,
     // The functions and instances the image reaches, once its types are.
     walk: ?WitnessReplay = null,
+    // The std templates the walk specializes, after `functions` (std_instances).
+    std_templates: List<StdTemplate> = List<StdTemplate>.new(),
+    std_owners: Map<usize, String> = Map<usize, String>.new(),
 }
 
 pub fn PackageImage.new(keep: bool, tests: bool) PackageImage {
@@ -123,6 +126,7 @@ fn (image: mut PackageImage)->publish_types(
     types: mut TypeStore,
     units: []Unit,
     packages: package::Packages,
+    templates: mut StdTemplates,
 ) ?CheckGap {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
@@ -131,18 +135,19 @@ fn (image: mut PackageImage)->publish_types(
         return image.gap.clone()
     }
     // Instances may make types, so they are made before the layouts.
-    let walk: WitnessReplay = image->instantiate(mut types)
+    let walk: WitnessReplay = image->instantiate(mut types, mut templates)
     for instance in walk.instance_rows() {
         let gap: ?InstanceGap = instance.gap
         if instance.reached && gap != null {
             return CheckGap.of(units[0].src, 0, "executable generic instance: ${gap.text()}")
         }
         for arg in walk.arguments(instance.type_args) {
-            if builtin_name(arg) == null || !scalar(arg) {
+            if builtin_name(arg) == null || !instance_scalar(arg) {
                 return CheckGap.of(units[0].src, 0, "executable generic instance of a named type")
             }
         }
     }
+    image->name_std_owners(mut types, walk)
     image.walk = own walk
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
@@ -204,7 +209,10 @@ fn local_image_type(
 // What the tests, or `main`, reach. With a generic function, the instances
 // they call are made too, as the existing compiler's `instantiate` makes
 // them, and each call names its instance.
-fn (image: mut PackageImage)->instantiate(types: mut TypeStore) WitnessReplay {
+fn (image: mut PackageImage)->instantiate(
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
     reach.hashing = image.hashing
     for i, f in image.functions {
@@ -219,6 +227,12 @@ fn (image: mut PackageImage)->instantiate(types: mut TypeStore) WitnessReplay {
     } else if main != null {
         roots->push(usize(main - image.prefix))
     }
+    let first_template: usize = image.sigs.len()
+    let library: ?Prefix = types.installed()
+    if library != null {
+        image->load_std_templates(mut reach, library, mut templates)
+    }
+    image.demand_template_types(mut types, first_template)
     if image.generic {
         reach->resolve(mut image.module.bodies, mut types, image.sigs, roots)
     } else {
@@ -254,8 +268,19 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
     }
     // Each instance follows the declarations, in the order it was found,
     // named `I` and its template's identity, then its type arguments.
-    for instance in walk.instance_rows() {
-        var row: checked::Function = image.functions[instance.signature]
+    for i, instance in walk.instance_rows() {
+        let declared: usize = image.functions.len()
+        let source: checked::Function
+        if instance.signature >= declared {
+            source = image.std_templates[instance.signature - declared].function
+        } else {
+            source = image.functions[instance.signature]
+        }
+        var row: checked::Function = source
+        let owner: ?String = image.std_owners.get(i)
+        if owner != null {
+            row.owner = m->intern(owner)
+        }
         let parent: ?checked::Text = row.identity
         if parent != null {
             let template: String = String.over(m.text(parent)).clone()
