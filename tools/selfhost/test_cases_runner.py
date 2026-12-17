@@ -7,7 +7,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cases_runner import Action, actions, check_health, classify, compare_cases, main, ratchet_failures, sweep, write_reports
+from cases_runner import (Action, actions, case_rows, check_health, classify, compare_cases, main, ratchet_failures, sweep,
+                          write_reports)
 import reference_cache
 from routing import command_ratchet
 
@@ -101,6 +102,39 @@ class CasesRunner(unittest.TestCase):
             self.assertIn('0/1 cases', output.read_text())
             with output.with_suffix('.tsv').open(newline='') as f:
                 self.assertEqual(next(iter(csv.DictReader(f, delimiter='\t')))['detail'], 'needs a tool')
+
+    def test_refused_edit_makes_later_actions_in_that_copy_incomparable(self):
+        old, new = {'workspace/main.kova': b'keep(s)'}, {'workspace/main.kova': b'keep(own s)'}
+        refused = {'exit': b'3', 'stdout': b'', 'stderr': b'unported: check option at .\n'}
+
+        def act(command, fields, files, skip=''):
+            return Action(['<kova>', *command.split()], {} if skip else fields | files, skip)
+
+        def rows(candidate):
+            reference = {('test', 'default', 1): act('test', {'exit': b'0'}, old),
+                         ('check', '--apply', 1): act('check --apply', {'exit': b'0'}, new),
+                         ('check', 'check', 1): act('check', {'exit': b'0'}, new),
+                         ('check', 'fresh', 1): act('check', {'exit': b'1'}, old),
+                         ('check', 'fresh', 2): act('check', {'exit': b'1'}, old)}
+            for fields in [*reference.values(), *candidate.values()]:
+                fields.fields.update({'stdout': b'', 'stderr': b''} | fields.fields if fields.fields else {})
+            return [row[5:] for row in case_rows(('absent', 'c'), reference, candidate, None)]
+
+        candidate = {('test', 'default', 1): act('test', {}, {}, 'candidate lacks command'),
+                     ('check', '--apply', 1): act('check --apply', refused, old),
+                     ('check', 'check', 1): act('check', {'exit': b'1'}, old),
+                     ('check', 'fresh', 1): act('check', {'exit': b'1'}, old),
+                     ('check', 'fresh', 2): act('check', {'exit': b'0'}, old)}
+        # Once both copies agree again, a difference is the candidate's.
+        self.assertEqual([row[0] for row in rows(candidate)], ['unported', 'unported', 'unported', 'equal', 'differs'])
+        self.assertIn('refused `--apply`', rows(candidate)[2][2])
+        # A skipped action keeps the files the candidate had: the copies disagree after it.
+        candidate[('test', 'default', 1)] = act('test', {'exit': b'0'}, old)
+        candidate[('check', '--apply', 1)] = act('check --apply', {}, {}, 'candidate lacks command')
+        self.assertEqual([row[0] for row in rows(candidate)], ['equal', 'unported', 'unported', 'equal', 'differs'])
+        # A candidate that ran and wrote other files differs itself; so may what follows.
+        candidate[('check', '--apply', 1)] = act('check --apply', {'exit': b'0'}, old)
+        self.assertEqual([row[0] for row in rows(candidate)], ['equal', 'differs', 'differs', 'equal', 'differs'])
 
     def test_no_crash_requires_completed_checks_and_well_formed_refusals(self):
         fields = {'exit': b'1', 'stdout': b'a:1:1: error[unknown-name]: no such name\n', 'stderr': b''}

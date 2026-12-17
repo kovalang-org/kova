@@ -155,8 +155,31 @@ def compare_cases(paths, artifacts, lane):
             # Do not pass ratchet rows from a trace whose preceding actions were reordered.
             yield (*prefix, 'case', '', 0, 'differs', 'action order', 'compiler actions reordered')
             continue
-        for key in dict.fromkeys((*a, *b)):
-            yield (*prefix, *key, *classify(a.get(key), b.get(key), (window, rw)))
+        yield from case_rows(prefix, a, b, (window, rw))
+
+
+def workspace(action):
+    return {k: v for k, v in action.fields.items() if k.startswith('workspace/')} if action and action.fields else None
+
+
+def case_rows(prefix, a, b, windows):
+    # A refused candidate action leaves the copy as it was, while the reference's may
+    # edit it (`check --apply`). Until both sides' copies agree again, a later action
+    # starts from other files: its difference says nothing about the candidate.
+    drift, candidate_files = '', None
+    for key in dict.fromkeys((*a, *b)):
+        reference, candidate = a.get(key), b.get(key)
+        verdict = classify(reference, candidate, windows)
+        # A skipped candidate action ran nothing and kept the files it had.
+        candidate_files = workspace(candidate) if candidate and not candidate.skip else candidate_files
+        reference_files = workspace(reference)
+        apart = None if candidate_files is None or reference_files is None else bool(
+            first_difference(reference_files, candidate_files)[0])
+        if drift and verdict[0] == 'differs' and apart is not False:
+            verdict = 'unported', '', f'files edited by the refused `{drift}`'
+        if apart is not None:
+            drift = (drift or key[1]) if apart and (drift or verdict[0] == 'unported') else ''
+        yield (*prefix, *key, *verdict)
 
 
 def table(rows, key, title):
