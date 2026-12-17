@@ -122,21 +122,9 @@ fn (w: mut BodyLowering)->array_literal(
         _ => return Form.Array.unsupported()
     }
     if node.constant_array {
-        let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, ty, expr)
-        if data.error != null || data == null {
-            return Form.Array.unsupported()
-        }
-        let static_data: StaticId = w.payloads->copy_static(
-            data,
-            w.types.plan.constants.bytes[0..<w.types.plan.constants.bytes.len()],
-            w.types.plan.constants.texts[usize(data.texts.start)..<usize(
-                data.texts.start + data.texts.count
-            )],
-        )
-        reset_column(mut w.types.plan.constants.bytes, 1)
-        reset_column(mut w.types.plan.constants.texts, 16)
+        let static_data: StaticId = try w->array_constant(m, ty, expr, items)
         let home: ValueId = w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: static_data })
-        try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+        try w->finish_expression(m, body, mut cursor, at, plan)
         return array_repr(home, addressed, false)
     }
     let element: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
@@ -180,6 +168,43 @@ fn array_repr(address: ValueId, place: bool, reusable: bool) Repr {
     return Repr.Object{ address: address, reusable: reusable, snapshot: false }
 }
 
+fn (w: mut BodyLowering)->array_constant(
+    m: checked::Module,
+    ty: checked::ValueType,
+    expr: checked::ExprId,
+    items: checked::ExprRun,
+) StaticId!LowerFault {
+    if w.image_planned {
+        // The image's folded data is already laid out and still belongs to Plan.
+        let data: ?StaticRow = w.types.plan.array_data(ty, items)
+        if data == null {
+            return LowerFault.BadPlan
+        }
+        return w.payloads->copy_array_data(w.types.plan, data)
+    }
+    let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, ty, expr)
+    let id: ?StaticId
+    if data.error != null || data == null {
+        id = null
+    } else {
+        id = w.payloads->copy_array_data(w.types.plan, data)
+    }
+    reset_column(mut w.types.plan.constants.bytes, 1)
+    reset_column(mut w.types.plan.constants.texts, 16)
+    if id == null {
+        return Form.Array.unsupported()
+    }
+    return id
+}
+
+fn (out: mut Payloads)->copy_array_data(p: Plan, row: StaticRow) StaticId {
+    return out->copy_static(
+        row,
+        p.constants.bytes[0..<p.constants.bytes.len()],
+        p.constants.texts[usize(row.texts.start)..<row.texts.end()],
+    )
+}
+
 fn (w: mut BodyLowering)->array_next(
     m: checked::Module,
     body: Lowered,
@@ -197,7 +222,7 @@ fn (w: mut BodyLowering)->array_next(
         try w->install(m, state.run.item, state.element, address, value)
     }
     if state.next == state.items.count {
-        try w->finish_expression(m.bodies, body, mut cursor, state.at, plan)
+        try w->finish_expression(m, body, mut cursor, state.at, plan)
         return array_repr(state.home, state.place, state.reusable)
     }
     let item: checked::ExprId = m.bodies.item_run(state.items)[usize(state.next)]
@@ -261,7 +286,7 @@ fn (w: mut BodyLowering)->array_fill(
         w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([next]) })
         w.graph->begin(done)
     }
-    try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+    try w->finish_expression(m, body, mut cursor, at, plan)
     return array_repr(home, false, true)
 }
 
@@ -336,7 +361,7 @@ fn (w: mut BodyLowering)->array_item(
             } else {
                 v = try w->read_item(m, plan, ty, frame.run.item, pointer, true)
             }
-            try w->finish_expression(m.bodies, body, mut cursor, frame.occurrence, plan)
+            try w->finish_expression(m, body, mut cursor, frame.occurrence, plan)
             return v
         }
         _ => return LowerFault.BadFacts
@@ -515,7 +540,7 @@ fn (w: mut BodyLowering)->each_end(
     }
     w.graph->begin(loop.done)
     w.loop = outer
-    try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
+    try w->actions(m, body, site, checked::PointRole.LoopExhausted, plan, null)
 }
 
 fn (w: mut BodyLowering)->run_count(run: RunLayout, base: ValueId) ValueId {

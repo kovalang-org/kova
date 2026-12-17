@@ -1,0 +1,85 @@
+//! Use a planned whole-value cleanup in an ordinary body. Small fixed
+//! recipes use the same emitter as the cleanup steps; other values enter
+//! the runner with their step's address.
+
+import kova_selfhost::checked
+
+fn (w: mut BodyLowering)->drop_binding(
+    m: checked::Module,
+    plain_tables: bool,
+    guard: checked::Guard,
+    cell: Cell,
+    ty: checked::ValueType,
+    at: ?checked::Loc,
+) !LowerFault {
+    let p: Plan = w.types.plan
+    let runner: ?u32 = p.cleanup_runner()
+    let key: ?u32 = p.cleanup.job_of(ty)
+    if key == null {
+        let needed: bool!PlanFault = p.needs_drop(m, ty)
+        if needed.error != null || needed {
+            return LowerFault.BadPlan
+        }
+        return
+    }
+    let address: ?ValueId = cell.address
+    if runner == null || address == null {
+        return LowerFault.BadFacts
+    }
+    let end: ?BlockId
+    if guard == checked::Guard.Live {
+        let flag: ?ValueId = cell.flag
+        if flag == null {
+            return LowerFault.BadFacts
+        }
+        end = w.graph->when(w.graph->read(Lane.Bool, flag))
+    } else {
+        end = null
+    }
+    try w->drop_value(m, plain_tables, runner, key, address, at)
+    if end != null {
+        w.graph->close(end)
+    }
+}
+
+fn (w: mut BodyLowering)->drop_value(
+    m: checked::Module,
+    plain_tables: bool,
+    runner: u32,
+    key: u32,
+    address: ValueId,
+    at: ?checked::Loc,
+) !LowerFault {
+    let p: Plan = w.types.plan
+    let j: DropJob = p.cleanup.jobs[usize(key)]
+    var frees: u32 = 0
+    // Keep standalone tables shared but expand them inside small recipes.
+    if j.form != DropForm.Map && p.cleanup.direct(key, 0, mut frees, plain_tables) && frees != 0 {
+        let emitted: !PlanFault = w.graph->emit_direct(mut w.payloads, p, m, key, address)
+        if emitted.error != null {
+            return LowerFault.BadPlan
+        }
+        return
+    }
+    if at == null {
+        // The private runner call needs the source location of this drop.
+        return Form.Cleanup.unsupported()
+    }
+    var done: ?BlockId = null
+    if plain_tables && j.form == DropForm.List {
+        let run: ItemRun!PlanFault = p.item_run(m, j)
+        if run.error != null {
+            return LowerFault.BadPlan
+        }
+        // A list of zero-size owners can hold items without a backing.
+        if run.list.stride != 0 {
+            let items: ValueId = w.graph->load(Lane.Ptr, address, run.list.items)
+            let nil: ValueId = w.graph->null_address()
+            done = w.graph->when(w.graph->compare(Comparison.Ne, items, nil))
+        }
+    }
+    w->call_drop(runner, runner + 2 + j.step, address, m.bodies, at)
+    if done != null {
+        w.graph->close(done)
+    }
+}
