@@ -1,0 +1,431 @@
+// Views of temporaries. A value nothing names, as `make()`, `"${s} x"`,
+// `[s, "b"]` or `x.clone()`, is dropped as its statement ends, so a view
+// of it, a call marked `in` given it, a slice of it or an item of it, is
+// read in place until then and never held past it: an operand, a
+// receiver, a read-only argument or a comparison reads it, and a `let`
+// that would hold it is Zig's `view-temp`, whose fix names the value
+// first (`let_text`) or makes an owner.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The view call `value` gives, used as `used`, where its `in` argument is a
+// temporary owner: the seal borrows that owner to the end of the
+// statement, which holds only where the statement reads the view (`Read`)
+// or a `let`, a `return` decides about it (`view-temp`, a refusal). Any
+// other use of such a view, and any copy that isn't plain data, is not
+// sealed.
+fn (w: mut BodyWorkspace)->temporary_view_use(
+    out: checked::Bodies,
+    input: BodyInput,
+    callee: ?Callee,
+    value: checked::ExprId,
+    used: ViewUse,
+) {
+    // An iterator's borrow lasts until its call returns, after the loop.
+    if callee == null || callee.iterator_ || used != ViewUse.Elsewhere {
+        return
+    }
+    let k: ?u32 = callee.view
+    let t: checked::Type = out.expr(value).type
+    if k == null || input.types.is_plain(t) {
+        return
+    }
+    if t.is_union() && input.types.is_plain(t.union_value()) {
+        return
+    }
+    let kind: checked::ExprKind = out.expr(value).kind
+    let call: checked::Call
+    match kind {
+        checked::ExprKind.Call => call = kind.call
+        _ => return
+    }
+    let args: []checked::ExprId = out.item_run(call.args)
+    if usize(k) < args.len() && w.seal.owns_value(out, input.types, args[usize(k)]) {
+        w->note_fact_gap(
+            "a view of a temporary owner used other than read in its statement, which needs Zig's view-store and view-var checks",
+        )
+    }
+}
+
+// The value nothing names that a view lies in, as written (`node`) and as
+// checked (`value`): `make()` of `make().trim()[1..]`.
+struct TemporaryRoot {
+    node: ast::ExprRef,
+    value: checked::ExprId,
+}
+
+// What `v`, written `written`, is a view of where that is a value nothing
+// names, as Zig's `withinOf` finds `Within.temp`: through fields, items,
+// slices, borrowed conversions and the `in` argument of each view call, a
+// new value a call, a literal, an interpolation or a copy makes. Null for
+// anything else, which lies in a place, a literal or nowhere known.
+fn (w: BodyWorkspace).temporary_root(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+) ?TemporaryRoot {
+    var at: checked::ExprId = v
+    var node: ast::ExprRef = written.strip_parens(arena)
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        let shape: ast::ExprKind = arena.expr(node).kind
+        match kind {
+            checked::ExprKind.Field => {
+                if kind.arm != null {
+                    return null
+                }
+                match shape {
+                    ast::ExprKind.Field => node = shape.object.strip_parens(arena)
+                    _ => return null
+                }
+                at = kind.object
+            }
+            checked::ExprKind.ListIndex => {
+                match shape {
+                    ast::ExprKind.Index => node = shape.object.strip_parens(arena)
+                    _ => return null
+                }
+                at = kind.object
+            }
+            checked::ExprKind.StrSlice, checked::ExprKind.ListSlice => {
+                match shape {
+                    ast::ExprKind.Slice => node = shape.object.strip_parens(arena)
+                    _ => return null
+                }
+                match kind {
+                    checked::ExprKind.StrSlice => at = kind.slice.object
+                    checked::ExprKind.ListSlice => at = kind.slice.object
+                    _ => return null
+                }
+            }
+            checked::ExprKind.AsSlice => at = kind.operand
+            checked::ExprKind.ArraySlice => at = kind.operand
+            checked::ExprKind.StrBytes => at = kind.operand
+            checked::ExprKind.BytesStr => at = kind.operand
+            checked::ExprKind.BorrowedSlice => at = kind.operand
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Wrap => at = kind.operand
+            checked::ExprKind.Dyn => at = kind.operand
+            checked::ExprKind.Upcast => at = kind.operand
+            checked::ExprKind.Call => {
+                let k: ?u32 = w.view_calls.get(at.index)
+                if k == null {
+                    // A view or a place a call gives that no use recorded
+                    // lies where its origin does, which isn't tracked here.
+                    if w.seal.call_result_mode(kind.call) != checked::Mode.Value {
+                        return null
+                    }
+                    return TemporaryRoot{ node: node, value: at }
+                }
+                let arg: ?ast::ExprRef = argument_written(arena, node, k)
+                if arg == null {
+                    return null
+                }
+                node = arg.strip_parens(arena)
+                at = out.item_run(kind.call.args)[usize(k)]
+            }
+            // A place, a literal or a constant: no value nothing names.
+            checked::ExprKind.Local,
+            checked::ExprKind.String,
+            checked::ExprKind.Null,
+            checked::ExprKind.Int,
+            checked::ExprKind.Float,
+            checked::ExprKind.Bool => return null
+            checked::ExprKind.Interp => {
+                // Text formatted into a buffer lies in that buffer.
+                if kind.out != null {
+                    return null
+                }
+                return TemporaryRoot{ node: node, value: at }
+            }
+            _ => {
+                if out.expr(at).constant_array {
+                    return null
+                }
+                return TemporaryRoot{ node: node, value: at }
+            }
+        }
+    }
+}
+
+// Zig's `view-temp` for the `let` in `pending`, given `v`, written
+// `written`, a view of `root`, which is dropped as the statement ends. The
+// fix names the value first (`let_text`), or makes an owner.
+fn (w: mut BodyWorkspace)->report_view_temp(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+    root: TemporaryRoot,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let inner: ast::ExprRef = written.strip_parens(arena)
+    let e: ast::Expr = arena.expr(inner)
+    let x: String = source_of(src, arena, inner)
+    let t: String = source_of(src, arena, root.node)
+    let name: String = pending.decl.name.text(src)
+    let y: String = w.fresh_name(src, input, "y")
+    let held: checked::Type = out.expr(root.value).type
+    if input.types.test_world_type(held) {
+        diags->add(
+            src,
+            e.start,
+            "view-temp",
+            "`${x}` borrows the unnamed world `${t}`, which is dropped at the end of this statement",
+            "name the world first, `let ${y} = ${t}`, then bind the view: `let ${name}: std::Io = ${y}.io()`",
+        )
+        return
+    }
+    let result: checked::Type = out.expr(v).type
+    let item: ?checked::Type = input.types.slice_item(result)
+    let clone: String
+    match arena.expr(inner).kind {
+        ast::ExprKind.Binary => clone = "(${x}).clone()"
+        _ => clone = "${x}.clone()"
+    }
+    let owner: String
+    if item != null {
+        owner = "make an owner: `let ${name}: List<${input.type_text(item)}> = ${clone}`"
+    } else {
+        // Zig's copy of the view as a slice: `.clone()` whatever its type.
+        owner = "make an owner: `${clone}`"
+    }
+    let shown: ?bool = input.shows_type(src, arena, root.node, held)
+    if shown == null {
+        w.refused = "a view-temp fix naming a value whose type the checker can't spell yet"
+        return BodyError.OutsideSlice
+    }
+    let binding: String
+    if shown {
+        binding = y.clone()
+    } else if is_array_lit(arena, root.node) {
+        var of: ?checked::Type = input.types.array_item(held)
+        if of == null {
+            of = input.types.slice_item(held)
+        }
+        if of == null {
+            w.refused = "a view-temp fix naming a value whose type the checker can't spell yet"
+            return BodyError.OutsideSlice
+        }
+        binding = "${y}: [_]${input.type_text(of)}"
+    } else {
+        binding = "${y}: ${input.type_text(held)}"
+    }
+    let named: String = try w->let_text(src, arena, input, pending.decl.start, root.node, held)
+    diags->add(
+        src,
+        e.start,
+        "view-temp",
+        "`${x}` is a view of `${t}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it",
+        "name the value first, as in `let ${binding} = ${named}`, and take the view of `${y}`; or ${owner}",
+    )
+    return
+}
+
+// Zig's `letText`: `e`, a value nothing names of type `t`, as a fix binds
+// it on the line before the statement at `from`: each item of an array
+// literal and each field of a record literal in it, through the literals
+// nested in it, that is a place whose value moves is taken, `own s`, or
+// copied, `s.clone()`, where the body reads it again, in a loop, or it is
+// a parameter, a binding or a field. A call in it borrows its arguments
+// and stays as written.
+fn (w: mut BodyWorkspace)->let_text(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    from: u32,
+    e: ast::ExprRef,
+    t: checked::Type,
+) String!BodyError {
+    var out = ""
+    var at: u32 = arena.expr(e).start
+    try w->own_items(src, arena, input, from, e, t, mut out, mut at)
+    out->append(src.text[usize(at)..<usize(arena.expr(e).end)])
+    return out
+}
+
+fn (w: mut BodyWorkspace)->own_items(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    from: u32,
+    e: ast::ExprRef,
+    t: checked::Type,
+    out: mut String,
+    at: mut u32,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.ArrayLit => {
+            var item: ?checked::Type = input.types.array_item(t)
+            if item == null {
+                item = input.types.slice_item(t)
+            }
+            if item == null {
+                return
+            }
+            for x in arena.operands.get(kind.items) {
+                try w->own_item(src, arena, input, from, x, item, "", mut out, mut at)
+            }
+        }
+        ast::ExprKind.StructLit => {
+            let i: ?u32 = t.named_index()
+            if i == null || t.depth() != 0 {
+                return
+            }
+            for f in arena.field_inits.get(kind.value.fields) {
+                var field_type: ?checked::Type = null
+                for d in input.types.row(i).fields {
+                    if d.name == f.name.text(src) {
+                        field_type = d.type
+                    }
+                }
+                if field_type == null {
+                    continue
+                }
+                let label: String
+                if arena.expr(f.value).start == f.name.start {
+                    label = "${f.name.text(src)}: "
+                } else {
+                    label = ""
+                }
+                try w->own_item(
+                    src,
+                    arena,
+                    input,
+                    from,
+                    f.value,
+                    field_type,
+                    label,
+                    mut out,
+                    mut at,
+                )
+            }
+        }
+        _ => {}
+    }
+}
+
+fn (w: mut BodyWorkspace)->own_item(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    from: u32,
+    x: ast::ExprRef,
+    t: checked::Type,
+    label: String,
+    out: mut String,
+    at: mut u32,
+) !BodyError {
+    let inner: ast::ExprRef = x.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    let written: String = source_of(src, arena, inner)
+    let text: String
+    match kind {
+        ast::ExprKind.ArrayLit, ast::ExprKind.StructLit => {
+            return try w->own_items(src, arena, input, from, inner, t, mut out, mut at)
+        }
+        ast::ExprKind.Name => {
+            let d: ?usize = w.find_local(src, written)
+            if d == null || !input.types.moves(t) {
+                return
+            }
+            let l: LocalDecl = w.decls[d]
+            let span: ast::Expr = arena.expr(inner)
+            if (
+                l.param == null
+                && l.item == null
+                && l.counter == null
+                && !l.pull
+                && l.lies.count == 0
+                && l.writable_in == null
+                && !w.in_loop()
+                && !read_again(src, input, written, from, span.start, span.end)
+            ) {
+                text = "own ${written}"
+            } else if try w->item_no_copy(input.types, t) {
+                return
+            } else {
+                text = "${written}.clone()"
+            }
+        }
+        ast::ExprKind.Field => {
+            if kind.colons || !input.types.moves(t) || try w->item_no_copy(input.types, t) {
+                return
+            }
+            let root: ?String = w.written_root(src, arena, inner)
+            if root == null || root == "" || w.find_local(src, root) == null {
+                return
+            }
+            text = "${written}.clone()"
+        }
+        _ => return
+    }
+    let start: u32 = arena.expr(x).start
+    out->append(src.text[usize(at)..<usize(start)])
+    out->append(label)
+    out->append(text)
+    at.* = arena.expr(x).end
+}
+
+// Whether a loop's item or counter is in scope: the statement is in a
+// loop's body.
+fn (w: BodyWorkspace).in_loop() bool {
+    for d in w.decls {
+        if !d.hidden && (d.item != null || d.counter != null) {
+            return true
+        }
+    }
+    return false
+}
+
+// Zig's `readAgain`, by the text: whether `name` is written in the body
+// from the statement at `from` on, other than at `start..<end`.
+fn read_again(
+    src: diag::Source,
+    input: BodyInput,
+    name: String,
+    from: u32,
+    start: u32,
+    end: u32,
+) bool {
+    return (
+        written_in(src.text[usize(from)..<usize(start)], name)
+        || written_in(src.text[usize(end)..<usize(input.span.end)], name)
+    )
+}
+
+// Bind the `let` in `pending` to `v`, written `written`, where it is a
+// view of a value nothing names: reported (`report_view_temp`), the `let`
+// holds no place. False for any other value.
+fn (w: mut BodyWorkspace)->bound_view_temp(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+    base: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let root: ?TemporaryRoot = w.temporary_root(out, arena, written, v)
+    if root == null {
+        return false
+    }
+    try w->report_view_temp(out, src, arena, input, pending, written, v, root, mut diags)
+    let l: ast::Local = pending.decl
+    let t: checked::Type = out.expr(v).type
+    try w->declare(mut out, src, input, l.name, t, false, null, mut diags)
+    let d: usize = w.decls.len() - 1
+    w.decls[d].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[d].value = written
+    w->append(base, checked::Stmt.Local{ local: w.decls[d].local.index - w.locals_base, value: v })
+    return true
+}

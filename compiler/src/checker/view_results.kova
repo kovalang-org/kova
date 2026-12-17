@@ -315,6 +315,7 @@ fn (w: mut BodyWorkspace)->note_view_result(
     value: checked::ExprId,
 ) {
     let used: ViewUse = w.view_use(src, arena, input, node, callee, out.expr(value).type, false)
+    w->temporary_view_use(out, input, callee, value, used)
     if callee != null && used != ViewUse.Elsewhere {
         let k: ?u32 = callee.view
         if k != null {
@@ -353,7 +354,7 @@ fn (w: mut BodyWorkspace)->returned_view_within(
 // or a value a borrowed conversion makes of one, lies in that view's
 // backing. Through a writable name, it lies in the name's storage, which
 // a change through the name ends; a lock's data is the place its body
-// binds. Null for a value nothing names (see `temporary_argument`).
+// binds. Null for a value nothing names (see `temporary_root`).
 fn (w: mut BodyWorkspace)->argument_within(out: checked::Bodies, arg: checked::ExprId) ?Lies {
     var at: checked::ExprId = arg
     for {
@@ -445,27 +446,28 @@ fn (w: mut BodyWorkspace)->bind_view_result(
         let arg: checked::ExprId = out.item_run(call.args)[usize(k)]
         let within: ?Lies = w->argument_within(out, arg)
         if within == null {
-            if !w.temporary_argument(out, arg) {
-                w.refused = "a view result whose `in` argument has an untracked origin"
-                return BodyError.OutsideSlice
-            }
+            // A view of a value nothing names: Zig's `view-temp`.
+            let written: ?ast::ExprRef = l.value
             if (
-                !w.view_of_temporary(
+                written != null
+                && try w->bound_view_temp(
+                    mut out,
                     src,
                     arena,
                     input,
                     pending,
-                    value.type,
-                    k,
-                    out.expr(arg).type,
+                    written,
+                    v,
+                    base,
                     mut diags,
                 )
             ) {
-                w.refused = "a view of a temporary whose argument is not written in the call"
-                return BodyError.OutsideSlice
+                return true
             }
+            w.refused = "a view result whose `in` argument has an untracked origin"
+            return BodyError.OutsideSlice
         }
-        lies = within ?? Lies{ .. }
+        lies = within
     }
     try w->declare(mut out, src, input, l.name, value.type, false, null, mut diags)
     if declared == null {
@@ -488,82 +490,6 @@ fn (w: mut BodyWorkspace)->bind_view_result(
         try w->note_owner_fix(src, arena, input, l, d, written)
     }
     w->append(base, checked::Stmt.Local{ local: w.decls[d].local.index - w.locals_base, value: v })
-    return true
-}
-
-// Whether `arg`, through its fields and items, is a value nothing names:
-// a new value a call or a literal of a record makes. Text is a literal
-// the program holds, and a view's result lies elsewhere.
-fn (w: BodyWorkspace).temporary_argument(out: checked::Bodies, arg: checked::ExprId) bool {
-    var at: checked::ExprId = arg
-    for {
-        let kind: checked::ExprKind = out.expr(at).kind
-        match kind {
-            checked::ExprKind.Field => at = kind.object
-            checked::ExprKind.ListIndex => at = kind.object
-            checked::ExprKind.Call => {
-                return w.seal.call_result_mode(kind.call) == checked::Mode.Value
-            }
-            checked::ExprKind.StructLit, checked::ExprKind.Clone => return true
-            _ => return false
-        }
-    }
-}
-
-// `view-temp`: the `let` in `pending` would hold a view of `arg`, of type
-// `arg_type`, a value nothing names, dropped as the statement ends.
-fn (w: BodyWorkspace).view_of_temporary(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    pending: PendingLocal,
-    result: checked::Type,
-    k: u32,
-    arg_type: checked::Type,
-    diags: mut diag::DiagnosticList,
-) bool {
-    let l: ast::Local = pending.decl
-    let written: ?ast::ExprRef = l.value
-    if written == null {
-        return false
-    }
-    let node: ast::ExprRef = written.strip_parens(arena)
-    let e: ast::Expr = arena.expr(node)
-    let x: String = src.text[usize(e.start)..<usize(e.end)]
-    let written_arg: ?ast::ExprRef = argument_written(arena, node, k)
-    if written_arg == null {
-        return false
-    }
-    let a: ast::Expr = arena.expr(written_arg.strip_parens(arena))
-    let t: String = src.text[usize(a.start)..<usize(a.end)]
-    let name: String = l.name.text(src)
-    let y: String = w.fresh_name(src, input, "y")
-    if input.types.test_world_type(arg_type) {
-        diags->add(
-            src,
-            e.start,
-            "view-temp",
-            "`${x}` borrows the unnamed world `${t}`, which is dropped at the end of this statement",
-            "name the world first, `let ${y} = ${t}`, then bind the view: `let ${name}: std::Io = ${y}.io()`",
-        )
-        return true
-    }
-    let item: ?checked::Type = input.types.slice_item(result)
-    let owner: String
-    if item != null {
-        owner = "make an owner: `let ${name}: List<${input.type_text(item)}> = ${x}.clone()`"
-    } else if result == checked::STRING {
-        owner = "make an owner: `${x}.clone()`"
-    } else {
-        return false
-    }
-    diags->add(
-        src,
-        e.start,
-        "view-temp",
-        "`${x}` is a view of `${t}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it",
-        "name the value first, as in `let ${y}: ${input.type_text(arg_type)} = ${t}`, and take the view of `${y}`; or ${owner}",
-    )
     return true
 }
 
