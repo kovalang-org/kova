@@ -927,11 +927,11 @@ fn (w: mut BodyWorkspace)->address(
     }
     // A place made here or a parameter given with `mut` is judged as a
     // borrow first.
-    if with_mut != null && (found == null || w.decls[found].param) {
+    if with_mut != null && (found == null || w.decls[found].borrowed_param()) {
         w.refused = "`ptr::of(mut …)` of a place other than a local"
         return BodyError.OutsideSlice
     }
-    if found != null && !w.decls[found].param {
+    if found != null && !w.decls[found].borrowed_param() {
         return try w->local_address(mut out, input, found, with_mut != null)
     }
     let ty: String = try w->given_type_name(input, t)
@@ -1050,7 +1050,7 @@ fn (w: BodyWorkspace).returned_address(
                 match root {
                     ast::ExprKind.Name => {
                         let found: ?usize = w.find_local(src, src.spelling(root.text))
-                        if found == null || w.decls[found].param {
+                        if found == null || w.decls[found].borrowed_param() {
                             return false
                         }
                         let l: LocalDecl = w.decls[found]
@@ -1114,25 +1114,39 @@ fn c_star(arena: ast::Arena, target: ast::ExprRef) ?ast::ExprRef {
     return null
 }
 
-/// Report `a`, `x.* = v` or C's `*x = v` (`star`) of `name`, a `var` the
-/// function holds: `=` assigns it by its name. The fix writes the line
-/// without `.*` where its value ends on it.
+/// Replace the assignment's target; show the whole line when it fits.
+fn assign_edit(
+    src: diag::Source,
+    arena: ast::Arena,
+    a: ast::Assign,
+    target_text: String,
+) diag::Piece {
+    let target: ast::Expr = arena.expr(a.target)
+    let value_end: u32 = arena.expr(a.value).end
+    let rest: String = src.text[usize(target.end)..<usize(value_end)]
+    if rest.contains("\n") {
+        return diag::Piece{ start: target.start, end: target.end, text: target_text.clone(), .. }
+    }
+    return diag::Piece{ start: target.start, end: value_end, text: "${target_text}${rest}", .. }
+}
+
+/// An owned binding, whether a `var` or an `own` parameter, is assigned
+/// by its name, not through `.*` or C's `*`.
 fn whole_write_of_var(
     src: diag::Source,
     arena: ast::Arena,
     a: ast::Assign,
     name: String,
     star: bool,
+    owned_param: bool,
     diags: mut diag::DiagnosticList,
 ) {
-    let target: ast::Expr = arena.expr(a.target)
-    let value_end: u32 = arena.expr(a.value).end
-    let rest: String = src.text[usize(target.end)..<usize(value_end)]
-    let edit: diag::Piece
-    if rest.contains("\n") {
-        edit = diag::Piece{ start: target.start, end: target.end, text: name.clone(), .. }
+    let edit: diag::Piece = assign_edit(src, arena, a, name)
+    let what: String
+    if owned_param {
+        what = "a parameter taken with `own`"
     } else {
-        edit = diag::Piece{ start: target.start, end: value_end, text: "${name}${rest}", .. }
+        what = "a `var`"
     }
     let lead: String
     if star {
@@ -1143,10 +1157,51 @@ fn whole_write_of_var(
     let fix: String = "write `${edit.text}`"
     diags->add_edit(
         src,
-        target.start,
+        edit.start,
         "dereference",
-        "${lead}, and `${name}` is a `var`, the function's own: `=` assigns it by its name",
+        "${lead}, and `${name}` is ${what}, the function's own: `=` assigns it by its name",
         own fix,
         List<diag::Piece>.from([own edit]),
     )
+}
+
+/// The caller's cell, unlike a local's own value, is written through `.*`.
+fn write_through_param(
+    src: diag::Source,
+    arena: ast::Arena,
+    a: ast::Assign,
+    name: String,
+    at: u32,
+    star: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    let edit: diag::Piece = assign_edit(src, arena, a, "${name}.*")
+    let fix: String = "write `${edit.text}`"
+    let what: String = "a parameter taken `mut`, the caller's value"
+    if star {
+        diags->add_edit(
+            src,
+            edit.start,
+            "dereference",
+            "`${name}` is ${what}, and there is no dereference: the whole value through a view is written with `.*`",
+            own fix,
+            List<diag::Piece>.from([own edit]),
+        )
+    } else {
+        let bin: ?ast::BinOp = a.op
+        let op: String
+        if bin != null {
+            op = "${bin.symbol()}="
+        } else {
+            op = "="
+        }
+        diags->add_edit(
+            src,
+            at,
+            "write-through",
+            "`${name}` is ${what}, and a bare name left of `${op}` is the function's own: the whole value through a view is written with `.*`",
+            own fix,
+            List<diag::Piece>.from([own edit]),
+        )
+    }
 }

@@ -243,7 +243,7 @@ fn (s: mut Seal)->begin_storage(
     }
 }
 
-fn (s: Seal).install(out: mut checked::Bodies, site: checked::OccId, binding: u32, live: bool) {
+fn (s: Seal).install(out: mut checked::Bodies, point: checked::Point, binding: u32, live: bool) {
     let kind: checked::ActionKind
     if live {
         kind = checked::ActionKind.SetLive
@@ -256,13 +256,7 @@ fn (s: Seal).install(out: mut checked::Bodies, site: checked::OccId, binding: u3
         ->fact_rows()
         ->add_actions(s.mark, [checked::Action{ target: target, kind: kind, .. }])
     )
-    out->fact_rows()->add_point(
-        checked::Cleanup{
-            point: checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
-            actions: rows,
-            ..
-        },
-    )
+    out->fact_rows()->add_point(checked::Cleanup{ point: point, actions: rows, .. })
 }
 
 /// A value owner's drop joins the path once it is installed.
@@ -322,7 +316,20 @@ fn (w: mut SealWork)->body(
         s->close(mut out, id)
     }
     for i in 0..<formals {
-        s->begin_storage(mut out, root, checked::PointRole.Entry, i, checked::Extent.Caller)
+        if out.local_run(locals)[usize(i)].own_ {
+            s->begin_storage(mut out, root, checked::PointRole.Entry, i, checked::Extent.Scope)
+            if s.drops(out, i) {
+                s.install(
+                    mut out,
+                    checked::Point{ site: root, role: checked::PointRole.Entry, ordinal: i },
+                    i,
+                    true,
+                )
+                s->owns(mut out, i)
+            }
+        } else {
+            s->begin_storage(mut out, root, checked::PointRole.Entry, i, checked::Extent.Caller)
+        }
     }
     w.frames->push(SealFrame.Stmts{ run: stmts, next: 0 })
     for w.frames.len() > base {
@@ -592,7 +599,24 @@ fn (s: mut Seal)->destination(
                     guard: checked::Guard.Live,
                 }
                 s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
-                s.install(mut out, site, local, owns_value(out, row.assign.value))
+                s.install(
+                    mut out,
+                    checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
+                    local,
+                    owns_value(out, row.assign.value),
+                )
+            } else if (
+                s.modes[usize(local)] == checked::Mode.WritePlace
+                && row.assign.type.named_index() != null
+            ) {
+                // This value belongs to the caller. Drop it in place, with
+                // no local live flag to clear or set.
+                let drop = checked::Action{
+                    target: checked::Target.Projection{ place: checked::PlaceId{ index: local } },
+                    kind: checked::ActionKind.Drop,
+                    guard: checked::Guard.Always,
+                }
+                s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
             }
         }
         _ => panic("a destination outside an assignment")
@@ -633,7 +657,12 @@ fn (s: mut Seal)->end_statement(
             if s.drops(out, binding) {
                 // Only a value-owning initializer sets the flag.
                 let value: ?checked::ExprId = row.value
-                s.install(mut out, id, binding, value != null && owns_value(out, value))
+                s.install(
+                    mut out,
+                    checked::Point{ site: id, role: checked::PointRole.Install, ordinal: 0 },
+                    binding,
+                    value != null && owns_value(out, value),
+                )
                 s->owns(mut out, binding)
             }
         }

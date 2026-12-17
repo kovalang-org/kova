@@ -118,7 +118,7 @@ struct LocalDecl {
     start: u32,
     line: u32,
     mutable: bool = false,
-    param: bool = false,
+    param: ?ParamMode = null,
     /// Its block has ended.
     hidden: bool = false,
     /// Declared in code that can't be reached, which has its own warning.
@@ -144,6 +144,11 @@ struct LocalDecl {
     callback: bool = false,
     /// The local that stands for a `taskgroup` block, which no name reaches.
     group: ?GroupDecl = null,
+}
+
+/// A parameter that names a value its caller still owns.
+fn (l: LocalDecl).borrowed_param() bool {
+    return l.param == ParamMode.Borrow || l.param == ParamMode.Mut
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -535,6 +540,7 @@ pub struct BodyWorkspace {
     /// on a value, exported, an iterator or an operator. A fix that takes a
     /// parameter `own` has other words there.
     fixed_signature: bool = false,
+    mem_imported: bool = false,
     /// The arms of a `match` that can never match, by the offset of their
     /// first pattern: they don't count towards whether a path leaves.
     dead_arms: List<u32> = List<u32>.new(),
@@ -633,6 +639,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.c_mark = null
     w.in_operator = false
     w.fixed_signature = false
+    w.mem_imported = false
     w.unsealed = false
     w.failed = null
     w.unreached = false
@@ -707,6 +714,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let mark: checked::BodyMark = out->mark()
     w.locals_base = out.locals_since(mark).start
     w.file = out->intern(source.name)
+    for imp in file.imports {
+        if imp.path == "std::mem" {
+            w.mem_imported = true
+            break
+        }
+    }
     let materialized: ast::Decl = file.decls[decl]
     let walked: checked::Block!BodyError = w->walk(
         mut out,
@@ -722,7 +735,13 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return walked.error
     }
     // A warning's fix this slice doesn't write leaves the body outside it.
-    let warned: !BodyError = w->warn_unused(source, file.arena, input, mut diagnostics)
+    let warned: !BodyError = w->warn_unused(
+        source,
+        file.arena,
+        materialized,
+        input,
+        mut diagnostics,
+    )
     if warned.error != null {
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         return warned.error
@@ -840,6 +859,10 @@ fn (w: mut BodyWorkspace)->walk(
             // The slice's views are of records that move: a number, a `bool`
             // or plain data returned from a function marked `in` has the
             // existing compiler's other rules.
+            if f.place != null {
+                w.refused = "a function returning a writable place"
+                return BodyError.OutsideSlice
+            }
             let k: ?u32 = input.view
             if k != null {
                 let result: ?checked::Type = input.result
@@ -853,13 +876,24 @@ fn (w: mut BodyWorkspace)->walk(
                 }
             }
             for i, param in decl.value.params {
-                if param.mode != null {
-                    w.refused = "a parameter taken `mut` or `own`"
-                    return BodyError.OutsideSlice
-                }
-                // A read-only parameter of a record views what the caller
-                // owns; one of a function type is only called.
                 let ty: checked::Type = input.params[i]
+                let written: ?ast::Mode = param.mode
+                let mode: ParamMode
+                if written == null {
+                    mode = ParamMode.Borrow
+                } else if written.kind == ast::ModeKind.Mut {
+                    if !scalar(ty) && !input.owner_type(ty) && !input.plain_type(ty) {
+                        w.refused = "a `mut` parameter other than a scalar or record of the slice"
+                        return BodyError.OutsideSlice
+                    }
+                    mode = ParamMode.Mut
+                } else {
+                    if !input.owner_type(ty) {
+                        w.refused = "an `own` parameter other than a moving record of the slice"
+                        return BodyError.OutsideSlice
+                    }
+                    mode = ParamMode.Own
+                }
                 let cap: ?String = input.types.capability(ty)
                 if (
                     !input.local_type(ty)
@@ -873,16 +907,7 @@ fn (w: mut BodyWorkspace)->walk(
                     w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s, a record of plain data or that moves, or a raw pointer of the slice"
                     return BodyError.OutsideSlice
                 }
-                try w->declare(
-                    mut out,
-                    source,
-                    input,
-                    param.name,
-                    input.params[i],
-                    false,
-                    true,
-                    mut diagnostics,
-                )
+                try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
             }
         }
         _ => panic("deferred function changed declaration kind")
@@ -1306,10 +1331,28 @@ fn (w: mut BodyWorkspace)->statement(
                 w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
             }
-            // A `var` the function holds is assigned by its name; the
-            // assignment is then checked as written bare.
-            if through != null && local.type != checked::ERR && local.mutable {
-                whole_write_of_var(source, arena, a, name, star != null, mut diagnostics)
+            if local.param == ParamMode.Mut {
+                if through == null || star != null {
+                    write_through_param(
+                        source,
+                        arena,
+                        a,
+                        name,
+                        target.start,
+                        star != null,
+                        mut diagnostics,
+                    )
+                }
+            } else if through != null && local.type != checked::ERR && local.mutable {
+                whole_write_of_var(
+                    source,
+                    arena,
+                    a,
+                    name,
+                    star != null,
+                    local.param == ParamMode.Own,
+                    mut diagnostics,
+                )
             }
             if local.assigned_call == null {
                 w.decls[found].assigned_call = first_call(source, arena, a.value)
@@ -1462,8 +1505,8 @@ fn (w: mut BodyWorkspace)->resume(
                     written: frame.value,
                     into: Sink.Returned,
                     to: To.Returned,
+                    span: frame.span,
                     errors: frame.errors,
-                    ..
                 }
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
@@ -1566,7 +1609,7 @@ fn (w: mut BodyWorkspace)->resume(
                     lies = w.view_of(out, v)
                 }
             }
-            try w->declare(mut out, source, input, l.name, ty, l.mutable, false, mut diagnostics)
+            try w->declare(mut out, source, input, l.name, ty, l.mutable, null, mut diagnostics)
             if pending.declared == null && ty != checked::ERR {
                 try w->type_local(source, arena, input, l, ty)
             }
@@ -1589,7 +1632,7 @@ fn (w: mut BodyWorkspace)->resume(
             let l: LocalDecl = w.decls[usize(a.decl)]
             w.decls[usize(a.decl)].writes += 1
             let name: String = local_name(source, l)
-            if l.param && !l.mutable {
+            if l.param == ParamMode.Borrow {
                 let t: String = try scalar_type_name(l.type)
                 diagnostics->add(
                     source,
@@ -1622,13 +1665,7 @@ fn (w: mut BodyWorkspace)->resume(
                 if named == null {
                     panic("an assignment to a value no name reaches")
                 }
-                let taken = Taken{
-                    written: a.value,
-                    into: Sink.Local{ name: named },
-                    to: To.Assign,
-                    errors: a.errors,
-                    ..
-                }
+                let taken: Taken = a.taken(arena, named)
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
             let skip: ?u32
@@ -1968,8 +2005,8 @@ fn (w: mut BodyWorkspace)->declare(
     input: BodyInput,
     written: ast::Name,
     ty: checked::Type,
-    mutable: bool,
-    param: bool,
+    variable: bool,
+    param: ?ParamMode,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     let name: String = written.text(source)
@@ -1982,7 +2019,7 @@ fn (w: mut BodyWorkspace)->declare(
         w.unsealed = true
     }
     let what: String
-    if param {
+    if param != null {
         what = "parameter"
     } else {
         what = "local"
@@ -1999,7 +2036,7 @@ fn (w: mut BodyWorkspace)->declare(
         let have: ?String = ast::capability_word(name)
         if have == null || have != word {
             let fix: String
-            if param {
+            if param != null {
                 fix = "rename it `${word}`"
             } else {
                 fix = "use `${word}` itself, or rename this one `${word}_` and a suffix, as `${word}_main`"
@@ -2055,18 +2092,24 @@ fn (w: mut BodyWorkspace)->declare(
     }
     // A parameter of a function type may be given an anonymous function, so
     // it is only called.
-    let callback: bool = param && input.function_type(ty) != null
+    let callback: bool = param == ParamMode.Borrow && input.function_type(ty) != null
+    let writable: bool = param == ParamMode.Mut
+    let owned: bool = param == ParamMode.Own
+    let mutable: bool = variable || writable || owned
     // The parameter `in` names is the caller's value, reached by its
     // address, so a view of it lies where that value does. Lowering passes
     // a large read-only parameter by its address too, and reads it there.
-    let by_address: bool = param && (input.view == u32(w.decls.len()) || input.by_address(ty))
+    let by_address: bool = (
+        param == ParamMode.Borrow && (input.view == u32(w.decls.len()) || input.by_address(ty))
+    )
     let local: checked::LocalId = out->add_local(
         checked::Local{
             name: out->intern(name),
             type: ty,
             mutable: mutable,
-            by_ref: by_address,
+            by_ref: writable || by_address,
             read_only: by_address,
+            own_: owned,
             callback: callback,
             ..
         },
@@ -2215,9 +2258,21 @@ fn missing_return(
 fn (w: mut BodyWorkspace)->warn_unused(
     source: diag::Source,
     arena: ast::Arena,
+    function_decl: ast::Decl,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
+    let receiver: ?String
+    match function_decl {
+        ast::Decl.Func => {
+            if function_decl.value.on_value {
+                receiver = function_decl.value.name.text(source).clone()
+            } else {
+                receiver = null
+            }
+        }
+        _ => panic("warnings of no function body")
+    }
     for i in 0..<w.decls.len() {
         let l: LocalDecl = w.decls[i]
         if l.name == null {
@@ -2249,11 +2304,41 @@ fn (w: mut BodyWorkspace)->warn_unused(
         if l.unreached {
             continue
         }
+        // The drop of an owned record uses its ownership even if the
+        // parameter is never read. Other `own` types are outside the slice.
+        if l.param == ParamMode.Own {
+            continue
+        }
+        if l.param == ParamMode.Mut && (l.writes > 0 || l.reads > 0) {
+            if l.writes == 0 && input.fixed_by == null {
+                let t: String = input.type_text(l.type)
+                let fix: String
+                if i == 0 && receiver != null {
+                    let args: String
+                    if input.params.len() > 1 {
+                        args = "…"
+                    } else {
+                        args = ""
+                    }
+                    fix = "declare it on a read-only value, with a dot: `fn (${name}: ${t}).${receiver}(${args})`, and call it with `.`"
+                } else {
+                    fix = "take it read-only: `${name}: ${t}`, and pass it without `mut`"
+                }
+                w->warn(
+                    source,
+                    l.start,
+                    "unchanged-mut",
+                    "`${name}` is taken as `mut`, but never changes",
+                    fix,
+                )
+            }
+            continue
+        }
         if l.reads > 0 {
             let declared: ?LocalSpan = l.declared
             if (
                 l.mutable
-                && !l.param
+                && l.param == null
                 && declared != null
                 && l.writes == 0
                 && l.type != checked::ERR
@@ -2272,7 +2357,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             continue
         }
         let fixed_by: ?String = input.fixed_by
-        if l.param && fixed_by != null {
+        if l.param != null && fixed_by != null {
             w->warn(
                 source,
                 l.start,
@@ -2282,7 +2367,19 @@ fn (w: mut BodyWorkspace)->warn_unused(
             )
             continue
         }
-        if l.param {
+        if l.param != null {
+            // The receiver's removal changes the way the call is written.
+            if i == 0 && l.param == ParamMode.Mut && receiver != null {
+                let t: String = input.type_text(l.type)
+                w->warn(
+                    source,
+                    l.start,
+                    "unused-parameter",
+                    "the parameter `${name}` is never read",
+                    "declare the function on the type, `fn ${t}.${receiver}(…)`, or name it `_` if the signature is fixed from outside: `fn (_: ${t}).${receiver}(…)`",
+                )
+                continue
+            }
             let fix: String
             if l.type == checked::ERR {
                 fix = "remove it, or name it `_` if the signature is fixed from outside"

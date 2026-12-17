@@ -34,7 +34,7 @@
 //! an assignment to it ends the views that lie in it (`views.kova`). Not in
 //! this slice, and left to the body's other steps: a part moved out of a
 //! local (a field or a variant's binding), anonymous functions' captures,
-//! parameters taken `mut` or `own`, a `let` given a read-only parameter with
+//! calls with `mut` or `own` arguments, a `let` given a borrowed parameter with
 //! `own` (whose fix makes the `let` a view where no later statement breaks
 //! one), a move of a parameter of a function declared on a value, exported,
 //! an iterator or an operator, `own` where nothing is taken (each such `own`
@@ -288,9 +288,9 @@ fn (m: mut MoveState)->branch_end(has_else: bool) {
 }
 
 /// Start a loop where `locals` are declared, before the part of its header
-/// that runs each pass: each one before it that is visible, not a parameter,
-/// and of a record whose value moves or a view, now comes from the loop's
-/// head.
+/// that runs each pass: each one before it that is visible, not a borrowed
+/// parameter, and of a record whose value moves or a view, now comes from
+/// the loop's head.
 fn (w: mut BodyWorkspace)->loop_start(input: BodyInput) {
     let n: usize = w.decls.len()
     w.moves->declared(n)
@@ -303,7 +303,7 @@ fn (w: mut BodyWorkspace)->loop_start(input: BodyInput) {
     for i in 0..<n {
         let d: LocalDecl = w.decls[i]
         let held: bool = input.owner_type(d.type) || d.lies.count != 0
-        if !d.hidden && !d.param && w.moves.flows[i].pending == null && held {
+        if !d.hidden && !d.borrowed_param() && w.moves.flows[i].pending == null && held {
             w.moves.flows[i].pending = depth
         }
     }
@@ -520,9 +520,19 @@ struct Taken {
     written: ast::ExprRef,
     into: Sink,
     to: To,
-    /// A `let` or a `var` from its keyword to its value's end; else empty.
-    span: checked::Span = checked::Span{ start: 0, end: 0 },
+    /// The statement that takes the value, for a fix that rewrites it.
+    span: checked::Span,
     errors: usize,
+}
+
+fn (a: PendingAssign).taken(arena: ast::Arena, name: diag::Spelling) Taken {
+    return Taken{
+        written: a.value,
+        into: Sink.Local{ name: name },
+        to: To.Assign,
+        span: checked::Span{ start: arena.expr(a.place).start, end: arena.expr(a.value).end },
+        errors: a.errors,
+    }
 }
 
 /// What holds a value in a moving position.
@@ -748,12 +758,13 @@ fn (w: mut BodyWorkspace)->move_out(
             match value.kind {
                 checked::ExprKind.Local => {
                     let decl = usize(value.kind.local)
-                    if w.decls[decl].param {
+                    if w.decls[decl].borrowed_param() {
                         try w->move_parameter(
                             source,
                             input,
+                            arena,
                             t,
-                            arena.expr(inner).start,
+                            arena.expr(inner),
                             decl,
                             mut diagnostics,
                         )
@@ -875,15 +886,14 @@ fn (w: mut BodyWorkspace)->take(
     w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
 }
 
-/// `x`, written at `at`, a read-only parameter of a record whose value moves,
-/// in a moving position, `t`: it borrows what the caller owns, so nothing
-/// moves, and the error says how to take it `own` or, for a `return`, to
-/// return a view of it.
+/// A borrowed parameter can't move: the caller still owns its value. A
+/// writable one can be replaced instead, and a return can borrow it.
 fn (w: mut BodyWorkspace)->move_parameter(
     source: diag::Source,
     input: BodyInput,
+    arena: ast::Arena,
     t: Taken,
-    at: u32,
+    name: ast::Expr,
     decl: usize,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
@@ -893,25 +903,64 @@ fn (w: mut BodyWorkspace)->move_parameter(
         w.refused = "a `let` given a parameter with `own`, whose fix makes it a view"
         return BodyError.OutsideSlice
     }
+    let l: LocalDecl = w.decls[decl]
     if w.fixed_signature {
         w.refused = "a move of a parameter of a function whose signature is given or read elsewhere"
         return BodyError.OutsideSlice
     }
-    let l: LocalDecl = w.decls[decl]
     let x: String = local_name(source, l)
     let record: String = input.types.type_name(l.type)
-    var fix: String = "take it with `own`, `${x}: own ${record}`, so its callers give it away, with `own` before it"
-    let result: ?checked::Type = input.result
-    if t.to == To.Returned && result != null && result != checked::ERR {
-        fix = "return a view: `${input.view_header(x)}`; or ${fix}"
+    let into: String = into_text(source, t.into)
+    let message: String
+    let fix: String
+    if l.param == ParamMode.Mut {
+        message = "`${x}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved ${into}: something must stay behind"
+        fix = replace_param_fix(source, arena, t, name, x, w.mem_imported)
+    } else {
+        message = "`${x}` is a parameter, which borrows ${diag::an(record)} the caller still owns, so it can't be moved ${into}"
+        fix = "take it with `own`, `${x}: own ${record}`, so its callers give it away, with `own` before it"
     }
-    diagnostics->add(
-        source,
-        at,
-        "move-parameter",
-        "`${x}` is a parameter, which borrows ${diag::an(record)} the caller still owns, so it can't be moved ${into_text(source, t.into)}",
-        own fix,
-    )
+    let result: ?checked::Type = input.result
+    let advice: String
+    if t.to == To.Returned && result != null && result != checked::ERR {
+        advice = "return a view: `${input.view_header(x)}`; or ${fix}"
+    } else {
+        advice = own fix
+    }
+    diagnostics->add(source, name.start, "move-parameter", own message, own advice)
+}
+
+/// A record of the slice has no default replacement, so show the call
+/// with a hole for the value the caller will keep.
+fn replace_param_fix(
+    source: diag::Source,
+    arena: ast::Arena,
+    t: Taken,
+    name: ast::Expr,
+    x: String,
+    mem_imported: bool,
+) String {
+    let call: String = "mem::replace(mut ${x}, …)"
+    let mark: ?ast::ExprRef = own_mark(arena, t.written)
+    var start: u32 = name.start
+    if mark != null {
+        let give: ast::Expr = arena.expr(mark)
+        if name.start == give.start + 4 {
+            start = give.start
+        }
+    }
+    let rest: String = "${source.text[usize(t.span.start)..<usize(start)]}${call}${source.text[usize(name.end)..<usize(t.span.end)]}"
+    let line: String
+    if rest.contains("\n") {
+        line = own call
+    } else {
+        line = own rest
+    }
+    var fix: String = "move it out and leave another value in its place: `${line}`"
+    if !mem_imported {
+        fix->append(", with `import std::mem`")
+    }
+    return fix
 }
 
 /// A read, at `at`, of local `decl`: a value moved on a path here can't be
