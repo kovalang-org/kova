@@ -1,5 +1,6 @@
 //! Executable std boundaries from the bootstrap declarations image.
-//! Development links the written pack; release lowers checked source bodies.
+//! Development links what the written pack has; the rest, and every body of
+//! a build without the pack, is lowered from its checked source.
 
 import std
 import std::env
@@ -47,7 +48,6 @@ fn publish_executable_library(
     image: mut checker::PackageImage,
     library: checker::Prefix,
     pack: ?std_assets::Pack,
-    release: bool,
 ) !checker::RowError {
     let objects: seam::Fixture = seam::Fixture.of_objects(
         String.over(library.section(std_assets::PrefixSection.Objects)).clone(),
@@ -66,29 +66,7 @@ fn publish_executable_library(
         }
         image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
     }
-    if release {
-        return try publish_release_library(mut image, library, objects, demands)
-    }
-    if pack == null {
-        return
-    }
-    for row in image.module.prefix_function_rows() {
-        demands->remove(row.slot)
-    }
-    for slot in demands.items() {
-        let function: ?checked::Function = try read_packed_boundary(
-            mut image.module,
-            library,
-            objects,
-            pack,
-            slot,
-        )
-        if function != null {
-            image.module->add_prefix_function(
-                checked::PrefixFunction{ slot: slot, function: function },
-            )
-        }
-    }
+    return try publish_std_bodies(mut image, library, objects, demands, pack)
 }
 
 fn read_library_layout(
@@ -140,21 +118,29 @@ fn read_boundary(
     return row
 }
 
-fn read_packed_boundary(
+// How the written pack supplies std function `f`, as the existing compiler
+// links a checked declaration: a non-generic declared function the pack has
+// is its boundary; a pack record this port can't link (std C, threads, the
+// simulated world) is refused; any other is lowered from its template.
+enum PackLink {
+    Linked {
+        function: checked::Function,
+    },
+    Refused,
+    Missing,
+}
+
+fn link_packed(
     m: mut checked::Module,
     library: checker::Prefix,
-    objects: seam::Fixture,
     pack: std_assets::Pack,
+    stub: checked::Function,
     slot: u32,
-) ?checked::Function!checker::RowError {
-    let row: ?seam::PrefixRead = try read_boundary(mut m, library, objects, slot, [0])
-    if row == null {
-        return checker::RowError.Malformed
-    }
-    var f: checked::Function = row.function
+) PackLink!checker::RowError {
+    var f: checked::Function = stub
     let name: ?checked::Text = f.identity
-    if name == null || f.generic || f.dispatch || f.declared_operator || f.view {
-        return null
+    if name == null || f.declared_operator {
+        return PackLink.Missing
     }
     let spelling: []u8 = m.text(name)
     let record: ?std_assets::PackRecord = pack.find(
@@ -162,8 +148,11 @@ fn read_packed_boundary(
         spelling,
         image::spelling_hash(spelling),
     )
-    if record == null || record.flags.c != 0 || record.flags.threaded || record.flags.simulated {
-        return null
+    if record == null {
+        return PackLink.Missing
+    }
+    if record.flags.c != 0 || record.flags.threaded || record.flags.simulated {
+        return PackLink.Refused
     }
     let modes: []u8 = pack.modes(record)
     let stub_body: checked::Body = m.bodies.body(f.body)
@@ -175,9 +164,13 @@ fn read_packed_boundary(
             return checker::RowError.Malformed
         }
     }
+    let view: ?u32 = try library.view_formal(slot)
+    if view != null && view >= f.params {
+        return checker::RowError.Malformed
+    }
     f.pack_flags = record.flags
-    f.body = make_packed_boundary(mut m.bodies, stub_body, f, modes, slot)
-    return f
+    f.body = make_packed_boundary(mut m.bodies, stub_body, f, modes, view, slot)
+    return PackLink.Linked{ function: f }
 }
 
 fn make_packed_boundary(
@@ -185,6 +178,7 @@ fn make_packed_boundary(
     stub: checked::Body,
     f: checked::Function,
     modes: []u8,
+    view: ?u32,
     slot: u32,
 ) checked::BodyId {
     let mark: checked::FactMark = bodies.fact_rows().mark()
@@ -229,6 +223,7 @@ fn make_packed_boundary(
             mode: checked::MODES[usize(modes[0])],
         },
         result_role: role,
+        in_formal: view,
         ..
     }
     var body: checked::Body = stub

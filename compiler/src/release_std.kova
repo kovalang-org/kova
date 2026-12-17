@@ -1,26 +1,31 @@
-// Release asks the installed library for checked templates, not for native
-// fragments. Publish only the closure of the package's std demands.
+// The installed std functions an executable reaches, as the existing
+// compiler checks them: the closure of the package's std demands. A
+// development build links a non-generic declared function from the written
+// pack where the pack has it, and calls nothing more through it; every other
+// function, and every function of a build without the pack (release, a
+// sanitizer), is lowered from its checked template with the program, and its
+// body's demands join the closure. Generic functions wait for instances.
 
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::seam
 import kova_selfhost::std_assets
 
-struct ReleaseDemands {
+struct StdDemands {
     functions: List<u32> = List<u32>.new(),
     types: List<u32> = List<u32>.new(),
     known_functions: Set<u32> = Set<u32>.new(),
     known_types: Set<u32> = Set<u32>.new(),
 }
 
-fn (d: mut ReleaseDemands)->function(slot: ?u32) {
+fn (d: mut StdDemands)->function(slot: ?u32) {
     if slot != null && !d.known_functions.contains(slot) {
         d.known_functions->add(slot)
         d.functions->push(slot)
     }
 }
 
-fn (d: mut ReleaseDemands)->type(ty: ?checked::Type) {
+fn (d: mut StdDemands)->type(ty: ?checked::Type) {
     if ty == null {
         return
     }
@@ -37,7 +42,7 @@ fn (d: mut ReleaseDemands)->type(ty: ?checked::Type) {
     }
 }
 
-fn (d: mut ReleaseDemands)->layout(m: checked::Module, row: checked::TypeDecl) {
+fn (d: mut StdDemands)->layout(m: checked::Module, row: checked::TypeDecl) {
     d->type(row.pointee)
     d->type(row.slice)
     for field in m.field_run(row.fields) {
@@ -55,13 +60,14 @@ fn (d: mut ReleaseDemands)->layout(m: checked::Module, row: checked::TypeDecl) {
     d->function(row.drop)
 }
 
-fn publish_release_library(
+fn publish_std_bodies(
     image: mut checker::PackageImage,
     library: checker::Prefix,
     objects: seam::Fixture,
     functions: Set<u32>,
+    pack: ?std_assets::Pack,
 ) !checker::RowError {
-    var d = ReleaseDemands{ .. }
+    var d = StdDemands{ .. }
     for row in image.module.prefix_type_rows() {
         d.known_types->add(row.slot)
     }
@@ -100,6 +106,38 @@ fn publish_release_library(
         fn_at += 1
         if slot >= function_limit {
             continue
+        }
+        if pack != null {
+            let stub: ?seam::PrefixRead = try read_boundary(
+                mut image.module,
+                library,
+                objects,
+                slot,
+                [0],
+            )
+            if stub == null {
+                return checker::RowError.Malformed
+            }
+            if stub.function.generic || stub.function.dispatch {
+                continue
+            }
+            let linked: PackLink = try link_packed(
+                mut image.module,
+                library,
+                pack,
+                stub.function,
+                slot,
+            )
+            match linked {
+                PackLink.Linked => {
+                    image.module->add_prefix_function(
+                        checked::PrefixFunction{ slot: slot, function: linked.function },
+                    )
+                    continue
+                }
+                PackLink.Refused => continue
+                PackLink.Missing => {}
+            }
         }
         let template: []u8 = try library.row(
             std_assets::PrefixSection.Templates,
