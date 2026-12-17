@@ -83,6 +83,7 @@ enum SealFrame {
         /// A second name the pass binds, after `counter`: the index of a
         /// loop over items, whose item is `counter`.
         index: ?u32,
+        iterator_call: ?checked::OccId,
     },
     /// After a pass's statements: its edges back and out, from `caller`,
     /// the path where the loop started; `outer` is the enclosing loop's.
@@ -91,6 +92,17 @@ enum SealFrame {
         scope: checked::OccId,
         caller: ?checked::TailId,
         outer: ?checked::TailId,
+        iterator_call: ?checked::OccId,
+    },
+    IteratorArgs {
+        site: checked::OccId,
+        args: checked::ExprRun,
+        next: u32,
+    },
+    IteratorArgEnd {
+        site: checked::OccId,
+        input: checked::OccId,
+        ordinal: u32,
     },
 }
 
@@ -133,6 +145,8 @@ struct Seal {
     /// The path where the innermost loop started, which a `break` or a
     /// `continue` unwinds to.
     loop_base: ?checked::TailId = null,
+    formals: u32,
+    capture_count: u32 = 0,
 }
 
 fn (s: mut Seal)->open(
@@ -154,10 +168,14 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
 }
 
 /// Only a record held as a value owns one in the bodies this checker
-/// publishes, which binding `i` drops: a view or a parameter only borrows it.
+/// publishes, which binding `i` drops: a view or a read-only parameter borrows it.
 fn (s: Seal).drops(out: checked::Bodies, i: u32) bool {
     let local: checked::Local = out.local_run(s.locals)[usize(i)]
-    return s.modes[usize(i)] == checked::Mode.Value && local.type.named_index() != null
+    return (
+        (i >= s.formals || local.own_)
+        && s.modes[usize(i)] == checked::Mode.Value
+        && local.type.named_index() != null
+    )
 }
 
 /// Whether `value` makes a value its destination owns: a new record, or one
@@ -169,7 +187,7 @@ fn owns_value(out: checked::Bodies, value: checked::ExprId) bool {
         return false
     }
     match node.kind {
-        checked::ExprKind.Local => return false
+        checked::ExprKind.Local, checked::ExprKind.ArraySlice => return false
         checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
         _ => return true
     }
@@ -297,6 +315,7 @@ fn (w: mut SealWork)->body(
     formals: u32,
     result: ?checked::Type,
     view: ?u32,
+    yielding: bool,
     modes: []checked::Mode,
     key: checked::FactKey,
 ) checked::FactsId {
@@ -306,6 +325,7 @@ fn (w: mut SealWork)->body(
         locals: locals,
         modes: mem::replace(mut w.modes, List<checked::Mode>.new()),
         result: result_mode(view, checked::ResultPlace.None, result ?? checked::VOID),
+        formals: formals,
         ..
     }
     s.modes->clear()
@@ -426,11 +446,58 @@ fn (w: mut SealWork)->body(
                 s.point(mut out, frame.site, checked::PointRole.ScopeEnd, 0, [], frame.before)
                 s.tail = frame.before
             }
+            SealFrame.IteratorArgs => {
+                if frame.next < frame.args.count {
+                    let arg: checked::ExprId = out.item_run(frame.args)[usize(frame.next)]
+                    w.frames->push(
+                        SealFrame.IteratorArgs{
+                            site: frame.site,
+                            args: frame.args,
+                            next: frame.next + 1,
+                        },
+                    )
+                    w.frames->push(
+                        SealFrame.IteratorArgEnd{
+                            site: frame.site,
+                            input: out.fact_rows().next(s.mark),
+                            ordinal: frame.next,
+                        },
+                    )
+                    w.frames->push(SealFrame.Expr{ expr: arg })
+                }
+            }
+            SealFrame.IteratorArgEnd => {
+                out->fact_rows()->add_boundary(
+                    checked::Boundary{
+                        ordinal: frame.ordinal,
+                        site: frame.site,
+                        role: checked::BoundaryRole.Argument,
+                        input: frame.input,
+                        destination: checked::Destination.Mode{ mode: checked::Mode.Copy },
+                        adjustment: checked::Adjustment.Copy,
+                        ..
+                    },
+                )
+            }
             SealFrame.Pass => {
                 let caller: ?checked::TailId = s.tail
                 let outer: ?checked::TailId = s.loop_base
                 s.loop_base = caller
                 let scope: checked::OccId = s->open(mut out, checked::Role.Block, null)
+                let call: ?checked::OccId = frame.iterator_call
+                if call != null {
+                    out->fact_rows()->push_iterator_pass(
+                        checked::IteratorPass{
+                            site: frame.site,
+                            call: call,
+                            scope: scope,
+                            item: binding_id(frame.index),
+                            index: binding_id(frame.counter),
+                            item_mode: checked::Mode.Value,
+                            caller: caller,
+                        },
+                    )
+                }
                 for binding in [frame.counter, frame.index] {
                     if binding != null {
                         s->begin_storage(
@@ -448,6 +515,7 @@ fn (w: mut SealWork)->body(
                         scope: scope,
                         caller: caller,
                         outer: outer,
+                        iterator_call: call,
                     },
                 )
                 w.frames->push(SealFrame.Stmts{ run: frame.body, next: 0 })
@@ -457,7 +525,14 @@ fn (w: mut SealWork)->body(
                 s.point(mut out, frame.site, checked::PointRole.LoopBackedge, 0, [], frame.caller)
                 s.tail = frame.caller
                 s->close(mut out, frame.scope)
+                let call: ?checked::OccId = frame.iterator_call
+                if call != null {
+                    s.point(mut out, call, checked::PointRole.CallReturn, 0, [], frame.caller)
+                }
                 s.point(mut out, frame.site, checked::PointRole.LoopExhausted, 0, [], frame.caller)
+                if call != null {
+                    s.point(mut out, frame.site, checked::PointRole.IteratorReturned, 0, [], null)
+                }
                 s.loop_base = frame.outer
             }
         }
@@ -470,9 +545,16 @@ fn (w: mut SealWork)->body(
     } else {
         returned = checked::VOID
     }
+    let result_role: checked::ResultRole
+    if yielding {
+        result_role = checked::ResultRole.Yielded
+    } else {
+        result_role = checked::ResultRole.Returned
+    }
     let signature = checked::Signature{
         formals: checked::Range{ start: 0, len: formals },
         result: checked::ValueType{ source: returned, mode: s.result },
+        result_role: result_role,
         in_formal: view,
         ..
     }
@@ -520,7 +602,15 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
             w.frames->push(SealFrame.Expr{ expr: row.match_.subject })
         }
         checked::Stmt.Loop => {
-            w.frames->push(SealFrame.Pass{ site: id, body: row.body, counter: null, index: null })
+            w.frames->push(
+                SealFrame.Pass{
+                    site: id,
+                    body: row.body,
+                    counter: null,
+                    index: null,
+                    iterator_call: null,
+                },
+            )
             let cond: ?checked::ExprId = row.cond
             if cond != null {
                 w.frames->push(SealFrame.Condition{ expr: cond })
@@ -530,7 +620,13 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
             // The bounds are worked out once, start first, before any pass.
             let r: checked::RangeLoop = row.range
             w.frames->push(
-                SealFrame.Pass{ site: id, body: r.body, counter: r.counter, index: null },
+                SealFrame.Pass{
+                    site: id,
+                    body: r.body,
+                    counter: r.counter,
+                    index: null,
+                    iterator_call: null,
+                },
             )
             w.frames->push(SealFrame.Expr{ expr: r.end })
             w.frames->push(SealFrame.Expr{ expr: r.start })
@@ -539,14 +635,45 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
             // The list is worked out once, before any pass, and read where
             // it is: a local's value is borrowed.
             let e: checked::Each = row.each
-            if e.chunk != null || e.reversed {
-                panic("a run of a list outside the sealed slice")
+            // The checked tree visits the width after the pass.
+            let chunk: ?checked::ExprId = e.chunk
+            if chunk != null {
+                w.frames->push(SealFrame.Expr{ expr: chunk })
             }
             w.frames->push(
-                SealFrame.Pass{ site: id, body: e.body, counter: e.item, index: e.index },
+                SealFrame.Pass{
+                    site: id,
+                    body: e.body,
+                    counter: e.item,
+                    index: e.index,
+                    iterator_call: null,
+                },
             )
             w.frames->push(SealFrame.Expr{ expr: e.list })
         }
+        checked::Stmt.Iterate => {
+            let pass: checked::Iterate = row.iterate
+            let item: checked::Type = pass.call.facts_result ?? checked::ERR
+            let call: checked::OccId = s->open(
+                mut out,
+                checked::Role.Call,
+                checked::ValueType{ source: item, mode: checked::Mode.Value },
+            )
+            // Iterator counts are installed before their item (built-in
+            // walks install their item first).
+            w.frames->push(
+                SealFrame.Pass{
+                    site: id,
+                    body: pass.body,
+                    counter: pass.index,
+                    index: pass.item,
+                    iterator_call: call,
+                },
+            )
+            w.frames->push(SealFrame.ExprEnd{ id: call })
+            w.frames->push(SealFrame.IteratorArgs{ site: call, args: pass.call.args, next: 0 })
+        }
+        checked::Stmt.Yield => w.frames->push(SealFrame.Expr{ expr: row.value })
         checked::Stmt.Break => {}
         checked::Stmt.Continue => {}
         checked::Stmt.Assign => {
@@ -698,6 +825,22 @@ fn (s: mut Seal)->end_statement(
             }
             s.point(mut out, id, checked::PointRole.Returned, 0, [], null)
         }
+        checked::Stmt.Yield => {
+            out->fact_rows()->add_boundary(
+                checked::Boundary{
+                    site: id,
+                    role: checked::BoundaryRole.Yielded,
+                    input: input,
+                    destination: checked::Destination.Mode{ mode: s.result },
+                    adjustment: handed(out, row.value),
+                    ..
+                },
+            )
+            s.point(mut out, id, checked::PointRole.Yielded, 0, [], s.tail)
+            s.point(mut out, id, checked::PointRole.Resumed, 0, [], s.tail)
+            s.point(mut out, id, checked::PointRole.Stopped, 0, [], null)
+        }
+        checked::Stmt.Iterate => s->seal_captures(mut out, id, row.iterate.captures)
         // Each unwinds what its pass holds, to where its loop started.
         checked::Stmt.Break => s.point(mut out, id, checked::PointRole.Break, 0, [], s.loop_base)
         checked::Stmt.Continue => {
@@ -736,10 +879,14 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
             let held: checked::Mode = s.modes[usize(node.kind.local)]
             if held == checked::Mode.ReadPlace || held == checked::Mode.ReadView {
                 mode = held
-            } else if node.type.named_index() != null {
+            } else if (
+                s.drops(out, node.kind.local)
+                || (held == checked::Mode.WritePlace && node.type.named_index() != null)
+            ) {
                 mode = checked::Mode.ReadView
             }
         }
+        checked::ExprKind.ArraySlice => mode = checked::Mode.ReadView
         _ => {}
     }
     let id: checked::OccId = s->open(
@@ -782,6 +929,69 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
         checked::ExprKind.Not => w->operand(id, node.kind.operand)
         checked::ExprKind.BitNot => w->operand(id, node.kind.operand)
         checked::ExprKind.Convert => w->operand(id, node.kind.operand)
+        checked::ExprKind.ArraySlice => w->operand(id, node.kind.operand)
         _ => s->close(mut out, id)
     }
+}
+
+fn binding_id(local: ?u32) ?checked::BindingId {
+    if local == null {
+        return null
+    }
+    return checked::BindingId{ index: local }
+}
+
+fn (s: mut Seal)->seal_captures(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    run: checked::Run<checked::IterCapture>,
+) {
+    for i in 0..<run.count {
+        let capture: checked::IterCapture = out.iter_capture_run(run)[usize(i)]
+        let local: checked::Local = out.local_run(s.locals)[usize(capture.local)]
+        let held: checked::Mode = s.modes[usize(capture.local)]
+        var mode: checked::Mode = held
+        let action: checked::CaptureAction
+        if (
+            held == checked::Mode.ReadView
+            || held == checked::Mode.ReadPlace
+            || held == checked::Mode.WritePlace
+        ) {
+            action = checked::CaptureAction.Forward
+        } else if (
+            local.mutable
+            || s.drops(out, capture.local)
+            || capture.uses.write
+            || capture.uses.move
+            || capture.uses.borrow
+        ) {
+            action = checked::CaptureAction.ShareCell
+            if capture.uses.write || capture.uses.move {
+                mode = checked::Mode.WritePlace
+            } else {
+                mode = checked::Mode.ReadPlace
+            }
+        } else {
+            action = checked::CaptureAction.Snapshot
+        }
+        out->fact_rows()->push_capture(
+            checked::Capture{
+                source: checked::CaptureSource.Binding{
+                    binding: checked::BindingId{ index: capture.local },
+                },
+                role: checked::CaptureRole.Iterator,
+                type: checked::ValueType{ source: local.type, mode: mode },
+                action: action,
+                uses: capture.uses,
+                ..
+            },
+        )
+    }
+    out->fact_rows()->push_capture_site(
+        checked::CaptureSite{
+            site: site,
+            entries: checked::Range{ start: s.capture_count, len: run.count },
+        },
+    )
+    s.capture_count += run.count
 }

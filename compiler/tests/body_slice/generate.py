@@ -10,10 +10,12 @@ checks, and optionally a `fixture.toml`:
   flags = ["--invalid"]   # seam_fixtures.py's flags for recording it; default none
   fast = false            # leave it out of `tools/test.py fast`'s receipt; default in
 
+  body_targets = ["func"] # function rows that must compare equal in the checked image
+
   [diagnostic_exclusions] # bodies whose recorded diagnostics may be skipped, and why
   func = "outside the slice: …"
 
-Each program is written to OUT/<fixture>/NAME.kova and its exclusions to OUT/<fixture>/exclusions.tsv,
+Each program is written to OUT/<fixture>/NAME.kova and its exclusions and targets to text files beside it,
 with `--fast` only those of fast's receipt. OUT/record.toml
 declares their recordings for tools/selfhost/receipts.py, and each is printed as a line `FIXTURE PROGRAM FLAGS...`
 for recording by hand."""
@@ -56,7 +58,7 @@ def main():
     for fixture in sorted(p for p in FIXTURES.iterdir() if p.is_dir() and p.name != '__pycache__'):
         declared = fixture / 'fixture.toml'
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
-        unknown = set(spec) - {'flags', 'fast', 'diagnostic_exclusions'}
+        unknown = set(spec) - {'flags', 'fast', 'body_targets', 'diagnostic_exclusions'}
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
         if args.fast and not spec.get('fast', True):
@@ -74,6 +76,12 @@ def main():
             sys.exit(f'{declared}: diagnostic_exclusions must map body names to single-line reasons')
         path.with_name('exclusions.tsv').write_text(
             ''.join(f'{body}\t{reason}\n' for body, reason in exclusions.items()), encoding='utf-8')
+        targets = spec.get('body_targets', [])
+        if not isinstance(targets, list) or any(
+            not isinstance(body, str) or not body or any(c in body for c in '\t\r\n') for body in targets
+        ) or len(set(targets)) != len(targets):
+            sys.exit(f'{declared}: body_targets must list distinct single-line body names')
+        path.with_name('body_targets.txt').write_text(''.join(f'{body}\n' for body in targets), encoding='utf-8')
         flags = spec.get('flags', [])
         records.append(f'{json.dumps(fixture.name)} = {{ source = {json.dumps(str(path))}, flags = {json.dumps(flags)} }}\n')
         print(fixture.name, path, *flags)

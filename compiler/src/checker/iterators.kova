@@ -1,0 +1,264 @@
+//! Free iterators of scalar values. The same call turns check the header's
+//! arguments; the loop pass then checks like any other pass. The checked
+//! pass supplies its captures, excluding the header and its own locals.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (w: mut BodyWorkspace)->start_yield(
+    arena: ast::Arena,
+    input: BodyInput,
+    rest: ScopeState,
+    y: ast::Yield,
+) !BodyError {
+    if !w.iterator_body || own_mark(arena, y.value) != null {
+        w.refused = "a `yield` outside a scalar iterator or with `own`"
+        return BodyError.OutsideSlice
+    }
+    let hint: ?checked::Type = arg_hint(arena, y.value, input.result ?? checked::ERR)
+    w.frames->push(CheckFrame.Scope{ scope: rest })
+    w.frames->push(CheckFrame.Yield{ node: y })
+    w.frames->push(CheckFrame.Expr{ node: y.value, hint: hint, cond: false })
+}
+
+/// A scalar iterator gives the same type on every pass.
+fn yield_mismatch(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    written: ast::ExprRef,
+    found: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let item: checked::Type = input.result ?? checked::ERR
+    let want: String = input.type_text(item)
+    let got: String = input.type_text(found)
+    let expr: ast::Expr = arena.expr(written)
+    let text: String = expr_text(source, arena, written)
+    let change: String = "make the item type `${got}`"
+    let fix: String
+    let numeric: bool = found.is_int() || found.is_float()
+    if (
+        (numeric && (item.is_int() || item.is_float())) || (found == checked::BOOL && item.is_int())
+    ) {
+        match expr.kind {
+            ast::ExprKind.Bool => {
+                fix = "write the number, as in `yield ${u8(expr.kind.value)}`, or ${change}"
+            }
+            _ => fix = "convert it, as in `yield ${want}(${text})`, or ${change}"
+        }
+    } else if item == checked::BOOL && numeric {
+        fix = "compare it, as in `yield ${text} != 0`, or ${change}"
+    } else {
+        fix = change.clone()
+    }
+    diagnostics->add(
+        source,
+        expr.start,
+        "type-mismatch",
+        "`${input.name}` yields ${diag::an(want)}, but this value is ${diag::an(got)}",
+        own fix,
+    )
+}
+
+/// `return v` checks `v` on its own before the error, and ends this path.
+fn iterator_return(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    at: u32,
+    written: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let expr: ast::Expr = arena.expr(written)
+    let replacement: String = "yield ${source_of(source, arena, written)}"
+    diagnostics->add_edit(
+        source,
+        expr.start,
+        "iterator-return",
+        "`${input.name}` is an iterator: it gives each item with `yield`, and its `return` ends it, so it takes no value",
+        "write `${replacement}`, then `return` on the next line if the iterator ends there",
+        List<diag::Piece>.from([
+            diag::Piece{ start: at, end: expr.end, text: own replacement, .. },
+        ]),
+    )
+}
+
+fn (w: mut BodyWorkspace)->iterator_as_value(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    line: bool,
+    diagnostics: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let sig: ?Callee = input.callee(source, arena, node, target)
+    if sig == null || sig.view != null || sig.owner != null {
+        w.refused = "a call outside a loop header of an attached or view-yielding iterator"
+        return BodyError.OutsideSlice
+    }
+    let name: String = input.call_name(source, arena, node, target)
+    let item: String = w.fresh_name(source, input, "x")
+    let text: String = source_of(source, arena, node)
+    var one = diag::DiagnosticList{ .. }
+    one->add(
+        source,
+        arena.expr(node).start,
+        "iterator-call",
+        "`${name}` is an iterator: it gives its items to a `for` loop, written after `in`, and is no value to keep, pass or call alone",
+        "loop over it: `for ${item} in ${text} {`; to keep its items, push each onto a list in the loop's body",
+    )
+    return try w->habit_after_args(
+        arena,
+        HabitShape.bare(source, arena, node),
+        call_args(arena, node),
+        line,
+        one.items[0].clone(),
+        mut diagnostics,
+    )
+}
+
+fn (w: mut BodyWorkspace)->start_iterator(
+    scope: ScopeState,
+    state: ForState,
+    node: ast::ExprRef,
+    callee: Callee,
+) !BodyError {
+    let item: ?checked::Type = callee.types.ret
+    if callee.view != null || item == null || !scalar(item) {
+        w.refused = "a loop over an iterator that gives views or non-scalar items"
+        return BodyError.OutsideSlice
+    }
+    for formal in callee.types.params {
+        if !scalar(formal.type) || formal.writable || formal.owned {
+            w.refused = "a loop over an iterator with a non-scalar or non-read-only formal"
+            return BodyError.OutsideSlice
+        }
+    }
+    w.iterator_header = node
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.frames->push(CheckFrame.IteratorCall{ state: state })
+    w.frames->push(CheckFrame.Expr{ node: node, hint: null, cond: false })
+}
+
+fn (w: mut BodyWorkspace)->iterator_ready(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: ForState,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    w.iterator_header = null
+    let x: ast::Each = state.items_header()
+    let expr: checked::Expr = out.expr(v)
+    if expr.type == checked::ERR {
+        try w->unbound_names(mut out, source, input, x, mut diagnostics)
+        w->start_items(input, state, diagnostics.items.len())
+        return
+    }
+    let header: ast::ExprRef = x.items.strip_parens(arena)
+    let text: String = source_of(source, arena, header)
+    if w.loop_names(source, arena, input, state.node, x, text, true, mut diagnostics) {
+        try w->unbound_names(mut out, source, input, x, mut diagnostics)
+        w->start_items(input, state, diagnostics.items.len())
+        return
+    }
+    let call: checked::Call
+    match expr.kind {
+        checked::ExprKind.Call => {
+            var resolved: checked::Call = expr.kind.call
+            resolved.facts_result = expr.type
+            call = resolved
+        }
+        _ => panic("an iterator header without a call")
+    }
+    let first: u32 = u32(w.decls.len())
+    let position: ?ast::Name = x.position
+    let other: ?diag::Spelling
+    if position != null {
+        other = position.spelling
+    } else {
+        other = null
+    }
+    let item: ?u32 = try w->loop_name(
+        mut out,
+        source,
+        input,
+        x.item,
+        expr.type,
+        LoopItem{ list: header, role: ItemRole.Yielded, other: other },
+        mut diagnostics,
+    )
+    let idx: ?u32
+    if position != null {
+        idx = try w->loop_name(
+            mut out,
+            source,
+            input,
+            position,
+            checked::USIZE,
+            LoopItem{ list: header, role: ItemRole.Index, other: x.item.spelling },
+            mut diagnostics,
+        )
+    } else {
+        idx = null
+    }
+    let pass = checked::Iterate{
+        occurrence: w.outline,
+        call: call,
+        item: item,
+        index: idx,
+        first: first,
+        captures: checked::Run<checked::IterCapture>{ .. },
+        body: checked::Run<checked::Stmt>{ .. },
+        item_loc: w.loc(source, x.item.start),
+        ..
+    }
+    w.outline = 0
+    w->loop_start(input)
+    w.moves->loop_exit()
+    w.frames->push(CheckFrame.IteratorPass{ node: state.node, loop: pass })
+    w->open_scope(state.node.body, Completion.Pass, diagnostics.items.len())
+}
+
+fn (w: mut BodyWorkspace)->end_iterator(
+    out: mut checked::Bodies,
+    pass: checked::Iterate,
+    block: checked::Block,
+) checked::Iterate!BodyError {
+    let found: ?List<checked::IterCapture> = iterator_captures(out, pass.first, block.stmts)
+    if found == null {
+        w.refused = "an iterator pass using a checked form outside the capture walk"
+        return BodyError.OutsideSlice
+    }
+    // Scalar arguments read a value, but the loop still holds a named
+    // argument to its end. The captured writes tell whether we need that
+    // diagnostic, which also needs the source place of the write.
+    for operand in out.item_run(pass.call.args) {
+        let arg: checked::ExprKind = out.expr(operand).kind
+        match arg {
+            checked::ExprKind.Local => {
+                for capture in found {
+                    if capture.local == arg.local && (capture.uses.write || capture.uses.move) {
+                        w.refused = "an iterator pass changing a place held by its header"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    var sealed: checked::Iterate = pass
+    sealed.captures = out->add_iter_captures(found[0..])
+    sealed.body = block.stmts
+    let end: ?checked::Loc = block.end
+    if end != null {
+        sealed.body_end = out->add_loc(end)
+    }
+    w.outline = pass.occurrence + 1
+    return sealed
+}

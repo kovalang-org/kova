@@ -46,9 +46,8 @@ pub struct BodyInput {
     pub paired_view: bool = false,
     pub twin: bool = false,
     pub place: checked::ResultPlace = checked::ResultPlace.None,
-    /// The type table: the installed prefix's rows, then the package's, as
-    /// declaration collection left them. A body check reads it and makes no
-    /// row: a type it would make takes the body outside the slice.
+    /// The type table: the installed prefix's rows, then the package's.
+    /// Body-created types stay private until their body is published.
     pub types: TypeStore,
     /// The first function declared on a value of each type, other than its
     /// `cleanup`, by the type's declaration row: the function's name after
@@ -448,8 +447,24 @@ enum CheckFrame {
         turn: BoundTurn,
     },
     /// A loop over items waiting for its list's value.
+    IteratorCall {
+        state: ForState,
+    },
+    IteratorPass {
+        node: ast::For,
+        loop: checked::Iterate,
+    },
+    Yield {
+        node: ast::Yield,
+    },
+    IteratorReturn {
+        at: u32,
+        node: ast::ExprRef,
+    },
     Items {
         state: ForState,
+        run: ItemRun,
+        width_of: ?CheckedRun,
     },
     /// A `taskgroup` header waiting for its limit's value.
     GroupLimit {
@@ -465,8 +480,8 @@ enum CheckFrame {
     },
 }
 
-/// The largest frame, a scope, is about sixteen words.
-const CHECK_FRAME_BYTES: usize = 128
+/// Account for the iterator pass frame, which carries a checked header.
+const CHECK_FRAME_BYTES: usize = 224
 
 const DECL_BYTES: usize = 64
 
@@ -495,7 +510,12 @@ pub struct BodyWorkspace {
     /// Arguments of the open calls, innermost last; a call's are published as
     /// one item run when it ends.
     args: work::Work<checked::ExprId>,
-    /// A checked call is in the body, whose facts this port doesn't seal yet.
+    /// The call allowed to name an iterator, while its header is checked.
+    iterator_header: ?ast::ExprRef = null,
+    iterator_body: bool = false,
+    /// The next outlined pass in this body or the innermost iterator pass.
+    outline: u32 = 0,
+    /// The body uses a form whose facts this port does not yet seal.
     unsealed: bool = false,
     /// The first local row of the body being checked.
     locals_base: u32 = 0,
@@ -645,6 +665,9 @@ fn (w: mut BodyWorkspace)->reset() {
     w.c_mark = null
     w.in_operator = false
     w.fixed_signature = false
+    w.iterator_header = null
+    w.iterator_body = false
+    w.outline = 0
     w.receiver_method = null
     w.mem_imported = false
     w.unsealed = false
@@ -663,7 +686,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     source: mut diag::Source,
     file: mut ast::File,
     decl: usize,
-    input: BodyInput,
+    input: mut BodyInput,
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) BodyOutcome!BodyError {
@@ -719,6 +742,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return BodyOutcome.Unparsed
     }
     let mark: checked::BodyMark = out->mark()
+    let types: JobMark = input.types->begin()
     w.locals_base = out.locals_since(mark).start
     w.file = out->intern(source.name)
     for imp in file.imports {
@@ -733,20 +757,26 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         source,
         file.arena,
         materialized,
-        input,
+        mut input,
         block,
         mut diagnostics,
     )
-    if walked.error != null {
+    if walked.error != null || input.types.damaged() != null {
+        input.types->abort(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
-        return walked.error
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        return walked.error ?? BodyError.PrefixDamage
     }
     // A warning's fix this slice doesn't write leaves the body outside it.
     let warned: !BodyError = w->warn_unused(source, file.arena, input, mut diagnostics)
     if warned.error != null {
+        input.types->abort(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         return warned.error
     }
+    input.types->publish(types)
     let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
@@ -776,6 +806,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             formals,
             input.result,
             input.view,
+            w.iterator_body,
             w.modes,
             input.fact_key,
         )
@@ -847,7 +878,7 @@ fn (w: mut BodyWorkspace)->walk(
     source: diag::Source,
     arena: ast::Arena,
     decl: ast::Decl,
-    input: BodyInput,
+    input: mut BodyInput,
     block: ast::Block,
     diagnostics: mut diag::DiagnosticList,
 ) checked::Block!BodyError {
@@ -855,6 +886,7 @@ fn (w: mut BodyWorkspace)->walk(
         ast::Decl.Func => {
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)
             w.in_operator = decl.value.operator != null
+            w.iterator_body = decl.value.iterator_
             let f: ast::Fn = decl.value
             w.fixed_signature = (
                 f.on_value || f.exported != null || f.iterator_ || f.operator != null
@@ -866,6 +898,19 @@ fn (w: mut BodyWorkspace)->walk(
             // The slice's views are of records that move: a number, a `bool`
             // or plain data returned from a function marked `in` has the
             // existing compiler's other rules.
+            if (
+                w.iterator_body
+                && (
+                    input.result == null
+                    || !scalar(input.result)
+                    || input.view != null
+                    || f.on_value
+                    || f.owner != null
+                )
+            ) {
+                w.refused = "an iterator declaration other than a free iterator yielding scalars by value"
+                return BodyError.OutsideSlice
+            }
             if f.place != null {
                 w.refused = "a function returning a writable place"
                 return BodyError.OutsideSlice
@@ -895,6 +940,10 @@ fn (w: mut BodyWorkspace)->walk(
             }
             for i, param in decl.value.params {
                 let ty: checked::Type = input.params[i]
+                if w.iterator_body && (!scalar(ty) || param.mode != null) {
+                    w.refused = "an iterator parameter other than a read-only scalar"
+                    return BodyError.OutsideSlice
+                }
                 let written: ?ast::Mode = param.mode
                 let mode: ParamMode
                 if (
@@ -920,11 +969,11 @@ fn (w: mut BodyWorkspace)->walk(
                     && input.function_type(ty) == null
                     && input.enum_row(ty) == null
                     && input.interface_of(ty) == null
-                    && !input.scalar_slice(ty)
+                    && !input.loop_run(ty)
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s, a record of plain data or that moves, or a raw pointer of the slice"
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a supported slice, array or `List`, a record of plain data or that moves, or a raw pointer of the slice"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
@@ -942,7 +991,17 @@ fn (w: mut BodyWorkspace)->walk(
         if value != null {
             let v: checked::ExprId = value
             value = null
-            try w->resume(mut out, source, arena, base, input, frame, v, mut value, mut diagnostics)
+            try w->resume(
+                mut out,
+                source,
+                arena,
+                base,
+                mut input,
+                frame,
+                v,
+                mut value,
+                mut diagnostics,
+            )
             continue
         }
         match frame {
@@ -1032,6 +1091,10 @@ fn (w: mut BodyWorkspace)->statement(
     }
     match stmt {
         ast::Stmt.Taskgroup => {
+            if w.iterator_body {
+                w.refused = "a `taskgroup` block in an iterator"
+                return BodyError.OutsideSlice
+            }
             try w->taskgroup_statement(
                 mut out,
                 source,
@@ -1042,6 +1105,7 @@ fn (w: mut BodyWorkspace)->statement(
                 mut diagnostics,
             )
         }
+        ast::Stmt.Yield => try w->start_yield(arena, input, scope, stmt.value)
         ast::Stmt.Ret => {
             let r: ast::Return = stmt.value
             if r.go_more.len() != 0 {
@@ -1052,7 +1116,21 @@ fn (w: mut BodyWorkspace)->statement(
                 scope.left = Leave{ at: r.start, kind: LeaveKind.Return }
             }
             let returned: ?ast::ExprRef = r.value
-            let result: ?checked::Type = input.result
+            if w.iterator_body && returned != null {
+                let node: ast::ExprRef = past_own(arena, returned)
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                w.frames->push(CheckFrame.IteratorReturn{ at: r.start, node: returned })
+                w.frames->push(
+                    CheckFrame.Expr{ node: node, hint: alone_hint(arena, node), cond: false },
+                )
+                return
+            }
+            let result: ?checked::Type
+            if w.iterator_body {
+                result = null
+            } else {
+                result = input.result
+            }
             if returned == null {
                 if result == null {
                     w.pending->push(checked::Stmt.Ret{ value: null, loc: w.loc(source, r.start) })
@@ -1162,6 +1240,10 @@ fn (w: mut BodyWorkspace)->statement(
             }
         }
         ast::Stmt.Hold => {
+            if w.iterator_body {
+                w.refused = "a `hold` block in an iterator"
+                return BodyError.OutsideSlice
+            }
             let held: ast::Hold = stmt.value
             if held.body.stmts.count == 0 {
                 w.refused = "a `hold` with an empty block"
@@ -1437,7 +1519,7 @@ fn (w: mut BodyWorkspace)->resume(
     source: diag::Source,
     arena: ast::Arena,
     base: usize,
-    input: BodyInput,
+    input: mut BodyInput,
     frame: CheckFrame,
     v: checked::ExprId,
     value: mut ?checked::ExprId,
@@ -1574,12 +1656,42 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.MatchHead => {
             try w->match_head(mut out, source, arena, input, base, frame.node, v, mut diagnostics)
         }
+        CheckFrame.Yield => {
+            let ty: checked::Type = out.expr(v).type
+            if ty != checked::ERR {
+                if ty == input.result {
+                    w->append(
+                        base,
+                        checked::Stmt.Yield{ value: v, loc: w.loc(source, frame.node.start) },
+                    )
+                } else {
+                    yield_mismatch(source, arena, input, frame.node.value, ty, mut diagnostics)
+                }
+            }
+        }
+        CheckFrame.IteratorReturn => {
+            iterator_return(source, arena, input, frame.at, frame.node, mut diagnostics)
+            w.moves.dead = true
+        }
+        CheckFrame.IteratorCall => {
+            try w->iterator_ready(mut out, source, arena, input, frame.state, v, mut diagnostics)
+        }
         CheckFrame.LoopCond => w->loop_condition(frame.state, v, diagnostics.items.len())
         CheckFrame.Bound => {
             try w->bound(mut out, source, arena, input, frame.state, frame.turn, v, mut diagnostics)
         }
         CheckFrame.Items => {
-            try w->items_ready(mut out, source, arena, input, frame.state, v, mut diagnostics)
+            try w->items_ready(
+                mut out,
+                source,
+                arena,
+                mut input,
+                frame.state,
+                frame.run,
+                frame.width_of,
+                v,
+                mut diagnostics,
+            )
         }
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
@@ -1885,7 +1997,7 @@ fn (w: mut BodyWorkspace)->finish(
             w.require_c_mark(source, input.name, mut diagnostics)
             let result: ?checked::Type = input.result
             let fall: ?FallOff = scope.fall()
-            if result != null && fall != null {
+            if result != null && fall != null && !w.iterator_body {
                 missing_return(
                     source,
                     input.name,
@@ -1931,7 +2043,7 @@ fn (w: mut BodyWorkspace)->finish(
         Completion.MatchArm => {
             w->match_arm_ended(mut out, source, arena, base, scope, done, diagnostics.items.len())
         }
-        Completion.Pass => try w->end_loop(source, base, input, done, mut diagnostics)
+        Completion.Pass => try w->end_loop(mut out, source, base, input, done, mut diagnostics)
         Completion.Group => w->end_group(source, base, scope.resume.decl, scope, done)
     }
     return null
@@ -2464,6 +2576,9 @@ fn (w: mut BodyWorkspace)->warn_unused(
             if item.role == ItemRole.Index {
                 role = "index"
                 fix = "remove it: `for ${other} in ${list} {`"
+            } else if item.role == ItemRole.Yielded && other != "" && other != "_" {
+                role = "item"
+                fix = "name it `_`: `for ${other}, _ in ${list} {`"
             } else if other != "" && other != "_" {
                 role = "item"
                 fix = "count the indices with a range: `for ${other} in 0..<${list}.len() {`"
@@ -2572,6 +2687,7 @@ fn statement_start(arena: ast::Arena, s: ast::Stmt) u32 {
         ast::Stmt.Local => return s.value.start
         ast::Stmt.Assign => return arena.expr(s.value.target).start
         ast::Stmt.Ret => return s.value.start
+        ast::Stmt.Yield => return s.value.start
         ast::Stmt.Expr => return arena.expr(s.value).start
         ast::Stmt.Hold => return s.value.start
         ast::Stmt.For => return s.value.start

@@ -1,0 +1,1 @@
+Free scalar iterators yield, delegate through a nested walk, and bind values and pass counts. Checked captures distinguish reads, read/write updates and write-only stores; a nested pass contributes its captures, not its own locals. The caller exercises break and return, and discards an item with `_`.

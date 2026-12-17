@@ -1,0 +1,1 @@
+Passes bind non-copy items by address as views of a slice or `List`, including inside a chunk. Matching the body and facts checks the view's storage and that it has no drop; the unused-item warnings compare the index-only fixes.

@@ -38,7 +38,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// generated in `INPUTS`, an accepted check's types
 /// for untyped locals with the next check's source, each checked function row
 /// with `core-0.ksc` and each verified graph with `graphs.rows`, and fails if
-/// any comparison differs or a row is unmatched.
+/// any comparison differs, a row is unmatched or a named target did not match.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 5 || (args[1] != "walk" && args[1] != "receipt") {
         panic("usage: body_slice walk IMAGE STD DIR... | receipt IMAGE STD INPUTS DIR...")
@@ -55,9 +55,17 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     var failures: u32 = 0
     for dir in args[first..] {
         let exclusions: ?Map<String, String>
+        var targets = Set<String>.new()
         if receipt {
             let fixture: String = path::basename(path::dirname(dir))
-            exclusions = try read_exclusions("${args[4]}/${fixture}/exclusions.tsv", io)
+            let config: String = "${args[4]}/${fixture}"
+            exclusions = try read_exclusions("${config}/exclusions.tsv", io)
+            let names: String = try load("${config}/body_targets.txt", io)
+            for name in names.split("\n") {
+                if name != "" {
+                    targets->add(name.clone())
+                }
+            }
         } else {
             exclusions = null
         }
@@ -72,12 +80,17 @@ fn replay(args: []String, io: std::Io) !std::IoError {
                 check,
                 !try exists("${dir}/front-${check + 1}.ksf", io),
                 exclusions,
+                mut targets,
                 io,
             )
             check += 1
         }
         if check == 0 {
             panic("no recorded check in ${dir}")
+        }
+        for target in targets.items() {
+            failures += 1
+            try stdout::print("${dir}: required body `${target}` did not match a checked row\n", io)
         }
     }
     if failures != 0 {
@@ -244,6 +257,14 @@ struct Checked {
     peaks: [4]usize = [0, 0, 0, 0],
 }
 
+/// Its written name, qualified when declared on a record.
+fn (f: Checked).qualified_name() String {
+    if f.owner != null {
+        return "${f.owner}.${f.name}"
+    }
+    return f.name.clone()
+}
+
 /// Run check `check` recorded in `dir` over every function of its file, and
 /// return how many of its comparisons differ or are unmatched. Only the
 /// `last` check of an accepted build has a checked image and graphs.
@@ -256,6 +277,7 @@ fn one(
     check: u32,
     last: bool,
     exclusions: ?Map<String, String>,
+    targets: mut Set<String>,
     io: std::Io,
 ) u32!std::IoError {
     let receipt: bool = exclusions != null
@@ -557,6 +579,8 @@ fn one(
         let role: checked::BodyRole
         if sig.twin {
             role = checked::BodyRole.Writable
+        } else if sig.iterator_ {
+            role = checked::BodyRole.Iterator
         } else {
             role = checked::BodyRole.Function
         }
@@ -568,8 +592,17 @@ fn one(
         for param in sig.params {
             params->push(param.type)
         }
+        // Fact packets use the checked image's slot, not the signature's
+        // position in the declaration recording.
+        var slot: u32 = prefix_functions + u32(at)
+        if core_rows != null {
+            let found: ?usize = function_row(core_rows, src.name, span, role)
+            if found != null {
+                slot = prefix_functions + u32(found)
+            }
+        }
         input.span = span
-        input.fact_key = checked::FactKey{ ordinal: prefix_functions + u32(at), .. }
+        input.fact_key = checked::FactKey{ ordinal: slot, .. }
         // Messages name a function attached to a record after the record.
         if sig.twin {
             input.name = sig.name.clone()
@@ -591,7 +624,7 @@ fn one(
             mut src,
             mut file,
             job.decl,
-            input,
+            mut input,
             mut diagnostics,
             io,
         )
@@ -816,6 +849,7 @@ fn one(
             core_rows,
             src,
             dir,
+            mut targets,
             io,
         )
     }
@@ -1199,12 +1233,7 @@ fn skipped_body(
             let fate: Fate = f.fate
             match fate {
                 Fate.Skipped => {
-                    let name: String
-                    if f.owner != null {
-                        name = "${f.owner}.${f.name}"
-                    } else {
-                        name = f.name.clone()
-                    }
+                    let name: String = f.qualified_name()
                     let site: String = "${src.name}:${line}:${col}"
                     let allowed: ?String = exclusions.get(name)
                     if allowed == null {
@@ -1484,9 +1513,10 @@ fn graphs(
         } else {
             let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
             let why: ?String = refusals.get(frame.key)
-            if frame.task_wrapper {
+            let by_variant: ?String = frame.generated
+            if by_variant != null {
                 generated += 1
-                try stdout::print("${site} skipped: generated task wrapper\n", io)
+                try stdout::print("${site} skipped: ${by_variant}\n", io)
             } else if why != null {
                 not_lowered += 1
                 try stdout::print("${site} skipped: ${why}\n", io)
@@ -1509,7 +1539,7 @@ struct Frame {
     ordinal: u32,
     package: String,
     key: String,
-    task_wrapper: bool,
+    generated: ?String,
 }
 
 fn pre_opt_frame(line: String) ?Frame {
@@ -1534,8 +1564,20 @@ fn pre_opt_frame(line: String) ?Frame {
         ordinal: ordinal,
         package: fields[3].clone(),
         key: "${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}",
-        task_wrapper: task_wrapper(fields[9]),
+        generated: generated_variant(fields[9]),
     }
+}
+
+/// These generated bodies have the enclosing body's span but their own
+/// reserved variants, not the graph of the enclosing body.
+fn generated_variant(variant: String) ?String {
+    if variant.starts_with("outline:") && u32.parse(variant.trim_prefix("outline:")) != null {
+        return "generated iterator pass continuation"
+    }
+    if task_wrapper(variant) {
+        return "generated task wrapper"
+    }
+    return null
 }
 
 /// Generated task callbacks carry the enclosing body's key with a reserved
@@ -1565,6 +1607,7 @@ fn checked_receipt(
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
+    targets: mut Set<String>,
     io: std::Io,
 ) u32!std::IoError {
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
@@ -1663,6 +1706,9 @@ fn checked_receipt(
             )
         } else {
             equal += 1
+            if targets.len() != 0 {
+                targets->remove(fn_.qualified_name())
+            }
             try stdout::print(
                 "${dir}: ${label} checked row equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
                 io,
@@ -1927,6 +1973,7 @@ fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
         short: sig.short.clone(),
         owner: sig.owner,
         on_value: sig.on_value,
+        iterator_: sig.iterator_,
         view: sig.view,
         twin: sig.twin,
     }
