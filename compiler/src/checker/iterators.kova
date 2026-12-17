@@ -37,8 +37,7 @@ fn (w: mut BodyWorkspace)->start_yield(
 }
 
 // `yield v`, checked as `return v` of the declared signature: an owner is
-// moved out to the loop, and flow goes on. A view other than a primitive
-// is refused until its checked row matches Zig's.
+// moved out to the loop, a view checked as a view return, and flow goes on.
 fn (w: mut BodyWorkspace)->yield_ready(
     out: mut checked::Bodies,
     source: diag::Source,
@@ -65,12 +64,10 @@ fn (w: mut BodyWorkspace)->yield_ready(
     }
     let k: ?u32 = input.view
     let before: usize = diagnostics.items.len()
+    var given: checked::ExprId = v
     if k != null && !input.types.primitive(ty) {
-        // Zig's checked row of a view yield differs from this one's.
-        w.refused = "a yield of a view other than a primitive"
-        return BodyError.OutsideSlice
-    }
-    if !input.types.primitive(ty) {
+        given = try w->view_return(mut out, source, arena, input, y.value, v, k, mut diagnostics)
+    } else if !input.types.primitive(ty) {
         let span = checked::Span{ start: y.start, end: arena.expr(y.value).end }
         let taken = Taken{
             written: y.value,
@@ -89,11 +86,32 @@ fn (w: mut BodyWorkspace)->yield_ready(
     }
     // A yield from an `in` signature has a borrowed delivery, as a return.
     if k != null {
-        var row: checked::Expr = out.expr(v)
+        var row: checked::Expr = out.expr(given)
         row.intent.output = checked::OutputIntent.Borrow
-        out->set_expr(v, row)
+        out->set_expr(given, row)
     }
-    w->append(base, checked::Stmt.Yield{ value: v, loc: w.loc(source, y.start) })
+    w->append(base, checked::Stmt.Yield{ value: given, loc: w.loc(source, y.start) })
+}
+
+// A loop item that lies only in the parameter `k` names, or in a literal,
+// is returned or yielded as a view of it, with nothing to report.
+fn (w: BodyWorkspace).item_within(item: LocalDecl, k: u32) bool {
+    if item.lies.count == 0 {
+        return false
+    }
+    for i in 0..<usize(item.lies.count) {
+        let q: Within = w.views.rows[usize(item.lies.start) + i]
+        match q {
+            Within.Place => {
+                if q.local != k {
+                    return false
+                }
+            }
+            Within.Static => {}
+            Within.Temp => return false
+        }
+    }
+    return true
 }
 
 // A scalar iterator gives the same type on every pass.
@@ -402,7 +420,7 @@ fn (w: mut BodyWorkspace)->iterator_ready(
     w.outline = 0
     let writes: u32 = u32(w.pass_writes.len())
     for i in 0..<usize(first) {
-        w.pass_writes->push(w.decls[i].writes)
+        w.pass_writes->push(w.decls[i].all_writes())
     }
     w.frames->push(CheckFrame.IteratorPass{ node: state.node, loop: pass, writes: writes })
     w->open_scope(state.node.body, Completion.Pass, diagnostics.items.len())
@@ -467,11 +485,6 @@ fn (w: mut BodyWorkspace)->iterator_item_type(
         w.refused = "a loop over an iterator with unsupported item storage"
         return BodyError.OutsideSlice
     }
-    // Zig's checked row of a pass that owns its item differs from this one's.
-    if callee.view == null && input.types.loop_item_view(t) {
-        w.refused = "a loop over an iterator yielding owned items"
-        return BodyError.OutsideSlice
-    }
 }
 
 // The receiver and the arguments are worked out once and held to the
@@ -525,9 +538,19 @@ fn (w: mut BodyWorkspace)->iterator_item_origin(
                 _ => {}
             }
         }
-        if !scalar(term.type) {
-            w.refused = "an iterator argument computed into storage the loop must hold"
-            return BodyError.OutsideSlice
+        // A value nothing names lives until the call returns, after the
+        // loop. One that lies in a place would hold that place, which Zig
+        // names by its path.
+        let arg: ast::ExprRef = header_arg(arena, header, call.args.count, k)
+        let lies: Lies = w->within_of(out, arena, arg, value)
+        for within in w.views.at(lies) {
+            match within {
+                Within.Place => {
+                    w.refused = "an iterator argument computed from a place the loop must hold"
+                    return BodyError.OutsideSlice
+                }
+                _ => {}
+            }
         }
     }
     if item == null || call.args.count == 0 || !input.types.loop_item_view(t) {
@@ -541,25 +564,27 @@ fn (w: mut BodyWorkspace)->iterator_item_origin(
     if k == null {
         return
     }
-    // The receiver of an attached iterator is the first argument.
+    let origin: ast::ExprRef = header_arg(arena, header, call.args.count, k)
+    w->item_view(mut out, arena, origin, item, out.item_run(call.args)[usize(k)], null, false)
+}
+
+// The written argument `k` of the header's call of `count` arguments: the
+// receiver of an attached iterator is the first.
+fn header_arg(arena: ast::Arena, header: ast::ExprRef, count: u32, k: u32) ast::ExprRef {
     let given: []ast::ExprRef = call_args(arena, header)
-    let origin: ast::ExprRef
-    let form: ast::ExprKind = written.kind
+    let form: ast::ExprKind = arena.expr(header).kind
     match form {
         ast::ExprKind.MethodCall => {
-            if usize(call.args.count) == given.len() + 1 {
+            if usize(count) == given.len() + 1 {
                 if k == 0 {
-                    origin = form.object
-                } else {
-                    origin = given[usize(k) - 1]
+                    return form.object
                 }
-            } else {
-                origin = given[usize(k)]
+                return given[usize(k) - 1]
             }
         }
-        _ => origin = given[usize(k)]
+        _ => {}
     }
-    w->item_view(mut out, arena, origin, item, out.item_run(call.args)[usize(k)], null, false)
+    return given[usize(k)]
 }
 
 // What a borrowed conversion of an argument views: the bytes of a `String`

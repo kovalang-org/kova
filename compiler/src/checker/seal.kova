@@ -157,6 +157,8 @@ enum SealFrame {
         // keeps the call's argument holds, which only its return unwinds.
         item_mode: checked::Mode,
         before_call: ?checked::TailId,
+        // An owned item no name binds, which the pass drops as it starts.
+        unnamed_owner: bool,
     },
     // After a pass's statements: its edges back and out, from `caller`,
     // the path where the loop started; `outer` is the enclosing loop's.
@@ -219,6 +221,7 @@ enum SealFrame {
         mode: checked::Mode,
         origin: bool,
         group: ?checked::BindingId,
+        iterating: bool,
     },
     ForeignArgs {
         site: checked::OccId,
@@ -245,6 +248,8 @@ struct CallFlow {
     start: ?u32 = null,
     origin: ?u32 = null,
     result: checked::Mode,
+    // An iterator's call: what its arguments borrow lives to its return.
+    iterating: bool = false,
 }
 
 enum CallFacts {
@@ -471,6 +476,17 @@ fn (s: Seal).pending_home(
     input: checked::OccId,
     extent: checked::Extent,
 ) checked::PlaceId {
+    let begin = checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 }
+    return s.home_from(mut out, input, extent, begin)
+}
+
+// A temporary owner's home, whose storage begins at `begin`.
+fn (s: Seal).home_from(
+    out: mut checked::Bodies,
+    input: checked::OccId,
+    extent: checked::Extent,
+    begin: checked::Point,
+) checked::PlaceId {
     let place: checked::PlaceId = (
         out
         ->fact_rows()
@@ -489,7 +505,7 @@ fn (s: Seal).pending_home(
     out->fact_rows()->add_storage(
         checked::Storage{
             place: place,
-            begin: checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 },
+            begin: begin,
             extent: extent,
             acquisition: checked::Acquisition.OwnedValue{ site: input },
         },
@@ -499,8 +515,12 @@ fn (s: Seal).pending_home(
 
 // The operand has finished producing an owner. Borrow it until the
 // enclosing statement ends, including any exits from a loop pass.
-fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) {
-    s.owner_home(mut out, input)
+fn (s: mut Seal)->borrow_owner(
+    out: mut checked::Bodies,
+    input: checked::OccId,
+    extent: checked::Extent,
+) {
+    s.pending_home(mut out, input, extent)
     let target = checked::Target.Temporary{ site: input }
     s.point(
         mut out,
@@ -801,7 +821,7 @@ fn (w: mut SealWork)->body(
                 s.failed_try(mut out, frame.site, frame.input, frame.error_action)
                 s->close(mut out, frame.site)
             }
-            SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input)
+            SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input, checked::Extent.Expression)
             SealFrame.BorrowValue => {
                 let input: checked::OccId = out.fact_rows().next(s.mark)
                 w->borrow_run(out, types, frame.operand, input)
@@ -1099,6 +1119,7 @@ fn (w: mut SealWork)->body(
                             mode: mode,
                             origin: flow != null && flow.origin == frame.next,
                             group: frame.group,
+                            iterating: flow != null && flow.iterating,
                         },
                     )
                     w.frames->push(SealFrame.Expr{ expr: arg })
@@ -1134,6 +1155,7 @@ fn (w: mut SealWork)->body(
                     frame.mode,
                     frame.origin,
                     frame.group,
+                    frame.iterating,
                 )
             }
             SealFrame.ForeignArgs => {
@@ -1184,6 +1206,44 @@ fn (w: mut SealWork)->body(
                             checked::Extent.IteratorPass,
                         )
                     }
+                }
+                // An iterator's item that each pass owns anew drops at the
+                // pass's end unless the pass gave it away.
+                let item: ?u32 = frame.index
+                if (
+                    call != null
+                    && item != null
+                    && frame.item_mode == checked::Mode.Value
+                    && s.bindings[usize(item)].drops
+                ) {
+                    s.install(
+                        mut out,
+                        checked::Point{ site: scope, role: checked::PointRole.Install, ordinal: 0 },
+                        item,
+                        true,
+                    )
+                    s->owns(mut out, item)
+                } else if call != null && frame.unnamed_owner {
+                    let begin = checked::Point{
+                        site: scope,
+                        role: checked::PointRole.Install,
+                        ordinal: 0,
+                    }
+                    s.home_from(mut out, call, checked::Extent.IteratorPass, begin)
+                    s.point(
+                        mut out,
+                        scope,
+                        checked::PointRole.Install,
+                        0,
+                        [
+                            checked::Action{
+                                target: checked::Target.Temporary{ site: call },
+                                kind: checked::ActionKind.Drop,
+                                ..
+                            },
+                        ],
+                        s.tail,
+                    )
                 }
                 w.frames->push(
                     SealFrame.PassEnd{
@@ -1308,6 +1368,7 @@ fn (w: mut SealWork)->statement(
                     iterator_call: null,
                     item_mode: checked::Mode.Value,
                     before_call: null,
+                    unnamed_owner: false,
                 },
             )
             let cond: ?checked::ExprId = row.cond
@@ -1327,6 +1388,7 @@ fn (w: mut SealWork)->statement(
                     iterator_call: null,
                     item_mode: checked::Mode.Value,
                     before_call: null,
+                    unnamed_owner: false,
                 },
             )
             w.frames->push(SealFrame.Expr{ expr: r.end })
@@ -1350,6 +1412,7 @@ fn (w: mut SealWork)->statement(
                     iterator_call: null,
                     item_mode: checked::Mode.Value,
                     before_call: null,
+                    unnamed_owner: false,
                 },
             )
             w->borrow_run(out, types, e.list, input)
@@ -1357,6 +1420,15 @@ fn (w: mut SealWork)->statement(
         checked::Stmt.Iterate => {
             let pass: checked::Iterate = row.iterate
             let call: checked::OccId = out.fact_rows().next(s.mark)
+            let mode: checked::Mode = w.call_result_mode(pass.call)
+            let result: ?checked::Type = pass.call.facts_result
+            let unnamed_owner: bool = (
+                pass.item == null
+                && mode == checked::Mode.Value
+                && result != null
+                && !types.is_plain(result)
+                && !types.is_slice(result)
+            )
             // Iterator counts are installed before their item (built-in
             // walks install their item first).
             w.frames->push(
@@ -1366,8 +1438,9 @@ fn (w: mut SealWork)->statement(
                     counter: pass.index,
                     index: pass.item,
                     iterator_call: call,
-                    item_mode: w.call_result_mode(pass.call),
+                    item_mode: mode,
                     before_call: s.tail,
+                    unnamed_owner: unnamed_owner,
                 },
             )
             w->call(mut out, mut s, pass.call, null)
@@ -1804,21 +1877,40 @@ fn (w: SealWork).end_statement(
             s.point(mut out, id, checked::PointRole.Returned, 0, [], null)
         }
         checked::Stmt.Yield => {
+            // A view is lent to the pass, which ends the borrow as it
+            // resumes or stops the iterator, as a returned view is.
+            let borrow: bool = s.result != checked::Mode.Value
+            let adjustment: checked::Adjustment
+            if borrow {
+                adjustment = checked::Adjustment.Borrow
+            } else {
+                adjustment = w.handed(out, types, row.value)
+            }
             out->fact_rows()->add_boundary(
                 checked::Boundary{
                     site: id,
                     role: checked::BoundaryRole.Yielded,
                     input: input,
                     destination: checked::Destination.Mode{ mode: s.result },
-                    adjustment: w.handed(out, types, row.value),
+                    adjustment: adjustment,
                     ..
                 },
             )
+            var end = List<checked::Action>.new()
+            if borrow {
+                end->push(
+                    checked::Action{
+                        target: checked::Target.Temporary{ site: input },
+                        kind: checked::ActionKind.EndBorrow,
+                        ..
+                    },
+                )
+            }
             s.point(mut out, id, checked::PointRole.Yielded, 0, [], s.tail)
-            s.point(mut out, id, checked::PointRole.Resumed, 0, [], s.tail)
-            s.point(mut out, id, checked::PointRole.Stopped, 0, [], null)
+            s.point(mut out, id, checked::PointRole.Resumed, 0, end[0..], s.tail)
+            s.point(mut out, id, checked::PointRole.Stopped, 0, end[0..], null)
         }
-        checked::Stmt.Iterate => s->seal_captures(mut out, id, row.iterate.captures)
+        checked::Stmt.Iterate => s->seal_captures(mut out, types, id, row.iterate.captures)
         // Each unwinds what its pass holds, to where its loop started.
         checked::Stmt.Panic => {
             // A panic does not unwind, even when the path holds live owners.
@@ -2042,17 +2134,18 @@ fn (w: mut SealWork)->prepare_call_flow(
             mode = checked::Mode.ReadView
         }
         // A read-only parameter borrows a temporary owner until the full
-        // expression ends, whatever its type. A result that lies in it, which
-        // the end of the statement leaves dangling, and an iterator's borrow,
-        // which lasts for the loop, are not sealed.
+        // expression ends, whatever its type; an iterator's, until its call
+        // returns after the loop. A result that lies in it, which the end of
+        // the statement leaves dangling, is not sealed.
         if (
             (mode == checked::Mode.ReadView || mode == checked::Mode.ReadPlace)
             && w.owns_value(out, input.types, id)
+            && !(callee != null && callee.iterator_)
         ) {
             if mode == checked::Mode.ReadPlace {
                 return "a call result that lies in a temporary owner"
             }
-            if (callee != null && callee.iterator_) || !input.by_value(arg.type) {
+            if !input.by_value(arg.type) {
                 return "a call borrowing a temporary owner"
             }
         }
@@ -2072,6 +2165,7 @@ fn (w: mut SealWork)->prepare_call_flow(
                 start: u32(start),
                 origin: origin,
                 result: result_mode(origin, place, result ?? checked::VOID),
+                iterating: callee != null && callee.iterator_,
             },
         )
     }
@@ -2127,6 +2221,7 @@ fn (w: SealWork).call_argument(
     mode: checked::Mode,
     origin: bool,
     group: ?checked::BindingId,
+    iterating: bool,
 ) {
     let arg: checked::Expr = out.expr(value)
     var edge = checked::Boundary{
@@ -2169,8 +2264,18 @@ fn (w: SealWork).call_argument(
             edge.borrow_result = parent
         }
     }
-    if mode == checked::Mode.ReadView && w.owns_value(out, types, value) {
-        s->borrow_owner(mut out, input)
+    // An owner an iterator borrows lives until its call returns, after
+    // the loop; any other until the end of the expression.
+    let owner_home: bool = (
+        (mode == checked::Mode.ReadView || (iterating && mode == checked::Mode.ReadPlace))
+        && w.owns_value(out, types, value)
+    )
+    if owner_home {
+        if iterating {
+            s->borrow_owner(mut out, input, checked::Extent.Call)
+        } else {
+            s->borrow_owner(mut out, input, checked::Extent.Expression)
+        }
     }
     if mode == checked::Mode.ReadPlace || mode == checked::Mode.ReadView {
         let base: checked::ProjectionBase = out.fact_rows().operand_base(s.mark, input)
@@ -2185,7 +2290,15 @@ fn (w: SealWork).call_argument(
                     || types.is_slice(arg.type)
                 ) {
                     edge.materialize_argument = true
-                } else {
+                } else if !owner_home {
+                    // A copy with no owner of its own is held as long as
+                    // an owner would be.
+                    let extent: checked::Extent
+                    if iterating {
+                        extent = checked::Extent.Call
+                    } else {
+                        extent = checked::Extent.Expression
+                    }
                     let home: checked::PlaceId = (
                         out
                         ->fact_rows()
@@ -2211,7 +2324,7 @@ fn (w: SealWork).call_argument(
                                 role: checked::PointRole.Acquisition,
                                 ..
                             },
-                            extent: checked::Extent.Expression,
+                            extent: extent,
                             ..
                         },
                     )
@@ -3004,6 +3117,7 @@ fn binding_id(local: ?u32) ?checked::BindingId {
 
 fn (s: mut Seal)->seal_captures(
     out: mut checked::Bodies,
+    types: TypeStore,
     site: checked::OccId,
     run: checked::Run<checked::IterCapture>,
 ) {
@@ -3013,27 +3127,37 @@ fn (s: mut Seal)->seal_captures(
         let held: checked::Mode = s.bindings[usize(capture.local)].mode
         var mode: checked::Mode = held
         let action: checked::CaptureAction
-        if (
-            held == checked::Mode.ReadView
-            || held == checked::Mode.ReadPlace
-            || held == checked::Mode.WritePlace
-        ) {
-            action = checked::CaptureAction.Forward
-        } else if (
-            local.mutable
-            || s.bindings[usize(capture.local)].drops
-            || capture.uses.write
-            || capture.uses.move
-            || capture.uses.borrow
-        ) {
-            action = checked::CaptureAction.ShareCell
+        match held {
+            checked::Mode.Callback, checked::Mode.GroupHandle => {
+                action = checked::CaptureAction.Snapshot
+            }
+            checked::Mode.ItemRun => action = checked::CaptureAction.ShareCell
+            checked::Mode.Value, checked::Mode.Copy => {
+                if (
+                    local.mutable
+                    || local.once
+                    || local.own_
+                    || s.bindings[usize(capture.local)].drops
+                    || capture.uses.write
+                    || capture.uses.move
+                    || capture.uses.borrow
+                ) {
+                    action = checked::CaptureAction.ShareCell
+                } else if types.is_plain(local.type) {
+                    action = checked::CaptureAction.Snapshot
+                } else {
+                    action = checked::CaptureAction.Forward
+                    mode = checked::Mode.ReadView
+                }
+            }
+            _ => action = checked::CaptureAction.Forward
+        }
+        if action == checked::CaptureAction.ShareCell {
             if capture.uses.write || capture.uses.move {
                 mode = checked::Mode.WritePlace
             } else {
                 mode = checked::Mode.ReadPlace
             }
-        } else {
-            action = checked::CaptureAction.Snapshot
         }
         out->fact_rows()->push_capture(
             checked::Capture{

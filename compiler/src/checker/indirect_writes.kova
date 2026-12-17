@@ -1,0 +1,76 @@
+//! Indirect writes (Zig views.zig `writeBacking`/`noteIndirectWrite`): a
+//! change through a writable name, a `lock` with `mut` or an anonymous
+//! function also changes the places it names, though no name of theirs is
+//! written. An iterator pass counts them with direct writes when it marks
+//! what it captures as written.
+
+import kova_selfhost::checked
+
+// A write through `local`, a writable `let` or a `mut` loop item, changes
+// what it names: its origin chain and the places it holds.
+fn (w: mut BodyWorkspace)->write_backing(local: u32) {
+    let l: LocalDecl = w.decls[usize(local)]
+    let origin: ?u32 = l.writable_in
+    if origin == null {
+        return
+    }
+    if origin < local {
+        w->write_origins(origin)
+    }
+    w->write_held(local, l.lies)
+}
+
+// `local` and each writable name it is a place in, outward.
+fn (w: mut BodyWorkspace)->write_origins(local: u32) {
+    var i: u32 = local
+    for {
+        w.decls[usize(i)].indirect_writes += 1
+        let next: ?u32 = w.decls[usize(i)].writable_in
+        if next == null || next >= i {
+            return
+        }
+        i = next
+    }
+}
+
+fn (w: mut BodyWorkspace)->write_held(local: u32, held: Lies) {
+    for k in 0..<usize(held.count) {
+        let q: Within = w.views.rows[usize(held.start) + k]
+        match q {
+            Within.Place => {
+                if q.local != local {
+                    w->write_origins(q.local)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// A write the check knows of that needs no writable name: the data of a
+// `lock` with `mut`, or a capture an anonymous function changes so.
+fn (w: mut BodyWorkspace)->note_indirect_write(local: u32) {
+    w.decls[usize(local)].indirect_writes += 1
+    if w.decls[usize(local)].writable_in != null {
+        w->write_backing(local)
+    } else {
+        let held: Lies = w.decls[usize(local)].lies
+        w->write_held(local, held)
+    }
+}
+
+// What a pass compares to tell whether it changed a local it captures.
+fn (l: LocalDecl).all_writes() u32 {
+    return l.writes + l.indirect_writes
+}
+
+// `lock mut` changes the data its mutex keeps (Zig `lockStmt`).
+fn (w: mut BodyWorkspace)->lock_written(out: checked::Bodies, row: checked::Lock) {
+    if row.read_only {
+        return
+    }
+    let place: ?ReferencePlace = reference_place(out, row.mutex)
+    if place != null {
+        w->note_indirect_write(place.local)
+    }
+}
