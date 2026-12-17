@@ -1,6 +1,4 @@
-//! The cold checker admits the standard output call as a borrowed text and
-//! capability, and publishes the ordinary same-error `try` statement. The
-//! call target comes from the installed declarations, not a body image.
+// Standard output calls and `try` on calls with plain results.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -176,52 +174,117 @@ fn (w: mut BodyWorkspace)->try_line(
     operand: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
+    return try w->finish_try(mut out, src, arena, mut input, node, operand, true, mut diags)
+}
+
+fn (w: mut BodyWorkspace)->finish_try(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    operand: checked::ExprId,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
     let call: checked::Expr = out.expr(operand)
-    let ret: ?checked::Type = input.result
+    if call.type == checked::ERR {
+        return operand
+    }
     let e: ast::Expr = arena.expr(node)
+    let written: ast::ExprRef
+    match e.kind {
+        ast::ExprKind.Try => written = e.kind.value
+        _ => panic("a try turn without `try`")
+    }
+    let target: ast::ExprRef = written.strip_parens(arena)
+    let result: checked::Type = call.type
+    let ret: ?checked::Type = input.result
     match call.kind {
         checked::ExprKind.Call => {
             if (
                 !w.iterator_body
-                && input.installed_callees.get(call.kind.call.func) != null
-                && ret != null
-                && ret.is_union()
+                && w.open_groups.len() == 0
+                && call_syntax(arena.expr(target).kind)
+                && result.is_union()
+                && w.seal.plain_call_operand(call)
+                && (error_only(result) || scalar_success(result))
             ) {
-                if call.type.union_error() != ret.union_error() {
-                    match e.kind {
-                        ast::ExprKind.Try => {
-                            try w->stream_try_wrap(
-                                src,
-                                mut input,
-                                e.start,
-                                source_of(src, arena, e.kind.value.strip_parens(arena)),
-                                call.type.union_error(),
-                                ret.union_error(),
-                                mut diags,
-                            )
-                        }
-                        _ => panic("a stream try turn without `try`")
-                    }
+                let error: checked::Type = result.union_error()
+                let value: checked::Type = result.union_value()
+                if (
+                    line
+                    && ret != null
+                    && ret.is_union()
+                    && error != ret.union_error()
+                    && error_only(result)
+                    && input.installed_callees.get(call.kind.call.func) != null
+                ) {
+                    try w->stream_try_wrap(
+                        src,
+                        mut input,
+                        e.start,
+                        source_of(src, arena, target),
+                        error,
+                        ret.union_error(),
+                        mut diags,
+                    )
                     return null
                 }
-                w->note_fact_gap("a `try` statement")
-                return out->add_expr(
-                    checked::Expr{
-                        type: checked::VOID,
-                        kind: checked::ExprKind.Try{
-                            operand: operand,
-                            ret: ret,
-                            loc: w.loc(src, e.start),
+                // The failure edge can unwind existing locals, but cannot yet
+                // acquire an owned error payload. Tests also need a formatter.
+                if (
+                    input.types.is_plain(error)
+                    && (
+                        (ret != null && ret.is_union() && ret.union_error() == error)
+                        || (w.test_body && input.types.type_name(error) == "std::IoError")
+                    )
+                    && (line || value != checked::VOID || w.returns_unit_try(arena, node, ret))
+                ) {
+                    return out->add_expr(
+                        checked::Expr{
+                            type: value,
+                            kind: checked::ExprKind.Try{
+                                operand: operand,
+                                ret: ret,
+                                loc: w.loc(src, e.start),
+                            },
+                            ..
                         },
-                        ..
-                    },
-                )
+                    )
+                }
             }
         }
         _ => {}
     }
-    w.refused = "a `try` statement outside the stream call slice"
+    if line {
+        w.refused = "a `try` statement outside the stream call slice"
+    } else {
+        w.refused = "a `try` on a call that did not reject"
+    }
     return BodyError.OutsideSlice
+}
+
+fn (w: BodyWorkspace).returns_unit_try(
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    ret: ?checked::Type,
+) bool {
+    if ret == null || !error_only(ret) {
+        return false
+    }
+    match arena.expr(node).kind {
+        ast::ExprKind.Try => {}
+        _ => return false
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Ret => return parent.value.strip_parens(arena) == node
+        _ => return false
+    }
 }
 
 fn (w: mut BodyWorkspace)->stream_try_wrap(
