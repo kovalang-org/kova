@@ -3,13 +3,19 @@
 //! image file and reads how setup went from the report's first byte once the helper ends, which
 //! tells a setup failure (status 125 and a byte) from any exit of the program. The compiler's
 //! command line, caches and workers never start here. Loading the image and entering it are
-//! the loader's; until it is ported, a request that passes every check here reports
-//! `Setup.Unsupported`.
+//! the loader's (`link::load_image`) on this process's own pages (`Pages`), bound to the shared
+//! runtime (`Runtime`); a forked run's test server isn't ported, and reports `Setup.Unsupported`,
+//! as does every request on a host without a loader.
 
 import c
 import std
+import std::hex
+import std::path
 import kova_selfhost::host
 import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::store
+import kova_selfhost::target
 
 pub const HELPER_FLAG: String = "--internal-native-helper"
 pub const HELPER_ARGV0: String = "kova:exec-helper"
@@ -109,9 +115,15 @@ fn (setup: Setup).report() {
     c::kova_host_report_set(setup.byte())
 }
 
-/// Checks the request and the process for it: the image and its request, the runtime pin, the
-/// lifeline, the launch state. What fails says how (`Setup`).
+/// Checks the request and the process for it (the image and its request, the runtime pin, the
+/// lifeline), opens the runtime, restores the launch state, loads the image and enters it. What
+/// fails says how (`Setup`); an image entered ends the process.
 fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
+    // The runtime's start puts its own alternate stack in place, as in a written program.
+    if !no_alt_stack() {
+        close_runtime(runtime)
+        return Setup.Failed
+    }
     let bytes: ?List<u8> = read_image(fd)
     if bytes == null {
         close_runtime(runtime)
@@ -132,6 +144,8 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
         close_runtime(runtime)
         return Setup.Invalid
     }
+    let backend: host::IoBackend
+    let forked: bool
     match req.entry {
         image::Entry.TestCase => {
             let line = host::Lifeline{ parent: i32.wrap(req.entry.parent), guard: req.entry.guard }
@@ -139,6 +153,8 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
                 close_runtime(runtime)
                 return Setup.Failed
             }
+            backend = req.entry.launch.backend
+            forked = false
         }
         image::Entry.Tests => {
             // Its servers and tests hold the guard's pipe too.
@@ -154,15 +170,264 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
                 close_runtime(runtime)
                 return Setup.Failed
             }
+            backend = req.entry.tests.backend
+            forked = true
         }
-        image::Entry.Program => {}
+        image::Entry.Program => {
+            backend = req.entry.program.backend
+            forked = false
+        }
     }
-    close_runtime(runtime)
+    // A forked run's test server isn't ported: its launcher starts each test's own helper.
+    if forked || !hosts_images() {
+        close_runtime(runtime)
+        if host::LaunchState.parse(spec).error != null {
+            return Setup.Failed
+        }
+        return Setup.Unsupported
+    }
+    let opened: ?Runtime = open_runtime(req.mode, backend, req.checked_heap, runtime)
+    if opened == null {
+        return Setup.RuntimeMissing
+    }
+    var rt: Runtime = own opened
+    // The caller's launch state, before user code.
     let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(spec)
-    if state.error != null {
+    if state.error != null || state.restore(null).error != null {
         return Setup.Failed
     }
-    return Setup.Unsupported
+    if req.checked_heap {
+        match heap_check(rt.library()) {
+            0 => {}
+            1 => return Setup.RuntimeMissing
+            _ => return Setup.Failed
+        }
+    }
+    let destination: ?String = take_placement()
+    var pages = Pages.new()
+    let loaded: link::Loaded!link::LoadError = link::load_image(
+        packet.pool(),
+        req.image,
+        req.root,
+        host_arch(),
+        [],
+        mut pages,
+        mut rt,
+        destination != null,
+    )
+    if loaded.error != null {
+        if loaded.error == link::LoadError.OutOfMemory {
+            return Setup.Oom
+        }
+        return Setup.Unsupported
+    }
+    if destination != null {
+        write_receipt(destination, packet, loaded.placement)
+    }
+    rt.register_table(loaded.base + loaded.pc_table.offset, loaded.pc_table.size)
+    let entry: u64 = loaded.base + loaded.entry_offset
+    match req.entry {
+        image::Entry.TestCase => return enter_test(packet, req.entry.launch, rt, entry)
+        image::Entry.Program => return enter_program(packet, req.entry.program, rt, entry)
+        image::Entry.Tests => return Setup.Unsupported
+    }
+}
+
+/// Whether this host loads images in memory.
+#c(never_blocks)
+fn hosts_images() bool {
+    return c::kova_hosted_supported()
+}
+
+#c(never_blocks)
+fn no_alt_stack() bool {
+    return c::kova_hosted_no_alt_stack()
+}
+
+/// The architecture this process runs on.
+#c(never_blocks)
+fn host_arch() target::Arch {
+    if (c::kova_host_machine() & 1) != 0 {
+        return target::Arch.Arm64
+    }
+    return target::Arch.X8664
+}
+
+/// The runtime of `mode`, `backend` and the checking heap, beside this executable, or the
+/// pinned one (`pinned`'s file, which is closed); null where it doesn't open.
+#c(thread_bound)
+fn open_runtime(
+    mode: image::RuntimeMode,
+    backend: host::IoBackend,
+    checked_heap: bool,
+    pinned: ?i32,
+) ?Runtime {
+    var exe = List<u8>.filled(4096, 0)
+    let n: usize = c::kova_hosted_exe(mut exe, exe.len())
+    if n == 0 || n >= exe.len() {
+        close_runtime(pinned)
+        return null
+    }
+    exe->keep_first(n)
+    let bin: String = path::dirname(String.from(own exe)).clone()
+    let runtime: host::Runtime
+    match mode {
+        image::RuntimeMode.Dev => runtime = host::Runtime.Dev
+        image::RuntimeMode.Release => runtime = host::Runtime.Release
+    }
+    // A cacheable miss must execute the same runtime file the parent hashed.
+    let file: String
+    if pinned != null {
+        file = "/proc/self/fd/${pinned}"
+    } else {
+        file = runtime.path(bin, backend, target::Os.Linux, checked_heap)
+    }
+    let opened: ?Runtime = Runtime.open(file, runtime, own bin)
+    close_runtime(pinned)
+    return opened
+}
+
+#c(thread_bound)
+fn heap_check(handle: u64) i32 {
+    return c::kova_hosted_heap_check(handle)
+}
+
+/// The placement receipt's directory, which the environment names, and the recorders'
+/// controls dropped from the environment, which user code then doesn't see.
+#c(never_blocks)
+fn take_placement() ?String {
+    let entries: List<String> = host::environment()
+    let destination: ?String = host::env_value(entries, host::PLACEMENT_ENV)
+    var drop = List<u8>.filled(entries.len(), 0)
+    var any = false
+    for i, entry in entries {
+        if host::is_recorder_entry(entry) {
+            drop[i] = 1
+            any = true
+        }
+    }
+    if any {
+        c::kova_hosted_drop_environ(drop, drop.len())
+    }
+    return destination
+}
+
+/// Writes the placement receipt into `dir`, an absolute path: `program.tsv`, or a test's
+/// `test-<digest>.tsv`, named by its qualified entry, not its arrival order, process or place
+/// in the image. Nothing is written for a test whose entry has no name; a write that fails is
+/// skipped.
+#c(thread_bound)
+fn write_receipt(dir: String, packet: image::Packet<image::Request>, rows: String) {
+    if !dir.starts_with("/") {
+        return
+    }
+    let req: image::Request = packet.rows
+    let file: String
+    match req.entry {
+        image::Entry.Program => file = "program.tsv"
+        image::Entry.Tests => file = "test-server.tsv"
+        image::Entry.TestCase => {
+            let f: image::Fragment = req.image.fragments()[usize(req.root.fragment)]
+            let sym: image::Symbol = req.image.symbols(f)[usize(req.root.symbol)]
+            let name: image::Name
+            match sym.linkage {
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+                _ => return
+            }
+            var wire = List<u8>.new()
+            if (
+                image::put_name_row(
+                    mut wire,
+                    packet.bytes(name.scope),
+                    packet.bytes(name.spelling),
+                ).error
+                != null
+            ) {
+                return
+            }
+            let digest: [32]u8 = store::blake3(wire)
+            file = "test-${hex::encode(digest[0..<16])}.tsv"
+        }
+    }
+    // As the existing helper joins them: one `/` between, whether `dir` ends with one or not.
+    var at: String = dir.trim_suffix("/").clone()
+    at->append("/${file}")
+    c::kova_hosted_write_file(at.bytes(), at.len(), rows.bytes(), rows.len())
+}
+
+/// Enters the test at `entry`: its runtime's start as a test's, its seed, its module directory
+/// where it does real I/O, its simulated world where it has one. Ends the process with the
+/// test's status.
+#c(thread_bound)
+fn enter_test(
+    packet: image::Packet<image::Request>,
+    t: image::Test,
+    rt: Runtime,
+    entry: u64,
+) Setup {
+    var simulated = false
+    var testdata = List<u8>.new()
+    match t.capability {
+        image::TestIo.Simulated => {
+            simulated = true
+            testdata->append(packet.bytes(t.capability.testdata))
+        }
+        _ => {}
+    }
+    if !c::kova_hosted_child(rt.library(), 1, rt.hashes, simulated) {
+        return Setup.RuntimeMissing
+    }
+    Setup.Ready.report()
+    match t.capability {
+        image::TestIo.Real => {
+            let cwd: []u8 = packet.bytes(t.capability.cwd)
+            let err: i32 = c::kova_hosted_chdir(cwd, cwd.len())
+            if err != 0 {
+                host::fatal(
+                    "could not enter the test's module directory `${String.over(cwd)}`: ${host::errno_name(err)}",
+                )
+            }
+        }
+        _ => {}
+    }
+    var note = List<u8>.new()
+    let has_note: bool = t.note != null
+    if t.note != null {
+        note->append(packet.bytes(t.note))
+    }
+    c::kova_hosted_run_test(entry, t.seed, has_note, note, note.len(), testdata, testdata.len())
+    return Setup.Failed
+}
+
+/// Enters the program's `main` at `entry` with its arguments. Ends the process with its status.
+#c(thread_bound)
+fn enter_program(
+    packet: image::Packet<image::Request>,
+    p: image::Program,
+    rt: Runtime,
+    entry: u64,
+) Setup {
+    if !c::kova_hosted_child(rt.library(), 0, rt.hashes, false) {
+        return Setup.RuntimeMissing
+    }
+    var bytes = List<u8>.new()
+    var lens = List<u64>.new()
+    for arg in p.argv {
+        let b: []u8 = packet.bytes(arg)
+        bytes->append(b)
+        lens->push(u64(b.len()))
+    }
+    Setup.Ready.report()
+    c::kova_hosted_run_program(
+        entry,
+        p.status == image::ExitStatus.ReturnedU8,
+        bytes,
+        bytes.len(),
+        lens,
+        lens.len(),
+    )
+    return Setup.Failed
 }
 
 /// Whether a pinned runtime can't serve `entry`: a program, or a test that does real I/O.

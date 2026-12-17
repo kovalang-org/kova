@@ -5,7 +5,8 @@
   launch_receipt.py --host linux-arm64|macos [--at REF] [--only NAME ...]
 
 KOVA is a Zig-built host install's `bin/kova`. The receipt builds the port's launcher,
-compiler/tests/launch_slice, and tools/selfhost/launch_probe with KOVA in OUT (which must be new). The probe
+compiler/tests/launch_slice, the hosted helper compiler/tests/hosted_load and tools/selfhost/launch_probe with
+KOVA in OUT (which must be new). The probe
 writes what it found as it started, before its runtime changed any of it: its arguments, its open descriptors,
 their kinds and close-on-exec flags, its ignored, handled and blocked signals, its core and open-file limits,
 its parent-death signal (Linux), whether it leads its own process group and its `KOVA_`/`PROBE_` environment.
@@ -268,7 +269,8 @@ def rows(exe):
         Helper('helper-garbage-runtime', ['0', '{image}', '{report}', '{runtime}'], image=b'KOVALA\n\0\0'),
     ]
     valid = Helper('helper-valid-request', ['0', '{image}', '{report}'])
-    valid.skip = 'a request that passes the checks is loaded and entered, which the port does not do yet'
+    valid.skip = ('loading and entering a request that passes the checks is compiler/tests/hosted_load\'s receipt, '
+                  'which sends the requests the installed compiler builds')
     helper.append(valid)
     if LINUX:
         helper.append(Helper('helper-unsealed-image', ['0', '{image}', '{report}'], image=b'KOVALA\n\0',
@@ -289,6 +291,7 @@ def receipt(kova, out, only):
     shutil.copytree(ROOT / 'compiler', out / 'compiler', ignore=shutil.ignore_patterns('kova-out'))
     shutil.copytree(HERE / 'launch_probe', out / 'probe', ignore=shutil.ignore_patterns('kova-out'))
     build(kova, out / 'compiler/tests/launch_slice', out / 'slice')
+    build(kova, out / 'compiler/tests/hosted_load', out / 'hosted')
     build(kova, out / 'probe', out / 'probe-bin')
     slice_bin, exe = str(out / 'slice/launch_slice'), str(out / 'probe-bin/launch_probe')
     tmp = out / 'tmp'
@@ -304,7 +307,8 @@ def receipt(kova, out, only):
             print(lines[-1], flush=True)
             continue
         if row.kind in ('helper', 'guarded'):
-            zig, port = row.run(kova, out / 'probe'), row.run(slice_bin, out / 'probe')
+            binary = str(out / 'hosted/hosted_load') if row.kind == 'helper' else slice_bin
+            zig, port = row.run(kova, out / 'probe'), row.run(binary, out / 'probe')
         else:
             zig = run(argv_of(row, kova, exe, True), row, out / 'probe', tmp)
             port = run(argv_of(row, slice_bin, exe, False), row, out / 'probe', tmp)

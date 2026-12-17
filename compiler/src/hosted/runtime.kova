@@ -1,0 +1,121 @@
+//! The shared runtime a hosted image runs on, beside GNU's C library, and the names it binds:
+//! only this knows the install's shared libraries and opens them. Nothing here starts runtime
+//! state; entering the image does (`helper.kova`).
+
+import c
+import kova_selfhost::abi
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+/// A runtime opened, and std's C modules opened as an image imports from them.
+pub struct Runtime implements link::Resolver {
+    handle: u64,
+    pub mode: host::Runtime,
+    /// The image reads the hash seed: its start sets it.
+    pub hashes: bool = false,
+    /// The install's `bin` directory, which holds std's C modules.
+    bin: String,
+    modules: List<StdModule>,
+}
+
+struct StdModule {
+    name: String,
+    handle: u64,
+}
+
+/// The runtime at `path`, or null where it doesn't open.
+#c(thread_bound)
+pub fn Runtime.open(path: String, mode: host::Runtime, bin: own String) ?Runtime {
+    let handle: u64 = c::kova_hosted_open(path.bytes(), path.len())
+    if handle == 0 {
+        return null
+    }
+    return Runtime{ handle: handle, mode: mode, bin: own bin, modules: List<StdModule>.new(), .. }
+}
+
+pub fn (rt: Runtime).library() u64 {
+    return rt.handle
+}
+
+/// Generated code imports functions, and one word of data, the hash seed it reads: an import
+/// binds to code of the runtime or of a module of std's C, never to other data or to
+/// thread-local storage.
+pub fn (rt: mut Runtime)->lookup(
+    scope: []u8,
+    spelling: []u8,
+    storage: image::Storage,
+) abi::Binding!link::LoadError {
+    if storage != image::Storage.Ordinary {
+        return link::LoadError.Unsupported
+    }
+    let from: String = String.over(scope)
+    let name: String = String.over(spelling)
+    let handle: u64
+    if from.starts_with(image::STD_C_PREFIX) {
+        handle = try rt->module(from[image::STD_C_PREFIX.len()..])
+    } else if from == "runtime" {
+        handle = rt.handle
+    } else {
+        return link::LoadError.Unsupported
+    }
+    let seed: bool = handle == rt.handle && name == image::HASH_SEED_SPELLING
+    if (
+        seed
+        || (handle == rt.handle && (name == "kova_os_hash_seed" || name == "kova_os_hash_bytes"))
+    ) {
+        rt.hashes = true
+    }
+    let address: u64 = symbol(handle, name)
+    if address == 0 || (!seed && !in_code(address)) {
+        return link::LoadError.Unsupported
+    }
+    return abi::Binding.Ordinary{ address: address }
+}
+
+/// The handle of std's C module `name`, opened the first time an image asks for it. Its
+/// shared library is `kova-runtime/std/<name>.so` under the install's `bin`; a name that
+/// isn't a module's directory under std's root is none.
+#c(thread_bound)
+fn (rt: mut Runtime)->module(name: String) u64!link::LoadError {
+    for m in rt.modules {
+        if m.name == name {
+            return m.handle
+        }
+    }
+    if name == "" || name.starts_with("/") {
+        return link::LoadError.Unsupported
+    }
+    for part in name.split("/") {
+        if part == "" || part == "." || part == ".." {
+            return link::LoadError.Unsupported
+        }
+    }
+    let path: String = host::std_path(rt.bin, name, target::Os.Linux)
+    let handle: u64 = c::kova_hosted_open(path.bytes(), path.len())
+    if handle == 0 {
+        return link::LoadError.Unsupported
+    }
+    rt.modules->push(StdModule{ name: name.clone(), handle: handle })
+    return handle
+}
+
+#c(thread_bound)
+fn symbol(handle: u64, name: String) u64 {
+    return c::kova_hosted_symbol(handle, name.bytes(), name.len())
+}
+
+#c(thread_bound)
+fn in_code(address: u64) bool {
+    return c::kova_hosted_in_code(address)
+}
+
+/// Hands a development runtime the PC table's rows the loader laid out; a release runtime
+/// has no traces.
+#c(thread_bound)
+pub fn (rt: Runtime).register_table(at: u64, size: u64) {
+    if rt.mode == host::Runtime.Dev && size != 0 {
+        c::kova_hosted_register_table(rt.handle, at, size)
+    }
+}

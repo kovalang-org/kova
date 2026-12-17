@@ -1,0 +1,449 @@
+//! The hosted load receipt: each row is a `kova run` or `kova test` of the installed compiler,
+//! run twice, its hosted helpers once the installed `kova` itself and once this program, which
+//! is the port's hosted helper. The installed compiler builds the image and sends the request
+//! both times; `redirect.c` records each spawn and starts this program in place of `kova` for
+//! the second leg. Each port spawn needs its own acknowledgment, even where setup refuses.
+
+import std
+import std::fs
+import std::process
+import std::stderr
+import std::stdout
+import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::image
+
+const ACK: String = "kova-hosted-helper\n"
+
+/// `hosted_load receipt --bin BIN --in IN`: the rows `generate.py` wrote under `IN/rows`, in
+/// name order, with the install in `BIN`. Started as a hosted helper, it is one.
+fn main(args: []String, io: std::Io) u8 {
+    if args.len() >= 2 && args[1] == hosted::HELPER_FLAG {
+        let dir: ?String = host::env_value(host::environment(), host::PLACEMENT_ENV)
+        if args[0] == hosted::HELPER_ARGV0 && dir != null && acknowledge(dir, io).error != null {
+            return 125
+        }
+        return hosted::helper_main(args)
+    }
+    if args.len() != 6 || args[1] != "receipt" || args[2] != "--bin" || args[4] != "--in" {
+        stderr::print("usage: hosted_load receipt --bin BIN --in IN\n", io)
+        return 2
+    }
+    let tally: Tally!std::IoError = receipt(args[3], args[5], io)
+    if tally.error != null {
+        stderr::print("receipt: ${tally.error}\n", io)
+        return 1
+    }
+    let t: Tally = tally
+    if (
+        stdout::print(
+            "hosted_load: ${t.expected} expected, ${t.matched} matched, ${t.unmatched} unmatched, ${t.skipped} skipped\n",
+            io,
+        ).error
+        != null
+    ) {
+        return 1
+    }
+    if t.unmatched != 0 {
+        return 1
+    }
+    return 0
+}
+
+/// Written before setup checks, to a directory that belongs to this spawn alone.
+fn acknowledge(dir: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open("${dir}/ack", fs::IfExists.Fail, io)
+    try file->write(ACK, io)
+}
+
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+}
+
+/// What a leg of a row gave.
+struct Leg {
+    exit: String,
+    stdout: String,
+    stderr: String,
+    placement: String,
+    request: String,
+    spawns: usize,
+    acks: usize,
+    controls: usize,
+}
+
+fn receipt(bin: String, inn: String, io: std::Io) Tally!std::IoError {
+    let helper: ?String
+    if host::runs_on_linux() {
+        helper = try install_helper(bin, inn, io)
+    } else {
+        helper = null
+    }
+    var tally = Tally{ .. }
+    let rows: List<fs::DirEntry> = (try fs::readdir("${inn}/rows", io)) ?? List<fs::DirEntry>.new()
+    for entry in rows {
+        let row = "${inn}/rows/${entry.name}"
+        tally.expected += 1
+        let skip: ?String = try optional("${row}/skip", io)
+        if skip != null {
+            tally.skipped += 1
+            try stdout::print("${entry.name}\tskipped\t${skip}", io)
+            continue
+        }
+        let words: List<String> = lines(try load("${row}/args", io))
+        let edit: ?String = try optional("${row}/edit", io)
+        let sent: ?String
+        if edit != null {
+            let edited: ?String = try edit_request(inn, edit, "${row}/sent.request", io)
+            if edited != null {
+                tally.unmatched += 1
+                try stdout::print("${entry.name}\tunmatched\t${edited}\n", io)
+                continue
+            }
+            sent = "${row}/sent.request"
+        } else {
+            sent = null
+        }
+        let mask: bool = (try optional("${row}/mask", io)) != null
+        let zig: Leg = try run_leg(bin, inn, row, "zig", null, sent, words, mask, io)
+        let port: Leg = try run_leg(bin, inn, row, "port", helper, sent, words, mask, io)
+        var differ = List<String>.new()
+        if zig.spawns == 0 || zig.spawns != port.spawns {
+            differ->push("helper spawns: zig ${zig.spawns}, port ${port.spawns}")
+        }
+        if zig.acks != 0 || port.acks != port.spawns {
+            differ->push(
+                "helper acknowledgments: zig ${zig.acks}, port ${port.acks}/${port.spawns}",
+            )
+        }
+        if sent != null && (zig.spawns != 1 || zig.controls != 1 || port.controls != 1) {
+            differ->push("each control must send the substituted bytes and report Unsupported")
+        }
+        if sent == null && receipts(port.placement) != port.spawns {
+            differ->push("each port helper must publish a placement receipt")
+        }
+        if zig.exit != port.exit {
+            differ->push("exit: zig ${zig.exit}, port ${port.exit}")
+        }
+        if zig.stdout != port.stdout {
+            differ->push("stdout:\n--- zig\n${zig.stdout}--- port\n${port.stdout}")
+        }
+        if zig.stderr != port.stderr {
+            differ->push("stderr:\n--- zig\n${zig.stderr}--- port\n${port.stderr}")
+        }
+        if zig.placement != port.placement {
+            differ->push("placement:\n--- zig\n${zig.placement}--- port\n${port.placement}")
+        }
+        if zig.request != port.request {
+            differ->push("the requests sent differ")
+        }
+        if differ.len() == 0 {
+            tally.matched += 1
+            let note: String
+            if mask {
+                note = ", a repeated frame's count masked"
+            } else {
+                note = ""
+            }
+            try stdout::print(
+                "${entry.name}\tmatched\t${zig.exit}, ${receipts(zig.placement)} placement receipts${note}\n",
+                io,
+            )
+        } else {
+            tally.unmatched += 1
+            try stdout::print("${entry.name}\tunmatched\t${join(differ, "; ")}\n", io)
+        }
+    }
+    return tally
+}
+
+/// This program, copied into `IN/bin` beside a link to the install's runtimes: a helper loads
+/// the runtime beside its own file.
+fn install_helper(bin: String, inn: String, io: std::Io) String!std::IoError {
+    let me: String = try process::executable(io)
+    let dir = "${inn}/bin"
+    try fs::mkdir(dir, io)
+    let copy = "${dir}/hosted_load"
+    if (try fs::stat(copy, io)) == null {
+        var from = try fs::FileReader.open(me, io)
+        let bytes: String = try from->read_all(usize(u32.MAX), io)
+        var to = try fs::FileWriter.open_mode(copy, fs::IfExists.Fail, 0o755, io)
+        try to->write(bytes, io)
+        try fs::symlink("${bin}/kova-runtime", "${dir}/kova-runtime", io)
+    }
+    return copy
+}
+
+/// Runs the row's command line with the installed `kova` in the leg's copy of its sources,
+/// in a cache of its own; `helper`: the program started in place of `kova` as its helper;
+/// `sent`: the request sent in place of the one built.
+fn run_leg(
+    bin: String,
+    inn: String,
+    row: String,
+    leg: String,
+    helper: ?String,
+    sent: ?String,
+    words: []String,
+    mask: bool,
+    io: std::Io,
+) Leg!std::IoError {
+    let at = "${row}/${leg}"
+    var command = process::Command.new("${bin}/kova", words)
+    command.cwd = "${at}/work"
+    command.env->put("LD_PRELOAD", "${inn}/redirect.so")
+    command.env->put("XDG_CACHE_HOME", "${at}/cache")
+    let kept = "${at}/spawns"
+    try fs::mkdir(kept, io)
+    command.env->put("KOVA_HOSTED_RECEIPT_KEEP", kept)
+    if helper != null {
+        command.env->put("KOVA_HOSTED_RECEIPT_HELPER", helper)
+    }
+    if sent != null {
+        command.env->put("KOVA_HOSTED_RECEIPT_SEND", sent)
+    }
+    let out: process::Output = try command.run(process::Stdin.Empty, io)
+    var err: String = out.stderr.clone()
+    if mask {
+        err = masked(err)
+    }
+    let edited: ?String
+    if sent != null {
+        edited = try load(sent, io)
+    } else {
+        edited = null
+    }
+    var requests = List<String>.new()
+    var placement = List<String>.new()
+    var acks: usize = 0
+    var controls: usize = 0
+    let spawns: List<fs::DirEntry> = (try fs::readdir(kept, io)) ?? List<fs::DirEntry>.new()
+    for record in spawns {
+        let dir = "${kept}/${record.name}"
+        let bytes: String = try load("${dir}/request", io)
+        if (try optional("${dir}/ack", io)) == ACK {
+            acks += 1
+        }
+        if edited != null && bytes == edited {
+            let setup: ?String = try optional("${dir}/setup", io)
+            if setup == String.over([hosted::Setup.Unsupported.byte()]) {
+                controls += 1
+            }
+        }
+        let files: List<fs::DirEntry> = (try fs::readdir(dir, io)) ?? List<fs::DirEntry>.new()
+        for f in files {
+            if f.name.ends_with(".tsv") {
+                let text: String = try load("${dir}/${f.name}", io)
+                placement->push("${f.name}\t${text.len()}\n${text}")
+            }
+        }
+        requests->push(normalize_request(bytes))
+    }
+    placement->sort()
+    requests->sort()
+    return Leg{
+        exit: "${out.exit}",
+        stdout: out.stdout.clone(),
+        stderr: own err,
+        placement: join(placement, ""),
+        request: join(requests, "\n"),
+        spawns: spawns.len(),
+        acks: acks,
+        controls: controls,
+    }
+}
+
+/// The test's lifeline parent is the PID of the `kova` that sent it, not part of the comparison.
+fn normalize_request(bytes: String) String {
+    let decoded: image::Packet<image::Request>!image::WireError = image::decode_request(
+        bytes.bytes().clone(),
+    )
+    if decoded.error != null {
+        return bytes.clone()
+    }
+    var p: image::Packet<image::Request> = own decoded
+    match p.rows.entry {
+        image::Entry.TestCase => {
+            p.rows.entry = image::Entry.TestCase{
+                parent: 0,
+                guard: p.rows.entry.guard,
+                launch: p.rows.entry.launch,
+            }
+        }
+        _ => return bytes.clone()
+    }
+    let again: List<u8>!image::WireError = image::encode_request(p)
+    if again.error != null {
+        return bytes.clone()
+    }
+    return String.from(own again)
+}
+
+fn receipts(files: String) usize {
+    var n: usize = 0
+    for line in files.lines() {
+        if line == "complete" {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// `text` with each count of a repeated frame (`× 130717`) written `× N`.
+fn masked(text: String) String {
+    var out = ""
+    var first = true
+    for line in text.split("\n") {
+        if !first {
+            out->append("\n")
+        }
+        first = false
+        let cut: ?std::Cut = line.cut_last(" × ")
+        if cut != null && cut.after.len() != 0 && digits(cut.after) {
+            out->append("${cut.before} × N")
+        } else {
+            out->append(line)
+        }
+    }
+    return out
+}
+
+fn digits(text: String) bool {
+    for b in text.bytes() {
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    return true
+}
+
+/// The request of the row `edit` names (`unresolved BASE` or `mapping BASE`), as its first leg
+/// sent it, changed, written to `to`; null, or why it couldn't be.
+fn edit_request(inn: String, edit: String, to: String, io: std::Io) ?String!std::IoError {
+    let parts: List<String> = lines(edit.replace_all(" ", "\n"))
+    if parts.len() != 2 {
+        return "an edit is `unresolved BASE` or `mapping BASE`"
+    }
+    let kept = "${inn}/rows/${parts[1]}/zig/spawns"
+    let sent: List<fs::DirEntry> = (try fs::readdir(kept, io)) ?? List<fs::DirEntry>.new()
+    if sent.len() != 1 {
+        return "${parts[1]} sent ${sent.len()} requests, not one"
+    }
+    let base: String = try load("${kept}/${sent[0].name}/request", io)
+    let decoded: image::Packet<image::Request>!image::WireError = image::decode_request(
+        base.bytes().clone(),
+    )
+    if decoded.error != null {
+        return "the request of ${parts[1]} doesn't decode: ${decoded.error}"
+    }
+    var p: image::Packet<image::Request> = own decoded
+    let again: List<u8>!image::WireError = image::encode_request(p)
+    if again.error != null || again != base.bytes() {
+        return "the request of ${parts[1]} doesn't encode back to its bytes"
+    }
+    let changed: ?String = changed_image(mut p, parts[0])
+    if changed != null {
+        return changed
+    }
+    let bytes: List<u8>!image::WireError = image::encode_request(p)
+    if bytes.error != null {
+        return "the changed request doesn't encode: ${bytes.error}"
+    }
+    var out = try fs::FileWriter.open(to, fs::IfExists.Fail, io)
+    try out->write(bytes, io)
+    return null
+}
+
+/// Changes `p`'s image as `kind` says: `unresolved`, its first import of the runtime renamed to
+/// a name the runtime lacks; `mapping`, its first constants given 2 GiB of zero fill. Null, or
+/// why it couldn't be.
+fn changed_image(p: mut image::Packet<image::Request>, kind: String) ?String {
+    let missing: image::Name!image::WireError = p->name("runtime", "kova_hosted_receipt_missing")
+    if missing.error != null {
+        return "the name doesn't fit"
+    }
+    let old: image::Image = p.rows.image
+    var im = image::Image.new()
+    var done = false
+    for f in old.fragments() {
+        var sections = List<image::Section>.new()
+        for s in old.sections(f) {
+            var section: image::Section = s
+            if !done && kind == "mapping" && s.permissions == image::Permissions.ReadOnly {
+                section.zero_fill = u64(1) << 31
+                done = true
+            }
+            sections->push(section)
+        }
+        var symbols = List<image::Symbol>.new()
+        for sym in old.symbols(f) {
+            var symbol: image::Symbol = sym
+            if !done && kind == "unresolved" {
+                match sym.linkage {
+                    image::Linkage.Imported => {
+                        if String.over(p.bytes(sym.linkage.name.scope)) == "runtime" {
+                            symbol.linkage = image::Linkage.Imported{ name: missing }
+                            done = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            symbols->push(symbol)
+        }
+        let added: u32!image::WireError = im->append_fragment(
+            sections,
+            symbols,
+            old.fixups(f),
+            old.inlined_digests(f),
+            f.from_pack,
+        )
+        if added.error != null {
+            return "a fragment doesn't fit"
+        }
+    }
+    if !done {
+        return "the request has nothing to change for `${kind}`"
+    }
+    p.rows.image = own im
+    return null
+}
+
+fn lines(text: String) List<String> {
+    var words = List<String>.new()
+    var end: usize = text.len()
+    if text.ends_with("\n") {
+        end -= 1
+    }
+    for line in text[..<end].split("\n") {
+        words->push(line.clone())
+    }
+    return words
+}
+
+fn join(parts: []String, between: String) String {
+    var out = ""
+    for i, part in parts {
+        if i != 0 {
+            out->append(between)
+        }
+        out->append(part)
+    }
+    return out
+}
+
+fn load(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// The file at `p`, or null where nothing is there.
+fn optional(p: String, io: std::Io) ?String!std::IoError {
+    if (try fs::stat(p, io)) == null {
+        return null
+    }
+    return try load(p, io)
+}

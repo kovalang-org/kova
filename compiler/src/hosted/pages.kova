@@ -1,0 +1,61 @@
+//! Executable memory on Linux: one private mapping, written while it is plain data, then its
+//! code made readable and executable and its constants read-only (`publish`), never both
+//! writable and executable. No instruction encoding or calling convention.
+
+import c
+import kova_selfhost::link
+
+/// A hosted image's mapping, once `open` made one.
+pub struct Pages implements link::Memory {
+    base: u64 = 0,
+    size: u64 = 0,
+}
+
+pub fn Pages.new() Pages {
+    return Pages{ .. }
+}
+
+#c(never_blocks)
+pub fn (_: Pages).page_size() u64 {
+    return c::kova_hosted_page_size()
+}
+
+#c(never_blocks)
+pub fn (m: mut Pages)->open(size: u64, alignment: u64, _: link::Regions) u64!link::LoadError {
+    var err: i32 = 0
+    let base: u64 = c::kova_hosted_map(size, alignment, mut err)
+    if base == 0 {
+        if err == 2 {
+            return link::LoadError.OutOfMemory
+        }
+        return link::LoadError.Unsupported
+    }
+    m.base = base
+    m.size = size
+    return base
+}
+
+#c(never_blocks)
+pub fn (m: mut Pages)->write(offset: u64, bytes: []u8) {
+    c::kova_hosted_write(m.base + offset, bytes, bytes.len())
+}
+
+/// Code, then constants; code written through the writable mapping reaches the instruction
+/// stream only after a flush where the processor's caches don't keep them coherent (arm64),
+/// done before the code becomes executable.
+#c(never_blocks)
+pub fn (m: mut Pages)->publish(regions: link::Regions) !link::LoadError {
+    let code: link::Region = regions.code
+    let constants: link::Region = regions.read_only
+    if !c::kova_hosted_publish(m.base, code.offset, code.size, constants.offset, constants.size) {
+        return link::LoadError.Unsupported
+    }
+}
+
+#c(never_blocks)
+pub fn (m: mut Pages)->close() {
+    if m.base != 0 {
+        c::kova_hosted_unmap(m.base, m.size)
+        m.base = 0
+    }
+}

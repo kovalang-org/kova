@@ -1,0 +1,631 @@
+//! An image laid out and bound in memory, for a process to run it: the hosted
+//! loader. The platform owns the mapping and its publication (`Memory`), given
+//! the regions' layout when it maps them: code first, then constants, then
+//! data, each permission's sections sharing pages whatever fragment they come
+//! from, and the rows of the development PC table after the constants. The
+//! names an image imports are the platform's to bind (`Resolver`). The selected
+//! architecture interprets a fixup's kind, and on arm64 a call's fixup reaches
+//! a function outside the image through a trampoline after the image's code,
+//! wherever that function was loaded.
+//!
+//! Sections are copied and their fixups applied in staging bytes, a section at
+//! a time, which are then written into the mapping: Kova code never holds the
+//! mapped memory, and nothing is written there the loader didn't finish.
+
+import std
+import std::hex
+import std::math
+import kova_selfhost::abi
+import kova_selfhost::image
+import kova_selfhost::store
+import kova_selfhost::target
+
+pub enum LoadError implements std::Error, std::Equality {
+    /// The image breaks the loader's rules, a name it imports isn't one the
+    /// platform binds, or its mapping can't be made.
+    Unsupported,
+    OutOfMemory,
+}
+
+/// A run of a loaded image's bytes, from its start.
+pub struct Region implements std::Equality {
+    pub offset: u64 = 0,
+    pub size: u64 = 0,
+}
+
+/// Where each permission's sections lie, a whole number of pages each.
+pub struct Regions implements std::Equality {
+    pub code: Region = Region{ .. },
+    pub read_only: Region = Region{ .. },
+    pub writable: Region = Region{ .. },
+}
+
+pub fn (r: Regions).of(p: image::Permissions) Region {
+    match p {
+        image::Permissions.Code => return r.code
+        image::Permissions.ReadOnly => return r.read_only
+        image::Permissions.Writable => return r.writable
+    }
+}
+
+fn (r: mut Regions)->set(p: image::Permissions, region: Region) {
+    match p {
+        image::Permissions.Code => r.code = region
+        image::Permissions.ReadOnly => r.read_only = region
+        image::Permissions.Writable => r.writable = region
+    }
+}
+
+const PERMISSIONS: [3]image::Permissions = [
+    image::Permissions.Code,
+    image::Permissions.ReadOnly,
+    image::Permissions.Writable,
+]
+
+fn permission_text(p: image::Permissions) String {
+    match p {
+        image::Permissions.Code => return "code"
+        image::Permissions.ReadOnly => return "read_only"
+        image::Permissions.Writable => return "writable"
+    }
+}
+
+/// The memory an image is loaded into: one mapping, zeroed and writable from
+/// `open` to `publish`, which gives each region its permissions. `close`
+/// unmaps it, as a load that fails after `open` does.
+pub interface Memory {
+    fn (m: Self).page_size() u64
+    /// Maps `size` bytes at an address aligned to `alignment`, a power of two
+    /// no smaller than the page size; that address.
+    fn (m: mut Self)->open(size: u64, alignment: u64, regions: Regions) u64!LoadError
+    fn (m: mut Self)->write(offset: u64, bytes: []u8)
+    fn (m: mut Self)->publish(regions: Regions) !LoadError
+    fn (m: mut Self)->close()
+}
+
+/// Binds the names an image imports and doesn't define.
+pub interface Resolver {
+    fn (r: mut Self)->lookup(
+        scope: []u8,
+        spelling: []u8,
+        storage: image::Storage,
+    ) abi::Binding!LoadError
+}
+
+/// What a load made: the mapping's address and size, where the entry and each
+/// root are, the regions, the PC table's rows, and the placement receipt when
+/// one was asked for.
+pub struct Loaded {
+    pub base: u64,
+    pub size: u64,
+    pub entry_offset: u64,
+    pub root_offsets: List<u64>,
+    pub regions: Regions,
+    /// The development PC table's rows, together in code order.
+    pub pc_table: Region,
+    /// Empty unless asked for.
+    pub placement: String,
+}
+
+/// The size of a trampoline, on the architectures that call through one.
+const ARM64_TRAMPOLINE: u64 = 16
+
+fn trampoline_size(arch: target::Arch) u64 {
+    if arch == target::Arch.Arm64 {
+        return ARM64_TRAMPOLINE
+    }
+    return 0
+}
+
+/// Whether an import's fixup of `kind` binds to its trampoline: on arm64, all
+/// but a doubleword's.
+fn through_trampoline(arch: target::Arch, kind: u16) bool {
+    return arch == target::Arch.Arm64 && kind != abi::ArmFixup.Abs64.tag()
+}
+
+fn apply_fixup(
+    arch: target::Arch,
+    field: mut []u8,
+    place: u64,
+    binding: abi::Binding,
+    addend: i64,
+    kind: u16,
+) !LoadError {
+    if arch == target::Arch.Arm64 {
+        let k: ?abi::ArmFixup = abi::ArmFixup.from_tag(kind)
+        if k == null || k.apply(mut field, place, binding, addend).error != null {
+            return LoadError.Unsupported
+        }
+        return
+    }
+    let k: ?abi::X86Fixup = abi::X86Fixup.from_tag(kind)
+    if k == null || k.apply(mut field, place, binding, addend).error != null {
+        return LoadError.Unsupported
+    }
+}
+
+fn checked_sum(a: u64, b: u64) u64!LoadError {
+    let total: ?u64 = math::checked_add(a, b)
+    if total == null {
+        return LoadError.Unsupported
+    }
+    return total
+}
+
+fn aligned(n: u64, alignment: u64) u64!LoadError {
+    return (try checked_sum(n, alignment - 1)) & ~(alignment - 1)
+}
+
+fn section_size(s: image::Section) u64!LoadError {
+    return try checked_sum(u64(s.bytes.len), s.zero_fill)
+}
+
+/// The range of a symbol that defines one, within its section.
+fn definition(im: image::Image, f: image::Fragment, sym: image::Symbol) image::Range!LoadError {
+    let range: ?image::Range = sym.range()
+    if range == null {
+        return LoadError.Unsupported
+    }
+    let sections: []image::Section = im.sections(f)
+    if usize(range.section) >= sections.len() {
+        return LoadError.Unsupported
+    }
+    let s: image::Section = sections[usize(range.section)]
+    if (
+        sym.storage != s.storage
+        || (try checked_sum(range.offset, range.size)) > (try section_size(s))
+    ) {
+        return LoadError.Unsupported
+    }
+    return range
+}
+
+fn import_of(sym: image::Symbol) ?image::Name {
+    match sym.linkage {
+        image::Linkage.Imported => return sym.linkage.name
+        _ => return null
+    }
+}
+
+/// The offset of `root`'s definition, which must be in code, given each
+/// section's offset.
+fn code_offset(im: image::Image, offsets: []List<u64>, root: image::Ref) u64!LoadError {
+    let fragments: []image::Fragment = im.fragments()
+    if usize(root.fragment) >= fragments.len() {
+        return LoadError.Unsupported
+    }
+    let f: image::Fragment = fragments[usize(root.fragment)]
+    let symbols: []image::Symbol = im.symbols(f)
+    if usize(root.symbol) >= symbols.len() {
+        return LoadError.Unsupported
+    }
+    let at: image::Range = try definition(im, f, symbols[usize(root.symbol)])
+    let section: image::Section = im.sections(f)[usize(at.section)]
+    if section.permissions != image::Permissions.Code || at.offset >= u64(section.bytes.len) {
+        return LoadError.Unsupported
+    }
+    return offsets[usize(root.fragment)][usize(at.section)] + at.offset
+}
+
+/// Where everything goes before anything is mapped: each section's offset, the
+/// trampolines, the regions and the PC table, and the mapping's size and
+/// alignment.
+struct Plan {
+    offsets: List<List<u64>>,
+    /// Defined names, each the definition that binds it.
+    names: Names,
+    defined: Map<u32, image::Ref>,
+    /// The imports reached through a trampoline, by name ID in order of first
+    /// use, and each one's number.
+    trampolines: List<u32>,
+    trampoline_of: Map<u32, u32>,
+    trampoline_offset: u64 = 0,
+    regions: Regions = Regions{ .. },
+    pc_table: Region = Region{ .. },
+    size: u64 = 0,
+    alignment: u64,
+}
+
+fn Plan.of(data: []u8, im: image::Image, arch: target::Arch, page: u64) Plan!LoadError {
+    var p = Plan{
+        offsets: List<List<u64>>.new(),
+        names: Names.new(),
+        defined: Map<u32, image::Ref>.new(),
+        trampolines: List<u32>.new(),
+        trampoline_of: Map<u32, u32>.new(),
+        alignment: page,
+        ..
+    }
+    for fi, f in im.fragments() {
+        let sections: []image::Section = im.sections(f)
+        p.offsets->push(List<u64>.filled(sections.len(), 0))
+        for s in sections {
+            // Hosted thread-locals come from imports, not an image's template.
+            if s.storage != image::Storage.Ordinary {
+                return LoadError.Unsupported
+            }
+            // Only read-only PC table rows get offsets in the plan.
+            if s.pc_table && s.permissions != image::Permissions.ReadOnly {
+                return LoadError.Unsupported
+            }
+            let alignment: u64 = u64(1) << u64(s.alignment_log)
+            if alignment > p.alignment {
+                p.alignment = alignment
+            }
+        }
+        for si, sym in im.symbols(f) {
+            let name: image::Name
+            match sym.linkage {
+                image::Linkage.Imported => continue
+                image::Linkage.Local => {
+                    try definition(im, f, sym)
+                    continue
+                }
+                image::Linkage.Global => name = sym.linkage.definition.name
+                image::Linkage.Exported => name = sym.linkage.definition.name
+            }
+            try definition(im, f, sym)
+            let id: u32 = p.names->intern(name.scope.view(data), name.spelling.view(data))
+            if p.defined.get(id) != null {
+                return LoadError.Unsupported
+            }
+            p.defined->put(id, image::Ref{ fragment: u32(fi), symbol: u32(si) })
+        }
+    }
+
+    // One trampoline per import a fixup reaches through one, numbered in order
+    // of first use; they follow the image's code.
+    let tsize: u64 = trampoline_size(arch)
+    if tsize != 0 {
+        for f in im.fragments() {
+            let symbols: []image::Symbol = im.symbols(f)
+            for rel in im.fixups(f) {
+                if usize(rel.symbol) >= symbols.len() {
+                    return LoadError.Unsupported
+                }
+                let sym: image::Symbol = symbols[usize(rel.symbol)]
+                let name: ?image::Name = import_of(sym)
+                if (
+                    name == null
+                    || sym.storage != image::Storage.Ordinary
+                    || !through_trampoline(arch, rel.kind)
+                ) {
+                    continue
+                }
+                let scope: []u8 = name.scope.view(data)
+                let spelling: []u8 = name.spelling.view(data)
+                let known: ?u32 = p.names.find(scope, spelling)
+                if known != null && p.defined.get(known) != null {
+                    continue
+                }
+                let id: u32 = p.names->intern(scope, spelling)
+                if p.trampoline_of.get(id) == null {
+                    p.trampoline_of->put(id, u32(p.trampolines.len()))
+                    p.trampolines->push(id)
+                }
+            }
+        }
+    }
+
+    // Sections with the same permissions share pages, whatever their fragment.
+    // The PC table's rows follow the rest of the constants, one after another,
+    // in their code's order.
+    var size: u64 = 0
+    for perm in PERMISSIONS {
+        let start: u64 = size
+        for table in [false, true] {
+            if table && perm != image::Permissions.ReadOnly {
+                continue
+            }
+            if table {
+                size = try aligned(size, 4)
+                p.pc_table.offset = size
+            }
+            for fi, f in im.fragments() {
+                for si, s in im.sections(f) {
+                    if s.permissions != perm || s.pc_table != table {
+                        continue
+                    }
+                    let offset: u64 = try aligned(size, u64(1) << u64(s.alignment_log))
+                    size = try checked_sum(offset, try section_size(s))
+                    if table && (s.alignment_log != 2 || s.bytes.len != 16) {
+                        return LoadError.Unsupported
+                    }
+                    p.offsets[fi][si] = offset
+                }
+            }
+            if table && size != p.pc_table.offset {
+                p.pc_table.size = size - p.pc_table.offset
+            }
+        }
+        if perm == image::Permissions.Code && p.trampolines.len() != 0 {
+            size = try aligned(size, tsize)
+            p.trampoline_offset = size
+            let all: ?u64 = math::checked_mul(u64(p.trampolines.len()), tsize)
+            if all == null {
+                return LoadError.Unsupported
+            }
+            size = try checked_sum(size, all)
+        }
+        size = try aligned(size, page)
+        p.regions->set(perm, Region{ offset: start, size: size - start })
+    }
+    p.size = size
+    return p
+}
+
+/// Loads `im`, whose rows name `data`, for `arch` into `memory`, binding its
+/// imports with `resolver`, and publishes it. `entry` and `roots`: functions
+/// of the image whose offsets are wanted, each of which must be code. A
+/// failure after the mapping was made unmaps it.
+pub fn load_image(
+    data: []u8,
+    im: image::Image,
+    entry: image::Ref,
+    arch: target::Arch,
+    roots: []image::Ref,
+    memory: mut Memory,
+    resolver: mut Resolver,
+    receipt: bool,
+) Loaded!LoadError {
+    let p: Plan = try Plan.of(data, im, arch, memory.page_size())
+    let base: u64 = try memory->open(p.size, p.alignment, p.regions)
+    let loaded: Loaded!LoadError = p.fill(
+        data,
+        im,
+        entry,
+        arch,
+        roots,
+        base,
+        mut memory,
+        mut resolver,
+        receipt,
+    )
+    if loaded.error != null {
+        memory->close()
+        return loaded.error
+    }
+    return loaded
+}
+
+fn (p: Plan).fill(
+    data: []u8,
+    im: image::Image,
+    entry: image::Ref,
+    arch: target::Arch,
+    roots: []image::Ref,
+    base: u64,
+    memory: mut Memory,
+    resolver: mut Resolver,
+    receipt: bool,
+) Loaded!LoadError {
+    let tsize: u64 = trampoline_size(arch)
+    for i, id in p.trampolines {
+        let target: abi::Binding = try resolver->lookup(
+            p.names.scope(id),
+            p.names.spelling(id),
+            image::Storage.Ordinary,
+        )
+        match target {
+            abi::Binding.Ordinary => {
+                memory->write(
+                    p.trampoline_offset + u64(i) * tsize,
+                    abi::arm_trampoline(target.address),
+                )
+            }
+            abi::Binding.ThreadLocal => return LoadError.Unsupported
+        }
+    }
+    var staged = List<List<u8>>.new()
+    for fi, f in im.fragments() {
+        let sections: []image::Section = im.sections(f)
+        let symbols: []image::Symbol = im.symbols(f)
+        let offsets: []u64 = p.offsets[fi]
+        staged->clear()
+        for s in sections {
+            staged->push(List<u8>.from(s.bytes.view(data)))
+        }
+        for rel in im.fixups(f) {
+            if usize(rel.section) >= sections.len() || usize(rel.symbol) >= symbols.len() {
+                return LoadError.Unsupported
+            }
+            let length: u64 = try section_size(sections[usize(rel.section)])
+            if rel.offset >= length {
+                return LoadError.Unsupported
+            }
+            let sym: image::Symbol = symbols[usize(rel.symbol)]
+            let binding: abi::Binding = try p.binding_of(
+                data,
+                im,
+                arch,
+                base,
+                fi,
+                rel,
+                sym,
+                mut resolver,
+            )
+            match binding {
+                abi::Binding.Ordinary => {
+                    if sym.storage != image::Storage.Ordinary {
+                        return LoadError.Unsupported
+                    }
+                }
+                abi::Binding.ThreadLocal => {
+                    if sym.storage != image::Storage.ThreadLocal {
+                        return LoadError.Unsupported
+                    }
+                }
+            }
+            // The field runs to the end of its section; no fixup's is wider
+            // than 16 bytes. Staging covers zero fill only as far as a field
+            // reaches into it.
+            var end: u64 = rel.offset + 16
+            if end > length {
+                end = length
+            }
+            let k = usize(rel.section)
+            if u64(staged[k].len()) < end {
+                staged[k]->append(List<u8>.filled(usize(end) - staged[k].len(), 0))
+            }
+            let at: u64 = offsets[k] + rel.offset
+            try apply_fixup(
+                arch,
+                mut staged[k][usize(rel.offset)..<usize(end)],
+                base + at,
+                binding,
+                rel.addend,
+                rel.kind,
+            )
+        }
+        for si, bytes in staged {
+            if bytes.len() != 0 {
+                memory->write(offsets[si], bytes)
+            }
+        }
+    }
+    let entry_offset: u64 = try code_offset(im, p.offsets, entry)
+    var root_offsets = List<u64>.new()
+    for root in roots {
+        root_offsets->push(try code_offset(im, p.offsets, root))
+    }
+    try memory->publish(p.regions)
+    var loaded = Loaded{
+        base: base,
+        size: p.size,
+        entry_offset: entry_offset,
+        root_offsets: own root_offsets,
+        regions: p.regions,
+        pc_table: p.pc_table,
+        placement: "",
+    }
+    if receipt {
+        loaded.placement = p.placement(data, im, loaded, tsize)
+    }
+    return loaded
+}
+
+fn (p: Plan).binding_of(
+    data: []u8,
+    im: image::Image,
+    arch: target::Arch,
+    base: u64,
+    fi: usize,
+    rel: image::Fixup,
+    sym: image::Symbol,
+    resolver: mut Resolver,
+) abi::Binding!LoadError {
+    let name: ?image::Name = import_of(sym)
+    if name == null {
+        return try p.address_of(im, base, image::Ref{ fragment: u32(fi), symbol: rel.symbol }, sym)
+    }
+    let scope: []u8 = name.scope.view(data)
+    let spelling: []u8 = name.spelling.view(data)
+    let id: ?u32 = p.names.find(scope, spelling)
+    if id != null {
+        let ref: ?image::Ref = p.defined.get(id)
+        if ref != null {
+            return try p.address_of(im, base, ref, sym)
+        }
+        let number: ?u32 = p.trampoline_of.get(id)
+        if (
+            number != null
+            && sym.storage == image::Storage.Ordinary
+            && through_trampoline(arch, rel.kind)
+        ) {
+            // An offset from a function's trampoline is no place in the function.
+            if rel.addend != 0 {
+                return LoadError.Unsupported
+            }
+            return abi::Binding.Ordinary{
+                address: base + p.trampoline_offset + u64(number) * trampoline_size(arch),
+            }
+        }
+    }
+    return try resolver->lookup(scope, spelling, sym.storage)
+}
+
+/// The address of the definition `ref` names, which binds `sym`.
+fn (p: Plan).address_of(
+    im: image::Image,
+    base: u64,
+    ref: image::Ref,
+    sym: image::Symbol,
+) abi::Binding!LoadError {
+    let owner: image::Fragment = im.fragments()[usize(ref.fragment)]
+    let bound: image::Symbol = im.symbols(owner)[usize(ref.symbol)]
+    let d: ?image::Range = bound.range()
+    if bound.storage != sym.storage || d == null {
+        return LoadError.Unsupported
+    }
+    return abi::Binding.Ordinary{
+        address: base + p.offsets[usize(ref.fragment)][usize(d.section)] + d.offset,
+    }
+}
+
+/// The placement receipt: the offsets that bound the mapping, not a second
+/// layout walk, each fragment named by the digest of its unrelocated wire.
+fn (p: Plan).placement(data: []u8, im: image::Image, loaded: Loaded, tsize: u64) String {
+    var out = "placement\t1\nentry\t${loaded.entry_offset}\n"
+    for i, offset in loaded.root_offsets {
+        out->append("root\t${i}\t${offset}\n")
+    }
+    for perm in PERMISSIONS {
+        let r: Region = p.regions.of(perm)
+        out->append("region\t${permission_text(perm)}\t${r.offset}\t${r.size}\n")
+    }
+    out->append("pc-table\t${p.pc_table.offset}\t${p.pc_table.size}\n")
+    for fi, f in im.fragments() {
+        let sections: []image::Section = im.sections(f)
+        let wire: List<u8>!image::WireError = image::encode_fragment_rows(
+            data,
+            sections,
+            im.symbols(f),
+            im.fixups(f),
+        )
+        if wire.error != null {
+            // The fragment was decoded from this wire; it encodes again.
+            panic("a loaded fragment that doesn't encode")
+        }
+        let digest: [32]u8 = store::blake3(wire)
+        out->append("fragment\t${fi}\t${hex::encode(digest[0..<16])}\n")
+        for si, s in sections {
+            out->append(
+                "section\t${fi}\t${si}\t${permission_text(s.permissions)}\t${p.offsets[fi][si]}\t${s.bytes.len}\t${s.zero_fill}\n",
+            )
+        }
+    }
+    for i, id in p.trampolines {
+        out->append("trampoline\t${p.trampoline_offset + u64(i) * tsize}\t${tsize}\t[")
+        json_string(mut out, p.names.scope(id))
+        out->append(",")
+        json_string(mut out, p.names.spelling(id))
+        out->append("]\n")
+    }
+    out->append("complete\n")
+    return out
+}
+
+/// `text` as a JSON string, as the existing receipt quotes a name: `"`, `\`
+/// and control bytes escaped, every other byte as it is.
+fn json_string(out: mut String, text: []u8) {
+    out->append("\"")
+    for b in text {
+        match b {
+            '"' => out->append("\\\"")
+            '\\' => out->append("\\\\")
+            0x08 => out->append("\\b")
+            0x0c => out->append("\\f")
+            '\n' => out->append("\\n")
+            '\r' => out->append("\\r")
+            '\t' => out->append("\\t")
+            _ => {
+                if b < 0x20 {
+                    out->append("\\u00${hex::encode([b])}")
+                } else {
+                    out->push(b)
+                }
+            }
+        }
+    }
+    out->append("\"")
+}
