@@ -7,6 +7,78 @@ import kova_selfhost::diag
 import kova_selfhost::lexer
 import kova_selfhost::parser
 
+/// Only the bare standard `List` of a scalar has a local construction rule.
+fn (s: mut TypeStore)->local_list_type(text: String) ?checked::Type!BodyError {
+    if !text.starts_with("List<") || !text.ends_with(">") {
+        return null
+    }
+    let item: ?checked::Type = checked::Type.from_name(text[5..<(text.len() - 1)])
+    if item == null || !scalar(item) {
+        return null
+    }
+    let g: ?u32!RowError = s.std_decl("List")
+    if g.error != null {
+        return BodyError.PrefixDamage
+    }
+    if g == null {
+        return null
+    }
+    let list: checked::Type = s->instance(g, [item])
+    if s.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    return list
+}
+
+fn (s: TypeStore).scalar_list(t: checked::Type) bool {
+    let run: ?RunItems = s.run_items(t)
+    return run != null && !s.is_slice(t) && scalar(run.item)
+}
+
+fn (s: TypeStore).fresh_list(v: checked::Expr) bool {
+    match v.kind {
+        checked::ExprKind.StructLit => {
+            return !v.kind.view && !v.kind.borrowed && s.scalar_list(v.type)
+        }
+        _ => return false
+    }
+}
+
+/// The empty list descriptor follows its declared layout: nowhere for the
+/// item pointer, zero for counts.
+fn empty_list_fields(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    t: checked::Type,
+) checked::ExprRun {
+    let named: ?u32 = t.named_index()
+    if named == null {
+        panic("an empty List must have a type row")
+    }
+    let row: TypeRow = types.row(named)
+    var fields: [4]checked::ExprId = [
+        checked::ExprId{ index: 0 },
+        checked::ExprId{ index: 0 },
+        checked::ExprId{ index: 0 },
+        checked::ExprId{ index: 0 },
+    ]
+    if row.fields.len() != fields.len() {
+        panic("unexpected empty List layout")
+    }
+    for i, field in row.fields {
+        let kind: checked::ExprKind
+        if field.type == checked::USIZE {
+            kind = checked::ExprKind.Int{ value: checked::Int128{ .. } }
+        } else if types.pointee(field.type) != null {
+            kind = checked::ExprKind.PtrNull
+        } else {
+            panic("unexpected empty List field type")
+        }
+        fields[i] = out->add_expr(checked::Expr{ type: field.type, kind: kind, .. })
+    }
+    return out->add_items(fields)
+}
+
 /// A scalar array literal checks items with a type of their own first, then
 /// literals that take that type. Checked items retain the source order.
 struct ArrayRun {

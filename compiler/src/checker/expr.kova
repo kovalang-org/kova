@@ -54,7 +54,9 @@ fn (w: mut BodyWorkspace)->start(
                 mut diags,
             )
         }
-        CheckFrame.ConstRead => return try w->constant_value(mut out, src, frame.k)
+        CheckFrame.ConstRead => {
+            return try w->constant_value(mut out, src, arena, input.types, frame.node, frame.k)
+        }
         _ => panic("a frame waiting for a value ran without one")
     }
 }
@@ -1605,14 +1607,14 @@ fn (w: mut BodyWorkspace)->check_name(
                 // A constant's value meets one not worked out yet: it is
                 // worked out first, then read.
                 w.frames->push(CheckFrame.ConstRead{ node: e, k: k })
-                try w->begin_constant(src, arena, k, mut diags)
+                try w->begin_constant(src, arena, input.types, k, mut diags)
                 return null
             }
             ConstState.Checking => {
                 w.constant_cycle(src, k, span.start, mut diags)
                 return w->err(mut out)
             }
-            _ => return try w->constant_value(mut out, src, k)
+            _ => return try w->constant_value(mut out, src, arena, input.types, e, k)
         }
     }
     if w.in_constant {
@@ -1656,10 +1658,34 @@ fn (w: mut BodyWorkspace)->read_local(
     )
 }
 
+/// An empty list read makes an owner. Until temporary owners can be held
+/// by walks and slices, materialize it only at an immutable local binding.
+fn (w: BodyWorkspace).list_constant_binding(arena: ast::Arena, read: ast::ExprRef) bool {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Done => {}
+            CheckFrame.Local => {
+                let local: ast::Local = frame.local.decl
+                let written: ?ast::ExprRef = local.value
+                return (
+                    !local.mutable
+                    && written != null
+                    && past_own(arena, written).strip_parens(arena) == read
+                )
+            }
+            _ => return false
+        }
+    }
+    return false
+}
+
 /// The value of constant `k`, worked out already, as the literal it stands for.
 fn (w: mut BodyWorkspace)->constant_value(
     out: mut checked::Bodies,
     src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    read: ast::ExprRef,
     k: u32,
 ) ?checked::ExprId!BodyError {
     let c: Constant = w.constants.rows[usize(k)]
@@ -1669,6 +1695,30 @@ fn (w: mut BodyWorkspace)->constant_value(
     }
     if c.type == checked::ERR {
         return w->err(mut out)
+    }
+    let empty: ?u32 = c.empty_at
+    if empty != null {
+        if w.in_constant || !w.list_constant_binding(arena, read) {
+            w.refused = "an empty `List` constant used other than as an immutable local's initializer"
+            return BodyError.OutsideSlice
+        }
+        var fields: ?checked::ExprRun = w.constants.list_fields.get(k)
+        if fields == null {
+            fields = empty_list_fields(mut out, types, c.type)
+            w.constants.list_fields->put(k, fields)
+        }
+        return out->add_expr(
+            checked::Expr{
+                type: c.type,
+                kind: checked::ExprKind.StructLit{
+                    fields: fields,
+                    loc: w.loc(src, empty),
+                    view: false,
+                    borrowed: false,
+                },
+                ..
+            },
+        )
     }
     let kind: checked::ExprKind
     if c.type == checked::BOOL {

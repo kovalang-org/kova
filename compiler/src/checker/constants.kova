@@ -28,6 +28,8 @@ pub struct Constant {
     pub written: ast::ExprRef,
     pub type: checked::Type,
     pub value: checked::Int128 = checked::Int128{ .. },
+    /// Location of the constructor of an empty `List` constant.
+    empty_at: ?u32 = null,
     pub state: ConstState = ConstState.Unchecked,
     /// Why it is outside the slice.
     pub why: String = "",
@@ -43,6 +45,8 @@ pub struct Constants {
     pub rows: List<Constant> = List<Constant>.new(),
     by_name: Map<String, u32> = Map<String, u32>.new(),
     stack: List<u32> = List<u32>.new(),
+    /// A body's reads create separate owners but share the constant's item run.
+    list_fields: Map<u32, checked::ExprRun> = Map<u32, checked::ExprRun>.new(),
     /// The constants the current top-level check has started.
     started: List<u32> = List<u32>.new(),
 }
@@ -53,8 +57,8 @@ pub fn (c: Constants).find(name: String) ?u32 {
 }
 
 /// The constants `file` declares, each with the type written on its name:
-/// an integer type or `bool`; any other is outside the slice.
-fn Constants.of(file: ast::File, src: diag::Source) Constants {
+/// an integer type, `bool` or a scalar `List`.
+fn Constants.of(file: ast::File, src: diag::Source, types: mut TypeStore) Constants {
     var out = Constants{ .. }
     for d in file.decls {
         match d {
@@ -72,12 +76,18 @@ fn Constants.of(file: ast::File, src: diag::Source) Constants {
                     row.state = ConstState.Refused
                     row.why = "a constant with no type written"
                 } else {
-                    let t: ?checked::Type = checked::Type.from_name(written.text(src))
-                    if t == null || !(t.is_int() || t == checked::BOOL) {
-                        row.state = ConstState.Refused
-                        row.why = "a constant of a type other than an integer or a `bool`"
-                    } else {
+                    let text: String = written.text(src)
+                    let t: ?checked::Type = checked::Type.from_name(text)
+                    if t != null && scalar(t) {
                         row.type = t
+                    } else {
+                        let list: ?checked::Type!BodyError = types->local_list_type(text)
+                        if list.error != null || list == null {
+                            row.state = ConstState.Refused
+                            row.why = "a constant of a type other than an integer, `bool` or a scalar `List`"
+                        } else {
+                            row.type = list
+                        }
                     }
                 }
                 if out.by_name.get(name) == null {
@@ -119,7 +129,7 @@ pub fn (w: mut BodyWorkspace)->check_constants(
     input: mut BodyInput,
     diags: mut diag::DiagnosticList,
 ) List<String> {
-    w.constants = Constants.of(file, src)
+    w.constants = Constants.of(file, src, mut input.types)
     w.functions = input.functions.clone()
     let mark: checked::BodyMark = out->mark()
     w.file = out->intern(src.name)
@@ -174,7 +184,7 @@ fn (w: mut BodyWorkspace)->run_constant(
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     let base: usize = w.frames.len()
-    try w->begin_constant(src, arena, k, mut diags)
+    try w->begin_constant(src, arena, input.types, k, mut diags)
     var value: ?checked::ExprId = null
     for w.frames.len() > base {
         let frame: CheckFrame = w.frames->pop(base)
@@ -194,6 +204,7 @@ fn (w: mut BodyWorkspace)->run_constant(
 fn (w: mut BodyWorkspace)->begin_constant(
     src: diag::Source,
     arena: ast::Arena,
+    types: TypeStore,
     k: u32,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
@@ -205,12 +216,78 @@ fn (w: mut BodyWorkspace)->begin_constant(
     w.constants.rows[usize(k)].state = ConstState.Checking
     w.constants.stack->push(k)
     w.constants.started->push(k)
+    if types.scalar_list(t) {
+        try w->check_list_constant(src, arena, types, k, written, t, mut diags)
+        return
+    }
     if !try w->const_form(src, arena, written, t, mut diags) {
         w->end_with(k, checked::ERR, checked::Int128{ .. })
         return
     }
     w.frames->push(CheckFrame.ConstEnd{ k: k, errors: diags.items.len() })
     w.frames->push(CheckFrame.Expr{ node: written, hint: t, cond: false })
+}
+
+/// Fold the standard empty constructor without inventing a concrete call
+/// slot. Other constructor calls may need ordinary generic call checking.
+fn (w: mut BodyWorkspace)->check_list_constant(
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    k: u32,
+    written: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let call: ast::Expr = arena.expr(written.strip_parens(arena))
+    let name: String = types.type_name(t)
+    w.refused = "a scalar `List` constant other than its empty standard constructor"
+    match call.kind {
+        ast::ExprKind.MethodCall => {
+            if call.kind.arrow || call.kind.type_args != null {
+                return BodyError.OutsideSlice
+            }
+            let receiver: ast::Expr = arena.expr(call.kind.object.strip_parens(arena))
+            match receiver.kind {
+                ast::ExprKind.Name => {
+                    if src.spelling(receiver.kind.text) != name {
+                        return BodyError.OutsideSlice
+                    }
+                }
+                _ => return BodyError.OutsideSlice
+            }
+            let member: String = call.kind.name.text(src)
+            let args: []ast::ExprRef = arena.operands.get(call.kind.args)
+            if member == "new" && args.len() == 0 {
+                w.constants.rows[usize(k)].empty_at = call.start
+                w->end_with(k, t, checked::Int128{ .. })
+                return
+            }
+            if member == "from" && args.len() == 1 {
+                let arg: ast::ExprKind = arena.expr(args[0].strip_parens(arena)).kind
+                match arg {
+                    ast::ExprKind.ArrayLit => {
+                        if arg.items.count == 0 {
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => return BodyError.OutsideSlice
+                }
+                let local: String = ast::to_snake_case(w.constants.rows[usize(k)].name.text(src))
+                diags->add(
+                    src,
+                    arena.expr(written).start,
+                    "constant-value",
+                    "a constant `List`, `Map` or `Set` is an empty one, `${name}.new()`, which allocates nothing, and `${expr_text(src, arena, written)}` is not",
+                    "make it once, as `let ${local}: ${name} = …` in `main` or in a constructor, and pass `${local}` to what needs it",
+                )
+                w->end_with(k, checked::ERR, checked::Int128{ .. })
+                return
+            }
+        }
+        _ => {}
+    }
+    return BodyError.OutsideSlice
 }
 
 /// Constant `k` is worked out: `type` is `ERR` after an error.
