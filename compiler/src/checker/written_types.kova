@@ -437,7 +437,15 @@ fn (w: Written).named(
         )
     }
     if found == null {
-        unknown_type(src, start, text, args.len(), mut store, mut diags)
+        unknown_type(
+            src,
+            start,
+            text,
+            args.len(),
+            mut store,
+            names.imported(w.file, "std"),
+            mut diags,
+        )
         return checked::ERR
     }
     let alias: ?checked::Type = names.alias(found)
@@ -1138,26 +1146,29 @@ fn (w: Written).result(
     return v.error_union(e)
 }
 
-/// Reports `text`, written at `start`, which names no type: with the nearest
-/// names of the language, `std`'s root and the file's module.
+/// Reports `text`, written at `start`, which names no type: another
+/// language's name for one, else with the nearest names of the language,
+/// `std`'s root and, for a bare name, the file's module. `std_imported`: the
+/// file imports `std`.
 fn unknown_type(
     src: diag::Source,
     start: u32,
     text: String,
     arity: usize,
     store: mut TypeStore,
+    std_imported: bool,
     diags: mut diag::DiagnosticList,
 ) {
+    if text.starts_with("std::") {
+        unknown_std_type(src, start, text, mut store, mut diags)
+        return
+    }
+    if type_habit(src, start, text, std_imported, mut diags) {
+        return
+    }
     store->demand_all()
     var near = Nearest{ name: text.clone(), .. }
-    for t in checked::INTEGERS {
-        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
-    }
-    for t in checked::FLOATS {
-        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
-    }
-    near->add("bool", "bool")
-    near->add("String", "String")
+    near->add_std_types(store)
     var own_names = List<String>.new()
     for k in 0..<store.len() {
         let h: TypeRow = store.row(k)
@@ -1165,19 +1176,7 @@ fn unknown_type(
             continue
         }
         let name: String = h.name
-        if h.src.in_std() {
-            let root: bool = (
-                !name.contains("::") || (name.starts_with("std::") && !name[5..].contains("::"))
-            )
-            if h.public && name != SLICE_DECL && root {
-                let short: String = last_name(name)
-                if is_builtin_name(short) {
-                    near->add(short, short)
-                } else {
-                    near->add(short, name)
-                }
-            }
-        } else if !name.contains("::") {
+        if !h.src.in_std() && !name.contains("::") {
             near->add(name, name)
             if h.iface == null && !own_names.contains(name) {
                 own_names->push(name.clone())
@@ -1216,6 +1215,70 @@ fn unknown_type(
         return
     }
     diags->add(src, start, "unknown-type", own message, null)
+}
+
+/// Reports `text`, `std::` and a name `std`'s root lacks, written at `start`:
+/// another language's name for a type, else with the nearest names of the
+/// language and of `std`'s root. The file imports `std`, or has had that
+/// error.
+fn unknown_std_type(
+    src: diag::Source,
+    start: u32,
+    text: String,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    if !src.in_std && text == "std::NarrowedIo" {
+        var edit = List<diag::Piece>.new()
+        edit->push(diag::Piece{ start: start, end: start + u32(text.len()), text: "std::Io", .. })
+        diags->add_edit(
+            src,
+            start,
+            "unknown-type",
+            "a narrowed capability has the same type as its source",
+            "write `std::Io`",
+            own edit,
+        )
+        return
+    }
+    let fix: ?TypeFix = TypeSite.StdRoot.find(text)
+    if fix != null {
+        report_type_habit(src, start, text, fix, true, mut diags)
+        return
+    }
+    store->demand_all()
+    var near = Nearest{ name: text[5..].clone(), .. }
+    near->add_std_types(store)
+    diags->add(src, start, "unknown-type", "there is no type `${text}`", near.fix())
+}
+
+/// Adds the types a file names without a module of its own: the language's,
+/// as `u32` and `List`, and those of `std`'s root, as `std::Duration`.
+fn (near: mut Nearest)->add_std_types(store: TypeStore) {
+    for t in checked::INTEGERS {
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
+    }
+    for t in checked::FLOATS {
+        near->add(builtin_name(t) ?? "", builtin_name(t) ?? "")
+    }
+    near->add("bool", "bool")
+    near->add("String", "String")
+    for k in 0..<store.len() {
+        let h: TypeRow = store.row(k)
+        if !h.is_decl(k) || !h.src.in_std() || !h.public || h.name == SLICE_DECL {
+            continue
+        }
+        let name: String = h.name
+        if name.contains("::") && !(name.starts_with("std::") && !name[5..].contains("::")) {
+            continue
+        }
+        let short: String = last_name(name)
+        if is_builtin_name(short) {
+            near->add(short, short)
+        } else {
+            near->add(short, name)
+        }
+    }
 }
 
 fn (h: TypeRow).decl_keyword() String {

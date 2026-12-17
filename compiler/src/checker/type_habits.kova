@@ -1,0 +1,703 @@
+//! Type-name habits: another language's name for a type, as `Vec`, `HashMap`
+//! or `float`, caught where a written type names nothing here, and answered
+//! with the type this language writes, or with words where the type takes
+//! more than a name. The rows are tried in order and the first that names the
+//! spelling wins, so their order is the existing compiler's.
+//!
+//! A row answers a spelling at one or more sites: written bare (`Vec<u8>`),
+//! after `std::` (`std::Vec<u8>`), or after a module the program doesn't have
+//! (`sync::WaitGroup`). The rows are rebuilt for each name that has no type,
+//! which only an error pays for.
+
+import std
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// Where an unknown type's name is written.
+pub enum TypeSite implements std::Equality {
+    /// With no module: `Vec<u8>`.
+    Bare,
+    /// After `std::`: `std::Vec<u8>`.
+    StdRoot,
+    /// After a module no import names: `sync::WaitGroup`.
+    MissingModule,
+}
+
+/// How a row compares a spelling with its names.
+enum TypeMatch implements std::Equality {
+    /// The name as written, after `std::` at a `std::` site.
+    Exact,
+    /// As `Exact`, but at a `std::` site ignoring case: `std::sTrInG`.
+    StdCasefold,
+    /// The name's last part, on any path: `tokio::CancellationToken`.
+    Last,
+    /// The whole path as written, without its type arguments.
+    Written,
+}
+
+/// What a row says at a site: the type to write in place of the name, or
+/// words where the fix takes more than a name.
+pub struct TypeFix {
+    /// The type that replaces the name, as `List`; null for words.
+    pub replace: ?String = null,
+    /// The words, where `replace` is null.
+    pub advice: String = "",
+    /// Why, after the message's "there is no type `X`: ".
+    pub why: ?String = null,
+    /// The message says "in this module": the type is `std`'s.
+    pub in_module: bool = false,
+    /// The fix names a type of `std`, which needs `import std`.
+    pub needs_std: bool = false,
+}
+
+fn TypeFix.replacing(text: String) TypeFix {
+    return TypeFix{ replace: text.clone(), .. }
+}
+
+fn TypeFix.words(text: String) TypeFix {
+    return TypeFix{ advice: text.clone(), .. }
+}
+
+/// The fix in words, with `import std` asked for where the file lacks it.
+pub fn (fix: TypeFix).text(std_imported: bool) String {
+    let extra: String
+    if fix.needs_std && !std_imported {
+        extra = ", and `import std` at the top of the file"
+    } else {
+        extra = ""
+    }
+    let replace: ?String = fix.replace
+    if replace != null {
+        return "write `${replace}`${extra}"
+    }
+    return "${fix.advice}${extra}"
+}
+
+/// One row: the spellings it names and what it says at each site.
+struct TypeHabitRow {
+    names: List<String>,
+    matching: TypeMatch = TypeMatch.Exact,
+    bare: ?TypeFix = null,
+    std_root: ?TypeFix = null,
+    missing_module: ?TypeFix = null,
+}
+
+/// A row that names the last part of any path the same way at every site.
+fn TypeHabitRow.by_last(names: []String, text: String) TypeHabitRow {
+    let fix: TypeFix = TypeFix.words(text)
+    return TypeHabitRow{
+        names: names.clone(),
+        matching: TypeMatch.Last,
+        bare: fix.clone(),
+        std_root: fix.clone(),
+        missing_module: fix.clone(),
+    }
+}
+
+const LIST_FIX: String = "write `List<T>`, with the type of its items for `T`, as in `List<u32>`"
+const HANDLE_MAP_FIX: String = "write `std::HandleMap<T>`, with the type of its values for `T`, as in `std::HandleMap<Node>`"
+const ORDERED_MAP_FIX: String = "`std` has no map ordered by key: `Map` is a hash map, with no order by key and no range; keep the entries in a `List` sorted by key and find one by a binary search, or keep a `Map` and sort a list of its keys with `keys->sort()` when they implement `std::Order`, or `keys->sort_by(less)` with a comparator"
+const ORDERED_SET_FIX: String = "`std` has no set ordered by its items: `Set` is a hash set, with no order and no range; keep the items in a `List` sorted and find one by a binary search, or keep a `Set` and sort a list of its items with `items->sort()` when they implement `std::Order`, or `items->sort_by(less)` with a comparator"
+const HEAP_TYPES: String = "write `std::MinHeap<T>` for smallest first, or `std::MaxHeap<T>` for largest first"
+const MAIN_GIVEN_FIX: String = "start-up gives `main` the command line and a blocking `io`, each only if it declares it: write `fn main(args: []String, io: std::Io)` and pass them down; a test that reaches the OS takes `(io: std::Io)`"
+const RANDOM_CAPABILITY_FIX: String = "for predictable draws, take `rng: mut random::PredictableGenerator` or its seed, `seed: u64`; if prediction is unsafe, take `io: std::Io` and use `random::below(n, io)` or `random::fill(mut buf, io)` (`import std::random`)"
+const SECRET_TYPE_FIX: String = "take `io: std::Io`: use `random::fill(mut buf, io)` for secure bytes or `random::below(n, io)` for a bounded draw (`import std::random`)"
+const CANCEL_TOKEN_FIX: String = "a task stops through its capability, which its block stops, so nothing is passed beside it: remove the parameter, ask `io.cancelled()` (or `cpu.cancelled()`) whether it has stopped, and cancel tasks by leaving their `taskgroup` block, as with a `return`; where a caller picks when a wait ends, take a `std::Stop`, before the capabilities, and wait through `io.until(stop)`"
+const NARROWED_TYPE_FIX: String = "a narrowed `io`, `io.within(d)` or `io.until(stop)`, is written in the call it bounds, or bound to a local, as in `let io_timed: std::Io = io.within(d)`, and a function takes `io: std::Io`, with a `std::Duration` or a `std::Stop` before it for what its caller picks"
+const CLOCK_CAPABILITY_FIX: String = "the clock is no capability of its own: time comes through `io`, as all I/O does, `time::now(io)`, `time::monotonic(io)` and `time::sleep(d, io)` (`import std::time`), so take `io: std::Io`"
+const GROUP_FIX: String = "tasks run in a block, which is no value: write `taskgroup (io) {`, and `spawn f(x)` inside it for each task, `try spawn f(x)` for one that may fail; a result goes to a place declared above the block, as `results->push(try spawn f(x))`"
+const RWLOCK_FIX: String = "write `std::ReadWriteMutex<T>`: inside `lock m { … }` any number of tasks read its data at once, and inside `lock mut m { … }` one task changes it alone"
+
+/// The rows, in the existing compiler's order: strings, containers, I/O,
+/// time, concurrency, locks, then the language's basics.
+fn type_habit_rows() List<TypeHabitRow> {
+    var rows = List<TypeHabitRow>.new()
+    let bare_string = TypeFix{ replace: "String", why: "the string type is `String`", .. }
+    let bare_list = TypeFix{ advice: LIST_FIX, why: "the growable list is `List`", .. }
+    // Strings.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["string"]),
+            matching: TypeMatch.StdCasefold,
+            bare: bare_string.clone(),
+            std_root: TypeFix.replacing("String"),
+            ..
+        },
+    )
+    rows->push(TypeHabitRow{ names: List<String>.from(["str"]), bare: bare_string.clone(), .. })
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Str"]),
+            std_root: TypeFix.replacing("String"),
+            ..
+        },
+    )
+    // Containers.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Vec", "Vector", "ArrayList"]),
+            bare: bare_list.clone(),
+            std_root: TypeFix.replacing("List"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["list"]),
+            matching: TypeMatch.StdCasefold,
+            bare: bare_list.clone(),
+            std_root: TypeFix.replacing("List"),
+            ..
+        },
+    )
+    rows->push(TypeHabitRow{ names: List<String>.from(["vector"]), bare: bare_list.clone(), .. })
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["VecDeque", "Deque", "ArrayDeque"]),
+            bare: TypeFix{ replace: "List", why: "`List` is the queue and deque", .. },
+            std_root: TypeFix.replacing("List"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["deque"]),
+            bare: TypeFix{ advice: LIST_FIX, why: "`List` is the queue and deque", .. },
+            std_root: TypeFix.replacing("List"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from([
+                "HashMap",
+                "map",
+                "Dictionary",
+                "Dict",
+                "dict",
+                "unordered_map",
+                "Hashtable",
+                "HashTable",
+            ]),
+            bare: TypeFix{
+                advice: "write `Map<K, V>`, with the types of its keys and values, as in `Map<String, u64>`",
+                why: "the hash map is `Map`",
+                ..
+            },
+            std_root: TypeFix.replacing("Map"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["HashSet", "set", "unordered_set", "LinkedHashSet"]),
+            bare: TypeFix{
+                advice: "write `Set<T>`, with the type of its items for `T`, as in `Set<String>`",
+                why: "the hash set is `Set`",
+                ..
+            },
+            std_root: TypeFix.replacing("Set"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["BinaryHeap", "priority_queue"]),
+            bare: TypeFix{ replace: "std::MaxHeap", needs_std: true, .. },
+            std_root: TypeFix.replacing("std::MaxHeap"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Heap", "PriorityQueue", "heapq"]),
+            bare: TypeFix{ advice: HEAP_TYPES, needs_std: true, .. },
+            std_root: TypeFix.words(HEAP_TYPES),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from([
+                "BTreeMap",
+                "TreeMap",
+                "SortedMap",
+                "SortedDictionary",
+                "SortedList",
+            ]),
+            bare: TypeFix.words(ORDERED_MAP_FIX),
+            std_root: TypeFix.words(ORDERED_MAP_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["BTreeSet", "TreeSet", "SortedSet"]),
+            bare: TypeFix.words(ORDERED_SET_FIX),
+            std_root: TypeFix.words(ORDERED_SET_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from([
+                "Pool",
+                "SlotMap",
+                "Slotmap",
+                "DenseSlotMap",
+                "Slab",
+                "Arena",
+                "ObjectPool",
+            ]),
+            bare: TypeFix{
+                advice: HANDLE_MAP_FIX,
+                why: "the map of values reached by the handles it gives is `std::HandleMap`",
+                needs_std: true,
+                ..
+            },
+            std_root: TypeFix.replacing("std::HandleMap"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["HandleMap"]),
+            bare: TypeFix{
+                advice: HANDLE_MAP_FIX,
+                why: "the map of values reached by the handles it gives is `std::HandleMap`, a type of `std`",
+                in_module: true,
+                needs_std: true,
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Handle"]),
+            bare: TypeFix{
+                advice: "write `std::Handle<T>`, with the type of the handle map's values for `T`, as in `std::Handle<Node>`",
+                why: "the handle of a handle map's value is `std::Handle`, a type of `std`",
+                in_module: true,
+                needs_std: true,
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from([SLICE_DECL, "Slice", "slice", "Span", "ReadOnlySpan"]),
+            bare: TypeFix{
+                advice: "write `[]T`, with the type of its items for `T`, as in `[]u32`",
+                why: "a slice is written `[]T`",
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Entry"]),
+            std_root: TypeFix.words(
+                "write `std::MapEntry`: an entry of a map, as `for e in m.entries()` gives each, its key `e.key` and its value `e.value`",
+            ),
+            ..
+        },
+    )
+    // I/O.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["System", "BlockingIo"]),
+            std_root: TypeFix.words(MAIN_GIVEN_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Random", "Rng"]),
+            bare: TypeFix.words(RANDOM_CAPABILITY_FIX),
+            std_root: TypeFix.words(RANDOM_CAPABILITY_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["OsRng"]),
+            bare: TypeFix.words(SECRET_TYPE_FIX),
+            std_root: TypeFix.words(SECRET_TYPE_FIX),
+            ..
+        },
+    )
+    // Time.
+    rows->push(
+        TypeHabitRow.by_last(
+            ["Deadline", "Timeout", "DeadlineIo", "TimeoutIo", "TimedIo"],
+            "a time limit is the `io` narrowed where the call it bounds is written, `io.within(d)`, and its type is never written: a function whose caller picks the limit takes `limit: std::Duration`, before the capabilities, and passes `io.within(limit)`; one its caller bounds takes `io: std::Io` alone",
+        ),
+    )
+    rows->push(
+        TypeHabitRow.by_last(
+            ["GraceIo"],
+            "a grace period is an `io` that stops a set time after a `std::Stop` happens: `let cutoff = shutdown.after(d)`, then `io.until(cutoff)`, and its type is never written; a function takes `shutdown: std::Stop`, before the capabilities, and narrows its own `io`",
+        ),
+    )
+    rows->push(
+        TypeHabitRow.by_last(
+            ["SignalIo", "ShutdownIo", "InterruptIo", "UntilSignalIo"],
+            "a shutdown on a signal is a `std::Stop` that the signal requests, `let shutdown = std::Stop.on([std::Signal.Interrupt, std::Signal.Terminate], io)` in `main`, and a wait ends at it through `io.until(shutdown)`: a function takes `shutdown: std::Stop`, before the capabilities, and narrows its `io` where it waits",
+        ),
+    )
+    rows->push(
+        TypeHabitRow.by_last(
+            [
+                "Context",
+                "CancellationToken",
+                "CancelToken",
+                "CancellationContext",
+                "StopToken",
+                "stop_token",
+                "AbortSignal",
+                "AbortController",
+            ],
+            CANCEL_TOKEN_FIX,
+        ),
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Stop"]),
+            bare: TypeFix{
+                advice: "write `std::Stop`",
+                why: "a stop is `std::Stop`, a type of `std`",
+                in_module: true,
+                needs_std: true,
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["NarrowedIo"]),
+            bare: TypeFix{
+                advice: NARROWED_TYPE_FIX,
+                why: "a narrowed `io` is a `std::Io`",
+                in_module: true,
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Clock"]),
+            bare: TypeFix.words(CLOCK_CAPABILITY_FIX),
+            std_root: TypeFix.words(CLOCK_CAPABILITY_FIX),
+            ..
+        },
+    )
+    // Concurrency.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from([
+                "TaskGroup",
+                "TryTaskGroup",
+                "WaitGroup",
+                "waitgroup",
+                "taskgroup",
+                "ErrGroup",
+                "TaskScope",
+            ]),
+            std_root: TypeFix.words(GROUP_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["sync::WaitGroup", "errgroup::Group"]),
+            matching: TypeMatch.Written,
+            missing_module: TypeFix.words(GROUP_FIX),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["ThreadPool", "EventLoop"]),
+            std_root: TypeFix.words(
+                "a program builds no scheduler: tasks that wait run on `io`, a thread each, as in `taskgroup (io) {`; tasks that compute run on `cpu`, the pool reached by `let cpu = io.cpu()`",
+            ),
+            ..
+        },
+    )
+    // Locks.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["Mutex"]),
+            bare: TypeFix{ advice: "write `std::Mutex<T>`, a type of `std`", needs_std: true, .. },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["ReadWriteMutex"]),
+            bare: TypeFix{
+                advice: "write `std::ReadWriteMutex<T>`, a type of `std`",
+                needs_std: true,
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["RwLock", "RWLock", "RWMutex", "RwMutex", "SharedMutex"]),
+            bare: TypeFix{ advice: RWLOCK_FIX, needs_std: true, .. },
+            std_root: TypeFix.words(RWLOCK_FIX),
+            ..
+        },
+    )
+    // The language's basics.
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["float", "float32"]),
+            bare: TypeFix.replacing("f32"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["double", "float64"]),
+            bare: TypeFix.replacing("f64"),
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["char", "rune"]),
+            bare: TypeFix{
+                advice: "write `u8`",
+                why: "a byte of a `String` is a `u8`, and so is a character literal, as `'a'`; a decoded code point is a `u32`",
+                ..
+            },
+            ..
+        },
+    )
+    rows->push(
+        TypeHabitRow{
+            names: List<String>.from(["int"]),
+            bare: TypeFix{
+                advice: "write `i32`, C's `int`, or `usize` for a length or an index",
+                why: "a number type names its size",
+                ..
+            },
+            ..
+        },
+    )
+    return rows
+}
+
+/// The fix of the first row that names `name`, written at `site`; null where
+/// no row names it. At a `std::` site, `name` starts with `std::`.
+pub fn (site: TypeSite).find(name: String) ?TypeFix {
+    let rows: List<TypeHabitRow> = type_habit_rows()
+    for row in rows {
+        if !row.at(site) {
+            continue
+        }
+        let spelling: String = row.matching.spelling(site, name)
+        let folded: bool = row.matching == TypeMatch.StdCasefold && site == TypeSite.StdRoot
+        for alias in row.names {
+            if (folded && eql_ignore_case(spelling, alias)) || (!folded && spelling == alias) {
+                match site {
+                    TypeSite.Bare => return row.bare.clone()
+                    TypeSite.StdRoot => return row.std_root.clone()
+                    TypeSite.MissingModule => return row.missing_module.clone()
+                }
+            }
+        }
+    }
+    return null
+}
+
+/// Whether the row says anything at `site`.
+fn (row: TypeHabitRow).at(site: TypeSite) bool {
+    match site {
+        TypeSite.Bare => return row.bare != null
+        TypeSite.StdRoot => return row.std_root != null
+        TypeSite.MissingModule => return row.missing_module != null
+    }
+}
+
+/// The part of `name`, written at `site`, that a row of this match compares.
+fn (m: TypeMatch).spelling(site: TypeSite, name: String) String {
+    match m {
+        TypeMatch.Exact, TypeMatch.StdCasefold => {
+            if site == TypeSite.StdRoot {
+                return name[5..].clone()
+            }
+            return name.clone()
+        }
+        TypeMatch.Last => return last_name(name).clone()
+        TypeMatch.Written => {
+            let open: ?usize = name.index_of("<")
+            if site == TypeSite.MissingModule && open != null {
+                return name[..<open].clone()
+            }
+            return name.clone()
+        }
+    }
+}
+
+/// Whether `a` and `b` are the same ASCII text but for case.
+fn eql_ignore_case(a: String, b: String) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for k in 0..<a.len() {
+        if lower_byte(a[k]) != lower_byte(b[k]) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Reports `text`, a bare name written at `start` that names no type, when it
+/// is another language's name for one: a three-byte number, a TLS library's
+/// type, or a row's name. Returns whether it did. `std_imported`: the file
+/// imports `std`, which a fix that names a type of `std` needs.
+pub fn type_habit(
+    src: diag::Source,
+    start: u32,
+    text: String,
+    std_imported: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if text == "u24" || text == "i24" {
+        let fix: String
+        if text == "i24" {
+            fix = "use `i32` to hold the number; for a big-endian field, check the signed 24-bit range and use the last three bytes of `i32.to_big_endian(n)`"
+        } else {
+            fix = "use `u32` to hold the number; for a big-endian field, check that it fits in 24 bits and use the last three bytes of `u32.to_big_endian(n)`"
+        }
+        diags->add(src, start, "unknown-type", "there is no three-byte number type", own fix)
+        return true
+    }
+    let tls: ?TlsHabit = TlsHabit.of_bare(text)
+    if tls != null {
+        diags->add(src, start, "unknown-type", tls.message(text), tls.fix())
+        return true
+    }
+    let fix: ?TypeFix = TypeSite.Bare.find(text)
+    if fix == null {
+        return false
+    }
+    report_type_habit(src, start, text, fix, std_imported, mut diags)
+    return true
+}
+
+/// Reports `text`, written at `start`, by the row fix `fix`: an edit where it
+/// is a type to write and the file has what that type needs.
+pub fn report_type_habit(
+    src: diag::Source,
+    start: u32,
+    text: String,
+    fix: TypeFix,
+    std_imported: bool,
+    diags: mut diag::DiagnosticList,
+) {
+    var message = "there is no type `${text}`"
+    let why: ?String = fix.why
+    if why != null {
+        if fix.in_module {
+            message->append(" in this module")
+        }
+        message->append(": ${why}")
+    }
+    let replace: ?String = fix.replace
+    if replace != null && (!fix.needs_std || std_imported) {
+        var edit = List<diag::Piece>.new()
+        edit->push(
+            diag::Piece{ start: start, end: start + u32(text.len()), text: replace.clone(), .. },
+        )
+        diags->add_edit(src, start, "unknown-type", own message, "write `${replace}`", own edit)
+        return
+    }
+    diags->add(src, start, "unknown-type", own message, fix.text(std_imported))
+}
+
+/// What another language's TLS type stands for here.
+pub enum TlsHabit implements std::Equality {
+    /// A connection, or what makes one: Rust's `TlsStream`, a connector.
+    Connection,
+    /// A client's settings: rustls's `ClientConfig`.
+    Config,
+    /// The certificates trusted: rustls's `RootCertStore`.
+    Roots,
+    /// An error type of TLS's own.
+    Err,
+}
+
+/// The habit of a type named `name` with no module: the names no program's
+/// own type would take, as `TlsStream`.
+pub fn TlsHabit.of_bare(name: String) ?TlsHabit {
+    if parser::is_one_of(
+        name,
+        [
+            "TlsStream",
+            "SslStream",
+            "TlsConnector",
+            "SslConnector",
+            "TlsConnection",
+            "TlsSocket",
+            "SslSocket",
+        ],
+    ) {
+        return TlsHabit.Connection
+    }
+    if parser::is_one_of(name, ["TlsConfig", "SslContext"]) {
+        return TlsHabit.Config
+    }
+    if parser::is_one_of(name, ["RootCertStore", "CertPool"]) {
+        return TlsHabit.Roots
+    }
+    if parser::is_one_of(name, ["TlsError", "SslError"]) {
+        return TlsHabit.Err
+    }
+    return null
+}
+
+/// The error's message, of a type named `what` as written.
+pub fn (h: TlsHabit).message(what: String) String {
+    match h {
+        TlsHabit.Connection => {
+            return "there is no `${what}`: a TLS connection is a `tls::Connection`, a `std::Reader` and a `std::Writer`, made over a TCP connection already open"
+        }
+        TlsHabit.Config => {
+            return "there is no `${what}`: a TLS client has no settings but the roots it trusts, which `tls::Connection.client` takes"
+        }
+        TlsHabit.Roots => {
+            return "there is no `${what}`: the certificates a client trusts are a `tls::Roots`"
+        }
+        TlsHabit.Err => {
+            return "there is no `${what}`: every failure of TLS is a `std::IoError`, as the network's are"
+        }
+    }
+}
+
+/// The error's fix.
+pub fn (h: TlsHabit).fix() String {
+    match h {
+        TlsHabit.Connection => {
+            return "write `tls::Connection`, made with `tls::Connection.client(conn, name, roots, io)` over a `net::Connection`"
+        }
+        TlsHabit.Config => {
+            return "pass the roots, a `tls::Roots`, to `tls::Connection.client(conn, name, roots, io)`"
+        }
+        TlsHabit.Roots => {
+            return "write `tls::Roots`, made with `tls::Roots.system(io)` for the system's roots, or `tls::Roots.parse_pem(text)` for a program's own, which `roots->add_pem(text)` adds beside the system's"
+        }
+        TlsHabit.Err => {
+            return "write `std::IoError`, whose kinds for TLS are `CertificateUntrusted`, `CertificateExpired`, `CertificateWrongName` and `TlsFailed`"
+        }
+    }
+}
