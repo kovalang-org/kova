@@ -1,0 +1,281 @@
+//! Replays the optimiser's loop, branch and lane rewrites recorded in
+//! graph-row fixtures: `hoist-invariants`, `switches`, `select` and the late
+//! `unroll`. Each stage's input is the same body and variant's previous
+//! frame; the Kova pass's output must verify and equal the recorded frame
+//! byte for byte, or leave the graph unchanged where the recording did. A
+//! stage the pipeline skipped is checked against the pass's own screen: the
+//! screen must refuse the input, and a stage that ran must pass it.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::opt
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize.MAX, io)
+}
+
+/// The stages this driver replays.
+enum Kind implements std::Equality {
+    Hoist,
+    Switches,
+    Select,
+    Unroll,
+}
+
+fn kind_of(stage: String) ?Kind {
+    if stage == "hoist-invariants" {
+        return Kind.Hoist
+    }
+    if stage == "switches" {
+        return Kind.Switches
+    }
+    if stage == "select" {
+        return Kind.Select
+    }
+    if stage == "unroll" {
+        return Kind.Unroll
+    }
+    return null
+}
+
+const KINDS: usize = 4
+
+fn kind_name(k: usize) String {
+    match k {
+        0 => return "hoist-invariants"
+        1 => return "switches"
+        2 => return "select"
+        _ => return "unroll"
+    }
+}
+
+fn (k: Kind).kind_index() usize {
+    match k {
+        Kind.Hoist => return 0
+        Kind.Switches => return 1
+        Kind.Select => return 2
+        Kind.Unroll => return 3
+    }
+}
+
+/// One pass owner per stage; `apply` runs the one `kind` names, after its
+/// screen. With `screen_only` it only reads the screen.
+struct RewriteStage implements core::StagePass {
+    kind: Kind = Kind.Hoist,
+    screen_only: bool = false,
+    /// What the pass's screen said of the input.
+    candidate: bool = false,
+    config: core::Config = core::Config{ .. },
+    hoist: opt::Hoist,
+    hoisted: opt::HoistCounts = opt::HoistCounts{ .. },
+    switches: opt::Switches,
+    formed: u32 = 0,
+    select: opt::Select,
+    selects: u32 = 0,
+    unroll: opt::Unroll,
+    unrolled: u32 = 0,
+}
+
+fn (s: mut RewriteStage)->apply(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    out: mut core::Graph,
+) bool {
+    match s.kind {
+        Kind.Hoist => s.candidate = opt::hoist_candidate(g)
+        Kind.Switches => s.candidate = opt::switches_candidate(g)
+        Kind.Select => s.candidate = opt::select_candidate(g, p, s.config.select_reductions)
+        Kind.Unroll => s.candidate = opt::unroll_candidate(g, p)
+    }
+    if s.screen_only || (s.kind == Kind.Unroll && !s.candidate) {
+        return false
+    }
+    match s.kind {
+        Kind.Hoist => return s.hoist->run(g, mut p, mut ix, inputs, mut out, mut s.hoisted)
+        Kind.Switches => return s.switches->run(g, mut p, mut ix, inputs, mut out, mut s.formed)
+        Kind.Select => {
+            return s.select->run(
+                g,
+                mut p,
+                ix,
+                inputs,
+                s.config.select_reductions,
+                s.config.select_branch_bools,
+                mut out,
+                mut s.selects,
+            )
+        }
+        Kind.Unroll => return s.unroll->run(g, mut p, mut ix, inputs, mut out, mut s.unrolled)
+    }
+}
+
+struct Totals {
+    rows: [4]usize = [0, 0, 0, 0],
+    edited: [4]usize = [0, 0, 0, 0],
+    unchanged: [4]usize = [0, 0, 0, 0],
+    skipped: [4]usize = [0, 0, 0, 0],
+    unmatched: [4]usize = [0, 0, 0, 0],
+    /// Edited and equal, verified without Plan's bindings: the output calls
+    /// a binding the recording has no shape for.
+    local: usize = 0,
+}
+
+fn (t: mut Totals)->add(o: Totals) {
+    for k in 0..<KINDS {
+        t.rows[k] += o.rows[k]
+        t.edited[k] += o.edited[k]
+        t.unchanged[k] += o.unchanged[k]
+        t.skipped[k] += o.skipped[k]
+        t.unmatched[k] += o.unmatched[k]
+    }
+    t.local += o.local
+}
+
+fn (t: Totals).unmatched_all() usize {
+    var n: usize = 0
+    for k in 0..<KINDS {
+        n += t.unmatched[k]
+    }
+    return n
+}
+
+fn (t: Totals).line() String {
+    var text: String = ""
+    for k in 0..<KINDS {
+        if k != 0 {
+            text->append("; ")
+        }
+        text->append(
+            "${kind_name(k)} ${t.rows[k]}: ${t.edited[k]} edited equal, ${t.unchanged[k]} unchanged, ${t.skipped[k]} skipped by the screen, ${t.unmatched[k]} unmatched",
+        )
+    }
+    return text
+}
+
+/// `rewrite_slice receipt [--dump DIR] DIR...`: each DIR holds a capture's
+/// `graphs.tsv` and `graphs.rows`. One line per capture, then the totals;
+/// fails if a stage is unmatched.
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || args[1] != "receipt" {
+        panic("usage: rewrite_slice receipt [--dump DIR] DIR...")
+    }
+    let first_dir: usize
+    let dump: ?String
+    if args[2] == "--dump" {
+        dump = args[3].clone()
+        first_dir = 4
+    } else {
+        dump = null
+        first_dir = 2
+    }
+    var replay = core::StageReplay.new()
+    var stage = RewriteStage{
+        hoist: opt::Hoist.new(),
+        switches: opt::Switches.new(),
+        select: opt::Select.new(),
+        unroll: opt::Unroll.new(),
+        ..
+    }
+    var all = Totals{ .. }
+    for k in first_dir..<args.len() {
+        let dir: String = args[k]
+        let tsv: String = try load("${dir}/graphs.tsv", io)
+        // A compiler that verifies every pass's output (a Debug build) keeps
+        // the verifier's index of an edited graph, and records its
+        // `translated` stages `verified`; an optimised one drops the index
+        // and indexes again only when a pass runs.
+        let verifies_each: bool = tsv.contains("\ttranslated\tverified\t")
+        var tape = core::StageTape.new(dir.clone(), own tsv, try load("${dir}/graphs.rows", io))
+        var totals = Totals{ .. }
+        // Per body: whether the pipeline still holds an index of its graph.
+        var indexed = List<bool>.new()
+        for {
+            let s: ?core::TapeStage = tape->next(mut replay)
+            if s == null {
+                break
+            }
+            let body = usize(s.body)
+            for indexed.len() <= body {
+                indexed->push(true)
+            }
+            let kind: ?Kind = kind_of(s.stage)
+            if kind != null {
+                let at: usize = kind.kind_index()
+                totals.rows[at] += 1
+                stage.kind = kind
+                stage.config = s.config
+                stage.screen_only = s.status == "skipped"
+                let outcome: core::StageOutcome = tape.replay(mut replay, s, mut stage)
+                // Whether the pipeline would skip this stage on this input:
+                // `select` runs without its screen while the index survives.
+                let skip: bool = !stage.candidate && !(kind == Kind.Select && indexed[body])
+                let input_fault: bool = outcome.fault != null && !outcome.output_fault
+                let problem: String
+                if !input_fault && kind != Kind.Unroll && (s.status == "skipped") != skip {
+                    if skip {
+                        problem = "the screen refuses it, recorded ${s.status}"
+                    } else {
+                        problem = "the screen passes it, recorded skipped"
+                    }
+                } else {
+                    problem = tape.mismatch(replay, s, outcome)
+                }
+                if problem.len() != 0 {
+                    totals.unmatched[at] += 1
+                    if totals.unmatched_all() <= 20 {
+                        try stdout::print(
+                            "  unmatched: lane ${s.lane} ordinal ${s.ordinal} ${s.name} ${s.stage}: ${problem}\n",
+                            io,
+                        )
+                    }
+                    if dump != null {
+                        try tape.dump(replay, s, outcome, dump, io)
+                    }
+                } else if s.status == "edited" {
+                    totals.edited[at] += 1
+                    if outcome.local {
+                        totals.local += 1
+                    }
+                } else if s.status == "skipped" {
+                    totals.skipped[at] += 1
+                } else {
+                    totals.unchanged[at] += 1
+                }
+            }
+            if s.status == "edited" {
+                indexed[body] = verifies_each
+            } else if s.status == "unchanged" {
+                indexed[body] = true
+            }
+        }
+        try stdout::print("${dir}: ${totals.line()}\n", io)
+        all->add(totals)
+    }
+    var expected: usize = 0
+    var matched: usize = 0
+    var skipped: usize = 0
+    for k in 0..<KINDS {
+        expected += all.rows[k]
+        matched += all.edited[k] + all.unchanged[k]
+        skipped += all.skipped[k]
+    }
+    try stdout::print("${all.line()}\n", io)
+    try stdout::print(
+        "expected ${expected}, matched ${matched} (${all.local} edited verified without call bindings), skipped ${skipped} (screen agrees), unmatched ${all.unmatched_all()}\n",
+        io,
+    )
+    if all.unmatched_all() != 0 {
+        panic("rewrite stages unmatched")
+    }
+}

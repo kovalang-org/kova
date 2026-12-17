@@ -1,0 +1,814 @@
+//! select: form scalar selects from small private arms. A triangle's empty
+//! edge is still a jump block in core: branches cannot pass arguments. With
+//! reductions, a guarded run of checked additions to loop-carried values
+//! adds a masked addend on every path instead of branching around it.
+//!
+//! A `Select` is a pass owner: its columns are reset for each body and keep
+//! their capacity. Decisions are in input IDs until the rewrite.
+
+import std::mem
+import kova_selfhost::core
+
+/// Operations of both arms, inner selects included.
+const MAX_ARM_OPS: u32 = 8
+
+struct SelectChoice {
+    to: ?BlockId,
+    lane: Lane,
+    cost: u32,
+}
+
+enum SelectAction {
+    Keep,
+    Choice {
+        choice: SelectChoice,
+    },
+    Jump {
+        to: BlockId,
+    },
+    /// A check of a reduction's addition, its addend masked by `cond`.
+    Gate {
+        cond: ValueId,
+        on_true: bool,
+        step: u8,
+    },
+}
+
+struct SelectEdit {
+    /// An absorbed inner arm can still have a choice to emit inline.
+    absorbed: bool = false,
+    action: SelectAction = SelectAction.Keep,
+    /// A gate's masked addend, in output IDs, bound at the check.
+    masked: ValueId = ValueId{ index: u32.MAX },
+}
+
+/// One addition of a reduction: the block whose check guards it, its
+/// result and which operand of the check is the addend.
+struct GateUpdate {
+    guard: BlockId,
+    result: ValueId,
+    step: u8 = 0,
+}
+
+struct ReductionEdges {
+    taken: BlockId,
+    skipped: BlockId,
+}
+
+/// Whether `g` has a leaf diamond, or a reduction with `reductions`: a
+/// screen before building an index, which the previous pass's rebuild
+/// discarded.
+pub fn select_candidate(g: core::Graph, p: core::Payloads, reductions: bool) bool {
+    for id, b in g.block_rows() {
+        let term: ?Term = b.term
+        match term {
+            Term.Branch => {
+                if (
+                    term.yes == term.no || usize(term.yes.index) == id || usize(term.no.index) == id
+                ) {
+                    continue
+                }
+                if reductions && reduction_edges(g, p, term.yes, term.no) != null {
+                    return true
+                }
+                let yes: ?SelectChoice = leaf_choice(g, p, term.yes)
+                if yes == null {
+                    continue
+                }
+                let no: ?SelectChoice = leaf_choice(g, p, term.no)
+                if no == null {
+                    continue
+                }
+                if (
+                    yes.choices_match(no, term.yes, term.no)
+                    && speculable(g, term.yes)
+                    && speculable(g, term.no)
+                ) {
+                    return true
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
+
+fn (yes: SelectChoice).choices_match(no: SelectChoice, yes_edge: BlockId, no_edge: BlockId) bool {
+    return (
+        yes.to == no.to
+        && yes.to != yes_edge
+        && yes.to != no_edge
+        && yes.lane == no.lane
+        && yes.cost + no.cost <= MAX_ARM_OPS
+    )
+}
+
+pub struct Select {
+    edits: List<SelectEdit> = List<SelectEdit>.new(),
+    chain: List<GateUpdate> = List<GateUpdate>.new(),
+    updated: List<bool> = List<bool>.new(),
+}
+
+pub fn Select.new() Select {
+    return Select{ .. }
+}
+
+/// Form selects in `g`, indexed by `ix`, into `out`, sharing `p`. Works
+/// bottom-up so a converted inner diamond can be part of a small outer
+/// arm, its hoisted operations counted against the outer budget too.
+/// Returns whether one formed; `selects` counts them.
+pub fn (s: mut Select)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: core::Index,
+    inputs: u32,
+    reductions: bool,
+    branch_bools: bool,
+    out: mut core::Graph,
+    selects: mut u32,
+) bool {
+    var any = false
+    let order: []BlockId = ix.rpo()
+    var k: usize = order.len()
+    for k > 0 {
+        k -= 1
+        let head: BlockId = order[k]
+        let term: Term = g.term_at(head)
+        let cond: ValueId
+        let yes_edge: BlockId
+        let no_edge: BlockId
+        match term {
+            Term.Branch => {
+                cond = term.cond
+                yes_edge = term.yes
+                no_edge = term.no
+            }
+            _ => continue
+        }
+        if yes_edge == no_edge {
+            continue
+        }
+        if reductions {
+            let edges: ?ReductionEdges = reduction_edges(g, p, yes_edge, no_edge)
+            if edges != null && s->reduction(g, p, ix, head, edges) {
+                if !any {
+                    s.edits = List<SelectEdit>.filled(g.block_rows().len(), SelectEdit{ .. })
+                    any = true
+                }
+                s.edits[usize(head.index)].action = SelectAction.Jump{ to: edges.taken }
+                s.edits[usize(edges.skipped.index)].absorbed = true
+                for u in s.chain {
+                    s.edits[usize(u.guard.index)].action = SelectAction.Gate{
+                        cond: cond,
+                        on_true: edges.taken == yes_edge,
+                        step: u.step,
+                    }
+                }
+                selects.* += 1
+                continue
+            }
+        }
+        let yes: ?SelectChoice = s.arm(g, p, ix, any, head, yes_edge)
+        if yes == null {
+            continue
+        }
+        let no: ?SelectChoice = s.arm(g, p, ix, any, head, no_edge)
+        if no == null {
+            continue
+        }
+        if (
+            !yes.choices_match(no, yes_edge, no_edge)
+            || masks_payload(g, p, ix, yes_edge, no_edge, yes.lane)
+        ) {
+            continue
+        }
+        if (
+            branch_bools
+            && yes.lane == Lane.Bool
+            && keep_bool_branch(g, p, ix, cond, yes_edge, no_edge, yes.to)
+        ) {
+            continue
+        }
+        if !any {
+            s.edits = List<SelectEdit>.filled(g.block_rows().len(), SelectEdit{ .. })
+            any = true
+        }
+        s.edits[usize(head.index)].action = SelectAction.Choice{
+            choice: SelectChoice{ to: yes.to, lane: yes.lane, cost: yes.cost + no.cost + 1 },
+        }
+        s.edits[usize(yes_edge.index)].absorbed = true
+        s.edits[usize(no_edge.index)].absorbed = true
+        selects.* += 1
+    }
+    if !any {
+        return false
+    }
+    s->write(g, mut p, ix, inputs, mut out)
+    return true
+}
+
+/// `b`, an arm of `head`, as a choice: entered only from `head`, small and
+/// speculable, ending in the value it passes on, or a choice formed in it.
+fn (s: Select).arm(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    any: bool,
+    head: BlockId,
+    b: BlockId,
+) ?SelectChoice {
+    if !private_to(ix, b, head) {
+        return null
+    }
+    let basic: Basic = g.basic(b)
+    // With one branch predecessor and no parameters, every operand either
+    // dominates the header or is defined earlier in this arm.
+    if basic.insts.count > MAX_ARM_OPS {
+        return null
+    }
+    var inner: ?SelectChoice = null
+    if any {
+        let action: SelectAction = s.edits[usize(b.index)].action
+        match action {
+            SelectAction.Choice => inner = action.choice
+            _ => {}
+        }
+    }
+    var choice: ?SelectChoice = inner
+    if choice == null {
+        choice = leaf_choice(g, p, b)
+        if choice == null {
+            return null
+        }
+    }
+    if !speculable(g, b) {
+        return null
+    }
+    if inner != null {
+        return SelectChoice{
+            to: choice.to,
+            lane: choice.lane,
+            cost: choice.cost + basic.insts.count,
+        }
+    }
+    return choice
+}
+
+fn leaf_choice(g: Graph, p: Payloads, b: BlockId) ?SelectChoice {
+    let basic: Basic = g.basic(b)
+    if basic.insts.count > MAX_ARM_OPS {
+        return null
+    }
+    let term: Term = g.term_at(b)
+    let value: ?ValueId = arm_value_in(p, term)
+    if value == null {
+        return null
+    }
+    let lane: Lane = g.lane(value)
+    if lane == Lane.Ptr {
+        return null
+    }
+    match term {
+        Term.Jump => return SelectChoice{ to: term.to, lane: lane, cost: basic.insts.count }
+        _ => return SelectChoice{ to: null, lane: lane, cost: basic.insts.count }
+    }
+}
+
+/// A branch-only join needs no materialized value. Also keep a
+/// short-circuit arm in a boolean helper: when the helper is inlined, its
+/// result can become a caller's branch condition. Two computed choices (as
+/// in a comparator) still form a select for a value or return.
+fn keep_bool_branch(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    cond: ValueId,
+    yes_edge: BlockId,
+    no_edge: BlockId,
+    join: ?BlockId,
+) bool {
+    if join != null {
+        let basic: Basic = g.basic(join)
+        let term: Term = g.term_at(join)
+        match term {
+            Term.Branch => {
+                if basic.insts.count == 0 && term.cond == ValueId{ index: basic.params.start } {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    for arm_block in [yes_edge, no_edge] {
+        let v: ?ValueId = arm_value_in(p, g.term_at(arm_block))
+        if v == null {
+            continue
+        }
+        if v == cond || ix.constant(g, v) != null {
+            return true
+        }
+    }
+    return false
+}
+
+/// Keep branches for an already-computed integer payload versus zero (the
+/// usual shape of a tag test or optional default). A predicted branch lets
+/// consumers start without waiting for both the condition and payload.
+fn masks_payload(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    yes_edge: BlockId,
+    no_edge: BlockId,
+    lane: Lane,
+) bool {
+    match lane {
+        Lane.Int => {}
+        _ => return false
+    }
+    let yes: ?ValueId = arm_value_in(p, g.term_at(yes_edge))
+    if yes == null {
+        return false
+    }
+    let no: ?ValueId = arm_value_in(p, g.term_at(no_edge))
+    if no == null {
+        return false
+    }
+    let ky: ?u64 = ix.constant(g, yes)
+    let kn: ?u64 = ix.constant(g, no)
+    let dy: ?Def = ix.definition(yes)
+    let dn: ?Def = ix.definition(no)
+    if ky == 0 && kn == null && dn != null && dn.block != no_edge {
+        return true
+    }
+    return kn == 0 && ky == null && dy != null && dy.block != yes_edge
+}
+
+fn speculable(g: Graph, b: BlockId) bool {
+    let basic: Basic = g.basic(b)
+    for i in g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()] {
+        // Pure at the original point is not enough: checked arithmetic and
+        // conversions stay put even when their checks are outside the arm.
+        // Moving float bits is fine, but FP computations can raise
+        // exceptions (for example, an unordered compare on a signaling NaN).
+        let op: Op = i.op
+        let result: ?ValueId = i.result
+        match op {
+            Op.Iconst, Op.Fconst, Op.Convert, Op.Bitcast => {}
+            Op.Compare => {
+                if g.lane(op.pair[0]).is_float() {
+                    return false
+                }
+            }
+            Op.Arithmetic => {
+                if result == null || g.lane(result).is_float() {
+                    return false
+                }
+                if op.kind == Arithmetic.Div || op.kind == Arithmetic.Rem {
+                    return false
+                }
+                if op.checked_at != null || op.overflow_at != null {
+                    return false
+                }
+            }
+            Op.NumericConvert => {
+                if op.checked_at != null || g.lane(op.value).is_float() {
+                    return false
+                }
+                if result == null || g.lane(result).is_float() {
+                    return false
+                }
+            }
+            Op.Select => {
+                if result == null || g.lane(result) == Lane.Ptr {
+                    return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+/// The value a return or a one-argument jump passes on.
+fn arm_value_in(p: Payloads, term: Term) ?ValueId {
+    match term {
+        Term.Ret => return term.value
+        Term.Jump => {
+            if term.args.count == 1 {
+                return p.values(term.args)[0]
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn reduction_edges(g: Graph, p: Payloads, yes: BlockId, no: BlockId) ?ReductionEdges {
+    for side in 0..<2 {
+        let taken: BlockId
+        let skipped: BlockId
+        if side == 1 {
+            taken = no
+            skipped = yes
+        } else {
+            taken = yes
+            skipped = no
+        }
+        let bypass: Basic = g.basic(skipped)
+        if bypass.insts.count != 0 {
+            continue
+        }
+        let term: Term = g.term_at(skipped)
+        match term {
+            Term.Jump => {
+                if term.args.count != 0 && add_check(p, g.term_at(taken)) != null {
+                    return ReductionEdges{ taken: taken, skipped: skipped }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// A fatal check that an addition fits: its operands and success edge.
+struct AddCheck {
+    pair: [2]ValueId,
+    success: BlockId,
+}
+
+fn add_check(p: Payloads, term: Term) ?AddCheck {
+    match term {
+        Term.Check => {
+            if !term.fatal {
+                return null
+            }
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Fits => {
+                    if pred.kind == Arithmetic.Add {
+                        return AddCheck{ pair: pred.pair, success: term.success }
+                    }
+                }
+                _ => {}
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn private_to(ix: Index, b: BlockId, from: BlockId) bool {
+    let preds: []BlockId = ix.preds(b)
+    return b != from && preds.len() == 1 && preds[0] == from
+}
+
+/// The taken path only updates independent loop-carried values. Masking an
+/// addend preserves each check: on the bypass the add is x + 0, otherwise
+/// it has the original operands and fails at the original site in the same
+/// order. On success `chain` holds the additions.
+fn (s: mut Select)->reduction(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    head: BlockId,
+    edges: ReductionEdges,
+) bool {
+    if !private_to(ix, edges.skipped, head) {
+        return false
+    }
+    let bypass_term: Term = g.term_at(edges.skipped)
+    let bypass_to: BlockId
+    let bypass_args: core::Run<ValueId>
+    match bypass_term {
+        Term.Jump => {
+            bypass_to = bypass_term.to
+            bypass_args = bypass_term.args
+        }
+        _ => return false
+    }
+    s.chain->clear()
+    var b: BlockId = edges.taken
+    var prev: BlockId = head
+    var budget: u32 = MAX_ARM_OPS
+    for private_to(ix, b, prev) {
+        let basic: Basic = g.basic(b)
+        let rows: []Inst = g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()]
+        if u32(rows.len()) > budget {
+            return false
+        }
+        budget -= u32(rows.len())
+        let rest: usize
+        if s.chain.len() == 0 {
+            rest = 0
+        } else {
+            if rows.len() == 0 {
+                return false
+            }
+            let op: Op = rows[0].op
+            match op {
+                Op.Arithmetic => {
+                    if op.kind != Arithmetic.Add || op.checked_at != prev {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+            let result: ?ValueId = rows[0].result
+            if result == null {
+                return false
+            }
+            let last: usize = s.chain.len() - 1
+            s.chain[last].result = result
+            rest = 1
+        }
+        for i in rows[rest..<rows.len()] {
+            match i.op {
+                Op.Iconst => {}
+                _ => return false
+            }
+        }
+        let term: Term = g.term_at(b)
+        let check: ?AddCheck = add_check(p, term)
+        if check == null {
+            return s->reduction_end(g, p, ix, head, term, bypass_to, bypass_args)
+        }
+        if s.chain.len() >= usize(bypass_args.count) {
+            return false
+        }
+        s.chain->push(GateUpdate{ guard: b, result: ValueId{ index: u32.MAX }, .. })
+        prev = b
+        b = check.success
+    }
+    return false
+}
+
+/// The end of a reduction's taken path: a jump to where the bypass goes,
+/// passing each addition's result for a loop-carried value the bypass
+/// passes, and every other value as the bypass does.
+fn (s: mut Select)->reduction_end(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    head: BlockId,
+    term: Term,
+    bypass_to: BlockId,
+    bypass_args: core::Run<ValueId>,
+) bool {
+    let args_run: core::Run<ValueId>
+    match term {
+        Term.Jump => {
+            if term.to != bypass_to {
+                return false
+            }
+            args_run = term.args
+        }
+        _ => return false
+    }
+    let args: []ValueId = p.values(args_run)
+    let old: []ValueId = p.values(bypass_args)
+    s.updated = List<bool>.filled(args.len(), false)
+    for k in 0..<s.chain.len() {
+        let u: GateUpdate = s.chain[k]
+        var lane: ?usize = null
+        for j in 0..<args.len() {
+            if args[j] == u.result {
+                lane = j
+                break
+            }
+        }
+        if lane == null {
+            return false
+        }
+        let acc: ValueId = old[lane]
+        if !loop_param(ix, head, acc) {
+            return false
+        }
+        let check: ?AddCheck = add_check(p, g.term_at(u.guard))
+        if check == null {
+            panic("a reduction's guard is not an addition's check")
+        }
+        let step_at: u8
+        if check.pair[0] == acc {
+            step_at = 1
+        } else if check.pair[1] == acc {
+            step_at = 0
+        } else {
+            return false
+        }
+        s.chain[k].step = step_at
+        let step: ValueId = check.pair[usize(step_at)]
+        let def: ?Def = ix.definition(step)
+        let above: bool = def != null && ix.dominates(def.block, head)
+        if !above && ix.constant(g, step) == null {
+            return false
+        }
+        s.updated[lane] = true
+    }
+    for j in 0..<args.len() {
+        if !s.updated[j] && args[j] != old[j] {
+            return false
+        }
+    }
+    return true
+}
+
+fn loop_param(ix: Index, head: BlockId, acc: ValueId) bool {
+    let d: ?Def = ix.definition(acc)
+    if d == null || d.order != 0 || d.block == core::ENTRY || !ix.dominates(d.block, head) {
+        return false
+    }
+    for pred in ix.preds(d.block) {
+        if ix.dominates(d.block, pred) {
+            return true
+        }
+    }
+    return false
+}
+
+/// Write the output: shortcutting private arms leaves the input's reverse
+/// postorder valid, minus those arms.
+fn (s: mut Select)->write(g: Graph, p: mut Payloads, ix: Index, inputs: u32, out: mut Graph) {
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
+    for b in ix.rpo() {
+        if !s.edits[usize(b.index)].absorbed {
+            w->add_block(g, b, [])
+        }
+    }
+    for b in ix.rpo() {
+        if s.edits[usize(b.index)].absorbed {
+            continue
+        }
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        s.write_insts(g, mut p, mut w, b)
+        let action: SelectAction = s.edits[usize(b.index)].action
+        match action {
+            SelectAction.Keep => w->end(mut p, g.term_at(b), [])
+            SelectAction.Choice => {
+                let v: ValueId = s.write_select(g, mut p, ix, mut w, b, action.choice.lane)
+                let to: ?BlockId = action.choice.to
+                if to != null {
+                    w.g->end(Term.Jump{ to: w.m.block(to), args: p->add_values([v]) })
+                } else {
+                    w.g->end(Term.Ret{ value: v })
+                }
+            }
+            SelectAction.Jump => {
+                w.g->end(Term.Jump{ to: w.m.block(action.to), args: core::Run<ValueId>{ .. } })
+            }
+            SelectAction.Gate => s->write_gate(g, mut p, ix, mut w, b)
+        }
+    }
+    out.* = (own w).finish(g, [], [])
+}
+
+fn (s: Select).write_insts(g: Graph, p: mut Payloads, w: mut core::Rewriter, b: BlockId) {
+    let basic: Basic = g.basic(b)
+    for i in usize(basic.insts.start)..<basic.insts.end() {
+        let row: Inst = g.inst_rows()[i]
+        let op: Op = row.op
+        match op {
+            Op.Arithmetic => {
+                let at: ?BlockId = op.checked_at
+                if at != null {
+                    let gate: SelectEdit = s.edits[usize(at.index)]
+                    match gate.action {
+                        SelectAction.Gate => {
+                            let result: ?ValueId = row.result
+                            if result == null {
+                                panic("a gated addition without a result")
+                            }
+                            let pair: [2]ValueId = masked_pair(w, op.pair, gate)
+                            let added: ValueId = w.g->emit(
+                                g.lane(result),
+                                Op.Arithmetic{
+                                    kind: Arithmetic.Add,
+                                    pair: pair,
+                                    checked_at: w.m.block(at),
+                                    overflow_at: null,
+                                },
+                            )
+                            w->bind(result, added)
+                            continue
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+        w->write(g, mut p, row.result, op)
+    }
+}
+
+fn (s: Select).write_arm(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    w: mut core::Rewriter,
+    b: BlockId,
+) ValueId {
+    s.write_insts(g, mut p, mut w, b)
+    let action: SelectAction = s.edits[usize(b.index)].action
+    match action {
+        SelectAction.Choice => return s.write_select(g, mut p, ix, mut w, b, action.choice.lane)
+        _ => {}
+    }
+    let v: ?ValueId = arm_value_in(p, g.term_at(b))
+    if v == null {
+        panic("an arm without a value")
+    }
+    return w.m.value(v)
+}
+
+fn (s: Select).write_select(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    w: mut core::Rewriter,
+    b: BlockId,
+    lane: Lane,
+) ValueId {
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Branch => {
+            let yes: ValueId = s.write_arm(g, mut p, ix, mut w, term.yes)
+            let no: ValueId = s.write_arm(g, mut p, ix, mut w, term.no)
+            return w.g->emit(lane, Op.Select{ cond: w.m.value(term.cond), yes: yes, no: no })
+        }
+        _ => panic("a choice at a block without a branch")
+    }
+}
+
+fn (s: mut Select)->write_gate(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    w: mut core::Rewriter,
+    b: BlockId,
+) {
+    let term: Term = g.term_at(b)
+    let edit: SelectEdit = s.edits[usize(b.index)]
+    let action: SelectAction = edit.action
+    match term {
+        Term.Check => {
+            match action {
+                SelectAction.Gate => {
+                    let pred: Predicate = p.check(term.pred)
+                    let pair: [2]ValueId
+                    match pred {
+                        Predicate.Fits => pair = pred.pair
+                        _ => panic("a gate at a check of no addition")
+                    }
+                    let step: ValueId = pair[usize(action.step)]
+                    let lane: Lane = g.lane(step)
+                    let cond: ValueId = w.m.value(action.cond)
+                    let masked: ValueId
+                    if action.on_true && ix.constant(g, step) == 1 {
+                        masked = w.g->emit(lane, Op.NumericConvert{ value: cond, checked_at: null })
+                    } else {
+                        let val: ValueId = w.m.value(step)
+                        let zero: ValueId = w.g->emit(lane, Op.Iconst{ bits: 0 })
+                        if action.on_true {
+                            masked = w.g->emit(lane, Op.Select{ cond: cond, yes: val, no: zero })
+                        } else {
+                            masked = w.g->emit(lane, Op.Select{ cond: cond, yes: zero, no: val })
+                        }
+                    }
+                    s.edits[usize(b.index)].masked = masked
+                    let mapped: [2]ValueId = masked_pair(w, pair, s.edits[usize(b.index)])
+                    let id: core::CheckId = p->add_check(
+                        Predicate.Fits{ kind: Arithmetic.Add, pair: mapped },
+                    )
+                    w.g->end(
+                        Term.Check{
+                            pred: id,
+                            success: w.m.block(term.success),
+                            failure: w.m.block(term.failure),
+                            fatal: term.fatal,
+                        },
+                    )
+                }
+                _ => panic("a gate without its edit")
+            }
+        }
+        _ => panic("a gate at a block without a check")
+    }
+}
+
+fn masked_pair(w: core::Rewriter, operands: [2]ValueId, gate: SelectEdit) [2]ValueId {
+    let action: SelectAction = gate.action
+    match action {
+        SelectAction.Gate => {
+            if action.step == 0 {
+                return [gate.masked, w.m.value(operands[1])]
+            }
+            return [w.m.value(operands[0]), gate.masked]
+        }
+        _ => panic("a masked pair without a gate")
+    }
+}

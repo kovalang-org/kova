@@ -1,0 +1,734 @@
+//! switches: tests of one key. A chain of equality tests of one integer
+//! against literals, however the source wrote it (an or-chain of `==`, an
+//! and-chain of `!=`, `if`/`else if`, a small `match`), becomes a `switch`
+//! where the switch plan dispatches its keys better than the chain does.
+//!
+//! A `Switches` is a pass owner: its columns are reset for each body and
+//! keep their capacity. Decisions are in input IDs until the rebuild.
+
+import std::mem
+import kova_selfhost::core
+
+/// Tests followed along one chain.
+const MAX_CHAIN: usize = 64
+/// Fewest keys one membership mask (one target besides the default) and
+/// two masks dispatch; fewest keys reaching more targets that leave a chain.
+const BIT_KEYS_ONE: usize = 3
+const BIT_KEYS_TWO: usize = 5
+const MANY_KEYS: usize = 12
+
+/// One test: control goes to `yes` when `value` holds `key`, else to `no`.
+struct KeyTest {
+    value: ValueId,
+    key: u64,
+    yes: BlockId,
+    no: BlockId,
+}
+
+/// Whether `g` has three tests in a row, each on a side of the one before,
+/// past empty jumps, that compare one value: a screen before building an
+/// index, reading no definitions.
+pub fn switches_candidate(g: core::Graph) bool {
+    for id, b in g.block_rows() {
+        let pair: ?[2]ValueId = compared(g, b)
+        if pair == null {
+            continue
+        }
+        let term: ?Term = b.term
+        match term {
+            Term.Branch => {
+                for edge in [term.yes, term.no] {
+                    let next: BlockId = through(g, edge)
+                    if usize(next.index) == id {
+                        continue
+                    }
+                    let second: ?[2]ValueId = bare(g, next)
+                    if second == null {
+                        continue
+                    }
+                    let v: ?ValueId = shared(pair, second)
+                    if v == null {
+                        continue
+                    }
+                    let after: Term = g.term_at(next)
+                    match after {
+                        Term.Branch => {
+                            for out in [after.yes, after.no] {
+                                let third: BlockId = through(g, out)
+                                if third == next {
+                                    continue
+                                }
+                                let pair3: ?[2]ValueId = bare(g, third)
+                                if pair3 != null && (pair3[0] == v || pair3[1] == v) {
+                                    return true
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
+
+/// The operands of the compare `b`'s branch reads, the last instruction of
+/// `b`, or of the compare in `b` that one negates.
+fn compared(g: Graph, b: Basic) ?[2]ValueId {
+    let term: ?Term = b.term
+    let cond: ValueId
+    match term {
+        Term.Branch => cond = term.cond
+        null, _ => return null
+    }
+    if b.insts.count == 0 {
+        return null
+    }
+    let rows: []Inst = g.inst_rows()[usize(b.insts.start)..<b.insts.end()]
+    let last: Inst = rows[rows.len() - 1]
+    if last.result != cond {
+        return null
+    }
+    let op: Op = last.op
+    let pair: [2]ValueId
+    match op {
+        Op.Compare => pair = op.pair
+        _ => return null
+    }
+    if g.lane(pair[0]) != Lane.Bool {
+        return pair
+    }
+    for inner in rows[0..<(rows.len() - 1)] {
+        let iop: Op = inner.op
+        match iop {
+            Op.Compare => {
+                let r: ?ValueId = inner.result
+                if r == pair[0] || r == pair[1] {
+                    return iop.pair
+                }
+            }
+            _ => {}
+        }
+    }
+    return pair
+}
+
+/// A test block of at most four instructions: its compare's operands.
+fn bare(g: Graph, b: BlockId) ?[2]ValueId {
+    let basic: Basic = g.basic(b)
+    if basic.params.count != 0 || basic.insts.count > 4 {
+        return null
+    }
+    return compared(g, basic)
+}
+
+fn shared(x: [2]ValueId, y: [2]ValueId) ?ValueId {
+    for v in x {
+        if v == y[0] || v == y[1] {
+            return v
+        }
+    }
+    return null
+}
+
+pub struct Switches {
+    terms: List<?Term> = List<?Term>.new(),
+    done: List<bool> = List<bool>.new(),
+    actions: List<Action> = List<Action>.new(),
+    blocks: List<BlockId> = List<BlockId>.new(),
+    keys: List<u64> = List<u64>.new(),
+    /// Per key: where it goes, with blocks that do the same thing as one.
+    arms: List<BlockId> = List<BlockId>.new(),
+    /// Per key: its arm past empty jumps.
+    targets: List<BlockId> = List<BlockId>.new(),
+    out_keys: List<u64> = List<u64>.new(),
+    out_targets: List<BlockId> = List<BlockId>.new(),
+    lay: BlockLayout,
+}
+
+pub fn Switches.new() Switches {
+    return Switches{ lay: core::BlockLayout.new(), .. }
+}
+
+fn rank_of(ix: Index, b: BlockId) u32 {
+    return ix.rank(b) ?? u32.MAX
+}
+
+/// Form switches from `g`'s test chains, indexed by `ix`, into `out`,
+/// sharing `p`. Returns whether one formed; `formed` counts them.
+pub fn (s: mut Switches)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    out: mut core::Graph,
+    formed: mut u32,
+) bool {
+    ix->analyse(g, p)
+    let blocks: usize = g.block_rows().len()
+    var any = false
+    s.done = List<bool>.filled(blocks, false)
+    for head in ix.rpo() {
+        if s.done[usize(head.index)] {
+            continue
+        }
+        let first: ?KeyTest = test_of(g, ix, head)
+        if first == null {
+            continue
+        }
+        s.blocks->clear()
+        s.keys->clear()
+        s.arms->clear()
+        s.targets->clear()
+        var at: BlockId = head
+        var t: KeyTest = first
+        for {
+            // An edge moved up the chain must stay a forward edge: moving
+            // a backedge could make another way into a loop.
+            if rank_of(ix, t.yes) <= rank_of(ix, at) || rank_of(ix, t.no) <= rank_of(ix, at) {
+                break
+            }
+            var repeated = false
+            for key in s.keys {
+                if key == t.key {
+                    repeated = true
+                }
+            }
+            if repeated {
+                break
+            }
+            s.blocks->push(at)
+            s.keys->push(t.key)
+            var arm: BlockId = t.yes
+            for earlier in s.arms {
+                if same_arm(g, p, earlier, t.yes) {
+                    arm = earlier
+                    break
+                }
+            }
+            s.arms->push(arm)
+            s.targets->push(through(g, arm))
+            if s.keys.len() == MAX_CHAIN {
+                break
+            }
+            let to: ?BlockId = private(g, ix, at, t.no)
+            if to == null {
+                break
+            }
+            let next: ?KeyTest = test_of(g, ix, to)
+            if next == null || next.value != first.value {
+                break
+            }
+            at = to
+            t = next
+        }
+        let count: usize = s.keys.len()
+        if count < BIT_KEYS_ONE {
+            continue
+        }
+        for b in s.blocks[1..<count] {
+            s.done[usize(b.index)] = true
+        }
+        let lane: Lane = g.lane(first.value)
+        var start: usize = 0
+        for start + BIT_KEYS_ONE <= count {
+            // The longest run from this test that the plan doesn't keep a
+            // chain.
+            var end: usize = count
+            var planned = false
+            for end >= start + BIT_KEYS_ONE {
+                let last: ?KeyTest = test_of(g, ix, s.blocks[end - 1])
+                if last == null {
+                    panic("a chained test without its test")
+                }
+                let default: BlockId = through(g, last.no)
+                if !chain_plan(lane, s.keys[start..<end], s.targets[start..<end], default) {
+                    planned = true
+                    break
+                }
+                end -= 1
+            }
+            if !planned {
+                start += 1
+                continue
+            }
+            if !any {
+                s.terms->clear()
+                for b in g.block_rows() {
+                    s.terms->push(b.term)
+                }
+                s.actions = List<Action>.filled(g.inst_rows().len(), Action.Keep)
+                any = true
+            }
+            let last: ?KeyTest = test_of(g, ix, s.blocks[end - 1])
+            if last == null {
+                panic("a chained test without its test")
+            }
+            s.out_keys->clear()
+            s.out_targets->clear()
+            s.out_keys->append(s.keys[start..<end])
+            s.out_targets->append(s.arms[start..<end])
+            sort_keys(lane, mut s.out_keys, mut s.out_targets)
+            s.out_targets->push(last.no)
+            s.terms[usize(s.blocks[start].index)] = Term.Switch{
+                value: first.value,
+                keys: p->add_keys(s.out_keys[0..<s.out_keys.len()]),
+                targets: p->add_targets(s.out_targets[0..<s.out_targets.len()]),
+            }
+            let head_test: BlockId = s.blocks[start]
+            s->drop_test(g, ix, head_test)
+            formed.* += 1
+            start = end
+        }
+    }
+    if !any {
+        return false
+    }
+    s.lay->compute(p, s.terms[0..<s.terms.len()], false)
+    let target: core::Graph = mem::replace(mut out, core::Graph.new())
+    out.* = g.rebuild(
+        own target,
+        mut p,
+        inputs,
+        s.terms[0..<s.terms.len()],
+        s.lay,
+        s.actions[0..<s.actions.len()],
+        [],
+        [],
+        [],
+    )
+    return true
+}
+
+/// A key's place in the order of its lane's values: signed keys with their
+/// sign bit flipped.
+fn key_order(lane: Lane, key: u64) u64 {
+    match lane {
+        Lane.Int => {
+            if lane.signed {
+                return key ^ (u64(1) << u64(lane.bits - 1))
+            }
+        }
+        _ => {}
+    }
+    return key
+}
+
+/// Whether the switch plan tests `keys` one by one in their order:
+/// `targets[i]` is key `i`'s, and a key whose target is `default` is no
+/// case. The one rule that lowering, this pass and selection share.
+fn chain_plan(lane: Lane, keys: []u64, targets: []BlockId, default: BlockId) bool {
+    var count: usize = 0
+    var low: u64 = u64.MAX
+    var high: u64 = 0
+    var arms: [2]BlockId = [default, default]
+    var used: usize = 0
+    var more = false
+    for k in 0..<keys.len() {
+        let to: BlockId = targets[k]
+        if to == default {
+            continue
+        }
+        count += 1
+        let at: u64 = key_order(lane, keys[k])
+        if at < low {
+            low = at
+        }
+        if at > high {
+            high = at
+        }
+        if (used >= 1 && arms[0] == to) || (used >= 2 && arms[1] == to) {
+            continue
+        }
+        if used == 2 {
+            more = true
+        } else {
+            arms[used] = to
+            used += 1
+        }
+    }
+    if count == 0 {
+        return true
+    }
+    let width: u64 = high - low
+    let bits: usize
+    if used == 2 {
+        bits = BIT_KEYS_TWO
+    } else {
+        bits = BIT_KEYS_ONE
+    }
+    if !more && width < 64 && count >= bits {
+        return false
+    }
+    return count < MANY_KEYS
+}
+
+/// Sort the keys, unique, into their lane's order, their targets with them.
+fn sort_keys(lane: Lane, keys: mut List<u64>, targets: mut List<BlockId>) {
+    for i in 1..<keys.len() {
+        var j: usize = i
+        for j > 0 && key_order(lane, keys[j - 1]) > key_order(lane, keys[j]) {
+            let k: u64 = keys[j]
+            keys[j] = keys[j - 1]
+            keys[j - 1] = k
+            let t: BlockId = targets[j]
+            targets[j] = targets[j - 1]
+            targets[j - 1] = t
+            j -= 1
+        }
+    }
+}
+
+/// A compare's kind and operands.
+struct Compared {
+    kind: Comparison,
+    pair: [2]ValueId,
+}
+
+fn compare_of(g: Graph, ix: Index, v: ValueId) ?Compared {
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Compare => return Compared{ kind: op.kind, pair: op.pair }
+        null, _ => return null
+    }
+}
+
+/// The test `b`'s branch makes: `x == k` or `x != k` of an integer `x` and
+/// a literal `k`, either one negated by a compare with a literal bool.
+fn test_of(g: Graph, ix: Index, b: BlockId) ?KeyTest {
+    let term: Term = g.term_at(b)
+    match term {
+        Term.Branch => return branch_test(g, ix, term.cond, term.yes, term.no)
+        _ => return null
+    }
+}
+
+fn branch_test(g: Graph, ix: Index, cond: ValueId, yes_edge: BlockId, no_edge: BlockId) ?KeyTest {
+    var yes: BlockId = yes_edge
+    var no: BlockId = no_edge
+    var c: ?Compared = compare_of(g, ix, cond)
+    if c == null {
+        return null
+    }
+    if g.lane(c.pair[0]) == Lane.Bool {
+        var inner: ValueId = c.pair[0]
+        var bit: ?u64 = ix.constant(g, c.pair[1])
+        if bit == null {
+            inner = c.pair[1]
+            bit = ix.constant(g, c.pair[0])
+            if bit == null {
+                return null
+            }
+        }
+        // `c == false`, `c != true`: the negation of `c`.
+        if (c.kind == Comparison.Eq) != ((bit & 1) != 0) {
+            let swap: BlockId = yes
+            yes = no
+            no = swap
+        }
+        if c.kind != Comparison.Eq && c.kind != Comparison.Ne {
+            return null
+        }
+        c = compare_of(g, ix, inner)
+        if c == null {
+            return null
+        }
+    }
+    if c.kind != Comparison.Eq && c.kind != Comparison.Ne {
+        return null
+    }
+    var value: ValueId = c.pair[0]
+    var bits: ?u64 = ix.constant(g, c.pair[1])
+    if bits == null {
+        value = c.pair[1]
+        bits = ix.constant(g, c.pair[0])
+        if bits == null {
+            return null
+        }
+    }
+    let lane: Lane = g.lane(value)
+    match lane {
+        Lane.Int => {}
+        _ => return null
+    }
+    if c.kind == Comparison.Ne {
+        let swap: BlockId = yes
+        yes = no
+        no = swap
+    }
+    return KeyTest{ value: value, key: bits & lane.mask(), yes: yes, no: no }
+}
+
+/// Where a jump to `b` goes: past blocks that hold nothing and only jump
+/// on, as layout passes them through, so tests whose arms simplify left
+/// empty are seen to reach one target.
+fn through(g: Graph, b: BlockId) BlockId {
+    var to: BlockId = b
+    for _ in 0..<8 {
+        let next: ?BlockId = empty_jump(g, to)
+        if next == null {
+            break
+        }
+        to = next
+    }
+    return to
+}
+
+fn empty_jump(g: Graph, b: BlockId) ?BlockId {
+    let basic: Basic = g.basic(b)
+    if b == core::ENTRY || basic.insts.count != 0 || basic.params.count != 0 {
+        return null
+    }
+    let term: ?Term = basic.term
+    match term {
+        Term.Jump => {
+            if term.args.count == 0 {
+                return term.to
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+/// The next test after `from`'s not-equal edge to `to`: a block entered
+/// only that way, past empty blocks entered only that way, that holds only
+/// its own test: the literals and compares its branch reads, each used
+/// once, there. Null if there is none.
+fn private(g: Graph, ix: Index, from: BlockId, to: BlockId) ?BlockId {
+    var prev: BlockId = from
+    var b: BlockId = to
+    var ended = false
+    for _ in 0..<8 {
+        if rank_of(ix, b) <= rank_of(ix, prev) {
+            return null
+        }
+        let preds: []BlockId = ix.preds(b)
+        if preds.len() != 1 || preds[0] != prev {
+            return null
+        }
+        prev = b
+        let next: ?BlockId = empty_jump(g, b)
+        if next == null {
+            ended = true
+            break
+        }
+        b = next
+    }
+    if !ended {
+        return null
+    }
+    let basic: Basic = g.basic(b)
+    if basic.params.count != 0 || basic.insts.count > 4 {
+        return null
+    }
+    let term: Term = g.term_at(b)
+    let cond: ValueId
+    match term {
+        Term.Branch => cond = term.cond
+        _ => return null
+    }
+    let rows: []Inst = g.inst_rows()[usize(basic.insts.start)..<basic.insts.end()]
+    for inst in rows {
+        let v: ?ValueId = inst.result
+        if v == null || ix.uses(v) != 1 {
+            return null
+        }
+        match inst.op {
+            Op.Iconst, Op.Compare => {}
+            _ => return null
+        }
+        // Its one use is here: the branch, or a compare of the block's own.
+        if v == cond {
+            continue
+        }
+        var read = false
+        for user in rows {
+            let uop: Op = user.op
+            match uop {
+                Op.Compare => {
+                    if uop.pair[0] == v || uop.pair[1] == v {
+                        read = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !read {
+            return null
+        }
+    }
+    return b
+}
+
+/// `x`'s own results as `y`'s at the same place; other values and every
+/// block as they are.
+struct Corresponding implements core::Remap {
+    xs: List<?ValueId> = List<?ValueId>.new(),
+    ys: List<?ValueId> = List<?ValueId>.new(),
+}
+
+fn (m: Corresponding).value(v: ValueId) ValueId {
+    for k in 0..<m.xs.len() {
+        if m.xs[k] == v {
+            let out: ?ValueId = m.ys[k]
+            if out != null {
+                return out
+            }
+        }
+    }
+    return v
+}
+
+fn (_: Corresponding).block(b: BlockId) BlockId {
+    return b
+}
+
+/// Whether `x` and `y` do the same: equal pure operations and reads, with
+/// equal operands or the corresponding results of their own, then the same
+/// jump or return. Either may then take the other's edges: a block another
+/// reaches only through a branch or a jump of several ways in, as these
+/// arms are, has no definition used outside it but through its terminator.
+fn same_arm(g: Graph, p: Payloads, x: BlockId, y: BlockId) bool {
+    if x == y {
+        return true
+    }
+    let bx: Basic = g.basic(x)
+    let by: Basic = g.basic(y)
+    if (
+        bx.insts.count != by.insts.count
+        || bx.insts.count > 8
+        || bx.params.count != 0
+        || by.params.count != 0
+    ) {
+        return false
+    }
+    let xs: []Inst = g.inst_rows()[usize(bx.insts.start)..<bx.insts.end()]
+    let ys: []Inst = g.inst_rows()[usize(by.insts.start)..<by.insts.end()]
+    var m = Corresponding{ .. }
+    for k in 0..<xs.len() {
+        m.xs->push(xs[k].result)
+        m.ys->push(ys[k].result)
+    }
+    for k in 0..<xs.len() {
+        let i: Inst = xs[k]
+        let j: Inst = ys[k]
+        match p.effect_of(i.op) {
+            Effect.Pure, Effect.Read => {}
+            _ => return false
+        }
+        let ri: ?ValueId = i.result
+        let rj: ?ValueId = j.result
+        if (ri == null) != (rj == null) {
+            return false
+        }
+        if ri != null && rj != null && g.lane(ri) != g.lane(rj) {
+            return false
+        }
+        if !same_op(p, i.op.map_inline(m), j.op) {
+            return false
+        }
+    }
+    let tx: Term = g.term_at(x)
+    let ty: Term = g.term_at(y)
+    match tx {
+        Term.Jump => {
+            match ty {
+                Term.Jump => {
+                    if ty.to != tx.to || ty.args.count != tx.args.count {
+                        return false
+                    }
+                    let ax: []ValueId = p.values(tx.args)
+                    let ay: []ValueId = p.values(ty.args)
+                    for k in 0..<ax.len() {
+                        if m.value(ax[k]) != ay[k] {
+                            return false
+                        }
+                    }
+                    return true
+                }
+                _ => return false
+            }
+        }
+        Term.Ret => {
+            match ty {
+                Term.Ret => {
+                    let vx: ?ValueId = tx.value
+                    let vy: ?ValueId = ty.value
+                    if vx == null || vy == null {
+                        return vx == null && vy == null
+                    }
+                    return m.value(vx) == vy
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+/// Whether two operations are the same: their kind and every operand. Of
+/// the calls only the hash seed's read is pure, and two reads of it are the
+/// same: a call's arguments are compared as one list, any two empty ones
+/// alike.
+fn same_op(p: Payloads, a: Op, b: Op) bool {
+    match a {
+        Op.RuntimeCall => {
+            match b {
+                Op.RuntimeCall => {
+                    let x: core::CallRow = p.call(a.call)
+                    let y: core::CallRow = p.call(b.call)
+                    return (
+                        x.callee == y.callee
+                        && (x.args == y.args || (x.args.count == 0 && y.args.count == 0))
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return a == b
+    }
+}
+
+/// A switch takes the place of `b`'s branch: drop its test's own literals
+/// and compares that nothing else reads.
+fn (s: mut Switches)->drop_test(g: Graph, ix: Index, b: BlockId) {
+    let basic: Basic = g.basic(b)
+    let term: Term = g.term_at(b)
+    let tested: ValueId
+    match term {
+        Term.Branch => tested = term.cond
+        _ => return
+    }
+    var cond: ValueId = tested
+    for {
+        let d: ?Def = ix.definition(cond)
+        if d == null || d.block != b || d.order == 0 || ix.uses(cond) != 1 {
+            return
+        }
+        let i = usize(basic.insts.start + d.order - 1)
+        let c: ?Compared = compare_of(g, ix, cond)
+        if c == null {
+            return
+        }
+        s.actions[i] = Action.Drop
+        var next: ?ValueId = null
+        for v in c.pair {
+            if ix.constant(g, v) != null {
+                let k: ?Def = ix.definition(v)
+                if k != null && k.block == b && ix.uses(v) == 1 {
+                    s.actions[usize(basic.insts.start + k.order - 1)] = Action.Drop
+                }
+            } else if g.lane(v) == Lane.Bool {
+                next = v
+            }
+        }
+        if next == null {
+            return
+        }
+        cond = next
+    }
+}

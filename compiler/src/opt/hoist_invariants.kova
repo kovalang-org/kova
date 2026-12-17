@@ -1,0 +1,531 @@
+//! hoist-invariants: move fixed scalar reads and their IEEE arithmetic out
+//! of a natural loop into its preheader. No check, call or write moves.
+//! Speculation (including on zero trips) is limited to known-live storage
+//! and nontrapping operations in Kova images. The byte extent doesn't imply
+//! an active payload: speculative bits feed only the original, still-guarded
+//! uses.
+//!
+//! A `Hoist` is a pass owner: its columns are reset for each body and keep
+//! their capacity. Decisions are in input IDs until the rebuild.
+
+import std
+import std::mem
+import kova_selfhost::core
+
+const HOIST_MAX_BLOCKS: usize = 128
+const HOIST_MAX_INSTS: usize = 2048
+const HOIST_MAX_SLOTS: usize = 128
+const HOIST_MAX_MOVES: usize = 64
+/// A moved value is 1 in `Hoist.map`; an input to one left without uses is
+/// `HOIST_DEAD`.
+const HOIST_DEAD: u8 = 255
+
+pub struct HoistCounts implements std::Equality {
+    pub loads: u32 = 0,
+    pub arithmetic: u32 = 0,
+    pub reused: u32 = 0,
+}
+
+/// Whether `g` may have something to hoist, before building an index: a
+/// float load or bitcast in a body of at least three blocks, within the
+/// pass's size bounds.
+pub fn hoist_candidate(g: core::Graph) bool {
+    let blocks: usize = g.block_rows().len()
+    if (
+        blocks < 3
+        || blocks > HOIST_MAX_BLOCKS
+        || g.inst_rows().len() > HOIST_MAX_INSTS
+        || g.slot_rows().len() > HOIST_MAX_SLOTS
+    ) {
+        return false
+    }
+    for row in g.inst_rows() {
+        let result: ?ValueId = row.result
+        if result == null {
+            continue
+        }
+        match row.op {
+            Op.Load, Op.Bitcast => {
+                if g.lane(result).is_float() {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Where a fixed read lies: a slot, or an input home's address, at a byte
+/// offset.
+struct HoistAddress implements std::Equality {
+    slot: bool,
+    /// The slot's index, or the input value's.
+    id: u32,
+    offset: u32,
+}
+
+enum HoistMoveKind {
+    Load {
+        address: HoistAddress,
+    },
+    /// The input's operation, written again in the preheader.
+    Same {
+        op: Op,
+    },
+    /// An earlier move's read of the same bytes.
+    Alias {
+        value: ValueId,
+    },
+}
+
+struct HoistMove {
+    result: ValueId,
+    kind: HoistMoveKind,
+}
+
+pub struct Hoist {
+    /// Per block: in the loop.
+    members: List<bool> = List<bool>.new(),
+    /// Per slot: the loop writes it, or marks its lifetime.
+    writes: List<bool> = List<bool>.new(),
+    work: List<BlockId> = List<BlockId>.new(),
+    pre: BlockId = core::ENTRY,
+    moves: List<HoistMove> = List<HoistMove>.new(),
+    /// Per value: moved (1), an input to a move left unused (`HOIST_DEAD`), or 0.
+    map: List<u8> = List<u8>.new(),
+    uses: List<u32> = List<u32>.new(),
+    /// The analysis bound ran out.
+    limited: bool = false,
+}
+
+pub fn Hoist.new() Hoist {
+    return Hoist{ .. }
+}
+
+/// Hoist out of the first loop, in reverse postorder of its header, that
+/// has something to move. `g` is indexed by `ix`; the output goes into
+/// `out`, sharing `p`. Returns whether it moved anything.
+pub fn (h: mut Hoist)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    out: mut core::Graph,
+    counts: mut HoistCounts,
+) bool {
+    var left: usize = 3 * (g.inst_rows().len() + g.block_rows().len())
+    h.limited = false
+    var sized = false
+    var found = false
+    for header in ix.rpo() {
+        if !h->find(g, p, ix, header, mut left) {
+            if h.limited {
+                return false
+            }
+            continue
+        }
+        if !core::spend(mut left, g.inst_rows().len()) {
+            return false
+        }
+        if !sized {
+            h.map = List<u8>.filled(g.lane_rows().len(), 0)
+            sized = true
+        } else {
+            for i in 0..<h.map.len() {
+                h.map[i] = 0
+            }
+        }
+        h.moves->clear()
+        for b in ix.rpo() {
+            if !h.members[usize(b.index)] {
+                continue
+            }
+            let basic: Basic = g.basic(b)
+            for i in usize(basic.insts.start)..<basic.insts.end() {
+                let row: Inst = g.inst_rows()[i]
+                let result: ?ValueId = row.result
+                if result != null && g.lane(result).is_float() {
+                    h->add(g, ix, row.op, result)
+                }
+            }
+        }
+        if h.moves.len() != 0 {
+            found = true
+            break
+        }
+    }
+    if !found {
+        return false
+    }
+    ix->analyse(g, p)
+    h.uses->clear()
+    h.uses->append(ix.all_uses())
+    h->discard_operands(g, ix)
+    h.emit(g, mut p, ix, inputs, mut out, mut counts)
+    return true
+}
+
+fn (h: Hoist).member(b: BlockId) bool {
+    return h.members[usize(b.index)]
+}
+
+fn (h: mut Hoist)->add_member(b: BlockId) {
+    if h.members[usize(b.index)] {
+        return
+    }
+    h.members[usize(b.index)] = true
+    h.work->push(b)
+}
+
+/// The natural loop `header` heads, if its blocks only write fixed slot
+/// bytes and call nothing: its members, preheader and written slots. False
+/// with `limited` set when the bound ran out.
+fn (h: mut Hoist)->find(g: Graph, p: Payloads, ix: Index, header: BlockId, left: mut usize) bool {
+    var pre: ?BlockId = null
+    h.members = List<bool>.filled(g.block_rows().len(), false)
+    h.work->clear()
+    h.members[usize(header.index)] = true
+    if !core::spend(mut left, ix.preds(header).len()) {
+        h.limited = true
+        return false
+    }
+    var back_edge = false
+    for pred in ix.preds(header) {
+        if ix.dominates(header, pred) {
+            back_edge = true
+            h->add_member(pred)
+        } else {
+            let term: Term = g.term_at(pred)
+            match term {
+                Term.Jump => {}
+                _ => return false
+            }
+            if pre != null {
+                return false
+            }
+            pre = pred
+        }
+    }
+    if !back_edge || pre == null {
+        return false
+    }
+    h.pre = pre
+    for let b = h.work->pop() {
+        if !core::spend(mut left, ix.preds(b).len()) {
+            h.limited = true
+            return false
+        }
+        for pred in ix.preds(b) {
+            if !ix.dominates(header, pred) {
+                return false
+            }
+            h->add_member(pred)
+        }
+    }
+    h.writes = List<bool>.filled(g.slot_rows().len(), false)
+    for i in 0..<h.members.len() {
+        if !h.members[i] {
+            continue
+        }
+        let block: Basic = g.basic(BlockId{ index: u32(i) })
+        if !core::spend(mut left, usize(block.insts.count)) {
+            h.limited = true
+            return false
+        }
+        for k in usize(block.insts.start)..<block.insts.end() {
+            let op: Op = g.inst_rows()[k].op
+            let dest: ValueId
+            let size: u32
+            match op {
+                Op.Store => {
+                    dest = op.pointer
+                    size = g.lane(op.value).bytes()
+                }
+                Op.MemFill => {
+                    dest = op.dest
+                    size = op.bytes
+                }
+                Op.MemCopy => {
+                    dest = op.dest
+                    size = op.bytes
+                }
+                Op.Lifetime => {
+                    h.writes[usize(op.slot.index)] = true
+                    continue
+                }
+                _ => {
+                    match p.effect_of(op) {
+                        Effect.Pure, Effect.Read => continue
+                        Effect.Call, Effect.Write, Effect.Marker => return false
+                    }
+                }
+            }
+            let addr: ?HoistAddress = fixed_address(g, ix, dest, size)
+            if addr == null || !addr.slot {
+                return false
+            }
+            h.writes[usize(addr.id)] = true
+        }
+    }
+    return true
+}
+
+/// The slot or input home `pointer` reads `bytes` of, through constant
+/// offsets, if they lie inside it.
+fn fixed_address(g: Graph, ix: Index, pointer: ValueId, bytes: u32) ?HoistAddress {
+    var base: ValueId = pointer
+    var offset: u32 = 0
+    for _ in 0..<8 {
+        let op: ?Op = ix.op(g, base)
+        match op {
+            null => {
+                for home in g.home_rows() {
+                    if (
+                        home.address == base && offset <= home.bytes && bytes <= home.bytes - offset
+                    ) {
+                        return HoistAddress{ slot: false, id: base.index, offset: offset }
+                    }
+                }
+                return null
+            }
+            Op.SlotAddr => {
+                let size: u32 = g.slot_rows()[usize(op.slot.index)].size
+                if offset <= size && bytes <= size - offset {
+                    return HoistAddress{ slot: true, id: op.slot.index, offset: offset }
+                }
+                return null
+            }
+            Op.PtrAdd => {
+                let step: ?u64 = ix.constant(g, op.pair[1])
+                if step == null || step > u64(u32.MAX) {
+                    return null
+                }
+                let sum: u64 = u64(offset) + step
+                if sum > u64(u32.MAX) {
+                    return null
+                }
+                offset = u32(sum)
+                base = op.pair[0]
+            }
+            _ => return null
+        }
+    }
+    return null
+}
+
+fn (h: mut Hoist)->append(move: HoistMove) {
+    h.map[usize(move.result.index)] = 1
+    h.moves->push(move)
+}
+
+fn (h: Hoist).invariant(ix: Index, v: ValueId) bool {
+    if h.map[usize(v.index)] != 0 {
+        return true
+    }
+    let def: ?Def = ix.definition(v)
+    return def != null && ix.dominates(def.block, h.pre)
+}
+
+/// Invariant, or a float literal of the loop's own.
+fn (h: Hoist).float_input(g: Graph, ix: Index, v: ValueId) bool {
+    if h.invariant(ix, v) {
+        return true
+    }
+    let def: ?Def = ix.definition(v)
+    if def == null || !h.member(def.block) {
+        return false
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        Op.Fconst => return true
+        null, _ => return false
+    }
+}
+
+fn (h: mut Hoist)->load(g: Graph, ix: Index, r: ValueId, pointer: ValueId) {
+    let lane: Lane = g.lane(r)
+    let addr: ?HoistAddress = fixed_address(g, ix, pointer, lane.bytes())
+    if addr == null {
+        return
+    }
+    // In-bounds writes to this frame cannot touch an incoming home, which
+    // the ABI keeps live throughout the call. The entire frame backs
+    // unbounded slots. No other writes or calls survived the scan.
+    if addr.slot && (h.writes[usize(addr.id)] || g.slot_rows()[usize(addr.id)].bounded) {
+        return
+    }
+    for k in 0..<h.moves.len() {
+        let result: ValueId = h.moves[k].result
+        let kind: HoistMoveKind = h.moves[k].kind
+        match kind {
+            HoistMoveKind.Load => {
+                if kind.address == addr && g.lane(result) == lane {
+                    h->append(HoistMove{ result: r, kind: HoistMoveKind.Alias{ value: result } })
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    h->append(HoistMove{ result: r, kind: HoistMoveKind.Load{ address: addr } })
+}
+
+fn (h: mut Hoist)->add(g: Graph, ix: Index, op: Op, r: ValueId) {
+    if h.moves.len() + 3 > HOIST_MAX_MOVES {
+        return
+    }
+    match op {
+        Op.Load => h->load(g, ix, r, op.pointer)
+        Op.Bitcast => {
+            // Aggregate copies can spell a float read as an integer lane
+            // plus a bitcast. A typed read of those same bytes is exact.
+            let def: ?Def = ix.definition(op.value)
+            if def == null || !h.member(def.block) {
+                return
+            }
+            let inner: ?Op = ix.op(g, op.value)
+            match inner {
+                Op.Load => h->load(g, ix, r, inner.pointer)
+                null, _ => {}
+            }
+        }
+        Op.Arithmetic => {
+            if op.checked_at != null || op.overflow_at != null {
+                return
+            }
+            match op.kind {
+                Arithmetic.Add, Arithmetic.Sub, Arithmetic.Mul => {}
+                _ => return
+            }
+            let x: ValueId = op.pair[0]
+            let y: ValueId = op.pair[1]
+            if h.map[usize(x.index)] == 0 && h.map[usize(y.index)] == 0 {
+                return
+            }
+            if !h.float_input(g, ix, x) || !h.float_input(g, ix, y) {
+                return
+            }
+            for v in op.pair {
+                if !h.invariant(ix, v) {
+                    let def_op: ?Op = ix.op(g, v)
+                    if def_op == null {
+                        panic("a moved operand without a definition")
+                    }
+                    h->append(HoistMove{ result: v, kind: HoistMoveKind.Same{ op: def_op } })
+                }
+            }
+            h->append(HoistMove{ result: r, kind: HoistMoveKind.Same{ op: op } })
+        }
+        _ => {}
+    }
+}
+
+/// Removing a read may strand a fixed projection, or its old integer load.
+/// Reap just that chain; counts include checks and bounds receipts.
+fn (h: mut Hoist)->discard_use(g: Graph, ix: Index, v: ValueId, from_cast: bool) {
+    let at = usize(v.index)
+    h.uses[at] -= 1
+    if h.uses[at] != 0 || h.map[at] != 0 {
+        return
+    }
+    let op: ?Op = ix.op(g, v)
+    match op {
+        null => return
+        Op.Load => {
+            if !from_cast {
+                return
+            }
+            h->discard_use(g, ix, op.pointer, false)
+        }
+        Op.PtrAdd => {
+            h->discard_use(g, ix, op.pair[0], false)
+            h->discard_use(g, ix, op.pair[1], false)
+        }
+        Op.Iconst, Op.SlotAddr => {}
+        _ => return
+    }
+    h.map[at] = HOIST_DEAD
+}
+
+fn (h: mut Hoist)->discard_operands(g: Graph, ix: Index) {
+    for k in 0..<h.moves.len() {
+        let op: ?Op = ix.op(g, h.moves[k].result)
+        match op {
+            Op.Load => h->discard_use(g, ix, op.pointer, false)
+            Op.Bitcast => h->discard_use(g, ix, op.value, true)
+            null, _ => {}
+        }
+    }
+}
+
+fn (h: Hoist).emit(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    out: mut Graph,
+    counts: mut HoistCounts,
+) {
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, [])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let row: Inst = g.inst_rows()[i]
+            let result: ?ValueId = row.result
+            if result != null && h.map[usize(result.index)] != 0 {
+                continue
+            }
+            w->write(g, mut p, row.result, row.op)
+        }
+        if b == h.pre {
+            for m in h.moves {
+                let kind: HoistMoveKind = m.kind
+                match kind {
+                    HoistMoveKind.Load => {
+                        let addr: HoistAddress = kind.address
+                        var base: ValueId = ValueId{ index: addr.id }
+                        if addr.slot {
+                            base = w.g->emit(
+                                Lane.Ptr,
+                                Op.SlotAddr{ slot: core::SlotId{ index: addr.id } },
+                            )
+                        } else {
+                            base = w.m.value(base)
+                        }
+                        if addr.offset != 0 {
+                            let step: ValueId = w.g->emit(
+                                core::WORD,
+                                Op.Iconst{ bits: u64(addr.offset) },
+                            )
+                            base = w.g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, step] })
+                        }
+                        let read: ValueId = w.g->emit(g.lane(m.result), Op.Load{ pointer: base })
+                        w->bind(m.result, read)
+                        counts.loads += 1
+                    }
+                    HoistMoveKind.Same => {
+                        w->write(g, mut p, m.result, kind.op)
+                        match kind.op {
+                            Op.Arithmetic => counts.arithmetic += 1
+                            _ => {}
+                        }
+                    }
+                    HoistMoveKind.Alias => {
+                        w->bind(m.result, w.m.value(kind.value))
+                        counts.reused += 1
+                    }
+                }
+            }
+        }
+        w->end(mut p, g.term_at(b), [])
+    }
+    out.* = (own w).finish(g, [], [])
+}
