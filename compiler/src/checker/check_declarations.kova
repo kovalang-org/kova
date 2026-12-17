@@ -381,7 +381,7 @@ fn declaration_form_gap(
         }
         ast::Decl.Interface => {
             let it: ast::Interface = d.value
-            if native || it.fns.len() != 0 || it.extends_.len() != 0 {
+            if native || it.extends_.len() != 0 {
                 return CheckGap.of(u.src, it.start, "interface declaration admission")
             }
         }
@@ -503,9 +503,7 @@ fn plain_type_params(
     return true
 }
 
-// The cold slice can derive comparisons and bind a same-file interface
-// with no declared requirements. Conditions and interfaces that need function
-// publication must not reach the body checker disguised as plain records.
+// Admit only clauses for which the cold checker can validate conformance.
 fn (u: Unit).record_line_gap(
     file: u32,
     declared: Declared,
@@ -533,7 +531,7 @@ fn (u: Unit).record_line_gap(
             return CheckGap.of(u.src, p.start, "repeated interface implementation")
         }
         seen->add(p.text.clone())
-        if p.text == "std::Error" || (!native && derived_interface(p.text) != 0) {
+        if p.text == "std::Error" || (!native && cold_std_interface(p.text)) {
             if !imports_std {
                 return CheckGap.of(
                     u.src,
@@ -547,7 +545,7 @@ fn (u: Unit).record_line_gap(
             // A type without a cleanup hook cannot name `std::Clone`.
             continue
         }
-        if !native && params.len() == 0 && p.segments == 1 && u.empty_file_interface(p.text) {
+        if !native && p.segments == 1 {
             continue
         }
         return CheckGap.of(u.src, p.start, "interface conformance for `${p.text}`")
@@ -555,18 +553,22 @@ fn (u: Unit).record_line_gap(
     return null
 }
 
-fn (u: Unit).empty_file_interface(name: String) bool {
-    for d in u.file.decls {
-        match d {
-            ast::Decl.Interface => {
-                if d.value.name.text(u.src) == name {
-                    return d.value.fns.len() == 0 && d.value.extends_.len() == 0
-                }
-            }
-            _ => {}
+fn line_names(paths: []ast::Path, wanted: String) bool {
+    for p in paths {
+        if p.text == wanted {
+            return true
         }
     }
     return false
+}
+
+fn cold_std_interface(name: String) bool {
+    return (
+        derived_interface(name) != 0
+        || name == "std::Cleanup"
+        || name == "std::Format"
+        || name == "std::Order"
+    )
 }
 
 // Collect signatures after declaration admission projected out unsupported
@@ -1292,43 +1294,81 @@ fn tail_params(params: []ast::TypeParam, src: diag::Source, payload: String, bou
 }
 
 fn check_derived_clone(src: diag::Source, row: TypeRow, diags: mut diag::DiagnosticList) ?CheckGap {
+    if row.drops {
+        return null
+    }
     for p in row.written_implements {
-        if p.text != "std::Clone" {
-            continue
+        if p.text == "std::Clone" {
+            let name: String = row.declared_name.clone() ?? row.name.clone()
+            let message: String = "`${name}` names `std::Clone`, but the compiler decides its clone from the copied fields"
+            if !remove_clone_line(src, row, p, "derived-clone", message, mut diags) {
+                return CheckGap.of(src, p.start, "interface conformance for `std::Clone`")
+            }
         }
-        let gap: CheckGap = CheckGap.of(src, p.start, "interface conformance for `std::Clone`")
-        if row.written_implements.len() != 1 || row.drops {
-            return gap
-        }
-        let before: String = src.text[usize(row.decl_start)..<usize(p.start)]
-        let keyword: ?usize = before.last_index_of("implements")
-        if keyword == null || !src.text[usize(p.start)..].starts_with(p.text) {
-            return gap
-        }
-        var start: usize = usize(row.decl_start) + keyword
-        for start > usize(row.decl_start) && declaration_space(src.text[start - 1]) {
-            start -= 1
-        }
-        var end: usize = usize(p.start) + p.text.len()
-        if end < src.text.len() && src.text[end] == ',' {
-            end += 1
-        }
-        for end < src.text.len() && declaration_space(src.text[end]) {
-            end += 1
-        }
-        let name: String = row.declared_name.clone() ?? row.name.clone()
-        diags->add_edit(
-            src,
-            p.start,
-            "derived-clone",
-            "`${name}` names `std::Clone`, but the compiler decides its clone from the copied fields",
-            "remove `std::Clone` from the line",
-            List<diag::Piece>.from([
-                diag::Piece{ start: u32(start), end: u32(end), text: " ", .. },
-            ]),
-        )
     }
     return null
+}
+
+// Compute the same clause edit whether Clone is derived or its named hook
+// is missing. Conditional clauses have not been admitted at this boundary.
+fn remove_clone_line(
+    src: diag::Source,
+    row: TypeRow,
+    path: Path,
+    code: String,
+    message: String,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let paths: List<Path> = row.written_implements
+    var pos: usize = 0
+    for pos < paths.len() && paths[pos].start != path.start {
+        pos += 1
+    }
+    let end: usize = usize(path.start) + path.text.len()
+    if (
+        pos == paths.len()
+        || end >= src.text.len()
+        || src.text[usize(path.start)..<end] != path.text
+    ) {
+        return false
+    }
+    let after: usize = end + usize(src.text[end] == ',')
+    var first: usize = usize(path.start)
+    var last: usize = end
+    var replacement: String = ""
+    if paths.len() == 1 {
+        let before: String = src.text[usize(row.decl_start)..<first]
+        let keyword: ?usize = before.last_index_of("implements")
+        if keyword == null {
+            return false
+        }
+        first = usize(row.decl_start) + keyword
+        for first > usize(row.decl_start) && declaration_space(src.text[first - 1]) {
+            first -= 1
+        }
+        last = after
+        for last < src.text.len() && declaration_space(src.text[last]) {
+            last += 1
+        }
+        replacement = " "
+    } else if pos + 1 < paths.len() {
+        last = usize(paths[pos + 1].start)
+    } else {
+        let previous: Path = paths[pos - 1]
+        first = usize(previous.start) + previous.text.len() + (after - end)
+        last = after
+    }
+    diags->add_edit(
+        src,
+        path.start,
+        code.clone(),
+        message.clone(),
+        "remove `std::Clone` from the line",
+        List<diag::Piece>.from([
+            diag::Piece{ start: u32(first), end: u32(last), text: own replacement, .. },
+        ]),
+    )
+    return true
 }
 
 fn declaration_space(byte: u8) bool {
@@ -1660,21 +1700,32 @@ fn publish_record_lines(
         for p in paths {
             let where: Path = Path{ start: p.start, text: p.text.clone(), segments: p.segments }
             row.written_implements->push(where.clone())
+            if p.text == "std::Cleanup" {
+                continue
+            }
             let bit: u8 = derived_interface(p.text)
-            if bit != 0 {
+            if p.text == "std::Order" {
+                row.std_ifaces |= ORDER_IFACE
+                row.std_at[1] = p.start
+            } else if bit != 0 {
                 row.std_ifaces |= bit
                 if bit == EQUALITY_IFACE {
                     row.std_at[0] = p.start
                 } else {
                     row.std_at[2] = p.start
                 }
-            } else if p.text != "std::Error" && p.text != "std::Clone" {
+            } else if p.text != "std::Error" && p.text != "std::Clone" && p.text != "std::Format" {
                 let iface: ?u32 = try declared.lookup(types.installed(), u32(a.unit), p.text)
-                if iface == null || iface < first || types.row(iface).iface == null {
+                if (
+                    iface == null
+                    || iface < first
+                    || types.row(iface).iface == null
+                    || (types.row(iface).in_test_file && !is_test_file(u.src.name))
+                ) {
                     let gap: CheckGap = CheckGap.of(
                         u.src,
                         p.start,
-                        "interface binding after declaration admission",
+                        "interface conformance for `${p.text}`",
                     )
                     if inventory->stop(gap, "interface conformance") {
                         return gap
@@ -1683,6 +1734,14 @@ fn publish_record_lines(
                 }
                 row.implemented->push(iface)
                 row.implements_at->push(own where)
+            }
+        }
+        if row.drops {
+            for path in paths {
+                if path.text == "std::Clone" {
+                    row.std_ifaces |= CLONE_BOUND
+                    row.std_at[5] = path.start
+                }
             }
         }
         types->edit(i, own row)

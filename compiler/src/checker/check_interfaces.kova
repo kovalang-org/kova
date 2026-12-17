@@ -1,0 +1,960 @@
+// Interface declarations and the obligations they put on a record's methods.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct CheckedInterfaces {
+    gap: ?CheckGap = null,
+    fixed_by: Map<u32, String> = Map<u32, String>.new(),
+}
+
+struct InterfaceMember {
+    decl: ast::Fn,
+    sig: PublishedSignature,
+}
+
+// Index the admitted, written methods, not the function's short name alone.
+// Body-less interface members are collected separately and cannot satisfy one
+// another. The job gives the method's source even in another file of the module.
+fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> {
+    var out = Map<String, usize>.new()
+    for j, job in jobs {
+        let c: ?Callee = job.callee
+        if c == null || c.owner == null {
+            continue
+        }
+        let d: ast::Decl = units[job.unit].file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                if d.value.operator == null {
+                    out->put("${c.owner}:${c.short}", j)
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+fn check_package_interfaces(
+    units: []Unit,
+    native: bool,
+    first_slot: u32,
+    declared: mut Declared,
+    types: mut TypeStore,
+    signatures: mut PackageSignatures,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+) CheckedInterfaces!RowError {
+    var out = CheckedInterfaces{ .. }
+    if native {
+        return out
+    }
+    let first: u32 = types.frozen_len()
+    let at: List<DeclAt> = declared_at(units)
+    var members = Map<u32, List<InterfaceMember>>.new()
+    var next_slot: u32 = first_slot
+    for job in signatures.functions.jobs {
+        if !job.test_ && job.slot >= next_slot {
+            next_slot = job.slot + 1
+        }
+    }
+    for j, a in at {
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        match d {
+            ast::Decl.Interface => {
+                let owner: u32 = first + u32(j)
+                let before: usize = diags.items.len()
+                var list = List<InterfaceMember>.new()
+                let gap: ?CheckGap = try interface_members(
+                    u.src,
+                    u32(a.unit),
+                    owner,
+                    d.value,
+                    mut declared,
+                    mut types,
+                    mut diags,
+                    mut list,
+                )
+                if gap != null {
+                    if inventory->stop(gap, "interface members and conformance") {
+                        out.gap = gap.clone()
+                        return out
+                    }
+                    diags.items->keep_first(before)
+                } else {
+                    for slot in list {
+                        signatures.attached->push(
+                            slot.dispatch(next_slot, owner, d.value.public, u32(a.unit), u.src),
+                        )
+                        next_slot += 1
+                    }
+                    // The default is in every dispatch table but is not a
+                    // member the implementor has to write.
+                    signatures.attached->push(
+                        default_format_slot(next_slot, owner, u32(a.unit), u.src),
+                    )
+                    next_slot += 1
+                    members->put(owner, own list)
+                }
+            }
+            _ => {}
+        }
+    }
+    let jobs: []PackageJob = signatures.functions.jobs[0..]
+    let methods: Map<String, usize> = interface_method_index(jobs, units)
+    for j, a in at {
+        let owner: u32 = first + u32(j)
+        let row: TypeRow = types.row(owner)
+        let src: diag::Source = units[a.unit].src
+        for n, k in row.implemented {
+            let line: Path = row.implements_at[n]
+            let slots: ?List<InterfaceMember> = members.get(k)
+            let home: ?u32 = types.row(k).src.declaration_unit()
+            if slots == null || home == null {
+                // An unadmitted or installed interface cannot be treated as empty.
+                let gap: CheckGap = CheckGap.of(
+                    src,
+                    line.start,
+                    "interface conformance for `${line.text}`",
+                )
+                if inventory->stop(gap, "interface conformance and dependent checks") {
+                    out.gap = gap.clone()
+                    return out
+                }
+                continue
+            }
+            for on_value in [true, false] {
+                for slot in slots {
+                    if slot.sig.on_value != on_value {
+                        continue
+                    }
+                    let found: ?usize = methods.get("${owner}:${slot.sig.short}")
+                    let job: ?PackageJob
+                    if found == null {
+                        job = null
+                    } else {
+                        job = jobs[found].clone()
+                    }
+                    let gap: ?CheckGap = check_interface_member(
+                        units,
+                        src,
+                        owner,
+                        row,
+                        line,
+                        units[usize(home)].src,
+                        slot,
+                        job,
+                        types,
+                        mut out.fixed_by,
+                        mut diags,
+                    )
+                    if (
+                        gap != null
+                        && inventory->stop(gap, "interface conformance and dependent checks")
+                    ) {
+                        out.gap = gap.clone()
+                        return out
+                    }
+                }
+            }
+        }
+        let gap: ?CheckGap = check_compiler_requirements(
+            units,
+            src,
+            owner,
+            row,
+            jobs,
+            methods,
+            signatures.operators,
+            types,
+            mut out.fixed_by,
+            mut diags,
+        )
+        if gap != null && inventory->stop(gap, "interface conformance and dependent checks") {
+            out.gap = gap.clone()
+            return out
+        }
+    }
+    return out
+}
+
+fn interface_members(
+    src: diag::Source,
+    file: u32,
+    owner: u32,
+    it: ast::Interface,
+    declared: mut Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+    out: mut List<InterfaceMember>,
+) ?CheckGap!RowError {
+    let name: String = it.name.text(src)
+    let self_type: checked::Type = checked::Type.of_named(owner)
+    let scope: List<Scoped> = List<Scoped>.from([Scoped{ name: "Self", type: self_type }])
+    var seen = Map<String, u32>.new()
+    for f in it.fns {
+        let short: String = f.name.text(src)
+        let gap: CheckGap = CheckGap.of(src, f.start, "interface member signature admission")
+        if short == "format" || (!ast::is_snake_case(short) && f.operator == null) {
+            return gap
+        }
+        let previous: ?u32 = seen.get(short)
+        if previous != null {
+            diags->add(
+                src,
+                f.name.start,
+                "duplicate-function",
+                "`${name}` already has a function `${short}`, on line ${src.line_col(previous).line}",
+                "rename one of them, or remove one",
+            )
+            continue
+        }
+        if f.operator != null {
+            diags->add(
+                src,
+                f.name.start,
+                "operator-interface",
+                "only `std::Equality` and `std::Order` have operator members; an interface value can hold a different concrete type on each side",
+                "use a named function in this interface, or constrain a shared type parameter",
+            )
+            continue
+        }
+        if f.marks.len() != 0 || f.type_params.len() != 0 || f.iterator_ || f.place != null {
+            return gap
+        }
+        if !f.on_self(src) && (!f.on_value || f.params[0].type_name.text(src) != "Self") {
+            report_interface_receiver(src, name, f, mut diags)
+            continue
+        }
+        let receiver: ?ast::Mode
+        if f.on_value {
+            receiver = f.params[0].mode
+        } else {
+            receiver = null
+        }
+        if receiver != null && receiver.kind == ast::ModeKind.Own {
+            var fixed: ast::FnHeader = ast::FnHeader.of(f, src)
+            var value: ast::Param = f.params[0]
+            value.mode = null
+            fixed.value = value
+            fixed.elide = true
+            diags->add(
+                src,
+                receiver.start,
+                "not-built",
+                "a function of an interface that takes its value with `own` is not built yet: `${short}` is called through a borrow",
+                "take it read-only, `${fixed.render(src)}`, or as `mut`; a function that takes any implementing value with `own` takes a type parameter: `fn ${short}<T: ${name}>(x: own T)`",
+            )
+            continue
+        }
+        // Static `Self` as a bare return is substituted with the implementor.
+        // The general Self walker is needed for nested results and other uses.
+        let ret: ?ast::Name = f.ret
+        if (
+            ret != null
+            && declaration_word(ret.text(src), "Self")
+            && (f.on_value || ret.text(src) != "Self")
+        ) {
+            return gap
+        }
+        for i in usize(f.on_value)..<f.params.len() {
+            if declaration_word(f.params[i].type_name.text(src), "Self") {
+                return gap
+            }
+        }
+        let before: usize = diags.items.len()
+        let sig: SignatureTypes = signature_types(
+            f,
+            src,
+            file,
+            scope,
+            mut declared,
+            false,
+            mut types,
+            mut diags,
+        )
+        try types.prefix_status()
+        if (
+            diags.items.len() != before
+            || (
+                sig.has_interface_placement(types)
+                && !(
+                    f.on_self(src) && sig.ret == self_type && !sig.nested_interface_parameter(types)
+                )
+            )
+            || (it.public && sig.exposes_private_type(types))
+        ) {
+            return gap
+        }
+        let view: ?u32 = view_parameter(f, src)
+        if f.view != null && view != 0 {
+            return gap
+        }
+        seen->put(short.clone(), f.name.start)
+        out->push(
+            InterfaceMember{
+                decl: f.clone(),
+                sig: PublishedSignature{
+                    name: "${name}.${short}",
+                    short: short.clone(),
+                    on_value: f.on_value,
+                    params: sig.params.clone(),
+                    ret: sig.ret,
+                    view: view,
+                    ..
+                },
+            },
+        )
+    }
+    return null
+}
+
+fn (sig: SignatureTypes).nested_interface_parameter(types: TypeStore) bool {
+    for p in sig.params {
+        let iface: ?u32 = types.iface_in(p.type)
+        if iface != null && p.type.named_index() != iface {
+            return true
+        }
+    }
+    return false
+}
+
+fn (member: InterfaceMember).dispatch(
+    slot: u32,
+    owner: u32,
+    public: bool,
+    file: u32,
+    src: diag::Source,
+) Callee {
+    let m: PublishedSignature = member.sig
+    let kind: SignatureKind
+    let header: ?String
+    if m.on_value {
+        kind = SignatureKind.Dispatch
+        header = null
+    } else {
+        kind = SignatureKind.Required
+        header = ast::FnHeader.of(member.decl, src).render(src)
+    }
+    return Callee{
+        slot: slot,
+        types: SignatureTypes{ params: m.params.clone(), ret: m.ret, .. },
+        short: m.short.clone(),
+        owner: owner,
+        on_value: m.on_value,
+        view: m.view,
+        kind: kind,
+        required_header: own header,
+        access: MemberAccess{
+            src: SourceRef.File{ index: file },
+            public: public,
+            in_test_file: is_test_file(src.name),
+        },
+        ..
+    }
+}
+
+fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Callee {
+    return Callee{
+        slot: slot,
+        types: SignatureTypes{
+            params: List<ParamType>.from([
+                ParamType{
+                    name: "x",
+                    type: checked::Type.of_named(owner),
+                    writable: false,
+                    owned: false,
+                    start: 0,
+                },
+                ParamType{
+                    name: "out",
+                    type: checked::STRING,
+                    writable: true,
+                    owned: false,
+                    start: 0,
+                },
+            ]),
+            ..
+        },
+        short: "format",
+        owner: owner,
+        on_value: true,
+        kind: SignatureKind.Dispatch,
+        access: MemberAccess{
+            src: SourceRef.File{ index: file },
+            public: true,
+            in_test_file: is_test_file(src.name),
+        },
+        ..
+    }
+}
+
+fn report_interface_receiver(
+    src: diag::Source,
+    iface: String,
+    f: ast::Fn,
+    diags: mut diag::DiagnosticList,
+) {
+    let short: String = f.name.text(src)
+    var h: ast::FnHeader = ast::FnHeader.of(f, src)
+    let ret: ?ast::Name = f.ret
+    if (
+        !f.on_value
+        && ret != null
+        && (ret.text(src) == "Self" || ret.text(src).starts_with("Self!"))
+    ) {
+        h.owner = "Self"
+        diags->add(
+            src,
+            f.name.start,
+            "interface-value",
+            "a function of an interface is declared on a value of `Self`, the type that implements it, or on that type itself: `${short}` is neither",
+            "write `${h.render(src)}`, which is called on the type, as `T.${short}(…)`",
+        )
+        return
+    }
+    let site: u32
+    if f.on_value {
+        site = f.params[0].type_name.start
+    } else {
+        site = f.name.start
+    }
+    var text: diag::Source = src.clone()
+    h.owner = null
+    h.params = f.params.clone()
+    let self = ast::Name{ start: 0, spelling: text->synthesize_spelling("Self") }
+    let x = ast::Name{ start: 0, spelling: text->synthesize_spelling("x") }
+    h.value = ast::Param{ name: x, mode: null, type_name: self }
+    if (
+        f.params.len() > 0
+        && (f.params[0].type_name.text(src) == "Self" || f.params[0].type_name.text(src) == iface)
+    ) {
+        var value: ast::Param = f.params[0]
+        value.type_name = self
+        h.value = value
+        h.params = f.params[1..].clone()
+    }
+    diags->add(
+        src,
+        site,
+        "interface-value",
+        "a function of an interface is declared on a value of `Self`, the type that implements it, as its call is made on one: `${short}` is not",
+        "write `${h.render(text)}`",
+    )
+}
+
+fn (c: Callee).conformance_shape() PublishedSignature {
+    let place: u8
+    if c.place != checked::ResultPlace.None {
+        place = 1
+    } else {
+        place = 0
+    }
+    return PublishedSignature{
+        name: c.short.clone(),
+        short: c.short.clone(),
+        on_value: c.on_value,
+        params: c.types.params.clone(),
+        ret: c.types.ret,
+        view: c.view,
+        iterator_: c.iterator_,
+        place: place,
+        ..
+    }
+}
+
+fn check_interface_member(
+    units: []Unit,
+    src: diag::Source,
+    owner: u32,
+    row: TypeRow,
+    line: Path,
+    iface_src: diag::Source,
+    slot: InterfaceMember,
+    job: ?PackageJob,
+    types: TypeStore,
+    fixed_by: mut Map<u32, String>,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    let want: PublishedSignature = slot.sig
+    let ret: ?ast::Name = slot.decl.ret
+    var result: ?checked::Type = want.ret
+    if !want.on_value && ret != null && ret.text(iface_src) == "Self" {
+        result = checked::Type.of_named(owner)
+    }
+    let name: String = row.declared_name.clone() ?? row.name.clone()
+    var shown_value: String = value_name(name)
+    let c: ?Callee
+    if job == null {
+        c = null
+    } else {
+        c = job.callee.clone()
+    }
+    if c != null && job != null {
+        let u: Unit = units[job.unit]
+        let d: ast::Decl = u.file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                if adds_interface_bounds(d.value, u.src) {
+                    return CheckGap.of(
+                        u.src,
+                        d.value.start,
+                        "interface conformance with strengthened owner bounds",
+                    )
+                }
+            }
+            _ => panic("a method job has a declaration")
+        }
+        fixed_by->put(c.slot, line.text.clone())
+        let got: PublishedSignature = c.conformance_shape()
+        if (
+            got.erred()
+            || want.erred()
+            || (got.same_shape(want, result) && c.type_params.len() == row.args.len())
+        ) {
+            return null
+        }
+        if got.on_value && want.on_value {
+            shown_value = got.params[0].name.clone()
+        }
+    }
+    if want.erred() {
+        return null
+    }
+    // Until type names can be spelled in the implementation's import scope,
+    // don't use a different module's written types in a repair.
+    if !same_module(src, iface_src) || (row.args.len() != 0 && !want.on_value) {
+        return CheckGap.of(
+            src,
+            line.start,
+            "interface repair across scopes or with a generic Self result",
+        )
+    }
+    var text: diag::Source = iface_src.clone()
+    var h: ast::FnHeader = ast::FnHeader.of(slot.decl, iface_src)
+    let written: String = types.type_name(checked::Type.of_named(owner))
+    if want.on_value {
+        var value: ast::Param = slot.decl.params[0]
+        value.name.spelling = text->synthesize_spelling(shown_value)
+        value.type_name.spelling = text->synthesize_spelling(written)
+        h.value = value
+        if want.view == 0 {
+            h.view = own shown_value
+        }
+    } else {
+        h.owner = written.clone()
+    }
+    for i in 0..<h.params.len() {
+        let spelling: String = types.type_name(want.params[i + usize(want.on_value)].type)
+        h.params[i].type_name.spelling = text->synthesize_spelling(spelling)
+    }
+    if result != null {
+        h.ret = types.type_name(result)
+    }
+    let expected: String = h.render(text)
+    let iface: String = line.text
+    let short: String = want.short
+    if job == null {
+        diags->add(
+            src,
+            line.start,
+            "missing-function",
+            "`${name}` implements `${iface}`, which has a function `${short}`, and `${name}` has none",
+            "declare it: `${expected} { … }`",
+        )
+    } else {
+        let u: Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                let at: u32 = src.line_col(line.start).line
+                let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
+                let required: String = ast::FnHeader.of(slot.decl, iface_src).render(iface_src)
+                diags->add(
+                    u.src,
+                    f.name.start,
+                    "mismatched-function",
+                    "`${name}.${short}` is declared `${actual}`, and `${iface}`, which `${name}` implements at ${src.name}:${at}, gives `${required}`",
+                    "declare it `${expected}`",
+                )
+            }
+            _ => panic("a method job has a declaration")
+        }
+    }
+    return null
+}
+
+// Compiler interfaces provide requirements without a dispatch table. Unlike
+// the default `format` available to every type, naming it requests a written
+// override. Order's operator signature is checked by operator registration.
+fn check_compiler_requirements(
+    units: []Unit,
+    src: diag::Source,
+    owner: u32,
+    row: TypeRow,
+    jobs: []PackageJob,
+    methods: Map<String, usize>,
+    operators: []DeclaredOperator,
+    types: TypeStore,
+    fixed_by: mut Map<u32, String>,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    let name: String = row.declared_name.clone() ?? row.name.clone()
+    let self_type: checked::Type = checked::Type.of_named(owner)
+    let written: String = types.type_name(self_type)
+    for path in row.written_implements {
+        let iface: String = path.text
+        if iface == "std::Order" {
+            let at: ?usize = types.find_operator(operators, ast::Operator.Lt, self_type, self_type)
+            if at != null {
+                fixed_by->put(operators[at].callee.slot, iface.clone())
+            } else {
+                diags->add(
+                    src,
+                    path.start,
+                    "missing-operator",
+                    "`${name}` implements `std::Order`, but does not declare `<`",
+                    "declare it: `fn (a: ${written}) < (b: ${written}) bool { … }`, true when `a` comes before `b`",
+                )
+            }
+            continue
+        }
+        let short: String
+        match iface {
+            "std::Cleanup" => short = "cleanup"
+            "std::Format" => short = "format"
+            "std::Clone" => {
+                if !row.drops {
+                    continue
+                }
+                short = "clone"
+            }
+            _ => continue
+        }
+        let at: ?usize = methods.get("${owner}:${short}")
+        if at == null {
+            match short {
+                "cleanup" => {
+                    let old: ?usize = methods.get("${owner}:drop")
+                    if old != null {
+                        let job: PackageJob = jobs[old]
+                        let u: Unit = units[job.unit]
+                        let d: ast::Decl = u.file.decls[job.decl]
+                        match d {
+                            ast::Decl.Func => {
+                                let mark: u32 = d.value.name.start
+                                diags->add_edit(
+                                    u.src,
+                                    mark,
+                                    "missing-function",
+                                    "`${name}` implements `std::Cleanup`, whose one function is `cleanup`, not `drop`: the compiler calls it as a value goes out of scope",
+                                    "rename it `cleanup`",
+                                    List<diag::Piece>.from([
+                                        diag::Piece{
+                                            start: mark,
+                                            end: mark + 4,
+                                            text: "cleanup",
+                                            ..
+                                        },
+                                    ]),
+                                )
+                            }
+                            _ => panic("a method job has a declaration")
+                        }
+                        continue
+                    }
+                    diags->add(
+                        src,
+                        row.name_start,
+                        "missing-function",
+                        "`${name}` implements `std::Cleanup`, and has no `cleanup`",
+                        "write `fn (x: mut ${written})->cleanup() { … }`, which frees what it holds; or remove `std::Cleanup`: without it a value is freed with its fields",
+                    )
+                }
+                "format" => {
+                    diags->add(
+                        src,
+                        path.start,
+                        "missing-function",
+                        "`${name}` names `std::Format`, which a type names only to write its own `format`, and `${name}` has none",
+                        "declare it: `fn (x: ${written}).format(out: mut String) { … }`, which appends the bytes to `out`; or remove `std::Format` from `${name}`'s line, and the compiler writes `${name}` as a literal",
+                    )
+                }
+                _ => {
+                    let message: String = "`${name}` names `std::Clone` but writes no `clone`: the compiler can't copy a cleanup type from its fields"
+                    if !remove_clone_line(src, row, path, "missing-function", message, mut diags) {
+                        return CheckGap.of(
+                            src,
+                            path.start,
+                            "a cleanup type naming `std::Clone` without a hook",
+                        )
+                    }
+                }
+            }
+            continue
+        }
+        let job: PackageJob = jobs[at]
+        let c: ?Callee = job.callee
+        if c == null {
+            panic("a method job has a signature")
+        }
+        let u: Unit = units[job.unit]
+        let decl: ast::Decl = u.file.decls[job.decl]
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                if adds_interface_bounds(f, u.src) {
+                    return CheckGap.of(
+                        u.src,
+                        f.start,
+                        "interface conformance with strengthened owner bounds",
+                    )
+                }
+                let g: PublishedSignature = c.conformance_shape()
+                let receiver_mut: bool = short == "cleanup"
+                let mut_self = ParamType{
+                    name: "x",
+                    type: self_type,
+                    writable: receiver_mut,
+                    owned: false,
+                    start: 0,
+                }
+                var params: List<ParamType> = List<ParamType>.from([own mut_self])
+                if short == "format" {
+                    params->push(
+                        ParamType{
+                            name: "out",
+                            type: checked::STRING,
+                            writable: true,
+                            owned: false,
+                            start: 0,
+                        },
+                    )
+                }
+                let required = PublishedSignature{
+                    name: "",
+                    short: short.clone(),
+                    on_value: true,
+                    params: own params,
+                    ..
+                }
+                let result: ?checked::Type
+                if short == "clone" {
+                    result = self_type
+                } else {
+                    result = null
+                }
+                if (
+                    !g.erred()
+                    && (!g.same_shape(required, result) || c.type_params.len() != row.args.len())
+                ) {
+                    if short == "cleanup" {
+                        let gap: ?CheckGap = report_cleanup_shape(
+                            u.src,
+                            f,
+                            c,
+                            name,
+                            written,
+                            types,
+                            mut diags,
+                        )
+                        if gap != null {
+                            return gap.clone()
+                        }
+                    } else if short == "format" {
+                        let actual: String = ast::FnHeader.of(f, u.src).render(u.src)
+                        diags->add(
+                            u.src,
+                            f.name.start,
+                            "mismatched-function",
+                            "`${name}.format` is declared `${actual}`, and `std::Format`, which `${name}` implements, gives `fn (x: Self).format(out: mut String)`",
+                            "declare it `fn (x: ${written}).format(out: mut String)`",
+                        )
+                    } else {
+                        let who: String = c.hook_value_name()
+                        diags->add(
+                            u.src,
+                            f.name.start,
+                            "signature-mismatch",
+                            "`${name}.clone` is the copy of `${name}`, which implements `std::Cleanup`, and the compiler calls it to clone a value that holds one, so it is `fn (x: Self).clone() Self`: on a read-only value, with no other parameter, returning the copy",
+                            "declare it `fn (${who}: ${written}).clone() ${written}`",
+                        )
+                    }
+                }
+                fixed_by->put(c.slot, iface.clone())
+            }
+            _ => panic("a method job has a declaration")
+        }
+    }
+    // Cleanup may be the name of an ordinary local requirement. Format
+    // always overrides the compiler's default and must be named explicitly.
+    for short in ["cleanup", "format"] {
+        let at: ?usize = methods.get("${owner}:${short}")
+        if at != null {
+            let c: ?Callee = jobs[at].callee
+            if (
+                c != null
+                && (
+                    !fixed_by.contains(c.slot)
+                    || (short == "format" && fixed_by.get(c.slot) != "std::Format")
+                )
+            ) {
+                return CheckGap.of(
+                    src,
+                    row.name_start,
+                    "an unnamed compiler interface hook `${short}`",
+                )
+            }
+        }
+    }
+    let clone_at: ?usize = methods.get("${owner}:clone")
+    if row.drops && clone_at != null && (row.std_ifaces & CLONE_BOUND) == 0 {
+        let job: PackageJob = jobs[clone_at]
+        let c: ?Callee = job.callee
+        let d: ast::Decl = units[job.unit].file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                // An unnamed Clone hook may still require a repair to its
+                // signature or to generic bounds; do not suggest a bad edit.
+                if (
+                    c == null
+                    || !c.on_value
+                    || c.types.params.len() != 1
+                    || c.types.params[0].writable
+                    || c.types.params[0].owned
+                    || c.types.ret != self_type
+                    || c.view != null
+                    || c.type_params.len() != 0
+                    || row.args.len() != 0
+                ) {
+                    return CheckGap.of(
+                        src,
+                        row.name_start,
+                        "an unnamed Clone hook with unchecked signature or bounds",
+                    )
+                }
+                let path: Path = row.written_implements[row.written_implements.len() - 1]
+                let end: usize = usize(path.start) + path.text.len()
+                if end >= src.text.len() || src.text[usize(path.start)..<end] != path.text {
+                    return CheckGap.of(
+                        src,
+                        row.name_start,
+                        "an unnamed Clone hook with an unspelled implementation line",
+                    )
+                }
+                let comma: bool = src.text[end] == ','
+                let pos: u32 = u32(end) + u32(comma)
+                let patch: String
+                if comma {
+                    patch = "\n    std::Clone,"
+                } else {
+                    patch = ", std::Clone"
+                }
+                let site: u32
+                if units[job.unit].src.name == src.name {
+                    site = d.value.name.start
+                } else {
+                    site = row.name_start
+                }
+                diags->add_edit(
+                    src,
+                    site,
+                    "unnamed-interface",
+                    "`${name}` writes `clone` but doesn't state `std::Clone`: its line says which instances the hook can copy",
+                    "write `std::Clone` on `${name}`'s line",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: pos, end: pos, text: own patch, .. },
+                    ]),
+                )
+            }
+            _ => panic("a method job has a declaration")
+        }
+    }
+    return null
+}
+
+fn report_cleanup_shape(
+    src: diag::Source,
+    f: ast::Fn,
+    c: Callee,
+    name: String,
+    written: String,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    var wrong = List<String>.new()
+    let who: String = c.hook_value_name()
+    if !c.on_value {
+        wrong->push("is declared on the value it frees")
+    } else if !c.types.params[0].writable {
+        let why: String
+        if c.types.params[0].owned {
+            why = "the compiler frees its fields after it"
+        } else {
+            why = "freeing it changes it"
+        }
+        wrong->push("takes its value with `mut`, as ${why}")
+    }
+    let first: usize = usize(c.on_value)
+    if first < c.types.params.len() {
+        var capability: ?String = null
+        for p in c.types.params[first..] {
+            if types.capability(p.type) != null {
+                capability = p.name.clone()
+                break
+            }
+        }
+        if capability != null {
+            wrong->push(
+                "takes no other parameter, so no capability, as `${capability}`: closing what a value holds needs none, and I/O that can fail, as a flush, is a call written before the value goes out of scope",
+            )
+        } else {
+            wrong->push("takes no other parameter, as the compiler calls it with nothing to pass")
+        }
+    }
+    if c.types.ret != null {
+        wrong->push("returns nothing, as `cleanup` can't fail and nothing reads a result")
+    }
+    if wrong.len() == 0 {
+        return CheckGap.of(src, f.start, "an unsupported cleanup hook signature")
+    }
+    var reason = ""
+    for i, why in wrong {
+        if i != 0 {
+            reason->append("; and it ")
+        }
+        reason->append(why)
+    }
+    diags->add(
+        src,
+        f.name.start,
+        "signature-mismatch",
+        "`${name}.cleanup` is the `cleanup` of `std::Cleanup`, `fn (x: mut Self)->cleanup()`, which ${reason}",
+        "declare it `fn (${who}: mut ${written})->cleanup()`",
+    )
+    return null
+}
+
+fn (c: Callee).hook_value_name() String {
+    if c.on_value {
+        return c.types.params[0].name.clone()
+    }
+    return "x"
+}
+
+fn interface_uses(fixed: Map<u32, String>) Set<u32> {
+    var used = Set<u32>.new()
+    for entry in fixed.entries() {
+        used->add(entry.key)
+    }
+    return used
+}
+
+fn adds_interface_bounds(f: ast::Fn, src: diag::Source) bool {
+    let owner: ?ast::Name = f.owner
+    return owner != null && owner.text(src).contains(": ")
+}

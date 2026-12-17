@@ -1,0 +1,556 @@
+//! Resolve the type before a function's dot or arrow. The declaration is
+//! the member lookup key; the receiver can be an instance of it with the
+//! type parameters introduced by this header.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const ATTACHMENT_PARTIAL: String = "attachment lookup in a partial type table"
+
+struct Attachment {
+    decl: ?u32 = null,
+    receiver: checked::Type = checked::ERR,
+    scope: List<Scoped> = List<Scoped>.new(),
+    rejected: bool = false,
+    gap: ?String = null,
+}
+
+fn attachment_gap(reason: own String) Attachment {
+    return Attachment{ gap: own reason, .. }
+}
+
+fn resolve_attachment(
+    units: []Unit,
+    src: diag::Source,
+    file: u32,
+    f: ast::Fn,
+    o: ast::Name,
+    partial: bool,
+    names: mut Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) Attachment!RowError {
+    let text: String = o.text(src)
+    let base: String = ast::attachment_base(text)
+    let id: ?u32 = try names.lookup(types.installed(), file, base)
+    if id == null {
+        if partial {
+            // A declaration omitted by inventory may have owned this function.
+            return attachment_gap(ATTACHMENT_PARTIAL.clone())
+        }
+        if attachment_owner_erred(base, file, src, names) {
+            return attachment_gap("attachment to a declaration that failed to parse")
+        }
+        return try missing_attachment(src, file, units, f, o, names, types, mut diags)
+    }
+    if types->demand(id) == null {
+        return RowError.Malformed
+    }
+    let row: TypeRow = types.row(id)
+    if !row.is_decl(id) || row.declared_name == null {
+        return attachment_gap("attachment to a type without a nominal declaration")
+    }
+    let short: String = f.name.text(src)
+    if row.in_test_file && !is_test_file(src.name) {
+        return attachment_gap("attachment to a test-only type")
+    }
+    if row.alias != null {
+        diags->add(
+            src,
+            o.start,
+            "alias-attach",
+            "`${base}` is a type alias, not a type declaration: it has no functions of its own",
+            "attach the function to the original struct or enum in its module, or write a plain function",
+        )
+        return Attachment{ rejected: true, .. }
+    }
+    if row.iface != null {
+        let fix: String = interface_attachment_fix(f, src, base)
+        diags->add(
+            src,
+            o.start,
+            "interface-attach",
+            "`${base}` is an interface, and a function can't be attached to an interface: a call `x.${short}()` would be looked for in every interface the type of `x` implements",
+            "write a plain function that takes the interface as a parameter and calls its functions: `${fix}`",
+        )
+        return Attachment{ rejected: true, .. }
+    }
+    let args: List<String> = attachment_arguments(text, base.len())
+    let from: SourceRef = row.src
+    if !types.operator_home(units, src, id) {
+        let home: String
+        match from {
+            SourceRef.File => {
+                let other: diag::Source = units[usize(from.index)].src
+                if other.in_std {
+                    home = "std"
+                } else {
+                    home = other.module.clone()
+                }
+            }
+            _ => home = "std"
+        }
+        return try foreign_attachment(
+            src,
+            file,
+            f,
+            o,
+            base,
+            home,
+            args,
+            names,
+            mut types,
+            mut diags,
+        )
+    }
+    if types.capability(checked::Type.of_named(id)) != null {
+        return attachment_gap("attached capability signature validation")
+    }
+    let decl: checked::Type = checked::Type.of_named(id)
+    let params: []checked::Type = row.args
+    if args.len() != params.len() {
+        let fix: String = attachment_header(f, src, base, types.args_text(params))
+        let message: String
+        if params.len() == 0 {
+            message = "`${base}` is not generic, so a function attached to it names no type parameters after it"
+        } else {
+            message = "`${base}` is generic, so a function attached to it names a type parameter for each of its ${params.len()} after it, as its declaration does"
+        }
+        diags->add(src, o.start, "type-arguments", own message, "write `${fix}`")
+        return Attachment{ decl: id, receiver: decl, scope: attachment_fallback(params, types), .. }
+    }
+    if args.len() == 0 {
+        return Attachment{ decl: id, receiver: decl, .. }
+    }
+    var params_here = List<AttachmentParam>.new()
+    var specialised = false
+    for arg in args {
+        let p: AttachmentParam = try attachment_parameter(arg, file, names, types)
+        specialised = specialised || !p.fresh
+        params_here->push(own p)
+    }
+    let inherited: List<checked::Type> = List<checked::Type>.from(params)
+    let scope: ?List<Scoped> = attachment_scope(params_here, inherited, src, file, names, mut types)
+    if scope == null {
+        return attachment_gap("attached type parameter names or bounds")
+    }
+    let receiver: checked::Type
+    if specialised {
+        let header: String = attachment_header(f, src, base, types.args_text(inherited))
+        diags->add(
+            src,
+            o.start,
+            "specialisation",
+            "`${text}` names some instances of `${base}` only, and a function attached to a generic type is written once for every instance, with a type parameter for each of its own: there is no specialisation",
+            "attach it to every instance, `${header}`; or write a plain function that takes ${diag::an(text)} as its first parameter",
+        )
+        var dropped = diag::DiagnosticList{ .. }
+        let read: checked::Type = WrittenType{
+            text: text.clone(),
+            start: o.start,
+            at: TypeAt.Param,
+            file: file,
+        }.resolve(src, scope, mut names, mut types, mut dropped)
+        if read == checked::ERR || dropped.items.len() != 0 {
+            return attachment_gap("specialised attachment body recovery")
+        }
+        receiver = read
+    } else {
+        receiver = types->instance(id, generic_scope_types(scope))
+    }
+    if receiver == checked::ERR {
+        return attachment_gap("attached receiver instance")
+    }
+    return Attachment{ decl: id, receiver: receiver, scope: own scope, .. }
+}
+
+struct AttachmentParam {
+    name: String,
+    bound: String,
+    fresh: bool,
+}
+
+fn attachment_parameter(
+    arg: String,
+    file: u32,
+    names: Declared,
+    types: TypeStore,
+) AttachmentParam!RowError {
+    let colon: usize = arg.index_of(": ") ?? arg.len()
+    let name: String = arg[..<colon]
+    let bound: String
+    if colon == arg.len() {
+        bound = ""
+    } else {
+        bound = arg[(colon + 2)..].clone()
+    }
+    let fresh: bool = (
+        !name.contains(":")
+        && !name.contains("<")
+        && !name.contains(">")
+        && !name.contains("?")
+        && !name.contains("(")
+        && !name.contains(")")
+        && !name.contains("!")
+        && checked::Type.from_name(name) == null
+        && !is_builtin_name(name)
+        && (try names.lookup(types.installed(), file, name)) == null
+    )
+    return AttachmentParam{ name: name.clone(), bound: own bound, fresh: fresh }
+}
+
+// These are declarations of type parameters, not a written type's argument
+// list. The reference splits the header spelling on commas before deciding
+// whether this is a specialisation, including commas inside concrete types.
+fn attachment_arguments(text: String, base: usize) List<String> {
+    var args = List<String>.new()
+    if base + 1 < text.len() {
+        for arg in text[(base + 1)..<(text.len() - 1)].split(", ") {
+            args->push(arg.clone())
+        }
+    }
+    return args
+}
+
+fn attachment_fallback(params: []checked::Type, types: TypeStore) List<Scoped> {
+    var scope = List<Scoped>.new()
+    for t in params {
+        scope->push(Scoped{ name: types.row(generic_parameter_index(t)).name.clone(), type: t })
+    }
+    return scope
+}
+
+fn attachment_scope(
+    written: []AttachmentParam,
+    inherited: []checked::Type,
+    src: diag::Source,
+    file: u32,
+    names: Declared,
+    types: mut TypeStore,
+) ?List<Scoped> {
+    var scope = List<Scoped>.new()
+    var seen = Set<String>.new()
+    for k, p in written {
+        if !p.fresh {
+            continue
+        }
+        if !plain_type_name(p.name) || seen.contains(p.name) {
+            return null
+        }
+        seen->add(p.name.clone())
+        var numeric: u8 = numeric_constraint(p.bound)
+        var ifaces: u8 = compiler_interface_bound(p.bound)
+        var is_error: bool = p.bound == "std::Error"
+        if (
+            p.bound != ""
+            && (
+                (numeric == 0 && ifaces == 0 && !is_error)
+                || !(src.in_std || names.imported(file, "std"))
+            )
+        ) {
+            return null
+        }
+        if k < inherited.len() {
+            let parent: TypeRow = types.row(generic_parameter_index(inherited[k]))
+            if parent.constraints.len() != 0 || parent.lanes != null || parent.constraint_error {
+                return null
+            }
+            if (
+                (numeric & parent.numeric) != 0
+                || (ifaces & parent.std_ifaces) != 0
+                || (is_error && parent.is_error)
+            ) {
+                return null
+            }
+            numeric |= parent.numeric
+            ifaces |= parent.std_ifaces
+            is_error = is_error || parent.is_error
+        }
+        if numeric != 0 {
+            if (
+                is_error
+                || numeric == (INTEGER_BOUND | FLOAT_BOUND)
+                || (numeric == FLOAT_BOUND && (ifaces & HASH_BOUND) != 0)
+            ) {
+                return null
+            }
+            ifaces |= EQUALITY_IFACE | ORDER_IFACE
+            if numeric == INTEGER_BOUND {
+                ifaces |= HASH_BOUND
+            }
+        }
+        let t: checked::Type = types->append(
+            TypeRow{
+                name: p.name.clone(),
+                src: SourceRef.File{ index: file },
+                in_test_file: is_test_file(src.name),
+                is_error: is_error,
+                param: true,
+                open: true,
+                std_ifaces: ifaces,
+                numeric: numeric,
+                ..
+            },
+        )
+        scope->push(Scoped{ name: p.name.clone(), type: t })
+    }
+    return scope
+}
+
+fn foreign_attachment(
+    src: diag::Source,
+    file: u32,
+    f: ast::Fn,
+    o: ast::Name,
+    base: String,
+    home: String,
+    args: []String,
+    names: Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) Attachment!RowError {
+    var params = List<AttachmentParam>.new()
+    for arg in args {
+        params->push(try attachment_parameter(arg, file, names, types))
+    }
+    let scope: ?List<Scoped> = attachment_scope(params, [], src, file, names, mut types)
+    if scope == null {
+        return attachment_gap("foreign attachment type parameter names or bounds")
+    }
+    let short: String = f.name.text(src)
+    var shown: String = base.clone()
+    let sep: ?usize = base.index_of("::")
+    if sep != null && names.files[usize(file)].lookup(names.modules, base[..<sep]) == ROOT_MODULE {
+        let bare: String = base[(sep + 2)..]
+        if is_builtin_name(bare) {
+            shown = bare.clone()
+        }
+    }
+    let fix: String = plain_attachment_fix(f, src, shown, params, true)
+    diags->add(
+        src,
+        o.start,
+        "foreign-attach",
+        "`${shown}` is a type of `${home}`, and only `${home}` attaches functions to it: `x.${short}()` resolves to the module that declares the type of `x`",
+        "write a plain function: `${fix}`",
+    )
+    return Attachment{ scope: own scope, rejected: true, .. }
+}
+
+fn missing_attachment(
+    src: diag::Source,
+    file: u32,
+    units: []Unit,
+    f: ast::Fn,
+    o: ast::Name,
+    names: Declared,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) Attachment!RowError {
+    let text: String = o.text(src)
+    let base: String = ast::attachment_base(text)
+    let builtin: ?checked::Type = checked::Type.from_name(text)
+    if (
+        src.in_std
+        && (
+            (
+                builtin != null
+                && (builtin.is_number() || builtin.is_lanes() || text == "String" || text == "bool")
+            )
+            || text.starts_with("?")
+        )
+    ) {
+        return attachment_gap("source std builtin attachment publication")
+    }
+    if base == "Self" {
+        return attachment_gap("Self attachment and its source edit")
+    }
+    let short: String = f.name.text(src)
+    if (
+        builtin != null
+        || is_builtin_name(base)
+        || base == "Ptr"
+        || base == "AnyPtr"
+        || text.contains("::")
+        || text.starts_with("?")
+    ) {
+        var params = List<AttachmentParam>.new()
+        if text.starts_with("?") {
+            var item: String = text[1..].clone()
+            if item.starts_with("(") && item.ends_with(")") {
+                item = item[1..<(item.len() - 1)].clone()
+            }
+            let p: AttachmentParam = try attachment_parameter(item, file, names, types)
+            if p.fresh && plain_type_name(p.name) {
+                params->push(AttachmentParam{ name: p.name.clone(), bound: "", fresh: true })
+            }
+        }
+        let fix: String = plain_attachment_fix(f, src, text, params, false)
+        diags->add(
+            src,
+            o.start,
+            "extension",
+            "a function can be attached only to a struct declared in its module, and `${text}` is not one: there are no extension methods",
+            "declare a plain function: `${fix}`",
+        )
+        return Attachment{ receiver: builtin ?? checked::ERR, rejected: true, .. }
+    }
+    if f.on_value {
+        var near = Nearest.of(text)
+        for i in types.frozen_len()..<types.len() {
+            let candidate: TypeRow = types.row(i)
+            let from: SourceRef = candidate.src
+            match from {
+                SourceRef.File => {
+                    let declared: ?String = candidate.declared_name
+                    let other: diag::Source = units[usize(from.index)].src
+                    if declared != null && candidate.is_decl(i) && !other.in_std {
+                        if same_module(src, other) {
+                            near->add(declared, declared)
+                        } else {
+                            near->add(candidate.name, candidate.name)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        var fix = "declare `struct ${text} { … }` in the module"
+        let suggested: ?String = near.fix()
+        if suggested != null {
+            fix = suggested.clone()
+        }
+        diags->add(
+            src,
+            o.start,
+            "unknown-type",
+            "there is no struct `${text}` in this module to declare `${short}` on",
+            own fix,
+        )
+    } else {
+        let fix: String = plain_attachment_fix(f, src, text, [], false)
+        diags->add(
+            src,
+            o.start,
+            "unknown-type",
+            "there is no struct `${text}` in this module to attach `${short}` to",
+            "declare `struct ${text} { … }` in the module, or a plain function: `${fix}`",
+        )
+    }
+    return Attachment{ rejected: true, .. }
+}
+
+fn attachment_header(f: ast::Fn, src: diag::Source, base: String, args: String) String {
+    var rendering: diag::Source = src.clone()
+    var h = ast::FnHeader.of(f, src)
+    var owner: String = base.clone()
+    if args != "" {
+        owner->append("<${args}>")
+    }
+    h.elide = true
+    h.ret = null
+    if f.on_value {
+        var p: ast::Param = f.params[0]
+        p.type_name.spelling = rendering->synthesize_spelling(owner)
+        h.value = p
+    } else {
+        h.owner = owner.clone()
+    }
+    return h.render(rendering)
+}
+
+fn plain_attachment_fix(
+    f: ast::Fn,
+    src: diag::Source,
+    base: String,
+    params: []AttachmentParam,
+    rewrite_receiver: bool,
+) String {
+    var rendering: diag::Source = src.clone()
+    var h = ast::FnHeader.of(f, src)
+    h.owner = null
+    h.value = null
+    h.params = f.params.clone()
+    var bare: String = base.clone()
+    h.type_params->clear()
+    for k, p in params {
+        if k == 0 {
+            bare->append("<")
+        } else {
+            bare->append(", ")
+        }
+        bare->append(p.name)
+        if p.fresh {
+            var written: String = p.name.clone()
+            if p.bound != "" {
+                written->append(": ${p.bound}")
+            }
+            let spelling: diag::Spelling = rendering->synthesize_spelling(written)
+            h.type_params->push(
+                ast::TypeParam{ name: ast::Name{ start: 0, spelling: spelling }, .. },
+            )
+        }
+    }
+    for p in f.type_params {
+        h.type_params->push(p.clone())
+    }
+    if params.len() != 0 {
+        bare->append(">")
+    }
+    if f.on_value && rewrite_receiver {
+        h.params[0].type_name.spelling = rendering->synthesize_spelling(bare)
+    }
+    return h.render(rendering)
+}
+
+fn interface_attachment_fix(f: ast::Fn, src: diag::Source, base: String) String {
+    var h = ast::FnHeader.of(f, src)
+    h.owner = null
+    h.value = null
+    h.params = f.params.clone()
+    for p in f.params {
+        if p.type_name.text(src) == base {
+            return h.render(src)
+        }
+    }
+    var rendering: diag::Source = src.clone()
+    let p = ast::Param{
+        name: ast::Name{ start: 0, spelling: rendering->synthesize_spelling(value_name(base)) },
+        mode: ast::Mode{ kind: ast::ModeKind.Mut, start: 0 },
+        type_name: ast::Name{ start: 0, spelling: rendering->synthesize_spelling(base) },
+    }
+    h.params->insert_at(0, p)
+    return h.render(rendering)
+}
+
+fn attachment_owner_erred(base: String, file: u32, src: diag::Source, names: Declared) bool {
+    let sep: ?usize = base.last_index_of("::")
+    if sep == null {
+        return names.modules.erred.contains(key_of(src.prefix(), base))
+    }
+    let module: ?u32 = names.files[usize(file)].lookup(names.modules, base[..<sep])
+    return module != null && names.modules.erred_in(module, base[(sep + 2)..])
+}
+
+fn reserved_copy_method(
+    src: diag::Source,
+    f: ast::Fn,
+    row: TypeRow,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = f.name.text(src)
+    let kind: String
+    if row.variants == null {
+        kind = "a struct"
+    } else {
+        kind = "an enum"
+    }
+    diags->add(
+        src,
+        f.name.start,
+        "reserved-name",
+        "the compiler writes `clone`, and `copy` is no function, so a function attached to ${kind} can't be named `${name}`",
+        "rename it, or remove it: plain data is copied without a word, and `${value_name(row.name)}.clone()` copies any other value",
+    )
+}

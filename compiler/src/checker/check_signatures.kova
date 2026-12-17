@@ -10,6 +10,7 @@ import kova_selfhost::std_assets
 struct FunctionAdmission {
     callee: ?Callee = null,
     reason: String = "",
+    rejected: bool = false,
 }
 
 fn signature_gap(reason: own String) FunctionAdmission {
@@ -24,6 +25,7 @@ fn check_function_signature(
     is_main: bool,
     slot: u32,
     native: bool,
+    partial: bool,
     header: ?ForeignHeader,
     packages: package::Packages,
     names: mut Declared,
@@ -55,31 +57,78 @@ fn check_function_signature(
         }
     }
     let written_owner: ?ast::Name = f.owner
-    let owner: ?u32
+    let attached: Attachment
     if written_owner != null {
-        let text: String = written_owner.text(src)
-        let i: ?u32 = try names.lookup(types.installed(), file, text)
-        if i == null || local_receiver(checked::Type.of_named(i), src, units, types) == null {
-            return signature_gap("attachment outside a local non-generic record or enum")
+        attached = try resolve_attachment(
+            units,
+            src,
+            file,
+            f,
+            written_owner,
+            partial,
+            mut names,
+            mut types,
+            mut diags,
+        )
+        let owner_gap: ?String = attached.gap
+        if owner_gap != null {
+            return signature_gap(owner_gap.clone())
         }
+    } else {
+        attached = Attachment{ .. }
+    }
+    let owner: ?u32 = attached.decl
+    if owner != null {
         let short: String = f.name.text(src)
-        let row: TypeRow = types.row(i)
-        if short == "copy" || short == "clone" || short == "cleanup" {
-            return signature_gap("copy or cleanup method validation")
+        let row: TypeRow = types.row(owner)
+        if native && (short == "cleanup" || (short == "clone" && row.drops)) {
+            return signature_gap("cleanup or clone hook validation")
         }
-        for field in row.fields {
-            if field.name == short {
-                return signature_gap("attached function and field with the same name")
+        // The conformance pass handles clone hooks on cleanup types.
+        if short == "copy" || (short == "clone" && !row.drops && row.name != SLICE_DECL) {
+            reserved_copy_method(src, f, row, mut diags)
+        } else {
+            for field in row.fields {
+                if field.name == short {
+                    let origin: SourceRef = row.src
+                    match origin {
+                        SourceRef.File => {
+                            let other: diag::Source = units[usize(origin.index)].src
+                            let line: u32 = other.line_col(field.start).line
+                            let name: String = row.declared_name ?? row.name
+                            diags->add(
+                                src,
+                                f.name.start,
+                                "field-function",
+                                "`${name}` has a field `${short}`, so a function attached to it can't take that name",
+                                "rename the function or the field `${short}`, on ${other.name}:${line}, so that `${short}` and `${short}()` don't both exist",
+                            )
+                        }
+                        _ => {
+                            return signature_gap(
+                                "an attached function colliding with an installed field",
+                            )
+                        }
+                    }
+                    break
+                }
             }
         }
-        if f.on_value && f.arrow != f.params[0].is_mut() {
-            return signature_gap("attached receiver mode and separator validation")
-        }
-        owner = i
-    } else {
-        owner = null
+    }
+    if f.on_value && written_owner == null {
+        return signature_gap("missing attached receiver type")
+    }
+    if f.on_value && f.arrow != f.params[0].is_mut() {
+        return signature_gap("attached receiver mode and separator validation")
     }
     var scope: List<Scoped> = generic_function_scope(f, src, usize(file), mut types)
+    let receiver_type: ?checked::Type
+    if written_owner != null {
+        scope = own attached.scope
+        receiver_type = attached.receiver
+    } else {
+        receiver_type = null
+    }
     let generics: usize = scope.len()
     if (
         !native
@@ -96,11 +145,13 @@ fn check_function_signature(
             return signature_gap("a C type in an exposed signature")
         }
     }
-    let sig: SignatureTypes = signature_types(
+    let before_types: usize = diags.items.len()
+    let sig: SignatureTypes = signature_types_on(
         f,
         src,
         file,
         scope,
+        receiver_type,
         mut names,
         is_main,
         mut types,
@@ -108,7 +159,7 @@ fn check_function_signature(
     )
     try types.prefix_status()
     var poison = false
-    for j in before..<diags.items.len() {
+    for j in before_types..<diags.items.len() {
         let name: String = diags.items[j].name.clone()
         if name == "own-plain" || name == "capability-mode" {
             // These errors recover with a borrow. Special headers also
@@ -131,17 +182,19 @@ fn check_function_signature(
             return signature_gap("signature type diagnostic `${name}` without checked recovery")
         }
     }
-    for p in sig.params {
-        if p.type == checked::ERR && !poison {
+    for k, p in sig.params {
+        if p.type == checked::ERR && !poison && !(k == 0 && f.on_value && attached.rejected) {
             return signature_gap("an unresolved parameter type")
         }
     }
     if !is_main && sig.ret == checked::ERR && !poison {
         return signature_gap("an unresolved function result type")
     }
-    let type_gap: ?String = sig.generic_signature_gap(scope[0..<generics], types)
-    if type_gap != null {
-        return signature_gap(type_gap.clone())
+    if written_owner == null {
+        let type_gap: ?String = sig.generic_signature_gap(scope[0..<generics], types)
+        if type_gap != null {
+            return signature_gap(type_gap.clone())
+        }
     }
     if (
         is_main
@@ -152,7 +205,10 @@ fn check_function_signature(
     }
     if sig.params.len() != 0 && !f.on_value && operator == null && f.exported == null {
         let receiver: ?u32 = local_receiver(sig.params[0].type, src, units, types)
-        if receiver != null && (owner == null || owner == receiver) {
+        if (
+            (receiver != null && written_owner == null)
+            || (owner != null && sig.params[0].type == receiver_type)
+        ) {
             return signature_gap("function attachment validation")
         }
     }
@@ -173,12 +229,9 @@ fn check_function_signature(
             return signature_gap("unported transport under `#c(blocks)`")
         }
     }
-    let public: bool = f.public && (owner == null || types.row(owner).public)
+    let public: bool = f.public && !attached.rejected && (owner == null || types.row(owner).public)
     if public && sig.exposes_private_type(types) {
         return signature_gap("private type in a public signature")
-    }
-    if f.on_value && sig.params[0].type.named_index() != owner {
-        return signature_gap("attached receiver type validation")
     }
     let view: ?u32 = view_parameter(f, src)
     if f.view != null && (view == null || f.ret == null) {
@@ -218,6 +271,7 @@ fn check_function_signature(
             },
             ..
         },
+        rejected: attached.rejected,
         ..
     }
 }
@@ -862,6 +916,7 @@ fn collect_package_signatures(
                         main_,
                         next_fn,
                         native,
+                        inventory.incomplete,
                         header,
                         packages,
                         mut declared,
@@ -872,6 +927,10 @@ fn collect_package_signatures(
                     let callee: ?Callee = admission.callee
                     if callee == null {
                         let gap: CheckGap = CheckGap.of(u.src, f.start, admission.reason.clone())
+                        if admission.reason == ATTACHMENT_PARTIAL {
+                            inventory->unreached(gap.site(), "attachment lookup and function body")
+                            continue
+                        }
                         let remainder: String
                         if f.bodyless {
                             remainder = ""
@@ -943,6 +1002,8 @@ fn collect_package_signatures(
                             diags.items->keep_first(operator_before)
                             continue
                         }
+                    } else if admission.rejected {
+                        // Check the body for diagnostics, but give it no callable name.
                     } else if owner != null {
                         diagnose_operator_method(u.src, f, callee.types, types, mut diags)
                         let key: String = "${owner}:${short}"
