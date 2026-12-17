@@ -553,7 +553,13 @@ enum CheckFrame {
         line: bool,
         borrow: bool,
     },
-    /// A resolved channel wait waiting for an argument's small refusal check.
+    ChannelNew {
+        node: ast::ExprRef,
+        result: checked::Type,
+        slot: u32,
+        item: checked::Type,
+    },
+    /// A resolved channel wait waiting for an argument.
     ChannelArg {
         call: ChannelCheck,
     },
@@ -1271,6 +1277,13 @@ fn (w: mut BodyWorkspace)->walk(
                     }
                     // Read the receiver type for diagnostics without sealing facts for its storage.
                     w->note_fact_gap("a borrowed process parameter")
+                }
+                if input.types.channel_kind(ty) != null {
+                    if mode != ParamMode.Borrow {
+                        w.refused = "an owned or writable channel parameter"
+                        return BodyError.OutsideSlice
+                    }
+                    w->note_fact_gap("a borrowed channel or endpoint")
                 }
                 if borrowed_text_run {
                     // Check reads of the parameter without sealing storage facts for its elements.
@@ -2324,7 +2337,7 @@ fn (w: mut BodyWorkspace)->resume(
                 source,
                 arena,
                 base,
-                input,
+                mut input,
                 frame.node,
                 frame.want,
                 frame.line,
@@ -2333,12 +2346,35 @@ fn (w: mut BodyWorkspace)->resume(
                 mut diagnostics,
             )
         }
+        CheckFrame.ChannelNew => {
+            if out.expr(v).type == checked::ERR {
+                value.* = v
+                return
+            }
+            if out.expr(v).type != checked::USIZE {
+                w.refused = "a channel capacity requiring a conversion or type fix"
+                return BodyError.OutsideSlice
+            }
+            let call: checked::Call = w->built_channel_call(
+                mut out,
+                source,
+                arena,
+                frame.node,
+                frame.slot,
+                [frame.item],
+                [v],
+            )
+            value.* = out->add_expr(
+                checked::Expr{ type: frame.result, kind: checked::ExprKind.Call{ call: call }, .. },
+            )
+        }
         CheckFrame.ChannelArg => {
             try w->channel_argument(
                 mut out,
                 source,
                 arena,
                 input,
+                base,
                 frame.call,
                 v,
                 mut value,
@@ -2640,6 +2676,19 @@ fn (w: mut BodyWorkspace)->resume(
                     input,
                     pending,
                     written,
+                    v,
+                    ty,
+                    mut diagnostics,
+                )
+                return
+            }
+            if input.types.channel_kind(ty) != null {
+                try w->bind_channel_pair(
+                    mut out,
+                    source,
+                    base,
+                    input,
+                    pending,
                     v,
                     ty,
                     mut diagnostics,

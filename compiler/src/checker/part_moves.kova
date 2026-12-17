@@ -266,10 +266,6 @@ fn (w: mut BodyWorkspace)->report_field_move(
         return
     }
     w.moves.reported->push(key)
-    let reason: OwnerReason = input.owner_reason(p.type)
-    let no_clone: String = reason.no_clone()
-    used_after_take(source, m, no_clone, mut diagnostics)
-    let local: LocalDecl = w.decls[decl]
     let field: String = source.text[usize(m.at)..<usize(m.end)]
     let line: u32 = source.line_col(m.at).line
     let where: String
@@ -284,6 +280,24 @@ fn (w: mut BodyWorkspace)->report_field_move(
     } else {
         pass = ""
     }
+    match m.into {
+        Sink.ChannelClose => {
+            diagnostics->add(
+                source,
+                at,
+                "moved",
+                "`${field}` was closed ${where}${pass}, so it can't be used here: `close()` ends it, as a drop does",
+                "close it once, after its last use: `(own ${field}).close()` there; or keep another end of the channel, `${field}.clone()`, made before the close",
+            )
+            diagnostics.items[diagnostics.items.len() - 1].cause = m.at
+            return
+        }
+        _ => {}
+    }
+    let reason: OwnerReason = input.owner_reason(p.type)
+    let no_clone: String = reason.no_clone()
+    used_after_take(source, m, no_clone, mut diagnostics)
+    let local: LocalDecl = w.decls[decl]
     let verb: String
     if assign {
         verb = "assigned"
@@ -395,12 +409,22 @@ fn (w: mut BodyWorkspace)->take_field(
         w.refused = "a call taking a field through a narrowed optional"
         return BodyError.OutsideSlice
     }
+    let closing: bool
+    match t.into {
+        Sink.ChannelClose => closing = true
+        _ => closing = false
+    }
     // Validate every holder, not the taken value: a cleanup hook needs its
     // own fields intact, but a field can itself be a cleanup owner.
     let members: List<checked::Part> = part_members(place.path)
     var holder: checked::Type = decl.type.base()
     for step in members {
-        let record: ?u32 = input.record_row(holder)
+        let record: ?u32
+        if closing && holder == decl.type {
+            record = holder.named_index()
+        } else {
+            record = input.record_row(holder)
+        }
         if record == null {
             w.refused = "a move through a non-record part"
             return BodyError.OutsideSlice
@@ -412,7 +436,7 @@ fn (w: mut BodyWorkspace)->take_field(
         }
         holder = r.fields[usize(step.field)].type
     }
-    if input.part_record(decl.type.base()) == null {
+    if !closing && input.part_record(decl.type.base()) == null {
         w.refused = "a field move outside inline records of fixed owners"
         return BodyError.OutsideSlice
     }

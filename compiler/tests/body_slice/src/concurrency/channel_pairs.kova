@@ -1,0 +1,297 @@
+//! Checked channel tree receipt. Type and function ordinals are local to
+//! each checker; compare their names and concrete call keys instead.
+
+import kova_selfhost::checked
+import kova_selfhost::checker
+
+pub struct ChannelTree {
+    new_: u32,
+    receive: u32,
+    close: u32,
+    within: u32,
+}
+
+pub fn channel_tree(types: checker::TypeStore) ChannelTree {
+    return ChannelTree{
+        new_: channel_slot(types, "std::Channel", "new"),
+        receive: channel_slot(types, "std::Receiver", "receive"),
+        close: channel_slot(types, "std::Sender", "close"),
+        within: channel_slot(types, "std::Io", "within"),
+    }
+}
+
+fn channel_slot(types: checker::TypeStore, owner: String, name: String) u32 {
+    let slot: ?u32!checker::RowError = types.channel_slot(owner, name)
+    if slot.error != null || slot == null {
+        panic("missing installed signature: ${owner}.${name}")
+    }
+    return slot
+}
+
+fn channel_type_key(
+    types: checker::TypeStore,
+    image: checked::Module,
+    reference: bool,
+    t: checked::Type,
+) String {
+    let index: ?u32 = t.base().named_index()
+    if reference && index != null && index >= types.frozen_len() {
+        let row: ?checked::TypeDecl = image.declaration(t.base())
+        if row == null || t.is_optional() {
+            panic("unsupported reference channel type")
+        }
+        return String.over(image.text(row.name)).clone()
+    }
+    return types.type_name(t)
+}
+
+fn (tree: ChannelTree).call_key(
+    types: checker::TypeStore,
+    m: checked::Module,
+    reference: bool,
+    call: checked::Call,
+) String {
+    if reference && call.func != tree.within {
+        let image: ?checked::Image = m.image
+        if image == null || call.func < image.prefix_functions || call.type_args.count != 0 {
+            panic("not a concrete reference channel call: ${call.func}")
+        }
+        let fn_: checked::Function = m.function_rows()[usize(call.func - image.prefix_functions)]
+        let key: ?checked::BodyKey = fn_.key
+        if (
+            key == null
+            || key.arguments == null
+            || !fn_.in_std
+            || m.text(key.path) != "channel.kova".bytes()
+        ) {
+            panic("not an installed channel instance")
+        }
+        let name: String = String.over(m.text(fn_.name))
+        let owner_text: ?checked::Text = fn_.owner
+        if owner_text == null {
+            panic("channel method without an owner")
+        }
+        let owner: String = String.over(m.text(owner_text))
+        let item: String = String.over(m.text(key.arguments))
+        return "${owner.trim_prefix("std::")}.${name} ${item}"
+    }
+    if call.func == tree.within && call.type_args.count == 0 {
+        return "Io.within"
+    }
+    let member: String
+    let owner: String
+    if call.func == tree.new_ {
+        owner = "Channel"
+        member = "new"
+    } else if call.func == tree.receive {
+        owner = "Receiver"
+        member = "receive"
+    } else if call.func == tree.close {
+        owner = "Sender"
+        member = "close"
+    } else {
+        panic("unknown channel template slot ${call.func}")
+    }
+    let args: []checked::Type = m.bodies.type_run(call.type_args)
+    if args.len() != 1 {
+        panic("channel template without one item argument")
+    }
+    let item: String = channel_type_key(types, m, false, args[0])
+    return "${owner}<${item}>.${member} 1:B${item.len()}:${item}"
+}
+
+enum TreeTurn {
+    Stmts {
+        rows: checked::Run<checked::Stmt>,
+    },
+    Stmt {
+        id: checked::StmtId,
+    },
+    Expr {
+        id: checked::ExprId,
+    },
+    Call {
+        call: checked::Call,
+    },
+}
+
+fn push_items(work: mut List<TreeTurn>, b: checked::Bodies, items: checked::ExprRun) {
+    for id in b.item_run(items).reversed() {
+        work->push(TreeTurn.Expr{ id: id })
+    }
+}
+
+fn channel_path(b: checked::Bodies, path: checked::Run<checked::Part>) String {
+    var s: String = ""
+    for part in b.part_run(path) {
+        s->append(".${part.field}")
+    }
+    return s
+}
+
+pub fn (tree: ChannelTree).channel_rows(
+    types: checker::TypeStore,
+    m: checked::Module,
+    id: checked::BodyId,
+    reference: bool,
+) List<String> {
+    let b: checked::Bodies = m.bodies
+    let body: checked::Body = b.body(id)
+    var out = List<String>.new()
+    out->push("body erred=${body.erred}")
+    for local in b.local_run(body.locals) {
+        out->push(
+            "local ${String.over(b.text(local.name))} ${channel_type_key(types, m, reference, local.type)} mut=${local.mutable} own=${local.own_}",
+        )
+        for path in b.path_run(local.parts) {
+            out->push("part ${channel_path(b, path)}")
+        }
+    }
+    var work = List<TreeTurn>.from([TreeTurn.Stmts{ rows: body.stmts }])
+    for work.len() != 0 {
+        let turn: ?TreeTurn = work->pop()
+        if turn == null {
+            panic("missing channel tree turn")
+        }
+        match turn {
+            TreeTurn.Stmts => {
+                out->push("block ${turn.rows.count}")
+                var i: u32 = turn.rows.end()
+                for i > turn.rows.start {
+                    i -= 1
+                    work->push(TreeTurn.Stmt{ id: checked::StmtId.of(i) })
+                }
+            }
+            TreeTurn.Stmt => {
+                let stmt: checked::Stmt = b.stmt(turn.id)
+                match stmt {
+                    checked::Stmt.Local => {
+                        out->push("bind ${stmt.local}")
+                        let value: ?checked::ExprId = stmt.value
+                        if value == null {
+                            panic("local without initializer")
+                        }
+                        work->push(TreeTurn.Expr{ id: value })
+                    }
+                    checked::Stmt.Call => work->push(TreeTurn.Call{ call: stmt.call })
+                    checked::Stmt.If => {
+                        out->push("if ${stmt.conds.count} ${stmt.blocks.count}")
+                        for block in b.block_run(stmt.blocks).reversed() {
+                            work->push(TreeTurn.Stmts{ rows: block.stmts })
+                        }
+                        push_items(mut work, b, stmt.conds)
+                    }
+                    checked::Stmt.Ret => {
+                        out->push("return ${stmt.value != null}")
+                        if stmt.value != null {
+                            work->push(TreeTurn.Expr{ id: stmt.value })
+                        }
+                    }
+                    _ => panic("unhandled channel witness statement")
+                }
+            }
+            TreeTurn.Call => {
+                let call: checked::Call = turn.call
+                let at: ?checked::LocId = call.loc
+                if at == null {
+                    panic("missing call location")
+                }
+                let loc: checked::Loc = b.loc(at)
+                out->push(
+                    "call ${tree.call_key(types, m, reference, call)} ${call.args.count} ${loc.line}:${loc.col}",
+                )
+                push_items(mut work, b, call.args)
+            }
+            TreeTurn.Expr => {
+                let e: checked::Expr = b.expr(turn.id)
+                out->push("type ${channel_type_key(types, m, reference, e.type)}")
+                match e.kind {
+                    checked::ExprKind.Local => out->push("read ${e.kind.local}")
+                    checked::ExprKind.Bool => out->push("bool ${e.kind.value}")
+                    checked::ExprKind.Int => {
+                        out->push("int ${e.kind.value.high}:${e.kind.value.low}")
+                    }
+                    checked::ExprKind.Call => work->push(TreeTurn.Call{ call: e.kind.call })
+                    checked::ExprKind.Field => {
+                        out->push("field ${e.kind.index}")
+                        work->push(TreeTurn.Expr{ id: e.kind.object })
+                    }
+                    checked::ExprKind.Taken => {
+                        out->push("take ${e.kind.local}${channel_path(b, e.kind.path)}")
+                    }
+                    checked::ExprKind.Dyn => {
+                        out->push("capability ${e.kind.borrowed}")
+                        work->push(TreeTurn.Expr{ id: e.kind.operand })
+                    }
+                    checked::ExprKind.StructLit => {
+                        out->push("literal ${e.kind.fields.count}")
+                        push_items(mut work, b, e.kind.fields)
+                    }
+                    checked::ExprKind.Binary => {
+                        out->push(e.kind.op.symbol())
+                        work->push(TreeTurn.Expr{ id: e.kind.rhs })
+                        work->push(TreeTurn.Expr{ id: e.kind.lhs })
+                    }
+                    checked::ExprKind.Null => out->push("null")
+                    _ => {
+                        panic("unhandled channel witness expression of type ${channel_type_key(types, m, reference, e.type)}")
+                    }
+                }
+            }
+        }
+    }
+    return out
+}
+
+/// The caller selects this projection from the fixture and a published Kova
+/// body, not the contents or order of the reference's checked image.
+pub fn (tree: ChannelTree).compare_channel_tree(
+    types: checker::TypeStore,
+    mine: List<String>,
+    image: checked::Module,
+    row: usize,
+    bounded: bool,
+) ?String {
+    let expected: List<String> = tree.channel_rows(
+        types,
+        image,
+        image.function_rows()[row].body,
+        true,
+    )
+    let diff: ?String = channel_tree_difference(mine, expected)
+    if diff != null {
+        return diff.clone()
+    }
+    var calls: usize = 0
+    var takes: usize = 0
+    for i, text in mine {
+        if text.starts_with("call ") || text.starts_with("take ") {
+            var changed: List<String> = mine.clone()
+            changed->remove_at(i)
+            if channel_tree_difference(changed, expected) == null {
+                panic("a deleted channel call or take must differ")
+            }
+            if text.starts_with("call ") {
+                calls += 1
+            } else {
+                takes += 1
+            }
+        }
+    }
+    if (bounded && (calls != 3 || takes != 0)) || (!bounded && (calls != 4 || takes != 2)) {
+        return "channel witness compared the wrong number of calls and close takes: ${calls}, ${takes}"
+    }
+    return null
+}
+
+fn channel_tree_difference(mine: List<String>, expected: List<String>) ?String {
+    if mine.len() != expected.len() {
+        return "channel tree has ${mine.len()} rows, expected ${expected.len()}"
+    }
+    for i, text in mine {
+        if text != expected[i] {
+            return "channel row ${i}: ${text}; expected ${expected[i]}"
+        }
+    }
+    return null
+}

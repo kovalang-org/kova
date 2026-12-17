@@ -23,6 +23,14 @@ TEMPLATES = {
     'append_copies': ('list', b'fn (xs: mut List<T>)->append_copies(items: []T) {'),
     'clear': ('list', b'fn (xs: mut List<T>)->clear() {'),
     'cleanup': ('list', b'fn (xs: mut List<T>)->cleanup() {'),
+    'channel_new': ('channel', b'fn Channel<T>.new(capacity: usize) Channel<T> {'),
+    'channel_receive': ('channel', b'fn (from: Receiver<T>).receive(capability: std::Capability) ?T {'),
+    'sender_close': ('channel', b'fn (out: own Sender<T>).close() {}'),
+    'sender_cleanup': ('channel', b'fn (out: mut Sender<T>)->cleanup() {'),
+    'receiver_cleanup': ('channel', b'fn (from: mut Receiver<T>)->cleanup() {'),
+    'channel_sender_clone': ('channel', b'fn (out: Sender<T>).clone() Sender<T> {'),
+    'channel_receiver_clone': ('channel', b'fn (from: Receiver<T>).clone() Receiver<T> {'),
+    'channel_end': ('channel', b'fn end<T>(state: Ptr<u8>, items: Ptr<T>, sender: bool) {'),
     'mutex_cleanup': ('mutex', b'fn (m: mut Mutex<T>)->cleanup() {'),
     'rwmutex_cleanup': ('read_write_mutex', b'fn (m: mut ReadWriteMutex<T>)->cleanup() {'),
     'clone': ('list', b'fn (xs: List<T: std::Clone>).clone() List<T> {'),
@@ -35,7 +43,7 @@ def declaration_keys(std):
         path = f'{module}.kova'
         source = (std / path).read_bytes()
         start = source.index(header + b'\n')
-        end = source.index(b'\n}', start) + 2
+        end = start + len(header) if header.endswith(b'{}') else source.index(b'\n}', start) + 2
         keys[name] = f'737464\t{path.encode().hex()}\t{start}\t{end}\tfunction\tconcrete'
     return keys
 

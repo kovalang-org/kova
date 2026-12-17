@@ -1,0 +1,525 @@
+//! Direct, immutable channel pairs. The local is the pair's origin: it can
+//! neither be aliased nor assigned in this fragment. Ordinary field moves
+//! track whether a part may be missing; receive also needs the opposite join
+//! (the sender is gone only if consumed on every reaching path).
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// Find the template in the installed declaration index. A key identifies the
+/// method independently of any instance produced by another compiler.
+pub fn (types: TypeStore).channel_slot(owner: String, name: String) ?u32!RowError {
+    let p: ?Prefix = types.installed()
+    let i: ?u32 = try types.std_decl(owner)
+    if p == null || i == null {
+        return null
+    }
+    let access: ?MemberAccess = try p.attached_access(i, name)
+    if access == null || !access.public || !access.src.in_std() {
+        return null
+    }
+    return try p.attached_slot(i, name)
+}
+
+fn (w: mut BodyWorkspace)->need_channel_slot(
+    types: TypeStore,
+    owner: String,
+    name: String,
+) u32!BodyError {
+    let slot: ?u32!RowError = types.channel_slot(owner, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        w.refused = "no installed signature for `${owner}.${name}`"
+        return BodyError.OutsideSlice
+    }
+    return slot
+}
+
+fn (w: mut BodyWorkspace)->new_channel(
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    item: checked::Type,
+    line: bool,
+) !BodyError {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    let args: []ast::ExprRef = call_args(arena, node)
+    if line || parent == null || args.len() != 1 {
+        w.refused = "a channel constructor other than one capacity in an immutable local binding"
+        return BodyError.OutsideSlice
+    }
+    match parent {
+        CheckFrame.Local => {
+            let written: ?ast::ExprRef = parent.local.decl.value
+            if (
+                parent.local.decl.mutable
+                || parent.local.declared != null
+                || written == null
+                || written.strip_parens(arena) != node
+            ) {
+                w.refused = "a new channel in a mutable, explicitly typed or marked binding"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {
+            w.refused = "a new channel outside a direct local binding"
+            return BodyError.OutsideSlice
+        }
+    }
+    // Preserve the ordinary argument checker for a positional scalar. Other
+    // shapes need their general call-mode or conversion fixes.
+    let arg: ast::ExprKind = arena.expr(args[0].strip_parens(arena)).kind
+    match arg {
+        ast::ExprKind.Int => {
+            if arg.c != null || !Exact.literal(arg.magnitude, arg.negative).fits(checked::USIZE) {
+                w.refused = "a channel capacity literal needing a range or type fix"
+                return BodyError.OutsideSlice
+            }
+        }
+        ast::ExprKind.Name => {}
+        _ => {
+            w.refused = "a channel capacity other than a positional integer or name"
+            return BodyError.OutsideSlice
+        }
+    }
+    let slot: u32 = try w->need_channel_slot(input.types, "std::Channel", "new")
+    let owner: ?u32!RowError = input.types.std_decl("std::Channel")
+    if owner.error != null || owner == null {
+        return BodyError.PrefixDamage
+    }
+    let pair: checked::Type = input.types->instance(owner, [item])
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    if input.types.channel_kind(pair) != ChannelKind.Pair {
+        w.refused = "a channel constructor whose result type is not a concrete channel pair"
+        return BodyError.OutsideSlice
+    }
+    w.frames->push(CheckFrame.ChannelNew{ node: node, result: pair, slot: slot, item: item })
+    w.frames->push(CheckFrame.Expr{ node: args[0], hint: checked::USIZE, cond: false })
+}
+
+/// Keep immutable constructor results as owners. All other bindings need
+/// provenance transport (including the `let` that would name an endpoint).
+fn (w: mut BodyWorkspace)->bind_channel_pair(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    base: usize,
+    input: BodyInput,
+    pending: PendingLocal,
+    v: checked::ExprId,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    if input.types.channel_kind(t) != ChannelKind.Pair {
+        w.refused = "a channel end bound independently of its pair"
+        return BodyError.OutsideSlice
+    }
+    let init: checked::ExprKind = out.expr(v).kind
+    let slot: u32 = try w->need_channel_slot(input.types, "std::Channel", "new")
+    let l: ast::Local = pending.decl
+    match init {
+        checked::ExprKind.Call => {
+            if init.call.func != slot || l.mutable || pending.declared != null {
+                w.refused = "a local channel pair other than a fresh immutable constructor result"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {
+            w.refused = "a local channel pair other than a fresh immutable constructor result"
+            return BodyError.OutsideSlice
+        }
+    }
+    try w->declare(mut out, src, input, l.name, t, false, null, mut diags)
+    let k: usize = w.decls.len() - 1
+    w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[k].value = l.value
+    w->append(base, checked::Stmt.Local{ local: u32(k), value: v })
+}
+
+fn (w: mut BodyWorkspace)->built_channel_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    slot: u32,
+    types: []checked::Type,
+    values: []checked::ExprId,
+) checked::Call {
+    w->note_fact_gap("an installed channel or deadline call")
+    return checked::Call{
+        func: slot,
+        args: out->add_items(values),
+        type_args: out->add_types(types),
+        loc: out->add_loc(w.loc(src, arena.expr(node).start)),
+        ..
+    }
+}
+
+/// A checked endpoint projection supported by the paired-end rule. The
+/// Field carries the identity of its owner; source spelling is only for fixes.
+fn (w: BodyWorkspace).channel_pair_of(
+    out: checked::Bodies,
+    types: TypeStore,
+    end: checked::ExprId,
+) ?usize {
+    let field: checked::ExprKind = out.expr(end).kind
+    match field {
+        checked::ExprKind.Field => {
+            let pair: ?usize = w.read_of(out, field.object)
+            if pair != null && types.channel_kind(w.decls[pair].type) == ChannelKind.Pair {
+                return pair
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->channel_close(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    base: usize,
+    node: ast::ExprRef,
+    receiver: checked::ExprId,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let object: ast::ExprRef = receiver_of(arena, node)
+    let pair: ?usize = w.channel_pair_of(out, input.types, receiver)
+    if (
+        pair == null
+        || w.decls[pair].param != null
+        || own_mark(arena, object) == null
+        || !line
+        || w.is_task(node)
+        || receiver_arrow(arena, node)
+        || call_args(arena, node).len() != 0
+    ) {
+        w.refused = "a channel close other than `(own pair.sender).close()` or `(own pair.receiver).close()` on a local pair"
+        return BodyError.OutsideSlice
+    }
+    if w.moves.loops.len() != 0 {
+        w.refused = "closing a channel end inside a loop"
+        return BodyError.OutsideSlice
+    }
+    let t: checked::Type = out.expr(receiver).type
+    let send: bool = input.types.channel_kind(t) == ChannelKind.Sender
+    let owner: String
+    if send {
+        owner = "std::Sender"
+    } else {
+        owner = "std::Receiver"
+    }
+    let row: u32 = t.named_index() ?? 0
+    let slot: u32 = try w->need_channel_slot(input.types, owner, "close")
+    let e: ast::Expr = arena.expr(node)
+    let take = Taken{
+        written: object,
+        into: Sink.ChannelClose,
+        to: To.Argument,
+        span: checked::Span{ start: e.start, end: e.end },
+        errors: diags.items.len(),
+        receiver: true,
+        ..
+    }
+    let inner: ast::ExprRef = past_own(arena, object).strip_parens(arena)
+    if !try w->take_field(mut out, src, arena, input, take, inner, receiver, mut diags) {
+        panic("an endpoint projection did not produce a field take")
+    }
+    if send && !w.moves.dead {
+        w.moves.flows[pair].sender_closed = true
+    }
+    let call: checked::Call = w->built_channel_call(
+        mut out,
+        src,
+        arena,
+        node,
+        slot,
+        input.types.row(row).args,
+        [receiver],
+    )
+    w->append(base, checked::Stmt.Call{ call: call })
+}
+
+fn (w: mut BodyWorkspace)->channel_receive(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    base: usize,
+    check: ChannelCheck,
+    cap: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    if check.item != null || w.is_task(check.node) {
+        w.refused = "a successful send or a receive spawned directly"
+        return BodyError.OutsideSlice
+    }
+    if w.moves.loops.len() != 0 || w.iterator_header != null {
+        w.refused = "a channel receive in a loop or drain"
+        return BodyError.OutsideSlice
+    }
+    let end: checked::ExprId = check.receiver
+    let t: checked::Type = out.expr(end).type
+    let item: checked::Type = input.types.row(t.named_index() ?? 0).args[0]
+    if !scalar(item) {
+        w.refused = "receiving a non-scalar channel payload"
+        return BodyError.OutsideSlice
+    }
+    let pair: ?usize = w.channel_pair_of(out, input.types, end)
+    if pair == null {
+        w.refused = "a checked receive through an endpoint other than a direct channel pair's receiver"
+        return BodyError.OutsideSlice
+    }
+    let timed: bool = try w->direct_channel_deadline(input.types, out.expr(cap))
+    if !w.moves.dead && !timed && !w.moves.flows[pair].sender_closed {
+        w.held_channel_sender(src, arena, input, check.node, pair, t, mut diags)
+    }
+    let value: checked::ExprId = as_capability(mut out, input, cap)
+    let slot: u32 = try w->need_channel_slot(input.types, "std::Receiver", "receive")
+    let call: checked::Call = w->built_channel_call(
+        mut out,
+        src,
+        arena,
+        check.node,
+        slot,
+        [item],
+        [end, value],
+    )
+    if check.line {
+        w->append(base, checked::Stmt.Call{ call: call })
+        return null
+    }
+    return out->add_expr(
+        checked::Expr{ type: item.optional(), kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+}
+
+/// Only the installed `Io.within` call can produce a capability expression
+/// in the wait's operand turn. Aliases, joins and other narrowing calls are
+/// not admitted by this fragment.
+fn (w: mut BodyWorkspace)->direct_channel_deadline(
+    types: TypeStore,
+    cap: checked::Expr,
+) bool!BodyError {
+    match cap.kind {
+        checked::ExprKind.Call => {
+            if cap.kind.call.func != try w->need_channel_slot(types, "std::Io", "within") {
+                w.refused = "a receive through a computed capability other than an installed `Io.within`"
+                return BodyError.OutsideSlice
+            }
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (w: BodyWorkspace).held_channel_sender(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    pair: usize,
+    receiver: checked::Type,
+    diags: mut diag::DiagnosticList,
+) {
+    let l: LocalDecl = w.decls[pair]
+    let end: ast::ExprKind = arena.expr(receiver_of(arena, node).strip_parens(arena)).kind
+    let ch: String
+    match end {
+        ast::ExprKind.Field => ch = source_of(src, arena, end.object)
+        _ => panic("a paired receive without a field receiver")
+    }
+    let at: u32 = arena.expr(node).start
+    let sender: String = "${ch}.sender"
+    if l.borrowed_param() {
+        let rx: String = input.types.type_name(receiver)
+        diags->add(
+            src,
+            at,
+            "receive-holds-sender",
+            "this receive could never see `${ch}` close: `${local_name(src, l)}` is borrowed, so the caller holds its sender, `${sender}`, until this call ends",
+            "take the receiver alone, a `${rx}` parameter, and pass the channel's `receiver` once the caller has closed its sender",
+        )
+        return
+    }
+    let owner: u32 = l.type.named_index() ?? 0
+    let field: ?usize = input.field_on(owner, "sender")
+    if field == null {
+        panic("a channel without a sender")
+    }
+    let some: bool = w.moves.has_part(
+        w.moves.flows[pair].fields,
+        [checked::Part{ field: u32(field), .. }],
+        false,
+    )
+    let paths: String
+    if some {
+        paths = ", on a path that reaches this line"
+    } else {
+        paths = ""
+    }
+    diags->add(
+        src,
+        at,
+        "receive-holds-sender",
+        "this receive could never see `${ch}` close: this function still holds its sender, `${sender}`${paths}",
+        "close the sender before the receive, `(own ${sender}).close()`, once its clones are given to the tasks that send; or give the sender itself to one of them, in place of a clone",
+    )
+}
+
+fn (w: mut BodyWorkspace)->channel_within(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    capability: checked::ExprId,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    let object: ast::ExprRef = receiver_of(arena, node)
+    if (
+        parent == null
+        || !parent.channel_deadline()
+        || line
+        || own_mark(arena, object) != null
+        || w.read_of(out, capability) == null
+    ) {
+        w.refused = "an `Io.within` call outside a direct receive deadline on named `Io`"
+        return BodyError.OutsideSlice
+    }
+    let cap_type: checked::Type = out.expr(capability).type
+    let key: ?String = input.types.capability(cap_type)
+    let written: ast::Name = method_name(arena.expr(node))
+    if key == "std::Cpu" {
+        diags->add(
+            src,
+            written.start,
+            "cpu-within",
+            "`std::Cpu` has no `.within()`: a time limit needs an `io` clock",
+            "start the deadline in the caller with `let cpu = io.within(limit).cpu()`, or take a `std::Stop` and narrow with `cpu.until(stop)`",
+        )
+        return w->err(mut out)
+    }
+    if key != "std::Io" {
+        w.refused = "a receive deadline on a capability other than `Io`"
+        return BodyError.OutsideSlice
+    }
+    let args: []ast::ExprRef = call_args(arena, node)
+    let arrow: bool = receiver_arrow(arena, node)
+    if arrow {
+        let receiver: String = source_of(src, arena, object)
+        let tail: String = src.text[usize(written.start)..<usize(arena.expr(node).end)]
+        diags->add(
+            src,
+            written.start,
+            "extra-arrow",
+            "`std::Io.within` is declared on a read-only value, `fn (io: std::Io).within(…)`, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            "write `${receiver}.${tail}`",
+        )
+    }
+    if args.len() != 1 {
+        let receiver: String = source_of(src, arena, object)
+        diags->add(
+            src,
+            arena.expr(node).start,
+            "argument-count",
+            "`std::Io.within` takes 1 value besides the `std::Io` it is called on, but is given ${args.len()}",
+            "write `${receiver}.within(d)`",
+        )
+        return w->err(mut out)
+    }
+    let inner: ast::ExprRef = args[0].strip_parens(arena)
+    let arg: ast::Expr = arena.expr(inner)
+    let n: Exact
+    match arg.kind {
+        ast::ExprKind.Span => n = Exact.literal(arg.kind.nanos, arg.kind.negative)
+        ast::ExprKind.Int => {
+            if arg.kind.c != null {
+                w.refused = "a C integer passed for a receive deadline"
+                return BodyError.OutsideSlice
+            }
+            let text: String = source_of(src, arena, inner)
+            diags->add(
+                src,
+                arg.start,
+                "type-mismatch",
+                "expected a `std::Duration`, found a number",
+                "a span of time is never a bare number, so its unit shows: write `${text}s` for seconds, or `${text}ms` or the unit it counts",
+            )
+            return w->err(mut out)
+        }
+        ast::ExprKind.Bool => {
+            diags->add(
+                src,
+                arena.expr(args[0]).start,
+                "type-mismatch",
+                "`std::Io.within` takes a `std::Duration` for `d`, but this is a `bool`",
+                "pass a `std::Duration`, as in `5s`; there is no conversion from `bool`",
+            )
+            return w->err(mut out)
+        }
+        _ => {
+            w.refused = "a direct receive deadline other than a duration literal"
+            return BodyError.OutsideSlice
+        }
+    }
+    if arrow {
+        return w->err(mut out)
+    }
+    if !n.fits(checked::TYPE_I64) {
+        w.refused = "an out-of-range receive deadline literal"
+        return BodyError.OutsideSlice
+    }
+    let duration: ?u32!RowError = input.types.std_decl("std::Duration")
+    if duration.error != null || duration == null || input.types->demand(duration) == null {
+        return BodyError.PrefixDamage
+    }
+    let number: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: checked::TYPE_I64,
+            kind: checked::ExprKind.Int{ value: n.bits() },
+            ..
+        },
+    )
+    let literal: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(duration),
+            kind: checked::ExprKind.StructLit{
+                fields: out->add_items([number]),
+                loc: w.loc(src, arg.start),
+                view: false,
+                borrowed: false,
+            },
+            ..
+        },
+    )
+    let slot: u32 = try w->need_channel_slot(input.types, "std::Io", "within")
+    let call: checked::Call = w->built_channel_call(
+        mut out,
+        src,
+        arena,
+        node,
+        slot,
+        [],
+        [capability, literal],
+    )
+    return out->add_expr(
+        checked::Expr{ type: cap_type, kind: checked::ExprKind.Call{ call: call }, .. },
+    )
+}
+
+fn (parent: CheckFrame).channel_deadline() bool {
+    match parent {
+        CheckFrame.ChannelArg => return parent.call.capability && parent.call.item == null
+        _ => return false
+    }
+}

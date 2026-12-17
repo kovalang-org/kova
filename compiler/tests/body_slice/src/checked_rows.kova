@@ -41,7 +41,11 @@ fn checked_receipt(
         var why: ?String = null
         match fate {
             common::Fate.Published => {
-                if sig != null && witnesses.has_instance_calls(sig) {
+                let channel_tree: bool = (
+                    fixture == "channel-pair-flow"
+                    && expect.targets.get(fn_.expectation_name()) == false
+                )
+                if !channel_tree && sig != null && witnesses.has_instance_calls(sig) {
                     let gap: ?checked::Text = module.bodies.body(fate.body).fact_gap
                     if !fn_.reached {
                         why = "diagnostic-only caller with no executable body"
@@ -68,6 +72,7 @@ fn checked_receipt(
     var fact_equal: u32 = 0
     var projected_equal: u32 = 0
     var facts_excluded: u32 = 0
+    var channel_equal: u32 = 0
     var differ: u32 = 0
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
@@ -104,6 +109,18 @@ fn checked_receipt(
         let template: bool = fn_.template
         let caller_gap: ?String = caller_gaps[fn_index]
         let fate: common::Fate = fn_.fate
+        // Build the projection only from the Kova verdict and target key.
+        var channel: ?concurrency::ChannelTree = null
+        var channel_rows = List<String>.new()
+        match fate {
+            common::Fate.Published => {
+                if fixture == "channel-pair-flow" && needs_facts == false {
+                    channel = concurrency::channel_tree(input.types)
+                    channel_rows = channel.channel_rows(input.types, module, fate.body, false)
+                }
+            }
+            _ => {}
+        }
         let keyed: ?usize
         if template {
             // Templates have no executable body key in the checked image.
@@ -206,6 +223,31 @@ fn checked_receipt(
         let gap: ?checked::Text = body.fact_gap
         if !sealed {
             try seal::fact_refusal(module.bodies, gap, base_key, dir, io)
+        }
+        if channel != null {
+            let image: seam::CheckedImage!seam::WireError = f.read_checked()
+            if image.error != null {
+                panic("invalid reference channel image")
+            }
+            let why: ?String = channel.compare_channel_tree(
+                input.types,
+                channel_rows,
+                image.module,
+                found,
+                target == "bounded",
+            )
+            if why != null {
+                differ += 1
+                try stdout::print("${dir}: ${base_key} DIFFERS: ${why}\n", io)
+            } else {
+                channel_equal += 1
+                expect.targets->remove(target)
+                try stdout::print(
+                    "${dir}: ${base_key} channel tree matched (${channel_rows.len()} rows, deleted call and take controls pass); full wire and facts excluded\n",
+                    io,
+                )
+            }
+            continue
         }
         let end: ?checked::Loc = body.end
         if end == null {
@@ -467,6 +509,9 @@ fn checked_receipt(
                 io,
             )
         }
+    }
+    if fixture == "channel-pair-flow" {
+        try stdout::print("${dir}: ${channel_equal} channel tree projections matched\n", io)
     }
     if instance_keys.len() != 0 && recorded != null {
         let result: [4]u32 = try calls::witness_receipt(

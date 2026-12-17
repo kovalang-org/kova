@@ -1,5 +1,4 @@
-//! Channel call diagnostics. An accepted call needs installed generic method
-//! resolution and, for receive, paired-end flow; this path emits no calls.
+//! Channel call diagnostics and the scalar wait argument turns.
 
 import std
 import kova_selfhost::ast
@@ -97,8 +96,9 @@ const RENDEZVOUS: String = "`new(0)` makes each send wait for a receive"
 fn (w: mut BodyWorkspace)->channel_constructor(
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
+    line: bool,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let e: ast::Expr = arena.expr(node)
@@ -130,7 +130,11 @@ fn (w: mut BodyWorkspace)->channel_constructor(
                     )
                     return true
                 }
-                w.refused = "a resolved channel constructor with arguments (construction is not checked)"
+                if k.name.text(src) == "new" {
+                    try w->new_channel(arena, mut input, node, item, line)
+                    return true
+                }
+                w.refused = "an installed static channel method other than `new`"
                 return BodyError.OutsideSlice
             }
             let error: ?diag::Diagnostic = channel_method_habit(
@@ -380,6 +384,8 @@ struct ChannelCheck {
     line: bool,
     item: ?checked::Type,
     capability: bool,
+    receiver: checked::ExprId,
+    errors: usize,
 }
 
 fn (c: ChannelCheck).callee() String {
@@ -405,6 +411,7 @@ fn (w: mut BodyWorkspace)->channel_wait(
     node: ast::ExprRef,
     t: checked::Type,
     channel: ChannelKind,
+    endpoint: checked::ExprId,
     line: bool,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
@@ -426,7 +433,14 @@ fn (w: mut BodyWorkspace)->channel_wait(
     if row == null {
         panic("an endpoint without a type row")
     }
-    var check = ChannelCheck{ node: node, line: line, item: null, capability: !send }
+    var check = ChannelCheck{
+        node: node,
+        line: line,
+        item: null,
+        capability: !send,
+        receiver: endpoint,
+        errors: diags.items.len(),
+    }
     if send {
         check.item = input.types.row(row).args[0]
     }
@@ -499,7 +513,7 @@ fn (w: mut BodyWorkspace)->channel_wait(
         w.refused = "a channel wait with other than the right arity or just the capability missing"
         return BodyError.OutsideSlice
     }
-    return try w->channel_next(src, arena, input, check, mut diags)
+    return try w->channel_next(src, arena, check, mut diags)
 }
 
 /// The arrow fix also marks a moving payload passed from a place. For this
@@ -580,7 +594,6 @@ fn method_name(e: ast::Expr) ast::Name {
 fn (w: mut BodyWorkspace)->channel_next(
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
     check: ChannelCheck,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
@@ -621,18 +634,20 @@ fn (w: mut BodyWorkspace)->channel_next(
         ast::ExprKind.Name => {
             let name: String = src.spelling(e.kind.text)
             let local: ?usize = w.find_local(src, name)
-            if local != null && input.types.capability(w.decls[local].type) != null {
-                w.refused = "a channel wait with a capability (installed call and paired-end flow are not checked)"
-                return BodyError.OutsideSlice
-            }
             if local == null && (name == "io" || name == "cpu" || name == "capability") {
                 w.refused = "a missing named capability with an argument-specific fix"
                 return BodyError.OutsideSlice
             }
         }
         ast::ExprKind.Bool => {}
+        ast::ExprKind.MethodCall => {
+            if !check.capability || item != null || e.kind.name.text(src) != "within" {
+                w.refused = "a computed channel operand other than a direct receive deadline"
+                return BodyError.OutsideSlice
+            }
+        }
         _ => {
-            w.refused = "a channel wait argument other than a bare name or scalar literal, including derived or bounded capabilities"
+            w.refused = "a channel wait argument other than a name, scalar literal or direct receive deadline"
             return BodyError.OutsideSlice
         }
     }
@@ -646,12 +661,21 @@ fn (w: mut BodyWorkspace)->channel_argument(
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
+    base: usize,
     check: ChannelCheck,
     v: checked::ExprId,
     value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     let t: checked::Type = out.expr(v).type
+    if check.capability && input.types.capability(t) != null {
+        if diags.items.len() == check.errors && !receiver_arrow(arena, check.node) {
+            value.* = try w->channel_receive(mut out, src, arena, input, base, check, v, mut diags)
+        } else if !check.line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
     let written: ast::ExprRef = call_args(arena, check.node)[check.position()]
     let arg: ast::Expr = arena.expr(written)
     if t != checked::ERR && !scalar(t) {
@@ -700,7 +724,7 @@ fn (w: mut BodyWorkspace)->channel_argument(
         }
         var next: ChannelCheck = check
         next.capability = true
-        if try w->channel_next(src, arena, input, next, mut diags) {
+        if try w->channel_next(src, arena, next, mut diags) {
             return
         }
     }
