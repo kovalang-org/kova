@@ -1,10 +1,31 @@
-//! Foreign reads of the environment, process ID and command line. The
-//! environment and PID replacements take `Io` without adding an error result.
+//! Foreign process reads and the capability and result edits their fixes need.
 
 import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+
+const EXECUTABLE_WHAT: String = "this program's own file, absolute, is `process::executable(io)`, which fails where the OS can't tell it"
+
+/// This call is the whole value on the right of a binding or assignment,
+/// or the whole value returned, not an operand within one of them.
+fn (w: BodyWorkspace).process_leads_value(node: ast::ExprRef) bool {
+    for f in w.frames.items().reversed() {
+        match f {
+            CheckFrame.Done => {
+                if f.node != node {
+                    return false
+                }
+            }
+            CheckFrame.Local => return f.local.decl.value == node
+            CheckFrame.Discard => return f.decl.value == node
+            CheckFrame.Assign => return f.assign.op == null && f.assign.value == node
+            CheckFrame.Ret => return f.value == node
+            _ => return false
+        }
+    }
+    return false
+}
 
 enum ProcessRead implements std::Equality {
     Pid,
@@ -12,10 +33,15 @@ enum ProcessRead implements std::Equality {
     Environ,
     Variable,
     Args,
+    FindProgram,
+    Executable,
+    CommandRun,
+    CommandEdit,
+    Words,
 }
 
-/// Keep only the first Io and the first two non-capability arguments. The
-/// second non-capability argument supplies a default only if it is text.
+/// Keep only the arguments a replacement needs: an Io, a lookup name and
+/// default, or the types given to a command builder.
 struct ProcessReadArgs {
     job: ProcessRead,
     io: ?ast::ExprRef = null,
@@ -23,6 +49,8 @@ struct ProcessReadArgs {
     fallback: ?ast::ExprRef = null,
     saw_default: bool = false,
     go: bool = false,
+    first: checked::Type = checked::ERR,
+    second: checked::Type = checked::ERR,
 }
 
 fn (w: mut BodyWorkspace)->process_read(
@@ -51,7 +79,14 @@ fn (w: mut BodyWorkspace)->process_read(
     } else {
         let why: String
         match job {
-            ProcessRead.Args => panic("command-line advice has its own message")
+            ProcessRead.Args,
+            ProcessRead.CommandRun,
+            ProcessRead.CommandEdit,
+            ProcessRead.Words => panic("this process habit has its own message")
+            ProcessRead.FindProgram => {
+                why = "a program is found as `run` would find it, on the `PATH`'s absolute entries, by `process::find_program(name, io)`, null where none has it"
+            }
+            ProcessRead.Executable => why = EXECUTABLE_WHAT
             ProcessRead.Pid => why = PID_WHAT
             ProcessRead.ParentPid => why = PARENT_WHY
             ProcessRead.Environ => why = ENVIRON_WHAT
@@ -59,15 +94,41 @@ fn (w: mut BodyWorkspace)->process_read(
         }
         error = habit_error(src, s.missing_at(), "unknown-function", "${s.missing()}: ${why}", "")
     }
+    return try w->process_read_start(
+        src,
+        arena,
+        input,
+        s.node,
+        job,
+        args,
+        line,
+        go,
+        own error,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->process_read_start(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    job: ProcessRead,
+    args: []ast::ExprRef,
+    line: bool,
+    go: bool,
+    error: own diag::Diagnostic,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
     let read = ProcessReadArgs{ job: job, go: go, .. }
     if args.len() == 0 {
-        diags.items->push(try w->process_read_fix(src, arena, input, s.node, read, own error))
+        diags.items->push(try w->process_read_fix(src, arena, input, node, read, line, own error))
         return CallStart.Failed
     }
     let held_at: u32 = u32(w.held.len())
     w.held->push(own error)
     let alone = AloneArgs{
-        node: s.node,
+        node: node,
         next: 0,
         line: line,
         then: AloneThen.ProcessRead{ read: read, report: held_at },
@@ -129,9 +190,18 @@ fn (w: mut BodyWorkspace)->process_read_next(
 ) ?checked::ExprId!BodyError {
     var read: ProcessReadArgs = previous
     let operand: ast::ExprRef = process_read_operand(arena, rest, rest.next - 1)
+    if read.job == ProcessRead.CommandEdit {
+        if rest.next == 1 {
+            read.first = t
+        } else {
+            read.second = t
+        }
+    }
     let cap: ?String = input.types.capability(t)
     if cap == "std::Io" && read.io == null && read.job != ProcessRead.ParentPid {
         read.io = operand
+    } else if read.job == ProcessRead.FindProgram && read.key == null && t == checked::STRING {
+        read.key = operand
     } else if cap == null && read.job == ProcessRead.Variable {
         if read.key == null {
             read.key = operand
@@ -148,7 +218,9 @@ fn (w: mut BodyWorkspace)->process_read_next(
         return null
     }
     let error: diag::Diagnostic = w.held[usize(held_at)].clone()
-    diags.items->push(try w->process_read_fix(src, arena, input, rest.node, read, own error))
+    diags.items->push(
+        try w->process_read_fix(src, arena, input, rest.node, read, rest.line, own error),
+    )
     if !rest.line {
         return w->err(mut out)
     }
@@ -161,10 +233,15 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     input: BodyInput,
     node: ast::ExprRef,
     read: ProcessReadArgs,
+    line: bool,
     error: own diag::Diagnostic,
 ) diag::Diagnostic!BodyError {
-    if read.job == ProcessRead.Args {
+    if read.job == ProcessRead.Args || read.job == ProcessRead.Words {
         return error
+    }
+    if read.job == ProcessRead.CommandEdit {
+        let text: String = command_field_text(src, arena, input, w, node, read)
+        return process_plain_edit(src, arena, node, text, own error)
     }
     if read.job == ProcessRead.ParentPid {
         var diagnostic: diag::Diagnostic = own error
@@ -178,7 +255,47 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     } else {
         key = source_of(src, arena, operand)
     }
-    return try w->process_value_fix(src, arena, input, node, read, key, own error)
+    if (
+        read.job != ProcessRead.FindProgram
+        && read.job != ProcessRead.Executable
+        && read.job != ProcessRead.CommandRun
+    ) {
+        return try w->process_value_fix(src, arena, input, node, read, key, own error)
+    }
+    let bind: FixModule = input.scope.fix_module(input.modules, "std::process")
+    let passed: ?ast::ExprRef = read.io
+    let cap: String = process_io_text(src, arena, passed)
+    let text: String
+    match read.job {
+        ProcessRead.FindProgram => {
+            let name: String
+            if key == null {
+                name = "name"
+            } else {
+                name = key
+            }
+            text = "${bind.name}::find_program(${name}, ${cap})"
+        }
+        ProcessRead.Executable => text = "${bind.name}::executable(${cap})"
+        ProcessRead.CommandRun => {
+            let x: String = given_text(src, arena, receiver_of(arena, node))
+            text = "${x}.run(${bind.name}::Stdin.Empty, ${cap})"
+        }
+        _ => panic("not a fallible process habit")
+    }
+    return try w->process_io_fix(
+        src,
+        arena,
+        input,
+        node,
+        text,
+        "",
+        bind,
+        passed == null,
+        true,
+        line,
+        own error,
+    )
 }
 
 /// Build the same qualified replacement for a call, field or index read.
@@ -214,9 +331,6 @@ fn (w: mut BodyWorkspace)->process_value_fix(
     var note = ""
     match read.job {
         ProcessRead.Pid => text = "${bind.name}::pid(${cap})"
-        ProcessRead.ParentPid, ProcessRead.Args => {
-            panic("a process read without an I/O replacement")
-        }
         ProcessRead.Environ => text = "${bind.name}::all(${cap})"
         ProcessRead.Variable => {
             if key == null {
@@ -242,39 +356,138 @@ fn (w: mut BodyWorkspace)->process_value_fix(
                 note = ", a `?String`, null where ${which} isn't set"
             }
         }
+        _ => panic("not an environment or PID replacement")
     }
-    var replacement: HabitFix = HabitFix.whole(src, arena, node, text)
-    let has_edit: bool = replacement.edit.len() > 0
-    let declaration: String
-    let add_std: bool
-    let local: ?usize = w.find_local(src, "io")
+    return try w->process_io_fix(
+        src,
+        arena,
+        input,
+        node,
+        text,
+        note,
+        bind,
+        passed == null,
+        false,
+        false,
+        own diagnostic,
+    )
+}
+
+fn process_io_text(src: diag::Source, arena: ast::Arena, passed: ?ast::ExprRef) String {
+    if passed != null {
+        return source_of(src, arena, passed).clone()
+    }
+    return "io"
+}
+
+fn (w: mut BodyWorkspace)->process_io_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    text: String,
+    extra: String,
+    bind: FixModule,
+    needs_io: bool,
+    fallible: bool,
+    line: bool,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    var diagnostic: diag::Diagnostic = own error
+    let leads: bool = fallible && (line || w.process_leads_value(node))
+    let passes: bool = leads && input.passes_io(input.result)
+    let result: ?checked::Type = input.result
+    let add_result: bool = (
+        leads
+        && !passes
+        && w.main_result_span != null
+        && (result == null || !result.base().is_union())
+    )
     if (
-        passed == null
-        && (local == null || input.types.capability(w.decls[local].type) != "std::Io")
+        leads
+        && !passes
+        && !add_result
+        && (line || ((result == null || !result.base().is_union()) && !w.fixed_signature))
     ) {
-        let at: ?u32 = w.main_args_at
-        if at == null || input.params.len() != 0 || local != null {
+        w.refused = "a process fix that needs to pass or handle an error outside the entry point"
+        return BodyError.OutsideSlice
+    }
+    let lead: String
+    if passes || add_result {
+        lead = "try "
+    } else {
+        lead = ""
+    }
+    var header = List<diag::Piece>.new()
+    var return_note = ""
+    let ret_text: String
+    if add_result {
+        let at: ?[2]u32 = w.main_result_span
+        if at == null {
+            panic("a return edit without a result span")
+        }
+        if result == null {
+            ret_text = "!std::IoError"
+        } else {
+            ret_text = "${input.types.type_name(result)}!std::IoError"
+        }
+        let space: String
+        if at[0] == at[1] {
+            space = " "
+        } else {
+            space = ""
+        }
+        header->push(diag::Piece{ start: at[0], end: at[1], text: "${space}${ret_text}", .. })
+        return_note = ", and declare `main` to return `${ret_text}`"
+    } else if result != null {
+        ret_text = input.types.type_name(result).clone()
+    } else {
+        ret_text = ""
+    }
+    var note: String = extra.clone()
+    var replacement: HabitFix = HabitFix.whole(src, arena, node, "${lead}${text}")
+    let has_edit: bool = replacement.edit.len() > 0
+    let local: ?usize = w.find_local(src, "io")
+    if needs_io && (local == null || input.types.capability(w.decls[local].type) != "std::Io") {
+        let at: ?u32 = w.main_io_at
+        if at == null || local != null {
             w.refused = "a process read whose fix must find or pass `io` beyond the entry point"
             return BodyError.OutsideSlice
         }
-        if has_edit {
-            replacement.edit->insert_at(
-                0,
-                diag::Piece{ start: at, end: at, text: "io: std::Io", .. },
-            )
+        let cap_param: String
+        if input.params.len() == 0 {
+            cap_param = "io: std::Io"
+        } else {
+            cap_param = ", io: std::Io"
         }
-        let result: ?checked::Type = input.result
+        header->insert_at(0, diag::Piece{ start: at, end: at, text: own cap_param, .. })
+        var params = ""
+        for i in 0..<input.params.len() {
+            let p: LocalDecl = w.decls[i]
+            let spelling: ?diag::Spelling = p.name
+            let name: String
+            if spelling == null {
+                name = "_"
+            } else {
+                name = src.spelling(spelling)
+            }
+            params->append("${name}: ${input.types.type_name(p.type)}, ")
+        }
         let ret: String
-        if result == null {
+        if ret_text == "" {
             ret = ""
         } else {
-            ret = " ${input.types.type_name(result)}"
+            ret = " ${ret_text}"
         }
-        declaration = ", and declare `io` on `main`: `fn main(io: std::Io)${ret}`"
-        add_std = !input.scope.imported(0)
-    } else {
-        declaration = ""
-        add_std = false
+        return_note = ", and declare `io` on `main`: `fn main(${params}io: std::Io)${ret}`"
+    }
+    let add_std: bool = header.len() > 0 && !input.scope.imported(0) && bind.name != "std"
+    if has_edit {
+        var i: usize = header.len()
+        for i > 0 {
+            i -= 1
+            replacement.edit->insert_at(0, header[i].clone())
+        }
     }
     let module_import: ?String = bind.import_line
     let imports: String
@@ -293,7 +506,37 @@ fn (w: mut BodyWorkspace)->process_value_fix(
     if has_edit && imports != "" {
         replacement.edit->push(src.import_piece(input.scope.last_import, imports))
     }
-    diagnostic.fix = "${replacement.words}${note}${declaration}"
+    diagnostic.fix = "${replacement.words}${note}${return_note}"
     diagnostic.edit = own replacement.edit
     return diagnostic
+}
+
+/// On `main` the caller is start-up, so adding `io` after `args` needs no call edits.
+fn main_io_at(src: diag::Source, f: ast::Fn) ?u32 {
+    if f.params.len() != 0 {
+        let last: ast::Name = f.params[f.params.len() - 1].type_name
+        return last.start + u32(last.text(src).len())
+    }
+    let start: usize = usize(f.name.start)
+    let open: ?usize = src.text[start..<usize(f.open)].index_of("(")
+    if open == null {
+        return null
+    }
+    return u32(start + open + 1)
+}
+
+/// The result as written, or the insertion point just after the parameters.
+fn main_result_span(src: diag::Source, f: ast::Fn) ?[2]u32 {
+    let ret: ?ast::Name = f.ret
+    if ret != null {
+        return [ret.start, ret.start + u32(ret.text(src).len())]
+    }
+    var end: usize = usize(f.open)
+    for end > usize(f.name.start) {
+        if src.text[end - 1] == ')' {
+            return [u32(end), u32(end)]
+        }
+        end -= 1
+    }
+    return null
 }
