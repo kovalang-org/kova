@@ -1,0 +1,133 @@
+//! Cold C inputs for a package executable. Stage objects privately, and
+//! distinguish a compiler that cannot start from one that rejects a source.
+
+import std
+import std::env
+import std::fs
+import std::stderr
+import kova_selfhost::c_build
+import kova_selfhost::host
+import kova_selfhost::package
+
+fn build_package_c(
+    manifest: package::Manifest,
+    release: bool,
+    entries: []String,
+    io: std::Io,
+) u8!std::IoError {
+    let given: String = env::get("CC", io) ?? ""
+    var words = List<String>.new()
+    for word in given.split(" ") {
+        if word != "" {
+            words->push(word.clone())
+        }
+    }
+    let from_env: bool = words.len() != 0
+    if !from_env {
+        if !release && host::find_program(entries, "clang", io) != null {
+            words->push("clang")
+        } else {
+            words->push("cc")
+        }
+    }
+    let driver: String = words[0].clone()
+    let problem: ?String = unavailable_compiler(driver, entries, io)
+    if problem != null {
+        return report_c_compiler(driver, from_env, problem, io)
+    }
+    if manifest.c.sources.len() == 0 {
+        return print_refusal("package C system link", "kova.toml:1:1", io)
+    }
+    if driver.contains("/") && !driver.starts_with("/") {
+        let cwd: ?String = try fs::realpath(".", io)
+        if cwd == null {
+            return std::IoError.NotFound
+        }
+        words[0] = package::join(cwd, driver)
+    }
+    let scratch: host::Temp = try host::Temp.make(entries, "kova-objects", io)
+    var objects: c_build::Objects = c_build::Objects.new(scratch.path.clone(), entries.clone())
+    let built: c_build::BatchResult!c_build::CompileError = compile_package_sources(
+        manifest,
+        c_build::Flags{ cc: words, release: release, .. },
+        mut objects,
+        io,
+    )
+    (own scratch).finish(io)
+    if built.error != null {
+        let error: c_build::CompileError = built.error
+        match error {
+            c_build::CompileError.Tool => {
+                let why: host::RunError = error.why
+                match why {
+                    host::RunError.System => {
+                        if host::errno_name(why.errno) == "NOEXEC" {
+                            return report_c_compiler(
+                                driver,
+                                from_env,
+                                "the system can't run it: it is neither a program for this machine nor a script",
+                                io,
+                            )
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        return print_refusal("package C objects: ${error}", "kova.toml:1:1", io)
+    }
+    match built {
+        c_build::BatchResult.Rejected => {
+            stderr::print(built.text, io)
+            return 1
+        }
+        c_build::BatchResult.Made => {
+            return print_refusal("package C system link", "kova.toml:1:1", io)
+        }
+    }
+}
+
+fn unavailable_compiler(driver: String, entries: []String, io: std::Io) ?String {
+    if !driver.contains("/") {
+        if host::find_program(entries, driver, io) == null {
+            return "it isn't on the PATH"
+        }
+        return null
+    }
+    let file: ?fs::Stat!std::IoError = fs::stat(driver, io)
+    if file.error != null {
+        if file.error == std::IoError.PermissionDenied {
+            return "permission to run it is denied"
+        }
+        return null
+    }
+    if file == null {
+        return "there is no such file"
+    }
+    if file.kind == fs::Kind.Dir {
+        return "it is a directory"
+    }
+    if file.kind != fs::Kind.File {
+        return "it isn't a regular file"
+    }
+    if !host::executable(driver) {
+        return "permission to run it is denied"
+    }
+    return null
+}
+
+fn report_c_compiler(driver: String, from_env: bool, reason: String, io: std::Io) u8 {
+    if from_env {
+        stderr::print(
+            "error: `$CC` names a C compiler kova can't start, `${driver}`: ${reason}: set `$CC` to a C compiler, as `CC=clang`, or unset it\n",
+            io,
+        )
+    } else {
+        stderr::print(
+            "error: kova can't start the C compiler `${driver}`: ${reason}: install one, as `cc`, or set `$CC` to one, as `CC=clang`\n",
+            io,
+        )
+    }
+    return 1
+}

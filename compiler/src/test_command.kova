@@ -1,9 +1,9 @@
-//! Cold development tests of a standalone source pair on x86-64 Linux.
+//! Cold development tests on x86-64 Linux.
 
 import std
 import std::env
 import std::fs
-import std::path
+import std::stderr
 import std::stdout
 import kova_selfhost::ast
 import kova_selfhost::c_build
@@ -35,7 +35,7 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = test_standalone(exe, input, fresh, started, io)
+    let result: u8!std::IoError = test_selected(exe, input, fresh, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
@@ -46,10 +46,7 @@ fn admitted_test_import(name: String) bool {
     return name == "std::testing" || name.starts_with("std::testing::")
 }
 
-fn test_decl_gap(src: diag::Source, t: ast::Test, tests: bool) ?checker::CheckGap {
-    if !tests {
-        return checker::CheckGap.of(src, 0, "executable non-function declaration")
-    }
+fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
     if t.params.len() != 0 {
         return checker::CheckGap.of(src, t.start, "test capability parameter")
     }
@@ -59,7 +56,7 @@ fn test_decl_gap(src: diag::Source, t: ast::Test, tests: bool) ?checker::CheckGa
     return null
 }
 
-fn test_standalone(
+fn test_selected(
     exe: String,
     input: String,
     fresh: bool,
@@ -79,37 +76,18 @@ fn test_standalone(
             }
         }
     }
-    let info: ?fs::Stat = try fs::lstat(input, io)
-    if info == null || info.kind != fs::Kind.File {
-        return print_refusal("non-standalone test target", input, io)
+    let selected: TargetSelection = try select_command_target(input, "test", io)
+    let chosen: CommandTarget
+    match selected {
+        TargetSelection.Refused => return print_refusal(selected.reason, input, io)
+        TargetSelection.Selected => chosen = own selected.target
     }
-    let name: String = path::basename(input)
-    let stem: String = name.trim_suffix(".kova").trim_suffix(".test")
-    if !name.ends_with(".kova") || stem == "" || stem == "." || stem == ".." {
-        return print_refusal("standalone test source name", input, io)
-    }
-    let dir: String = input_dir(input, false)
-    let absolute: ?String = try fs::realpath(dir, io)
-    if absolute == null {
-        return print_refusal("standalone source directory", input, io)
-    }
-    if (
-        try nearest_manifest(absolute, io) != null
-        || path_in_fixture(absolute)
-        || path_in_fixture(input)
-    ) {
-        return print_refusal("package or testdata test target routing", input, io)
-    }
-    let files: List<package::File> = try package::standalone_files(dir, stem, io)
-    for f in files {
-        let actual: ?String = try fs::realpath(package::join(dir, f.path), io)
-        if actual == null || path_in_fixture(path::dirname(actual)) {
-            return print_refusal("testdata or missing companion source", f.path, io)
-        }
+    if chosen.banner != null {
+        stderr::print(chosen.banner, io)
     }
     let trial = CheckInput{
-        dir: dir.clone(),
-        local: package::Local{ files: own files, .. },
+        dir: chosen.dir.clone(),
+        local: own chosen.local,
         release: false,
         report_format: false,
         inputs: SourceInputs.new(),
@@ -144,6 +122,10 @@ fn test_standalone(
             }
             if !fresh {
                 return print_refusal("test pass cache; use --no-cache", input, io)
+            }
+            let absolute: ?String = try fs::realpath(chosen.dir, io)
+            if absolute == null {
+                return std::IoError.NotFound
             }
             let replay = TestReplay{ exe: exe.clone(), dir: absolute.clone() }
             return try execute_test_image(m, input, replay, started.program_env, io)

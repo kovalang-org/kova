@@ -294,7 +294,10 @@ fn (w: mut BodyWorkspace)->report_field_move(
         }
         _ => {}
     }
-    let reason: OwnerReason = input.owner_reason(p.type)
+    let reason: ?OwnerReason = w->owner_reason(input, p.type)
+    if reason == null {
+        return
+    }
     let no_clone: String = reason.no_clone()
     used_after_take(source, m, no_clone, mut diagnostics)
     let local: LocalDecl = w.decls[decl]
@@ -684,8 +687,8 @@ fn (w: mut BodyWorkspace)->part_presence(
     }
 }
 
-// A fixed record moves because it has a cleanup of its own or because its
-// first moving field does. Follow that witness for both diagnostic forms.
+// Follow a fixed record's first moving field to a no-copy witness.
+// A moving type need not have one: arrays and Strings can also move.
 struct OwnerReason {
     record: String,
     leaf: String,
@@ -699,13 +702,20 @@ fn (r: OwnerReason).no_clone() String {
     return "${diag::an(r.record)} holds ${diag::an(r.leaf)}, which has no copy"
 }
 
-fn (input: BodyInput).owner_reason(t: checked::Type) OwnerReason {
+fn (w: mut BodyWorkspace)->owner_reason(input: BodyInput, t: checked::Type) ?OwnerReason {
     let record: String = input.type_text(t)
     var leaf: String = record.clone()
     var why: String = ""
     var current: checked::Type = t.base()
+    var seen = List<u32>.new()
     for !input.owner_type(current) {
-        let info: TypeRow = input.types.row(current.named_index() ?? 0)
+        let slot: ?u32 = current.named_index()
+        if slot == null || seen.contains(slot) {
+            w.refused = "a move diagnostic without a supported no-copy witness"
+            return null
+        }
+        seen->push(slot)
+        let info: TypeRow = input.types.row(slot)
         if info.drops {
             break
         }
@@ -718,9 +728,10 @@ fn (input: BodyInput).owner_reason(t: checked::Type) OwnerReason {
             }
         }
         if moving == null {
-            panic("a moving record without an owning field")
+            w.refused = "a move diagnostic without a supported no-copy witness"
+            return null
         }
-        current = moving
+        current = moving.base()
         leaf = input.type_text(current)
     }
     why->append("`${leaf}` implements `std::Cleanup`, with a `cleanup` of its own")

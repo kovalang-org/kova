@@ -1,10 +1,9 @@
-//! Cold builds of standalone x86-64 Linux programs.
+//! Cold builds of x86-64 Linux programs.
 
 import std
 import std::env
 import std::fs
 import std::hex
-import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::ast
@@ -51,7 +50,7 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = build_standalone(command, input, out, release, started, io)
+    let result: u8!std::IoError = build_selected(command, input, out, release, started, io)
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -63,7 +62,7 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
     return result
 }
 
-fn build_standalone(
+fn build_selected(
     command: String,
     input: String,
     out: ?String,
@@ -85,31 +84,23 @@ fn build_standalone(
             return print_refusal("compiler control `${cut.before}`", input, io)
         }
     }
-    let info: ?fs::Stat = try fs::lstat(input, io)
-    if info == null || info.kind != fs::Kind.File {
-        return print_refusal("non-standalone build target", input, io)
+    let selected: TargetSelection = try select_command_target(input, command, io)
+    let chosen: CommandTarget
+    match selected {
+        TargetSelection.Refused => return print_refusal(selected.reason, input, io)
+        TargetSelection.Selected => chosen = own selected.target
     }
-    let name: String = path::basename(input)
-    let stem: String = name.trim_suffix(".kova")
-    if stem == name || stem == "" || stem == "." || stem == ".." || stem.ends_with(".test") {
-        return print_refusal("standalone executable source name", input, io)
-    }
-    let dir: String = input_dir(input, false)
-    let absolute: ?String = try fs::realpath(dir, io)
-    if absolute == null {
-        return print_refusal("standalone source directory", input, io)
-    }
-    let nearest: ?String = try nearest_manifest(absolute, io)
-    if nearest != null || path_in_fixture(absolute) || path_in_fixture(input) {
-        return print_refusal("package or testdata build target routing", input, io)
-    }
+    let manifest: ?package::Manifest = chosen.local.manifest.clone()
+    let package_c: bool = (
+        manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
+    )
     let trial = CheckInput{
-        dir: dir.clone(),
-        local: package::Local{ files: try package::standalone_files(dir, stem, io), .. },
+        dir: chosen.dir.clone(),
+        local: own chosen.local,
         release: release,
         report_format: release,
         inputs: SourceInputs.new(),
-        program: true,
+        program: !package_c,
         ..
     }
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
@@ -136,26 +127,41 @@ fn build_standalone(
                     io,
                 )
             }
+            if package_c && manifest != null && attempt.has_main {
+                if chosen.banner != null {
+                    stderr::print(chosen.banner, io)
+                }
+                return try build_package_c(manifest, release, entries, io)
+            }
             let m: ?checked::Module = attempt.module
             if m == null {
                 return print_refusal("executable needs `fn main`", input, io)
             }
-            return try build_image(command, m, dir, stem, out, release, started, io)
+            if chosen.banner != null {
+                stderr::print(chosen.banner, io)
+            }
+            return try build_image(command, m, chosen.dir, chosen.name, out, release, started, io)
         }
     }
 }
 
-// Don't publish a partial checked module. Admit only declarations the cold
-// image can publish and imports for which it can supply code.
+// Restrict declarations whose checked image needs more than ordinary bodies
+// and concrete layouts. The planner refuses missing installed bodies.
 fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     for unit in units {
         for imp in unit.file.imports {
-            if !tests || !admitted_test_import(imp.path) {
+            if imp.path == "std" {
+                continue
+            }
+            let admitted: bool
+            if tests {
+                admitted = admitted_test_import(imp.path)
+            } else {
+                admitted = imp.path.starts_with("std::")
+            }
+            if !admitted {
                 return checker::CheckGap.of(unit.src, imp.start, "executable import `${imp.path}`")
             }
-        }
-        if !tests && unit.src.name.ends_with(".test.kova") {
-            return checker::CheckGap.of(unit.src, 0, "executable with a companion test file")
         }
         for decl in unit.file.decls {
             match decl {
@@ -177,7 +183,7 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
                         )
                     }
                     for p in f.params {
-                        if p.mode != null {
+                        if tests && p.mode != null {
                             return checker::CheckGap.of(
                                 unit.src,
                                 p.name.start,
@@ -187,9 +193,11 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
                     }
                 }
                 ast::Decl.Test => {
-                    let gap: ?checker::CheckGap = test_decl_gap(unit.src, decl.value, tests)
-                    if gap != null {
-                        return gap.clone()
+                    if tests {
+                        let gap: ?checker::CheckGap = test_decl_gap(unit.src, decl.value)
+                        if gap != null {
+                            return gap.clone()
+                        }
                     }
                 }
                 _ => return checker::CheckGap.of(unit.src, 0, "executable non-function declaration")
