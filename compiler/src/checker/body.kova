@@ -150,6 +150,10 @@ struct LocalDecl {
     unreached: bool = false,
     reads: u32 = 0,
     writes: u32 = 0,
+    /// A `let` declared without a value, and the block that declares it.
+    once_scope: ?u32 = null,
+    once_failed: bool = false,
+    once_read: ?usize = null,
     declared: ?LocalSpan = null,
     /// Written Go's way, `x := v`: the offset of the `:=`.
     short: ?u32 = null,
@@ -1727,9 +1731,12 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Local => {
             let l: ast::Local = stmt.value
             let value: ?ast::ExprRef = l.value
-            if value == null || l.pull {
-                w.refused = "a local without a value or a pulled local"
+            if l.pull {
+                w.refused = "a pulled local"
                 return BodyError.OutsideSlice
+            }
+            if value == null {
+                return try w->declare_once(mut out, source, input, scope, l, mut diagnostics)
             }
             let init: ast::Expr = arena.expr(value.strip_parens(arena))
             match init.kind {
@@ -1981,6 +1988,10 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             let local: LocalDecl = w.decls[found]
+            if through != null && local.once_scope != null {
+                w.refused = "a write through a `let` declared without a value"
+                return BodyError.OutsideSlice
+            }
             if local.writable_chunk(input.types) {
                 w.refused = "assigning a whole chunk instead of changing its items"
                 return BodyError.OutsideSlice
@@ -1998,7 +2009,12 @@ fn (w: mut BodyWorkspace)->statement(
                     return BodyError.OutsideSlice
                 }
                 hint = try w->compound_hint(arena, input, op, local.type, a.value)
-            } else if op != null && op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap {
+            } else if (
+                local.once_scope == null
+                && op != null
+                && op != ast::BinOp.AddWrap
+                && op != ast::BinOp.SubWrap
+            ) {
                 w.refused = "a compound assignment other than `+%=` and `-%=`"
                 return BodyError.OutsideSlice
             } else if local.type == checked::ERR {
@@ -2846,6 +2862,20 @@ fn (w: mut BodyWorkspace)->resume(
                 try w->assign_counter(mut out, source, arena, input, a, l, v, mut diagnostics)
                 return
             }
+            if l.once_scope != null {
+                return try w->finish_once_store(
+                    mut out,
+                    source,
+                    arena,
+                    base,
+                    input,
+                    a,
+                    l,
+                    task,
+                    v,
+                    mut diagnostics,
+                )
+            }
             if !l.mutable {
                 let t: String = try scalar_type_name(l.type)
                 diagnostics->add(
@@ -3077,7 +3107,7 @@ fn (w: mut BodyWorkspace)->finish(
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
         Completion.Arm => {
-            w.moves->arm_end()
+            w.moves->arm_end(Unset{ kind: UnsetKind.Block, at: scope.block.start, .. })
             var state: IfState = w->pop_if(base)
             let local: ?u32 = guarded_c_local(out, input.types, scope.resume.cond)
             if local != null {
@@ -3108,7 +3138,7 @@ fn (w: mut BodyWorkspace)->finish(
             }
         }
         Completion.Else => {
-            w.moves->arm_end()
+            w.moves->arm_end(Unset{ kind: UnsetKind.Block, at: scope.block.start, .. })
             var state: IfState = w->pop_if(base)
             state->arm_ended(scope)
             w->end_if(mut out, base, state, done)
@@ -3155,7 +3185,13 @@ fn (w: mut BodyWorkspace)->end_if(
         blocks->push(no)
     }
     w.arms->cut(usize(state.base))
-    w.moves->branch_end(no != null, NonNull{ at: state.at, kind: NonNullKind.IfExit })
+    let fails: ?Unset
+    if no == null {
+        fails = Unset{ kind: UnsetKind.NoElse, at: state.at, multiple: state.next > 1, .. }
+    } else {
+        fails = null
+    }
+    w.moves->branch_end(fails, NonNull{ at: state.at, kind: NonNullKind.IfExit })
     let row = checked::Stmt.If{ conds: out->add_items(conds), blocks: out->add_blocks(blocks) }
     var parent: ScopeState = w->pop_scope(base)
     w.pending->push(row)
@@ -3549,6 +3585,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
         if l.name == null {
             continue
         }
+        l.never_assigned(source, mut diagnostics)
         let name: String = local_name(source, l)
         if l.param != null && name == "_" {
             continue

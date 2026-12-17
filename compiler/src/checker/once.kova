@@ -1,0 +1,279 @@
+//! Typed `let`s with no initializer. The declaration stays immutable;
+//! its flow records whether each path has reached its first assignment.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum UnsetKind implements std::Equality {
+    Declared,
+    Block,
+    Arm,
+    NoElse,
+}
+
+/// The first path that reaches here without giving the binding a value.
+struct Unset {
+    kind: UnsetKind,
+    at: u32,
+    end: u32 = 0,
+    multiple: bool = false,
+}
+
+fn (u: Unset).same_site(other: Unset) bool {
+    return u.kind == other.kind && u.at == other.at
+}
+
+fn (w: mut BodyWorkspace)->declare_once(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    scope: ScopeState,
+    l: ast::Local,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let written: ?ast::Name = l.type_name
+    if written == null || l.mutable || l.place != null {
+        w.refused = "a declaration without a value other than a typed `let`"
+        return BodyError.OutsideSlice
+    }
+    let ty: ?checked::Type = checked::Type.from_name(written.text(source))
+    if ty == null || !scalar(ty) {
+        w.refused = "a `let` without a value of a type other than an integer or `bool`"
+        return BodyError.OutsideSlice
+    }
+    let i: usize = w.decls.len()
+    try w->declare(mut out, source, input, l.name, ty, false, null, mut diagnostics)
+    let local: checked::LocalId = w.decls[i].local
+    var row: checked::Local = (
+        out.local_run(checked::Run<checked::Local>{ start: local.index, count: 1 })[0]
+    )
+    row.once = true
+    out->set_local(local, row)
+    w.decls[i].once_scope = scope.block.start
+    w.decls[i].declared = LocalSpan{
+        start: l.start,
+        end: written.start + u32(written.text(source).len()),
+    }
+    w.moves->declared(w.decls.len())
+    w.moves.flows[i].unset = Unset{ kind: UnsetKind.Declared, at: l.name.start, .. }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.pending->push(checked::Stmt.Local{ local: local.index - w.locals_base, value: null })
+}
+
+fn (w: mut BodyWorkspace)->once_read(
+    source: diag::Source,
+    i: usize,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if w.moves.dead || w.decls[i].once_failed {
+        return
+    }
+    let unset: ?Unset = w.moves.flows[i].unset
+    if unset != null {
+        w->report_unset(source, i, at, unset, mut diagnostics)
+    }
+}
+
+fn (w: mut BodyWorkspace)->report_unset(
+    source: diag::Source,
+    i: usize,
+    at: u32,
+    why: Unset,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let l: LocalDecl = w.decls[i]
+    let x: String = local_name(source, l)
+    let line: u32 = source.line_col(why.at).line
+    let message: String
+    let fix: String
+    match why.kind {
+        UnsetKind.Declared => {
+            let name: String = typed(x, l.type, number_name(l.type))
+            message = "`${x}` has no value here: it is declared on line ${line} without one, and nothing assigns it before this line"
+            fix = "assign it on each path before this line, as in `${x} = …` in each block of an `if` or each arm of a `match`; or give it its value where it is declared: `let ${name} = …`"
+            w.decls[i].once_read = diagnostics.items.len()
+        }
+        UnsetKind.Block => {
+            message = "`${x}` has no value here: the block on line ${line} doesn't assign it"
+            fix = "assign it in that block too, as in `${x} = …`, or end that block with `return` or another statement that leaves"
+        }
+        UnsetKind.Arm => {
+            let pattern: String = source.text[usize(why.at)..<usize(why.end)]
+            message = "`${x}` has no value here: the arm `${pattern}` on line ${line} doesn't assign it"
+            fix = "assign it in the `${pattern} =>` arm too, as `${x} = …`; or end that arm with `return` or another statement that leaves"
+        }
+        UnsetKind.NoElse => {
+            let fails: String
+            if why.multiple {
+                fails = "every condition fails"
+            } else {
+                fails = "its condition fails"
+            }
+            message = "`${x}` has no value here: the `if` on line ${line} has no `else`, so it is not assigned where ${fails}"
+            fix = "add an `else` to that `if` that assigns it, as in `${x} = …`, or that leaves"
+        }
+    }
+    w.decls[i].once_failed = true
+    diagnostics->add(source, at, "unassigned", own message, own fix)
+}
+
+/// Assignment counts are final only when the body ends. Keep the error at
+/// its first read; just shorten the advice if no assignment exists at all.
+fn (l: LocalDecl).never_assigned(source: diag::Source, diagnostics: mut diag::DiagnosticList) {
+    let at: ?usize = l.once_read
+    if at != null && l.writes == 0 {
+        let x: String = local_name(source, l)
+        let name: String = typed(x, l.type, number_name(l.type))
+        diagnostics.items[at].message = "`${x}` has no value here: it is declared on line ${l.line} without one, and nothing assigns it"
+        diagnostics.items[at].fix = "give it its value where it is declared: `let ${name} = …`"
+    }
+}
+
+/// Check the store after evaluating its RHS. A first assignment can fail
+/// even on a path with no value yet, and does not turn the binding into a `var`.
+fn (w: mut BodyWorkspace)->assign_once(
+    source: diag::Source,
+    arena: ast::Arena,
+    a: PendingAssign,
+    scope: u32,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    let i: usize = usize(a.decl)
+    let l: LocalDecl = w.decls[i]
+    let op: ?ast::BinOp = a.op
+    if w.moves.dead || l.once_failed {
+        return op == null
+    }
+    let flow: Flow = w.moves.flows[i]
+    let unset: ?Unset = flow.unset
+    if op != null && unset != null {
+        w->report_unset(source, i, a.target, unset, mut diagnostics)
+        return false
+    }
+    let x: String = local_name(source, l)
+    let ty: String = number_name(l.type)
+    let name: String = typed(x, l.type, ty)
+    let as_var: String = "declare it with `var` and a starting value: `var ${name} = …`"
+    let loop: ?LoopRows
+    if w.moves.loops.len() == 0 {
+        loop = null
+    } else {
+        loop = w.moves.loops.top()
+    }
+    let set: ?u32 = flow.first_set
+    if op != null && set != null {
+        let symbol: String = op.symbol()
+        let rhs: String = source_of(source, arena, a.value)
+        let y: String = typed("y", l.type, ty)
+        diagnostics->add(
+            source,
+            a.at,
+            "assigned-twice",
+            "`${x}` is a `let`, so `${symbol}=` can't change the value it is assigned on line ${source.line_col(set).line}",
+            "work the new value out into another `let`, as in `let ${y} = ${x} ${symbol} ${rhs}`; or, if it must change, ${as_var}",
+        )
+    } else if loop != null && a.decl < loop.n {
+        diagnostics->add(
+            source,
+            a.target,
+            "assigned-in-loop",
+            "`${x}` is declared on line ${l.line}, outside the loop on line ${source.line_col(loop.at).line}, so the loop's next pass would assign it again",
+            "declare it inside the loop, before the branch that assigns it: `let ${x}: ${ty}`; or, if it must change from pass to pass, ${as_var}",
+        )
+    } else if set != null {
+        let line: u32 = source.line_col(set).line
+        let state: String
+        if unset == null {
+            state = "it already has its value here: it is assigned on line ${line}"
+        } else {
+            state = "it may already have its value here: it is assigned on line ${line}, on a path that reaches this line"
+        }
+        diagnostics->add(
+            source,
+            a.target,
+            "assigned-twice",
+            "`${x}` is a `let`, assigned once, and ${state}",
+            "remove one of the assignments; or, if it must change, ${as_var}",
+        )
+    } else if unset != null && unset.kind == UnsetKind.Declared && l.once_scope == scope {
+        diagnostics->add(
+            source,
+            a.target,
+            "assigned-at-declaration",
+            "`${x}` is assigned in the block that declares it, with no `if` or `match` between, so its value doesn't depend on a branch",
+            "give it this value where it is declared, on line ${l.line}, and remove this line: `let ${name} = ${source_of(source, arena, a.value)}`",
+        )
+    } else {
+        w.moves.flows[i].unset = null
+        w.moves.flows[i].first_set = a.target
+        return true
+    }
+    w.decls[i].once_failed = true
+    return false
+}
+
+/// Finish a deferred store without the replacement and view invalidation of
+/// an ordinary assignment. It initializes the binding's own scalar storage.
+fn (w: mut BodyWorkspace)->finish_once_store(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    a: PendingAssign,
+    l: LocalDecl,
+    task: ?TaskLine,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    if task != null {
+        w.refused = "a task result assigned to a `let` declared without a value"
+        return BodyError.OutsideSlice
+    }
+    let actual: checked::Type = out.expr(v).type
+    // A value that does not fit the destination is not a take, even if
+    // `own` was written. The store reports the type mismatch if reached.
+    if a.op == null && actual == l.type {
+        let named: ?diag::Spelling = l.name
+        if named == null {
+            panic("an unnamed assignment")
+        }
+        let taken: Taken = a.taken(arena, named)
+        try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+    }
+    if a.op != null && w.moves.dead && !l.once_failed {
+        w.refused = "an unreachable compound write to a deferred binding"
+        return BodyError.OutsideSlice
+    }
+    let scope: u32 = w.block_start()
+    if !w->assign_once(source, arena, a, scope, mut diagnostics) {
+        return
+    }
+    if actual == checked::ERR {
+        return
+    }
+    if actual != l.type {
+        if !scalar(actual) {
+            w.refused = "a non-scalar assignment to a `let` declared without a value"
+            return BodyError.OutsideSlice
+        }
+        scalar_store_mismatch(source, arena, input, a, l.type, actual, mut diagnostics)
+        return
+    }
+    w->append(
+        base,
+        checked::Stmt.Assign{
+            assign: checked::Assign{
+                local: l.local.index - w.locals_base,
+                type: l.type,
+                op: null,
+                value: v,
+                loc: w.loc(source, a.at),
+                ..
+            },
+        },
+    )
+}

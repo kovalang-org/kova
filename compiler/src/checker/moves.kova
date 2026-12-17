@@ -35,8 +35,8 @@
 //! `own` (whose fix makes the `let` a view where no later statement breaks
 //! one), a move of a parameter of a function declared on a value, exported,
 //! an iterator or an operator, `own` where nothing is taken (each such `own`
-//! leaves the slice), a `let` declared without a value, general narrowing,
-//! the guard a `bool` local's test gives a move, and the move
+//! leaves the slice), non-scalar `let`s declared without a value, general
+//! narrowing, the guard a `bool` local's test gives a move, and the move
 //! a diagnostic names as its cause on all diagnostic paths. A `let`
 //! given a place names it instead, and a view never moves (`views.kova`).
 
@@ -108,6 +108,9 @@ struct Flow {
     /// Set when the value is moved on some path: the first move on the first
     /// path that moved it.
     moved: ?Move = null,
+    /// A deferred `let` may be unset on one path and already set on another.
+    unset: ?Unset = null,
+    first_set: ?u32 = null,
     fields: checked::Run<FieldMove> = checked::Run<FieldMove>{ .. },
     fresh: checked::Run<FreshPart> = checked::Run<FreshPart>{ .. },
     /// An immutable channel pair's sender was consumed on every path here.
@@ -166,7 +169,7 @@ struct Branch {
 }
 
 /// Approximate stride of a saved flow.
-const FLOW_BYTES: usize = 72
+const FLOW_BYTES: usize = 96
 
 const BRANCH_BYTES: usize = 16
 
@@ -256,6 +259,12 @@ fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
     if a.moved != null {
         out.moved = a.moved
     }
+    if a.unset != null {
+        out.unset = a.unset
+    }
+    if a.first_set != null {
+        out.first_set = a.first_set
+    }
     out.changed = changes->join(a.changed, b.changed)
     out.sender_closed = a.sender_closed && b.sender_closed
     if a.non_null == null {
@@ -304,14 +313,15 @@ fn (m: mut MoveState)->arm_start() {
 
 /// Join `flows` and `dead`, the state at the end of a path out of the
 /// innermost `if`, into its paths so far.
-fn (m: mut MoveState)->arrive() {
+fn (m: mut MoveState)->arrive(why: Unset) {
     let b: Branch = m.branches.top()
     let after: ?bool = b.after
     let ends: usize = usize(b.base + b.n)
     if after == null || after {
         // The first path, or every path so far is dead: this one stands.
         for i in 0..<usize(b.n) {
-            m.saved->at(ends + i).* = m.flows[i]
+            let incoming: Flow = m.arriving(b, i, why)
+            m.saved->at(ends + i).* = incoming
         }
         m.branches->top().after = m.dead
         return
@@ -320,15 +330,27 @@ fn (m: mut MoveState)->arrive() {
         return
     }
     for i in 0..<usize(b.n) {
-        let flow: Flow = m.flows[i]
+        let flow: Flow = m.arriving(b, i, why)
         m->join_saved(ends + i, flow)
     }
 }
 
+/// Keep a nested branch's more specific reason. Otherwise this path's
+/// edge explains why the binding may still be unset at the join.
+fn (m: MoveState).arriving(b: Branch, i: usize, why: Unset) Flow {
+    var flow: Flow = m.flows[i]
+    let prior: ?Unset = m.saved.at(usize(b.base) + i).unset
+    let unset: ?Unset = flow.unset
+    if !m.dead && prior != null && unset != null && unset.same_site(prior) {
+        flow.unset = why
+    }
+    return flow
+}
+
 /// A block of the innermost `if` ended: its end is a path to the code after
 /// the `if`, and the next block starts from where this one did.
-fn (m: mut MoveState)->arm_end() {
-    m->arrive()
+fn (m: mut MoveState)->arm_end(why: Unset) {
+    m->arrive(why)
     let b: Branch = m.branches.top()
     for i in 0..<usize(b.n) {
         m.flows[i] = m.saved.at(usize(b.base) + i)
@@ -338,9 +360,9 @@ fn (m: mut MoveState)->arm_end() {
 
 /// The innermost `if` ended. Without an `else`, the path where every
 /// condition fails reaches the code after it too.
-fn (m: mut MoveState)->branch_end(has_else: bool, exit: ?NonNull) {
-    if !has_else {
-        m->arrive()
+fn (m: mut MoveState)->branch_end(no_else: ?Unset, exit: ?NonNull) {
+    if no_else != null {
+        m->arrive(no_else)
     }
     let b: Branch = m.branches->pop(0)
     let after: ?bool = b.after
@@ -352,6 +374,11 @@ fn (m: mut MoveState)->branch_end(has_else: bool, exit: ?NonNull) {
         let prior: Flow = m.saved.at(usize(b.base) + i)
         let before: ?NonNull = prior.non_null
         m.flows[i] = m.saved.at(ends + i)
+        // A branch that gave the binding no value on any new path is not
+        // the reason it has none. Preserve the evidence it started with.
+        if prior.unset != null && m.flows[i].first_set == prior.first_set {
+            m.flows[i].unset = prior.unset
+        }
         if before != null || after {
             m.flows[i].non_null = before
         } else if m.flows[i].non_null != null {
@@ -1212,7 +1239,11 @@ fn (w: mut BodyWorkspace)->use_local(
     at: u32,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    w->use_part(source, input, decl, [], at, false, mut diagnostics)
+    if w.decls[decl].once_scope != null {
+        w->once_read(source, decl, at, mut diagnostics)
+    } else {
+        w->use_part(source, input, decl, [], at, false, mut diagnostics)
+    }
 }
 
 /// Report a use, at `at`, of local `decl`, which move `m` left with no
