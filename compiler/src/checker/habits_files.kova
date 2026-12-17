@@ -538,3 +538,117 @@ fn (w: mut BodyWorkspace)->limit_reader_habit(
         mut diags,
     )
 }
+
+/// The print rows whose repair needs no signature change: a plain call
+/// with no text or one quoted string, in a function that can already pass
+/// `io` and propagate the stream's error.
+fn (w: mut BodyWorkspace)->print_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let cap_local: ?usize = w.find_local(src, "io")
+    let to_stderr: bool = s.name.starts_with("e") || s.name.starts_with("E")
+    if (
+        !line
+        || cap_local == null
+        || input.types.capability(w.decls[cap_local].type) != "std::Io"
+        || (!to_stderr && !input.print_passes_io(input.result))
+    ) {
+        w.refused = "another language's `${s.what()}`, which the habit `io.print_call` reads"
+        return BodyError.OutsideSlice
+    }
+    let text: String
+    let newline: bool = s.name.contains("ln") || parser::is_one_of(s.name, ["puts", "log", "error"])
+    let ending: String
+    if newline {
+        ending = "\\n"
+    } else {
+        ending = ""
+    }
+    if args.len() == 0 && newline {
+        text = "\"${ending}\""
+    } else if args.len() == 1 && !s.name.ends_with("!") && !s.name.ends_with("f") {
+        let literal: ast::ExprRef = args[0].strip_parens(arena)
+        match arena.expr(literal).kind {
+            ast::ExprKind.String => {}
+            _ => {
+                w.refused = "a print habit that builds text from checked arguments"
+                return BodyError.OutsideSlice
+            }
+        }
+        let written: String = source_of(src, arena, literal)
+        if (
+            written.len() < 2
+            || !written.starts_with("\"")
+            || !written.ends_with("\"")
+            || written.starts_with("\"\"\"")
+        ) {
+            w.refused = "a print habit that builds text from checked arguments"
+            return BodyError.OutsideSlice
+        }
+        text = "${written[..<(written.len() - 1)]}${ending}\""
+    } else {
+        w.refused = "a print habit with a format string or multiple arguments"
+        return BodyError.OutsideSlice
+    }
+    let stream: String
+    let lead: String
+    if to_stderr {
+        stream = "stderr"
+        lead = ""
+    } else {
+        stream = "stdout"
+        lead = "try "
+    }
+    let path: String = "std::${stream}"
+    let m: ?u32 = input.modules.find(path)
+    let existing: ?String = input.scope.binding(m)
+    let bind: String
+    if existing != null {
+        bind = existing
+    } else {
+        for name in input.scope.binds {
+            if name == stream {
+                w.refused = "a print habit whose fix needs a fresh module alias"
+                return BodyError.OutsideSlice
+            }
+        }
+        bind = stream
+    }
+    try w->habit_edit_here(arena, s.node)
+    var fix: HabitFix = HabitFix.whole(src, arena, s.node, "${lead}${bind}::print(${text}, io)")
+    if existing == null {
+        let addition: String = "import ${path}"
+        if fix.edit.len() > 0 {
+            fix.edit->push(src.import_piece(input.scope.last_import, addition))
+        }
+        fix.words->append(", with `${addition}` at the top of the file")
+    }
+    // There is no other argument to check once the parser has supplied the literal.
+    diags->add_edit(
+        src,
+        s.at,
+        "print",
+        "there is no `${s.what()}`: the standard streams are written with `stdout::print(text, io)` and `stderr::print(text, io)`, which take the program's `io`, and a newline is `\\n` in the text",
+        own fix.words,
+        own fix.edit,
+    )
+    return CallStart.Failed
+}
+
+fn (input: BodyInput).print_passes_io(result: ?checked::Type) bool {
+    if result == null || !result.is_union() {
+        return false
+    }
+    let error: ?u32 = result.union_error().named_index()
+    if error == null {
+        return false
+    }
+    let row: TypeRow = input.types.row(error)
+    return row.src.in_std() && row.name == "std::IoError"
+}

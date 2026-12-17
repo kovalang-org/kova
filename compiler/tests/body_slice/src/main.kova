@@ -391,6 +391,29 @@ fn body_source(units: []seam::UnitRow, accepted: bool, io: std::Io) u32!std::IoE
     return root
 }
 
+fn module_unit(src: diag::Source, erred: []ast::Name) checker::Unit {
+    var site = diag::Source.empty()
+    site.module = src.module.clone()
+    site.root = src.root
+    site.in_std = src.in_std
+    site.package = src.package
+    var lost = List<ast::Name>.new()
+    for name in erred {
+        let spelling: diag::Spelling = site->synthesize_spelling(name.text(src))
+        lost->push(ast::Name{ start: name.start, spelling: spelling })
+    }
+    return checker::Unit{
+        src: own site,
+        file: ast::File{
+            imports: List<ast::Import>.new(),
+            decls: List<ast::Decl>.new(),
+            erred: own lost,
+            ..
+        },
+        ..
+    }
+}
+
 /// Run check `check` recorded in `dir` over every function of its file, and
 /// return how many of its comparisons differ or are unmatched. Only the
 /// `last` check of an accepted build has a checked image and graphs.
@@ -478,10 +501,12 @@ fn one(
     // its `std::ptr` calls use.
     var ptr_bound: ?String = null
     var file_bindings = List<String>.new()
+    var file_scope = checker::FileScope{ is_test_file: false, .. }
     for row in decls.scopes {
         if row.name != src.name {
             continue
         }
+        file_scope = row.scope.clone()
         for at, bind in row.scope.binds {
             if bind != null {
                 file_bindings->push(bind.clone())
@@ -603,6 +628,47 @@ fn one(
         "${dir} check ${check}: conformance checked, ${conformed.left_out.len()} records outside the slice [${join(conformed.left_out)}], ${diagnostics.items.len()} diagnostics\n",
         io,
     )
+    // The module index comes from the check's ordered sources, not from the
+    // functions that happened to reach it.
+    var units = List<checker::Unit>.new()
+    for k, u in front.units {
+        if k == usize(file_index) {
+            units->push(module_unit(src, file.erred))
+        } else {
+            units->push(module_unit(u.src, []))
+        }
+    }
+    let modules: checker::Modules = checker::Modules.of(front.request.std_modules, units)
+    for imp in file.imports {
+        file_scope.last_import = imp.start
+    }
+    let prefix: ?checker::Prefix = table.installed()
+    var function_names = checker::Names.over(std_assets::PrefixSection.ByName)
+    for i, sig in decls.signatures {
+        if (
+            sig.owner != null
+            || checker::SignatureKind.of_tag(sig.kind) != checker::SignatureKind.Declared
+            || sig.operator != null
+            || !sig.in_file
+        ) {
+            continue
+        }
+        let key: String
+        if sig.file == file_index {
+            key = checker::key_of(src.prefix(), sig.short)
+        } else {
+            key = checker::key_of(front.units[usize(sig.file)].src.prefix(), sig.short)
+        }
+        if function_names->claim(prefix, key, prefix_functions + u32(i)).error != null {
+            panic("invalid prefix function name table")
+        }
+    }
+    var type_names = checker::Names.over(std_assets::PrefixSection.TypeByName)
+    for i, name in decls.types {
+        if type_names->claim(prefix, name, table.frozen_len() + u32(i)).error != null {
+            panic("invalid prefix type name table")
+        }
+    }
     // What every body of the file reads; each function's own inputs are set
     // before its check.
     var source_modules = List<String>.new()
@@ -621,6 +687,11 @@ fn one(
         callees: own callees,
         attached: own attached,
         source_modules: own source_modules,
+        modules: own modules,
+        packages: front.request.packages.clone(),
+        scope: own file_scope,
+        function_names: own function_names,
+        type_names: own type_names,
         ptr_bound: own ptr_bound,
         operators: own operators,
         import_paths: own import_paths,
@@ -873,6 +944,13 @@ fn one(
         }
         let tsv: String = try load("${dir}/front-${check}.tsv", io)
         let kept: Kept = kept_rows(tsv, src, checked_fns, exclusions)
+        if fixture == "habits-scope-reject" && (diagnostics.items.len() == 0 || kept.skipped != 0) {
+            failures += 1
+            try stdout::print(
+                "${dir} check ${check}: scoped habits require diagnostics with no skips\n",
+                io,
+            )
+        }
         if kept.format > 0 {
             try stdout::print(
                 "${dir} check ${check}: format diagnostics: ${kept.format} (command, not checker)\n",

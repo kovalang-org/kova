@@ -75,6 +75,251 @@ fn HabitShape.bare(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) Hab
     }
 }
 
+/// A written path call, before deciding whether the path names a module.
+fn HabitShape.path(src: diag::Source, kind: ast::ExprKind, node: ast::ExprRef) HabitShape {
+    match kind {
+        ast::ExprKind.PathCall => {
+            return HabitShape{
+                form: HabitForm.Path,
+                qualifier: kind.module.text(src).clone(),
+                name: kind.name.text(src).clone(),
+                node: node,
+                at: kind.module.start,
+                name_at: kind.name.start,
+                ..
+            }
+        }
+        _ => panic("a qualified habit on something not a path call")
+    }
+}
+
+/// An unresolved call written with `.` or `::`. A dotted chain must start
+/// at a name, not a value. Locals, constants and functions keep their usual
+/// meaning as receivers, even when they spell a foreign module's name.
+fn (w: mut BodyWorkspace)->qualified_shape(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+) ?HabitShape!BodyError {
+    let expr: ast::Expr = arena.expr(node)
+    let kind: ast::ExprKind = expr.kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            if kind.value || kind.type_args != null || kind.module.text(src) == input.ptr_bound {
+                return null
+            }
+            return HabitShape.path(src, kind, node)
+        }
+        ast::ExprKind.MethodCall => {
+            if kind.type_args != null {
+                return null
+            }
+            let object: ast::ExprRef = kind.object.strip_parens(arena)
+            var root: ast::ExprRef = object
+            for {
+                let inner: ast::ExprKind = arena.expr(root).kind
+                match inner {
+                    ast::ExprKind.Field => root = inner.object.strip_parens(arena)
+                    ast::ExprKind.Name => {
+                        let name: String = src.spelling(inner.text)
+                        if (
+                            w.find_local(src, name) != null
+                            || w.constants.find(name) != null
+                            || input.functions.get(name) != null
+                        ) {
+                            return null
+                        }
+                        let names_type: bool = try input.habit_type(src, name)
+                        if names_type && root.index != object.index {
+                            w.refused = "a call through a member of a type"
+                            return BodyError.OutsideSlice
+                        }
+                        let q: String
+                        if root.index == object.index {
+                            q = name.clone()
+                        } else {
+                            q = source_of(src, arena, object).clone()
+                        }
+                        let qualifier_is_type: bool = (
+                            names_type
+                            || (root.index != object.index && try input.habit_type(src, q))
+                        )
+                        return HabitShape{
+                            form: HabitForm.Dot,
+                            qualifier: own q,
+                            name: kind.name.text(src).clone(),
+                            node: node,
+                            at: expr.start,
+                            name_at: kind.name.start,
+                            typed: qualifier_is_type,
+                            ..
+                        }
+                    }
+                    _ => return null
+                }
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (input: BodyInput).habit_type_row(src: diag::Source, name: String) ?u32!BodyError {
+    let found: ?u32!RowError = input.type_names.type_index(
+        input.types.installed(),
+        input.modules,
+        src,
+        input.scope,
+        name,
+    )
+    if found.error != null {
+        return BodyError.PrefixDamage
+    }
+    return found
+}
+
+fn (input: BodyInput).habit_type(src: diag::Source, name: String) bool!BodyError {
+    return (
+        checked::Type.from_name(name) != null
+        || name == "String"
+        || name == "std::String"
+        || input.type_parameter(name) != null
+        || try input.habit_type_row(src, name) != null
+    )
+}
+
+/// A direct type declaration, not a parameter or alias, may name an attached function.
+fn (input: BodyInput).habit_type_has_function(
+    src: diag::Source,
+    type_name: String,
+    name: String,
+) bool!BodyError {
+    if input.type_parameter(type_name) != null {
+        return false
+    }
+    let row: ?u32 = try input.habit_type_row(src, type_name)
+    if row == null || input.types.row(row).alias != null {
+        return false
+    }
+    let installed: ?MemberAccess = try input.installed_method(row, name)
+    if installed != null {
+        return input.reaches_member(src, installed)
+    }
+    let found: ?u32 = input.attached_on(row, name)
+    if found == null {
+        return false
+    }
+    let callee: Callee = input.attached[usize(found)]
+    return input.reaches_member(src, callee.access)
+}
+
+/// Try the call rows at the same lookup boundary as an ordinary callee.
+/// A dot can be the habit even where the module has the function; a path to
+/// an existing function goes straight to ordinary lookup.
+fn (w: mut BodyWorkspace)->qualified_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    var s: ?HabitShape = try w->qualified_shape(src, arena, input, node)
+    if s == null {
+        return null
+    }
+    if s.form == HabitForm.Dot {
+        if s.typed && try input.habit_type_has_function(src, s.qualifier, s.name) {
+            w.refused = "a call of a function attached to a type"
+            return BodyError.OutsideSlice
+        }
+    } else {
+        for bad in input.scope.bad_imports {
+            if bad.name == s.qualifier {
+                return null
+            }
+        }
+    }
+    let modules: Modules = input.modules
+    var m: ?u32 = input.scope.lookup(modules, s.qualifier)
+    if m != null && s.form == HabitForm.Dot && !src.in_std && modules.std_only(m) {
+        // `os.Setenv` is another language's call, not a call of private std.
+        m = null
+    }
+    if m == null {
+        if s.form == HabitForm.Path {
+            s.typed = try input.habit_type(src, s.qualifier)
+        }
+        let turn: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
+        if turn == null && s.form == HabitForm.Dot && s.typed {
+            w.refused = "a call with a type as its receiver"
+            return BodyError.OutsideSlice
+        }
+        return turn
+    }
+    s.typed = false
+    s.module = modules.path(m).clone()
+    s.own_module = m >= modules.user
+    let fn_row: ?u32!RowError = input.function_names.in_module(
+        input.types.installed(),
+        modules,
+        m,
+        s.name,
+    )
+    if fn_row.error != null {
+        return BodyError.PrefixDamage
+    }
+    s.has = fn_row != null
+    if s.form == HabitForm.Dot {
+        return try w->habit_call(src, arena, input, s, line, mut diags)
+    }
+    if s.has {
+        return null
+    }
+    let imported: bool = input.scope.imported(m)
+    let pre_import: bool = (
+        !src.in_std
+        && (
+            modules.std_only(m)
+            || (s.module == "std::random" && s.name == "entropy")
+            || (
+                !imported
+                && (
+                    s.module == "std::checksum"
+                    || s.module == "std::utf8"
+                    || (s.module == "std::ascii" && s.name == "valid")
+                )
+            )
+        )
+    )
+    if pre_import {
+        let early: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
+        // Declining the early turn cannot make the same shape match later.
+        return early
+    }
+    if modules.erred_in(m, s.name) {
+        return null
+    }
+    let mark: usize = diags.items.len()
+    if m != ROOT_MODULE && !imported && !s.qualifier.contains("::") {
+        input.scope.habit_missing_import(
+            modules,
+            input.packages,
+            src,
+            s.at,
+            s.qualifier,
+            m,
+            mut diags,
+        )
+    }
+    let turn: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
+    if turn == null {
+        // The ordinary path owns the import diagnostic if no habit handled it.
+        diags.items->keep_first(mark)
+    }
+    return turn
+}
+
 /// The call as written, for a message: `exit`, `os.Exit`, `std::process::exit`.
 fn (s: HabitShape).what() String {
     match s.form {
@@ -808,11 +1053,31 @@ fn (w: mut BodyWorkspace)->habit_turn(
             return null
         }
         "concurrency.wait_all" => {
-            // Its first test: only `x.wait_all()` on a name that is no
-            // module reads as Go's `wg.Wait()`.
             if s.form != HabitForm.Dot || s.module != null {
                 return null
             }
+            if s.name == "wait_all" {
+                w.refused = "another language's `wait_all`, whose fix names the taskgroup"
+                return BodyError.OutsideSlice
+            }
+            if w.inner_group() != null {
+                for cancel in [
+                    "cancel",
+                    "cancelall",
+                    "stop",
+                    "stopall",
+                    "abort",
+                    "shutdown",
+                    "kill",
+                    "terminate",
+                ] {
+                    if parser::eql_loose(s.name, cancel) {
+                        w.refused = "a taskgroup cancellation habit"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            }
+            return null
         }
         "pointers.address_of" => return try w->address_habit(src, arena, s, args, line, mut diags)
         "pointers.view" => return try w->view_habit(src, arena, s, args, line, mut diags)
@@ -828,6 +1093,7 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "paths.chdir_call" => return try w->chdir_habit(src, arena, s, args, line, mut diags)
         "paths.realpath_call" => return try w->realpath_habit(src, arena, s, args, line, mut diags)
         "locks.lock_call" => return try w->lock_habit(src, arena, input, s, args, line, mut diags)
+        "io.print_call" => return try w->print_habit(src, arena, input, s, args, line, mut diags)
         "io.exit_call" => return try w->exit_habit(src, arena, s, args, line, mut diags)
         "io.private_open_call" => return try w->private_open_habit(src, arena, s, args)
         "io.random_open_call" => return try w->random_open_habit(src, arena, s, args)
@@ -853,12 +1119,7 @@ fn (w: mut BodyWorkspace)->habit_turn(
         }
         "containers.copy_call" => return try w->copy_habit(src, arena, s, args, line, mut diags)
         "time.clock_read" => {
-            // Bare, only Python's `perf_counter()` reads a clock.
-            if (
-                s.form == HabitForm.Bare
-                && !parser::eql_loose(s.name, "perfcounter")
-                && !parser::eql_loose(s.name, "perfcounterns")
-            ) {
+            if !s.clock_read_spelling() {
                 return null
             }
         }
@@ -866,6 +1127,35 @@ fn (w: mut BodyWorkspace)->habit_turn(
     }
     w.refused = "another language's `${s.what()}`, which the habit `${handler}` reads"
     return BodyError.OutsideSlice
+}
+
+/// The clock row's broad qualifiers also spell unrelated calls in other
+/// languages, such as `System.exit`. Only hold the calls it would report.
+fn (s: HabitShape).clock_read_spelling() bool {
+    match last_name(s.qualifier) {
+        "" => {
+            return (
+                parser::eql_loose(s.name, "perfcounter")
+                || parser::eql_loose(s.name, "perfcounterns")
+            )
+        }
+        "datetime", "datetime.datetime" => {
+            for n in ["fromtimestamp", "utcfromtimestamp", "now", "utcnow", "today"] {
+                if parser::eql_loose(s.name, n) {
+                    return true
+                }
+            }
+            return false
+        }
+        "Stopwatch" => return true
+        "System" => {
+            return (
+                parser::eql_loose(s.name, "nanotime")
+                || parser::eql_loose(s.name, "currenttimemillis")
+            )
+        }
+        _ => return s.qualifier != "std::Instant" && parser::eql_loose(s.name, "now")
+    }
 }
 
 /// Python's and Go's `len(s)`, and C's `strlen(s)`: a length is a function
@@ -1083,23 +1373,8 @@ fn (w: mut BodyWorkspace)->pointer_habit(
     line: bool,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
-    let kind: ast::ExprKind = arena.expr(node).kind
-    let s: HabitShape
-    match kind {
-        ast::ExprKind.PathCall => {
-            s = HabitShape{
-                form: HabitForm.Path,
-                qualifier: kind.module.text(src).clone(),
-                name: kind.name.text(src).clone(),
-                node: node,
-                at: kind.module.start,
-                name_at: kind.name.start,
-                module: "std::ptr",
-                ..
-            }
-        }
-        _ => panic("a pointer call's turn on something not a call")
-    }
+    var s: HabitShape = HabitShape.path(src, arena.expr(node).kind, node)
+    s.module = "std::ptr"
     var turn: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
     if turn == null {
         let error: diag::Diagnostic = habit_error(
@@ -1118,6 +1393,17 @@ fn (w: mut BodyWorkspace)->pointer_habit(
             mut diags,
         )
     }
+    return w->habit_started(mut out, arena, turn, line)
+}
+
+/// Run the result of an unresolved call. Only a rejected head or a turn
+/// that checks the arguments independently can come from a habit row.
+fn (w: mut BodyWorkspace)->habit_started(
+    out: mut checked::Bodies,
+    arena: ast::Arena,
+    turn: CallStart,
+    line: bool,
+) ?checked::ExprId {
     match turn {
         CallStart.Failed => {}
         CallStart.Alone => {
@@ -1260,11 +1546,19 @@ fn (w: mut BodyWorkspace)->other_name_habit(
     s: HabitShape,
     args: []ast::ExprRef,
 ) ?CallStart!BodyError {
-    if s.form != HabitForm.Bare {
-        w.refused = "another language's `${s.what()}`, which the habit `math.other_name` reads"
+    let bare: bool = s.form == HabitForm.Bare
+    if (
+        !bare
+        && (
+            (args.len() <= 1 && parser::eql_loose(s.name, "inf"))
+            || (args.len() == 0 && parser::eql_loose(s.name, "nan"))
+            || (args.len() == 2 && parser::eql_loose(s.name, "isinf"))
+        )
+    ) {
+        w.refused = "a call naming or testing a floating-point constant"
         return BodyError.OutsideSlice
     }
-    if s.name == "float" && args.len() == 1 {
+    if bare && s.name == "float" && args.len() == 1 {
         match arena.expr(args[0]).kind {
             ast::ExprKind.String => {
                 w.refused = "Python's `float(\"…\")`"
@@ -1273,16 +1567,38 @@ fn (w: mut BodyWorkspace)->other_name_habit(
             _ => {}
         }
     }
-    if ast::is_type_shaped(s.name) || ast::is_constant_name(s.name) {
+    if bare && (ast::is_type_shaped(s.name) || ast::is_constant_name(s.name)) {
         return null
     }
-    if parser::math_name(s.name) != null {
+    let name: ?String = parser::math_name(s.name)
+    if name != null {
+        if s.form == HabitForm.Dot && s.module == "std::math" && name == s.name {
+            return null
+        }
         w.refused = "a call of a function of `std::math` by another name"
         return BodyError.OutsideSlice
     }
-    if (s.name == "fract" || s.name == "signum") && args.len() == 1 {
-        w.refused = "a call of `fract` or `signum`, which `std::math` writes with what is built"
-        return BodyError.OutsideSlice
+    if args.len() == 1 {
+        if bare && (s.name == "fract" || s.name == "signum") {
+            w.refused = "a call of `fract` or `signum`, which `std::math` writes with what is built"
+            return BodyError.OutsideSlice
+        }
+        if !bare {
+            for recipe in [
+                "fract",
+                "signum",
+                "sign",
+                "todegrees",
+                "degrees",
+                "toradians",
+                "radians",
+            ] {
+                if parser::eql_loose(s.name, recipe) {
+                    w.refused = "a call of a function of numbers written with a recipe instead"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
     }
     return null
 }
