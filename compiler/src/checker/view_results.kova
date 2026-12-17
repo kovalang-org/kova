@@ -304,7 +304,7 @@ fn (w: BodyWorkspace).view_result_bound(
 }
 
 // Record the argument the view of call `value` comes from, where a `let`
-// takes it or a `return` hands it back.
+// takes it, a `return` hands it back, or a call marked `in` reads it.
 fn (w: mut BodyWorkspace)->note_view_result(
     out: checked::Bodies,
     src: diag::Source,
@@ -315,7 +315,7 @@ fn (w: mut BodyWorkspace)->note_view_result(
     value: checked::ExprId,
 ) {
     let used: ViewUse = w.view_use(src, arena, input, node, callee, out.expr(value).type, false)
-    if callee != null && (used == ViewUse.Bound || used == ViewUse.Returned) {
+    if callee != null && used != ViewUse.Elsewhere {
         let k: ?u32 = callee.view
         if k != null {
             w.view_calls->put(value.index, k)
@@ -343,17 +343,23 @@ fn (w: mut BodyWorkspace)->returned_view_within(
         }
         _ => {}
     }
-    w.refused = "returning a view result whose `in` argument is a literal, a new value or a writable name"
+    w.refused = "returning a view result whose `in` argument is a new value"
     return BodyError.OutsideSlice
 }
 
-// The local the place `v` is rooted in, through fields and items.
-fn viewed_root(out: checked::Bodies, v: checked::ExprId) ?usize {
-    var at: checked::ExprId = v
+// What the view a call gives lies in: what its `in` argument `arg` lies
+// in, as Zig's `withinOf` reads it. The bytes of a literal or a constant
+// are in the program (`Within.Static`). A place of a view, a slice of one,
+// or a value a borrowed conversion makes of one, lies in that view's
+// backing. Through a writable name, it lies in the name's storage, which
+// a change through the name ends; a lock's data is the place its body
+// binds. Null for a value nothing names (see `temporary_argument`).
+fn (w: mut BodyWorkspace)->argument_within(out: checked::Bodies, arg: checked::ExprId) ?Lies {
+    var at: checked::ExprId = arg
     for {
         let kind: checked::ExprKind = out.expr(at).kind
         match kind {
-            checked::ExprKind.Local => return usize(kind.local)
+            checked::ExprKind.Local => break
             checked::ExprKind.Field => {
                 if kind.arm != null {
                     return null
@@ -361,30 +367,43 @@ fn viewed_root(out: checked::Bodies, v: checked::ExprId) ?usize {
                 at = kind.object
             }
             checked::ExprKind.ListIndex => at = kind.object
+            checked::ExprKind.StrSlice => at = kind.slice.object
+            checked::ExprKind.ListSlice => at = kind.slice.object
+            checked::ExprKind.AsSlice => at = kind.operand
+            checked::ExprKind.ArraySlice => at = kind.operand
+            checked::ExprKind.StrBytes => at = kind.operand
+            checked::ExprKind.BytesStr => at = kind.operand
+            checked::ExprKind.BorrowedSlice => at = kind.operand
+            checked::ExprKind.Payload => at = kind.operand
+            checked::ExprKind.Wrap => at = kind.operand
+            checked::ExprKind.Dyn => at = kind.operand
+            checked::ExprKind.Upcast => at = kind.operand
+            checked::ExprKind.Call => {
+                // A view a call gives, as `s.trim()` in `s.trim().trim()`.
+                let k: ?u32 = w.view_calls.get(at.index)
+                if k == null {
+                    return null
+                }
+                at = out.item_run(kind.call.args)[usize(k)]
+            }
+            checked::ExprKind.String, checked::ExprKind.Null => return w.views->add([Within.Static])
             _ => return null
         }
     }
-}
-
-// What the view a call gives lies in: what its `in` argument `arg` lies
-// in. A place of a view lies in that view's backing. Null where the
-// argument is no named place, or one named through a writable name or a
-// lock, whose holding this does not track.
-fn (w: mut BodyWorkspace)->argument_within(out: checked::Bodies, arg: checked::ExprId) ?Lies {
-    let lies: ?Lies = w.view_of(out, arg)
-    if lies != null {
-        return lies
-    }
-    let root: ?usize = viewed_root(out, arg)
+    let root: ?usize = w.read_of(out, at)
     if root == null {
         return null
     }
-    let l: LocalDecl = w.decls[root]
-    if l.writable_in != null || l.locked != null {
-        return null
+    if w.decls[root].lies.count != 0 {
+        return w.decls[root].lies
     }
-    if l.lies.count != 0 {
-        return l.lies
+    if w.decls[root].writable_in != null {
+        let storage: ReferencePlace = w.storage_place(out, u32(root), [])
+        let backing: LocalDecl = w.decls[usize(storage.local)]
+        if backing.lies.count != 0 {
+            return backing.lies
+        }
+        return w.views->add([Within.Place{ local: storage.local }])
     }
     return w.views->add([Within.Place{ local: u32(root) }])
 }
@@ -427,7 +446,7 @@ fn (w: mut BodyWorkspace)->bind_view_result(
         let within: ?Lies = w->argument_within(out, arg)
         if within == null {
             if !w.temporary_argument(out, arg) {
-                w.refused = "a view result whose `in` argument is a literal, a view or a writable name"
+                w.refused = "a view result whose `in` argument has an untracked origin"
                 return BodyError.OutsideSlice
             }
             if (
