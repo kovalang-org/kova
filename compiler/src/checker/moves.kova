@@ -76,6 +76,8 @@ enum Sink {
         variant: ?diag::Spelling,
         name: diag::Spelling,
     },
+    Array,
+    ListFrom,
     // Closing a channel end consumes it.
     ChannelClose,
     // The task keeps a value given with `own`.
@@ -962,6 +964,8 @@ fn into_text(source: diag::Source, input: BodyInput, into: Sink) String {
             return "into `${name}`"
         }
         Sink.Field => return field_sink_text(source, into.owner, into.variant, into.name)
+        Sink.Array => return "into the array"
+        Sink.ListFrom => return "into `List<T>.from`"
         Sink.ChannelClose => return "into `close`"
         Sink.Task => return "into the task"
         Sink.Returned => return "into the returned value"
@@ -1018,6 +1022,11 @@ fn (w: mut BodyWorkspace)->move_out(
     }
     let buffer_return: bool = t.to == To.Returned && w.returns_owned_buffer(input.types, value)
     let call_buffer: bool
+    let run_transfer: bool
+    match t.into {
+        Sink.Array, Sink.ListFrom => run_transfer = true
+        _ => run_transfer = false
+    }
     match t.into {
         Sink.Call => call_buffer = input.copyable_buffer(value.type)
         _ => call_buffer = false
@@ -1027,7 +1036,14 @@ fn (w: mut BodyWorkspace)->move_out(
     let take_sum: bool = (
         sum != null && input.types.moves(value.type) && input.value_transport(value.type)
     )
-    if !take_sum && call_buffer {
+    if run_transfer && input.list_item_storage(value.type) {
+        if !input.types.moves(value.type) {
+            if mark != null {
+                plain_take_mark(source, arena, input, mark, value.type, mut diagnostics)
+            }
+            return
+        }
+    } else if !take_sum && call_buffer {
         match value.kind {
             checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {}
             _ => {
@@ -1065,15 +1081,7 @@ fn (w: mut BodyWorkspace)->move_out(
         && !try w->moves_type(input, value.type)
     ) {
         if mark != null {
-            let x: String = owned_text(source, arena, mark)
-            diagnostics->add_edit(
-                source,
-                arena.expr(mark).start,
-                "own-plain",
-                "`${x}` is plain data, ${diag::an(input.type_text(value.type))}, which is copied, so nothing is given up: `own` stands before a place whose value is taken",
-                "remove `own`: `${x}`",
-                drop_own(source, arena, mark),
-            )
+            plain_take_mark(source, arena, input, mark, value.type, mut diagnostics)
         }
         return
     }
@@ -1110,6 +1118,7 @@ fn (w: mut BodyWorkspace)->move_out(
         return
     }
     let inner: ast::ExprRef = past_own(arena, t.written).strip_parens(arena)
+    var can_copy: bool = call_buffer
     var taken: bool = false
     if sum != null && take_sum {
         taken = try w->take_sum_local(
@@ -1153,12 +1162,18 @@ fn (w: mut BodyWorkspace)->move_out(
                             )
                             return
                         }
-                        if call_buffer && (local.item != null || local.locked != null) {
+                        if (
+                            (call_buffer || run_transfer)
+                            && (local.item != null || local.locked != null)
+                        ) {
                             w.refused = "taking a buffer borrowed by a loop or lock"
                             return BodyError.OutsideSlice
                         }
+                        if run_transfer {
+                            can_copy = try w->clone_blocker(input.types, value.type) == null
+                        }
                         let copy_call: ?checked::Span
-                        if call_buffer {
+                        if can_copy {
                             copy_call = t.span
                         } else {
                             copy_call = null
@@ -1218,7 +1233,7 @@ fn (w: mut BodyWorkspace)->move_out(
     }
     if taken {
         if mark == null && !t.marked {
-            unmarked_take(source, arena, input, inner, t, call_buffer, mut diagnostics)
+            unmarked_take(source, arena, input, inner, t, can_copy, mut diagnostics)
         }
         return
     }

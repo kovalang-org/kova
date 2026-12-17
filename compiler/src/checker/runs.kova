@@ -7,7 +7,7 @@ import kova_selfhost::diag
 import kova_selfhost::lexer
 import kova_selfhost::parser
 
-// Only the bare standard `List` of a scalar has a local construction rule.
+// Fast path for a written `List` of a builtin scalar.
 fn (s: mut TypeStore)->local_list_type(text: String) ?checked::Type!BodyError {
     if !text.starts_with("List<") || !text.ends_with(">") {
         return null
@@ -35,11 +35,111 @@ fn (s: TypeStore).scalar_list(t: checked::Type) bool {
     return run != null && !s.is_slice(t) && scalar(run.item)
 }
 
+// The installed List identity is shared by item transport and construction.
+fn (s: TypeStore).list_item(t: checked::Type) ?checked::Type {
+    if s.is_slice(t) {
+        return null
+    }
+    let run: ?RunItems = s.run_items(t)
+    if run == null {
+        return null
+    }
+    return run.item
+}
+
+// A read from a named backing run uses the existing index hold. Computed
+// owners still need separate provenance and temporary-owner checking.
+fn index_owner_run(
+    out: checked::Bodies,
+    input: BodyInput,
+    object: checked::ExprId,
+    item: checked::Type,
+    foreign: bool,
+) bool {
+    return (
+        !foreign
+        && out.expr(object).type.depth() == 0
+        && index_backing(out, object) != null
+        && input.list_item_storage(item)
+    )
+}
+
+// A String named through a borrowed slice is a view of the same bytes.
+// Use the existing name-place path so later reads keep its provenance.
+fn (w: BodyWorkspace).names_run_text(
+    out: checked::Bodies,
+    input: BodyInput,
+    v: checked::ExprId,
+) bool {
+    let node: checked::Expr = out.expr(v)
+    match node.kind {
+        checked::ExprKind.ListIndex => {
+            return (
+                node.type == checked::STRING && w.borrowed_text_items(out, input, node.kind.object)
+            )
+        }
+        _ => return false
+    }
+}
+
+fn (w: BodyWorkspace).borrowed_text_items(
+    out: checked::Bodies,
+    input: BodyInput,
+    object: checked::ExprId,
+) bool {
+    let root: ?usize = w.read_of(out, object)
+    return (
+        root != null
+        && w.decls[root].param == ParamMode.Borrow
+        && input.types.slice_item(w.decls[root].type) == checked::STRING
+    )
+}
+
+// A literal cannot change the backing of the indexed text between reads.
+fn (w: BodyWorkspace).run_text_eq(
+    out: checked::Bodies,
+    input: BodyInput,
+    left: checked::ExprId,
+    right: checked::ExprId,
+) bool {
+    let rhs: checked::ExprKind = out.expr(right).kind
+    match rhs {
+        checked::ExprKind.String => {
+            return out.text(rhs.text).len() != 0 && w.names_run_text(out, input, left)
+        }
+        _ => return false
+    }
+}
+
+fn (input: BodyInput).list_item_storage(t: checked::Type) bool {
+    return t != checked::VOID && input.value_transport(t)
+}
+
+// The count of a run is independent of its items' representation. Other
+// inherited methods still require the existing call and element checks.
+fn (input: BodyInput).run_read_method(t: checked::Type, name: String) bool {
+    if input.call_read_run(t) {
+        return true
+    }
+    let item: ?checked::Type = input.types.buffer_item(t)
+    return name == "len" && t.depth() == 0 && item != null && input.list_item_storage(item)
+}
+
+fn (input: BodyInput).installed_run_len(callee: Callee, t: checked::Type) bool {
+    return (
+        callee.access.src.in_std()
+        && callee.on_value
+        && callee.short == "len"
+        && input.types.is_slice(t)
+        && input.run_read_method(t, callee.short)
+    )
+}
+
 fn (s: TypeStore).fresh_list(v: checked::Expr) bool {
     match v.kind {
-        checked::ExprKind.Clone => return s.scalar_list(v.type)
+        checked::ExprKind.Clone => return s.list_item(v.type) != null
         checked::ExprKind.StructLit => {
-            return !v.kind.view && !v.kind.borrowed && s.scalar_list(v.type)
+            return !v.kind.view && !v.kind.borrowed && s.list_item(v.type) != null
         }
         checked::ExprKind.Call => {
             if (
@@ -227,8 +327,8 @@ fn (p: Prefix).list_constructor(owner: u32, name: String) ?ListConstructor!RowEr
     return ListConstructor{ slot: slot, param: param, result: try cursor->type(bytes) }
 }
 
-// For plain items a fixed array leaves no ownership duty behind, and a
-// borrowed run gets its own snapshot backing at the argument turn.
+// `from` takes arrays, snapshots plain slices, and never takes a List that
+// already has the desired shape. In a rejected conversion nothing moves.
 fn (w: mut BodyWorkspace)->list_argument(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -241,17 +341,86 @@ fn (w: mut BodyWorkspace)->list_argument(
 ) checked::ExprId!BodyError {
     let arg: checked::Expr = out.expr(value)
     let item: ?checked::Type = input.types.slice_item(param)
+    let written: ast::ExprRef = call.operand(arena, 0)
+    let at: u32 = arena.expr(written).start
+    let mark: ?ast::ExprRef = own_mark(arena, written)
+    let operand: ast::ExprRef = past_own(arena, written)
+    let x: String = expr_text(src, arena, operand)
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    if arg.type == item {
+        var given: String = expr_text(src, arena, written)
+        if mark == null && input.types.moves(arg.type) && reference_place(out, value) != null {
+            given = "own ${given}"
+        }
+        let fixed: String = in_call(src, arena.expr(call.node), arena.expr(written), "[${given}]")
+        diags->add(
+            src,
+            at,
+            "type-mismatch",
+            "`${name}` takes the items of an array, a list or a slice for `items`, and `${x}` is one `${input.types.type_name(arg.type)}`",
+            "give it in an array: `${fixed}`",
+        )
+        return w->err(mut out)
+    }
+    if arg.type.depth() == 0 && input.types.list_item(arg.type) != null {
+        let fix: String
+        match arena.expr(written.strip_parens(arena)).kind {
+            ast::ExprKind.Name => {
+                if try w->clone_blocker(input.types, arg.type) == null {
+                    fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`; to copy it, `${x}.clone()`"
+                } else {
+                    fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`"
+                }
+            }
+            _ => fix = "write `${x}` in place of `${source_of(src, arena, call.node)}`"
+        }
+        diags->add(
+            src,
+            at,
+            "list-from",
+            "`${x}` is ${diag::an(input.types.type_name(arg.type))} already, and `${name}` makes a list of the items of an array",
+            own fix,
+        )
+        return w->err(mut out)
+    }
     if arg.type == param {
-        var snapshot: checked::Expr = arg
-        snapshot.intent.items = checked::ItemsIntent.Snapshot
-        return out->add_expr(snapshot)
+        if item != null && input.types.moves(item) {
+            let local: ?usize = w.read_of(out, value)
+            if local != null && w.decls[local].param == ParamMode.Own {
+                w.refused = "forwarding an owning run parameter to `List.from`"
+                return BodyError.OutsideSlice
+            }
+            if try w->clone_blocker(input.types, item) != null {
+                w.refused = "the replacement for a run of items that cannot be cloned"
+                return BodyError.OutsideSlice
+            }
+            diags->add(
+                src,
+                at,
+                "own-view",
+                "`${x}` is a view of `${input.types.type_name(item)}`s, and `${name}` takes its items with `own`: a view can't give away items another value owns",
+                "write `${x}.clone()`, a list of a clone of each item, in place of `${source_of(src, arena, call.node)}`",
+            )
+            return w->err(mut out)
+        }
+        list_view_mark(src, arena, mark, mut diags)
+        return value
     }
     if arg.type == checked::STRING && item == checked::TYPE_U8 {
-        var snapshot: checked::Expr = string_byte_view(value, param)
-        snapshot.intent.items = checked::ItemsIntent.Snapshot
-        return out->add_expr(snapshot)
+        list_view_mark(src, arena, mark, mut diags)
+        return out->add_expr(string_byte_view(value, param))
     }
-    if item != null && input.types.array_item(arg.type) == item {
+    if item != null && arg.type.depth() == 0 && input.types.array_item(arg.type) == item {
+        let node: ast::Expr = arena.expr(call.node)
+        let take = Taken{
+            written: written,
+            into: Sink.ListFrom,
+            to: To.Argument,
+            span: checked::Span{ start: node.start, end: node.end },
+            errors: call.arg_errors,
+            ..
+        }
+        try w->move_out(mut out, src, arena, input, take, value, mut diags)
         return out->add_expr(
             checked::Expr{
                 type: param,
@@ -261,22 +430,127 @@ fn (w: mut BodyWorkspace)->list_argument(
             },
         )
     }
-    if arg.type == item {
-        let e: ast::Expr = arena.expr(call.node)
-        let written: ast::Expr = arena.expr(call.operand(arena, 0))
-        let x: String = src.text[usize(written.start)..<usize(written.end)]
-        let fixed: String = in_call(src, e, written, "[${x}]")
-        diags->add(
-            src,
-            written.start,
-            "type-mismatch",
-            "`${input.call_name(src, arena, call.node, call.target)}` takes the items of an array, a list or a slice for `items`, and `${x}` is one `${input.types.type_name(arg.type)}`",
-            "give it in an array: `${fixed}`",
-        )
-        return w->err(mut out)
-    }
     w.refused = "a mismatched List item run outside the scalar constructor diagnostics"
     return BodyError.OutsideSlice
+}
+
+fn plain_take_mark(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    mark: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) {
+    let x: String = owned_text(src, arena, mark)
+    diags->add_edit(
+        src,
+        arena.expr(mark).start,
+        "own-plain",
+        "`${x}` is plain data, ${diag::an(input.type_text(t))}, which is copied, so nothing is given up: `own` stands before a place whose value is taken",
+        "remove `own`: `${x}`",
+        drop_own(src, arena, mark),
+    )
+}
+
+fn list_view_mark(
+    src: diag::Source,
+    arena: ast::Arena,
+    mark: ?ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) {
+    if mark != null {
+        let x: String = owned_text(src, arena, mark)
+        diags->add_edit(
+            src,
+            arena.expr(mark).start,
+            "own-new",
+            "`${x}` is a view, which is never given away, so nothing is given up here",
+            "remove `own`: `${x}`",
+            drop_own(src, arena, mark),
+        )
+    }
+}
+
+// Keep a transferred array in its pending owner home until the call takes
+// its items. The checked run names that same home, not a second copy.
+fn (s: mut Seal)->run_argument(
+    out: mut checked::Bodies,
+    w: SealWork,
+    types: TypeStore,
+    call: checked::OccId,
+    input: checked::OccId,
+    arg: checked::Expr,
+) checked::ItemAdaptation {
+    match arg.kind {
+        checked::ExprKind.OwnItems => {
+            let source = checked::OccId{ index: input.index + 1 }
+            let owner: ?checked::PlaceId
+            if w.owns_value(out, types, arg.kind.operand) {
+                owner = s.owner_home(mut out, source)
+                let target = checked::Target.Temporary{ site: source }
+                s->keep(
+                    mut out,
+                    checked::Action{ target: target, kind: checked::ActionKind.Drop, .. },
+                )
+                s.call_transfers->push(
+                    checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+                )
+            } else {
+                owner = null
+            }
+            return checked::ItemAdaptation.Array{
+                items: checked::ArrayItems{ source: source, owner: owner },
+            }
+        }
+        _ => return s->snapshot_item_argument(mut out, call, input)
+    }
+}
+
+struct ArrayOperands {
+    id: checked::OccId,
+    items: checked::ExprRun,
+    before: ?checked::TailId,
+    next: u32 = 0,
+    pending: ?checked::OccId = null,
+}
+
+// Earlier items are pending by-value operands while later ones run. A try
+// unwinds those operands; completing the literal hands them to the array.
+fn (w: mut SealWork)->array_operands(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    types: TypeStore,
+    turn: ArrayOperands,
+) {
+    if turn.pending != null {
+        s.owner_home(mut out, turn.pending)
+        s->keep(
+            mut out,
+            checked::Action{
+                target: checked::Target.Temporary{ site: turn.pending },
+                kind: checked::ActionKind.Drop,
+                ..
+            },
+        )
+    }
+    if turn.next == turn.items.count {
+        if s.tail != turn.before {
+            s->keep_expression_tails(mut out, turn.before)
+        }
+        s->close(mut out, turn.id)
+        return
+    }
+    let value: checked::ExprId = out.item_run(turn.items)[usize(turn.next)]
+    var next: ArrayOperands = turn
+    next.next += 1
+    if next.next < next.items.count && w.owns_value(out, types, value) {
+        next.pending = out.fact_rows().next(s.mark)
+    } else {
+        next.pending = null
+    }
+    w.frames->push(SealFrame.ArrayOperands{ turn: next })
+    w.frames->push(SealFrame.Expr{ expr: value })
 }
 
 // The String descriptor is read as a byte run without exposing a writable place.
@@ -319,7 +593,7 @@ fn empty_list_fields(
     return out->add_items(fields)
 }
 
-// A scalar array literal checks items with a type of their own first, then
+// An array literal checks items with a type of their own first, then
 // literals that take that type. Checked items retain the source order.
 struct ArrayRun {
     node: ast::ExprRef,
@@ -366,7 +640,10 @@ fn (w: mut BodyWorkspace)->start_array_run(
                 item = null
             } else {
                 item = input.types.array_item(fixed)
-                if item == null || !input.array_run_item(item) {
+                if (
+                    item == null
+                    || !(input.array_run_item(item) || (!borrowed && input.list_item_storage(item)))
+                ) {
                     w.refused = "an array literal whose context isn't a scalar or plain-record array"
                     return BodyError.OutsideSlice
                 }
@@ -448,17 +725,36 @@ fn (w: mut BodyWorkspace)->next_array_item(
             w.refused = "a nested array literal in a process argument"
             return BodyError.OutsideSlice
         }
-        if scalar_part_takes_type(e, arena) == run.contextual {
+        if scalar_part_takes_type(past_own(arena, e), arena) == run.contextual {
             // The continuation diagnoses mismatches for parts with a type of their own.
             let hint: ?checked::Type
-            if run.contextual {
+            if (
+                run.contextual
+                || (!run.borrowed && !run.process && is_array_lit(arena, past_own(arena, e)))
+            ) {
                 hint = run.item
             } else {
                 hint = null
             }
             run.errors = diags.items.len()
             w.frames->push(CheckFrame.ArrayRun{ run: run })
-            w.frames->push(CheckFrame.Expr{ node: e, hint: hint, cond: false })
+            let part: ast::ExprRef
+            if run.borrowed || run.process {
+                part = e
+            } else {
+                part = past_own(arena, e)
+            }
+            if is_array_lit(arena, part) && hint != null && input.types.array_item(hint) != null {
+                w.frames->push(
+                    CheckFrame.RunLiteral{
+                        node: part.strip_parens(arena),
+                        want: ArrayRunWant.Array{ type: hint },
+                        borrowed: false,
+                    },
+                )
+            } else {
+                w.frames->push(CheckFrame.Expr{ node: part, hint: hint, cond: false })
+            }
             return null
         }
     }
@@ -525,8 +821,10 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     var run: ArrayRun = pending
-    w.args->at(run.base + run.next - 1).* = v
+    let written: ast::ExprRef = array_run_items(arena, run.node)[run.next - 1]
+    var value: checked::ExprId = v
     let t: checked::Type = out.expr(v).type
+    let owned: bool = !run.process && !run.borrowed
     if t == checked::ERR || run.errors != diags.items.len() {
         run.failed = true
     } else if (
@@ -537,6 +835,7 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     } else if (
         !run.process
         && !input.array_run_item(t)
+        && !(owned && input.list_item_storage(t))
         && !(
             run.borrowed
             && run.item == checked::STRING
@@ -546,15 +845,44 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     ) {
         w.refused = "an array literal with an item outside the scalar and plain-record slice"
         return BodyError.OutsideSlice
-    } else if run.item == null {
-        run.item = t
+    } else if (
+        run.item == null
+        || run.item == t
+        || (owned && run.item.is_optional() && run.item.item() == t)
+    ) {
+        if owned && (input.types.moves(t) || own_mark(arena, written) != null) {
+            let span: ast::Expr = arena.expr(written)
+            try w->move_out(
+                mut out,
+                src,
+                arena,
+                input,
+                Taken{
+                    written: written,
+                    into: Sink.Array,
+                    to: To.Argument,
+                    span: checked::Span{ start: span.start, end: span.end },
+                    errors: run.errors,
+                    ..
+                },
+                v,
+                mut diags,
+            )
+            run.failed = run.failed || run.errors != diags.items.len()
+        }
+        if run.item == null {
+            run.item = t
+        } else if run.item != t {
+            value = out->add_expr(
+                checked::Expr{ type: run.item, kind: checked::ExprKind.Wrap{ operand: v }, .. },
+            )
+        }
     } else if run.item != t {
         let item: checked::Type = run.item
         if !run.process && (!scalar(item) || !scalar(t)) {
             w.refused = "an array literal with mismatched non-scalar items"
             return BodyError.OutsideSlice
         }
-        let written: ast::ExprRef = array_run_items(arena, run.node)[run.next - 1]
         let name: String = input.type_text(item)
         let fix: String
         if item.is_int() && (!run.process || converts(t, item)) {
@@ -576,11 +904,13 @@ fn (w: mut BodyWorkspace)->array_item_ready(
         )
         run.failed = true
     }
+    w.args->at(run.base + run.next - 1).* = value
     return try w->next_array_item(mut out, src, arena, mut input, run, mut diags)
 }
 
 enum RunSliceUse {
     ReadRun,
+    ListSource,
     Held {
         writable: bool,
     },
@@ -614,7 +944,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
     var foreign = false
     var computed = true
     match use {
-        RunSliceUse.ReadRun, RunSliceUse.Held => computed = false
+        RunSliceUse.ReadRun, RunSliceUse.ListSource, RunSliceUse.Held => computed = false
         RunSliceUse.Foreign, RunSliceUse.ForeignWrite => foreign = true
         _ => {}
     }
@@ -769,7 +1099,7 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                     _ => {}
                 }
                 if target == null && v != null {
-                    run.object = try w->array_as_slice(mut out, mut input, v)
+                    run.object = try w->slice_storage(mut out, mut input, v, run.use)
                 }
                 let colon: ?u32 = form.colon
                 if colon != null {
@@ -832,7 +1162,7 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                         "slice a list, a slice or a string",
                     )
                     run.failed = true
-                } else if !input.loop_run(t) {
+                } else if !input.loop_run(t) && !input.list_source_run(t, run.use) {
                     w.refused = "a slice of something other than a supported collection"
                     return BodyError.OutsideSlice
                 } else if (
@@ -912,7 +1242,10 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
             }
             let base: checked::ExprId = object
             let fields: ?RunItems = input.types.run_items(out.expr(base).type)
-            if fields == null || !scalar(fields.item) {
+            if (
+                fields == null
+                || !(scalar(fields.item) || input.list_source_run(out.expr(base).type, run.use))
+            ) {
                 w.refused = "a slice of non-scalar items"
                 return BodyError.OutsideSlice
             }
@@ -938,6 +1271,34 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
         }
         _ => panic("slice turn on another expression")
     }
+}
+
+fn (input: BodyInput).list_source_run(t: checked::Type, use: RunSliceUse) bool {
+    match use {
+        RunSliceUse.ListSource => {
+            let item: ?checked::Type = input.types.buffer_item(t)
+            return t.depth() == 0 && item != null && input.list_item_storage(item)
+        }
+        _ => return false
+    }
+}
+
+fn (w: mut BodyWorkspace)->slice_storage(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    value: checked::ExprId,
+    use: RunSliceUse,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(value).type
+    let item: ?checked::Type = input.types.array_item(t)
+    if item != null && input.list_source_run(t, use) {
+        let slice: checked::Type = input.types->slice(item)
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        return run_slice_view(mut out, input.types, value, slice)
+    }
+    return try w->array_as_slice(mut out, mut input, value)
 }
 
 // A range covers the entire backing place for alias checks.
@@ -1020,7 +1381,7 @@ fn (w: mut BodyWorkspace)->run_as_slice(
     if input.types.is_slice(t) {
         return value
     }
-    if input.types.array_item(t) != null {
+    if input.array_run_type(t) {
         return try w->array_as_slice(mut out, mut input, value)
     }
     let slice: checked::Type = input.types->slice(item)
@@ -1412,8 +1773,7 @@ fn (input: mut BodyInput)->written_list_type(
         return null
     }
     let item: ?checked::Type = try input->call_written_type(src, text, start + 5)
-    // The existing item adaptation has no transfer or drop duty for the items.
-    if item == null || (takes_items && !input.array_run_item(item)) {
+    if item == null || (takes_items && !input.list_item_storage(item)) {
         return null
     }
     let list: checked::Type = input.types->instance(owner, [item])

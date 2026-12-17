@@ -168,6 +168,9 @@ enum SealFrame {
         call: checked::OccId,
         before: ?checked::TailId,
     },
+    ArrayOperands {
+        turn: ArrayOperands,
+    },
     StructFields {
         object: checked::OccId,
         fields: checked::ExprRun,
@@ -436,15 +439,15 @@ fn (s: mut Seal)->keep(out: mut checked::Bodies, action: checked::Action) {
 
 // Storage for a temporary owner, whether a later operand consumes it or
 // the full expression borrows it.
-fn (s: Seal).owner_home(out: mut checked::Bodies, input: checked::OccId) {
-    s.pending_home(mut out, input, checked::Extent.Expression)
+fn (s: Seal).owner_home(out: mut checked::Bodies, input: checked::OccId) checked::PlaceId {
+    return s.pending_home(mut out, input, checked::Extent.Expression)
 }
 
 fn (s: Seal).pending_home(
     out: mut checked::Bodies,
     input: checked::OccId,
     extent: checked::Extent,
-) {
+) checked::PlaceId {
     let place: checked::PlaceId = (
         out
         ->fact_rows()
@@ -468,6 +471,7 @@ fn (s: Seal).pending_home(
             acquisition: checked::Acquisition.OwnedValue{ site: input },
         },
     )
+    return place
 }
 
 // The operand has finished producing an owner. Borrow it until the
@@ -1007,6 +1011,7 @@ fn (w: mut SealWork)->body(
             SealFrame.TaskOperandsEnd => {
                 w->task_publication(mut out, mut s, frame.stmt, frame.call, frame.before)
             }
+            SealFrame.ArrayOperands => w->array_operands(mut out, mut s, types, frame.turn)
             SealFrame.StructFields => {
                 if frame.component != null {
                     out->fact_rows()->push_component(
@@ -2079,7 +2084,7 @@ fn (w: SealWork).call_argument(
         }
         checked::Mode.ItemRun => {
             edge.adjustment = checked::Adjustment.Take
-            edge.items = s->scalar_item_argument(mut out, site, input, arg.intent.items)
+            edge.items = s->run_argument(mut out, w, types, site, input, arg)
         }
         _ => edge.adjustment = checked::Adjustment.Borrow
     }
@@ -2262,65 +2267,44 @@ fn (w: mut SealWork)->argument(
     )
 }
 
-// An array of plain items has no drop duty. A borrowed slice needs a
-// backing allocation from the argument turn until the owning call returns.
-// The constructor has just one operand: no other argument can add duties
-// between this acquisition and invocation.
-fn (s: mut Seal)->scalar_item_argument(
+// A plain borrowed run needs snapshot backing through the call.
+fn (s: mut Seal)->snapshot_item_argument(
     out: mut checked::Bodies,
     call: checked::OccId,
     input: checked::OccId,
-    intent: checked::ItemsIntent,
 ) checked::ItemAdaptation {
-    match intent {
-        checked::ItemsIntent.Array => {
-            return checked::ItemAdaptation.Array{
-                items: checked::ArrayItems{
-                    source: checked::OccId{ index: input.index + 1 },
-                    owner: null,
+    let place: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Synthetic{
+                synthetic: checked::Synthetic{
+                    value: input,
+                    role: checked::SyntheticRole.ItemBacking,
                 },
-            }
-        }
-        checked::ItemsIntent.Snapshot => {
-            let place: checked::PlaceId = (
-                out
-                ->fact_rows()
-                ->add_place(
-                    s.mark,
-                    s.locals.count,
-                    checked::Place.Synthetic{
-                        synthetic: checked::Synthetic{
-                            value: input,
-                            role: checked::SyntheticRole.ItemBacking,
-                        },
-                    },
-                )
-            )
-            out->fact_rows()->add_storage(
-                checked::Storage{
-                    place: place,
-                    begin: checked::Point{
-                        site: input,
-                        role: checked::PointRole.Acquisition,
-                        ordinal: 0,
-                    },
-                    extent: checked::Extent.Expression,
-                    acquisition: checked::Acquisition.SnapshotBacking{ site: input },
-                },
-            )
-            let release = checked::Action{
-                target: checked::Target.Storage{ place: place },
-                kind: checked::ActionKind.ReleaseStorage,
-                ..
-            }
-            let before: ?checked::TailId = s.tail
-            s->keep(mut out, release)
-            s.tail = before
-            s.point(mut out, call, checked::PointRole.CallReturn, 0, [release], s.tail)
-            return checked::ItemAdaptation.Snapshot{ place: place }
-        }
-        _ => panic("a scalar constructor with another item intent")
+            },
+        )
+    )
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: place,
+            begin: checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: checked::Acquisition.SnapshotBacking{ site: input },
+        },
+    )
+    let release = checked::Action{
+        target: checked::Target.Storage{ place: place },
+        kind: checked::ActionKind.ReleaseStorage,
+        ..
     }
+    let before: ?checked::TailId = s.tail
+    s->keep(mut out, release)
+    s.tail = before
+    s.point(mut out, call, checked::PointRole.CallReturn, 0, [release], s.tail)
+    return checked::ItemAdaptation.Snapshot{ place: place }
 }
 
 // The call is an occurrence of its own under either a statement or an
@@ -2730,15 +2714,17 @@ fn (w: mut SealWork)->expression(
             w->operand(id, node.kind.operand)
         }
         checked::ExprKind.ArrayFilled => w->operand(id, node.kind.value)
-        checked::ExprKind.ArrayLit, checked::ExprKind.BorrowedItems => {
+        checked::ExprKind.ArrayLit => {
+            w->array_operands(
+                mut out,
+                mut s,
+                types,
+                ArrayOperands{ id: id, items: node.kind.items, before: s.tail, .. },
+            )
+        }
+        checked::ExprKind.BorrowedItems => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
-            let run: checked::ExprRun
-            match node.kind {
-                checked::ExprKind.ArrayLit => run = node.kind.items
-                checked::ExprKind.BorrowedItems => run = node.kind.items
-                _ => panic("array frame on another expression")
-            }
-            let items: []checked::ExprId = out.item_run(run)
+            let items: []checked::ExprId = out.item_run(node.kind.items)
             var i: usize = items.len()
             for i > 0 {
                 i -= 1
