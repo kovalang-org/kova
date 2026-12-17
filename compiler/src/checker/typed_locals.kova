@@ -23,70 +23,129 @@ fn (input: BodyInput).local_value_type(t: checked::Type) bool {
     return input.local_type(t) || t.is_float() || input.array_run_type(t)
 }
 
-/// Resolve qualified nominal types through the file's imports, not by
-/// stripping the qualifier. Bare spellings keep their established readers.
-fn (input: BodyInput).visible_nominal(src: diag::Source, text: String) ?checked::Type!BodyError {
-    let found: ?u32 = try input.habit_type_row(src, text)
-    if found == null || found < input.types.frozen_len() {
+/// Resolve a closed nominal in the file's scope. The written-type reader
+/// interns applications; it does not prove visibility or generic bounds.
+fn (input: mut BodyInput)->visible_nominal(
+    src: diag::Source,
+    text: String,
+    start: u32,
+) ?checked::Type!BodyError {
+    let ty: ?checked::Type
+    if text.contains("<") || text.contains("::") {
+        ty = try input->call_written_type(src, text, start)
+    } else {
+        let row: ?u32 = try input.habit_type_row(src, text)
+        if row == null {
+            return null
+        }
+        if input.types->demand(row) == null {
+            return BodyError.PrefixDamage
+        }
+        ty = checked::Type.of_named(row)
+    }
+    if ty == null || ty.base().named_index() == null || !input.visible_type_tree(src, ty) {
         return null
     }
-    let row: TypeRow = input.types.row(found)
-    if (
-        (row.in_test_file && !input.scope.is_test_file)
-        || (!row.public && !input.sees_module(src, row.src))
-    ) {
-        return null
+    return ty
+}
+
+fn (input: BodyInput).visible_type_tree(src: diag::Source, ty: checked::Type) bool {
+    var pending = List<checked::Type>.from([ty])
+    var seen = Set<u32>.new()
+    for let next = pending->pop() {
+        let base: checked::Type = next.base()
+        if base.is_union() || base == checked::ERR {
+            return false
+        }
+        let i: ?u32 = base.named_index()
+        if i == null || seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let row: TypeRow = input.types.row(i)
+        if row.open || row.pending || row.param || row.alias != null {
+            return false
+        }
+        let owner: u32 = row.decl(i)
+        let decl: TypeRow = input.types.row(owner)
+        if decl.in_test_file && !input.scope.is_test_file {
+            return false
+        }
+        if decl.declared_name != null && !decl.public && !input.sees_module(src, decl.src) {
+            return false
+        }
+        if row.is_instance(i) {
+            for k, arg in row.args {
+                if owner < input.types.frozen_len() {
+                    if !input.types.installed_owner_argument(decl.args[k], arg) {
+                        return false
+                    }
+                } else if !input.types.unconstrained_param(decl.args[k]) {
+                    return false
+                }
+                pending->push(arg)
+            }
+        }
     }
-    return checked::Type.of_named(found)
+    return true
 }
 
 fn (input: mut BodyInput)->written_local_name(
     src: diag::Source,
     text: String,
+    start: u32,
 ) ?checked::Type!BodyError {
     if text == "String" {
         return checked::STRING
     }
+    let bare: String = text.trim_prefix("?")
+    let optional: bool = bare.len() != text.len()
+    // Keep the established readers for scalars, pointers and published instances.
     if !text.contains("::") {
         let known: ?checked::Type = try input.local_named(text)
         if known != null {
             return known
         }
-        // A local annotation is a type declaration site, not just a read
-        // of pointer instances another signature happened to request.
-        let bare: String = text.trim_prefix("?")
         let to: ?checked::Type
         if bare == "AnyPtr" {
             to = checked::VOID
         } else if bare.starts_with("Ptr<") && bare.ends_with(">") {
             to = checked::Type.from_name(bare[4..<(bare.len() - 1)])
         } else {
-            return null
+            to = null
         }
-        if to == null || !(to == checked::VOID || scalar(to) || to.is_float()) {
-            return null
+        if to != null && (to == checked::VOID || scalar(to) || to.is_float()) {
+            let pointer: checked::Type = input.types->pointer(to)
+            if input.types.damaged() != null {
+                return BodyError.PrefixDamage
+            }
+            if optional {
+                return pointer.optional()
+            }
+            return pointer
         }
-        let pointer: checked::Type = input.types->pointer(to)
-        if input.types.damaged() != null {
-            return BodyError.PrefixDamage
-        }
-        if bare.len() != text.len() {
-            return pointer.optional()
-        }
-        return pointer
     }
-    let bare: String = text.trim_prefix("?")
-    let ty: ?checked::Type = try input.visible_nominal(src, bare)
+    // Compound non-nominal types have their own contextual readers.
+    if (
+        bare.starts_with("[")
+        || bare.starts_with("?")
+        || bare.starts_with("List<")
+        || bare.contains("!")
+        || bare.contains("(")
+    ) {
+        return null
+    }
+    let ty: ?checked::Type = try input->visible_nominal(src, bare, start + u32(optional))
     if ty == null {
-        return try input.local_named(text)
+        return null
     }
     if input.enum_row(ty, true) != null {
-        if bare.len() != text.len() {
+        if optional {
             return ty.optional()
         }
         return ty
     }
-    if bare.len() == text.len() && input.record_row(ty) != null {
+    if !optional && (input.record_row(ty) != null || input.installed_plain_record(ty) != null) {
         return ty
     }
     return null

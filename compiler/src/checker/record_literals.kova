@@ -8,39 +8,49 @@ import kova_selfhost::diag
 struct PendingRecord {
     row: u32,
     variant: ?u32,
-    fields: ast::Run<ast::FieldInit>,
-    start: u32,
+    node: ast::ExprRef,
     base: usize,
-    next: u32 = 0,
+    next: usize = 0,
+    cursor: usize = 0,
+    failed: bool = false,
 }
 
 fn (w: mut BodyWorkspace)->record_literal(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     lit: ast::StructLit,
+    diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
-    if lit.rest != null {
-        w.refused = "a record or variant literal taking field defaults"
-        return BodyError.OutsideSlice
-    }
     let name: String = lit.type_name.text(src)
     if input.type_parameter(name) != null {
         w.refused = "a struct literal naming a type parameter"
         return BodyError.OutsideSlice
     }
     let tag: ?ast::Name = lit.variant
-    var ty: ?checked::Type = try input.visible_nominal(src, name)
-    if ty == null && tag == null && !name.contains("::") {
+    var ty: ?checked::Type = try input->visible_nominal(src, name, lit.type_name.start)
+    if (
+        ty == null
+        && tag == null
+        && !name.contains("::")
+        && (name.contains("<") || input.type_names.package.len() == 0)
+    ) {
+        // Reuse a published instance whose constraints were checked before
+        // this body, or a standalone reader's rows without a name index.
         ty = input.record_named(name)
     }
     let row: ?u32
     if ty == null {
         row = null
     } else if tag == null {
-        row = input.record_row(ty)
+        let own_row: ?u32 = input.record_row(ty)
+        if own_row != null {
+            row = own_row
+        } else {
+            row = input.installed_plain_record(ty)
+        }
     } else {
         row = input.enum_row(ty, true)
     }
@@ -105,29 +115,14 @@ fn (w: mut BodyWorkspace)->record_literal(
         w.refused = "a fielded literal outside a local initializer or another literal"
         return BodyError.OutsideSlice
     }
-    // Admit only a complete, ordered field list. The reference checker walks
-    // malformed lists in source order before it diagnoses omissions or fixes
-    // the order; this slice does not diagnose or reorder those lists.
-    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
-    if written.len() != fields.len() {
-        w.refused = "a struct literal not giving every field exactly once"
-        return BodyError.OutsideSlice
-    }
-    for k, field in written {
-        if field.name.text(src) != fields[k].name {
-            w.refused = "a struct literal whose field names do not match the declaration in order"
-            return BodyError.OutsideSlice
-        }
-    }
-    let pending = PendingRecord{
-        row: row,
-        variant: variant,
-        fields: lit.fields,
-        start: arena.expr(node).start,
-        base: w.args.len(),
-        ..
-    }
-    return w->record_next(mut out, src, arena, input.types, pending)
+    return try w->record_next(
+        mut out,
+        src,
+        arena,
+        input.types,
+        PendingRecord{ row: row, variant: variant, node: node, base: w.args.len(), .. },
+        mut diags,
+    )
 }
 
 fn (row: TypeRow).record_variant(name: String) ?u32 {
@@ -173,12 +168,28 @@ fn (w: mut BodyWorkspace)->record_next(
     arena: ast::Arena,
     types: TypeStore,
     record: PendingRecord,
-) ?checked::ExprId {
-    if record.next < record.fields.count {
-        let k: usize = usize(record.next)
-        let arg: ast::ExprRef = arena.field_inits.get(record.fields)[k].value
-        let hint: checked::Type = types.row(record.row).literal_members(record.variant)[k].type
-        w.frames->push(CheckFrame.RecordField{ record: record })
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let lit: ast::StructLit = record_literal(arena, record.node)
+    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    let decl: TypeRow = types.row(record.row)
+    let fields: []Field = decl.literal_members(record.variant)
+    if record.next < written.len() {
+        let name: String = written[record.next].name.text(src)
+        var k: usize = record.cursor
+        for k < fields.len() && fields[k].name != name {
+            k += 1
+        }
+        if k == fields.len() {
+            w.refused = "an unknown, repeated or out-of-order field in a record literal"
+            return BodyError.OutsideSlice
+        }
+        var next: PendingRecord = record
+        next.next += 1
+        next.cursor = k + 1
+        let arg: ast::ExprRef = written[record.next].value
+        let hint: checked::Type = fields[k].type
+        w.frames->push(CheckFrame.RecordField{ record: next })
         if types.scalar_array(hint) && is_array_lit(arena, arg) {
             w.frames->push(
                 CheckFrame.RunLiteral{
@@ -192,35 +203,66 @@ fn (w: mut BodyWorkspace)->record_next(
         }
         return null
     }
-    let items: checked::ExprRun = out->add_items(w.args.items()[record.base..])
+    let node: ast::Expr = arena.expr(record.node)
+    let ok: bool = record_default_marker(src, arena, node, lit, fields, mut diags)
+    if !ok || record.failed {
+        w.args->cut(record.base)
+        return w->err(mut out)
+    }
+    let loc: checked::Loc = w.loc(src, node.start)
+    let items: checked::ExprRun
+    if written.len() == fields.len() {
+        items = out->add_items(w.args.items()[record.base..])
+    } else {
+        // Only the explicit fields read source places. The omitted ones are
+        // already folded and cannot observe the evaluation of those fields.
+        let prefix: ?Prefix = types.installed()
+        if prefix == null || decl.decl(record.row) >= types.frozen_len() {
+            w.refused = "a literal taking a source-declared field default"
+            return BodyError.OutsideSlice
+        }
+        var filled = List<checked::ExprId>.new()
+        var j: usize = 0
+        for field in fields {
+            if j < written.len() && field.name == written[j].name.text(src) {
+                filled->push(w.args.at(record.base + j))
+                j += 1
+                continue
+            }
+            let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
+                mut out,
+                types,
+                field,
+            )
+            if folded.error != null {
+                return BodyError.PrefixDamage
+            }
+            if folded == null {
+                w.refused = "an installed field default outside the folded plain-value slice"
+                return BodyError.OutsideSlice
+            }
+            filled->push(folded)
+        }
+        items = out->add_items(filled[0..])
+    }
     w.args->cut(record.base)
+    let ty: checked::Type = checked::Type.of_named(record.row)
     let variant: ?u32 = record.variant
     if variant != null {
         return out->add_expr(
             checked::Expr{
-                type: checked::Type.of_named(record.row),
+                type: ty,
                 kind: checked::ExprKind.Variant{
                     index: variant,
                     fields: items,
-                    loc: w.loc(src, record.start),
+                    loc: loc,
                     borrowed: false,
                 },
                 ..
             },
         )
     }
-    return out->add_expr(
-        checked::Expr{
-            type: checked::Type.of_named(record.row),
-            kind: checked::ExprKind.StructLit{
-                fields: items,
-                loc: w.loc(src, record.start),
-                view: false,
-                borrowed: false,
-            },
-            ..
-        },
-    )
+    return constant_struct(mut out, ty, items, loc)
 }
 
 fn (w: mut BodyWorkspace)->record_field(
@@ -230,9 +272,10 @@ fn (w: mut BodyWorkspace)->record_field(
     types: TypeStore,
     record: PendingRecord,
     field: checked::ExprId,
-) ?checked::ExprId {
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
     var next: PendingRecord = record
-    next.next += 1
+    next.failed = next.failed || out.expr(field).type == checked::ERR
     w.args->push(field)
-    return w->record_next(mut out, src, arena, types, next)
+    return try w->record_next(mut out, src, arena, types, next, mut diags)
 }

@@ -1,0 +1,252 @@
+//! Default markers are checked after the explicit field expressions. The
+//! installed prefix can supply already-folded values without reopening std.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+fn record_default_marker(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::Expr,
+    lit: ast::StructLit,
+    fields: []Field,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    if fields.len() == written.len() {
+        if lit.rest == null {
+            return true
+        }
+        redundant_record_defaults(src, arena, lit, node.end - 1, mut diags)
+        return false
+    }
+    var defaults: usize = 0
+    var missing = List<String>.new()
+    var j: usize = 0
+    for field in fields {
+        if j < written.len() && written[j].name.text(src) == field.name {
+            j += 1
+        } else if field.default != null {
+            defaults += 1
+        } else {
+            missing->push(field.name.clone())
+        }
+    }
+    if missing.len() != 0 {
+        let name: String = lit.type_name.text(src)
+        let tag: ?ast::Name = lit.variant
+        var literal: String = name.clone()
+        if tag != null {
+            literal->append(".${tag.text(src)}")
+        }
+        literal->append("{ ")
+        j = 0
+        var first: bool = true
+        for field in fields {
+            let text: String
+            if j < written.len() && written[j].name.text(src) == field.name {
+                text = source_of(src, arena, written[j].value).clone()
+                j += 1
+            } else if field.default != null {
+                continue
+            } else {
+                text = "…"
+            }
+            if !first {
+                literal->append(", ")
+            }
+            first = false
+            literal->append("${field.name}: ${text}")
+        }
+        if defaults != 0 {
+            literal->append(", ..")
+        }
+        literal->append(" }")
+        let why: String
+        if lit.rest != null || defaults != 0 {
+            why = "`..` only fills fields with declared defaults"
+        } else {
+            why = "a literal gives every field"
+        }
+        diags->add(
+            src,
+            lit.type_name.start,
+            "missing-field",
+            "this `${name}` has no value for ${names_list(missing[0..])}: ${why}",
+            "write `${literal}`",
+        )
+        return false
+    }
+    if lit.rest == null {
+        missing_record_defaults(src, arena, lit, node.end - 1, mut diags)
+        return false
+    }
+    return true
+}
+
+fn missing_record_defaults(
+    src: diag::Source,
+    arena: ast::Arena,
+    lit: ast::StructLit,
+    close: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if written.len() != 0 {
+        before = arena.expr(written[written.len() - 1].value).end
+    }
+    let gap: String = src.text[usize(before)..<usize(close)]
+    let line: ?usize = gap.last_index_of("\n")
+    let edit: diag::Piece
+    if line != null {
+        edit = diag::Piece{ start: close, end: close, text: "    ..\n${gap[(line + 1)..]}", .. }
+    } else if written.len() == 0 {
+        edit = diag::Piece{ start: before, end: before, text: " .. ", .. }
+    } else {
+        edit = diag::Piece{ start: before, end: before, text: ", ..", .. }
+    }
+    diags->add_edit(
+        src,
+        lit.type_name.start,
+        "missing-defaults",
+        "this literal omits fields with defaults; taking them must be explicit",
+        "add `..` at the end of the literal, or give the omitted fields explicitly",
+        List<diag::Piece>.from([own edit]),
+    )
+}
+
+const DEFAULT_OBJECT: String = "checker.types.TypeInfo.FieldDefault"
+const EXPR_OBJECT: String = "checked.Expr"
+
+fn (p: Prefix).folded_field_default(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    field: Field,
+) ?checked::ExprId!RowError {
+    let ref: ?ObjectRef = field.default
+    if ref == null {
+        return RowError.Malformed
+    }
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], ref.id, row_kind(DEFAULT_OBJECT))
+    var c = In{ .. }
+    try c->word(row)  // Source expression.
+    try c->word(row)  // Scope's file binding.
+    // Open defaults need their original generic scope for specialization.
+    if try c->word(row) != 0 {
+        return null
+    }
+    let value: ?u32 = try c->maybe_word(row)
+    let checking: bool = try c->flag(row)
+    let specialize: bool = try c->flag(row)
+    if c.at != row.len() || checking || (value != null && value >= ref.id) {
+        return RowError.Malformed
+    }
+    if value == null || specialize {
+        return null
+    }
+    return try folded_default_value(mut out, objects, types, value, field.type, true)
+}
+
+/// Scalar leaves and one plain record of leaves (for example a duration).
+/// References in this image are backward offsets, not fixture ordinals.
+fn folded_default_value(
+    out: mut checked::Bodies,
+    objects: []u8,
+    types: TypeStore,
+    offset: u32,
+    ty: checked::Type,
+    aggregate: bool,
+) ?checked::ExprId!RowError {
+    let row: []u8 = try object_at(objects, [], offset, row_kind(EXPR_OBJECT))
+    var c = In{ .. }
+    if try c->type(row) != ty {
+        return null
+    }
+    let kind: checked::ExprKind
+    match try c->byte(row) {
+        0 => {
+            if !ty.is_int() {
+                return null
+            }
+            kind = checked::ExprKind.Int{
+                value: checked::Int128{ low: try c->wide(row), high: try c->wide(row) },
+            }
+        }
+        22 => {
+            if !ty.is_float() {
+                return null
+            }
+            kind = checked::ExprKind.Float{ bits: try c->wide(row) }
+        }
+        25 => {
+            if ty != checked::BOOL {
+                return null
+            }
+            kind = checked::ExprKind.Bool{ value: try c->flag(row) }
+        }
+        42 => {
+            let i: ?u32 = ty.named_index()
+            if !aggregate || i == null || !types.holds(i) || !types.is_plain(ty) {
+                return null
+            }
+            let decl: TypeRow = types.row(i)
+            if decl.variants != null || try c->count(row) != decl.fields.len() {
+                return null
+            }
+            var fields = List<checked::ExprId>.new()
+            for f in decl.fields {
+                let child: u32 = try c->word(row)
+                if child >= offset {
+                    return RowError.Malformed
+                }
+                let value: ?checked::ExprId = try folded_default_value(
+                    mut out,
+                    objects,
+                    types,
+                    child,
+                    f.type,
+                    false,
+                )
+                if value == null {
+                    return null
+                }
+                fields->push(value)
+            }
+            let file: String = try c->text(row)
+            let line: u32 = try c->word(row)
+            let col: u32 = try c->word(row)
+            let in_std: bool = try c->flag(row)
+            if try c->flag(row) || try c->flag(row) {
+                return null
+            }
+            kind = checked::ExprKind.StructLit{
+                fields: out->add_items(fields[0..]),
+                loc: checked::Loc{ file: out->intern(file), line: line, col: col, in_std: in_std },
+                view: false,
+                borrowed: false,
+            }
+        }
+        46 => {
+            if !ty.is_optional() {
+                return null
+            }
+            kind = checked::ExprKind.Null
+        }
+        _ => return null
+    }
+    if try c->flag(row) || try c->flag(row) || try c->wide(row) != 0 {
+        return null
+    }
+    let origin: ?u32 = try c->maybe_word(row)
+    if c.at != row.len() || (origin != null && origin >= offset) {
+        return RowError.Malformed
+    }
+    if origin != null {
+        return null
+    }
+    return out->add_expr(checked::Expr{ type: ty, kind: kind, .. })
+}
