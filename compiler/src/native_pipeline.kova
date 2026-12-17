@@ -126,6 +126,35 @@ pub fn (w: NativePipeline).transport_rows() []NativeTransport in w {
     return w.transported
 }
 
+/// Emit only C's `main`, even when the checked image includes bodies that
+/// this pipeline cannot emit yet. Bind its direct imports by their Plan names;
+/// this is a fragment boundary, not a complete image or a graph ordinal receipt.
+pub fn (w: mut NativePipeline)->written_startup(
+    m: checked::Module,
+    settings: NativeSettings,
+) image::Packet<image::Image>!NativeFault {
+    if settings.plan.release || settings.plan.system_link || settings.plan.sanitizer != 0 {
+        return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development adapter" }
+    }
+    try w->plan_image(m, settings.plan)
+    for gap in w.plan.gap_rows() {
+        if (
+            gap.reason == core::GapReason.StartupParameter
+            || gap.reason == core::GapReason.StartupErrorDisplay
+        ) {
+            return NativeFault.Gap{ gap: gap }
+        }
+    }
+    w.transported->clear()
+    w.native->begin_image(false)
+    let root: core::PlanEntry = w.plan.entry_rows()[0]
+    try w.native->bind_private(w.plan, m, root, 0)
+    w.native.inputs.entry_count = 1
+    var out: ImageBuild = new_image(false)
+    try w.native->emit_startup(w.plan, m, settings, mut out)
+    return out.out
+}
+
 /// Freshly emit a written x86-64 program. There is no replay, cache or
 /// optimiser on this route. Release still uses the release selector and
 /// allocator; it does not run any optimiser pass. When checking used an
@@ -144,10 +173,7 @@ pub fn (w: mut NativePipeline)->written(
             reason: "pack needs a development image without checking heap or lane transport",
         }
     }
-    let planned: !core::PlanFault = w.plan->program(m, settings.plan)
-    if planned.error != null {
-        return NativeFault.Plan{ fault: planned.error }
-    }
+    try w->plan_image(m, settings.plan)
     let gaps: []core::PlanGap = w.plan.gap_rows()
     if gaps.len() != 0 {
         return NativeFault.Gap{ gap: gaps[0] }
@@ -157,21 +183,15 @@ pub fn (w: mut NativePipeline)->written(
         return NativeFault.Refused{ row: STARTUP, reason: gap.clone() }
     }
     var targets = core::CallTargets.new()
-    w.native.events->clear()
     w.transported->clear()
-    w.native.record_graphs = settings.record_graphs
-    w.native.inputs->reset()
-    w.native.bindings->clear()
-    w.native.bindings->open(core::BindingSpace.Private)
+    w.native->begin_image(settings.record_graphs)
     let jobs: []core::PlanEntry = w.plan.entry_rows()
     w.native.inputs.entry_count = u32(jobs.len())
-    var seed_hash = false
     for i, job in jobs {
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let row = u32(i)
         let shape: ?u32 = job.shape
-        let name: ?checked::Text = f.identity
-        if shape == null || name == null {
+        if shape == null {
             return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
         }
         if job.dev_operator {
@@ -200,37 +220,18 @@ pub fn (w: mut NativePipeline)->written(
                     reason: "packed body needs std C or simulated Io",
                 }
             }
-            seed_hash = seed_hash || flags.seed
         } else if f.runtime != null {
             return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
         }
-        let physical: u32 = w.plan.physical_shape(shape)
-        let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, physical)
-        w.native.inputs.entries->put(row, id)
-        w.native.bindings->add(core::BindingSpace.Private, "kova", m.text(name))
+        try w.native->bind_private(w.plan, m, job, row)
         // Translate calls with their logical ABI. The transport rewrite
         // changes both the callers' operands and the bound entries later.
         let result: ?core::Lane = w.plan.shapes.shape(shape).result
         targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
     }
     w.native.inputs->bind_value_runtime()
-    let startup: u32 = w.native.inputs->bind_scalar_startup()
-    let root: core::Shape = w.native.inputs.shapes.shape(w.native.inputs.entries.get(0) ?? 0)
-    var result = ImageBuild{
-        out: image::Packet<image::Image>.new(image::Image.new()),
-        pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
-        release: settings.plan.release,
-    }
-    let meta: ?checked::Image = m.image
-    if meta != null {
-        let h: ?checked::Hashing = meta.hashing
-        if h != null {
-            seed_hash = (
-                seed_hash || w.plan.entry_of(h.seed) != null || w.plan.entry_of(h.bytes) != null
-            )
-        }
-    }
-    try w.native->startup(startup, root.result, settings, seed_hash, mut result)
+    var result: ImageBuild = new_image(settings.plan.release)
+    try w.native->emit_startup(w.plan, m, settings, mut result)
     var pack_link = std_assets::PackLink.new()
     for k, job in jobs {
         let row = u32(k)
@@ -347,24 +348,106 @@ fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Funct
     return result
 }
 
-fn (b: mut NativeBackend)->startup(
-    id: u32,
-    result: ?core::Lane,
+fn new_image(release: bool) ImageBuild {
+    return ImageBuild{
+        out: image::Packet<image::Image>.new(image::Image.new()),
+        pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
+        release: release,
+    }
+}
+
+fn (w: mut NativePipeline)->plan_image(
+    m: checked::Module,
+    settings: core::PlanSettings,
+) !NativeFault {
+    let planned: !core::PlanFault = w.plan->program(m, settings)
+    if planned.error != null {
+        return NativeFault.Plan{ fault: planned.error }
+    }
+}
+
+fn (b: mut NativeBackend)->begin_image(record_graphs: bool) {
+    b.events->clear()
+    b.record_graphs = record_graphs
+    b.inputs->reset()
+    b.bindings->clear()
+    b.bindings->open(core::BindingSpace.Private)
+}
+
+fn (b: mut NativeBackend)->bind_private(
+    p: core::Plan,
+    m: checked::Module,
+    job: core::PlanEntry,
+    row: u32,
+) !NativeFault {
+    let shape: ?u32 = job.shape
+    let name: ?checked::Text = planned_function(p, m, job.function).identity
+    if shape == null || name == null {
+        return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
+    }
+    let physical: u32 = p.physical_shape(shape)
+    let id: u32 = b.inputs.shapes->copy_shape(p.shapes, physical)
+    b.inputs.entries->put(row, id)
+    b.bindings->add(core::BindingSpace.Private, "kova", m.text(name))
+}
+
+fn (b: mut NativeBackend)->emit_startup(
+    plan: core::Plan,
+    m: checked::Module,
     settings: NativeSettings,
-    seed_hash: bool,
     out: mut ImageBuild,
 ) !NativeFault {
+    let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
+    if spec.error != null {
+        return NativeFault.Plan{ fault: spec.error }
+    }
+    if spec == null {
+        return NativeFault.Refused{ row: STARTUP, reason: "unsupported written startup layout" }
+    }
+    let display: ?u32 = spec.display_index()
+    let display_entry: ?u32
+    if display != null {
+        // Only the adapter-only route may import a still unemitted recipe.
+        let entry: u32 = b.inputs.entry_count
+        let name: String = plan.display.entry_rows()[usize(display)].name
+        b.bindings->add(core::BindingSpace.Private, core::DISPLAY_SCOPE, name)
+        b.inputs->bind_startup_display(entry)
+        b.inputs.entry_count = entry + 1
+        display_entry = entry
+    } else {
+        display_entry = null
+    }
+    let id: u32 = b.inputs->bind_written_startup()
+    let root: core::Shape = b.inputs.shapes.shape(b.inputs.entries.get(0) ?? 0)
     var g = core::Graph.new()
     var p = core::Payloads.new()
-    core::scalar_startup(
-        result,
+    spec.lower(
+        root.result,
         settings.plan.trace,
         settings.checked_heap,
-        seed_hash,
+        needs_hash_seed(plan, m),
+        display_entry,
         mut g,
         mut p,
     )
     try b->compile(g, p, id, STARTUP, "", mut out)
+}
+
+fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
+    let meta: ?checked::Image = m.image
+    if meta != null {
+        let h: ?checked::Hashing = meta.hashing
+        if h != null && (p.entry_of(h.seed) != null || p.entry_of(h.bytes) != null) {
+            return true
+        }
+    }
+    for job in p.entry_rows() {
+        let flags: ?std_assets::PackFlags = planned_function(p, m, job.function).pack_flags
+        if flags != null && flags.seed {
+            return true
+        }
+    }
+    return false
 }
 
 fn (b: mut NativeBackend)->compile(

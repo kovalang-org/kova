@@ -1,17 +1,108 @@
 //! The written program adapter. It owns no checked body: Plan supplies the
 //! private root prototype and the image supplies the runtime startup choices.
 
+import kova_selfhost::checked
+
 pub const WRITTEN_MAIN_SCOPE: String = "C"
 pub const WRITTEN_MAIN_NAME: String = "main"
 
 const EXIT_CODE: Lane = Lane.Int{ bits: 32, signed: true }
 
-/// A scalar `main` taking no arguments or `Io`.
-pub fn scalar_startup(
+pub struct Startup {
+    argv: bool = false,
+    io: ?StartupIo = null,
+    failure: ?StartupFailure = null,
+}
+
+struct StartupIo {
+    extent: checked::Layout,
+    exposed: bool,
+}
+
+struct StartupFailure {
+    result: checked::Layout,
+    error_type: checked::Type,
+    has_status: bool,
+    display: u32,
+}
+
+/// Admit the layouts used by the written adapter. Error values with payloads
+/// need the general projection and cleanup path, not the tag-only copy here.
+pub fn (p: Plan).startup_spec(m: checked::Module) ?Startup!PlanFault {
+    let root: PlanEntry = p.entries[0]
+    let f: checked::Function = try p.function_row(m, root.function)
+    if f.place != checked::ResultPlace.None {
+        return null
+    }
+    var spec = Startup{ argv: p.root_args != null, .. }
+    let world: ?checked::ValueType = p.root_io
+    if world != null {
+        let form: ?ValueLayout = try p.value_layout(m, world)
+        let stored: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: world.source, .. },
+        )
+        if form == null || stored == null || !stored.is_home() {
+            return null
+        }
+        spec.io = StartupIo{ extent: stored.extent(), exposed: form == ValueLayout.Address }
+    }
+    let ret: ?checked::Type = f.ret
+    if ret == null || ret == checked::TYPE_U8 {
+        return spec
+    }
+    if !p.root_error || !root.result_home {
+        return null
+    }
+    let err = checked::ValueType{ source: ret.union_error(), .. }
+    let named: ?u32 = err.source.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null || decl.needs_drop {
+        return null
+    }
+    for variant in m.variant_run(variants) {
+        if variant.fields.count != 0 {
+            return null
+        }
+    }
+    let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: ret, .. })
+    let error_layout: ?ValueLayout = try p.value_layout(m, err)
+    let display: ?u32 = p.display.index.get(display_key(err, false))
+    if layout == null || error_layout == null || display == null {
+        return null
+    }
+    let tag = checked::Layout{ size: u64(ENUM_TAG.bytes()), align: u64(ENUM_TAG.bytes()) }
+    let bytes: checked::Layout = error_layout.extent()
+    if !layout.is_home() || bytes.size != tag.size || bytes.align != tag.align {
+        return null
+    }
+    spec.failure = StartupFailure{
+        result: layout.extent(),
+        error_type: err.source,
+        has_status: ret.union_value() == checked::TYPE_U8,
+        display: display,
+    }
+    return spec
+}
+
+pub fn (s: Startup).display_index() ?u32 {
+    let failure: ?StartupFailure = s.failure
+    if failure == null {
+        return null
+    }
+    return failure.display
+}
+
+pub fn (s: Startup).lower(
     result: ?Lane,
     trace: bool,
     checked_heap: bool,
     seed_hash: bool,
+    display_entry: ?u32,
     g: mut Graph,
     p: mut Payloads,
 ) {
@@ -20,63 +111,215 @@ pub fn scalar_startup(
     if trace {
         g.trace = Trace.Stop
     }
-    let start: u32
     if checked_heap {
-        start = runtime("start_checked")
+        g->runtime_effect(mut p, "start_checked", [])
     } else {
-        start = runtime("start")
+        g->runtime_effect(mut p, "start", [])
     }
-    g->effect(Op.RuntimeCall{ call: p->add_call(CallRow{ callee: start, .. }) })
     if seed_hash {
-        let seed: CallId = p->add_call(CallRow{ callee: runtime("start_hash"), .. })
-        g->effect(Op.RuntimeCall{ call: seed })
+        g->runtime_effect(mut p, "start_hash", [])
     }
-    let file: Run<u8> = p->add_data(WRITTEN_MAIN_NAME)
-    let site: SiteId = p->add_site(
-        Site{ file: file, line: 0, col: 0, inherited: false, untraced: false, relayed: false },
-    )
-    let root: CallId = p->add_call(CallRow{ callee: 0, site: site, .. })
-    let exit: BlockId
-    let args: Run<ValueId>
-    if result == null {
-        g->effect(Op.Call{ call: root })
-        exit = g->block_with([])
-        args = Run<ValueId>{ .. }
+    let argc = ValueId{ index: 0 }
+    let items: ?ValueId
+    let count: ?ValueId
+    if s.argv {
+        let argv: CallId = p->runtime_row("native_argv", [argc, ValueId{ index: 1 }])
+        items = g->emit(Lane.Ptr, Op.RuntimeCall{ call: argv })
+        count = g->emit(WORD, Op.Convert{ value: argc })
     } else {
+        items = null
+        count = null
+    }
+    var args = List<ValueId>.new()
+    let failure: ?StartupFailure = s.failure
+    let result_home: ?ValueId
+    if failure != null {
+        result_home = g->storage(u32(failure.result.size), u32(failure.result.align))
+        args->push(result_home)
+    } else {
+        result_home = null
+    }
+    if items != null && count != null {
+        let home: ValueId = g->storage(u32(SLICE_BYTES), WORD.bytes())
+        g->write(home, items)
+        let at: ValueId = g->byte_address(home, WORD.bytes())
+        g->write(at, count)
+        args->push(home)
+    }
+    let world: ?StartupIo = s.io
+    if world != null {
+        let home: ValueId = g->slot_address(
+            SlotRow{
+                size: u32(world.extent.size),
+                alignment: u32(world.extent.align),
+                exposed: world.exposed,
+                stored: checked::VOID.word(),
+                ..
+            },
+        )
+        g->zero_extent(
+            home,
+            Extent{ size: u32(world.extent.size), alignment: u32(world.extent.align) },
+        )
+        args->push(home)
+    }
+    let site: SiteId = p->startup_site()
+    let operands: Run<ValueId> = p->add_values(args[0..])
+    let root: CallId = p->add_call(CallRow{ callee: 0, args: operands, site: site, .. })
+    let exit: BlockId
+    let has_status: bool = result != null || failure != null
+    if result != null {
         let value: ValueId = g->emit(result, Op.Call{ call: root })
         exit = g->block_with([result])
-        args = p->add_values([value])
-    }
-    g->end(Term.Jump{ to: exit, args: args })
-    g->begin(exit)
-    let status: ValueId
-    if result == null {
-        status = g->emit(EXIT_CODE, Op.Iconst{ bits: 0 })
+        g->jump_value(mut p, exit, value)
     } else {
-        let value = ValueId{ index: g.block_rows()[usize(exit.index)].params.start }
+        g->effect(Op.Call{ call: root })
+        if failure == null {
+            exit = g->block_with([])
+            g->end(Term.Jump{ to: exit, args: Run<ValueId>{ .. } })
+        } else {
+            if result_home == null || display_entry == null {
+                panic("missing startup result or display binding")
+            }
+            exit = g->result_exit(mut p, failure, result_home, display_entry, trace, site)
+        }
+    }
+    g->begin(exit)
+    if items != null {
+        g->runtime_effect(mut p, "free", [items])
+    }
+    let status: ValueId
+    if has_status {
+        let value = ValueId{ index: g.basic(exit).params.start }
         status = g->emit(EXIT_CODE, Op.Convert{ value: value })
+    } else {
+        status = g->emit(EXIT_CODE, Op.Iconst{ bits: 0 })
     }
     if checked_heap {
-        let values: Run<ValueId> = p->add_values([status])
-        let hook: CallId = p->add_call(
-            CallRow{ callee: runtime("native_status"), args: values, .. },
-        )
-        let code: ValueId = g->emit(EXIT_CODE, Op.RuntimeCall{ call: hook })
-        g->end(Term.Ret{ value: code })
-        return
+        let hook: CallId = p->runtime_row("native_status", [status])
+        let checked_status: ValueId = g->emit(EXIT_CODE, Op.RuntimeCall{ call: hook })
+        g->end(Term.Ret{ value: checked_status })
+    } else {
+        g->end(Term.Ret{ value: status })
     }
-    g->end(Term.Ret{ value: status })
 }
 
-pub fn (v: mut VerifyInputs)->bind_scalar_startup() u32 {
+fn (g: mut Graph)->result_exit(
+    p: mut Payloads,
+    failure: StartupFailure,
+    home: ValueId,
+    display: u32,
+    trace: bool,
+    site: SiteId,
+) BlockId {
+    let offset: u32 = sum_tag_offset(failure.result)
+    let tag: ValueId = g->byte_address(home, offset)
+    let failed: ValueId = g->emit(Lane.Bool, Op.Load{ pointer: tag })
+    let good: BlockId = g->block([])
+    let bad: BlockId = g->block([])
+    g->end(Term.Branch{ cond: failed, yes: bad, no: good })
+    g->begin(good)
+    let code: ValueId
+    if failure.has_status {
+        code = g->emit(STATUS, Op.Load{ pointer: home })
+    } else {
+        code = g->emit(STATUS, Op.Iconst{ bits: 0 })
+    }
+    let exit: BlockId = g->block_with([STATUS])
+    g->jump_value(mut p, exit, code)
+    g->begin(bad)
+    let err: ValueId = g->slot_address(
+        SlotRow{
+            size: ENUM_TAG.bytes(),
+            alignment: ENUM_TAG.bytes(),
+            exposed: true,
+            stored: failure.error_type.word(),
+            ..
+        },
+    )
+    let value: ValueId = g->emit(ENUM_TAG, Op.Load{ pointer: home })
+    g->write(err, value)
+    if trace {
+        let at: ValueId = g->byte_address(home, offset)
+        let ticket: ValueId = g->emit(ENUM_TAG, Op.Load{ pointer: at })
+        g->runtime_effect(mut p, "error_trace_capture", [ticket])
+    }
+    let buffer: ValueId = g->slot_address(
+        SlotRow{
+            size: STRING_EXTENT.size,
+            alignment: STRING_EXTENT.alignment,
+            exposed: true,
+            stored: checked::VOID.word(),
+            ..
+        },
+    )
+    let empty: Run<u8> = p->add_data([])
+    let bytes: ValueId = g->emit(Lane.Ptr, Op.DataAddr{ bytes: empty })
+    g->init_text(buffer, bytes, 0)
+    let operands: Run<ValueId> = p->add_values([buffer, err])
+    let call: CallId = p->add_call(CallRow{ callee: display, args: operands, site: site, .. })
+    g->effect(Op.Call{ call: call })
+    let newline: Run<u8> = p->add_data("\n")
+    let line: ValueId = g->emit(Lane.Ptr, Op.DataAddr{ bytes: newline })
+    let len: ValueId = g->emit(WORD, Op.Iconst{ bits: 1 })
+    g->runtime_effect(mut p, "text_put", [buffer, line, len])
+    if trace {
+        g->runtime_effect(mut p, "error_trace_stderr", [buffer])
+    } else {
+        g->runtime_effect(mut p, "text_stderr", [buffer])
+    }
+    let status: ValueId = g->emit(STATUS, Op.Iconst{ bits: 1 })
+    g->jump_value(mut p, exit, status)
+    return exit
+}
+
+fn (p: mut Payloads)->startup_site() SiteId {
+    let file: Run<u8> = p->add_data(WRITTEN_MAIN_NAME)
+    return p->add_site(
+        Site{ file: file, line: 0, col: 0, inherited: false, untraced: false, relayed: false },
+    )
+}
+
+fn (p: mut Payloads)->runtime_row(name: String, args: []ValueId) CallId {
+    let values: Run<ValueId> = p->add_values(args)
+    return p->add_call(CallRow{ callee: runtime(name), args: values, .. })
+}
+
+fn (g: mut Graph)->runtime_effect(p: mut Payloads, name: String, args: []ValueId) {
+    let call: CallId = p->runtime_row(name, args)
+    g->effect(Op.RuntimeCall{ call: call })
+}
+
+fn (g: mut Graph)->jump_value(p: mut Payloads, to: BlockId, value: ValueId) {
+    let args: Run<ValueId> = p->add_values([value])
+    g->end(Term.Jump{ to: to, args: args })
+}
+
+pub fn (v: mut VerifyInputs)->bind_written_startup() u32 {
     let proc: u32 = v.shapes->scalar_prototype([EXIT_CODE, Lane.Ptr], EXIT_CODE, true)
     let no_args: u32 = v.shapes->scalar_prototype([], null, true)
-    let status: u32 = v.shapes->scalar_prototype([EXIT_CODE], EXIT_CODE, true)
     v.runtime->put(runtime("start"), no_args)
     v.runtime->put(runtime("start_checked"), no_args)
     v.runtime->put(runtime("start_hash"), no_args)
-    v.runtime->put(runtime("native_status"), status)
+    v->bind_runtime("native_status", [EXIT_CODE], EXIT_CODE)
+    v->bind_runtime("native_argv", [EXIT_CODE, Lane.Ptr], Lane.Ptr)
+    let one_ptr: u32 = v.shapes->scalar_prototype([Lane.Ptr], null, true)
+    v.runtime->put(runtime("free"), one_ptr)
+    v.runtime->put(runtime("text_stderr"), one_ptr)
+    v.runtime->put(runtime("error_trace_stderr"), one_ptr)
+    v->bind_runtime("error_trace_capture", [ENUM_TAG], null)
+    v->bind_runtime("text_put", [Lane.Ptr, Lane.Ptr, WORD], null)
     return proc
+}
+
+pub fn (v: mut VerifyInputs)->bind_startup_display(entry: u32) {
+    let id: u32 = v.shapes->scalar_prototype([Lane.Ptr, Lane.Ptr], null, false)
+    v.entries->put(entry, id)
+}
+
+fn (v: mut VerifyInputs)->bind_runtime(name: String, params: []Lane, result: ?Lane) {
+    let id: u32 = v.shapes->scalar_prototype(params, result, true)
+    v.runtime->put(runtime(name), id)
 }
 
 fn (p: mut Prototypes)->scalar_prototype(params: []Lane, result: ?Lane, foreign: bool) u32 {

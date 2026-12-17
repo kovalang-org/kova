@@ -1,5 +1,6 @@
-//! Start at the checked-image seam. Compare the whole development image or
-//! the release transport graph boundary. Expected outputs never feed codegen.
+//! Start at the checked-image seam. Compare the whole development image,
+//! its startup fragment, or the release transport graphs. Expected outputs
+//! never feed codegen.
 
 import std
 import std::fs
@@ -11,6 +12,8 @@ import kova_selfhost::core
 import kova_selfhost::image
 import kova_selfhost::seam
 import kova_selfhost::std_assets
+
+const KFR_MAGIC: String = "KFR\x01"
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
@@ -72,7 +75,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         start = 2
     }
     if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts transport:DIR or refuse:REASON:DIR)")
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, transport:DIR or refuse:REASON:DIR)")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -84,6 +87,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
     var w = kova_selfhost::NativePipeline.new()
     for arg in args[start..] {
         let transport: bool = receipt && arg.starts_with("transport:")
+        let startup: bool = receipt && arg.starts_with("startup:")
         let refuse: ?std::Cut
         if receipt && arg.starts_with("refuse:") {
             refuse = arg["refuse:".len()..].cut(":")
@@ -96,6 +100,8 @@ fn run(args: []String, io: std::Io) !std::IoError {
         let dir: String
         if transport {
             dir = arg["transport:".len()..]
+        } else if startup {
+            dir = arg["startup:".len()..]
         } else if refuse != null {
             dir = refuse.after
         } else {
@@ -135,7 +141,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             panic("${dir}: expected no pack or only a written pack")
         }
         let pack_open: bool = forms == std_assets::Opened.Written
-        if pack_open && installed == null {
+        if pack_open && installed == null && !startup {
             panic("${dir}: replay needs the reference install's written pack")
         }
         let module: checked::Module = checked_module(own f, dir)
@@ -152,7 +158,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             },
             checked_heap: options.checked_heap,
             literal_switches: (options.settings & 2) != 0,
-            record_graphs: receipt && !transport && refuse == null,
+            record_graphs: receipt && !transport && !startup && refuse == null,
             record_transport: transport,
             raw_access_lines: options.passes == 0,
             // Lowering policy: forward-snapshots, path-leaves or memory;
@@ -163,6 +169,14 @@ fn run(args: []String, io: std::Io) !std::IoError {
             && options.sanitizer == 0,
             input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
             hoist_invariants: (options.passes & 0x1000) != 0,
+        }
+        if startup {
+            let adapter: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(module, settings)
+            if adapter.error != null {
+                panic("${dir}: ${adapter.error}")
+            }
+            try startup_receipt(dir, adapter, io)
+            continue
         }
         if receipt && pack_open && refuse == null {
             let absent: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written(
@@ -239,6 +253,51 @@ fn run(args: []String, io: std::Io) !std::IoError {
     }
 }
 
+/// KFR rows are self-delimiting. Once the first encoded row matches bytes
+/// exactly, the next row cannot be part of it. Leave the rest on disk.
+fn startup_receipt(dir: String, got: image::Packet<image::Image>, io: std::Io) !std::IoError {
+    if got.rows.fragments().len() != 1 {
+        panic("${dir}: expected exactly one emitted adapter")
+    }
+    let row: List<u8> = encoded(got, 0)
+    let file = try fs::FileReader.open("${dir}/fragments-0.kfr", io)
+    var prefix = List<u8>.filled(8 + row.len(), 0)
+    try file.read_exact_at(0, mut prefix[0..], io)
+    let remaining: ?u32 = adapter_remainder(row, prefix)
+    if remaining == null {
+        var byte: usize = 0
+        for byte < row.len() && row[byte] == prefix[8 + byte] {
+            byte += 1
+        }
+        if byte == row.len() {
+            panic("${dir}: invalid or empty startup KFR header")
+        }
+        panic("${dir}: startup KFR differs (first differing row byte ${byte})")
+    }
+    if adapter_remainder(row, prefix[0..<prefix.len() - 1]) != null {
+        panic("${dir}: startup comparison accepted a truncated row")
+    }
+    prefix[8] = prefix[8] ^ 1
+    if adapter_remainder(row, prefix) != null {
+        panic("${dir}: startup comparison accepted a changed row")
+    }
+    try stdout::print(
+        "${dir}: startup only: 1 fragment (C:main) matched byte for byte (${row.len()} bytes) with recorded checked inputs; ${remaining} other reference fragments not compared (KFR header count); change/truncation controls rejected\n",
+        io,
+    )
+}
+
+fn adapter_remainder(row: []u8, prefix: []u8) ?u32 {
+    if prefix.len() < 8 || prefix[0..<4] != KFR_MAGIC.bytes() || prefix[8..] != row {
+        return null
+    }
+    let count: u32 = u32.from_little_endian(prefix[4..<8])
+    if count == 0 {
+        return null
+    }
+    return count - 1
+}
+
 fn matches_refusal(fault: ?kova_selfhost::NativeFault, reason: String) bool {
     if fault == null {
         return false
@@ -287,7 +346,7 @@ fn pack_order(
 /// Compare each row as bytes in image order, including imports, fixups, and
 /// PC rows. Return the first failed ordinal, including a missing/extra row.
 fn difference(got: image::Packet<image::Image>, file: []u8) ?usize {
-    if file.len() < 8 || file[0..<4] != "KFR\x01".bytes() {
+    if file.len() < 8 || file[0..<4] != KFR_MAGIC.bytes() {
         return 0
     }
     let opened: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
@@ -318,7 +377,7 @@ fn encoded(packet: image::Packet<image::Image>, row: usize) List<u8> {
 }
 
 fn altered(packet: image::Packet<image::Image>, n: usize, swap: ?usize) List<u8> {
-    var bytes: List<u8> = "KFR\x01".bytes().clone()
+    var bytes: List<u8> = KFR_MAGIC.bytes().clone()
     bytes->append(u32.to_little_endian(u32(n)))
     for i in 0..<n {
         var row: usize = i
