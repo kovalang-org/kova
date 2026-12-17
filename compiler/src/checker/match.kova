@@ -279,6 +279,7 @@ struct ArmInfo {
     block: bool,
     takes_null: bool = false,
     takes_values: bool = false,
+    variant: ?u32 = null,
 }
 
 /// A span of values of the built `match`, and the block that takes it.
@@ -302,8 +303,10 @@ struct MatchState {
     values: u32,
     strings: u32,
     null_block: ?checked::BlockId = null,
-    /// The bare immutable optional formal that the arms can narrow.
-    formal: ?usize = null,
+    /// An immutable local whose optional or enum payload an arm can prove.
+    local: ?usize = null,
+    /// The enclosing variant proof for `local`, restored at each arm's end.
+    prior_variant: ?checked::ArmId = null,
     /// The immutable result behind `.error`, if the subject is its projection.
     result: ?usize = null,
     /// The subject was already narrowed before this match.
@@ -335,7 +338,7 @@ struct MatchScan {
 
 const MATCH_SCAN_BYTES: usize = 384
 
-const ARM_INFO_BYTES: usize = 2
+const ARM_INFO_BYTES: usize = 12
 
 const ARM_VALUES_BYTES: usize = 72
 
@@ -380,18 +383,14 @@ fn scalar_optional(t: checked::Type) bool {
     return t.is_optional() && scalar(t.item())
 }
 
+/// Plain optionals whose tags, including an explicit `null`, are known.
+fn (input: BodyInput).plain_match_optional(t: checked::Type) bool {
+    return t.is_optional() && (scalar(t.base()) || input.enum_row(t.base(), true) != null)
+}
+
 /// Optional formals whose tags and patterns this checker can read.
 fn (input: BodyInput).match_formal(t: checked::Type) bool {
-    if !t.is_optional() {
-        return false
-    }
-    let item: checked::Type = t.base()
-    return (
-        item.is_int()
-        || item == checked::STRING
-        || item == checked::BOOL
-        || input.enum_row(item, true) != null
-    )
+    return input.plain_match_optional(t) || (t.is_optional() && t.base() == checked::STRING)
 }
 
 fn (w: mut BodyWorkspace)->match_subject_value(
@@ -436,7 +435,7 @@ fn (w: mut BodyWorkspace)->match_subject_value(
         ast::ExprKind.Name => {
             let local: ?usize = w.find_local(source, source.spelling(node.kind.text))
             if local != null && w.decls[local].type.is_optional() {
-                return try w->read_optional_formal(
+                return try w->read_optional_local(
                     mut out,
                     source,
                     input,
@@ -460,8 +459,8 @@ fn (w: mut BodyWorkspace)->match_subject_value(
     )
 }
 
-/// Optional scalar payloads are read in place, with no runtime check.
-fn (w: mut BodyWorkspace)->read_optional_formal(
+/// Proved optional payloads are read in place, with no runtime check.
+fn (w: mut BodyWorkspace)->read_optional_local(
     out: mut checked::Bodies,
     source: diag::Source,
     input: BodyInput,
@@ -482,7 +481,11 @@ fn (w: mut BodyWorkspace)->read_optional_formal(
         return base
     }
     let ty: checked::Type = w.decls[local].type
-    if !ty.item().is_int() && input.types.c_function(ty) == null && !input.optional_parts(ty) {
+    if (
+        !input.plain_match_optional(ty)
+        && input.types.c_function(ty) == null
+        && !input.optional_parts(ty)
+    ) {
         w.refused = "a narrowed optional payload outside the slice"
         return BodyError.OutsideSlice
     }
@@ -498,9 +501,9 @@ fn (m: MoveState).non_null(local: usize) ?NonNull {
     return m.flows[local].non_null
 }
 
-/// Path projections and optionals that could be written need invalidation
-/// at writes and borrows. Only immutable formals participate here.
-fn (w: BodyWorkspace).narrowable_formal(
+/// Writable roots and projected aliases need invalidation at writes and
+/// borrows. An immutable formal or a local copy has no such aliases.
+fn (w: BodyWorkspace).match_proof_local(
     source: diag::Source,
     arena: ast::Arena,
     e: ast::ExprRef,
@@ -510,9 +513,14 @@ fn (w: BodyWorkspace).narrowable_formal(
         ast::ExprKind.Name => {
             let i: ?usize = w.find_local(source, source.spelling(node.kind.text))
             if i != null {
-                let t: checked::Type = w.decls[i].type
-                let mode: ?ParamMode = w.decls[i].param
-                if mode != null && mode != ParamMode.Mut && t.is_optional() {
+                let l: LocalDecl = w.decls[i]
+                if (
+                    l.param == ParamMode.Borrow
+                    || (l.param == ParamMode.Own && l.type.is_optional())
+                ) {
+                    return i
+                }
+                if l.param == null && !l.mutable && scalar_optional(l.type) {
                     return i
                 }
             }
@@ -787,15 +795,21 @@ fn (w: mut BodyWorkspace)->match_head(
         w.frames->push(CheckFrame.Scope{ scope: parent })
         return
     }
-    let formal: ?usize = w.narrowable_formal(source, arena, m.subject)
+    let local: ?usize = w.match_proof_local(source, arena, m.subject)
     let result: ?usize = w.matched_result(source, arena, m.subject)
     let non_null: ?NonNull
-    if formal != null {
-        non_null = w.moves.non_null(formal)
+    if local != null && w.decls[local].type.is_optional() {
+        non_null = w.moves.non_null(local)
     } else if result != null {
         non_null = w.moves.error_proof(result)
     } else {
         non_null = null
+    }
+    let prior_variant: ?checked::ArmId
+    if local == null {
+        prior_variant = null
+    } else {
+        prior_variant = w.decls[local].variant_arm
     }
     let state = MatchState{
         node: m,
@@ -807,7 +821,8 @@ fn (w: mut BodyWorkspace)->match_head(
         infos: u32(w.match_arms.len()),
         values: u32(w.match_values.len()),
         strings: u32(w.match_strings.len()),
-        formal: formal,
+        local: local,
+        prior_variant: prior_variant,
         result: result,
         non_null: non_null,
         unreached: w.unreached,
@@ -844,8 +859,28 @@ fn (w: mut BodyWorkspace)->match_head(
         optional = t
         t = t.item()
         if t.is_optional() {
-            w.refused = "a `match` on a nested optional, whose edit unwraps one level first"
-            return BodyError.OutsideSlice
+            if local == null || non_null != null {
+                w.refused = "a nested optional match with a projected, temporary or already narrowed subject"
+                return BodyError.OutsideSlice
+            }
+            let leave: String
+            if input.scope.is_test_file {
+                leave = "panic(\"${text} is null\")"
+            } else if input.result != null && !w.iterator_body {
+                leave = "return …"
+            } else {
+                leave = "return"
+            }
+            diagnostics->add(
+                source,
+                node.start,
+                "not-built",
+                "`${text}` is ${diag::an(input.types.type_name(subject_type))}, and a `match` on an optional of an optional is not built: its `null` arm couldn't say which null it takes",
+                "test it first, as in `if ${text} == null { ${leave} }`, then write `match ${text} {`, whose `null` arm takes the inner null",
+            )
+            w->unchecked_arms(source, arena, m, mut diagnostics)
+            w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+            return
         }
         if !t.is_int() && t != checked::STRING && input.enum_row(t, true) == null {
             diagnostics->add(
@@ -1448,6 +1483,7 @@ fn (w: mut BodyWorkspace)->scan_match(
         let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
         var takes_null: bool = false
         var takes_values: bool = false
+        var variant: ?u32 = null
         for n, pat in patterns {
             let line: u32 = source.line_col(pat.start).line
             if is_null_pattern(arena, pat) {
@@ -1497,6 +1533,13 @@ fn (w: mut BodyWorkspace)->scan_match(
             var state: Alternative = Alternative.Dead
             match p {
                 PatternValue.Values => {
+                    if (
+                        scan.domain.kind == DomainKind.Variants
+                        && patterns.len() == 1
+                        && p.span.lo == p.span.hi
+                    ) {
+                        variant = u32(p.span.lo.lo)
+                    }
                     if diagnostics.items.len() != before {
                         scan.reported = true
                     }
@@ -1600,7 +1643,13 @@ fn (w: mut BodyWorkspace)->scan_match(
             }
         }
         w.match_arms->push(
-            ArmInfo{ live: live, block: block, takes_null: takes_null, takes_values: takes_values },
+            ArmInfo{
+                live: live,
+                block: block,
+                takes_null: takes_null,
+                takes_values: takes_values,
+                variant: variant,
+            },
         )
         if block {
             scan.block += 1
@@ -3425,9 +3474,21 @@ fn (w: mut BodyWorkspace)->next_match_arm(
     // Each block starts from the state after the value; an arm that never
     // matches is code that can't be reached.
     w.moves->arm_start()
-    let formal: ?usize = state.formal
-    if formal != null && state.non_null == null && info.takes_values && !info.takes_null {
-        w.moves.flows[formal].non_null = NonNull{ at: state.at, kind: NonNullKind.Arm }
+    let local: ?usize = state.local
+    if local != null {
+        let declared: LocalDecl = w.decls[local]
+        if (
+            declared.type.is_optional()
+            && state.non_null == null
+            && info.takes_values
+            && !info.takes_null
+        ) {
+            w.moves.flows[local].non_null = NonNull{ at: state.at, kind: NonNullKind.Arm }
+        }
+        let variant: ?u32 = info.variant
+        if variant != null && declared.param == ParamMode.Borrow {
+            w.decls[local].variant_arm = out->add_arm(checked::VariantArm{ index: variant })
+        }
     }
     let result: ?usize = state.result
     if result != null && info.takes_null != info.takes_values {
@@ -3567,6 +3628,10 @@ fn (w: mut BodyWorkspace)->match_arm_ended(
         _ => panic("an arm of a `match` outside its `match`")
     }
     var state: MatchState = found
+    let local: ?usize = state.local
+    if local != null {
+        w.decls[local].variant_arm = state.prior_variant
+    }
     let k: usize = usize(state.next) - 1
     let info: ArmInfo = w.match_arms.at(usize(state.infos) + k)
     w.unreached = state.unreached

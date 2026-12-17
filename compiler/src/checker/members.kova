@@ -399,6 +399,10 @@ fn (w: mut BodyWorkspace)->field_read(
             _ => panic("a field read of something other than a field")
         }
     }
+    let enum_type: ?u32 = input.enum_row(out.expr(v).type, true)
+    if enum_type != null {
+        return try w->variant_field(mut out, src, arena, input, e, v, enum_type, mut diags)
+    }
     let end: ?MemberField = w.channel_projection(src, arena, input, node, out, v)
     if end != null {
         return end.project(mut out, v, null)
@@ -439,6 +443,76 @@ fn (w: mut BodyWorkspace)->field_read(
         }
     }
     return result
+}
+
+/// Resolve a scalar variant field of an immutable formal. The field does
+/// not change the enum's type; the field edge names the arm that proves it.
+fn (w: mut BodyWorkspace)->variant_field(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+    value: checked::ExprId,
+    ty: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let object: ast::ExprRef
+    let name: ast::Name
+    match e.kind {
+        ast::ExprKind.Field => {
+            object = e.kind.object
+            name = e.kind.name
+        }
+        _ => panic("a variant member that is not a field")
+    }
+    let local: ?usize = w.match_proof_local(src, arena, object)
+    if local == null || w.decls[local].param != ParamMode.Borrow {
+        w.refused = "a variant member outside an immutable enum formal"
+        return BodyError.OutsideSlice
+    }
+    let row: TypeRow = input.types.row(ty)
+    let variants: ?List<Variant> = row.variants
+    if variants == null {
+        panic("a variant member of a non-enum")
+    }
+    let field: String = name.text(src)
+    let arm: ?checked::ArmId = w.decls[local].variant_arm
+    if arm != null {
+        let selected: u32 = out.arm(arm).index
+        for position, member in variants[usize(selected)].fields {
+            if member.name == field {
+                return out->add_expr(
+                    checked::Expr{
+                        type: member.type,
+                        kind: checked::ExprKind.Field{
+                            object: value,
+                            index: u32(position),
+                            arm: arm,
+                        },
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    for v in variants {
+        for member in v.fields {
+            if member.name == field {
+                let x: String = expr_text(src, arena, object)
+                diags->add(
+                    src,
+                    name.start,
+                    "enum-field",
+                    "`${x}` is ${diag::an(row.name)}, an enum, and the fields of its variants are reached with a `match`",
+                    "read `${x}.${field}` in a `match ${x}` arm whose sole pattern is `${row.name}.${v.name.text}`",
+                )
+                return w->err(mut out)
+            }
+        }
+    }
+    w.refused = "an enum member other than a declared variant field"
+    return BodyError.OutsideSlice
 }
 
 struct MemberField {
