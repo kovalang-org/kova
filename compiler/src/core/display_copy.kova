@@ -1,0 +1,190 @@
+//! A written formatter either borrows the displayed address or takes its
+//! own receiver. Copy views of owning records install each field as a view.
+
+import kova_selfhost::checked
+
+fn (w: mut BodyLowering)->display_operand(
+    m: checked::Module,
+    plan: Plan,
+    shown: checked::ValueType,
+    formal: checked::ValueType,
+    input: ValueId,
+) ValueId!LowerFault {
+    let stored: ?ValueLayout!PlanFault = plan.value_layout(m, shown)
+    let layout: ?ValueLayout!PlanFault = plan.value_layout(m, formal)
+    if layout.error != null || stored.error != null || layout == null || stored == null {
+        return LowerFault.BadPlan
+    }
+    if layout == ValueLayout.Address {
+        return input
+    }
+    var source: ValueId = input
+    var backing: checked::ValueType = shown
+    if stored == ValueLayout.Address {
+        source = w->read(Lane.Ptr, input)
+        backing.mode = checked::Mode.Value
+    }
+    match layout {
+        ValueLayout.Lane => return w->read(layout.lane, source)
+        ValueLayout.Home => {
+            let offered: ?ValueLayout!PlanFault = plan.value_layout(m, backing)
+            if offered.error != null || offered != layout || backing.source != formal.source {
+                return Form.Display.unsupported()
+            }
+            // The incoming address belongs to the caller, not to the formal.
+            let extent: Extent = layout.display_extent()
+            let dest = Layout.Object{ extent: extent }
+            let home: ValueId = w->reserve(formal, dest)
+            let copy = DisplayCopy{ dest: home, source: source }
+            try w->install_display_view(m, plan, formal, layout, copy)
+            return home
+        }
+        _ => return Form.Display.unsupported()
+    }
+}
+
+struct DisplayCopy {
+    dest: ValueId,
+    source: ValueId,
+}
+
+struct DisplayCopyFields {
+    copy: DisplayCopy,
+    fields: checked::Run<checked::Field>,
+    end: u64 = 0,
+}
+
+/// Descend only into copy views whose owners need normalization. Plain
+/// records, slice descriptors and enum payloads keep their typed copy.
+fn (w: mut BodyLowering)->install_display_view(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    layout: ValueLayout,
+    copy: DisplayCopy,
+) !LowerFault {
+    var pending = List<DisplayCopyFields>.new()
+    try w->display_view_member(m, plan, ty, layout, copy, mut pending)
+    for let head = pending->pop() {
+        let field: checked::Field = m.field_run(head.fields)[0]
+        let extent: ?checked::Layout!PlanFault = plan.field_extent(m, field)
+        let view = checked::ValueType{ source: field.type, mode: checked::Mode.ReadView }
+        let held: ?ValueLayout!PlanFault = plan.value_layout(m, view)
+        if extent.error != null || held.error != null || extent == null || held == null {
+            return LowerFault.BadPlan
+        }
+        if field.indirect_ || extent != held.extent() {
+            return Form.Display.unsupported()
+        }
+        let offset: u64 = align_to(head.end, extent.align)
+        if head.fields.count > 1 {
+            pending->push(
+                DisplayCopyFields{
+                    copy: head.copy,
+                    fields: checked::Run<checked::Field>{
+                        start: head.fields.start + 1,
+                        count: head.fields.count - 1,
+                    },
+                    end: offset + extent.size,
+                },
+            )
+        }
+        let from: ValueId = w->item_address(head.copy.source, u32(offset))
+        let to: ValueId = w->item_address(head.copy.dest, u32(offset))
+        try w->display_view_member(
+            m,
+            plan,
+            view,
+            held,
+            DisplayCopy{ dest: to, source: from },
+            mut pending,
+        )
+    }
+}
+
+fn (w: mut BodyLowering)->display_view_member(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    layout: ValueLayout,
+    copy: DisplayCopy,
+    pending: mut List<DisplayCopyFields>,
+) !LowerFault {
+    let shape: ValueShape!PlanFault = plan.value_shape(m, ty)
+    if shape.error != null {
+        return LowerFault.BadPlan
+    }
+    match shape {
+        ValueShape.CopyView => {
+            let decl: ?checked::TypeDecl = declaration(m, ty.source)
+            if decl == null {
+                return LowerFault.BadPlan
+            }
+            if decl.variants == null && decl.needs_drop {
+                if decl.fields.count != 0 {
+                    pending->push(DisplayCopyFields{ copy: copy, fields: decl.fields, .. })
+                }
+                return
+            }
+        }
+        ValueShape.String => {
+            let dest = Layout.Object{ extent: layout.display_extent() }
+            try w->install(m, ty, dest, copy.dest, Repr.Place{ address: copy.source })
+            return
+        }
+        _ => {}
+    }
+    try w->copy_display_storage(m, plan, ty, layout, copy)
+}
+
+/// Copy payload bytes before their presence tags, without testing the tags.
+/// Optional storage uses the stored layout of its payload, not another
+/// field-by-field view installation (even for an optional String).
+fn (w: mut BodyLowering)->copy_display_storage(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    layout: ValueLayout,
+    copy: DisplayCopy,
+) !LowerFault {
+    var at: checked::ValueType = ty
+    var held: ValueLayout = layout
+    var tags = List<u32>.new()
+    for at.source.is_optional() && held.extent().size <= u64(INLINE_BYTES) {
+        let payload = checked::ValueType{ source: at.source.item(), mode: at.mode }
+        let niche: Niche!PlanFault = plan.niche(m, payload)
+        let item: ?ValueLayout!PlanFault = plan.value_layout(m, payload)
+        if niche.error != null || item.error != null || item == null {
+            return LowerFault.BadPlan
+        }
+        if niche == Niche.NullPtr {
+            break
+        }
+        if niche == Niche.None {
+            tags->push(u32(item.extent().size))
+        }
+        at = payload
+        held = item
+    }
+    let extent: Extent = held.display_extent()
+    match held {
+        ValueLayout.Unit => {}
+        ValueLayout.Lane => w->copy_lane(copy.dest, copy.source, 0, held.lane)
+        ValueLayout.Home => {
+            if at.source.is_optional() {
+                w->copy_bytes(copy.dest, copy.source, extent)
+            } else {
+                try w->copy_object(m, copy.dest, copy.source, at.source, extent)
+            }
+        }
+        _ => return Form.Display.unsupported()
+    }
+    for let offset = tags->pop() {
+        w->copy_lane(copy.dest, copy.source, offset, Lane.Bool)
+    }
+}
+
+fn (layout: ValueLayout).display_extent() Extent {
+    let bytes: checked::Layout = layout.extent()
+    return Extent{ size: u32(bytes.size), alignment: u32(bytes.align) }
+}
