@@ -1,0 +1,425 @@
+//! Capability reads and their diagnostic summary at the package boundary.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (w: mut BodyWorkspace)->check_authority_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    local: usize,
+) !BodyError {
+    let t: checked::Type = w.decls[local].type
+    if local < w.closures.first_param || input.types.capability(t) == null {
+        return
+    }
+    if (
+        !w.is_habit_direct_operand(arena, node)
+        && !w.capability_read(src, arena, input, node, t)
+        && !w.capability_method_read(src, arena, input, node, local)
+    ) {
+        w.refused = "a capability read outside the supported group headers, arguments and aliases"
+        return BodyError.OutsideSlice
+    }
+    if w.decls[local].param == ParamMode.Borrow && input.types.capability(t) == "std::Io" {
+        if w.compute_authority_read(src, arena, input, node, local) {
+            w.decls[local].compute_reads += 1
+        }
+    }
+}
+
+// The only reads that could use Cpu instead have a known std consumer.
+// All other reads count against the suggestion, including reads that bypass
+// expression turns (for example a taskgroup's named authority).
+fn (w: BodyWorkspace).compute_authority_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    local: usize,
+) bool {
+    let frame: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if frame == null {
+        return false
+    }
+    match frame {
+        CheckFrame.Receiver => return w.narrows_to_cpu(src, input, arena, frame.node, local)
+        CheckFrame.ChannelArg => return frame.call.capability
+        CheckFrame.Call => {
+            let call: PendingCall = frame.call
+            let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+            if callee == null || !callee.access.src.in_std() {
+                return false
+            }
+            let i: usize = usize(call.next) + call.target.skipped()
+            return (
+                i < callee.types.params.len()
+                && input.types.capability(callee.types.params[i].type) == "std::Capability"
+            )
+        }
+        _ => return false
+    }
+}
+
+// A derived Cpu needs a whole immutable initializer and a world that
+// survives it. Temporary narrowings are not yet represented here.
+fn (w: BodyWorkspace).derives_cpu_here(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+) bool {
+    let call: ast::ExprKind = arena.expr(node).kind
+    match call {
+        ast::ExprKind.MethodCall => {
+            let object: ast::ExprKind = arena.expr(call.object.strip_parens(arena)).kind
+            match object {
+                ast::ExprKind.Name => {
+                    let i: ?usize = w.find_local(src, src.spelling(object.text))
+                    if i == null || !w.narrows_to_cpu(src, input, arena, node, i) {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Local => {
+            let l: ast::Local = parent.local.decl
+            let value: ?ast::ExprRef = l.value
+            return (
+                !l.mutable
+                && !l.pull
+                && l.go == null
+                && value != null
+                && value.strip_parens(arena) == node
+            )
+        }
+        _ => return false
+    }
+}
+
+// A named Io parameter or a view of the borrowed test world lasts for
+// the body. The derived Cpu owns its stop chain, not that world.
+fn (w: BodyWorkspace).narrows_to_cpu(
+    src: diag::Source,
+    input: BodyInput,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    local: usize,
+) bool {
+    let d: LocalDecl = w.decls[local]
+    return (
+        input.types.capability(d.type) == "std::Io"
+        && (d.param == ParamMode.Borrow || w.world_io_read(input, d, CallHold.Read))
+        && callee_text(src, arena, node) == "cpu"
+        && !receiver_arrow(arena, node)
+        && call_args(arena, node).len() == 0
+    )
+}
+
+fn (w: BodyWorkspace).capability_method_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    local: usize,
+) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Receiver => {
+            let call: ast::ExprKind = arena.expr(parent.node).kind
+            match call {
+                ast::ExprKind.MethodCall => {
+                    if call.object.strip_parens(arena) != node || call.arrow {
+                        return false
+                    }
+                    if w.narrows_to_cpu(src, input, arena, parent.node, local) {
+                        return true
+                    }
+                    let cap: ?String = input.types.capability(w.decls[local].type)
+                    let name: String = call.name.text(src)
+                    return (
+                        (cap == "std::Cpu" && name == "parallelism")
+                        || (
+                            (cap == "std::Io" || cap == "std::Cpu")
+                            && (name == "cancelled" || name == "timed_out")
+                        )
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn (input: BodyInput).derives_cpu(callee: ?Callee, result: checked::Type) bool {
+    return (
+        callee != null
+        && callee.access.src.in_std()
+        && callee.access.public
+        && callee.short == "cpu"
+        && callee.on_value
+        && callee.types.ret == result
+        && callee.view == null
+        && callee.types.params.len() == 1
+        && input.types.capability(callee.types.params[0].type) == "std::Io"
+        && !callee.types.params[0].owned
+        && !callee.types.params[0].writable
+        && input.types.capability(result) == "std::Cpu"
+    )
+}
+
+// Unlike a capability alias, the derived Cpu holds its own stop-chain
+// reference. Bind the call as an owner so the ordinary cleanup drops it.
+fn (w: mut BodyWorkspace)->bind_cpu(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    pending: PendingLocal,
+    v: checked::ExprId,
+    base: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let value: checked::Expr = out.expr(v)
+    if input.types.capability(value.type) != "std::Cpu" {
+        return false
+    }
+    match value.kind {
+        checked::ExprKind.Call => {
+            if value.kind.call.func != try w->need_channel_slot(input.types, "std::Io", "cpu") {
+                return false
+            }
+        }
+        _ => return false
+    }
+    let l: ast::Local = pending.decl
+    try w->declare(mut out, src, input, l.name, value.type, false, null, mut diags)
+    let i: usize = w.decls.len() - 1
+    w.decls[i].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[i].value = l.value
+    w->append(base, checked::Stmt.Local{ local: w.decls[i].local.index - w.locals_base, value: v })
+    return true
+}
+
+// A signature that is used as a function value cannot change its capability.
+struct LeastAuthority {
+    slot: u32,
+    unit: usize,
+    name: diag::Spelling,
+    at: u32,
+}
+
+struct PackageAuthority {
+    candidates: List<LeastAuthority> = List<LeastAuthority>.new(),
+    function_values: Set<u32> = Set<u32>.new(),
+}
+
+fn (a: mut PackageAuthority)->observe(w: BodyWorkspace, input: BodyInput, job: PackageJob) {
+    if job.test_ || job.is_main || job.export_entry || input.twin || input.fixed_by != null {
+        return
+    }
+    for d in w.decls[0..<input.params.len()] {
+        let name: ?diag::Spelling = d.name
+        if name != null && d.compute_reads > 0 && d.compute_reads == d.reads {
+            a.candidates->push(
+                LeastAuthority{ slot: job.slot, unit: job.unit, name: name, at: d.start },
+            )
+        }
+    }
+}
+
+fn (a: PackageAuthority).warn(units: []Unit, diags: mut diag::DiagnosticList) {
+    for c in a.candidates {
+        if a.function_values.contains(c.slot) {
+            continue
+        }
+        let src: diag::Source = units[c.unit].src
+        if src.in_std {
+            continue
+        }
+        let name: String = src.spelling(c.name)
+        diags->add(
+            src,
+            c.at,
+            "least-authority",
+            "`${name}` is used only to derive `cpu` or wait on channels; this function needs no I/O authority",
+            "take `cpu: std::Cpu` instead, use it for channel waits, and derive `let cpu = io.cpu()` in callers with `io`",
+        )
+        diags.items[diags.items.len() - 1].warning = true
+    }
+}
+
+// Report a missing capability once per body. The caller has already
+// ruled out declarations that are out of scope.
+fn (w: mut BodyWorkspace)->missing_authority(
+    src: diag::Source,
+    input: BodyInput,
+    name: String,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let cap: String
+    let bit: u8
+    match name {
+        "io" => {
+            cap = "std::Io"
+            bit = 1
+        }
+        "cpu" => {
+            cap = "std::Cpu"
+            bit = 2
+        }
+        "capability" => {
+            cap = "std::Capability"
+            bit = 4
+        }
+        _ => return false
+    }
+    if (w.missing_caps & bit) != 0 {
+        return true
+    }
+    w.missing_caps |= bit
+    let message: String = "there is no `${name}` here:"
+    if w.closures.active {
+        diags->add(
+            src,
+            at,
+            "unknown-name",
+            "${message} an anonymous function reads no capability",
+            "have the function it is passed to take `${name}: ${cap}` and hand it to it as a parameter, as in `fn(…, ${cap})`; or write the loop in place, in a function that takes `${name}`",
+        )
+        return true
+    }
+    if !input.fact_key.test_ {
+        for p in w.decls[0..<input.params.len()] {
+            let held: ?String = input.types.capability(p.type)
+            if held == null {
+                continue
+            }
+            let param: String = local_name(src, p)
+            if held == cap {
+                let why: String = "${message} `${input.name}` takes its `${cap}` as `${param}`"
+                if ast::capability_word(param) == name {
+                    diags->add_edit(
+                        src,
+                        at,
+                        "unknown-name",
+                        why.clone(),
+                        "write `${param}`",
+                        List<diag::Piece>.from([
+                            diag::Piece{
+                                start: at,
+                                end: at + u32(name.len()),
+                                text: param.clone(),
+                                ..
+                            },
+                        ]),
+                    )
+                } else {
+                    diags->add(
+                        src,
+                        at,
+                        "unknown-name",
+                        why.clone(),
+                        "rename the parameter `${param}` `${name}`, and each use of it",
+                    )
+                }
+                return true
+            }
+            if name == "cpu" && held == "std::Io" {
+                diags->add(
+                    src,
+                    at,
+                    "unknown-name",
+                    "${message} this function takes `io`, not a second capability",
+                    "derive `let cpu = ${param}.cpu()` before this use",
+                )
+                return true
+            }
+            if name != "cpu" && held == "std::Cpu" {
+                diags->add(
+                    src,
+                    at,
+                    "unknown-name",
+                    "${message} a function that takes `cpu` has no I/O authority",
+                    "replace `${param}: std::Cpu` with `io: std::Io`, derive `let ${param} = io.cpu()` where needed, and pass `io` at each call",
+                )
+                return true
+            }
+        }
+        if name == "cpu" && input.is_main {
+            diags->add(
+                src,
+                at,
+                "unknown-name",
+                "${message} start-up gives `main` an `io`, not a `cpu`",
+                "add `io: std::Io` as the last parameter of `main`, and derive `let cpu = io.cpu()` in the body",
+            )
+            return true
+        }
+    }
+    if input.is_main && name == "io" && w.main_io_at != null {
+        w.entry_missing_io(src, input, at, mut diags)
+        return true
+    }
+    // These fixes need the actual caller sites or the test header and its uses.
+    w.refused = "a missing capability whose fix requires caller or test header analysis"
+    return BodyError.OutsideSlice
+}
+
+// Start-up is the only caller of main, so this edit needs no call-site changes.
+fn (w: BodyWorkspace).entry_missing_io(
+    src: diag::Source,
+    input: BodyInput,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let insert: u32 = w.main_io_at ?? at
+    var edit = List<diag::Piece>.new()
+    let params: String
+    let addition: String
+    if input.params.len() == 0 {
+        params = ""
+        addition = "io: std::Io"
+    } else {
+        let p: LocalDecl = w.decls[0]
+        params = "${local_name(src, p)}: ${input.type_text(p.type)}, "
+        addition = ", io: std::Io"
+    }
+    edit->push(diag::Piece{ start: insert, end: insert, text: own addition, .. })
+    let header: ?[2]u32 = w.main_result_span
+    let ret: String
+    if header != null && header[0] != header[1] {
+        ret = " ${src.text[usize(header[0])..<usize(header[1])]}"
+    } else {
+        ret = ""
+    }
+    let import_note: String
+    if !input.imports("std") {
+        import_note = ", with `import std` at the top of the file"
+        edit->push(src.import_piece(input.scope.last_import, "import std"))
+    } else {
+        import_note = ""
+    }
+    diags->add_edit(
+        src,
+        at,
+        "unknown-name",
+        "there is no `io` here: start-up gives `main` an `io` only when it declares one",
+        "declare it on `main`: `fn main(${params}io: std::Io)${ret}`${import_note}",
+        own edit,
+    )
+}

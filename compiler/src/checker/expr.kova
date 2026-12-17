@@ -2248,16 +2248,7 @@ fn (w: mut BodyWorkspace)->check_name(
             )
             return w->err(mut out)
         }
-        if (
-            found >= w.closures.first_param
-            && input.types.capability(declared) != null
-            && !w.is_habit_direct_operand(arena, e)
-            && !w.capability_read(src, arena, input, e, declared)
-            && !w.capability_method_read(src, arena, input, e, found)
-        ) {
-            w.refused = "a capability read outside the supported group headers, arguments and aliases"
-            return BodyError.OutsideSlice
-        }
+        try w->check_authority_read(src, arena, input, e, found)
         return try w->read_local(mut out, src, input, found, span.start, mut diags)
     }
     let k: ?u32 = w.constants.find(name)
@@ -2297,156 +2288,8 @@ fn (w: mut BodyWorkspace)->check_name(
         w.refused = "an unresolved qualified type in an expression"
         return BodyError.OutsideSlice
     }
-    try w.unknown_name(src, name, span.start, false, mut diags)
+    try w->unknown_name(src, input, name, span.start, false, mut diags)
     return w->err(mut out)
-}
-
-// A compute capability derived from a borrowed parameter has that
-// parameter's world for the entire body. Simulated worlds and narrowed
-// temporary receivers need their own provenance checks.
-fn (w: BodyWorkspace).derives_cpu_here(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    node: ast::ExprRef,
-) bool {
-    let call: ast::ExprKind = arena.expr(node).kind
-    match call {
-        ast::ExprKind.MethodCall => {
-            let object: ast::ExprKind = arena.expr(call.object.strip_parens(arena)).kind
-            match object {
-                ast::ExprKind.Name => {
-                    let i: ?usize = w.find_local(src, src.spelling(object.text))
-                    if i == null || !w.derives_from_parameter(src, input, arena, node, i) {
-                        return false
-                    }
-                }
-                _ => return false
-            }
-        }
-        _ => return false
-    }
-    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
-    if parent == null {
-        return false
-    }
-    match parent {
-        CheckFrame.Local => {
-            let l: ast::Local = parent.local.decl
-            let value: ?ast::ExprRef = l.value
-            return (
-                !l.mutable
-                && !l.pull
-                && l.go == null
-                && value != null
-                && value.strip_parens(arena) == node
-                && parent.local.declared == null
-            )
-        }
-        _ => return false
-    }
-}
-
-// Other functions also need the package-level least-authority check.
-fn (w: BodyWorkspace).derives_from_parameter(
-    src: diag::Source,
-    input: BodyInput,
-    arena: ast::Arena,
-    node: ast::ExprRef,
-    local: usize,
-) bool {
-    return (
-        (input.is_main || input.fact_key.test_)
-        && w.decls[local].param == ParamMode.Borrow
-        && input.types.capability(w.decls[local].type) == "std::Io"
-        && callee_text(src, arena, node) == "cpu"
-        && !receiver_arrow(arena, node)
-        && call_args(arena, node).len() == 0
-    )
-}
-
-fn (w: BodyWorkspace).capability_method_read(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    node: ast::ExprRef,
-    local: usize,
-) bool {
-    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
-    if parent == null {
-        return false
-    }
-    match parent {
-        CheckFrame.Receiver => {
-            let call: ast::ExprKind = arena.expr(parent.node).kind
-            match call {
-                ast::ExprKind.MethodCall => {
-                    if call.object.strip_parens(arena) != node || call.arrow {
-                        return false
-                    }
-                    if w.derives_from_parameter(src, input, arena, parent.node, local) {
-                        return true
-                    }
-                    if input.types.capability(w.decls[local].type) != "std::Cpu" {
-                        return false
-                    }
-                    let name: String = call.name.text(src)
-                    return name == "parallelism" || name == "cancelled" || name == "timed_out"
-                }
-                _ => return false
-            }
-        }
-        _ => return false
-    }
-}
-
-fn (input: BodyInput).derives_cpu(callee: ?Callee, result: checked::Type) bool {
-    return (
-        callee != null
-        && callee.access.src.in_std()
-        && callee.access.public
-        && callee.short == "cpu"
-        && callee.on_value
-        && callee.types.ret == result
-        && callee.view == null
-        && callee.types.params.len() == 1
-        && input.types.capability(callee.types.params[0].type) == "std::Io"
-        && !callee.types.params[0].owned
-        && !callee.types.params[0].writable
-        && input.types.capability(result) == "std::Cpu"
-    )
-}
-
-// Unlike a capability alias, the derived Cpu holds its own stop-chain
-// reference. Bind the call as an owner so the ordinary cleanup drops it.
-fn (w: mut BodyWorkspace)->bind_cpu(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    input: BodyInput,
-    pending: PendingLocal,
-    v: checked::ExprId,
-    base: usize,
-    diags: mut diag::DiagnosticList,
-) bool!BodyError {
-    let value: checked::Expr = out.expr(v)
-    if input.types.capability(value.type) != "std::Cpu" {
-        return false
-    }
-    match value.kind {
-        checked::ExprKind.Call => {
-            if value.kind.call.func != try w->need_channel_slot(input.types, "std::Io", "cpu") {
-                return false
-            }
-        }
-        _ => return false
-    }
-    let l: ast::Local = pending.decl
-    try w->declare(mut out, src, input, l.name, value.type, false, null, mut diags)
-    let i: usize = w.decls.len() - 1
-    w.decls[i].declared = LocalSpan{ start: l.start, end: pending.end }
-    w.decls[i].value = l.value
-    w->append(base, checked::Stmt.Local{ local: u32(i), value: v })
-    return true
 }
 
 // A read of the local `decl` at `at`.
@@ -2572,8 +2415,9 @@ fn scalar_constant(
 
 // Report a name not declared here. If a block that has ended declared it,
 // say so. `writes`: the name is assigned, so its fix declares a `var`.
-fn (w: BodyWorkspace).unknown_name(
+fn (w: mut BodyWorkspace)->unknown_name(
     src: diag::Source,
+    input: BodyInput,
     name: String,
     at: u32,
     writes: bool,
@@ -2615,6 +2459,9 @@ fn (w: BodyWorkspace).unknown_name(
             "`${name}` is declared inside a block, on line ${d.line}, and is not visible after the block ends",
             "declare it before the block, as in `var ${typed(name, d.type, try scalar_type_name(d.type))} = …`, and assign it inside",
         )
+        return
+    }
+    if try w->missing_authority(src, input, name, at, mut diags) {
         return
     }
     if name.len() == 0 || name[0] < 'a' || name[0] > 'z' || ast::capability_word(name) != null {
