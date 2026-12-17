@@ -221,3 +221,74 @@ pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
     }
     return found
 }
+
+/// The signature access flags of the first function attached to `owner`,
+/// read through the closed index by declaration ID.
+fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError {
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.Attached
+    let n: usize = try p.count(section)
+    if n == 0 {
+        return null
+    }
+    let hash: u64 = image::wyhash(u64(owner), name)
+    let key: u64 = row_kind(
+        "[]const hash_map.Custom(checker.tables.Table.AttachedKey,u32,checker.tables.Table.AttachedKey.Context,80).KV",
+    )
+    let bucket: []u8 = try p.row(section, usize(hash % u64(n)), key)
+    var c = In{ .. }
+    var slot: ?u32 = null
+    for _ in 0..<try c->count(bucket) {
+        let declared: u32 = try c->word(bucket)
+        let short: []u8 = try c->bytes(bucket)
+        let candidate: u32 = try c->word(bucket)
+        if declared == owner && short == name.bytes() {
+            if slot != null {
+                return RowError.Malformed
+            }
+            slot = candidate
+        }
+    }
+    if c.at != bucket.len() {
+        return RowError.Malformed
+    }
+    if slot == null {
+        return null
+    }
+    let row: []u8 = try p.row(
+        std_assets::PrefixSection.Signatures,
+        usize(slot),
+        row_kind("checker.tables.Signature"),
+    )
+    var sig = In{ form: RefForm.Image, .. }
+    try sig->bytes(row)  // name
+    let public: bool = try sig->flag(row)
+    try sig->flag(row)  // exported
+    if try sig->bytes(row) != name.bytes() {
+        return RowError.Malformed
+    }
+    try sig->flag(row)  // is_main
+    if try sig->flag(row) {  // operator
+        try sig->byte(row)
+    }
+    if try sig->maybe_word(row) != owner {
+        return RowError.Malformed
+    }
+    if try sig->flag(row) {  // owner_text
+        try sig->bytes(row)
+    }
+    try sig->flag(row)  // on_value
+    try sig->flag(row)  // misdeclared
+    try sig->flag(row)  // shape_error
+    let src: SourceRef = try sig->source(row)
+    try sig->word(row)  // name_start
+    try sig->word(row)  // line
+    let in_test_file: bool = try sig->flag(row)
+    // The entries attached to an interface or its type parameter are
+    // generated signatures; they need no `pub`, like local dispatch rows.
+    let typ: TypeRow = try p.type_row(owner)
+    return MemberAccess{
+        src: src,
+        public: public || typ.iface != null || typ.param,
+        in_test_file: in_test_file,
+    }
+}

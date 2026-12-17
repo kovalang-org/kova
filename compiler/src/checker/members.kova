@@ -156,12 +156,91 @@ fn (input: BodyInput).function_type(t: checked::Type) ?u32 {
 /// The function attached to record `s` named `name`: its position in
 /// `input.attached`.
 fn (input: BodyInput).attached_on(s: u32, name: String) ?u32 {
+    let decl: u32 = input.types.row(s).decl(s)
     for k, callee in input.attached {
-        if callee.owner == s && callee.short == name {
+        if callee.owner == decl && callee.short == name {
             return u32(k)
         }
     }
     return null
+}
+
+/// Access information used before selecting a missing-member habit.
+pub struct MemberAccess {
+    pub src: SourceRef = SourceRef.File{ index: 0 },
+    pub public: bool = true,
+    pub in_test_file: bool = false,
+}
+
+/// Module identity, not source file identity. The package modules and the
+/// installed std modules use separate source spaces.
+fn (input: BodyInput).sees_module(src: diag::Source, other: SourceRef) bool {
+    match other {
+        SourceRef.File => {
+            return (
+                !src.in_std
+                && usize(other.index) < input.source_modules.len()
+                && src.module == input.source_modules[usize(other.index)]
+            )
+        }
+        SourceRef.Std => {
+            if src.in_std {
+                return true
+            }
+            let p: ?Prefix = input.types.installed()
+            if p == null || usize(other.index) >= p.std_files().len() {
+                return false
+            }
+            let module: String = p.std_files().at(usize(other.index)).module
+            for internal in src.internals {
+                if internal == module {
+                    return true
+                }
+            }
+            return false
+        }
+        SourceRef.Object => return false
+    }
+}
+
+fn (input: BodyInput).reaches_member(src: diag::Source, access: MemberAccess) bool {
+    if access.in_test_file && !is_test_file(src.name) {
+        return false
+    }
+    return access.public || input.sees_module(src, access.src)
+}
+
+fn (input: BodyInput).installed_method(owner: u32, name: String) ?MemberAccess!BodyError {
+    let p: ?Prefix = input.types.installed()
+    if p == null || owner >= p.type_count() {
+        return null
+    }
+    let access: ?MemberAccess!RowError = p.attached_access(owner, name)
+    if access.error != null {
+        return BodyError.PrefixDamage
+    }
+    return access
+}
+
+/// A list only falls back to the slice's methods if it declares no such
+/// method itself (whether that first method is reachable or not).
+fn (input: BodyInput).installed_receiver_method(
+    t: checked::Type,
+    row: u32,
+    name: String,
+) ?MemberAccess!BodyError {
+    let access: ?MemberAccess = try input.installed_method(input.types.row(row).decl(row), name)
+    if access != null || input.types.run_items(t) == null || input.types.is_slice(t) {
+        return access
+    }
+    let slice: ?u32!RowError = input.types.std_decl(SLICE_DECL)
+    if slice.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slice == null {
+        return null
+    }
+    return try input.installed_method(slice, name)
 }
 
 /// The position of record `s`'s field `name`.
@@ -486,7 +565,7 @@ fn (w: mut BodyWorkspace)->method_form(
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.MethodCall => {
-            if kind.type_args != null || (kind.arrow && w.twin_calls.get(node.index) == null) {
+            if kind.type_args != null {
                 w.refused = "a call with type arguments or an explicit `->` outside a twin's return path"
                 return BodyError.OutsideSlice
             }
@@ -564,6 +643,69 @@ fn (w: mut BodyWorkspace)->method_on(
         }
         return
     }
+    let name: String = written.text(src)
+    let nominal: ?u32 = t.named_index()
+    let k: ?u32
+    var field: ?usize = null
+    let installed: ?MemberAccess
+    if nominal != null {
+        k = input.attached_on(nominal, name)
+        if k == null {
+            installed = try input.installed_receiver_method(t, nominal, name)
+        } else {
+            installed = null
+        }
+        let row: TypeRow = input.types.row(nominal)
+        let pos: ?usize = input.field_on(nominal, name)
+        if pos != null && (row.fields[pos].public || input.sees_module(src, row.src)) {
+            field = pos
+        }
+        let reachable: bool
+        if k != null {
+            reachable = input.reaches_member(src, input.attached[usize(k)].access)
+        } else {
+            reachable = installed != null && input.reaches_member(src, installed)
+        }
+        if !reachable && field == null && name != "format" && name != "hash" {
+            let habit: ?CallStart = try w->method_habit(src, arena, input, node, t, line, mut diags)
+            if habit != null {
+                try w->call_started(
+                    mut out,
+                    src,
+                    arena,
+                    base,
+                    input,
+                    node,
+                    habit,
+                    want,
+                    line,
+                    mut value,
+                    mut diags,
+                )
+                return
+            }
+        }
+    } else {
+        k = null
+        installed = null
+    }
+    if installed != null {
+        w.refused = "a call of an installed std method, including methods inherited from a slice"
+        return BodyError.OutsideSlice
+    }
+    if k != null && !input.reaches_member(src, input.attached[usize(k)].access) {
+        w.refused = "a call of an inaccessible method with no habit fix"
+        return BodyError.OutsideSlice
+    }
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            if e.kind.arrow && w.twin_calls.get(node.index) == null {
+                w.refused = "a call with type arguments or an explicit `->` outside a twin's return path"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => panic("a call on a value that is no such call")
+    }
     // A call on an interface's value calls through the table of the value
     // it borrows: the interface's function of that name, which takes it.
     let iface: ?u32 = input.interface_of(t)
@@ -577,13 +719,11 @@ fn (w: mut BodyWorkspace)->method_on(
         w.refused = "a call on a value other than a record of plain data whose fields are integers, `bool`s or such records, or an interface of the file"
         return BodyError.OutsideSlice
     }
-    let name: String = written.text(src)
     // `format` and `hash` are the compiler's for every record.
     if name == "format" || name == "hash" {
         w.refused = "a call of `format` or `hash`"
         return BodyError.OutsideSlice
     }
-    let k: ?u32 = input.attached_on(s, name)
     if k == null && iface != null {
         let named: String = input.types.row(iface).name
         let fix: String
@@ -604,7 +744,6 @@ fn (w: mut BodyWorkspace)->method_on(
         }
         return
     }
-    let field: ?usize = input.field_on(s, name)
     if k == null {
         let record: String = input.types.row(s).name.clone()
         if field != null {

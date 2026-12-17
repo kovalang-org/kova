@@ -3,6 +3,7 @@
 
 import std
 import std::math
+import std::mem
 import std::env
 import std::fs
 import std::hex
@@ -266,6 +267,41 @@ fn (f: Checked).qualified_name() String {
     return f.name.clone()
 }
 
+fn body_source(units: []seam::UnitRow, accepted: bool, io: std::Io) u32!std::IoError {
+    if units.len() == 1 {
+        return 0
+    }
+    if accepted {
+        panic("a checked image requires a one-file fixture")
+    }
+    var root: ?u32 = null
+    for i, u in units {
+        if u.src.root {
+            if root != null {
+                panic("more than one root file in a body fixture")
+            }
+            root = u32(i)
+            continue
+        }
+        var source: diag::Source = u.src.clone()
+        var messages = diag::DiagnosticList{ .. }
+        let read: ast::File!parser::Error = parser::parse(mut source, mut messages, io)
+        if read.error != null || messages.items.len() != 0 {
+            panic("invalid declaration source in a body fixture")
+        }
+        for d in read.decls {
+            match d {
+                ast::Decl.Struct => {}
+                _ => panic("a supporting module of a body fixture may only declare records")
+            }
+        }
+    }
+    if root == null {
+        panic("no root file in a body fixture")
+    }
+    return root
+}
+
 /// Run check `check` recorded in `dir` over every function of its file, and
 /// return how many of its comparisons differ or are unmatched. Only the
 /// `last` check of an accepted build has a checked image and graphs.
@@ -283,11 +319,11 @@ fn one(
 ) u32!std::IoError {
     let receipt: bool = exclusions != null
     let front_path: String = "${dir}/front-${check}.ksf"
-    let read_front: seam::Front!seam::WireError = seam::read_front(try load(front_path, io))
+    let read_front: seam::Recorded!seam::WireError = seam::read_request(try load(front_path, io))
     if read_front.error != null {
         panic("invalid seam fixture ${front_path}")
     }
-    var front: seam::Front = own read_front
+    var front: seam::Recorded = own read_front
     let decls_path: String = "${dir}/front-${check}.ksd"
     let decls_bytes: String = try load(decls_path, io)
     var table: checker::TypeStore = installed.type_store(decls_bytes.clone())
@@ -324,16 +360,15 @@ fn one(
     } else {
         core_rows = null
     }
-    if front.sources.len() != 1 {
-        panic("this slice reads a one-file package")
-    }
-    let recorded: ?seam::SourceRow = front.sources->pop()
-    if recorded == null {
-        panic("no recorded source")
-    }
-    // The text as recorded: a body read late may change the source's.
-    let recorded_text: String = recorded.text.clone()
-    var src = diag::Source.init(recorded.name.clone(), own recorded.text)
+    // Replay one body-bearing file. In a refused package, other modules
+    // can provide record declarations for member lookup.
+    let file_index: u32 = try body_source(front.units, core_rows != null, io)
+    let recorded: seam::UnitRow = mem::replace(
+        mut front.units[usize(file_index)],
+        seam::UnitRow{ src: diag::Source.init("", ""), typed: false },
+    )
+    var src: diag::Source = own recorded.src
+    let recorded_text: String = src.text.clone()
     var diagnostics = diag::DiagnosticList{ .. }
     let read: ast::File!parser::Error = parser::parse(mut src, mut diagnostics, io)
     if read.error != null {
@@ -412,7 +447,7 @@ fn one(
                 if plain && d.value.operator == null {
                     functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
                 }
-                let at: ?usize = signature_at(decls, d.value.name.start, false)
+                let at: ?usize = signature_at(decls, file_index, d.value.name.start, false)
                 jobs->push(BodyJob{ decl: i, signature: at })
                 if at == null {
                     continue
@@ -440,7 +475,7 @@ fn one(
                     callees->put(fn_name.clone(), own callee)
                 }
                 if sig.pair != null {
-                    let twin: ?usize = signature_at(decls, d.value.name.start, true)
+                    let twin: ?usize = signature_at(decls, file_index, d.value.name.start, true)
                     if twin == null {
                         panic("a pair with no writable signature")
                     }
@@ -485,6 +520,10 @@ fn one(
     )
     // What every body of the file reads; each function's own inputs are set
     // before its check.
+    var source_modules = List<String>.new()
+    for row in decls.scopes {
+        source_modules->push(row.module.clone())
+    }
     var input = checker::BodyInput{
         span: checked::Span{ start: 0, end: 0 },
         fact_key: checked::FactKey{ ordinal: 0, .. },
@@ -496,6 +535,7 @@ fn one(
         functions: own functions,
         callees: own callees,
         attached: own attached,
+        source_modules: own source_modules,
         ptr_bound: own ptr_bound,
         operators: own operators,
         import_paths: own import_paths,
@@ -2446,6 +2486,12 @@ fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
             },
         )
     }
+    let source: checker::SourceRef
+    if sig.in_file {
+        source = checker::SourceRef.File{ index: sig.file }
+    } else {
+        source = checker::SourceRef.Object{ index: sig.file }
+    }
     return checker::Callee{
         slot: slot,
         types: own types,
@@ -2457,13 +2503,18 @@ fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
         iterator_: sig.iterator_,
         view: sig.view,
         twin: sig.twin,
+        access: checker::MemberAccess{
+            src: source,
+            public: sig.public || sig.kind != 0,
+            in_test_file: sig.in_test_file,
+        },
     }
 }
 
 /// The position of the recorded signature declared at `name_at`.
-fn signature_at(decls: seam::Declarations, name_at: u32, twin: bool) ?usize {
+fn signature_at(decls: seam::Declarations, file: u32, name_at: u32, twin: bool) ?usize {
     for i, sig in decls.signatures {
-        if sig.in_file && sig.file == 0 && sig.name_start == name_at && sig.twin == twin {
+        if sig.in_file && sig.file == file && sig.name_start == name_at && sig.twin == twin {
             return i
         }
     }

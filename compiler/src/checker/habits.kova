@@ -935,52 +935,58 @@ fn (w: mut BodyWorkspace)->move_habit(
         own fix.edit,
     )
     one.items[0].kept = kept
-    return try w->habit_after_args(arena, s, args, line, one.items[0].clone(), mut diags)
+    return try w->habit_after_args(arena, s.node, args, line, one.items[0].clone(), mut diags)
 }
 
-/// Holds `error` until each of `args`, the call `s`'s, is checked alone, for
+/// Holds `error` until each of `args`, the call `node`'s, is checked alone, for
 /// its own errors: the call's turn. Without arguments, it is added now. An
 /// argument given `own` or `mut`, or `null`, which another language's call
 /// is checked past, leaves the slice.
 fn (w: mut BodyWorkspace)->habit_after_args(
     arena: ast::Arena,
-    s: HabitShape,
+    node: ast::ExprRef,
     args: []ast::ExprRef,
     line: bool,
     error: own diag::Diagnostic,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    return try w->habit_after_args_but(arena, s, args, line, 0, own error, mut diags)
+    return try w->habit_after_args_but(arena, node, args, line, 0, true, own error, mut diags)
 }
 
 /// `habit_after_args`, the arguments in the bits of `skip` left unchecked
 /// (bit `k` for argument `k`): another language's flag the fix leaves out.
 fn (w: mut BodyWorkspace)->habit_after_args_but(
     arena: ast::Arena,
-    s: HabitShape,
+    node: ast::ExprRef,
     args: []ast::ExprRef,
     line: bool,
     skip: u64,
+    callbacks: bool,
     error: own diag::Diagnostic,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    var first: usize = 0
-    for first < args.len() && skips_argument(skip, first) {
-        first += 1
+    var alone = AloneArgs{
+        node: node,
+        next: 0,
+        line: line,
+        then: AloneThen.Held{ report: null },
+        skip: skip,
+        callbacks: callbacks,
     }
-    if first == args.len() {
-        diags.items->push(own error)
-        return CallStart.Failed
-    }
-    for a in args {
-        match arena.expr(a).kind {
+    var first: ?u32 = null
+    for i, a in args {
+        alone.next = u32(i)
+        if alone.skip_alone(arena, a) {
+            continue
+        }
+        if first == null {
+            first = u32(i)
+        }
+        match arena.expr(a.strip_parens(arena)).kind {
             ast::ExprKind.Give, ast::ExprKind.BorrowMut => {
                 w.refused = "an `own` or `mut` argument to another language's function"
                 return BodyError.OutsideSlice
             }
-            _ => {}
-        }
-        match arena.expr(a.strip_parens(arena)).kind {
             ast::ExprKind.Null => {
                 w.refused = "a `null` argument to another language's function"
                 return BodyError.OutsideSlice
@@ -988,18 +994,14 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
             _ => {}
         }
     }
-    let held_at: u32 = u32(w.held.len())
-    w.held->push(own error)
-    return CallStart.Alone{
-        alone: AloneArgs{
-            node: s.node,
-            next: u32(first),
-            line: line,
-            then: AloneThen.Held{ report: held_at },
-            skip: skip,
-        },
-        first: args[first],
+    if first == null {
+        diags.items->push(own error)
+        return CallStart.Failed
     }
+    alone.next = first
+    alone.then = AloneThen.Held{ report: u32(w.held.len()) }
+    w.held->push(own error)
+    return CallStart.Alone{ alone: alone, first: args[usize(first)] }
 }
 
 /// Rust's `ptr::addr_of(x)` and the names of an address in other languages:
@@ -1042,7 +1044,7 @@ fn (w: mut BodyWorkspace)->address_habit(
         own fix.words,
         own fix.edit,
     )
-    return try w->habit_after_args(arena, s, args, line, one.items[0].clone(), mut diags)
+    return try w->habit_after_args(arena, s.node, args, line, one.items[0].clone(), mut diags)
 }
 
 /// `ptr::view(p, n)` and the like: a pointer is followed by a copy of what it
@@ -1065,7 +1067,7 @@ fn (w: mut BodyWorkspace)->view_habit(
         "`std::ptr` has no function `${s.name}`: what a pointer points to is copied out where it is read, so nothing of C's is held after the line",
         "copy a counted byte buffer with `ptr::read_bytes(p, n)`, an item with `ptr::read(ptr::add(p, i))`, or a C string with `ptr::read_string(p)`",
     )
-    return try w->habit_after_args(arena, s, args, line, own error, mut diags)
+    return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
 }
 
 /// `ptr::name(args)`, `node`, where `std::ptr` has no function `name` and
@@ -1107,7 +1109,14 @@ fn (w: mut BodyWorkspace)->pointer_habit(
             "`std::ptr` has no function `${s.name}`",
             PACKAGE_FORMS,
         )
-        turn = try w->habit_after_args(arena, s, call_args(arena, node), line, own error, mut diags)
+        turn = try w->habit_after_args(
+            arena,
+            s.node,
+            call_args(arena, node),
+            line,
+            own error,
+            mut diags,
+        )
     }
     match turn {
         CallStart.Failed => {}
@@ -1131,9 +1140,17 @@ fn habit_error(
     message: String,
     fix: String,
 ) diag::Diagnostic {
-    var one = diag::DiagnosticList{ .. }
-    one->add(src, at, name.clone(), message.clone(), fix.clone())
-    return one.items[0].clone()
+    let lc: diag::LineCol = src.line_col(at)
+    return diag::Diagnostic{
+        name: name.clone(),
+        file: src.name.clone(),
+        line: lc.line,
+        col: lc.col,
+        source_index: src.source_index,
+        message: message.clone(),
+        fix: fix.clone(),
+        ..
+    }
 }
 
 /// C's `abort()` and `assert(x)`, and Rust's `assert!(x)`: the program stops
@@ -1231,7 +1248,7 @@ fn (w: mut BodyWorkspace)->min_max_habit(
         return BodyError.OutsideSlice
     }
     let error: diag::Diagnostic = habit_error(src, s.missing_at(), "unknown-function", message, fix)
-    return try w->habit_after_args(arena, s, args, line, own error, mut diags)
+    return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
 }
 
 /// Another name or form of a function of `std::math`, as C's `fabs(x)`: its

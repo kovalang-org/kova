@@ -3,7 +3,7 @@
 
   generate.py OUT [--depth N] [--fast]
 
-A fixture directory holds its program, either `NAME.kova` (copied as it is) or `NAME.kova.py` (a module whose
+A fixture directory holds its program, either `NAME.kova` (copied as it is) a `program/` package (only its root file can have bodies), or `NAME.kova.py` (a module whose
 `source(depth)` returns it; modules directly in fixtures/ are shared by such generators), a README.md saying what it
 checks, and optionally a `fixture.toml`:
 
@@ -23,6 +23,7 @@ for recording by hand."""
 import argparse
 import importlib.util
 import json
+import shutil
 from pathlib import Path
 import sys
 import tomllib
@@ -63,10 +64,16 @@ def main():
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
         if args.fast and not spec.get('fast', True):
             continue
-        name, text = program(fixture, args.depth)
-        path = out / fixture.name / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding='utf-8')
+        config = out / fixture.name
+        config.mkdir(parents=True, exist_ok=True)
+        package = fixture / 'program'
+        if package.is_dir():
+            path = config / 'program'
+            shutil.copytree(package, path)
+        else:
+            name, text = program(fixture, args.depth)
+            path = config / name
+            path.write_text(text, encoding='utf-8')
         exclusions = spec.get('diagnostic_exclusions', {})
         if not isinstance(exclusions, dict) or any(
             not isinstance(reason, str) or not body or not reason
@@ -74,14 +81,14 @@ def main():
             for body, reason in exclusions.items()
         ):
             sys.exit(f'{declared}: diagnostic_exclusions must map body names to single-line reasons')
-        path.with_name('exclusions.tsv').write_text(
+        (config / 'exclusions.tsv').write_text(
             ''.join(f'{body}\t{reason}\n' for body, reason in exclusions.items()), encoding='utf-8')
         targets = spec.get('body_targets', [])
         if not isinstance(targets, list) or any(
             not isinstance(body, str) or not body or any(c in body for c in '\t\r\n') for body in targets
         ) or len(set(targets)) != len(targets):
             sys.exit(f'{declared}: body_targets must list distinct single-line body names')
-        path.with_name('body_targets.txt').write_text(''.join(f'{body}\n' for body in targets), encoding='utf-8')
+        (config / 'body_targets.txt').write_text(''.join(f'{body}\n' for body in targets), encoding='utf-8')
         flags = spec.get('flags', [])
         records.append(f'{json.dumps(fixture.name)} = {{ source = {json.dumps(str(path))}, flags = {json.dumps(flags)} }}\n')
         print(fixture.name, path, *flags)
