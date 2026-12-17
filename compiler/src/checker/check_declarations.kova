@@ -1,14 +1,16 @@
-//! Admission of types, aliases, and constants in a cold package check.
+//! Admission and usage of types, aliases, and constants in a cold package check.
 
 import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::lexer
 import kova_selfhost::std_assets
+import kova_selfhost::target
 
 // A conservative boundary check, not name resolution: it can refuse a textual
-// mention that isn't a use. The constant evaluator cannot follow a name into
-// another file's arena, and bare calls do not diagnose test-only access yet.
+// mention that isn't a use. The type checker does not diagnose test-only
+// access for all admitted spellings yet.
 fn named_in_other_file(units: []Unit, file: usize, name: String, ordinary_only: bool) bool {
     for k, u in units {
         if k != file && (!ordinary_only || !is_test_file(u.src.name)) && u.src.text.contains(name) {
@@ -26,6 +28,8 @@ fn declaration_gap(
     declared: Declared,
     prefix: ?Prefix,
     native: bool,
+    diags: mut diag::DiagnosticList,
+    cross_constants: mut List<CrossConstant>,
     inventory: mut CheckInventory,
 ) ?CheckGap!RowError {
     var types = Names.over(std_assets::PrefixSection.TypeByName)
@@ -83,7 +87,7 @@ fn declaration_gap(
             }
         }
     }
-    var constants = Set<String>.new()
+    var constants = Map<String, ExportSite>.new()
     for k in 0..<units.len() {
         let u: Unit = units[k]
         var kept = List<usize>.new()
@@ -103,6 +107,8 @@ fn declaration_gap(
                 private_aliases,
                 native,
                 mut constants,
+                mut cross_constants,
+                mut diags,
             )
             if gap != null {
                 if inventory->stop(gap, "declaration contents") {
@@ -135,36 +141,138 @@ fn declaration_start(d: ast::Decl) ?u32 {
     }
 }
 
-fn unused_decl_gap(src: diag::Source, d: ast::Decl) ?CheckGap {
-    match d {
-        ast::Decl.Struct => {
-            if !d.value.public {
-                return CheckGap.of(src, d.value.name.start, "unused type analysis")
-            }
-        }
-        ast::Decl.Enum => {
-            if !d.value.public {
-                return CheckGap.of(src, d.value.name.start, "unused type analysis")
-            }
-        }
-        ast::Decl.Interface => {
-            if !d.value.public {
-                return CheckGap.of(src, d.value.name.start, "unused type analysis")
-            }
-        }
-        ast::Decl.Alias => {
-            if !d.value.public {
-                return CheckGap.of(src, d.value.name.start, "unused type analysis")
-            }
-        }
-        ast::Decl.Const => {
-            if !d.value.public {
-                return CheckGap.of(src, d.value.name.start, "unused constant analysis")
-            }
-        }
-        _ => {}
+// A private declaration can only be named from its own module. Collect uses
+// after checking every admitted body, including tests and deferred bodies. The
+// lexer supplies names in interpolation expressions, but not in comments or
+// string text. A declaration's name and its own recursive type do not count.
+struct UsageDecl {
+    name: ast::Name,
+    unit: usize,
+    self_end: u32,
+    constant: bool,
+}
+
+fn check_declaration_usage(units: []Unit, scopes: []FileScope, diags: mut diag::DiagnosticList) {
+    if has_check_error(diags.items) {
+        return
     }
-    return null
+    var candidates = Map<String, usize>.new()
+    var declarations = List<UsageDecl>.new()
+    var ignored = List<Set<u32>>.new()
+    for k, u in units {
+        var labels = Set<u32>.new()
+        for d in u.file.decls {
+            let name: ast::Name
+            let end: u32
+            let hidden: bool
+            var constant = false
+            match d {
+                ast::Decl.Struct => {
+                    name = d.value.name
+                    end = d.value.end
+                    hidden = !d.value.public
+                }
+                ast::Decl.Enum => {
+                    name = d.value.name
+                    end = d.value.end
+                    hidden = !d.value.public
+                    for v in d.value.variants {
+                        labels->add(v.name.start)
+                    }
+                }
+                ast::Decl.Interface => {
+                    name = d.value.name
+                    end = d.value.end
+                    hidden = !d.value.public
+                }
+                ast::Decl.Alias => {
+                    name = d.value.name
+                    end = d.value.target.start + u32(d.value.target.text(u.src).len())
+                    hidden = !d.value.public
+                }
+                ast::Decl.Const => {
+                    name = d.value.name
+                    end = name.start
+                    hidden = !d.value.public && d.value.exported == null
+                    constant = true
+                }
+                _ => continue
+            }
+            labels->add(name.start)
+            if hidden && !u.src.in_std && !u.src.in_dependency() {
+                candidates->put(key_of(u.src.prefix(), name.text(u.src)), declarations.len())
+                declarations->push(
+                    UsageDecl{ name: name, unit: k, self_end: end, constant: constant },
+                )
+            }
+        }
+        ignored->push(own labels)
+    }
+    if declarations.len() == 0 {
+        return
+    }
+    var used = Set<usize>.new()
+    for k, u in units {
+        let last: ?u32 = scopes[k].last_import
+        let start: u32
+        if last == null {
+            start = 0
+        } else {
+            start = after_import(u.src.text, last)
+        }
+        let text: String = u.src.text[usize(start)..]
+        let tokens: List<lexer::Token> = declaration_code_tokens(text)
+        var prev: lexer::Tag = lexer::Tag.Eof
+        for i, t in tokens {
+            if t.tag == lexer::Tag.Newline {
+                continue
+            }
+            let bare: bool = prev != lexer::Tag.ColonColon && prev != lexer::Tag.Dot
+            prev = t.tag
+            let at: u32 = start + t.start
+            if (
+                !bare
+                || t.tag != lexer::Tag.Ident
+                || ignored[k].contains(at)
+                || tokens[next_import_token(tokens, i + 1)].tag == lexer::Tag.ColonColon
+            ) {
+                continue
+            }
+            let name: String = text[usize(t.start)..<usize(t.end)]
+            let candidate: ?usize = candidates.get(key_of(u.src.prefix(), name))
+            if candidate != null {
+                let d: UsageDecl = declarations[candidate]
+                if k != d.unit || at < d.name.start || at > d.self_end {
+                    used->add(candidate)
+                }
+            }
+        }
+    }
+    for i, d in declarations {
+        if used.contains(i) {
+            continue
+        }
+        let src: diag::Source = units[d.unit].src
+        let name: String = d.name.text(src)
+        if d.constant {
+            diags->add(
+                src,
+                d.name.start,
+                "unused-constant",
+                "nothing in the module uses `${name}`",
+                "remove it, or use it",
+            )
+        } else {
+            diags->add(
+                src,
+                d.name.start,
+                "unused-type",
+                "nothing in the module refers to `${name}`",
+                "remove it, or use it",
+            )
+        }
+        diags.items[diags.items.len() - 1].warning = true
+    }
 }
 
 fn declaration_form_gap(
@@ -177,7 +285,9 @@ fn declaration_form_gap(
     prefix: ?Prefix,
     private_aliases: Set<String>,
     native: bool,
-    constants: mut Set<String>,
+    constants: mut Map<String, ExportSite>,
+    cross_constants: mut List<CrossConstant>,
+    diags: mut diag::DiagnosticList,
 ) ?CheckGap!RowError {
     match d {
         ast::Decl.Struct => {
@@ -289,14 +399,37 @@ fn declaration_form_gap(
             let name: String = c.name.text(u.src)
             let key: String = key_of(u.src.prefix(), name)
             let written: ?ast::Name = c.type_name
-            if c.exported != null || !ast::is_constant_name(name) || constants.contains(key) {
+            if c.exported != null {
                 return CheckGap.of(
                     u.src,
                     c.start,
                     "multi-file, exported or conflicting constant declarations",
                 )
             }
-            if word_in_other_file(units, file, name) {
+            if !c.name_reported && !ast::is_constant_name(name) {
+                report_constant_name(u.src, c.name, mut diags)
+            }
+            let first: ?ExportSite = constants.get(key)
+            if first != null {
+                let earlier: String = units[first.file].src.name
+                let fix: String = (
+                    target::duplicate_fix(earlier, u.src.name)
+                    ?? "rename one of them, or remove one"
+                )
+                diags->add(
+                    u.src,
+                    c.name.start,
+                    "duplicate-constant",
+                    "a constant named `${name}` already exists, at ${earlier}:${first.line}",
+                    own fix,
+                )
+            } else {
+                constants->put(
+                    own key,
+                    ExportSite{ file: usize(file), line: u.src.line_col(c.name.start).line },
+                )
+            }
+            if constant_needs_package_scope(units, file, c, declared, native, mut cross_constants) {
                 return CheckGap.of(
                     u.src,
                     c.name.start,
@@ -310,7 +443,6 @@ fn declaration_form_gap(
             ) {
                 return CheckGap.of(u.src, written.start, "private alias in a public constant")
             }
-            constants->add(own key)
         }
         ast::Decl.Func => {
             let f: ast::Fn = d.value
@@ -493,12 +625,199 @@ fn mentions_private_alias(text: String, aliases: Set<String>) bool {
     return false
 }
 
-// Values and array lengths may read a constant across files. The evaluator's
-// arena is per file; only mentions of its whole name can require another arena.
-fn word_in_other_file(units: []Unit, file: u32, name: String) bool {
+fn report_constant_name(src: diag::Source, at: ast::Name, diags: mut diag::DiagnosticList) {
+    let name: String = at.text(src)
+    let renamed: String = ast::to_constant_name(name)
+    if ast::is_constant_name(renamed) {
+        diags->add(
+            src,
+            at.start,
+            "naming",
+            "the name of a constant is in capitals, with `_` between its words (`SCREAMING_SNAKE_CASE`), and `${name}` is not",
+            "rename it `${renamed}`, and each use of it",
+        )
+    } else {
+        diags->add(
+            src,
+            at.start,
+            "naming",
+            "the name of a constant has two capitals in a row or a `_`, and `${name}` has neither: a capital alone, or with digits, is spelled as a type's name is, after which `<` starts type arguments",
+            "rename it, and each use of it, after what it holds, as `MAX_${renamed}` or `${renamed}_COUNT`",
+        )
+    }
+}
+
+struct CrossConstant {
+    declared_in: usize,
+    read_in: usize,
+    name: ast::Name,
+}
+
+// A body can read an already folded scalar from a sibling. The declaration
+// passes still evaluate types and constants in each file's arena, so only
+// unqualified reads in bodies can cross that boundary.
+fn constant_needs_package_scope(
+    units: []Unit,
+    file: u32,
+    c: ast::Const,
+    declared: Declared,
+    native: bool,
+    cross_constants: mut List<CrossConstant>,
+) bool {
+    let src: diag::Source = units[usize(file)].src
+    let name: String = c.name.text(src)
+    let written: ?ast::Name = c.type_name
+    let local_reads: bool
+    if !native && written != null {
+        let t: ?checked::Type = checked::Type.from_name(written.text(src))
+        local_reads = t != null && scalar(t)
+    } else {
+        local_reads = false
+    }
     for k, u in units {
-        if k != usize(file) && declaration_word(u.src.text, name) {
-            return true
+        if k == usize(file) || !u.src.text.contains(name) {
+            continue
+        }
+        let same: bool = same_module(src, u.src)
+        let can_read: bool = (
+            local_reads && same && (!is_test_file(src.name) || is_test_file(u.src.name))
+        )
+        let tokens: List<lexer::Token> = declaration_code_tokens(u.src.text)
+        var prev: ?lexer::Token = null
+        var qualifier: ?lexer::Token = null
+        var qualified_head = false
+        var read: ?ast::Name = null
+        for i, token in tokens {
+            if token.tag == lexer::Tag.Newline {
+                continue
+            }
+            let before: ?lexer::Token = prev
+            let head: ?lexer::Token = qualifier
+            let full_path: bool = qualified_head
+            qualified_head = qualifier != null && qualifier.tag == lexer::Tag.ColonColon
+            qualifier = prev
+            prev = token
+            if token.tag != lexer::Tag.Ident || token_text(u.src.text, token) != name {
+                continue
+            }
+            if before != null {
+                if (
+                    before.tag == lexer::Tag.ColonColon
+                    && head != null
+                    && head.tag == lexer::Tag.Ident
+                ) {
+                    if full_path {
+                        return true
+                    }
+                    let path: String = token_text(u.src.text, head)
+                    if path == "c" && declared.files[k].c_import != null {
+                        continue
+                    }
+                    let m: ?u32 = declared.files[k].lookup(declared.modules, path)
+                    if m == null || declared.modules.path(m) == src.module {
+                        return true
+                    }
+                    continue
+                }
+                if (
+                    before.tag == lexer::Tag.Dot
+                    || before.tag == lexer::Tag.Arrow
+                    || token_text(u.src.text, before) == "const"
+                ) {
+                    continue
+                }
+            }
+            if same && tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
+                if !can_read || !inside_checked_body(u.file, token.start) {
+                    return true
+                }
+                read = ast::Name.span(token.start, token.end)
+            }
+        }
+        if read != null {
+            cross_constants->push(CrossConstant{ declared_in: usize(file), read_in: k, name: read })
+        }
+    }
+    return false
+}
+
+// Interpolation counts (`WIDTH$` and `.PLACES$`) are references too. The
+// lexer scans the expression before the colon; add the names after it as
+// separate token runs so they never inherit a qualifier from surrounding code.
+fn declaration_code_tokens(text: String) List<lexer::Token> {
+    var tokens: List<lexer::Token> = lexer::code_tokens(text)
+    var counts = List<lexer::Token>.new()
+    for token in tokens {
+        if token.tag != lexer::Tag.String {
+            continue
+        }
+        let quoted: String = token_text(text, token)
+        if lexer::is_raw(quoted) || !quoted.contains(r"${") {
+            continue
+        }
+        match lexer::string_layout(quoted) {
+            lexer::LayoutOrError.Invalid => continue
+            _ => {}
+        }
+        for seg in lexer::split_string(quoted) {
+            match seg {
+                lexer::Segment.Value => {
+                    let colon: ?u32 = seg.colon
+                    if colon != null {
+                        format_count_tokens(
+                            text,
+                            token.start + colon + 1,
+                            token.start + seg.end,
+                            mut counts,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    tokens->append(own counts)
+    return tokens
+}
+
+fn format_count_tokens(text: String, from: u32, end: u32, counts: mut List<lexer::Token>) {
+    for k in usize(from)..<usize(end) {
+        if text[k] != '$' {
+            continue
+        }
+        var start: usize = k
+        for start > usize(from) && ident_byte(text[start - 1]) {
+            start -= 1
+        }
+        // A numeric interpolation may request zero padding before the width.
+        if start < k && text[start] == '0' {
+            start += 1
+        }
+        if ast::is_constant_name(text[start..<k]) {
+            counts->push(lexer::Token{ tag: lexer::Tag.Ident, start: u32(start), end: u32(k) })
+            counts->push(lexer::Token{ tag: lexer::Tag.Eof, start: u32(k), end: u32(k) })
+        }
+    }
+}
+
+fn token_text(text: String, token: lexer::Token) String in text {
+    return text[usize(token.start)..<usize(token.end)]
+}
+
+fn inside_checked_body(file: ast::File, at: u32) bool {
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.open != 0 && d.value.open < at && at < d.value.end {
+                    return true
+                }
+            }
+            ast::Decl.Test => {
+                if d.value.open < at && at < d.value.end {
+                    return true
+                }
+            }
+            _ => {}
         }
     }
     return false
@@ -1246,6 +1565,7 @@ fn check_package_constants(
     diags: mut diag::DiagnosticList,
     inventory: mut CheckInventory,
     constants: mut Map<usize, Constants>,
+    cross_constants: []CrossConstant,
 ) ?CheckGap!RowError {
     for k, u in units {
         if !declares_constants(u.file) {
@@ -1294,5 +1614,51 @@ fn check_package_constants(
         }
         constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     }
+    share_body_constants(units, cross_constants, mut constants)
     return null
+}
+
+// A sibling body needs the folded value and its type, not the declaration's
+// AST or any record payload tied to the original file.
+fn share_body_constants(
+    units: []Unit,
+    reads: []CrossConstant,
+    constants: mut Map<usize, Constants>,
+) {
+    for read in reads {
+        let name: String = read.name.text(units[read.read_in].src)
+        let source: ?Constants = constants.get(read.declared_in)
+        if source == null {
+            continue
+        }
+        let slot: ?u32 = source.find(name)
+        if slot == null || source.rows[usize(slot)].state != ConstState.Checked {
+            continue
+        }
+        let folded: Constant = source.rows[usize(slot)]
+        let t: checked::Type = folded.type
+        if !scalar(t) && t != checked::ERR {
+            continue
+        }
+        let bits: checked::Int128 = folded.value
+        let is_public: bool = folded.public
+        let by_constant: bool = folded.read_by_constant
+        var current: Constants = constants->remove(read.read_in) ?? Constants{ .. }
+        if current.find(name) == null {
+            current.by_name->put(name.clone(), u32(current.rows.len()))
+            current.rows->push(
+                Constant{
+                    name: read.name,
+                    written: ast::ExprRef{ index: 0 },
+                    type: t,
+                    value: bits,
+                    state: ConstState.Checked,
+                    public: is_public,
+                    read_by_constant: by_constant,
+                    ..
+                },
+            )
+        }
+        constants->put(read.read_in, own current)
+    }
 }
