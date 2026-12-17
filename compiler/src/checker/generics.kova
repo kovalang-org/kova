@@ -20,6 +20,23 @@ fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
     )
 }
 
+// A parameter only numeric constraints hold, as `T: std::Integer`: only a
+// built-in number meets them, which each call was checked to pass. The
+// interfaces of `std` they imply are the number's own.
+fn (types: TypeStore).numeric_param(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        t.depth() == 0
+        && row != null
+        && row.param
+        && row.constraints.len() == 0
+        && row.numeric != 0
+        && row.lanes == null
+        && !row.constraint_error
+        && !row.is_error
+    )
+}
+
 // The scalar slice admits a bare parameter or one optional layer over it.
 fn scalar_parameter(t: checked::Type, params: []checked::Type) ?usize {
     if t.depth() <= 1 {
@@ -110,7 +127,7 @@ fn (types: TypeStore).instance_arguments(params: []checked::Type, args: []checke
     }
     for k, arg in args {
         let p: checked::Type = params[k]
-        if types.unconstrained_param(p) {
+        if types.unconstrained_param(p) || types.numeric_param(p) {
             if !scalar(arg) {
                 return false
             }
@@ -273,10 +290,30 @@ fn (c: mut InstanceCopy)->patch_expr(out: mut checked::Bodies, old: checked::Exp
         }
     }
     match e.kind {
+        // The arguments are integers or `bool` (see `instance_arguments`),
+        // so a literal needs no rounding. A constant of a numeric type
+        // parameter becomes the argument's, as Zig's `TypeConst.of` writes it.
+        checked::ExprKind.TypeConstant => {
+            if !e.type.is_int() {
+                return false
+            }
+            match e.kind.which {
+                checked::TypeConst.Min => {
+                    e.kind = checked::ExprKind.Int{ value: Exact.of_bound(e.type.min()).bits() }
+                }
+                checked::TypeConst.Max => {
+                    e.kind = checked::ExprKind.Int{ value: Exact.of_bound(e.type.max()).bits() }
+                }
+                _ => return false
+            }
+        }
         checked::ExprKind.Int,
         checked::ExprKind.Bool,
         checked::ExprKind.Local,
         checked::ExprKind.Null => {}
+        checked::ExprKind.Convert => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
+        checked::ExprKind.CheckedConvert => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
+        checked::ExprKind.WrapConvert => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
         checked::ExprKind.Binary => {
             e.kind.lhs = c->copy_expr(mut out, e.kind.lhs)
             e.kind.rhs = c->copy_expr(mut out, e.kind.rhs)

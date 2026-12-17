@@ -10,6 +10,8 @@ import kova_selfhost::package
 pub struct PackageImage {
     pub module: checked::Module,
     pub keep: bool,
+    // The image is of the tests, not of `main`.
+    tests: bool,
     pub library: ?Prefix = null,
     pub layouts: List<u32> = List<u32>.new(),
     prefix: u32 = 0,
@@ -19,10 +21,16 @@ pub struct PackageImage {
     // The first published row this image cannot yet name.
     gap: ?CheckGap = null,
     functions: List<checked::Function> = List<checked::Function>.new(),
+    // The signature of each of `functions`, as instantiation reads it.
+    sigs: List<PublishedSignature> = List<PublishedSignature>.new(),
+    // Whether a function of `functions` is generic, so has instances.
+    generic: bool = false,
+    // The functions and instances the image reaches, once its types are.
+    walk: ?WitnessReplay = null,
 }
 
-pub fn PackageImage.new(keep: bool) PackageImage {
-    return PackageImage{ module: checked::Module.new(), keep: keep, .. }
+pub fn PackageImage.new(keep: bool, tests: bool) PackageImage {
+    return PackageImage{ module: checked::Module.new(), keep: keep, tests: tests, .. }
 }
 
 // The source-function slots are consecutive after the installed prefix.
@@ -63,6 +71,32 @@ pub fn (image: mut PackageImage)->publish(
         body: body,
         ..
     }
+    let sig: PublishedSignature
+    if callee != null {
+        sig = PublishedSignature{
+            name: name.clone(),
+            short: callee.short.clone(),
+            owner: callee.owner,
+            on_value: callee.on_value,
+            kind: callee.kind,
+            params: callee.types.params.clone(),
+            ret: callee.types.ret,
+            view: callee.view,
+            iterator_: callee.iterator_,
+            type_params: callee.type_params.clone(),
+            twin: callee.twin,
+            ..
+        }
+        // A generic function's row is its template: only its instances
+        // are compiled.
+        if callee.type_params.len() != 0 {
+            row.generic = true
+            image.generic = true
+        }
+    } else {
+        sig = PublishedSignature{ name: name.clone(), short: name.clone(), .. }
+    }
+    image.sigs->push(own sig)
     match decl {
         ast::Decl.Func => {
             let gap: ?String = attach_function(
@@ -96,6 +130,20 @@ fn (image: mut PackageImage)->publish_types(
     if image.gap != null {
         return image.gap.clone()
     }
+    // Instances may make types, so they are made before the layouts.
+    let walk: WitnessReplay = image->instantiate(mut types)
+    for instance in walk.instance_rows() {
+        let gap: ?InstanceGap = instance.gap
+        if instance.reached && gap != null {
+            return CheckGap.of(units[0].src, 0, "executable generic instance: ${gap.text()}")
+        }
+        for arg in walk.arguments(instance.type_args) {
+            if builtin_name(arg) == null || !scalar(arg) {
+                return CheckGap.of(units[0].src, 0, "executable generic instance of a named type")
+            }
+        }
+    }
+    image.walk = own walk
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
         if types.holds(slot) {
@@ -107,7 +155,7 @@ fn (image: mut PackageImage)->publish_types(
         let ty: checked::Type = checked::Type.of_named(slot)
         var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
         if layout == null {
-            layout = local_record_type(mut image.module, units, packages, row)
+            layout = local_record_type(mut image.module, units, packages, types, slot)
         }
         if layout == null {
             return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
@@ -153,45 +201,74 @@ fn local_image_type(
     }
 }
 
-fn (image: PackageImage).reach(main: ?u32) WitnessReplay {
+// What the tests, or `main`, reach. With a generic function, the instances
+// they call are made too, as the existing compiler's `instantiate` makes
+// them, and each call names its instance.
+fn (image: mut PackageImage)->instantiate(types: mut TypeStore) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
     reach.hashing = image.hashing
     for i, f in image.functions {
         reach->add_body(i, image.module.bodies, f.body, true)
     }
-    if main == null {
+    var roots = List<usize>.new()
+    let main: ?u32 = image.main
+    if image.tests {
         for row in image.module.test_rows() {
             reach->add_test(image.module.bodies, row.body)
         }
-        reach->close_calls([])
+    } else if main != null {
+        roots->push(usize(main - image.prefix))
+    }
+    if image.generic {
+        reach->resolve(mut image.module.bodies, mut types, image.sigs, roots)
     } else {
-        reach->close_calls([usize(main - image.prefix)])
+        reach->close_calls(roots)
     }
     return reach
 }
 
-pub fn (image: PackageImage).installed_demands(tests: bool) Set<u32> {
-    if tests {
-        return image.reach(null).installed_demands()
+pub fn (image: PackageImage).installed_demands() Set<u32> {
+    let walk: ?WitnessReplay = image.walk
+    if walk == null {
+        panic("installed demands before the image's types")
     }
-    return image.reach(image.main).installed_demands()
+    return walk.installed_demands()
 }
 
-pub fn (image: own PackageImage).finish(tests: bool) ?checked::Module {
+pub fn (image: own PackageImage).finish() ?checked::Module {
     let main: ?u32
-    if tests {
+    if image.tests {
         main = null
     } else {
         main = image.main
     }
-    if main == null && !tests {
+    let walk: ?WitnessReplay = image.walk
+    if (main == null && !image.tests) || walk == null {
         return null
     }
-    let reach: WitnessReplay = image.reach(main)
     var m: checked::Module = own image.module
     for i, f in image.functions {
         var row: checked::Function = f
-        row.reached = reach.reached(i)
+        row.reached = !row.generic && walk.reached(i)
+        m->add_function(row)
+    }
+    // Each instance follows the declarations, in the order it was found,
+    // named `I` and its template's identity, then its type arguments.
+    for instance in walk.instance_rows() {
+        var row: checked::Function = image.functions[instance.signature]
+        let parent: ?checked::Text = row.identity
+        if parent != null {
+            let template: String = String.over(m.text(parent)).clone()
+            let args: String = scalar_argument_key(walk.arguments(instance.type_args))
+            row.identity = m->intern("I${template.len()}:${template}${args}")
+        }
+        let body: ?checked::BodyId = instance.body
+        row.reached = instance.reached && body != null
+        row.generic = body == null
+        if body != null {
+            row.body = body
+            row.ret = instance.result
+        }
         m->add_function(row)
     }
     m.image = checked::Image{

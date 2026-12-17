@@ -1,21 +1,25 @@
-//! The image rows of a package's own records and enums. The cold executable
-//! admits only closed declarations whose fields are numbers or `bool` (see
-//! `field_form_gap`), so these rows are plain data: no cleanup, clone, hash
-//! or written `==`, and a view of one is a copy.
+//! The image rows of a package's own records and enums: closed declarations
+//! with no cleanup, clone, hash or written `==` of their own. A field may
+//! hold any type the image has a row for; core derives the cleanup and copy
+//! of one that owns a `String` or a list from `needs_drop`.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::package
 
-// The row of a declared record or enum, as the existing compiler's
+// The row of a declared record, enum or alias, as the existing compiler's
 // `layoutDecls` and `layoutProperties` project it; null for any other shape.
+// An alias names its target, so no value has its type: its row has no
+// fields, as Zig's does.
 fn local_record_type(
     m: mut checked::Module,
     units: []Unit,
     packages: package::Packages,
-    row: TypeRow,
+    types: TypeStore,
+    slot: u32,
 ) ?checked::TypeDecl {
+    let row: TypeRow = types.row(slot)
     if (
         row.open
         || row.param
@@ -26,18 +30,19 @@ fn local_record_type(
         || row.array != null
         || row.iface != null
         || row.c_record != null
-        || row.alias != null
         || row.exported
         || row.drops
         || row.own_eq
         || row.own_hash
         || (row.std_ifaces | EQUALITY_IFACE) != EQUALITY_IFACE
         || row.conditions.len() != 0
+        || types.handle(slot)
+        || types.c_owner(slot)
     ) {
         return null
     }
     let src: ?diag::Source = record_source(units, row.src)
-    if src == null || !scalar_fields(row.fields) {
+    if src == null || !stored_fields(row.fields) {
         return null
     }
     let variants: ?checked::Run<checked::Variant>
@@ -45,7 +50,7 @@ fn local_record_type(
     if declared != null {
         var rows = List<checked::Variant>.new()
         for v in declared {
-            if !scalar_fields(v.fields) {
+            if !stored_fields(v.fields) {
                 return null
             }
             rows->push(
@@ -60,13 +65,15 @@ fn local_record_type(
         variants = null
     }
     let identity: String = "N${image_namespace(src, packages)}${identity_part(row.declared_name.clone() ?? row.name.clone())}0:"
+    let ty: checked::Type = checked::Type.of_named(slot)
     return checked::TypeDecl{
         identity: m->intern(identity),
         name: m->intern(row.name),
         fields: image_fields(mut m, row.fields),
         variants: variants,
         equality: (row.std_ifaces & EQUALITY_IFACE) != 0,
-        copies_view: row.used_up == null,
+        needs_drop: !types.is_plain(ty),
+        copies_view: types.view_copies(ty, 0),
         ..
     }
 }
@@ -179,14 +186,77 @@ fn record_source(units: []Unit, from: SourceRef) ?diag::Source in units {
     }
 }
 
-fn scalar_fields(fields: []Field) bool {
+// Fields held in place, none of them a C type's.
+fn stored_fields(fields: []Field) bool {
     for f in fields {
-        let t: checked::Type = f.type
-        if f.is_indirect || f.c != null || !(t.is_int() || t.is_float() || t == checked::BOOL) {
+        if f.is_indirect || f.c != null || f.type == checked::ERR {
             return false
         }
     }
     return true
+}
+
+// The most structs and enums `view_copies` goes into past the first.
+const COPIES_DEPTH: u32 = 16
+
+// Whether a view of `t`, a struct or an enum, is held as a copy, not by
+// address, as Zig's `viewCopiesIn` decides: each field is a number, a
+// `bool`, a `String`, a slice, an optional of one, or such a struct or
+// enum, at most `COPIES_DEPTH` deep.
+fn (s: TypeStore).view_copies(t: checked::Type, depth: u32) bool {
+    if depth > COPIES_DEPTH {
+        return false
+    }
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return false
+    }
+    let r: TypeRow = s.row(i)
+    let held: HeldState = r.held
+    match held {
+        HeldState.Known => return held.held.copies && depth + held.held.copies_depth <= COPIES_DEPTH
+        _ => {}
+    }
+    if (
+        r.open
+        || r.param
+        || r.pointer
+        || r.iface != null
+        || r.func != null
+        || r.array != null
+        || r.c_record != null
+        || r.drops
+        || r.used_up != null
+        || s.row(r.decl(i)).name == SLICE_DECL
+        || s.handle(i)
+        || s.c_owner(i)
+    ) {
+        return false
+    }
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            if !s.field_copies(f, depth) {
+                return false
+            }
+        }
+    }
+    return true
+}
+
+fn (s: TypeStore).field_copies(f: Field, depth: u32) bool {
+    let b: checked::Type = f.type.base()
+    if f.is_indirect || b.is_union() {
+        return false
+    }
+    let i: ?u32 = b.named_index()
+    if b == checked::STRING || i == null {
+        return true
+    }
+    let r: TypeRow = s.row(i)
+    if s.row(r.decl(i)).name == SLICE_DECL && !r.param {
+        return true
+    }
+    return s.view_copies(b, depth + 1)
 }
 
 fn image_fields(m: mut checked::Module, fields: []Field) checked::Run<checked::Field> {
