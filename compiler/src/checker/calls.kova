@@ -25,6 +25,8 @@ import kova_selfhost::parser
 pub struct Callee {
     pub slot: u32,
     pub types: SignatureTypes,
+    pub type_params: u32 = 0,
+    pub single_type_param: ?checked::Type = null,
     /// The name a call writes after the dot, of one attached to a record.
     pub short: String = "",
     /// The record it is attached to, by its declaration's index.
@@ -71,6 +73,8 @@ struct PendingCall {
     ok: bool,
     /// On a line of its own: the finished call is a statement with no value.
     line: bool,
+    type_param: ?checked::Type = null,
+    type_arg: ?checked::Type = null,
 }
 
 /// What a call's head decided before any argument is checked.
@@ -365,13 +369,11 @@ fn (w: mut BodyWorkspace)->call_head(
     let e: ast::Expr = arena.expr(node)
     let kind: ast::ExprKind = e.kind
     let at: u32
+    let explicit: bool
     match kind {
         ast::ExprKind.Call => {
-            if kind.type_args != null {
-                w.refused = "type arguments written at a call"
-                return BodyError.OutsideSlice
-            }
             at = kind.callee.start
+            explicit = kind.type_args != null
         }
         _ => panic("a call turn on something not a call")
     }
@@ -384,10 +386,14 @@ fn (w: mut BodyWorkspace)->call_head(
     }
     // A local's name is no function's: the call is of the value it holds.
     let local: ?usize = w.find_local(src, name)
+    let found: ?Callee = input.callees.get(name)
+    if explicit && (local != null || found == null) {
+        w.refused = "type arguments written at a call outside the bare generic slice"
+        return BodyError.OutsideSlice
+    }
     if local != null {
         return try w->through_head(mut out, src, arena, input, node, local, want, line, mut diags)
     }
-    let found: ?Callee = input.callees.get(name)
     if found == null {
         if input.functions.get(name) != null {
             // A function whose signature this slice doesn't check.
@@ -449,22 +455,45 @@ fn (w: mut BodyWorkspace)->call_target(
     line: bool,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    let declared: ?Callee = input.callee(src, arena, node, target)
-    if declared != null && declared.iterator_ && w.iterator_header != node {
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null && callee.iterator_ && w.iterator_header != node {
         return try w->iterator_as_value(src, arena, input, node, target, line, mut diags)
     }
     let e: ast::Expr = arena.expr(node)
     let args: []ast::ExprRef = call_args(arena, node)
     let skip: usize = target.skipped()
     let count: usize = input.formal_count(src, arena, node, target)
+    let type_param: ?checked::Type
+    if callee != null && callee.type_params != 0 {
+        type_param = callee.single_type_param
+        if skip != 0 || type_param == null || input.interface_bound(type_param) == null {
+            w.refused = "a generic call other than a bare function with one local interface bound"
+            return BodyError.OutsideSlice
+        }
+    } else {
+        type_param = null
+    }
+    var infers: bool = false
     for k in skip..<count {
         let p: Formal = input.formal(src, arena, node, target, k)
+        if p.type == type_param && !p.writable && !p.owned {
+            infers = true
+            continue
+        }
+        if input.types.is_open(p.type) {
+            w.refused = "an open call parameter other than a bare read-only type parameter"
+            return BodyError.OutsideSlice
+        }
         if p.writable || p.owned || !input.passes(p.type, true) {
             w.refused = "a call of a function that takes a parameter `mut`, `own` or of a type other than an integer, a `bool`, a raw pointer or a function type"
             return BodyError.OutsideSlice
         }
     }
     let result: ?checked::Type = input.result_of(src, arena, node, target)
+    if result != null && input.types.is_open(result) {
+        w.refused = "an open call result"
+        return BodyError.OutsideSlice
+    }
     if result != null && !input.passes(result, false) {
         w.refused = "a call of a function that returns a type other than an integer, a `bool` or a raw pointer"
         return BodyError.OutsideSlice
@@ -477,6 +506,25 @@ fn (w: mut BodyWorkspace)->call_target(
             }
             _ => {}
         }
+    }
+    var written: ?checked::Type = null
+    match e.kind {
+        ast::ExprKind.Call => {
+            if e.kind.type_args != null {
+                let ta: ast::TypeArgs = arena.type_args.get(e.kind.type_args)
+                if type_param != null && infers && ta.list.len() == 1 && !ta.colons {
+                    written = input.record_named(ta.list[0].text(src))
+                }
+                if written == null {
+                    w.refused = "type arguments written at a call outside the bare generic slice"
+                    return BodyError.OutsideSlice
+                }
+                let name: String = e.kind.callee.text(src)
+                let name_end: u32 = e.kind.callee.start + u32(name.len())
+                unwanted_call_types(src, e, name, name_end, ta, mut diags)
+            }
+        }
+        _ => {}
     }
     let base: u32 = u32(w.args.len()) - u32(skip)
     if args.len() + skip > count && count > skip {
@@ -503,9 +551,24 @@ fn (w: mut BodyWorkspace)->call_target(
         w.args->cut(usize(base))
         return CallStart.Failed
     }
+    if type_param != null {
+        if !infers {
+            w.refused = "a generic call without a bare parameter to infer its type argument"
+            return BodyError.OutsideSlice
+        }
+        for k, arg in args {
+            if (
+                input.formal(src, arena, node, target, k).type == type_param
+                && parser::needs_context(arg, arena)
+            ) {
+                w.refused = "a generic argument that needs a type from the other arguments"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
     if args.len() == 0 {
         return CallStart.Done{
-            call: w->made_call(mut out, src, arena, input, node, target, base, e.start),
+            call: w->made_call(mut out, src, arena, input, node, target, base, e.start, null),
             target: target,
         }
     }
@@ -517,12 +580,47 @@ fn (w: mut BodyWorkspace)->call_target(
         want: want,
         ok: true,
         line: line,
+        type_param: type_param,
+        type_arg: written,
     }
     return CallStart.Args{
         pending: pending,
         first: args[0],
-        hint: arg_hint(arena, args[0], input.formal(src, arena, node, target, skip).type),
+        hint: inferred_arg_hint(
+            arena,
+            args[0],
+            input.formal(src, arena, node, target, skip).type,
+            type_param,
+        ),
     }
+}
+
+/// A bare parameter gives the call its type argument, so remove the spelling
+/// after the callee. The caller still checks the arguments with the type it wrote.
+fn unwanted_call_types(
+    src: diag::Source,
+    e: ast::Expr,
+    name: String,
+    name_end: u32,
+    ta: ast::TypeArgs,
+    diags: mut diag::DiagnosticList,
+) {
+    let written: String = src.text[usize(ta.start)..<usize(ta.end)]
+    let fixed: String = "${src.text[usize(e.start)..<usize(name_end)]}${src.text[usize(ta.end)..<usize(e.end)]}"
+    let fix: String
+    if fixed.contains("\n") {
+        fix = "remove `${written}` after `${name}`"
+    } else {
+        fix = "write `${fixed}`"
+    }
+    diags->add_edit(
+        src,
+        ta.start,
+        "type-argument-call",
+        "`${name}` works out its type parameters from its arguments, so `${written}` is never written after it: a call writes type arguments only for a type parameter no parameter holds",
+        own fix,
+        List<diag::Piece>.from([diag::Piece{ start: e.start, end: e.end, text: own fixed, .. }]),
+    )
 }
 
 /// The ordinary wrong-arity diagnostic, including after probing a possible callback.
@@ -742,6 +840,18 @@ fn (w: BodyWorkspace).not_callable(
 /// The hint an argument is checked against: its parameter's type, which a
 /// literal takes and an operator gives its operands. A name's or a call's
 /// value has its own type whatever the hint, and the call compares it.
+fn inferred_arg_hint(
+    arena: ast::Arena,
+    arg: ast::ExprRef,
+    param: checked::Type,
+    open: ?checked::Type,
+) ?checked::Type {
+    if param == open {
+        return null
+    }
+    return arg_hint(arena, arg, param)
+}
+
 fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked::Type {
     match arena.expr(arg.strip_parens(arena)).kind {
         ast::ExprKind.Int => return param
@@ -761,6 +871,7 @@ fn (w: mut BodyWorkspace)->made_call(
     target: CallRef,
     base: u32,
     at: u32,
+    type_arg: ?checked::Type,
 ) checked::Call {
     let items: checked::ExprRun = out->add_items(w.args.items()[usize(base)..])
     w.args->cut(usize(base))
@@ -778,7 +889,13 @@ fn (w: mut BodyWorkspace)->made_call(
             if callee == null {
                 panic("a checked call of no function")
             }
-            return checked::Call{ func: callee.slot, args: items, loc: loc, .. }
+            let types: checked::Run<checked::Type>
+            if type_arg != null {
+                types = out->add_types([type_arg])
+            } else {
+                types = checked::Run<checked::Type>{ .. }
+            }
+            return checked::Call{ func: callee.slot, args: items, type_args: types, loc: loc, .. }
         }
     }
 }
@@ -1010,6 +1127,14 @@ fn (w: mut BodyWorkspace)->call_argument(
     let iface: ?u32 = input.interface_of(p.type)
     if t == checked::ERR {
         rest.ok = false
+    } else if p.type == rest.type_param {
+        let bound: ?checked::Type = rest.type_arg
+        if bound == null {
+            rest.type_arg = t
+        } else if bound != t {
+            rest.ok = false
+            try w->mismatch(src, arena, input, call, bound, t, mut diags)
+        }
     } else if t != p.type && iface != null {
         arg = try w->borrow_as(mut out, src, arena, input, call, v, iface, mut diags)
         if out.expr(arg).type == checked::ERR {
@@ -1017,7 +1142,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
     } else if t != p.type {
         rest.ok = false
-        try w->mismatch(src, arena, input, call, t, mut diags)
+        try w->mismatch(src, arena, input, call, p.type, t, mut diags)
     }
     w.args->push(arg)
     rest.next += 1
@@ -1027,15 +1152,27 @@ fn (w: mut BodyWorkspace)->call_argument(
         w.frames->push(
             CheckFrame.Expr{
                 node: next,
-                hint: arg_hint(
+                hint: inferred_arg_hint(
                     arena,
                     next,
                     input.formal(src, arena, call.node, call.target, usize(rest.next) + skip).type,
+                    rest.type_param,
                 ),
                 cond: false,
             },
         )
         return
+    }
+    if rest.ok && rest.type_param != null && rest.type_arg != null {
+        rest.ok = try w->call_bound(
+            src,
+            arena,
+            input,
+            rest,
+            rest.type_param,
+            rest.type_arg,
+            mut diags,
+        )
     }
     if !rest.ok {
         w.args->cut(usize(rest.base))
@@ -1053,6 +1190,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         call.target,
         rest.base,
         e.start,
+        rest.type_arg,
     )
     if w.is_task(call.node) {
         value.* = try w->task_result(
@@ -1084,6 +1222,51 @@ fn (w: mut BodyWorkspace)->call_argument(
     )
 }
 
+/// Check the interface bound only after all arguments fit the inferred type.
+fn (w: mut BodyWorkspace)->call_bound(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    param: checked::Type,
+    arg: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let bound: ?u32 = input.interface_bound(param)
+    if bound == null {
+        panic("a generic call without its interface bound")
+    }
+    if input.implements_iface(arg, bound) {
+        return true
+    }
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let iface: String = input.types.row(bound).name
+    let parameter: String = input.types.type_name(param)
+    let actual: String = input.types.type_name(arg)
+    let fix: ?String
+    let row: ?TypeRow = input.types.at(arg)
+    let given: String
+    if row != null && row.param && arg.depth() == 0 {
+        fix = "constrain `${actual}` by it, as in `${actual}: ${iface}` where `${actual}` is declared"
+        given = "this call gives `${parameter}` the caller's type parameter `${actual}`"
+    } else {
+        fix = input.unmet_fix(arg, bound)
+        given = "`${parameter}` is ${diag::an(actual)} in this call"
+    }
+    if fix == null {
+        w.refused = "a generic type argument whose missing interface bound has a fix outside the slice"
+        return BodyError.OutsideSlice
+    }
+    diags->add(
+        src,
+        arena.expr(call.node).start,
+        "unmet-constraint",
+        "`${name}` takes ${diag::an(parameter)} that implements `${iface}`, and ${given}, which doesn't",
+        own fix,
+    )
+    return false
+}
+
 /// The argument `call.next`, the value `v`, where interface `k` is taken: a
 /// record of the file that implements it is borrowed as it, with the table
 /// of its functions for it; another value is reported, and the error value
@@ -1100,7 +1283,7 @@ fn (w: mut BodyWorkspace)->borrow_as(
 ) checked::ExprId!BodyError {
     let t: checked::Type = out.expr(v).type
     let s: ?u32 = input.record_row(t)
-    if s != null && input.implements_iface(s, k) {
+    if input.implements_iface(t, k) {
         return out->add_expr(
             checked::Expr{
                 type: checked::Type.of_named(k),
@@ -1151,6 +1334,7 @@ fn (w: mut BodyWorkspace)->mismatch(
     arena: ast::Arena,
     input: BodyInput,
     call: PendingCall,
+    expected: checked::Type,
     t: checked::Type,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
@@ -1159,9 +1343,10 @@ fn (w: mut BodyWorkspace)->mismatch(
     let skip: usize = call.target.skipped()
     let k = usize(call.next)
     let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
+    let inferred: bool = p.type == call.type_param
     // Two arguments in each other's places, a number literal one of them,
     // have a fix that swaps them, which this slice doesn't write.
-    if p.type.is_number() {
+    if expected.is_number() {
         for j, other in args {
             if j == k || input.formal(src, arena, call.node, call.target, j + skip).type != t {
                 continue
@@ -1177,12 +1362,19 @@ fn (w: mut BodyWorkspace)->mismatch(
     }
     let arg: ast::Expr = arena.expr(args[k])
     let x: String = src.text[usize(arg.start)..<usize(arg.end)]
-    if !scalar(p.type) || !scalar(t) {
-        w.refused = "a mismatched argument of a type other than an integer or a `bool`"
+    let record: ?u32 = input.record_row(expected)
+    if (!scalar(expected) || !scalar(t)) && !(inferred && record != null) {
+        w.refused = "a mismatched argument whose type is outside the slice"
         return BodyError.OutsideSlice
     }
-    let wanted: String = number_name(p.type)
-    let actual: String = number_name(t)
+    let wanted: String = input.types.type_name(expected)
+    let actual: String = input.types.type_name(t)
+    let inferred_from: String
+    if inferred {
+        inferred_from = " in this call, where `${input.types.type_name(p.type)}` is ${diag::an(wanted)}"
+    } else {
+        inferred_from = ""
+    }
     let p_name: String = input.formal_name(src, arena, call.node, call.target, k + skip)
     let param: String
     if p_name == "_" {
@@ -1191,7 +1383,7 @@ fn (w: mut BodyWorkspace)->mismatch(
         param = "`${p_name}`"
     }
     let fix: String
-    if converts(t, p.type) {
+    if converts(t, expected) {
         // A `bool` literal is replaced by the number it gives, not converted.
         match arg.kind {
             ast::ExprKind.Bool => {
@@ -1205,8 +1397,22 @@ fn (w: mut BodyWorkspace)->mismatch(
             }
             _ => fix = "convert it, as in `${in_call(src, e, arg, "${wanted}(${x})")}`"
         }
-    } else if p.type == checked::BOOL && t.is_number() {
+    } else if expected == checked::BOOL && t.is_number() {
         fix = "compare it, as in `${in_call(src, e, arg, "${x} != 0")}`"
+    } else if record != null {
+        let fields: List<Field> = input.types.row(record).fields
+        var literal: String = "${wanted}{"
+        for j, field in fields {
+            if j != 0 {
+                literal->append(",")
+            }
+            literal->append(" ${field.name}: …")
+        }
+        if fields.len() != 0 {
+            literal->append(" ")
+        }
+        literal->append("}")
+        fix = "pass ${diag::an(wanted)}, as in `${literal}`; there is no conversion from `${actual}`"
     } else {
         w.refused = "a mismatched argument with no conversion between its type and its parameter's"
         return BodyError.OutsideSlice
@@ -1215,7 +1421,7 @@ fn (w: mut BodyWorkspace)->mismatch(
         src,
         arg.start,
         "type-mismatch",
-        "`${input.call_name(src, arena, call.node, call.target)}` takes ${diag::an(wanted)} for ${param}, but this is ${diag::an(actual)}",
+        "`${input.call_name(src, arena, call.node, call.target)}` takes ${diag::an(wanted)} for ${param}${inferred_from}, but this is ${diag::an(actual)}",
         own fix,
     )
 }

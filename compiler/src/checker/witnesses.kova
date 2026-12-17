@@ -4,13 +4,21 @@
 //! newly reached method not visited by that sweep waits on the LIFO worklist;
 //! admitting a table must not visit its methods inline.
 
+import std
 import kova_selfhost::checked
 import kova_selfhost::work
 
-/// Only the edges that affect the local, non-generic witness walk.
+/// A direct target in the witness walk. Function values have no call site.
+pub struct WitnessCall {
+    pub slot: u32,
+    pub argument: ?checked::Type,
+    pub loc: ?checked::LocId,
+}
+
+/// Only the edges that affect the local witness walk.
 enum WitnessDemand {
     Call {
-        slot: u32,
+        call: WitnessCall,
     },
     Borrow {
         iface: u32,
@@ -25,6 +33,21 @@ struct Witness {
     impl: checked::Type,
 }
 
+/// The table selected for one borrow in a concrete instance. The checked
+/// template remains symbolic and is shared by all instances.
+pub struct WitnessSelection implements std::Equality {
+    pub iface: u32,
+    pub impl: checked::Type,
+    pub table: u32,
+}
+
+/// This slice visits functions with one inferred type argument.
+pub struct WitnessInstance {
+    pub signature: usize,
+    pub argument: checked::Type,
+    pub selections: checked::Range = checked::Range{ .. },
+}
+
 struct VisitRow {
     demands: checked::Range = checked::Range{ .. },
     reached: bool = false,
@@ -37,6 +60,10 @@ pub struct WitnessReplay {
     demands: List<WitnessDemand> = List<WitnessDemand>.new(),
     later: List<usize> = List<usize>.new(),
     tables: List<Witness> = List<Witness>.new(),
+    instances: List<WitnessInstance> = List<WitnessInstance>.new(),
+    by_argument: Map<[2]u64, usize> = Map<[2]u64, usize>.new(),
+    pending: List<usize> = List<usize>.new(),
+    selections: List<WitnessSelection> = List<WitnessSelection>.new(),
     frames: work::Work<WitnessFrame>,
 }
 
@@ -68,6 +95,7 @@ fn (w: mut WitnessReplay)->reach_call(slot: u32) {
 
 pub fn (w: mut WitnessReplay)->resolve(
     out: mut checked::Bodies,
+    types: mut TypeStore,
     sigs: []PublishedSignature,
     roots: []usize,
 ) {
@@ -83,7 +111,7 @@ pub fn (w: mut WitnessReplay)->resolve(
         for i in run.start..<(run.start + run.len) {
             let d: WitnessDemand = w.demands[usize(i)]
             match d {
-                WitnessDemand.Call => w->reach_call(d.slot)
+                WitnessDemand.Call => w->reach_call(d.call.slot)
                 WitnessDemand.Borrow => {}
             }
         }
@@ -91,6 +119,7 @@ pub fn (w: mut WitnessReplay)->resolve(
     for i in 0..<sigs.len() {
         if w.reached(i) {
             w->visit(mut out, sigs, i)
+            w->visit_instances(mut types, sigs)
         }
     }
     for {
@@ -99,6 +128,7 @@ pub fn (w: mut WitnessReplay)->resolve(
             break
         }
         w->visit(mut out, sigs, next)
+        w->visit_instances(mut types, sigs)
     }
     // Diagnostic-only bodies may refer to a table already admitted, but
     // they must not add one or reach a method.
@@ -119,7 +149,7 @@ fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSign
         match d {
             WitnessDemand.Call => {
                 if live {
-                    w->reach_call(d.slot)
+                    w->admit_call(sigs, d.call.slot, d.call.argument)
                 }
             }
             WitnessDemand.Borrow => {
@@ -138,12 +168,149 @@ fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSign
     }
 }
 
+fn (w: mut WitnessReplay)->admit_call(
+    sigs: []PublishedSignature,
+    slot: u32,
+    argument: ?checked::Type,
+) {
+    if argument == null {
+        w->reach_call(slot)
+        return
+    }
+    if argument == checked::ERR || slot < w.prefix || usize(slot - w.prefix) >= sigs.len() {
+        return
+    }
+    let signature: usize = usize(slot - w.prefix)
+    if sigs[signature].single_type_param == null {
+        return
+    }
+    let key: [2]u64 = [u64(signature), argument.word()]
+    if w.by_argument.get(key) == null {
+        let i: usize = w.instances.len()
+        w.by_argument->put(key, i)
+        w.instances->push(WitnessInstance{ signature: signature, argument: argument, .. })
+        w.pending->push(i)
+    }
+}
+
+// Each declared visit drains the instances it admitted, last admitted
+// first. Ordinary methods reached here still wait for the declaration sweep
+// or the separate LIFO worklist.
+fn (w: mut WitnessReplay)->visit_instances(types: mut TypeStore, sigs: []PublishedSignature) {
+    for {
+        let next: ?usize = w.pending->pop()
+        if next == null {
+            return
+        }
+        let f: WitnessInstance = w.instances[next]
+        let param: ?checked::Type = sigs[f.signature].single_type_param
+        if param == null {
+            panic("a witness instance without its template's type parameter")
+        }
+        let start: u32 = u32(w.selections.len())
+        let run: checked::Range = w.rows[f.signature].demands
+        for k in run.start..<(run.start + run.len) {
+            let d: WitnessDemand = w.demands[usize(k)]
+            match d {
+                WitnessDemand.Call => {
+                    var arg: ?checked::Type = d.call.argument
+                    if arg != null {
+                        arg = types->subst(arg, [param], [f.argument])
+                    }
+                    w->admit_call(sigs, d.call.slot, arg)
+                }
+                WitnessDemand.Borrow => {
+                    let impl: checked::Type = types->subst(d.impl, [param], [f.argument])
+                    let table: u32 = w->table_for(sigs, d.iface, impl, true)
+                    w.selections->push(WitnessSelection{ iface: d.iface, impl: impl, table: table })
+                }
+            }
+        }
+        w.instances[next].selections = checked::Range{
+            start: start,
+            len: u32(w.selections.len()) - start,
+        }
+    }
+}
+
+pub fn (w: WitnessReplay).instance_rows() []WitnessInstance in w {
+    return w.instances[0..]
+}
+
+pub fn (w: WitnessReplay).selection_rows(r: checked::Range) []WitnessSelection in w {
+    return w.selections[usize(r.start)..<usize(r.start + r.len)]
+}
+
+pub fn (w: WitnessReplay).has_instance_calls(signature: usize) bool {
+    let run: checked::Range = w.rows[signature].demands
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(k)]
+        match d {
+            WitnessDemand.Call => {
+                if d.call.argument != null {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Direct calls of the input tree, in specialization order, including repeats.
+pub fn (w: WitnessReplay).call_sites(signature: usize) List<WitnessCall> {
+    var sites = List<WitnessCall>.new()
+    let run: checked::Range = w.rows[signature].demands
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(k)]
+        match d {
+            WitnessDemand.Call => {
+                if d.call.loc != null {
+                    sites->push(d.call)
+                }
+            }
+            _ => {}
+        }
+    }
+    return sites
+}
+
+pub fn (w: WitnessReplay).instance_index(slot: u32, argument: checked::Type) ?usize {
+    if slot < w.prefix {
+        return null
+    }
+    return w.by_argument.get([u64(slot - w.prefix), argument.word()])
+}
+
+/// Borrow sites of an input tree, in specialization order. This reads no
+/// table IDs: callers may inspect those separately when comparing a receipt.
+pub fn (w: WitnessReplay).borrow_sites(signature: usize) List<checked::ExprId> {
+    var sites = List<checked::ExprId>.new()
+    let run: checked::Range = w.rows[signature].demands
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(k)]
+        match d {
+            WitnessDemand.Borrow => {
+                let site: ?checked::ExprId = d.site
+                if site != null {
+                    sites->push(site)
+                }
+            }
+            _ => {}
+        }
+    }
+    return sites
+}
+
 fn (w: mut WitnessReplay)->table_for(
     sigs: []PublishedSignature,
     iface: u32,
     impl: checked::Type,
     live: bool,
 ) u32 {
+    if impl == checked::ERR {
+        return 0  // No table for an erred implementation.
+    }
     for k, t in w.tables {
         if t.iface == iface && t.impl == impl {
             return u32(k)
@@ -289,9 +456,26 @@ fn (w: mut WitnessReplay)->blocks_edges(blocks: []checked::Block) {
     }
 }
 
+fn (w: mut WitnessReplay)->target_edge(
+    b: checked::Bodies,
+    slot: u32,
+    args: checked::Run<checked::Type>,
+    loc: ?checked::LocId,
+) {
+    let argument: ?checked::Type
+    if args.count == 1 {
+        argument = b.type_run(args)[0]
+    } else {
+        argument = null
+    }
+    w.demands->push(
+        WitnessDemand.Call{ call: WitnessCall{ slot: slot, argument: argument, loc: loc } },
+    )
+}
+
 fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call) {
     if call.through == null {
-        w.demands->push(WitnessDemand.Call{ slot: call.func })
+        w->target_edge(b, call.func, call.type_args, call.loc)
     }
     w->expr_edge(call.through)
     w->items_edges(b.item_run(call.args))
@@ -320,7 +504,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
             let a: checked::Assign = s.assign
             let func: ?u32 = a.func
             if func != null {
-                w.demands->push(WitnessDemand.Call{ slot: func })
+                w->target_edge(b, func, a.type_args, null)
             }
             let rhs_first: bool = a.op == null || a.bind != null
             if !rhs_first {
@@ -412,7 +596,7 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
             w->expr_edge(k.operand)
         }
         checked::ExprKind.Call => w->call_edges(b, k.call)
-        checked::ExprKind.Func => w.demands->push(WitnessDemand.Call{ slot: k.func })
+        checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null)
         checked::ExprKind.Binary => w->items_edges([k.lhs, k.rhs])
         checked::ExprKind.Select => w->items_edges([k.mask, k.a, k.b])
         checked::ExprKind.PlaceBound => w->items_edges([k.call, k.then])

@@ -1,0 +1,1 @@
+`main` admits `total<Circle>` before `forward<Square>`. The drain visits `forward<Square>` first and finishes its body before visiting the `total<Square>` it admitted. First witnesses must be Triangle, Square, then Circle.

@@ -2,6 +2,7 @@
 //! compiler command. Uses an ordinary I/O task even for the small control.
 
 import std
+import std::math
 import std::env
 import std::fs
 import std::hex
@@ -819,7 +820,7 @@ fn one(
             src.name,
             io,
         )
-        walk->resolve(mut module.bodies, signatures, roots)
+        walk->resolve(mut module.bodies, mut input.types, signatures, roots)
         for i in 0..<checked_fns.len() {
             let at: ?usize = checked_fns[i].signature
             if at != null {
@@ -842,6 +843,7 @@ fn one(
         }
         witnesses = null
     }
+    let instance_keys: List<String> = witness_keys(witnesses, checked_fns, input.types, src.name)
     if receipt {
         failures += try checked_receipt(
             mut module,
@@ -849,6 +851,7 @@ fn one(
             input,
             decls.signatures,
             witnesses,
+            instance_keys,
             core_rows,
             src,
             dir,
@@ -863,6 +866,7 @@ fn one(
         input.types,
         src,
         plan_inputs.options,
+        instance_keys,
         dir,
         receipt,
         io,
@@ -1109,6 +1113,7 @@ fn published_signature(sig: seam::SignatureRow) checker::PublishedSignature {
         place: sig.place,
         misdeclared: sig.misdeclared,
         type_params: sig.type_params,
+        single_type_param: sig.single_type_param,
         owner_type_params: sig.owner_type_params,
         twin: sig.twin,
         pair: sig.pair,
@@ -1284,6 +1289,7 @@ fn graphs(
     types: checker::TypeStore,
     src: diag::Source,
     options: seam::OptionsRow,
+    instance_keys: []String,
     dir: String,
     receipt: bool,
     io: std::Io,
@@ -1352,6 +1358,9 @@ fn graphs(
         }
     }
     var refusals = Map<String, String>.new()
+    for key in instance_keys {
+        refusals->put("${key}\tbase", "generic instance body and facts are not materialized")
+    }
     var mine_unmatched: u32 = 0
     var claimed = Set<u32>.new()
     for f in fns {
@@ -1608,6 +1617,7 @@ fn checked_receipt(
     input: checker::BodyInput,
     signatures: []seam::SignatureRow,
     witnesses: ?checker::WitnessReplay,
+    instance_keys: []String,
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
@@ -1628,6 +1638,14 @@ fn checked_receipt(
     var differ: u32 = 0
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
+    var recorded: ?seam::CheckedImage = null
+    if instance_keys.len() != 0 {
+        let image: seam::CheckedImage!seam::WireError = f.read_checked()
+        if image.error != null {
+            panic("invalid image for generic witness receipt")
+        }
+        recorded = own image
+    }
     var keyless = Map<u64, usize>.new()
     for decl_index, fn_ in fns {
         let label: String
@@ -1636,7 +1654,16 @@ fn checked_receipt(
         } else {
             label = fn_.name.clone()
         }
-        let found: ?usize = function_row(f, src.name, fn_.span, fn_.role)
+        let sig: ?usize = fn_.signature
+        let base_key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
+        let template: bool = sig != null && signatures[sig].type_params != 0
+        let found: ?usize
+        if template {
+            // Templates have no executable body key in the checked image.
+            found = template_row(f, label)
+        } else {
+            found = function_row_for_key(f, base_key)
+        }
         if found != null {
             claimed[found] = true
         }
@@ -1665,6 +1692,35 @@ fn checked_receipt(
                 "${dir}: ${label} checked row UNMATCHED: no recorded row for its body key\n",
                 io,
             )
+            continue
+        }
+        if template || (witnesses != null && sig != null && witnesses.has_instance_calls(sig)) {
+            let why: String
+            if template {
+                why = "generic template's full row is not encoded"
+            } else {
+                if witnesses == null || sig == null || recorded == null {
+                    panic("symbolic calls without a concrete image to compare")
+                }
+                let image: checked::Module = recorded.module
+                var reader = checker::WitnessReplay.new(0, 1)
+                reader->add_body(0, image.bodies, image.function_rows()[found].body, true)
+                let calls: List<String> = instance_call_rows(
+                    witnesses,
+                    module.bodies,
+                    sig,
+                    instance_keys,
+                    null,
+                    null,
+                )
+                if !try compare_instance_calls(calls, reader, image, dir, base_key, io) {
+                    differ += 1
+                    continue
+                }
+                why = "only the concrete call targets are compared; the full row needs instance slots"
+            }
+            skipped += 1
+            try stdout::print("${dir}: ${label} checked row skipped: ${why}\n", io)
             continue
         }
         let end: ?checked::Loc = module.bodies.body(id).end
@@ -1825,9 +1881,24 @@ fn checked_receipt(
             )
         }
     }
+    if witnesses != null && recorded != null {
+        let result: [3]u32 = try witness_receipt(
+            witnesses,
+            module.bodies,
+            signatures,
+            instance_keys,
+            recorded.module,
+            f,
+            mut claimed,
+            dir,
+            io,
+        )
+        skipped += result[0]
+        differ += result[1]
+        mine_unmatched += result[2]
+    }
     var recorded_unmatched: u32 = 0
     var elsewhere: u32 = 0
-    var recorded: ?seam::CheckedImage = null
     for i, c in claimed {
         if c {
             continue
@@ -1838,6 +1909,15 @@ fn checked_receipt(
                 panic("invalid checked image while decoding unclaimed function keys")
             }
             recorded = own read
+        }
+        let constraint: ?String = constraint_row(recorded.module, i, src, input.types, signatures)
+        if constraint != null {
+            skipped += 1
+            try stdout::print(
+                "${dir}: ${constraint} checked row skipped: constraint dispatch not encoded\n",
+                io,
+            )
+            continue
         }
         let row: checked::Function = recorded.module.function_rows()[i]
         let key: ?checked::BodyKey = row.key
@@ -1896,6 +1976,273 @@ fn checked_receipt(
     return differ + recorded_unmatched + mine_unmatched
 }
 
+/// An unkeyed placeholder declaration in the image, not an executable
+/// body. Its owning type parameter and slot name come from the signatures.
+fn constraint_row(
+    m: checked::Module,
+    i: usize,
+    src: diag::Source,
+    types: checker::TypeStore,
+    sigs: []seam::SignatureRow,
+) ?String {
+    let f: checked::Function = m.function_rows()[i]
+    let owner: ?checked::Text = f.owner
+    if f.key != null || f.identity != null || owner == null || m.text(f.file) != src.name.bytes() {
+        return null
+    }
+    for sig in sigs {
+        let p: ?u32 = sig.owner
+        if (
+            p != null
+            && checker::SignatureKind.of_tag(sig.kind) == checker::SignatureKind.Constraint
+            && m.text(f.name) == sig.short.bytes()
+        ) {
+            let name: String = types.row(p).name
+            if m.text(owner) == name.bytes() {
+                return "${name}.${sig.short}"
+            }
+        }
+    }
+    return null
+}
+
+/// The identity of a plain generic declaration in the anonymous root
+/// module, which has no body key until instantiated.
+fn template_row(f: seam::Fixture, name: String) ?usize {
+    let identity: String = "FA0:N${name.len()}:${name}"
+    let count: usize!seam::WireError = f.rows(FUNCTIONS)
+    if count.error != null {
+        panic("invalid checked image")
+    }
+    for i in 0..<count {
+        let row: []u8!seam::WireError = f.row(FUNCTIONS, seam::section_row_kind(FUNCTIONS), i)
+        if row.error != null {
+            panic("invalid template row ${i}")
+        }
+        if row_identity(row) == identity {
+            return i
+        }
+    }
+    return null
+}
+
+/// Construct concrete keys from the template's source and the inferred type,
+/// before opening any concrete function row. The one-file body slice only
+/// infers ordinary nominal types declared in its anonymous root module.
+fn witness_keys(
+    walk: ?checker::WitnessReplay,
+    fns: []Checked,
+    types: checker::TypeStore,
+    path: String,
+) List<String> {
+    var keys = List<String>.new()
+    if walk == null {
+        return keys
+    }
+    for instance in walk.instance_rows() {
+        let named: ?u32 = instance.argument.named_index()
+        if named == null || named < types.frozen_len() || !types.row(named).is_decl(named) {
+            panic("a generic witness argument outside the receipt's nominal type keys")
+        }
+        let name: String = types.row(named).name
+        let args: String = "1:NA0:L${name.len()}:${name}0:"
+        var found: bool = false
+        for f in fns {
+            if f.signature == instance.signature {
+                let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
+                keys->push("${ordinary.trim_suffix("ordinary")}concrete${hex::encode(args)}")
+                found = true
+                break
+            }
+        }
+        if !found {
+            panic("a witness instance without a local source key")
+        }
+    }
+    return keys
+}
+
+/// The port's ordered source sites and concrete target keys, before any
+/// instance body is published. A template call can forward its own bare T.
+fn instance_call_rows(
+    walk: checker::WitnessReplay,
+    bodies: checked::Bodies,
+    signature: usize,
+    keys: []String,
+    parameter: ?checked::Type,
+    substituted: ?checked::Type,
+) List<String> {
+    var rows = List<String>.new()
+    for call in walk.call_sites(signature) {
+        let arg: ?checked::Type = call.argument
+        let loc: ?checked::LocId = call.loc
+        if arg == null || loc == null {
+            continue
+        }
+        var concrete: checked::Type = arg
+        if parameter == arg && substituted != null {
+            concrete = substituted
+        }
+        let index: ?usize = walk.instance_index(call.slot, concrete)
+        let at: checked::Loc = bodies.loc(loc)
+        if index == null {
+            rows->push("${at.line}:${at.col}\t(no admitted instance)")
+        } else {
+            rows->push("${at.line}:${at.col}\t${keys[index]}")
+        }
+    }
+    return rows
+}
+
+/// Project the same ordered sites from a captured body, resolving its
+/// concrete slots through KSC keys. Do not deduplicate calls to one target.
+fn compare_instance_calls(
+    mine: []String,
+    reader: checker::WitnessReplay,
+    image: checked::Module,
+    dir: String,
+    caller: String,
+    io: std::Io,
+) bool!std::IoError {
+    let meta: ?checked::Image = image.image
+    if meta == null {
+        panic("a checked image without its prefix count")
+    }
+    var want = List<String>.new()
+    let functions: []checked::Function = image.function_rows()
+    for call in reader.call_sites(0) {
+        if (
+            call.slot < meta.prefix_functions
+            || usize(call.slot - meta.prefix_functions) >= functions.len()
+        ) {
+            continue
+        }
+        let key: ?checked::BodyKey = functions[usize(call.slot - meta.prefix_functions)].key
+        let loc: ?checked::LocId = call.loc
+        // Concrete keys retain their template's origin; the argument run
+        // distinguishes an instance, not the origin's template bit.
+        if key != null && key.arguments != null && loc != null {
+            let at: checked::Loc = image.bodies.loc(loc)
+            want->push("${at.line}:${at.col}\t${String.over(image.text(key.text))}")
+        }
+    }
+    let common: usize = math::min(mine.len(), want.len())
+    var equal: usize = 0
+    for i in 0..<common {
+        if mine[i] != want[i] {
+            try stdout::print(
+                "${dir}: ${caller}: concrete call ${i} DIFFERS: ${mine[i]} produced, ${want[i]} recorded\n",
+                io,
+            )
+        } else {
+            equal += 1
+        }
+    }
+    if mine.len() != 0 || want.len() != 0 {
+        try stdout::print(
+            "${dir}: ${caller}: concrete calls: ${want.len()} recorded, ${equal} equal, ${common - equal} differ, ${mine.len() + want.len() - 2 * common} unmatched\n",
+            io,
+        )
+    }
+    return equal == mine.len() && equal == want.len()
+}
+
+/// Compare the (interface, substituted operand type, selected table) words
+/// in each concrete KSC body. The rest of the concrete body is not encoded
+/// by this slice. Returns skipped full rows, differing projections and
+/// unmatched concrete keys, respectively.
+fn witness_receipt(
+    mine: checker::WitnessReplay,
+    bodies: checked::Bodies,
+    signatures: []seam::SignatureRow,
+    keys: []String,
+    image: checked::Module,
+    fixture: seam::Fixture,
+    claimed: mut List<bool>,
+    dir: String,
+    io: std::Io,
+) [3]u32!std::IoError {
+    var reader = checker::WitnessReplay.new(0, 1)
+    var outcomes: [3]u32 = [0, 0, 0]
+    var expected: usize = 0
+    var equal: usize = 0
+    var differ: usize = 0
+    var unmatched: usize = 0
+    for i, instance in mine.instance_rows() {
+        let key: String = keys[i]
+        let row: ?usize = function_row_for_key(fixture, key)
+        if row == null || claimed[row] {
+            outcomes[2] += 1
+            try stdout::print("${dir}: generic witness body UNMATCHED: ${key}\n", io)
+            continue
+        }
+        claimed[row] = true
+        reader->add_body(0, image.bodies, image.function_rows()[row].body, true)
+        let calls: List<String> = instance_call_rows(
+            mine,
+            bodies,
+            instance.signature,
+            keys,
+            signatures[instance.signature].single_type_param,
+            instance.argument,
+        )
+        let calls_equal: bool = try compare_instance_calls(calls, reader, image, dir, key, io)
+        let sites: List<checked::ExprId> = reader.borrow_sites(0)
+        let selections: []checker::WitnessSelection = mine.selection_rows(instance.selections)
+        expected += sites.len()
+        let common: usize = math::min(sites.len(), selections.len())
+        var differs: bool = sites.len() != selections.len()
+        if differs {
+            unmatched += sites.len() + selections.len() - 2 * common
+            try stdout::print(
+                "${dir}: generic witness count DIFFERS for ${key}: ${selections.len()} produced, ${sites.len()} recorded\n",
+                io,
+            )
+        }
+        for j in 0..<common {
+            let e: checked::Expr = image.bodies.expr(sites[j])
+            let iface: ?u32 = e.type.named_index()
+            match e.kind {
+                checked::ExprKind.Dyn => {
+                    if iface == null {
+                        panic("recorded borrow with no interface")
+                    }
+                    let want = checker::WitnessSelection{
+                        iface: iface,
+                        impl: image.bodies.expr(e.kind.operand).type,
+                        table: e.kind.table,
+                    }
+                    if selections[j] != want {
+                        differs = true
+                        differ += 1
+                        try stdout::print(
+                            "${dir}: generic witness ${j} DIFFERS for ${key}: table ${selections[j].table} produced, ${want.table} recorded\n",
+                            io,
+                        )
+                    } else {
+                        equal += 1
+                    }
+                }
+                _ => panic("recorded witness site with no borrow")
+            }
+        }
+        if differs || !calls_equal {
+            outcomes[1] += 1
+        } else {
+            outcomes[0] += 1
+            try stdout::print(
+                "${dir}: ${key}: ${sites.len()} generic witness rows equal; full body skipped (instance body and facts are not materialized)\n",
+                io,
+            )
+        }
+    }
+    try stdout::print(
+        "${dir}: generic witness rows: ${expected} recorded, ${equal} equal, ${differ} differ, ${unmatched} unmatched\n",
+        io,
+    )
+    return outcomes
+}
+
 /// The checked image's function section.
 const FUNCTIONS: usize = 7
 
@@ -1949,7 +2296,10 @@ fn function_row(
     span: checked::Span,
     role: checked::BodyRole,
 ) ?usize {
-    let key: String = seam::ordinary_body_key("root", path, span, role)
+    return function_row_for_key(f, seam::ordinary_body_key("root", path, span, role))
+}
+
+fn function_row_for_key(f: seam::Fixture, key: String) ?usize {
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(FUNCTIONS)
     if count.error != null {
@@ -2030,6 +2380,8 @@ fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
     return checker::Callee{
         slot: slot,
         types: own types,
+        type_params: sig.type_params,
+        single_type_param: sig.single_type_param,
         short: sig.short.clone(),
         owner: sig.owner,
         on_value: sig.on_value,
