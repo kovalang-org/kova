@@ -49,6 +49,9 @@ pub const State = struct {
     outside: u64 = 0,
     std_key: ?store.Key = null,
     keys: ?fp.Keys = null,
+    /// The checked-body receipt of the current check, held here because the
+    /// keys drop their table once checking ends while containment goes on.
+    receipt: ?*@import("checker/body_receipt.zig").Lane = null,
     /// An ordinary check only needs keys and containment for the summaries
     /// it can publish. Explicit containment and verification cover all bodies.
     summaries_only: bool = false,
@@ -103,6 +106,7 @@ pub const State = struct {
         const timing = s.dumping and !s.prefix_diff;
         const start = if (timing) now() else 0;
         try s.closeWorld();
+        s.receipt = table.receipt;
         s.world = null;
         s.local = null;
         s.carried = null;
@@ -281,7 +285,7 @@ pub fn watchReads(s: *State, id: Subject, phase: []const u8) !?*Scope {
     // nested visit must still suspend the caller's observation while it uses
     // another body's inputs.
     if ((s.summaries_only and (body.replayed or !body.publishable)) or !s.sampled(id, body)) {
-        if (g.table.receipt != null) try noteContainment(k, id, phase, if (s.sampled(id, body)) "unneeded" else "not-sampled");
+        if (s.receipt != null) try noteContainment(s, id, phase, if (s.sampled(id, body)) "unneeded" else "not-sampled");
         const previous = C.Reads.current orelse return null;
         const paused = try g.arena.create(Scope);
         paused.* = .{ .s = s, .id = id, .phase = phase, .previous = previous, .hook = undefined };
@@ -313,14 +317,14 @@ pub fn watchReads(s: *State, id: Subject, phase: []const u8) !?*Scope {
 }
 
 /// A containment decision for the checked-body receipt.
-fn noteContainment(k: *const fp.Keys, id: Subject, phase: []const u8, outcome: []const u8) !void {
-    const l = k.graph.table.receipt orelse return;
+fn noteContainment(s: *const State, id: Subject, phase: []const u8, outcome: []const u8) !void {
+    const l = s.receipt orelse return;
     const root: C.facts.BodyKey.Root = switch (id) {
         .function => |i| .{ .ordinal = @intCast(i) },
         .test_body => |i| .{ .ordinal = @intCast(i), .test_ = true },
         .recipe => return,
     };
-    try l.cache(k.graph.table, root, "contain", phase, outcome);
+    try l.cache(s.keys.?.graph.table, root, "contain", phase, outcome);
 }
 
 /// Debug containment uses a separate walk, marking on pop, for every scope.
@@ -372,7 +376,7 @@ pub const Scope = struct {
         const s = w.s;
         const k = &s.keys.?;
         w.reject();
-        if (!w.diagnosed_body) try noteContainment(k, w.id, w.phase, "diagnosed");
+        if (!w.diagnosed_body) try noteContainment(s, w.id, w.phase, "diagnosed");
         w.diagnosed_body = true;
         if (s.audit and s.dumping and !s.prefix_diff) {
             const probe = w.id.get(k).key;
@@ -393,7 +397,7 @@ pub const Scope = struct {
         // Only the diagnostic result includes the whole pass-1 table.
         if (!w.diagnosed_body) w.missed += w.diagnostic_only;
         // An observation that can't be recorded leaves the receipt incomplete.
-        noteContainment(&w.s.keys.?, w.id, w.phase, if (w.missed == 0) "inside" else "outside") catch if (w.s.keys.?.graph.table.receipt) |l| {
+        noteContainment(w.s, w.id, w.phase, if (w.missed == 0) "inside" else "outside") catch if (w.s.receipt) |l| {
             l.cache_failed = true;
         };
         if (w.missed == 0) return;

@@ -1321,6 +1321,11 @@ fn checkImpl(arena: Allocator, input: []const Unit, std_modules: []const []const
             keys.graph.table = &dump.cache.?.table;
             var follower = keys.shadow;
             while (follower) |f| : (follower = f.shadow) f.graph.table = &dump.cache.?.table;
+        } else if (dump.receipt) |l| {
+            // Containment goes on into planning, and its receipt rows key
+            // instances through the table the keys just dropped.
+            if (dump.contain) l.cache_failed = true;
+            dump.receipt = null;
         }
     }
     if (@import("checker/body_receipt.zig").core_keys) |keys| {
