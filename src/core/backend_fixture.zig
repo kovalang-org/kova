@@ -49,6 +49,7 @@ pub const Capture = struct {
     pub fn pick(c: *Capture, g: *const G.Graph) ?u32 {
         const i = c.next;
         c.next += 1;
+        if (c.sink.all_mir) return i;
         // Keep large packages bounded: one entry witness and one real body
         // with a call and a branch, at their actual emission ordinals.
         const interesting = !c.call_branch and hasBranch(g) and hasCall(g);
@@ -63,8 +64,20 @@ pub const Capture = struct {
 
     /// Record all final fragments, including cache restores, late slots,
     /// witnesses and constants that do not cross the graph selector.
-    pub fn fragments(c: Capture, ordered: []const image.Fragment) void {
-        c.writeFragments(ordered) catch |err| seam.failed(c.sink, "fragments.failed", err);
+    pub fn fragments(c: Capture, ordered: []const image.Fragment, sanitizer: G.Sanitizer) void {
+        c.writeImage(ordered, sanitizer) catch |err| seam.failed(c.sink, "fragments.failed", err);
+    }
+
+    fn writeImage(c: Capture, ordered: []const image.Fragment, sanitizer: G.Sanitizer) !void {
+        try c.writeFragments(ordered);
+        // A bounded capture must never stand in for a requested all-MIR capture.
+        // Record only modes that actually took effect; leave default captures alone.
+        const modes = if (c.sink.all_mir)
+            (if (sanitizer == .address) "all-mir\nsanitize\n" else "all-mir\n")
+        else if (sanitizer == .address) "sanitize\n" else return;
+        var path: [Io.Dir.max_path_bytes]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path, "{s}/fragments-{d}.options", .{ c.sink.dir, c.index });
+        try Io.Dir.cwd().writeFile(c.sink.io, .{ .sub_path = name, .data = modes, .flags = .{ .exclusive = true } });
     }
 
     fn writeFragments(c: Capture, ordered: []const image.Fragment) !void {

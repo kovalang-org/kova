@@ -11,6 +11,7 @@ pub const Sink = struct {
     core: usize = 0,
     link: usize = 0,
     backend: usize = 0,
+    all_mir: bool = false,
     system: usize = 0,
     std_link: []const []const u8 = &.{},
 };
@@ -21,4 +22,5 @@ pub fn failed(sink: Sink, stage: []const u8, err: anyerror) void {
 }
 
 pub const env_name = "KOVA_INTERNAL_SEAM_FIXTURES";
+pub const all_mir_env_name = "KOVA_INTERNAL_SEAM_ALL_MIR";
 pub var active: ?*Sink = null;

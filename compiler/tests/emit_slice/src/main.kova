@@ -218,13 +218,107 @@ struct Counts {
     unmatched: usize = 0,
 }
 
-/// `emit_slice receipt FILE.ksm...`: one line per witness, the operations
+struct ImageRows {
+    path: String = "",
+    bytes: List<List<u8>> = List<List<u8>>.new(),
+    symbols: List<String> = List<String>.new(),
+    matched: List<bool> = List<bool>.new(),
+}
+
+fn encoded_fragment(packet: image::Packet<image::Image>, fragment: u32) List<u8> {
+    let bytes: List<u8>!image::WireError = image::encode_fragment(packet, fragment)
+    if bytes.error != null {
+        panic("a fragment does not encode")
+    }
+    return bytes
+}
+
+fn ImageRows.read(path: String, io: std::Io) ImageRows!std::IoError {
+    let text: String = try load(path, io)
+    let raw: []u8 = text
+    if raw.len() < 4 || raw[0] != 75 || raw[1] != 70 || raw[2] != 82 || raw[3] != 1 {
+        panic("invalid fragment list ${path}")
+    }
+    var data = List<u8>.new()
+    data->append(raw)
+    let packet: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        own data,
+        4,
+    )
+    if packet.error != null {
+        panic("invalid fragment list ${path}")
+    }
+    let count: usize = packet.rows.fragments().len()
+    var ordered = List<List<u8>>.new()
+    var names = List<String>.new()
+    ordered->reserve(count)
+    names->reserve(count)
+    for i in 0..<count {
+        ordered->push(encoded_fragment(packet, u32(i)))
+        var defined = ""
+        for symbol in packet.rows.symbols(packet.rows.fragments()[i]) {
+            let name: image::Name
+            match symbol.linkage {
+                image::Linkage.Global => name = symbol.linkage.definition.name
+                image::Linkage.Exported => name = symbol.linkage.definition.name
+                _ => continue
+            }
+            let scope = String.over(packet.bytes(name.scope))
+            let spelling = String.over(packet.bytes(name.spelling))
+            defined->append(" ${scope}:${spelling}")
+        }
+        if defined == "" {
+            defined = " (no named definitions)"
+        }
+        names->push(own defined)
+    }
+    return ImageRows{
+        path: path.clone(),
+        bytes: own ordered,
+        symbols: own names,
+        matched: List<bool>.filled(count, false),
+    }
+}
+
+fn (run: ImageRows).report_skipped(io: std::Io) !std::IoError {
+    for i in 0..<run.matched.len() {
+        if !run.matched[i] {
+            try stdout::print(
+                "${run.path}: skipped image row ${i}, symbols:${run.symbols[i]}\n",
+                io,
+            )
+        }
+    }
+}
+
+fn (run: mut ImageRows)->compare(bytes: []u8, counts: mut Counts) bool {
+    for i in 0..<run.bytes.len() {
+        if first_difference(run.bytes[i], bytes) == null {
+            if !run.matched[i] {
+                run.matched[i] = true
+                counts.matched += 1
+            }
+            return true
+        }
+    }
+    counts.unmatched += 1
+    return false
+}
+
+/// `emit_slice receipt [--require OP,...] FILE.ksm...`: one line per witness, the operations
 /// the witnesses exercised, then the counts of expected, matched, skipped
 /// and unmatched witnesses and of the image fragment rows they reach; fails
 /// if a witness or a produced row is unmatched.
 fn receipt(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 3 || args[1] != "receipt" {
-        panic("usage: emit_slice receipt FILE.ksm...")
+    let has_required: bool = args.len() > 3 && args[2] == "--require"
+    let first: usize
+    if has_required {
+        first = 4
+    } else {
+        first = 2
+    }
+    if args.len() <= first || args[1] != "receipt" {
+        panic("usage: emit_slice receipt [--require OP,...] FILE.ksm...")
     }
     var fixture = core::BackendFixture.new()
     var selector = mir::Selector.new()
@@ -237,8 +331,20 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
     var bodies = Counts{ .. }
     var seen = [66]usize.filled(0)
     var rows = Counts{ .. }
-    for k in 2..<args.len() {
+    var current = ImageRows{ .. }
+    var images = Set<String>.new()
+    for k in first..<args.len() {
         let path: String = args[k]
+        let kfr: ?String = fragments_path(path)
+        if kfr != null && kfr != current.path {
+            if images.contains(kfr) {
+                panic("group the selection fixtures for ${kfr} together")
+            }
+            images->add(kfr.clone())
+            try current.report_skipped(io)
+            current = try ImageRows.read(kfr, io)
+            rows.expected += current.bytes.len()
+        }
         bodies.expected += 1
         let read: ?core::FixtureError = fixture->read(try load(path, io)).error
         if read != null {
@@ -323,13 +429,34 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
             try stdout::print("${path}: fragment REFUSED${why}\n", io)
             continue
         }
+        var lifetimes = List<u8>.new()
+        if fixture.g.sanitizer == core::Sanitizer.Address {
+            lifetimes = List<u8>.filled(fixture.g.slot_rows().len(), 0)
+        }
         for i in func.insts {
-            seen[op_index(i.op)] += 1
+            let operation: usize = op_index(i.op)
+            match i.op {
+                mir::Op.Lifetime => {
+                    // Bounded-home markers are for frame layout alone. Cover the
+                    // sanitizer hook only with both markers for one exposed home.
+                    let slot = usize(i.op.slot.index)
+                    let shape: core::SlotRow = fixture.g.slot_rows()[slot]
+                    if slot < lifetimes.len() && shape.exposed && !shape.bounded {
+                        let before: u8 = lifetimes[slot]
+                        if i.op.live {
+                            lifetimes[slot] |= 1
+                        } else {
+                            lifetimes[slot] |= 2
+                        }
+                        if before != 3 && lifetimes[slot] == 3 {
+                            seen[operation] += 1
+                        }
+                    }
+                }
+                _ => seen[operation] += 1
+            }
         }
-        let encoded: List<u8>!image::WireError = image::encode_fragment(out, emitted)
-        if encoded.error != null {
-            panic("an emitted fragment does not encode")
-        }
+        let encoded: List<u8> = encoded_fragment(out, emitted)
         let want: []u8 = fixture.fragment_bytes()
         let differs: ?usize = first_difference(want, encoded)
         if differs == null {
@@ -340,46 +467,22 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         let constants_from = u32(out.rows.fragments().len())
         pool.fragments(mut out)
         let produced: usize = out.rows.fragments().len()
-        // The image's ordered fragments: the witness's and its constants'
-        // rows are the port's; the rest have no recorded graph here.
+        // Membership, not order: the build, not the body emitter, places each fragment.
         var found: usize = 0
         let total: usize
-        let kfr: ?String = fragments_path(path)
-        if kfr == null {
-            total = 0
-        } else {
-            let text: String = try load(kfr, io)
-            var all = List<u8>.new()
-            all->append(text)
-            let run: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
-                own all,
-                4,
-            )
-            if run.error != null {
-                panic("invalid fragment list ${kfr}")
+        if kfr != null {
+            total = current.bytes.len()
+            if current->compare(encoded, mut rows) {
+                found += 1
             }
-            total = run.rows.fragments().len()
-            for f in 0..<produced {
-                let mine: List<u8>!image::WireError = image::encode_fragment(out, u32(f))
-                if mine.error != null {
-                    panic("an emitted fragment does not encode")
-                }
-                var hit = false
-                for r in 0..<total {
-                    let theirs: List<u8>!image::WireError = image::encode_fragment(run, u32(r))
-                    if theirs.error == null && first_difference(theirs, mine) == null {
-                        hit = true
-                        break
-                    }
-                }
-                if hit {
+            for f in usize(constants_from)..<produced {
+                let constant: List<u8> = encoded_fragment(out, u32(f))
+                if current->compare(constant, mut rows) {
                     found += 1
                 }
             }
-            rows.expected += total
-            rows.matched += found
-            rows.unmatched += produced - found
-            rows.skipped += total - found
+        } else {
+            total = 0
         }
         let detail = "${String.over(fixture.text(fixture.spelling))}: ${func.insts.len()} instructions, ${want.len()} bytes; ${produced - usize(constants_from)} constants; ${found} of ${produced} produced rows in ${total} image rows"
         if differs == null {
@@ -392,6 +495,7 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
             )
         }
     }
+    try current.report_skipped(io)
     var covered = ""
     var missing = ""
     for k in 0..<seen.len() {
@@ -406,11 +510,26 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         "bodies: expected ${bodies.expected}, matched ${bodies.matched}, skipped ${bodies.skipped}, unmatched ${bodies.unmatched}\n",
         io,
     )
+    rows.skipped = rows.expected - rows.matched
     try stdout::print(
-        "image rows: expected ${rows.expected}, matched ${rows.matched}, skipped (no recorded graph) ${rows.skipped}, unmatched ${rows.unmatched}\n",
+        "image rows: expected ${rows.expected}, matched ${rows.matched}, not reproduced by witnesses ${rows.skipped}, unmatched produced ${rows.unmatched}\n",
         io,
     )
     if bodies.unmatched != 0 || rows.unmatched != 0 {
         panic("receipt differs: ${bodies.unmatched} bodies and ${rows.unmatched} image rows unmatched")
+    }
+    if has_required {
+        for operation in args[3].split(",") {
+            var reached = false
+            for k in 0..<OP_NAMES.len() {
+                if OP_NAMES[k] == operation && seen[k] != 0 {
+                    reached = true
+                    break
+                }
+            }
+            if !reached {
+                panic("required operation not emitted: ${operation}")
+            }
+        }
     }
 }

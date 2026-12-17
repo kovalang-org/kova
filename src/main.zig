@@ -311,7 +311,10 @@ fn runCli(arena: Allocator, io: Io, env: *std.process.Environ.Map, stdout: *Io.F
     const fixtures = @import("seam_wire.zig");
     const capture = if (batch) null else env.get(fixtures.env_name);
     var sink: fixtures.Sink = .{ .io = io, .a = arena, .dir = capture orelse "" };
-    if (capture != null) fixtures.active = &sink;
+    if (capture != null) {
+        sink.all_mir = env.contains(fixtures.all_mir_env_name);
+        fixtures.active = &sink;
+    }
     defer fixtures.active = null;
     const instances = @import("instances.zig");
     var census: instances.Census = .{};

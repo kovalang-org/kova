@@ -52,7 +52,7 @@ def checker_lanes(path):
 
 
 def run(compiler, source, work, release, invalid, warm=False, archive=False, out_of_line=None, budget=False, pack=False,
-        link_refused=False, no_prefix=False, plan_refused=False, library=False):
+        link_refused=False, no_prefix=False, plan_refused=False, library=False, *, all_mir=False, sanitize=False):
     # Bump CAPTURE_FORMAT when an edit here changes what a capture runs, checks or keeps.
     work.mkdir()
     target = source.name
@@ -77,6 +77,8 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
                         ignore=shutil.ignore_patterns('runtime-*.idx'))
         compiler = install / 'kova'
     flags = ['--release'] if release else []
+    if sanitize:
+        flags.append('--sanitize')
     # A library has no program to build (a package library builds nothing; a file without
     # `fn main` is refused), so its accepted `check` is the capture: the checker seam only.
     checking = invalid or library
@@ -96,6 +98,12 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             'KOVA_INTERNAL_CORE_GRAPH_ROWS': str(receipt / 'graphs.rows'),
         }
 
+    def recording(receipt):
+        env = observe(receipt) | {'KOVA_INTERNAL_SEAM_FIXTURES': str(receipt)}
+        if all_mir:
+            env['KOVA_INTERNAL_SEAM_ALL_MIR'] = '1'
+        return env
+
     def command(side, *args, extra=None):
         return side(*args, extra=controls | (extra or {}))
 
@@ -113,7 +121,7 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
         else:
             shutil.copy2(source, dst)
         pin_times(dst)
-        extra = {} if name == 'plain' else observe(receipt) | {'KOVA_INTERNAL_SEAM_FIXTURES': str(receipt)}
+        extra = {} if name == 'plain' else recording(receipt)
         if warm and name != 'plain':
             # A hosted run populates image summaries and hosted fragments.
             # Repeat to prove a fragment hit does not materialize a body.
@@ -156,6 +164,16 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
     side = fresh()
     for failure in expected.glob('*.failed'):
         raise ValueError(f'{failure.name}: {failure.read_text()}')
+    required = {mode for mode, enabled in (('all-mir', all_mir), ('sanitize', sanitize)) if enabled}
+    if required:
+        images = sorted(expected.glob('fragments-*.kfr'))
+        if not images:
+            raise ValueError('no recorded image to acknowledge ' + ', '.join(sorted(required)))
+        for image in images:
+            options = image.with_suffix('.options')
+            acknowledged = set(options.read_text().splitlines()) if options.is_file() else set()
+            if missing := required - acknowledged:
+                raise ValueError(f'{image.name}: recorder did not acknowledge ' + ', '.join(sorted(missing)))
     lanes = checker_lanes(expected / 'bodies.tsv')
     fronts = list(expected.glob('front-*.ksf'))
     if not lanes or len(fronts) != len(lanes):
@@ -181,7 +199,7 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
     elif not checking:
         warm_args = [expected / name for name in ('warm-0.ksw', 'front-0.ksf', 'front-0.ksd')] if warm else []
         ok(command(side, '--internal-replay-core', expected / 'core-0.ksc', *warm_args,
-                   extra=observe(receipt) | {'KOVA_INTERNAL_SEAM_FIXTURES': str(receipt)}), 'core replay')
+                   extra=recording(receipt)), 'core replay')
         for leaf in ('graphs.tsv', 'graphs.rows', 'fragments-0.kfr'):
             equal(expected / leaf, receipt / leaf)
         if out_of_line:
@@ -331,6 +349,9 @@ def stored(args, source, work):
         input=dict(name=source.name, files=tree_digest(source)), flags=flags, controls=pins,
         host=baseline.host_inputs(pins | {'ZIG_GLOBAL_CACHE_DIR': zig_cache}), python=sys.version,
         shared_host=SHARED_HOST, capture_format=CAPTURE_FORMAT)
+    # Invalidate only opt-in captures predating the recorder's acknowledgment.
+    if flags.keys() & {'all_mir', 'sanitize'}:
+        metadata['mir_options_format'] = 1
 
     def capture(staging, fds):
         # Capture private copies, checked against the key: a concurrent edit or eviction cannot change the receipt.
@@ -360,6 +381,8 @@ def arguments():
                         help='without --main, the compiler too')
     parser.add_argument('--main', metavar='COMMIT', help="reuse or make the shared capture by main's stored install")
     parser.add_argument('--release', action='store_true')
+    parser.add_argument('--all-mir', action='store_true', help='record every freshly emitted body, for small inputs')
+    parser.add_argument('--sanitize', action='store_true', help='build with kova --sanitize')
     parser.add_argument('--invalid', action='store_true')
     parser.add_argument('--library', action='store_true',
                         help='record an accepted check of a library (no fn main): the checker seam only')
@@ -388,6 +411,10 @@ def main():
     if args.library and (args.invalid or args.warm or args.release or args.archive or args.pack or args.link_refused
                          or args.plan_refused or args.out_of_line or args.budget):
         parser.error('--library records a check: only --no-prefix combines with it')
+    if args.all_mir and (args.invalid or args.library):
+        parser.error('--all-mir requires a build')
+    if args.sanitize and (args.invalid or args.library or args.warm or args.pack):
+        parser.error('--sanitize requires a build without warm or packed fragments')
     if args.warm and (args.release or args.invalid):
         parser.error('--warm requires a successful development program')
     if args.pack and (args.release or args.invalid):
@@ -404,7 +431,7 @@ def main():
     oracle.CAPTURE_FDS = tuple(args.lease)
     run(compiler[0].resolve(), source.resolve(), work.resolve(), args.release, args.invalid, args.warm,
         args.archive, args.out_of_line, args.budget, args.pack, args.link_refused, args.no_prefix, args.plan_refused,
-        args.library)
+        args.library, all_mir=args.all_mir, sanitize=args.sanitize)
 
 
 if __name__ == '__main__':

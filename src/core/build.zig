@@ -76,7 +76,7 @@ pub fn fragments(a: A, p: *const plan.Plan, machine: target.Machine, tests: *?@i
     const start = sink.out.items.len;
     try sink.constants.fragments(&sink.out);
     if (sink.std_link) |*lib| try lib.finish(a, &sink.out, sink.out.items[start..]);
-    if (sink.fixture) |fixture| fixture.fragments(sink.out.items);
+    if (sink.fixture) |fixture| fixture.fragments(sink.out.items, p.sanitizer);
     return .{ .fragments = sink.out.items };
 }
 

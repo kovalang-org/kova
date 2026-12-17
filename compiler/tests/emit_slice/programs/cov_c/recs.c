@@ -7,4 +7,5 @@ int64_t take_big(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t 
 }
 long double half(long double x) { return x / 2; }
 int64_t apply(unary_fn f, int64_t x) { return f(x); }
+int64_t apply_stack(stack_fn f, struct small3 s) { return f(1, 2, 3, 4, 5, 6, 7, 8, s); }
 int64_t twice(int64_t x) { return 2 * x; }
