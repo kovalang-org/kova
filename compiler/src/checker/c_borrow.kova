@@ -9,8 +9,8 @@
 //! pointer goes as it is, including one held in a local or returned from C.
 //!
 //! What this port doesn't check yet leaves the body outside the slice: a
-//! place given with `mut`, a value other than a bare pointer that C writes
-//! through, a pointer held in a handle, and nonliteral strings and lists.
+//! writable place or whole-array borrow in a call with multiple operands,
+//! a pointer held in a handle, and nonliteral strings and lists.
 
 import kova_selfhost::ast
 import kova_selfhost::c_table
@@ -132,6 +132,10 @@ fn (w: mut BodyWorkspace)->c_argument_now(
     }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let marked: ?ast::ExprRef = borrowed_mut(arena, a)
+    if marked != null && ptr != null && !ptr.read_only {
+        return try w->c_writable_before_value(src, arena, input, mut call, marked, mut diags)
+    }
     let inner: ast::ExprRef = a.strip_parens(arena)
     let what: String = "its ${nth_word(usize(call.next))} value"
     let literal: ast::ExprKind = arena.expr(inner).kind
@@ -255,8 +259,13 @@ fn (w: mut BodyWorkspace)->pointer_turn(
                     return BodyError.OutsideSlice
                 }
                 let t: checked::Type = w.decls[found].type
-                if !t.is_number() && t != checked::BOOL && input.types.raw_pointee(t) == null {
-                    w.refused = "a local other than a number, a `bool` or a raw pointer for a C `void *`"
+                if (
+                    !t.is_number()
+                    && t != checked::BOOL
+                    && input.types.raw_pointee(t) == null
+                    && input.types.array_item(t) == null
+                ) {
+                    w.refused = "a local other than a scalar, an array or a raw pointer for a C `void *`"
                     return BodyError.OutsideSlice
                 }
             }
@@ -275,6 +284,7 @@ fn (w: mut BodyWorkspace)->pointer_turn(
 /// Take the value `v` of the C call's argument `call.next`, for pointer
 /// `ptr`: C reads it through the pointer.
 fn (w: mut BodyWorkspace)->pointer_argument(
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: mut BodyInput,
@@ -290,9 +300,30 @@ fn (w: mut BodyWorkspace)->pointer_argument(
         try w->raw_argument(src, arena, mut input, mut call, ptr, v, row, pointee, mut diags)
         return
     }
+    let item: ?checked::Type = input.types.array_item(t)
     if !ptr.read_only {
-        w.refused = "a value C may write through, given without `mut`"
-        return BodyError.OutsideSlice
+        if !scalar(t) && item == null {
+            w.refused = "a writable C argument other than a scalar or array"
+            return BodyError.OutsideSlice
+        }
+        try w->c_missing_mut(out, src, arena, input, call, ptr, v, mut diags)
+        call.ok = false
+        return
+    }
+    if item != null {
+        let p: ForeignPath = c_path(src, arena, call.node)
+        if p.args(arena).len() != 1 || reference_place(out, v) == null || !scalar(item) {
+            w.refused = "a C array borrow not of one named scalar array"
+            return BodyError.OutsideSlice
+        }
+        let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+        if w.c_direct_fits(src, arena, input, p, call.next, ptr, a, item, true, mut diags) {
+            let items: checked::ExprId = try c_array_items(mut out, mut input.types, v, item)
+            w.c_args->push(checked::ForeignArg.Items{ value: items })
+        } else {
+            call.ok = false
+        }
+        return
     }
     if !t.is_number() && t != checked::BOOL {
         w.refused = "a value other than a number or a `bool` for a C pointer"
@@ -300,27 +331,11 @@ fn (w: mut BodyWorkspace)->pointer_argument(
     }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
-    if ptr.chars {
-        let h: ?ForeignHeader = input.c
-        if h == null {
-            panic("a C call in a file without a header")
-        }
-        diags->add(
-            src,
-            arena.expr(a).start,
-            "type-mismatch",
-            "`c::${p.name}` takes `${h.text(ptr.c_type)}` for its ${nth_word(usize(call.next))} value, a C string or a buffer of bytes, and `${expr_text(src, arena, a.strip_parens(arena))}` is ${diag::an(try c_type_name(t))}",
-            "pass a C string (literal, string constant or `ptr::CString`), or a list, an array or a slice of `u8`s",
-        )
+    if w.c_direct_fits(src, arena, input, p, call.next, ptr, a, t, false, mut diags) {
+        w.c_args->push(checked::ForeignArg.Read{ value: v })
+    } else {
         call.ok = false
-        return
     }
-    let to: ?checked::Type = ptr.to
-    if to != null && t != to {
-        w.refused = "a number of another type than a C pointer's"
-        return BodyError.OutsideSlice
-    }
-    w.c_args->push(checked::ForeignArg.Read{ value: v })
 }
 
 /// The kinds whose raw pointer does not come from a handle. Borrowing a
@@ -404,6 +419,260 @@ fn (w: mut BodyWorkspace)->c_extra_argument(
     }
     w.refused = "a variadic C argument other than a number or a bare pointer"
     return BodyError.OutsideSlice
+}
+
+/// A direct borrow checks the root's permission before looking at its value.
+/// A successful preflight leaves evaluation and field checks to their frame.
+fn (w: mut BodyWorkspace)->c_writable_before_value(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: mut PendingForeign,
+    place: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let root: ast::Expr = arena.expr(field_root(arena, place))
+    let decl: ?usize
+    match root.kind {
+        ast::ExprKind.Name => decl = w.find_local(src, src.spelling(root.kind.text))
+        _ => decl = null
+    }
+    if decl == null || w.open_groups.len() != 0 {
+        w.refused = "a writable C argument outside a direct local borrow"
+        return BodyError.OutsideSlice
+    }
+    let l: LocalDecl = w.decls[decl]
+    let t: checked::Type = l.type
+    let inner: ast::Expr = arena.expr(place.strip_parens(arena))
+    match inner.kind {
+        ast::ExprKind.Name => {
+            if !scalar(t) && input.types.array_item(t) == null {
+                w.refused = "a whole writable C borrow other than a scalar or an array"
+                return BodyError.OutsideSlice
+            }
+        }
+        ast::ExprKind.Field => {
+            if input.types.record_layout(t) == null {
+                w.refused = "a projected writable C borrow outside a C record"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {
+            w.refused = "a computed writable C borrow"
+            return BodyError.OutsideSlice
+        }
+    }
+    if !try w->call_borrow_allowed(src, input, decl, inner.start, false, mut diags) {
+        call.ok = false
+        return true
+    }
+    return false
+}
+
+/// Finish the one marked argument. There is no other operand of this call
+/// still to evaluate; the borrow is visible to any enclosing call.
+fn (w: mut BodyWorkspace)->c_writable(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: mut PendingForeign,
+    ptr: ForeignPointer,
+    v: checked::ExprId,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C borrow in a file without its header")
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let place: ast::ExprRef = borrowed_mut(arena, a) ?? a
+    let inner: ast::ExprRef = place.strip_parens(arena)
+    if ptr.read_only {
+        let replacement: String = in_call(
+            src,
+            arena.expr(call.node),
+            arena.expr(a),
+            source_of(src, arena, place),
+        )
+        diags->add(
+            src,
+            arena.expr(a).start,
+            "extra-mut",
+            "`c::${p.name}` takes `${h.text(ptr.c_type)}` for its ${nth_word(usize(call.next))} value, which C only reads through, so it is passed without `mut`: `mut` marks a value the call may change",
+            "write `${replacement}`",
+        )
+        call.ok = false
+        return
+    }
+    let ref: ?ReferencePlace = reference_place(out, v)
+    if ref == null {
+        w.refused = "a writable C argument without a checked local place"
+        return BodyError.OutsideSlice
+    }
+    let item: ?checked::Type = input.types.array_item(t)
+    let got: checked::Type = item ?? t
+    if !scalar(got) || (ref.path.len() != 0 && got != checked::TYPE_U8) {
+        w.refused = "a writable C borrow other than scalars or projected record bytes"
+        return BodyError.OutsideSlice
+    }
+    if !w.c_direct_fits(src, arena, input, p, call.next, ptr, inner, got, item != null, mut diags) {
+        call.ok = false
+        return
+    }
+    if ref.path.len() != 0 {
+        // Root invalidation cannot distinguish a view of another field.
+        for local in w.decls {
+            if !local.hidden && w.views.at(local.lies).contains(Within.Place{ local: ref.local }) {
+                w.refused = "a projected C borrow while a view of its holder is live"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    let path: checked::Run<checked::PathStep> = out->add_steps(ref.path)
+    w->start_call_borrow(ref.local, path, arena.expr(inner).start, How.BorrowedMut)
+    w.decls[usize(ref.local)].writes += 1
+    if item == null {
+        w.c_args->push(
+            checked::ForeignArg.Borrowed{ value: place_address(mut out, ref.local, path, t) },
+        )
+    } else {
+        let items: checked::ExprId = try c_array_items(mut out, mut input.types, v, item)
+        w.seal.writable_items->add(items.index)
+        w.c_args->push(checked::ForeignArg.Items{ value: items })
+    }
+}
+
+/// Exact pointer item types, except that `void *` takes all scalar layouts.
+fn (w: BodyWorkspace).c_direct_fits(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    p: ForeignPath,
+    ordinal: u32,
+    ptr: ForeignPointer,
+    a: ast::ExprRef,
+    got: checked::Type,
+    items: bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let to: ?checked::Type = ptr.to
+    let lone_char: bool = ptr.chars && !items
+    if !lone_char && (to == null || got == to) {
+        return true
+    }
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C borrow in a file without its header")
+    }
+    let inner: ast::ExprRef = a.strip_parens(arena)
+    let x: String = source_of(src, arena, inner)
+    let at: u32 = arena.expr(a).start
+    let c_type: String = h.text(ptr.c_type)
+    let what: String = "its ${nth_word(usize(ordinal))} value"
+    if lone_char {
+        let expects: String
+        let fix: String
+        if ptr.read_only {
+            expects = "a C string or a buffer of bytes"
+            fix = "pass a C string (literal, string constant or `ptr::CString`), or a list, an array or a slice of `u8`s"
+        } else {
+            expects = "a buffer of bytes"
+            fix = "pass a buffer, a list or an array of `u8`s, or a part of one, with `mut`"
+        }
+        diags->add(
+            src,
+            at,
+            "type-mismatch",
+            "`c::${p.name}` takes `${c_type}` for ${what}, ${expects}, and `${x}` is ${diag::an(input.type_text(got))}",
+            own fix,
+        )
+        return false
+    }
+    if to == null {
+        panic("a scalar did not fit a C pointer to void")
+    }
+    let want: String = input.type_text(to)
+    let ty: diag::Article = diag::an(want)
+    let actual: String
+    if items {
+        actual = "`${x}` holds `${input.type_text(got)}`s"
+    } else {
+        actual = "`${x}` is ${diag::an(input.type_text(got))}"
+    }
+    let fix: String
+    if !items && converts(got, to) {
+        let name: String = w.fresh_name(src, input, "y")
+        fix = "pass ${ty}: convert it into a `var` first, as in `var ${name}: ${want} = ${converted(src, arena, want, a)}`"
+    } else {
+        fix = "pass ${ty}, or a list, an array or a slice of them"
+    }
+    diags->add(
+        src,
+        at,
+        "type-mismatch",
+        "`c::${p.name}` takes `${c_type}` for ${what}, a pointer to ${ty}, and ${actual}",
+        own fix,
+    )
+    return false
+}
+
+/// An array borrows as a slice of all its items. The same carrier gives
+/// C the first item for read-only and writable pointer parameters.
+fn c_array_items(
+    out: mut checked::Bodies,
+    types: mut TypeStore,
+    v: checked::ExprId,
+    item: checked::Type,
+) checked::ExprId!BodyError {
+    let slice: checked::Type = types->slice(item)
+    if types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    return out->add_expr(
+        checked::Expr{ type: slice, kind: checked::ExprKind.ArraySlice{ operand: v }, .. },
+    )
+}
+
+/// A writable pointer does not borrow a scalar or array without `mut`.
+fn (w: mut BodyWorkspace)->c_missing_mut(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+    ptr: ForeignPointer,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C borrow in a file without its header")
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let arg: ast::Expr = arena.expr(a)
+    let x: String = source_of(src, arena, a)
+    let want: String = in_call(src, arena.expr(call.node), arg, "mut ${x}")
+    let what: String = "its ${nth_word(usize(call.next))} value"
+    let message: String = "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, which C may write through, so the call borrows it with `mut`"
+    let place: ?ReferencePlace = reference_place(out, v)
+    if place == null {
+        w.refused = "a writable C argument that would need a new local"
+        return BodyError.OutsideSlice
+    }
+    try w->missing_call_mut(
+        src,
+        input,
+        usize(place.local),
+        arg.start,
+        arg.start,
+        own message,
+        want,
+        mut diags,
+    )
 }
 
 /// A C argument's size, for the argument stack's retention budget.

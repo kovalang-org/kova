@@ -1,6 +1,6 @@
 # C names in checked bodies
 
-`c_checking receipt IMAGE STD_DIR DIR...` checks a recorded package that imports `c` the way the command does, and compares the result with the recording as rows. `IMAGE` is the install's `kova-runtime/std-prefix.image` and `STD_DIR` the `lib/std` it was written from: with the package's recorded type rows they make the check's type table, as `body_slice` makes it. Each `DIR` is one capture's `one` directory: `front-N.ksf`, `front-N.ksd` and `front-N.tsv` for each check the command ran, and `core-0.ksc` when the first check was accepted. A refused build runs two checks: the first stops at the first body with an error, the second checks every body; the driver replays each.
+`c_checking receipt IMAGE STD_DIR (DIR FACT_TARGETS)...` checks a recorded package that imports `c` the way the command does, and compares the result with the recording as rows. `IMAGE` is the install's `kova-runtime/std-prefix.image` and `STD_DIR` the `lib/std` it was written from: with the package's recorded type rows they make the check's type table, as `body_slice` makes it. Each `DIR` is one capture's `one` directory: `front-N.ksf`, `front-N.ksd` and `front-N.tsv` for each check the command ran, and `core-0.ksc` when the first check was accepted. A refused build runs two checks: the first stops at the first body with an error, the second checks every body; the driver replays each.
 
 Per check it:
 
@@ -12,7 +12,7 @@ Per check it:
   - C record layout columns and the item or pointee of locally interned member types, at the slots assigned by the checker. The layout comparison includes field and member offsets, alignment and held members, but not reachability or the layout cache;
   - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
 
-The only skipped root function rows are `accept.main` (the `try` statement) and `pointers.main` (an ordinary Kova call with a nullable pointer parameter). Both fixtures also require exactly one std `Slice<u8>` equality row, demanded by stdout printing and skipped by its source-derived body key. The receipt rejects missing skips, duplicates, other body failures and unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
+The skipped root rows are `accept.main` (the `try` statement), `pointers.main` (an ordinary Kova call with a nullable pointer parameter), and `borrow_ok.write_pair` (a multi-argument C call with a writable borrow). Each of those fixtures also requires exactly one std `Slice<u8>` equality row, skipped by its source-derived body key. The slice comes from stdout printing or a C byte-array argument. The receipt pins these exclusions before reading the checked image and rejects missing skips, duplicates, other body failures and unmatched rows. It also checks the skipped declarations' `c::` paths: the two literals rewritten before checking `accept.main`, and the single `set_pair` call. The checked `borrow_ok.write_one` records the same C name independently with null pointer arguments; the skipped row is not evidence of publication or borrow checking.
 
 `programs/pointers` gives C's pointer parameters `null`, string literals and a string `#define` for a `const char *`, a `const uint8_t *` and a `const void *`, and numbers and a `bool`, as locals, literals and sums, C reads through a `const` pointer to them or a `const void *`; it calls `printf` with a format and a number, and with string literals (including a C string `#define`) and `null` among the extra arguments, and drops the pointer `name_of` returns on a line of its own. It also returns that pointer as `?Ptr<u8>`, passes it to `const char *` and `void *` (directly and from a parameter), and holds and passes a `?AnyPtr` returned from C, including as a variadic argument.
 
@@ -22,7 +22,9 @@ The only skipped root function rows are `accept.main` (the `try` statement) and 
 
 `programs/records` compares a packed header layout, explicit record and member alignment, a flexible tail, held members, a self-pointer, nested pointers and arrays, and direct reads and writes of union fields. `programs/record_errors` compares bit-field reads and writes, misspelled tags and fields, argument diagnostics before the method error, and the overlapping borrow of two union fields. It also checks that an outer record conversion interns after its argument, that a record from a signature is reused, and that an erred body publishes while an out-of-slice array read abandons its body and type rows. `programs/record_sizes` compares the diagnostics at and above 2^50 bytes and checks that one byte below the limit is not refused.
 
-Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), C pointers given with `mut` or held in package handles, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, bare raw pointers or `null`, anonymous members, field macros, C record arguments and results, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/borrow_ok` compares a writable scalar address and both read and writable whole-array item carriers, including their foreign-argument facts. An enclosing Kova call checks a scalar snapshot taken before a nested C write. The main body also borrows an inline C array field. `programs/borrow_err` compares permission before type mismatch, the missing-`mut` edits for `var` and `let`, and the operand error before an extra `mut`.
+
+Not compared: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), multi-argument calls with a writable borrow or whole-array carrier, writable lists and slices, C pointers borrowed by address or held in package handles, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, bare raw pointers or `null`, anonymous members, field macros, C record arguments and results, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -35,16 +37,19 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/records "$work/records"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/record_errors "$work/record_errors"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/record_sizes "$work/record_sizes"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/borrow_ok "$work/borrow_ok"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/borrow_err "$work/borrow_err"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
 compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
     "$work/accept/one" twice_plus,dropped,wider "$work/reject/one" - \
     "$work/pointers/one" greeting_length,read_through,defaulted,forwarded "$work/fresh/one" main \
-    "$work/records/one" main "$work/record_errors/one" - "$work/record_sizes/one" -
+    "$work/records/one" main "$work/record_errors/one" - "$work/record_sizes/one" - \
+    "$work/borrow_ok/one" write_one,write_bytes,main "$work/borrow_err/one" -
 rm -r -- "$work"
 ```
 
 `python3 tools/test.py fast` runs it (`receipt.toml`) on the install it builds `compiler/` with.
 
-Each fixture directory is followed by the comma-separated names of bodies whose sealed fact packets must match, or `-` if none. The required bodies call C except `records.main`, which accesses fields of C records. The required packets cover record field projections and, for C calls, foreign copies, null and raw pointers, scalar snapshots, and static-string borrows in source argument order. Each required comparison must refuse a tampered fact template.
+Each fixture directory is followed by the comma-separated names of bodies whose sealed fact packets must match, or `-` if none. The required bodies call C except `records.main`, which accesses fields of C records. The required packets cover record field projections and, for C calls, foreign copies, null and raw pointers, scalar snapshots and writable addresses, read-only and writable array items, and static-string borrows in source argument order. Each required comparison must refuse a tampered fact template. `borrow_err` also checks that deleting an edit from the recording breaks diagnostic equality.

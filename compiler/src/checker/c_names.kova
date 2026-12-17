@@ -772,8 +772,8 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
     let fun: c_table::Function = h.table.functions()[usize(f)].value
     for a in p.args(arena) {
         match arena.expr(a).kind {
-            ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.NamedArg => {
-                w.refused = "a C argument with `mut`, `own` or a name"
+            ast::ExprKind.Give, ast::ExprKind.NamedArg => {
+                w.refused = "a C argument with `own` or a name"
                 return BodyError.OutsideSlice
             }
             _ => {}
@@ -829,6 +829,14 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
             "pass ${n} ${values}${rest}, as C declares it: `${declared_as(p.name, h.text(fun.c_type))}`",
         )
         return w->alone(mut out, src, arena, node, own error, !line, mut diags)
+    }
+    if p.args(arena).len() != 1 || fun.variadic {
+        for a in p.args(arena) {
+            if borrowed_mut(arena, a) != null {
+                w.refused = "a writable C argument alongside other arguments or in a variadic call"
+                return BodyError.OutsideSlice
+            }
+        }
     }
     let call = PendingForeign{
         node: node,
@@ -897,6 +905,19 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
     let param: ForeignParam = h.param_of(call.function, call.next)
+    let place: ?ast::ExprRef = borrowed_mut(arena, a)
+    if place != null {
+        match param {
+            ForeignParam.Pointer => {
+                w.frames->push(CheckFrame.Expr{ node: place, hint: null, cond: false })
+                return
+            }
+            _ => {
+                w.refused = "a C argument with `mut` given to a non-pointer parameter"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
     var t: ?checked::Type = null
     match param {
         ForeignParam.Number => t = param.type
@@ -949,16 +970,39 @@ fn (w: mut BodyWorkspace)->c_argument(
     }
     var rest: PendingForeign = call
     let row: checked::Expr = out.expr(v)
-    if row.type == checked::ERR {
+    let kind: ForeignParam = h.param_of(call.function, call.next)
+    let a: ast::ExprRef = c_path(src, arena, call.node).args(arena)[usize(call.next)]
+    if borrowed_mut(arena, a) != null {
+        match kind {
+            ForeignParam.Pointer => {
+                if row.type != checked::ERR || kind.pointer.read_only {
+                    try w->c_writable(
+                        mut out,
+                        src,
+                        arena,
+                        mut input,
+                        mut rest,
+                        kind.pointer,
+                        v,
+                        row.type,
+                        mut diags,
+                    )
+                } else {
+                    rest.ok = false
+                }
+            }
+            _ => panic("a writable C argument without a pointer parameter")
+        }
+    } else if row.type == checked::ERR {
         rest.ok = false
     } else {
-        let kind: ForeignParam = h.param_of(call.function, call.next)
         match kind {
             ForeignParam.Number => {
                 try w->c_number_argument(src, arena, mut rest, kind.type, v, row.type, mut diags)
             }
             ForeignParam.Pointer => {
                 try w->pointer_argument(
+                    mut out,
                     src,
                     arena,
                     mut input,
@@ -1034,7 +1078,7 @@ fn (w: mut BodyWorkspace)->c_called(
     let at: u32 = arena.expr(call.node).start
     w->foreign_call(at, p.name)
     for arg in args {
-        if foreign_seal_arg(out, arg) == null {
+        if w.seal.foreign_seal_arg(out, arg) == null {
             w->note_fact_gap("a C argument with unported storage transport")
             break
         }

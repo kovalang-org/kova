@@ -155,6 +155,8 @@ pub struct SealWork {
     argument_modes: List<checked::Mode> = List<checked::Mode>.new(),
     /// How each binding holds its value, kept between bodies.
     bindings: List<SealBinding> = List<SealBinding>.new(),
+    /// C item carriers whose address is writable; the wire stores this in facts.
+    writable_items: Set<u32> = Set<u32>.new(),
 }
 
 fn SealWork.new() SealWork {
@@ -167,6 +169,7 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
+    w.writable_items = Set<u32>.new()
     if w.calls.len() > KEEP_BYTES / 32 {
         w.calls = Map<u32, CallFlow>.new()
     } else {
@@ -619,7 +622,7 @@ fn (w: mut SealWork)->body(
                     let arg: checked::ForeignArg = (
                         out.foreign_arg_run(frame.args)[usize(frame.next)]
                     )
-                    let sealed: ?SealedArgument = foreign_seal_arg(out, arg)
+                    let sealed: ?SealedArgument = w.foreign_seal_arg(out, arg)
                     if sealed == null {
                         panic("a foreign argument reached sealing without its fact form")
                     }
@@ -1276,7 +1279,7 @@ struct SealedArgument {
 
 /// A foreign argument's transport controls its edge. A null pointer has
 /// no evaluated operand, and a static string borrows no temporary owner.
-fn foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgument {
+fn (w: SealWork).foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgument {
     match arg {
         checked::ForeignArg.Value => {
             return SealedArgument{
@@ -1310,6 +1313,22 @@ fn foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgum
                 foreign: checked::ForeignOperand.SnapshotAddress,
             }
         }
+        checked::ForeignArg.Borrowed => {
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.WritePlace,
+                adjustment: checked::Adjustment.Borrow,
+                foreign: checked::ForeignOperand.PlaceAddress,
+            }
+        }
+        checked::ForeignArg.Items => {
+            return SealedArgument{
+                value: arg.value,
+                mode: w.item_view(arg.value),
+                adjustment: checked::Adjustment.Borrow,
+                foreign: checked::ForeignOperand.Items,
+            }
+        }
         checked::ForeignArg.String => {
             if !out.expr(arg.value).intent.static_string {
                 return null
@@ -1323,6 +1342,13 @@ fn foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgum
         }
         _ => return null
     }
+}
+
+fn (w: SealWork).item_view(items: checked::ExprId) checked::Mode {
+    if w.writable_items.contains(items.index) {
+        return checked::Mode.WriteView
+    }
+    return checked::Mode.ReadView
 }
 
 fn (w: mut SealWork)->argument(
@@ -1354,6 +1380,9 @@ fn (w: mut SealWork)->argument(
             input: input,
             destination: checked::Destination.Mode{ mode: arg.mode },
             adjustment: arg.adjustment,
+            copied_at_turn: arg.foreign == null
+            && value != null
+            && out.expr(value).intent.copied_at_turn,
             foreign: arg.foreign,
             ..
         },
@@ -1416,9 +1445,10 @@ fn (w: mut SealWork)->expression(
                 mode = checked::Mode.ReadPlace
             }
         }
-        checked::ExprKind.ArraySlice,
-        checked::ExprKind.ListSlice,
-        checked::ExprKind.BorrowedItems => mode = checked::Mode.ReadView
+        checked::ExprKind.ArraySlice => mode = w.item_view(expr)
+        checked::ExprKind.ListSlice, checked::ExprKind.BorrowedItems => {
+            mode = checked::Mode.ReadView
+        }
         checked::ExprKind.String => mode = checked::Mode.Copy
         _ => {}
     }

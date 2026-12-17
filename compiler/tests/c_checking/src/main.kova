@@ -66,7 +66,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         for name in targets.items() {
             total.unmatched += 1
             try stdout::print(
-                "${dir}: required C caller `${name}` did not match sealed facts\n",
+                "${dir}: required body `${name}` did not match sealed facts\n",
                 io,
             )
         }
@@ -371,24 +371,19 @@ fn one(
     var src: diag::Source = own unit.src
     var file: ast::File = own unit.file
     let core_path: String = "${dir}/core-${check}.ksc"
-    let core: ?seam::Fixture
-    if try exists(core_path, io) {
-        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
-            try load(core_path, io),
-            "KSC\x03",
-        )
-        if opened.error != null {
-            panic("invalid seam fixture ${core_path}")
-        }
-        core = own opened
-    } else {
-        core = null
-    }
+    let accepted: bool = try exists(core_path, io)
     let owner: ?package::Package = recorded.request.packages.get(src.package)
     if owner == null {
         panic("${dir}: no root package")
     }
     let package_name: String = owner.name
+    // Decide the std omission from the fixture identity and std source, not the image.
+    let expected_std: ?String
+    if package_name == "accept" || package_name == "pointers" || package_name == "borrow_ok" {
+        expected_std = image.byte_equality.clone()
+    } else {
+        expected_std = null
+    }
     if package_name == "fresh" {
         try fresh_rows(mut input, mut src, mut file, decls, dir, io)
     }
@@ -401,7 +396,7 @@ fn one(
         mut file,
         decls,
         package_name,
-        core != null,
+        accepted,
         check,
         mut diagnostics,
         dir,
@@ -447,6 +442,9 @@ fn one(
     let expected: String = try load("${dir}/front-${check}.tsv", io)
     let mine: String = seam::diagnostic_rows(!erred, diagnostics.items)
     if mine == expected {
+        if package_name == "borrow_err" {
+            require_edit_control(mine, expected)
+        }
         tally.matched += 1
         try stdout::print(
             "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows)\n",
@@ -474,28 +472,21 @@ fn one(
             k += 1
         }
     }
-    if (core == null) != erred {
+    if accepted == erred {
         panic("${dir} check ${check}: checked image presence disagrees with acceptance")
     }
-    if core == null {
+    if !accepted {
         try stdout::print(
             "${dir} check ${check}: no checked image: a refused check writes none\n",
             io,
         )
         return tally
     }
-    let checked_image: seam::CheckedImage!seam::WireError = seam::read_checked_image(
-        try load(core_path, io),
-    )
-    if checked_image.error != null {
+    let image_bytes: String = try load(core_path, io)
+    let core: seam::Fixture!seam::WireError = seam::Fixture.open(image_bytes.clone(), "KSC\x03")
+    let checked_image: seam::CheckedImage!seam::WireError = seam::read_checked_image(own image_bytes)
+    if core.error != null || checked_image.error != null {
         panic("invalid seam fixture ${core_path}")
-    }
-    // These two programs print to stdout, which demands byte slice equality in std.
-    let expected_std: ?String
-    if package_name == "accept" || package_name == "pointers" {
-        expected_std = image.byte_equality.clone()
-    } else {
-        expected_std = null
     }
     tally->add(
         try function_rows(bodies, fns, core, src, package_name, expected_std, dir, mut targets, io),
@@ -518,6 +509,22 @@ fn one(
     }
     tally->add(layouts)
     return tally
+}
+
+/// Dropping one insertion from the recording must break diagnostic equality.
+fn require_edit_control(mine: String, expected: String) {
+    var changed: String = ""
+    var removed: bool = false
+    for line in expected.lines() {
+        if !removed && line.starts_with("edit\t") {
+            removed = true
+            continue
+        }
+        changed->append("${line}\n")
+    }
+    if !removed || mine == changed {
+        panic("a missing C argument edit did not break diagnostic equality")
+    }
 }
 
 /// Compare each unit's header slot with its recorded row's: the row ends
@@ -656,6 +663,7 @@ fn check_file(
     }
     var erred: bool = diagnostics.items.len() != 0
     var fns = List<Checked>.new()
+    let skip_name: ?String = pinned_skip_name(package_name)
     var skipped: bool = false
     for i in 0..<file.decls.len() {
         let d: ast::Decl = file.decls[i]
@@ -722,11 +730,11 @@ fn check_file(
                 checker::BodyError.OutsideSlice => {}
                 _ => panic("${dir} check ${check}: ${name} cannot be checked: ${outcome.error}")
             }
-            if !accepted || skipped || name != "main" {
+            if !accepted || skipped || name != skip_name {
                 panic("${dir} check ${check}: unexpected skip of ${name}: ${workspace.refused}")
             }
             let text: String = src.spelling(diag::Spelling.span(span.start, span.end))
-            let why: String = pinned_skip(package_name, workspace.refused, text)
+            let why: String = pinned_skip(package_name, name, workspace.refused, text)
             skipped = true
             let key: String = seam::ordinary_body_key(
                 "root",
@@ -760,15 +768,34 @@ fn check_file(
             },
         )
     }
-    if accepted && (package_name == "accept" || package_name == "pointers") && !skipped {
-        panic("${dir}: the pinned skip is missing")
+    if accepted && skip_name != null && !skipped {
+        panic("${dir}: the pinned skip of ${skip_name} is missing")
     }
     return fns
 }
 
-/// A repeated C name would not change a header row. Check the skipped
-/// declarations for any C path other than the two already rewritten literals.
-fn pinned_skip(package_name: String, refused: String, text: String) String {
+fn pinned_skip_name(package_name: String) ?String {
+    if package_name == "accept" || package_name == "pointers" {
+        return "main"
+    }
+    if package_name == "borrow_ok" {
+        return "write_pair"
+    }
+    return null
+}
+
+/// Check each skipped declaration's C paths as well as the actual refusal:
+/// header equality alone cannot show that a repeated C name was checked.
+fn pinned_skip(package_name: String, name: String, refused: String, text: String) String {
+    if (
+        package_name == "borrow_ok"
+        && name == "write_pair"
+        && refused == "a writable C argument alongside other arguments or in a variadic call"
+        && text.count("c::") == 1
+        && text.contains("c::set_pair(mut dst, src)")
+    ) {
+        return "a multi-argument C call with a writable borrow"
+    }
     if text.starts_with("fn main(") {
         if (
             package_name == "accept"
@@ -789,7 +816,7 @@ fn pinned_skip(package_name: String, refused: String, text: String) String {
             return "an ordinary Kova call with a nullable pointer parameter"
         }
     }
-    panic("unexpected skip in ${package_name}.main: ${refused}")
+    panic("unexpected skip in ${package_name}.${name}: ${refused}")
 }
 
 /// Run the scalar-signature witness again without the installed prefix,
@@ -976,7 +1003,7 @@ fn function_rows(
             skipped_std = true
             tally.skipped += 1
             try stdout::print(
-                "${dir}: function SKIPPED: ${expected_std} (stdout demands std Slice<u8> equality, outside the C checking slice)\n",
+                "${dir}: function SKIPPED: ${expected_std} (std Slice<u8> equality is outside the C checking slice)\n",
                 io,
             )
         } else {

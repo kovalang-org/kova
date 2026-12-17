@@ -96,58 +96,9 @@ fn (w: mut BodyWorkspace)->call_place(
         return null
     }
     let l: LocalDecl = w.decls[decl]
-    if (
-        l.counter != null || l.item != null || l.named || l.lies.count != 0 || l.writable_in != null
-    ) {
-        w.refused = "a call borrow through a named view or loop binding"
-        return BodyError.OutsideSlice
-    }
     let inner: ast::ExprRef = place.strip_parens(arena)
     let at: u32 = arena.expr(inner).start
-    let name: String = local_name(src, l)
-    let ty: String = input.type_text(l.type)
-    let word: String
-    if receiver {
-        word = "`->`"
-    } else {
-        word = "`mut`"
-    }
-    if !l.mutable {
-        if l.param == ParamMode.Borrow {
-            if (
-                !(
-                    scalar(l.type)
-                    || input.plain_type(l.type)
-                    || input.owner_type(l.type)
-                    || input.pointee(l.type) != null
-                )
-                || (decl == 0 && w.receiver_method != null)
-            ) {
-                w.refused = "a call borrow of a read-only owner parameter or receiver"
-                return BodyError.OutsideSlice
-            }
-            var fix: String = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too"
-            if !input.owner_type(l.type) {
-                fix->append(
-                    "; or copy it into a `var` and pass that: `var ${name}_copy: ${ty} = ${name}`",
-                )
-            }
-            diags->add(
-                src,
-                at,
-                "borrow-parameter",
-                "`${name}` is a parameter taken read-only, so it can't be borrowed with ${word}",
-                own fix,
-            )
-        } else {
-            diags->add(
-                src,
-                at,
-                "borrow-let",
-                "`${name}` is declared with `let`, so it can't be borrowed with ${word}: `let` is deeply immutable",
-                "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
-            )
-        }
+    if !try w->call_borrow_allowed(src, input, decl, at, receiver, mut diags) {
         return w->err(mut out)
     }
     let errors: usize = diags.items.len()
@@ -192,17 +143,72 @@ fn (w: mut BodyWorkspace)->call_place(
         return w->err(mut out)
     }
     w.decls[decl].writes += 1
-    return out->add_expr(
-        checked::Expr{
-            type: t,
-            kind: checked::ExprKind.Ref{
-                local: u32(decl),
-                path: out->add_steps(steps),
-                copied: false,
-            },
-            ..
-        },
-    )
+    return place_address(mut out, u32(decl), out->add_steps(steps), t)
+}
+
+/// Check the root's permission before resolving the borrowed fields.
+fn (w: mut BodyWorkspace)->call_borrow_allowed(
+    src: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    at: u32,
+    receiver: bool,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let l: LocalDecl = w.decls[decl]
+    if (
+        l.counter != null || l.item != null || l.named || l.lies.count != 0 || l.writable_in != null
+    ) {
+        w.refused = "a call borrow through a named view or loop binding"
+        return BodyError.OutsideSlice
+    }
+    if !l.mutable {
+        let name: String = local_name(src, l)
+        let ty: String = input.type_text(l.type)
+        let word: String
+        if receiver {
+            word = "`->`"
+        } else {
+            word = "`mut`"
+        }
+        if l.param == ParamMode.Borrow {
+            if (
+                !(
+                    scalar(l.type)
+                    || input.plain_type(l.type)
+                    || input.owner_type(l.type)
+                    || input.pointee(l.type) != null
+                )
+                || (decl == 0 && w.receiver_method != null)
+            ) {
+                w.refused = "a call borrow of a read-only owner parameter or receiver"
+                return BodyError.OutsideSlice
+            }
+            var fix: String = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too"
+            if !input.owner_type(l.type) {
+                fix->append(
+                    "; or copy it into a `var` and pass that: `var ${name}_copy: ${ty} = ${name}`",
+                )
+            }
+            diags->add(
+                src,
+                at,
+                "borrow-parameter",
+                "`${name}` is a parameter taken read-only, so it can't be borrowed with ${word}",
+                own fix,
+            )
+        } else {
+            diags->add(
+                src,
+                at,
+                "borrow-let",
+                "`${name}` is declared with `let`, so it can't be borrowed with ${word}: `let` is deeply immutable",
+                "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
+            )
+        }
+        return false
+    }
+    return true
 }
 
 /// The call spelled with the signature's mode marks.
@@ -504,21 +510,37 @@ fn (w: mut BodyWorkspace)->call_mut_word(
         )
         return
     }
+    try w->missing_call_mut(
+        src,
+        input,
+        decl,
+        e.start,
+        arena.expr(past_own(arena, written)).start,
+        own message,
+        w.fixed_mode_call(src, arena, input, call),
+        mut diags,
+    )
+}
+
+/// Report a missing mark on a local and, where possible, edit the call and declaration.
+fn (w: mut BodyWorkspace)->missing_call_mut(
+    src: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    at: u32,
+    before: u32,
+    message: own String,
+    replacement: String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
     let l: LocalDecl = w.decls[decl]
     if l.counter != null || l.item != null || l.named || l.lies.count != 0 {
         w.refused = "a missing `mut` on a named view or loop binding"
         return BodyError.OutsideSlice
     }
     let name: String = local_name(src, l)
-    var fix: String = "write `${w.fixed_mode_call(src, arena, input, call)}`"
-    var pieces = List<diag::Piece>.from([
-        diag::Piece{
-            start: e.start,
-            end: arena.expr(past_own(arena, written)).start,
-            text: "mut ",
-            ..
-        },
-    ])
+    var fix: String = "write `${replacement}`"
+    var pieces = List<diag::Piece>.from([diag::Piece{ start: at, end: before, text: "mut ", .. }])
     if !l.mutable {
         if l.param == ParamMode.Borrow {
             fix->append(", and take `${name}` as `mut`: `${name}: mut ${input.type_text(l.type)}`")
@@ -530,12 +552,12 @@ fn (w: mut BodyWorkspace)->call_mut_word(
             || l.start < 4
             || src.text[usize(l.start - 4)..<usize(l.start)] != "let "
         ) {
-            diags->add(src, e.start, "missing-mut", own message, own fix)
+            diags->add(src, at, "missing-mut", own message, own fix)
             return
         }
         pieces->push(diag::Piece{ start: l.start - 4, end: l.start - 1, text: "var", .. })
     }
-    diags->add_edit(src, e.start, "missing-mut", own message, own fix, own pieces)
+    diags->add_edit(src, at, "missing-mut", own message, own fix, own pieces)
 }
 
 fn (w: BodyWorkspace).borrow_temporary(
@@ -1186,6 +1208,17 @@ fn (w: BodyWorkspace).called_arg_copied(
     return false
 }
 
+/// Publish a completed argument borrow to the view state and to enclosing calls.
+fn (w: mut BodyWorkspace)->start_call_borrow(
+    local: u32,
+    path: checked::Run<checked::PathStep>,
+    at: u32,
+    how: How,
+) {
+    w->end_views(usize(local), at, how)
+    w.call_borrows->push(CallBorrow{ local: local, path: path, at: at })
+}
+
 /// The call starts its borrows after evaluating all its arguments, even
 /// when another argument failed. An enclosing call distinguishes these
 /// borrows from its own by the mark it took before its first argument.
@@ -1218,8 +1251,7 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         match kind {
             checked::ExprKind.Ref => {
                 let at: u32 = arena.expr(place.strip_parens(arena)).start
-                w->end_views(usize(kind.local), at, how)
-                w.call_borrows->push(CallBorrow{ local: kind.local, path: kind.path, at: at })
+                w->start_call_borrow(kind.local, kind.path, at, how)
             }
             _ => {}
         }
