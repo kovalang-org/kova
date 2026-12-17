@@ -5,6 +5,7 @@ import std
 import std::fs
 import std::stdout
 import kova_selfhost
+import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::image
@@ -52,6 +53,16 @@ fn load_pack(file: String, std_dir: String, io: std::Io) std_assets::Pack!std::I
     return pack
 }
 
+// Decoding owns the module. Release the wire bytes before planning or emitting.
+fn checked_module(f: own seam::Fixture, dir: String) checked::Module {
+    let replay: seam::CheckedImage!seam::WireError = f.read_checked()
+    if replay.error != null {
+        panic("${dir}: could not bind checked rows (${replay.error})")
+    }
+    let decoded: seam::CheckedImage = own replay
+    return decoded.module
+}
+
 fn run(args: []String, io: std::Io) !std::IoError {
     let with_pack: bool = args.len() > 2 && args[2] == "--pack"
     let start: usize
@@ -61,7 +72,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         start = 2
     }
     if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR...")
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts transport:DIR or refuse:REASON:DIR)")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -73,9 +84,20 @@ fn run(args: []String, io: std::Io) !std::IoError {
     var w = kova_selfhost::NativePipeline.new()
     for arg in args[start..] {
         let transport: bool = receipt && arg.starts_with("transport:")
+        let refuse: ?std::Cut
+        if receipt && arg.starts_with("refuse:") {
+            refuse = arg["refuse:".len()..].cut(":")
+            if refuse == null || refuse.before.len() == 0 || refuse.after.len() == 0 {
+                panic("expected refuse:REASON:DIR")
+            }
+        } else {
+            refuse = null
+        }
         let dir: String
         if transport {
             dir = arg["transport:".len()..]
+        } else if refuse != null {
+            dir = refuse.after
         } else {
             dir = arg
         }
@@ -116,11 +138,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         if pack_open && installed == null {
             panic("${dir}: replay needs the reference install's written pack")
         }
-        let replay: seam::CheckedImage!seam::WireError = f.read_checked()
-        if replay.error != null {
-            panic("${dir}: could not bind checked rows")
-        }
-        let checked: seam::CheckedImage = own replay
+        let module: checked::Module = checked_module(own f, dir)
         let settings = kova_selfhost::NativeSettings{
             plan: core::PlanSettings{
                 release: options.release,
@@ -134,7 +152,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             },
             checked_heap: options.checked_heap,
             literal_switches: (options.settings & 2) != 0,
-            record_graphs: receipt && !transport,
+            record_graphs: receipt && !transport && refuse == null,
             record_transport: transport,
             // Lowering policy: forward-snapshots, path-leaves or memory;
             // memory for unsanitized release; simplify.places; hoist-invariants.
@@ -145,9 +163,9 @@ fn run(args: []String, io: std::Io) !std::IoError {
             input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
             hoist_invariants: (options.passes & 0x1000) != 0,
         }
-        if receipt && pack_open {
+        if receipt && pack_open && refuse == null {
             let absent: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written(
-                checked.module,
+                module,
                 settings,
                 null,
             )
@@ -157,9 +175,24 @@ fn run(args: []String, io: std::Io) !std::IoError {
         }
         let built: image::Packet<image::Image>!kova_selfhost::NativeFault
         if pack_open {
-            built = w->written(checked.module, settings, installed)
+            built = w->written(module, settings, installed)
         } else {
-            built = w->written(checked.module, settings, null)
+            built = w->written(module, settings, null)
+        }
+        if refuse != null {
+            let fault: ?kova_selfhost::NativeFault = built.error
+            let reason: String = refuse.before
+            if !matches_refusal(fault, reason) {
+                panic("${dir}: expected refusal '${reason}', got ${fault}")
+            }
+            if matches_refusal(null, reason) || matches_refusal(fault, "${reason}?") {
+                panic("${dir}: refusal receipt accepted a successful image or a changed reason")
+            }
+            try stdout::print(
+                "${dir}: refused (${reason}) from recorded checked inputs; no output rows compared; controls rejected\n",
+                io,
+            )
+            continue
         }
         if built.error != null {
             panic("${dir}: ${built.error}")
@@ -177,17 +210,10 @@ fn run(args: []String, io: std::Io) !std::IoError {
             )
         }
         if !receipt {
-            try stdout::print("${dir}: ${n} fragments produced from recorded checked inputs\n", io)
+            try stdout::print("${dir}: ${n} fragments in the assembled image; no output rows compared\n", io)
             continue
         }
-        let requests: usize = try audit(
-            dir,
-            w,
-            checked.module,
-            settings.plan.dev_operators,
-            pack_open,
-            io,
-        )
+        let requests: usize = try audit(dir, w, module, settings.plan.dev_operators, pack_open, io)
         let expected: String = try load("${dir}/fragments-0.kfr", io)
         let first: ?usize = difference(got, expected)
         if first != null || n == 0 {
@@ -209,6 +235,16 @@ fn run(args: []String, io: std::Io) !std::IoError {
             "${dir}: ${n} expected, 0 equal, ${n} matched with recorded checked inputs, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
             io,
         )
+    }
+}
+
+fn matches_refusal(fault: ?kova_selfhost::NativeFault, reason: String) bool {
+    if fault == null {
+        return false
+    }
+    match fault {
+        kova_selfhost::NativeFault.Refused => return fault.reason == reason
+        _ => return false
     }
 }
 

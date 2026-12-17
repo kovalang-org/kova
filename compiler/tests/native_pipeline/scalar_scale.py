@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Generate a 26,116-line scalar program with 256 reachable private callees."""
+"""Generate a scalar program with one reachable private callee per part."""
 
+import argparse
 from pathlib import Path
-import sys
 
 
-def source():
-    for i in range(256):
+def source(parts):
+    for i in range(parts):
         yield f'fn part_{i}(input: u8) u8 {{'
         yield '    var x = input'
         for j in range(96):
@@ -18,16 +18,26 @@ def source():
         yield ''
     yield 'fn main() u8 {'
     yield '    var x: u8 = 1'
-    for i in range(256):
+    for i in range(parts):
         yield f'    x = part_{i}(x)'
     yield '    return x'
     yield '}'
 
 
-text = '\n'.join(source()) + '\n'
-if len(sys.argv) == 2:
-    path = Path(sys.argv[1])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text)
-else:
-    print(text, end='')
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('output', nargs='?', type=Path)
+    parser.add_argument('--parts', type=int, default=256)
+    args = parser.parse_args()
+    if args.parts < 1:
+        parser.error('--parts must be positive')
+    text = '\n'.join(source(args.parts)) + '\n'
+    if args.output is None:
+        print(text, end='')
+    else:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(text)
+
+
+if __name__ == '__main__':
+    main()
