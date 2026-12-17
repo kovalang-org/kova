@@ -18,6 +18,8 @@ A `String.from(own bytes)` expression transfers a byte list's allocation into a 
 
 The recorded `closure` rows compare names, not prototypes. The core unit tests check the scoped prototype lanes directly, for both scalar returns and returns through a result home.
 
+`reader_buffer.kova` checks the ordinary entry and binding ABI of a `std::Reader` implementation with a writable byte buffer. The success result is an optional prefix of that same slice type, with a presence flag separate from its descriptor. The signature check uses checked facts; enforcing the returned prefix at runtime belongs to lowering. `controls.py --reader` flips the `ByteReader.read` binding frame and requires a difference at that binding.
+
 A capture without `core-0.ksc` (a refused check) must have no plan rows. Startup's own gap, a `main` formal it has no value for, is planned but not receipted: the check refuses such a `main` first.
 
 `receipt.toml` has `fast` run it on `input/calls.kova`, `input/startup_io.kova` and `tools/selfhost/seam_smoke.kova`, development and release, on `input/startup.kova`, development only (a release build refuses its unread `args`), on `input/cleanup.kova` (strings cleaned up where bindings and temporaries end, and a returned error), `input/recipes.kova` (an error owning values of each shape cleanup plans) `input/display.kova` (an error without a written `format`, displayed part by part) and `input/forms.kova` (`match`, interpolation, field updates, a `mut` borrow and std's printing), development only (their unread locals and the release build's transported homes are not planned here), and on `input/too_large.kova`, whose plan stops at a value past the target's displacements (`seam_fixtures.py --plan-refused`). The focused fixtures also cover a returned view (`view_origin.kova`), compiler-supplied bodies (`lower_slice/input/recipes.kova`), an iterator with captured locals (`iterator.kova`), release transport of records, including an optional result and a zero-sized field (`transport.kova`, `transport_empty.kova`), nested generated clones (`clone.kova`), derived equality and hashing (`keys.kova`), and nested captures with a forwarded callback (`closures.kova`, development and release), and recursive clone, equality and hashing behind a non-recursive wrapper (`recursive_recipes.kova`), and partial takes across a field replacement (`partial_cleanup.kova`), and local, borrowed and folded arrays (`arrays.kova`), and owned item runs adapted from arrays, views and lists (`item_runs.kova`), and directly named, scoped, and dynamically adapted function values (`named_callbacks.kova`), and parsing a decimal from a temporary string (`decimal_parse.kova`). From the repository root, with `MAIN` a main commit with a stored install, `KOVA` that install's `bin/kova` and `PREFIX` its directory:
@@ -31,11 +33,14 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_sl
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_slice/input/display.kova "$work/display"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_slice/input/forms.kova "$work/forms"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --plan-refused compiler/tests/plan_slice/input/too_large.kova "$work/gap"
+python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/plan_slice/input/reader_buffer.kova "$work/reader"
 python3 -B tools/selfhost/seam_corpus.py --main "$MAIN" "$work/corpus"
 stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
 CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/plan_slice
 std_prefix=$PREFIX/bin/kova-runtime/std-prefix.image
-compiler/tests/plan_slice/kova-out/release/plan_slice receipt "$std_prefix" lib/std "$work"/{calls,startup,cleanup,recipes,display,forms,gap}/one
-compiler/tests/plan_slice/kova-out/release/plan_slice sweep "$std_prefix" lib/std "$work"/corpus/*/one
+driver=compiler/tests/plan_slice/kova-out/release/plan_slice
+"$driver" receipt "$std_prefix" lib/std "$work"/{calls,startup,cleanup,recipes,display,forms,gap,reader}/one
+python3 -B compiler/tests/plan_slice/controls.py --reader "$driver" "$std_prefix" lib/std "$work/reader/one"
+"$driver" sweep "$std_prefix" lib/std "$work"/corpus/*/one
 rm -r -- "$work"
 ```

@@ -70,6 +70,7 @@ pub enum GapReason implements std::Equality {
     WitnessBase,
     EntryRecipe,
     EntrySignature,
+    ReaderSignature,
     BodyFactsAbsent,
     CompilerSuppliedBody,
     ValueFactAbsent,
@@ -685,20 +686,67 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
         p->gap_entry(slot, GapReason.BodyFactsAbsent)
         return
     }
-    if f.reader_read != null {
-        return p.unported(PlanForm.Signature)
-    }
     let facts: checked::Facts = m.bodies.fact_rows().facts(at)
     let template: checked::Template = m.bodies.fact_rows().template(facts.template)
     let ret: checked::Type = f.ret ?? checked::VOID
     if !try p->declared_entry(m, e, facts, template, ret, p.settings.transport) {
         p->gap_entry(slot, GapReason.EntrySignature)
     }
+    if f.reader_read != null && !try p.reader_shape(m, facts, template.signature, ret) {
+        p->gap_entry(slot, GapReason.ReaderSignature)
+    }
     // Packed code follows its own fixups. There is no body to scan for edges.
     if f.pack_flags != null {
         return
     }
     try p->scan(m, scan_context(m, slot, row, at, ret, null), row)
+}
+
+/// A Reader's success returns a possibly absent prefix of its writable
+/// byte buffer. The prefix has the buffer's slice type, with a separate
+/// presence flag so a null result is distinct from an empty slice.
+fn (p: Plan).reader_shape(
+    m: checked::Module,
+    facts: checked::Facts,
+    sig: checked::Signature,
+    ret: checked::Type,
+) bool!PlanFault {
+    if sig.formals.len != 3 {
+        return false
+    }
+    let buf: checked::ValueType = binding_type(
+        m.bodies.fact_rows(),
+        facts,
+        checked::BindingId{ index: sig.formals.start + 1 },
+    )
+    if buf.mode != checked::Mode.WriteView {
+        return false
+    }
+    let run: ?RunLayout = try p.run_layout(m, buf)
+    if run == null || run.inline_count != null || run.item.source != checked::TYPE_U8 {
+        return false
+    }
+    let result: ValueShape = try p.value_shape(
+        m,
+        checked::ValueType{ source: ret, mode: sig.result.mode },
+    )
+    let success: ValueShape
+    match result {
+        ValueShape.Result => success = try p.value_shape(m, result.ok)
+        _ => return false
+    }
+    let prefix: checked::ValueType
+    match success {
+        ValueShape.Optional => prefix = success.payload
+        _ => return false
+    }
+    if prefix.source != buf.source || try p.niche(m, prefix) != Niche.None {
+        return false
+    }
+    match try p.value_shape(m, prefix) {
+        ValueShape.Slice => return true
+        _ => return false
+    }
 }
 
 /// A std heap NaN check, whose body is a recipe.
