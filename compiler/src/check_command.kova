@@ -415,18 +415,39 @@ fn (input: CheckInput).run_with_library(
     if attempt.error != null {
         return check_refusal(input.dir, "std library reading")
     }
-    if input.program && input.tests && !inv.enabled {
-        match attempt {
-            CheckAttempt.Refused => {
-                let shown: ?CheckAttempt = input.errors_before_image(io)
-                if shown != null {
-                    return shown
-                }
-            }
-            _ => {}
-        }
-    }
     return attempt
+}
+
+// An erroneous check's report needs no image, so it stands for a build or
+// test the image would refuse, except where Zig reports differently: a
+// focused test reads only the modules its files reach, and this check reads
+// them all; a development test reaches no program's `main`, whose errors Zig
+// then reports as warnings, and this check keeps them errors.
+fn (input: CheckInput).report_stands(emission_gap: ?checker::CheckGap) bool {
+    if input.test_filter != null {
+        return false
+    }
+    let program: bool = emission_gap != null && emission_gap.reason == "cmd program emission"
+    return !(program && input.tests && !input.release)
+}
+
+// A test whose program check stopped at what only its image lacks shows the
+// errors `kova check` finds, if any.
+fn (input: CheckInput).errors_before_image(io: std::Io) ?CheckAttempt {
+    var plain: CheckInput = input.clone()
+    plain.program = false
+    plain.tests = false
+    var normal = checker::CheckInventory{ .. }
+    let tried: CheckAttempt = plain.run(mut normal, io)
+    match tried {
+        CheckAttempt.Checked => {
+            if checker::has_error(tried.snapshot.diags) {
+                return tried
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 fn (input: CheckInput).normal_attempt(
@@ -594,6 +615,12 @@ fn (input: CheckInput).attempt(
         io,
     )
     if gap != null && !(input.collect_types && usage_warning(gap.reason)) {
+        if input.program && input.tests && !inv.enabled && input.report_stands(emission_gap) {
+            let shown: ?CheckAttempt = input.errors_before_image(io)
+            if shown != null {
+                return shown
+            }
+        }
         return CheckAttempt.Refused{ gap: gap.clone() }
     }
     for i in 0..<units.len() {
@@ -601,17 +628,9 @@ fn (input: CheckInput).attempt(
     }
     diag::sort(mut reports.items)
     diag::drop_hidden(mut reports.items)
-    // A development test reaches no program's `main`, whose errors Zig then
-    // reports as warnings; this check keeps them errors. A focused test reads
-    // only the modules its files reach, and this check reads them all.
-    let dev_program: bool = emission_gap != null && emission_gap.reason == "cmd program emission"
     if (
         emission_gap != null
-        && (
-            !checker::has_error(reports.items)
-            || (dev_program && input.tests && !input.release)
-            || input.test_filter != null
-        )
+        && !(checker::has_error(reports.items) && input.report_stands(emission_gap))
     ) {
         return CheckAttempt.Refused{ gap: emission_gap.clone() }
     }
