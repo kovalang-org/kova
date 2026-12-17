@@ -1,0 +1,334 @@
+//! The cold written-image path. The checked module and image plan outlive
+//! the reusable body workspace; only the emitted fragments own image data.
+
+import std
+import std::hex
+import kova_selfhost::abi
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+import kova_selfhost::mir
+
+pub struct NativeSettings {
+    pub plan: core::PlanSettings,
+    pub checked_heap: bool,
+    pub literal_switches: bool,
+    pub record_graphs: bool = false,
+}
+
+pub enum NativeFault implements std::Error {
+    Plan {
+        fault: core::PlanFault,
+    },
+    Gap {
+        gap: core::PlanGap,
+    },
+    Refused {
+        row: u32,
+        reason: String,
+    },
+    Lower {
+        row: u32,
+        fault: core::LowerFault,
+    },
+    Verify {
+        row: u32,
+        fault: core::Fault,
+    },
+    Emit {
+        row: u32,
+        fault: mir::EmitError,
+    },
+}
+
+const STARTUP: u32 = u32.MAX
+
+pub struct NativePipeline {
+    plan: core::Plan,
+    lower: core::BodyLowering,
+    native: NativeBackend,
+}
+
+pub struct NativeGraph {
+    pub key: String,
+    pub parts: core::VerifiedParts,
+}
+
+struct NativeBackend {
+    graphs: List<NativeGraph> = List<NativeGraph>.new(),
+    record_graphs: bool = false,
+    inputs: core::VerifyInputs,
+    bindings: core::Bindings,
+    index: core::Index,
+    selector: mir::Selector,
+    selected: mir::Func = mir::Func{ .. },
+    allocator: mir::Allocator,
+    emitter: mir::Emitter,
+}
+
+struct ImageBuild {
+    out: image::Packet<image::Image>,
+    pool: mir::Constants,
+    release: bool,
+}
+
+pub fn NativePipeline.new() NativePipeline {
+    return NativePipeline{
+        plan: core::Plan.new(),
+        lower: core::BodyLowering.new(),
+        native: NativeBackend{
+            inputs: core::VerifyInputs.new(),
+            bindings: core::Bindings.new(),
+            index: core::Index.new(),
+            selector: mir::Selector.new(),
+            allocator: mir::Allocator.new(),
+            emitter: mir::Emitter.new(),
+            ..
+        },
+    }
+}
+
+pub fn (w: NativePipeline).plan_rows(m: checked::Module, out: mut List<core::PlanRow>) {
+    w.plan.tape(m, 0, 0, mut out)
+}
+
+pub fn (w: NativePipeline).graph_rows() []NativeGraph in w {
+    return w.native.graphs
+}
+
+/// Freshly emit a written x86-64 program. There is no replay, cache or
+/// optimiser on this route. Release still uses the release selector and
+/// allocator; it does not run any graph pass.
+pub fn (w: mut NativePipeline)->written(
+    m: checked::Module,
+    settings: NativeSettings,
+) image::Packet<image::Image>!NativeFault {
+    if settings.plan.system_link || settings.plan.sanitizer != 0 {
+        return NativeFault.Refused{ row: STARTUP, reason: "system-linked or sanitized image" }
+    }
+    let planned: !core::PlanFault = w.plan->program(m, settings.plan)
+    if planned.error != null {
+        return NativeFault.Plan{ fault: planned.error }
+    }
+    let gaps: []core::PlanGap = w.plan.gap_rows()
+    if gaps.len() != 0 {
+        return NativeFault.Gap{ gap: gaps[0] }
+    }
+    let gap: ?String = w.plan.cold_image_gap()
+    if gap != null {
+        return NativeFault.Refused{ row: STARTUP, reason: gap.clone() }
+    }
+    var targets = core::CallTargets.new()
+    w.native.graphs->clear()
+    w.native.record_graphs = settings.record_graphs
+    w.native.inputs->reset()
+    w.native.bindings->clear()
+    w.native.bindings->open(core::BindingSpace.Private)
+    let jobs: []core::PlanEntry = w.plan.entry_rows()
+    w.native.inputs.entry_count = u32(jobs.len())
+    for i, job in jobs {
+        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let row = u32(i)
+        let shape: ?u32 = job.shape
+        let name: ?checked::Text = f.identity
+        if shape == null || name == null {
+            return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
+        }
+        if job.dev_operator {
+            return NativeFault.Refused{
+                row: row,
+                reason: "development operator optimisation disabled",
+            }
+        }
+        if w.plan.transports(shape) {
+            return NativeFault.Refused{ row: row, reason: "lane transport rewrite not wired" }
+        }
+        if job.result_home || f.place != checked::ResultPlace.None {
+            return NativeFault.Refused{ row: row, reason: "non-scalar result ABI" }
+        }
+        if f.pack_flags != null {
+            return NativeFault.Refused{ row: row, reason: "installed pack input not wired" }
+        }
+        if f.runtime != null {
+            return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
+        }
+        let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, shape)
+        w.native.inputs.entries->put(row, id)
+        w.native.bindings->add(core::BindingSpace.Private, "kova", m.text(name))
+        let result: ?core::Lane = w.plan.shapes.shape(shape).result
+        targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
+    }
+    w.native.inputs->bind_float_remainder()
+    let startup: u32 = w.native.inputs->bind_scalar_startup()
+    let root: core::Shape = w.native.inputs.shapes.shape(w.native.inputs.entries.get(0) ?? 0)
+    var result = ImageBuild{
+        out: image::Packet<image::Image>.new(image::Image.new()),
+        pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
+        release: settings.plan.release,
+    }
+    let meta: ?checked::Image = m.image
+    var seed_hash = false
+    if meta != null {
+        let h: ?checked::Hashing = meta.hashing
+        if h != null {
+            seed_hash = w.plan.entry_of(h.seed) != null || w.plan.entry_of(h.bytes) != null
+        }
+    }
+    try w.native->startup(startup, root.result, settings, seed_hash, mut result)
+    for k, job in jobs {
+        let row = u32(k)
+        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let id: u32 = w.native.inputs.entries.get(row) ?? 0
+        let shape: core::Shape = w.native.inputs.shapes.shape(id)
+        let plan = core::BodyPlan{
+            inputs: w.native.inputs.shapes.entry_inputs(shape),
+            result: shape.result,
+            empty_owners: List<core::EmptyOwnerLayout>.new(),
+            checked: settings.plan.checks,
+            compact_copies: !settings.plan.release,
+            snapshot_copies: false,
+            split_record_init: false,
+            trace: settings.plan.trace,
+            trace_name: core::trace_name(m, f),
+            literal_switches: settings.literal_switches,
+            ..
+        }
+        let lowered: !core::LowerFault = w.lower->lower(m, f.body, plan, targets)
+        if lowered.error != null {
+            return NativeFault.Lower{ row: row, fault: lowered.error }
+        }
+        if !w.lower.has_graph() {
+            return NativeFault.Refused{ row: row, reason: "no materialised checked body" }
+        }
+        let key: ?checked::BodyKey = f.key
+        let text: []u8
+        if key == null {
+            text = ""
+        } else {
+            text = m.text(key.text)
+        }
+        try w.native->compile(
+            w.lower.verified_graph(),
+            w.lower.payload_rows(),
+            id,
+            row,
+            text,
+            mut result,
+        )
+    }
+    result.pool.fragments(mut result.out)
+    return result.out
+}
+
+fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Function {
+    let result: checked::Function!core::PlanFault = p.function_row(m, slot)
+    if result.error != null {
+        panic("the plan names a missing function")
+    }
+    return result
+}
+
+fn (b: mut NativeBackend)->startup(
+    id: u32,
+    result: ?core::Lane,
+    settings: NativeSettings,
+    seed_hash: bool,
+    out: mut ImageBuild,
+) !NativeFault {
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    core::scalar_startup(
+        result,
+        settings.plan.trace,
+        settings.checked_heap,
+        seed_hash,
+        mut g,
+        mut p,
+    )
+    try b->compile(g, p, id, STARTUP, "", mut out)
+}
+
+fn (b: mut NativeBackend)->compile(
+    g: core::Graph,
+    payloads: core::Payloads,
+    id: u32,
+    row: u32,
+    key: []u8,
+    out: mut ImageBuild,
+) !NativeFault {
+    let shape: core::Shape = b.inputs.shapes.shape(id)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    let verified: !core::Fault = g.verify(
+        payloads,
+        sig,
+        [],
+        b.inputs,
+        core::NoLayouts{},
+        mut b.index,
+    )
+    if verified.error != null {
+        return NativeFault.Verify{ row: row, fault: verified.error }
+    }
+    if b.record_graphs {
+        let body: String
+        if row == STARTUP {
+            body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(core::WRITTEN_MAIN_SCOPE)}:${hex::encode(core::WRITTEN_MAIN_NAME)}"
+        } else {
+            if key.len() == 0 {
+                return NativeFault.Refused{
+                    row: row,
+                    reason: "no checked body key for graph receipt",
+                }
+            }
+            body = "${String.over(key)}\tbase"
+        }
+        let parts: core::VerifiedParts = g.native_verified_parts(payloads, b.inputs, id, b.index)
+        b.graphs->push(NativeGraph{ key: own body, parts: own parts })
+    }
+    // Cold path: selection consumes the very graph just verified above.
+    let options: mir::Options = mir::Options.of(out.release, false, out.release, true)
+    b.selector->select(
+        g,
+        payloads,
+        b.inputs.shapes,
+        id,
+        [],
+        mir::Isa.X8664,
+        options,
+        mut b.selected,
+    )
+    let mode: mir::Mode
+    if out.release {
+        mode = mir::Mode.Full
+    } else {
+        mode = mir::Mode.Fast
+    }
+    let scope: []u8
+    let name: []u8
+    if row == STARTUP {
+        scope = core::WRITTEN_MAIN_SCOPE
+        name = core::WRITTEN_MAIN_NAME
+    } else {
+        let symbol: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+        scope = b.bindings.text_of(symbol.scope)
+        name = b.bindings.text_of(symbol.spelling)
+    }
+    let emitted: u32!mir::EmitError = b.emitter->x86_fragment(
+        g,
+        payloads,
+        b.selected,
+        mut b.allocator,
+        mode,
+        scope,
+        name,
+        false,
+        b.bindings,
+        mut out.pool,
+        mut out.out,
+    )
+    b.emitter->end_body()
+    b.allocator->end_body()
+    if emitted.error != null {
+        return NativeFault.Emit{ row: row, fault: emitted.error }
+    }
+}

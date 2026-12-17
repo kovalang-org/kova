@@ -19,6 +19,7 @@ interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
 
   generate = ["{python}", "-B", "{dir}/generate.py", "{in}"]   # optional: writes programs into {in} first
   stack_kib = 128                                              # optional: the receipt's stack limit
+  host = "linux-x86_64"                                        # optional: build and run only on this host target
   argv = ["receipt", "{fixtures}/small/one", "{fixtures}/smoke/one/mir-*.ksm"]
 
   [record]                                                     # NAME = the program and seam_fixtures.py's flags
@@ -49,6 +50,9 @@ import tomllib
 from routing import receipt_paths
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / 'tools'))
+from target_cases import host_target  # noqa: E402
+
 SEAM_FIXTURES = ROOT / 'tools/selfhost/seam_fixtures.py'
 JOBS = 4
 
@@ -89,7 +93,7 @@ class Driver:
     def __init__(self, declaration, names):
         self.name = declaration.parent.name
         self.spec = tomllib.loads(declaration.read_text())
-        unknown = set(self.spec) - {'generate', 'stack_kib', 'argv', 'record'}
+        unknown = set(self.spec) - {'generate', 'stack_kib', 'host', 'argv', 'record'}
         if unknown or 'argv' not in self.spec:
             raise Failure(f'{declaration}: unknown keys {sorted(unknown)} or no argv')
         self.names = dict(names, dir=declaration.parent, **{'in': names['in'] / self.name},
@@ -132,7 +136,17 @@ def main():
     selected = set(args.driver) if args.driver else declarations.keys()
     if missing := selected - declarations.keys():
         raise Failure(f'unknown receipt drivers: {", ".join(sorted(missing))}')
-    drivers = [Driver(d, names) for name, d in declarations.items() if name in selected]
+    host = host_target()
+    drivers = []
+    for name, declaration in declarations.items():
+        if name not in selected:
+            continue
+        driver = Driver(declaration, names)
+        required = driver.spec.get('host', host)
+        if required != host:
+            print(f'{name}: not applicable on {host or "this host"} (requires {required})')
+            continue
+        drivers.append(driver)
     recorded = scratch / 'recorded'
     recorded.mkdir(parents=True)
 

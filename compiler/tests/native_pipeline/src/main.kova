@@ -1,0 +1,166 @@
+//! Start at the checked-image seam, then compare the whole ordered image.
+//! No expected graph, selection result, allocation or fragment feeds codegen.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost
+import kova_selfhost::core
+import kova_selfhost::image
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn run(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(path, io)
+    return try file->read_all(usize(u32.MAX), io)
+}
+
+fn run(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || (args[1] != "receipt" && args[1] != "build") {
+        panic("usage: native_pipeline receipt|build CAPTURE_DIR...")
+    }
+    let receipt: bool = args[1] == "receipt"
+    var w = kova_selfhost::NativePipeline.new()
+    for dir in args[2..] {
+        let read: seam::Fixture!seam::WireError = seam::Fixture.open(
+            try load("${dir}/core-0.ksc", io),
+            seam::KSC_MAGIC,
+        )
+        if read.error != null {
+            panic("${dir}: invalid checked image")
+        }
+        let f: seam::Fixture = own read
+        let options: seam::OptionsRow!seam::WireError = f.options_row()
+        if options.error != null {
+            panic("${dir}: invalid build request")
+        }
+        if receipt && (options.release || options.passes != 0) {
+            panic("${dir}: receipt requires development with no graph passes; use build for an unoptimised experiment")
+        }
+        if (
+            options.arch != 0
+            || options.os != 0
+            || options.action != 0
+            || !options.program
+            || options.route != 2
+        ) {
+            panic("${dir}: only cold written x86-64 Linux programs are supported")
+        }
+        let replay: seam::CheckedImage!seam::WireError = f.read_checked()
+        if replay.error != null {
+            panic("${dir}: could not bind checked rows")
+        }
+        let checked: seam::CheckedImage = own replay
+        let settings = kova_selfhost::NativeSettings{
+            plan: core::PlanSettings{
+                release: options.release,
+                trace: options.trace,
+                checks: options.checks,
+                sanitizer: options.sanitizer,
+                dev_operators: (options.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
+                transport: (options.settings & (u32(1) << seam::TRANSPORT)) != 0,
+                system_link: options.system_link,
+                ..
+            },
+            checked_heap: options.checked_heap,
+            literal_switches: (options.settings & 2) != 0,
+            record_graphs: receipt,
+        }
+        let built: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written(
+            checked.module,
+            settings,
+        )
+        if built.error != null {
+            panic("${dir}: ${built.error}")
+        }
+        let got: image::Packet<image::Image> = own built
+        let n: usize = got.rows.fragments().len()
+        if options.release {
+            try stdout::print(
+                "${dir}: release runs no optimiser passes; release parity is not compared\n",
+                io,
+            )
+        }
+        if !receipt {
+            try stdout::print("${dir}: ${n} fragments produced from recorded checked inputs\n", io)
+            continue
+        }
+        try audit(dir, w, checked.module, settings.plan.dev_operators, io)
+        let expected: String = try load("${dir}/fragments-0.kfr", io)
+        let first: ?usize = difference(got, expected)
+        if first != null || n == 0 {
+            panic("${dir}: image differs at fragment ${first}; produced ${n} fragments")
+        }
+        if n < 2 {
+            panic("${dir}: the order witness must compare at least two fragments")
+        }
+        if (
+            difference(got, altered(got, true)) != 0
+            || difference(got, altered(got, false)) != n - 1
+        ) {
+            panic("${dir}: receipt accepted a reordered or deleted fragment")
+        }
+        try stdout::print(
+            "${dir}: ${n} expected, 0 equal, ${n} matched with recorded checked inputs, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
+            io,
+        )
+    }
+}
+
+/// Compare each row as bytes in image order, including imports, fixups, and
+/// PC rows. Return the first failed ordinal, including a missing/extra row.
+fn difference(got: image::Packet<image::Image>, file: []u8) ?usize {
+    if file.len() < 8 || file[0..<4] != "KFR\x01".bytes() {
+        return 0
+    }
+    let opened: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        file.clone(),
+        4,
+    )
+    if opened.error != null {
+        return 0
+    }
+    let want: image::Packet<image::Image> = own opened
+    for i in 0..<want.rows.fragments().len() {
+        if i >= got.rows.fragments().len() || encoded(got, i) != encoded(want, i) {
+            return i
+        }
+    }
+    if want.rows.fragments().len() != got.rows.fragments().len() {
+        return want.rows.fragments().len()
+    }
+    return null
+}
+
+fn encoded(packet: image::Packet<image::Image>, row: usize) List<u8> {
+    let written: List<u8>!image::WireError = image::encode_fragment(packet, u32(row))
+    if written.error != null {
+        panic("cannot encode fragment ${row}")
+    }
+    return written
+}
+
+fn altered(packet: image::Packet<image::Image>, reorder: bool) List<u8> {
+    var bytes: List<u8> = "KFR\x01".bytes().clone()
+    var n: usize = packet.rows.fragments().len()
+    if !reorder {
+        n -= 1
+    }
+    bytes->append(u32.to_little_endian(u32(n)))
+    for i in 0..<n {
+        let row: usize
+        if reorder && i < 2 {
+            row = 1 - i
+        } else {
+            row = i
+        }
+        let data: List<u8> = encoded(packet, row)
+        bytes->append(own data)
+    }
+    return bytes
+}

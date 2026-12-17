@@ -1150,6 +1150,90 @@ fn (w: mut Writer)->graph_rows(g: Graph, payloads: Payloads, f: Fixture) {
     }
 }
 
+/// Neutral pre-opt frame from the verified graph, its live ABI and its
+/// index. The scalar native route has no C or indirect call prototypes, and
+/// the verifier on this route has no checked layout table.
+pub struct VerifiedParts {
+    pub graph: List<u8>,
+    pub index: List<u8>,
+}
+
+pub fn (g: Graph).native_verified_parts(
+    p: Payloads,
+    x: VerifyInputs,
+    entry: u32,
+    ix: Index,
+) VerifiedParts {
+    let shape: Shape = x.shapes.shape(entry)
+    let sig = Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    var f = Fixture{ sig: sig, .. }
+    let abi: List<u8> = x.shapes.native_shape_words(entry)
+    let run: Run<u8> = f.abi_bytes->add(abi[4..])
+    f.prototypes->push(run)
+    f.results->append(x.shapes.result_lanes(shape))
+    var w = Writer{ .. }
+    w->graph_rows(g, p, f)
+    w->native_verify_inputs(g, p, x)
+    var index = Writer{ .. }
+    index->index_rows(ix)
+    return VerifiedParts{ graph: own w.bytes, index: own index.bytes }
+}
+
+fn (shapes: Prototypes).native_shape_words(id: u32) List<u8> {
+    let s: Shape = shapes.shape(id)
+    var w = Words{ .. }
+    w->shape_fields(s, shapes.param_lanes(s), shapes.result_lanes(s), null, [])
+    return w.bytes
+}
+
+fn (w: mut Writer)->native_verify_inputs(g: Graph, p: Payloads, x: VerifyInputs) {
+    w->word(u32(x.rules.trace_lines) | (u32(x.rules.after_pass) << 1))
+    for count in [x.entry_count, x.import_count, x.callbacks, x.outlines, x.closures, x.witnesses] {
+        w->word(count)
+    }
+    var private_entries = List<u32>.new()
+    var runtime_entries = List<u32>.new()
+    var seen_private = Set<u32>.new()
+    var seen_runtime = Set<u32>.new()
+    for inst in g.inst_rows() {
+        match inst.op {
+            Op.Call => {
+                let k: u32 = p.call(inst.op.call).callee
+                if !seen_private.contains(k) {
+                    seen_private->add(k)
+                    private_entries->push(k)
+                }
+            }
+            Op.RuntimeCall => {
+                let k: u32 = p.call(inst.op.call).callee
+                if !seen_runtime.contains(k) {
+                    seen_runtime->add(k)
+                    runtime_entries->push(k)
+                }
+            }
+            _ => {}
+        }
+    }
+    w->native_abi_run(private_entries, x.entries, x.shapes)
+    w->word(0)  // C imports
+    w->native_abi_run(runtime_entries, x.runtime, x.shapes)
+    w->word(0)  // checked layout steps
+    w->word(0)  // checked array layouts
+}
+
+fn (w: mut Writer)->native_abi_run(rows: []u32, ids: Map<u32, u32>, shapes: Prototypes) {
+    w->word(u32(rows.len()))
+    for k in rows {
+        let id: ?u32 = ids.get(k)
+        if id == null {
+            panic("verified call has no prototype")
+        }
+        w->word(k)
+        let abi: List<u8> = shapes.native_shape_words(id)
+        w.bytes->append(own abi)
+    }
+}
+
 fn (w: mut Writer)->index_rows(ix: Index) {
     w->word(u32(ix.values))
     for i in 0..<ix.values {

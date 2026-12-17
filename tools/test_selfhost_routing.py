@@ -15,7 +15,7 @@ class ReceiptRouting(unittest.TestCase):
         self.write('src/nested/checker/check.linux.kova', '')
         self.write('src/lower/lower.kova', '')
         self.driver('direct', 'import compiler::nested::checker\n')
-        self.driver('indirect', 'import compiler\n')
+        self.driver('indirect', 'import compiler\n', 'host = "linux-x86_64"\n')
         self.driver('lower', 'import compiler::lower\n')
 
     def write(self, relative, content):

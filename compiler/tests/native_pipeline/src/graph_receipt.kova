@@ -1,0 +1,165 @@
+//! Ordered Plan and verified graph evidence. Build this tape from the live
+//! pipeline before loading either reference file. The reference lane header
+//! is framing only; the receipt compares every row inside that lane.
+
+import std
+import std::stdout
+import kova_selfhost
+import kova_selfhost::checked
+import kova_selfhost::core
+
+struct AuditLine {
+    text: String,
+    digest: bool = false,
+    /// A graph row's trailing digest columns are not neutral text; the
+    /// independent binary frame covers their data instead.
+    graph: bool = false,
+}
+
+struct AuditTape {
+    lines: List<AuditLine> = List<AuditLine>.new(),
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn (t: mut AuditTape)->frame(kind: u32, part: []u8, index: []u8) {
+    for n in [u32(16 + part.len() + index.len()), 0, u32(t.lines.len()), kind, u32(part.len())] {
+        t.bytes->append(u32.to_little_endian(n))
+    }
+    t.bytes->append(part)
+    t.bytes->append(index)
+}
+
+fn (t: mut AuditTape)->graph(key: String, stage: String, status: String) {
+    let k: usize = t.lines.len()
+    t.lines->push(
+        AuditLine{ text: "graph\t0\t${k}\t${key}\t${stage}\t${status}\t", graph: true, .. },
+    )
+}
+
+fn audit(
+    dir: String,
+    w: kova_selfhost::NativePipeline,
+    m: checked::Module,
+    dev_operators: bool,
+    io: std::Io,
+) !std::IoError {
+    var rows = List<core::PlanRow>.new()
+    w.plan_rows(m, mut rows)
+    var actual = AuditTape{ .. }
+    for row in rows {
+        let part: ?List<u8> = row.frame
+        if part != null {
+            actual->frame(2, part, [])
+        }
+        actual.lines->push(AuditLine{ text: row.text.clone(), digest: part != null, .. })
+    }
+    let graphs: []kova_selfhost::NativeGraph = w.graph_rows()
+    if rows.len() == 0 || graphs.len() == 0 {
+        panic("${dir}: no plan or verified graph comparisons")
+    }
+    for graph in graphs {
+        actual->frame(0, graph.parts.graph, graph.parts.index)
+        actual->graph(graph.key, "pre-opt", "verified")
+        // Admission already refused declared operator bodies. In this policy
+        // the three development operator stages all leave each graph alone.
+        if dev_operators {
+            for stage in ["inline", "promote-after-inline", "simplify-after-promote"] {
+                actual->frame(1, [], [])
+                actual->graph(graph.key, stage, "skipped")
+            }
+        }
+    }
+    actual.bytes->append([0, 0, 0, 0])
+    let text: String = try load("${dir}/graphs.tsv", io)
+    let binary: String = try load("${dir}/graphs.rows", io)
+    let issue: ?String = actual.compare(text, binary)
+    if issue != null {
+        panic("${dir}: ${issue}")
+    }
+    for mark in ["binding\t0\t", "graph\t0\t"] {
+        var deleted: String = ""
+        var removed = false
+        for line in text.lines() {
+            if !removed && line.starts_with(mark) {
+                removed = true
+                continue
+            }
+            deleted->append("${line}\n")
+        }
+        if !removed || actual.compare(deleted, binary) == null {
+            panic("${dir}: accepted deletion of ${mark}")
+        }
+    }
+    let passes: usize = actual.lines.len() - rows.len() - graphs.len()
+    try stdout::print(
+        "${dir}: ${rows.len()} ordered plan rows, ${graphs.len()} verified graphs, ${passes} empty pass frames: matched with recorded checked inputs; deletion controls rejected\n",
+        io,
+    )
+}
+
+fn (a: AuditTape).compare(text: String, binary: []u8) ?String {
+    let stop: usize = 2 + a.lines.len()
+    var count: usize = 0
+    for k, line in text.lines() {
+        count += 1
+        let valid: bool
+        if k == 0 {
+            valid = line == "core-graphs\t1"
+        } else if k == 1 {
+            valid = line.starts_with("lane\t0\t")
+        } else if k < stop {
+            let row: usize = k - 2
+            let got: AuditLine = a.lines[row]
+            if !got.matches(line) {
+                return "row ${row} differs: made ${got.text}, recorded ${line}"
+            }
+            continue
+        } else if k == stop {
+            valid = line == "end-lane\t0\t${a.lines.len()}"
+        } else {
+            valid = k == stop + 1 && line == "end\t1"
+        }
+        if !valid {
+            return "bad tape framing at line ${k + 1}: ${line}"
+        }
+    }
+    if count != stop + 2 {
+        return "missing graph tape lines: ${count} of ${stop + 2}"
+    }
+    if binary.len() < 24 || binary[0..<4] != "CGI3".bytes() {
+        return "bad graph tape header"
+    }
+    let size: usize = usize(u32.from_little_endian(binary[4..<8]))
+    let lane: u32 = u32.from_little_endian(binary[8..<12])
+    let ordinal: u32 = u32.from_little_endian(binary[12..<16])
+    let kind: u32 = u32.from_little_endian(binary[16..<20])
+    let part: usize = usize(u32.from_little_endian(binary[20..<24]))
+    if (
+        lane != 0 || ordinal != u32.MAX || kind != 2 || size != 16 + part || size > binary.len() - 8
+    ) {
+        return "bad lane header frame"
+    }
+    let expected: []u8 = binary[(8 + size)..]
+    if expected != a.bytes {
+        var at: usize = 0
+        for at < expected.len() && at < a.bytes.len() && expected[at] == a.bytes[at] {
+            at += 1
+        }
+        return "graph tape differs at byte ${at} after the lane header (${a.bytes.len()} made, ${expected.len()} recorded)"
+    }
+    return null
+}
+
+fn (row: AuditLine).matches(line: String) bool {
+    if row.graph {
+        return line.starts_with(row.text)
+    }
+    if !row.digest {
+        return line == row.text
+    }
+    var end: usize = line.len()
+    if line.ends_with(")") {
+        end -= 1
+    }
+    return end >= 32 && line[0..<(end - 32)] == row.text
+}

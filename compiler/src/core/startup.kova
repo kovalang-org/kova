@@ -1,0 +1,95 @@
+//! The written program adapter. It owns no checked body: Plan supplies the
+//! private root prototype and the image supplies the runtime startup choices.
+
+pub const WRITTEN_MAIN_SCOPE: String = "C"
+pub const WRITTEN_MAIN_NAME: String = "main"
+
+const EXIT_CODE: Lane = Lane.Int{ bits: 32, signed: true }
+
+/// A scalar `main` taking no arguments or `Io`.
+pub fn scalar_startup(
+    result: ?Lane,
+    trace: bool,
+    checked_heap: bool,
+    seed_hash: bool,
+    g: mut Graph,
+    p: mut Payloads,
+) {
+    g->start([EXIT_CODE, Lane.Ptr])
+    p->reset()
+    if trace {
+        g.trace = Trace.Stop
+    }
+    let start: u32
+    if checked_heap {
+        start = runtime("start_checked")
+    } else {
+        start = runtime("start")
+    }
+    g->effect(Op.RuntimeCall{ call: p->add_call(CallRow{ callee: start, .. }) })
+    if seed_hash {
+        let seed: CallId = p->add_call(CallRow{ callee: runtime("start_hash"), .. })
+        g->effect(Op.RuntimeCall{ call: seed })
+    }
+    let file: Run<u8> = p->add_data(WRITTEN_MAIN_NAME)
+    let site: SiteId = p->add_site(
+        Site{ file: file, line: 0, col: 0, inherited: false, untraced: false, relayed: false },
+    )
+    let root: CallId = p->add_call(CallRow{ callee: 0, site: site, .. })
+    let exit: BlockId
+    let args: Run<ValueId>
+    if result == null {
+        g->effect(Op.Call{ call: root })
+        exit = g->block([])
+        args = Run<ValueId>{ .. }
+    } else {
+        let value: ValueId = g->emit(result, Op.Call{ call: root })
+        exit = g->block([result])
+        args = p->add_values([value])
+    }
+    g->end(Term.Jump{ to: exit, args: args })
+    g->begin(exit)
+    let status: ValueId
+    if result == null {
+        status = g->emit(EXIT_CODE, Op.Iconst{ bits: 0 })
+    } else {
+        let value = ValueId{ index: g.block_rows()[usize(exit.index)].params.start }
+        status = g->emit(EXIT_CODE, Op.Convert{ value: value })
+    }
+    if checked_heap {
+        let values: Run<ValueId> = p->add_values([status])
+        let hook: CallId = p->add_call(
+            CallRow{ callee: runtime("native_status"), args: values, .. },
+        )
+        let code: ValueId = g->emit(EXIT_CODE, Op.RuntimeCall{ call: hook })
+        g->end(Term.Ret{ value: code })
+        return
+    }
+    g->end(Term.Ret{ value: status })
+}
+
+pub fn (v: mut VerifyInputs)->bind_scalar_startup() u32 {
+    let proc: u32 = v.shapes->scalar_prototype([EXIT_CODE, Lane.Ptr], EXIT_CODE, true)
+    let no_args: u32 = v.shapes->scalar_prototype([], null, true)
+    let status: u32 = v.shapes->scalar_prototype([EXIT_CODE], EXIT_CODE, true)
+    v.runtime->put(runtime("start"), no_args)
+    v.runtime->put(runtime("start_checked"), no_args)
+    v.runtime->put(runtime("start_hash"), no_args)
+    v.runtime->put(runtime("native_status"), status)
+    return proc
+}
+
+fn (p: mut Prototypes)->scalar_prototype(params: []Lane, result: ?Lane, foreign: bool) u32 {
+    let start = u32(p.lanes.len())
+    let at = u32(p.rows.len())
+    p.lanes->append(params)
+    p.rows->push(
+        Shape{
+            params: Run<Lane>{ start: start, count: u32(params.len()) },
+            result: result,
+            foreign: foreign,
+            ..
+        },
+    )
+    return at
+}
