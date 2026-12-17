@@ -1,4 +1,4 @@
-//! Foreign spellings for validation, code-point counts and lossy UTF-8 decoding.
+//! Foreign spellings for UTF-8 validation, code-point counts, lossy decoding and byte views.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -81,22 +81,14 @@ fn (w: mut BodyWorkspace)->finish_utf8_habit(
     )
 }
 
-/// A single-expression edit, naming the module as the file does. Imports
-/// whose last use the edit could remove need the file-wide use walk.
-fn (w: mut BodyWorkspace)->data_edit(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    s: HabitShape,
-    at: u32,
-    code: String,
-    message: String,
+/// A bare or qualified call rewrite may drop the last use of its old module.
+/// That case needs a file-wide use walk.
+fn (w: mut BodyWorkspace)->check_utf8_call_imports(
+    scope: FileScope,
+    old: String,
     replacement: String,
-    bind: FixModule,
-) diag::Diagnostic!BodyError {
-    try w->habit_edit_here(arena, s.node)
-    let old: String = source_of(src, arena, s.node)
-    for name in input.scope.binds {
+) !BodyError {
+    for name in scope.binds {
         if name != null {
             let path: String = "${name}::"
             let dot: String = "${name}."
@@ -110,9 +102,22 @@ fn (w: mut BodyWorkspace)->data_edit(
             }
         }
     }
-    var fix: HabitFix = HabitFix.whole(src, arena, s.node, replacement)
-    fix->add_import(src, input.scope, bind)
-    var error: diag::Diagnostic = habit_error(src, at, code, message, fix.words)
+}
+
+/// A single-expression edit, naming the module as the file does.
+fn utf8_edit(
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: FileScope,
+    node: ast::ExprRef,
+    at: u32,
+    message: String,
+    replacement: String,
+    bind: FixModule,
+) diag::Diagnostic {
+    var fix: HabitFix = HabitFix.whole(src, arena, node, replacement)
+    fix->add_import(src, scope, bind)
+    var error: diag::Diagnostic = habit_error(src, at, "utf8-habit", message, fix.words)
     error.edit = own fix.edit
     return error
 }
@@ -212,7 +217,86 @@ fn (w: mut BodyWorkspace)->utf8_report(
             "write `${text}`${bind.hint()}",
         )
     }
-    // UTF-8's import-exchange edit writes the replacement span as is. A
-    // plain unary module call needs no surrounding operator repair.
-    return try w->data_edit(src, arena, input, s, s.missing_at(), "utf8-habit", message, text, bind)
+    try w->habit_edit_here(arena, s.node)
+    try w->check_utf8_call_imports(input.scope, source_of(src, arena, s.node), text)
+    return utf8_edit(src, arena, input.scope, s.node, s.missing_at(), message, text, bind)
+}
+
+/// Absent methods whose advice needs only the checked receiver and the written
+/// arguments. The exact forms take no arguments or match decoded literals.
+fn (w: mut BodyWorkspace)->utf8_receiver_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+) ?diag::Diagnostic!BodyError {
+    let k: ast::ExprKind = arena.expr(node).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            if src.in_std || k.arrow {
+                return null
+            }
+            let name: String = k.name.text(src)
+            let args: []ast::ExprRef = arena.operands.get(k.args)
+            if (
+                t == checked::STRING
+                && (
+                    (name == "as_bytes" && args.len() == 0)
+                    || (
+                        name == "encode"
+                        && args.len() == 1
+                        && literal_text(src, arena, args[0]) == "utf-8"
+                    )
+                )
+            ) {
+                let x: String = source_of(src, arena, k.object)
+                let message: String = "`${x}` has no function `${name}()`"
+                return habit_error(
+                    src,
+                    k.name.start,
+                    "utf8-habit",
+                    message,
+                    "a `String` already holds UTF-8 bytes: write `${x}` where a read-only `[]u8` is taken, or `${expr_text(src, arena, k.object)}.bytes()` where a slice must be named",
+                )
+            }
+            let op: String
+            if args.len() == 0 && name == "is_utf8" {
+                op = "is_valid"
+            } else if args.len() == 0 && name == "char_count" {
+                op = "count"
+            } else if (
+                name == "decode"
+                && args.len() == 2
+                && literal_text(src, arena, args[0]) == "utf-8"
+                && literal_text(src, arena, args[1]) == "replace"
+            ) {
+                op = "replace_invalid"
+            } else {
+                return null
+            }
+            // Fixed arrays use separate method lookup before value habits.
+            if input.types.array_item(t) != null || !input.types.text_or_byte_run(t) {
+                return null
+            }
+            let x: String = source_of(src, arena, k.object)
+            let message: String = "`${x}` has no function `${name}()`"
+            let bind: FixModule = input.scope.fix_module(input.modules, "std::utf8")
+            let replacement: String = "${bind.name}::${op}(${x})"
+            // The receiver is kept verbatim; only the method spelling and
+            // literal arguments go away, so no import use is removed.
+            try w->habit_edit_here(arena, node)
+            return utf8_edit(
+                src,
+                arena,
+                input.scope,
+                node,
+                k.name.start,
+                message,
+                replacement,
+                bind,
+            )
+        }
+        _ => panic("a UTF-8 receiver habit on something not a method call")
+    }
 }
