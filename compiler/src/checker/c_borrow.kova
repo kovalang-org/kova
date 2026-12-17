@@ -8,14 +8,15 @@
 //! variadic call also accept `null` and string literals. A bare raw
 //! pointer goes as it is, including one held in a local or returned from C.
 //!
-//! What this port doesn't check yet leaves the body outside the slice: a
-//! writable place or whole-array borrow in a call with multiple operands,
-//! a pointer held in a handle, and nonliteral strings and lists.
+//! Direct writable places and whole arrays are borrowed after the operands
+//! have been checked. Handle-held pointers, lists and nonliteral strings
+//! are outside this slice.
 
 import kova_selfhost::ast
 import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
+import std::math
 
 /// What a parameter of a C function takes here.
 enum ForeignParam {
@@ -312,8 +313,14 @@ fn (w: mut BodyWorkspace)->pointer_argument(
     }
     if item != null {
         let p: ForeignPath = c_path(src, arena, call.node)
-        if p.args(arena).len() != 1 || reference_place(out, v) == null || !scalar(item) {
-            w.refused = "a C array borrow not of one named scalar array"
+        let place: ?ReferencePlace = reference_place(out, v)
+        if place == null || !scalar(item) {
+            w.refused = "a C array borrow not of a named scalar array"
+            return BodyError.OutsideSlice
+        }
+        let local: LocalDecl = w.decls[usize(place.local)]
+        if local.item != null || local.lies.count != 0 || local.writable_in != null {
+            w.refused = "a C array read through a view or loop binding"
             return BodyError.OutsideSlice
         }
         let a: ast::ExprRef = p.args(arena)[usize(call.next)]
@@ -421,6 +428,316 @@ fn (w: mut BodyWorkspace)->c_extra_argument(
     return BodyError.OutsideSlice
 }
 
+/// Check overlapping written places before checking any operand. Wrong
+/// mode arguments don't hold a place; their turn reports the mode error.
+fn (w: mut BodyWorkspace)->c_duplicate_args(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    f: u32,
+    h: ForeignHeader,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let p: ForeignPath = c_path(src, arena, node)
+    var paths = List<?WrittenCallPlace>.new()
+    var fields = List<WrittenField>.new()
+    for k, a in p.args(arena) {
+        let marked: ?ast::ExprRef = borrowed_mut(arena, a)
+        let param: ForeignParam = h.param_of(f, u32(k))
+        let held: CallHold
+        match param {
+            ForeignParam.Pointer => {
+                if param.pointer.read_only != (marked == null) {
+                    paths->push(null)
+                    continue
+                }
+            }
+            _ => {
+                if marked != null {
+                    paths->push(null)
+                    continue
+                }
+            }
+        }
+        if marked == null {
+            held = CallHold.Read
+        } else {
+            held = CallHold.Write
+        }
+        let path: ?WrittenCallPlace = w.written_call_place(src, arena, input, a, held, mut fields)
+        if path == null && marked != null {
+            // A slice or other computed writable place could supply the first
+            // overlap. A later direct overlap does not make it safe to skip.
+            match arena.expr(field_root(arena, marked)).kind {
+                ast::ExprKind.Name => {}
+                _ => {
+                    w.refused = "a computed writable C borrow at call preflight"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+        if path != null {
+            let local: LocalDecl = w.decls[path.local]
+            if (
+                local.named
+                || local.item != null
+                || local.lies.count != 0
+                || local.writable_in != null
+            ) {
+                w.refused = "a C call overlap through a view or loop binding"
+                return BodyError.OutsideSlice
+            }
+        }
+        paths->push(path)
+    }
+    let conflict: ?CallOverlap = call_overlap(
+        src,
+        input.types,
+        paths[0..],
+        fields[0..],
+        CallHold.Write,
+    )
+    if conflict == null {
+        return false
+    }
+    let a: ?WrittenCallPlace = paths[conflict.first]
+    let b: ?WrittenCallPlace = paths[conflict.second]
+    if a == null || b == null {
+        panic("a C call conflict without two places")
+    }
+    let pa: String = "for its ${nth_word(conflict.first)} value"
+    let pb: String = "for its ${nth_word(conflict.second)} value"
+    let name: String = "c::${p.name}"
+    if b.held != CallHold.Write {
+        w.refused = "an overlapping C call read of nonprimitive storage before operand checks"
+        return BodyError.OutsideSlice
+    }
+    let x: String = source_of(src, arena, a.operand)
+    same_call_place(
+        src,
+        arena,
+        a,
+        b,
+        conflict.meeting,
+        name,
+        call_write_text(x, pa, false),
+        pb,
+        mut diags,
+    )
+    return true
+}
+
+/// The reference for an array carrier is still the local or field it covers.
+fn c_items_place(out: checked::Bodies, items: checked::ExprId) ReferencePlace {
+    let k: checked::ExprKind = out.expr(items).kind
+    match k {
+        checked::ExprKind.ArraySlice => {
+            let place: ?ReferencePlace = reference_place(out, k.operand)
+            if place != null {
+                return place
+            }
+        }
+        _ => {}
+    }
+    panic("a C array carrier without its checked place")
+}
+
+/// Start the call's borrows after all operand turns, including those of
+/// an erred call. Only nested borrows can invalidate an earlier read.
+fn (w: mut BodyWorkspace)->finish_c_borrows(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: mut PendingForeign,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let nested: usize = w.call_borrows.len()
+    let p: ForeignPath = c_path(src, arena, call.node)
+    for k, a in p.args(arena) {
+        let written: ?ast::ExprRef = borrowed_mut(arena, a)
+        if written == null {
+            continue
+        }
+        let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + k)
+        let local: u32
+        let path: checked::Run<checked::PathStep>
+        match arg {
+            checked::ForeignArg.Borrowed => {
+                let ref: checked::ExprKind = out.expr(arg.value).kind
+                match ref {
+                    checked::ExprKind.Ref => {
+                        local = ref.local
+                        path = ref.path
+                    }
+                    _ => panic("a C writable address without a reference")
+                }
+            }
+            checked::ForeignArg.Items => {
+                let place: ReferencePlace = c_items_place(out, arg.value)
+                local = place.local
+                path = out->add_steps(place.path)
+            }
+            _ => continue
+        }
+        w.decls[usize(local)].writes += 1
+        let at: u32 = arena.expr(written.strip_parens(arena)).start
+        w->start_call_borrow(local, path, at, How.BorrowedMut, call.node)
+    }
+    if !call.ok {
+        return
+    }
+    if nested != w.call_borrows.len() && call.diag_mark == diags.items.len() {
+        if w.c_same_array(src, arena, out, input, call, nested, mut diags) {
+            call.ok = false
+            return
+        }
+    }
+    if nested == call.borrow_mark || w.moves.dead {
+        return
+    }
+    for k, a in p.args(arena) {
+        if borrowed_mut(arena, a) != null {
+            continue
+        }
+        let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + k)
+        match arg {
+            checked::ForeignArg.Items => {
+                let read: ReferencePlace = c_items_place(out, arg.value)
+                let change: ?CallBorrow = w.overlapping_call_borrow(
+                    out,
+                    input.types,
+                    read,
+                    call.borrow_mark,
+                    nested,
+                    arena.expr(a).end,
+                )
+                if change != null {
+                    try w->c_array_changed(src, arena, input, call.node, a, change, mut diags)
+                    call.ok = false
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A primitive array isn't held at preflight. The checked item carrier,
+/// unlike a primitive copy, keeps it borrowed through this C call.
+fn (w: BodyWorkspace).c_same_array(
+    src: diag::Source,
+    arena: ast::Arena,
+    out: checked::Bodies,
+    input: BodyInput,
+    call: PendingForeign,
+    nested: usize,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let args: []ast::ExprRef = p.args(arena)
+    var first: ?CallBorrow = null
+    var second: usize = 0
+    for k, a in args {
+        if borrowed_mut(arena, a) != null {
+            continue
+        }
+        let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + k)
+        match arg {
+            checked::ForeignArg.Items => {
+                let read: ReferencePlace = c_items_place(out, arg.value)
+                let write: ?CallBorrow = w.overlapping_call_borrow(
+                    out,
+                    input.types,
+                    read,
+                    nested,
+                    w.call_borrows.len(),
+                    0,
+                )
+                if write != null && (first == null || write.at < first.at) {
+                    first = write
+                    second = k
+                }
+            }
+            _ => {}
+        }
+    }
+    if first == null {
+        return false
+    }
+    let k: usize = c_borrow_slot(arena, args, first.at)
+    let read: ast::ExprRef = args[second]
+    let x: String = c_borrow_text(src, arena, args[k])
+    let y: String = source_of(src, arena, read.strip_parens(arena))
+    let at: u32 = math::max(arena.expr(args[k]).start, arena.expr(read).start)
+    diags->add(
+        src,
+        at,
+        "same-value",
+        "`c::${p.name}` borrows `${x}` with `mut` for its ${nth_word(k)} value, and borrows `${y}`, a view of `${y}`, read-only for its ${nth_word(second)} value, in the same call: the call would read a value while it changes it",
+        w.c_array_copy(src, arena, input, call.node, read),
+    )
+    return true
+}
+
+fn (w: BodyWorkspace).c_array_copy(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    arg: ast::ExprRef,
+) String {
+    let copy: String = w.fresh_name(src, input, "y")
+    let fixed: String = in_call(src, arena.expr(node), arena.expr(arg), copy)
+    return "bind a copy on a line before the call, `let ${copy} = ${source_of(src, arena, arg)}.clone()`, and pass that: `${fixed}`"
+}
+
+fn (w: mut BodyWorkspace)->c_array_changed(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    arg: ast::ExprRef,
+    change: CallBorrow,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let foreign: ?ast::ExprRef = change.foreign
+    if foreign == null {
+        w.refused = "a C array read across a nested Kova borrow"
+        return BodyError.OutsideSlice
+    }
+    let p: ForeignPath = c_path(src, arena, foreign)
+    let args: []ast::ExprRef = p.args(arena)
+    let changed: String = c_borrow_text(src, arena, args[c_borrow_slot(arena, args, change.at)])
+    let read: String = source_of(src, arena, arg.strip_parens(arena))
+    diags->add(
+        src,
+        arena.expr(arg).start,
+        "same-value",
+        "`${changed}` is borrowed with `mut` by `c::${p.name}` in a later argument, so the call can't borrow `${read}`, a view of `${read}`: a call borrows its arguments only once all of them have been evaluated",
+        "to read it as it was, ${w.c_array_copy(src, arena, input, node, arg)}; to read it changed, make the change on a line before the call",
+    )
+}
+
+fn c_borrow_text(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) String {
+    let marked: ?ast::ExprRef = borrowed_mut(arena, arg)
+    if marked == null {
+        panic("a C borrow without `mut`")
+    }
+    return source_of(src, arena, marked.strip_parens(arena))
+}
+
+fn c_borrow_slot(arena: ast::Arena, args: []ast::ExprRef, at: u32) usize {
+    for k, a in args {
+        let marked: ?ast::ExprRef = borrowed_mut(arena, a)
+        if marked != null && arena.expr(marked.strip_parens(arena)).start == at {
+            return k
+        }
+    }
+    panic("a logged C borrow without its written argument")
+}
+
 /// A direct borrow checks the root's permission before looking at its value.
 /// A successful preflight leaves evaluation and field checks to their frame.
 fn (w: mut BodyWorkspace)->c_writable_before_value(
@@ -469,8 +786,8 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
     return false
 }
 
-/// Finish the one marked argument. There is no other operand of this call
-/// still to evaluate; the borrow is visible to any enclosing call.
+/// Form a marked argument's carrier. Checking the place does not yet
+/// start a borrow; the other arguments still have to run.
 fn (w: mut BodyWorkspace)->c_writable(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -531,13 +848,10 @@ fn (w: mut BodyWorkspace)->c_writable(
             }
         }
     }
-    let path: checked::Run<checked::PathStep> = out->add_steps(ref.path)
-    w->start_call_borrow(ref.local, path, arena.expr(inner).start, How.BorrowedMut)
-    w.decls[usize(ref.local)].writes += 1
     if item == null {
-        w.c_args->push(
-            checked::ForeignArg.Borrowed{ value: place_address(mut out, ref.local, path, t) },
-        )
+        let path: checked::Run<checked::PathStep> = out->add_steps(ref.path)
+        let address: checked::ExprId = place_address(mut out, ref.local, path, t)
+        w.c_args->push(checked::ForeignArg.Borrowed{ value: address })
     } else {
         let items: checked::ExprId = try c_array_items(mut out, mut input.types, v, item)
         w.seal.writable_items->add(items.index)

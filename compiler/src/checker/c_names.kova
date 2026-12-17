@@ -421,6 +421,8 @@ struct PendingForeign {
     function: u32,
     next: u32,
     base: u32,
+    borrow_mark: usize,
+    diag_mark: usize,
     /// The type of the call's value.
     ret: checked::Type,
     /// No argument has failed or mismatched so far.
@@ -830,12 +832,19 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         )
         return w->alone(mut out, src, arena, node, own error, !line, mut diags)
     }
-    if p.args(arena).len() != 1 || fun.variadic {
-        for a in p.args(arena) {
-            if borrowed_mut(arena, a) != null {
-                w.refused = "a writable C argument alongside other arguments or in a variadic call"
+    var writable = false
+    for a in p.args(arena) {
+        if borrowed_mut(arena, a) != null {
+            if fun.variadic {
+                w.refused = "a writable C argument in a variadic call"
                 return BodyError.OutsideSlice
             }
+            writable = true
+        }
+    }
+    if writable && p.args(arena).len() > 1 {
+        if try w->c_duplicate_args(src, arena, input, node, f, h, mut diags) {
+            return w->alone(mut out, src, arena, node, null, !line, mut diags)
         }
     }
     let call = PendingForeign{
@@ -843,10 +852,13 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         function: f,
         next: 0,
         base: u32(w.c_args.len()),
+        borrow_mark: w.call_borrows.len(),
+        diag_mark: diags.items.len(),
         ret: ret,
         ok: true,
         line: line,
     }
+    w.open_arg_calls += 1
     var value: ?checked::ExprId = null
     try w->c_arguments(mut out, src, arena, mut input, call, mut value, mut diags)
     return value
@@ -873,8 +885,11 @@ fn (w: mut BodyWorkspace)->c_arguments(
             try w->c_argument_turn(src, arena, mut input, rest)
             return
         }
+        w->c_align_arg(rest)
         rest.next += 1
     }
+    try w->finish_c_borrows(mut out, src, arena, input, mut rest, mut diags)
+    w->close_arg_call()
     if !rest.ok {
         w.c_args->cut(usize(rest.base))
         if !rest.line {
@@ -1016,8 +1031,17 @@ fn (w: mut BodyWorkspace)->c_argument(
             ForeignParam.Extra => try w->c_extra_argument(input.types, v, row)
         }
     }
+    w->c_align_arg(rest)
     rest.next += 1
     try w->c_arguments(mut out, src, arena, mut input, rest, mut value, mut diags)
+}
+
+/// A failed operand still occupies its argument position for the deferred
+/// borrow pass. A call containing such a slot is never emitted.
+fn (w: mut BodyWorkspace)->c_align_arg(call: PendingForeign) {
+    if w.c_args.len() == usize(call.base) + usize(call.next) {
+        w.c_args->push(checked::ForeignArg.Null)
+    }
 }
 
 /// A number C takes by value must be of the parameter's type.
