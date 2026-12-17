@@ -196,6 +196,21 @@ def receipt_selection(root, paths):
         return None
 
 
+def command_ratchet(root):
+    """Read the case/command/fixture/occurrence keys that must stay equal in fast."""
+    path = root / 'tools/selfhost/cases-ratchet.tsv'
+    entries = set()
+    for line in path.read_text(encoding='utf-8').splitlines():
+        if not line or line.startswith('#'):
+            continue
+        case, command, label, occurrence = line.split('\t')
+        key = (case, command, label, int(occurrence))
+        if key in entries or not case or command not in ('check', 'build', 'run', 'test') or not label or key[-1] < 1:
+            raise ValueError(f'invalid or duplicate command ratchet row: {line!r}')
+        entries.add(key)
+    return entries
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description='Run compiler tests in the selected modules')
     parser.add_argument('kova')

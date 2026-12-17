@@ -43,6 +43,28 @@ Each side starts with fresh files and isolated temporary, home, XDG and case cac
 
 For independent native stage inputs, see [Compiler seam fixtures](fixtures.md).
 
+## Score partial compiler installs
+
+`cases_runner.py` counts `check`, `build`, `run` and `test` actions from `tests/cases`. A case is fully equal only when all its actions are equal. The scoreboard groups action verdicts by command and subject and ranks named refusals. Its TSV gives each action's verdict, fixture label and occurrence, and, for a difference, the first different stream or file with a short diff.
+
+```sh
+zig build cases-runner
+python3 -B tools/selfhost/cases_runner.py zig-out/bin/kova path/to/candidate/kova \
+    --candidate-commands=check --output cases-scoreboard.md
+python3 -B tools/selfhost/cases_runner.py zig-out/bin/kova zig-out/bin/kova \
+    --sidecars=both --output cases-self-control.md
+```
+
+Give both executables as installed, with `kova-runtime/` beside them where needed. Use `--runner` for a separately built fixture runner. The default is the native ordinary lane, without installed std sidecars. `--sidecars=installed` or `both` requires the sidecars and verifies the reference uses them. `--filter TEXT` narrows the cases by path. `--scratch DIR` places temporary copies and traces under `DIR`. The runner queues itself on a shared host and runs up to three workers; use `--jobs` to reduce that width.
+
+The scoreboard observes the ordinary fixture actions and a real release check where the ordinary pass only probes the formatter. Both sides run from the same absolute paths with fresh files and the oracle's pinned environment. They compare exit, stdout and stderr without rewriting test replay lines. PTY fixtures compare the combined terminal stream, number of steps typed and whether the mode was restored. The inventories cover each action's workspace, explicit build directory and private `$TMPDIR`, separate from runner files and compiler caches. Regular redirected output also compares byte for byte. The reference's default test decides whether the fixture proceeds to runs and C library builds. A candidate refusal cannot prevent a later independent action. A missing input from a previous candidate action is a difference, not a reference skip. Missing host prerequisites get a case-level skip with the runner's reason. The scoreboard does not judge `expected.txt` snapshots or run `doc` and external C host actions; the ordinary case suite still runs those checks independently.
+
+An unimplemented command must be left out of `--candidate-commands` (default: all four). An implemented command can refuse with exit 1 or 125 and `error[unported]: REASON`, or with the thin check command's exit 3 and `unported: REASON at SITE` on stderr. Grouping keeps the reason, not the site. None of these refusals passes a ratchet row. A sweep returns nonzero for differences or an empty observation, not for named refusals.
+
+For a thin checker that takes its bootstrap std as external inputs, set `KOVA_SELFHOST_STD_SOURCE` to the matching std source directory and `KOVA_SELFHOST_STD_PREFIX` to the reference install's std prefix image. The runner resolves both paths before staging and passes them only to the candidate. Use `--candidate-commands=check` and leave the installed sidecars lane off for an executable that does not yet ship std sidecars.
+
+`fast` checks `cases-ratchet.tsv` when it is nonempty (`--only command-ratchet` runs it alone). Add a row by copying the case, command, fixture and occurrence columns of an equal no-sidecar action. The runner selects just those cases but preserves their preceding actions and edits. Set `KOVA_COMMAND_CANDIDATE` to the candidate executable; set `KOVA_COMMAND_CANDIDATE_COMMANDS` if it implements fewer than four commands. With an empty ratchet no executable or sweep is needed.
+
 ## Compare program launches
 
 `launch_receipt.py` compares how the Kova port and a Zig-built install start programs: the launch state a `run` takes before its runtime starts, the relay that restores it and executes a written program, the signal scope, qemu-user's relay, the macOS parent guard and the hosted helper's checks. Its probe (`launch_probe/`) writes what it found as it started: arguments, open descriptors with their kinds and close-on-exec flags, ignored, handled and blocked signals, core and open-file limits, the parent-death signal and its process group. Each row compares status, output, error output and the temporary directory or the helper's report byte for byte, and the last line counts expected, matched, unmatched and skipped rows.

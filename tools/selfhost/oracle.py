@@ -226,13 +226,23 @@ def placement_probes(report, artifacts):
         report.compare(route, *(placement_rows(p / route, route) for p in artifacts))
 
 
-def read_trace(path, status, boundary):
+def trace_actions(path):
     if not (path / 'complete').is_file():
         return None
-    rows = {'snapshot verdict': status}
     actions = sorted((p for p in path.iterdir() if p.is_dir()), key=lambda p: int(p.name))
-    if not actions or [a.name for a in actions] != [str(i) for i in range(len(actions))]:
+    return actions if actions and [a.name for a in actions] == [str(i) for i in range(len(actions))] else None
+
+
+def action_stderr(case, command, stderr):
+    if sys.platform == 'linux' and (faults := ASAN_CASES.get((case, command))):
+        return asan_report(stderr, faults)
+    return stderr
+
+
+def read_trace(path, status, boundary):
+    if (actions := trace_actions(path)) is None:
         return None
+    rows = {'snapshot verdict': status}
     for action in actions:
         if not all((action / f).is_file() for f in ('argv', 'exit', 'stdout', 'stderr')):
             return None
@@ -256,10 +266,7 @@ def read_trace(path, status, boundary):
                 rows[name + ' stderr'] = (action / 'stderr').read_bytes()
             continue
         rows[name + ' stdout'] = (action / 'stdout').read_bytes()
-        stderr = (action / 'stderr').read_bytes()
-        if sys.platform == 'linux' and (faults := ASAN_CASES.get((path.name, command))):
-            stderr = asan_report(stderr, faults)
-        rows[name + ' stderr'] = stderr
+        rows[name + ' stderr'] = action_stderr(path.name, command, (action / 'stderr').read_bytes())
         if boundary == 'placement':
             if compiler and command in ('run', 'test'):
                 if not (action / 'placement').is_dir():
@@ -271,7 +278,7 @@ def read_trace(path, status, boundary):
     return rows
 
 
-def case_observer(runner, case_paths, jobs, boundary):
+def case_observer(runner, case_paths, jobs, boundary, extra=None):
     def observe(side, _):
         for path in case_paths:
             shutil.copytree(path, side.cwd / path.parent.name / path.name, symlinks=True)
@@ -279,15 +286,15 @@ def case_observer(runner, case_paths, jobs, boundary):
         receipts = side.runtime / 'receipts'
         receipts.mkdir()
         report = receipts / 'cases.jsonl'
-        extra = {'KOVA_CASE_TRACE': str(receipts)}
+        flags = {'KOVA_CASE_TRACE': str(receipts), **(extra or {})}
         if boundary == 'emission':
-            extra['KOVA_CASE_TRACE_EMISSION'] = '1'
+            flags['KOVA_CASE_TRACE_EMISSION'] = '1'
         if boundary == 'placement':
             placement_probe(side, receipts)
-            extra['KOVA_CASE_TRACE_PLACEMENT'] = '1'
+            flags['KOVA_CASE_TRACE_PLACEMENT'] = '1'
         start = int(time.time())
         result = side(side.exe, side.cwd, f'--jobs={jobs}', f'--report={report}', program=runner,
-                      extra=extra, timeout=3600)
+                      extra=flags, timeout=3600)
         end = int(time.time())
         if result.returncode not in (0, 1, 125) or not report.is_file():
             raise ValueError(f'case runner exit {result.returncode}: {result.stdout[-2000:]!r} {result.stderr[-2000:]!r}')
@@ -304,7 +311,7 @@ def case_observer(runner, case_paths, jobs, boundary):
                     skips[name] = why
         failures = sorted(name for name, status in statuses.items() if status not in ('pass', 'not-run'))
         if failures:
-            print(f'{side.exe}: {len(failures)} case snapshot failures: {", ".join(failures)}', flush=True)
+            print(f'{side.exe}: {len(failures)} case runner failures: {", ".join(failures)}', flush=True)
             print(output)
         (receipts / 'summary.json').write_text(json.dumps([statuses, skips, [start, end]]))
     return observe

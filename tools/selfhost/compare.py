@@ -76,6 +76,18 @@ def archive_bytes(data, window):
 MISSING = object()
 
 
+def first_difference(left, right, archive_windows=None):
+    for key in dict.fromkeys((*left, *right)):
+        a, b = left.get(key, MISSING), right.get(key, MISSING)
+        if a is MISSING or b is MISSING:
+            delta = 'row missing on left' if a is MISSING else 'row missing on right'
+        else:
+            delta = difference(a, b, archive_windows)
+        if delta:
+            return key, delta
+    return '', ''
+
+
 def has_fragments(rows):
     return any(value for key, value in rows.items() if key.rsplit(' ', 1)[-1] in ('frag', 'frag-order'))
 
@@ -98,19 +110,11 @@ class Report:
         else:
             self.compared += 1
             if isinstance(left, Skip):
-                rows = [('skip reason', left.reason, right.reason)]
-            else:
-                rows = [(key, left.get(key, MISSING), right.get(key, MISSING))
-                        for key in dict.fromkeys((*left, *right))]
-            for key, a, b in rows:
-                if a is MISSING or b is MISSING:
-                    delta = 'row missing on left' if a is MISSING else 'row missing on right'
-                else:
-                    delta = difference(a, b, self.archive_windows)
-                if delta:
-                    print(f'DIFF {self.boundary}: {name}: {key}: {delta}')
-                    self.changed += 1
-                    break
+                left, right = {'skip reason': left.reason}, {'skip reason': right.reason}
+            key, delta = first_difference(left, right, self.archive_windows)
+            if delta:
+                print(f'DIFF {self.boundary}: {name}: {key}: {delta}')
+                self.changed += 1
 
     def emission(self, name, left, right):
         # An empty payload is a skip only if the observed action receipts agree.

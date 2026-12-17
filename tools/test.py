@@ -308,7 +308,7 @@ SUPPLEMENTAL = ('checked-heap', 'sanitized-runtime', 'written-static')
 ROUTED_MODES = frozenset({'checked-heap', 'sanitized-runtime'})
 FAST_ONLY = ('units', 'cases', 'difftest', 'value-fuzz', 'probes', 'check', 'docs', 'private-refs', *LINTS,
              'probe-c', 'cread-archive', 'c-table-parity', 'runtime-conformance', 'heavy-queue', 'zig-fmt', 'std-check', 'core', 'cli-smoke', 'selfhost',
-             'compiler-receipts', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
+             'compiler-receipts', 'command-ratchet', 'seam-fixtures', 'fixture-schema', *SUPPLEMENTAL, 'linux-arm64')  # the last, each target lane (target_cases.TARGETS)
 # The native probes of the runtime lanes: the runtime, its I/O, heap and task support, launch.
 RUNTIME_PROBES = ('static-', 'epoll-', 'hosted-', 'checked-heap', 'task-', 'child-pid-detach', 'launch-state',
                   'allocator-family', 'nonblocking-panic', 'tty-fatal', 'system-cc', 'c-ring-host',
@@ -379,7 +379,7 @@ from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGET
                           TARGET_SAMPLE_PER_SUBJECT)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
-from selfhost.routing import receipt_selection, test_modules  # noqa: E402
+from selfhost.routing import command_ratchet, receipt_selection, test_modules  # noqa: E402
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
 # shared development host, which opts in (tools/shared_host.py), they queue in heavy.sh, which shares the host and
@@ -630,7 +630,7 @@ def routable_probe(name):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False, receipt_drivers=()):
+              cold=False, receipt_drivers=(), command_count=0):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -670,6 +670,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'release-build', 'compiler-build',
                                                                        'compiler-tests'))
                 or (only == 'compiler-receipts' and name in ('release-build', 'compiler-build'))
+                or (name == 'build' and command_count and only == 'command-ratchet')
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
                                                   'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
                                                   *SUPPLEMENTAL,
@@ -780,7 +781,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         elif f'{target} cases' in extra:
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
-    needs_build = scoped_paths if only in SUPPLEMENTAL else (cases or targets or 'api' in extra or wants_check or wants_fuzz)
+    needs_build = scoped_paths if only in SUPPLEMENTAL else (
+        cases or targets or 'api' in extra or wants_check or wants_fuzz or command_count)
     if only == 'std-check':
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
@@ -805,6 +807,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
         add('build', extra['build'], install('cases-runner', *fixture))
+    if command_count or only == 'command-ratchet':
+        add('command-ratchet', f'{command_count} ratcheted compiler actions',
+            [sys.executable, '-B', 'tools/selfhost/cases_runner.py', 'zig-out/bin/kova',
+             '--ratchet', '--scratch', str(scratch)], after=('build',) if command_count else ())
     if c_table:
         add('c-table-parity', 'Zig and Kova C table readers on the native archive',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
@@ -1363,12 +1369,16 @@ def fast(args):
     drivers = args.receipts or ()
     plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only, snapshot_checks=True,
                 update=args.update, cold=args.no_cache, receipt_drivers=drivers)
+    if plan['only'] in (None, 'command-ratchet'):
+        plan['command_count'] = len(command_ratchet(ROOT))
+    # The candidate is outside the tree: a saved pass cannot attest to it.
+    cacheable = not (args.update or plan.get('command_count'))
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)
         base = fast_base(args.base, tree)
-        if not args.dry_run and not args.update:
+        if not args.dry_run and cacheable:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
             if receipt.is_file() and not args.no_cache:
@@ -1385,7 +1395,7 @@ def fast(args):
             keep_logs = True
             return 1
         # A check that rewrites an input did not check a single working-tree snapshot.
-        if not args.update and worktree_tree(scratch)[0] == tree:
+        if cacheable and worktree_tree(scratch)[0] == tree:
             receipt.parent.mkdir(parents=True, exist_ok=True)
             with tempfile.NamedTemporaryFile(mode='w', dir=receipt.parent, delete=False) as out:
                 out.write(result + '\n')

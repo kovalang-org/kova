@@ -69,6 +69,7 @@ const case_work_flag = @import("cases/pool.zig").case_work_flag;
 const c_cache_base = @import("cases/pool.zig").c_cache_base;
 const c_cache_flag = @import("cases/pool.zig").c_cache_flag;
 const sharedCCache = @import("cases/pool.zig").sharedCCache;
+const trace = @import("cases/trace.zig");
 const warmSharedC = @import("cases/pool.zig").warmSharedC;
 const checkCgroupsOrReport = @import("cases/pool.zig").checkCgroupsOrReport;
 const runOne = @import("cases/pool.zig").runOne;
@@ -268,7 +269,7 @@ pub fn main(init: std.process.Init) !u8 {
         }
     }.lessThan);
 
-    const tracing = init.environ_map.contains(@import("cases/trace.zig").env_name);
+    const tracing = init.environ_map.contains(trace.env_name);
     const scratch = if (list) null else if (tracing) traced: {
         // The comparison recreates its private TMPDIR at the same path for each install.
         const path = try std.fs.path.join(arena, &.{ temp.root(init.environ_map), "cases" });
@@ -315,7 +316,8 @@ pub fn main(init: std.process.Init) !u8 {
     const private_cache = try std.fs.path.join(arena, &.{ scratch_root, "c-cache" });
     const shared = try sharedCCache(arena, io, if (tracing) private_cache else c_cache_base, private_cache, if (tracing) 0 else @intCast(now_s));
     try flags.append(arena, try std.mem.concat(arena, u8, &.{ c_cache_flag, shared }));
-    try warmSharedC(arena, io, init.environ_map, &stderr_writer.interface, kova, dir, cases.items, mode.lane, scratch_root, shared);
+    if (init.environ_map.get(trace.commands_env) == null or trace.supports(init.environ_map.get(trace.commands_env).?, "build"))
+        try warmSharedC(arena, io, init.environ_map, &stderr_writer.interface, kova, dir, cases.items, mode.lane, scratch_root, shared);
     var written: WrittenTotal = .{};
     const total = pool.run(arena, flags.items, cases.items, try buildCounts(arena, io, dir, cases.items), if (report_path != null) .{
         .writer = receipt.?,

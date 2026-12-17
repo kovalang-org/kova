@@ -196,13 +196,47 @@ pub const Runner = struct {
         return std.mem.endsWith(u8, rest, ")") or std.mem.endsWith(u8, rest, ") - core dumped");
     }
 
+    fn scoring(r: Runner) bool {
+        return if (r.trace) |t| t.mode == .scoreboard else false;
+    }
+
+    fn traceBegin(r: *Runner, args: []const []const u8) ![]const u8 {
+        const path = try r.trace.?.begin(r.arena, r.io, args, r.kova);
+        if (r.scoring()) {
+            var dir = try Io.Dir.cwd().openDir(r.io, path, .{});
+            defer dir.close(r.io);
+            // Use the fixture line, not the expanded argv (which can contain scratch paths).
+            const action = r.actions.?.getLast();
+            const label = action.variant orelse if (action.kind != .format) @tagName(action.kind) else if (hasFlag(args[2..], "--release")) "default check" else if (hasFlag(args[2..], "--internal-format-probe")) "format probe" else "format check";
+            try dir.writeFile(r.io, .{ .sub_path = "label", .data = label });
+        }
+        return path;
+    }
+
+    fn traceSkip(r: Runner, path: []const u8, reason: []const u8) !void {
+        var dir = try Io.Dir.cwd().openDir(r.io, path, .{});
+        defer dir.close(r.io);
+        try dir.writeFile(r.io, .{ .sub_path = "skip", .data = reason });
+    }
+
+    fn lacksCommand(r: Runner, args: []const []const u8) bool {
+        return r.scoring() and !trace.supports(r.trace.?.commands, args[1]);
+    }
+
+    // A trace skip is not a process result. The observation path does not judge it by this placeholder.
+    const omitted: std.process.RunResult = .{ .term = .{ .exited = 125 }, .stdout = &.{}, .stderr = &.{} };
+
     /// Each run in the environment the runner gives it, locale included: `LC_ALL=C` (`pool.zig`)
     /// unless a line of `tests.txt` or `runs.txt` sets another, which reaches `kova` as a user's.
     pub fn run(r: *Runner, options: temp.RunOptions) !std.process.RunResult {
         var given = options;
         given.program = true;
         if (r.trace == null) return temp.run(r.arena, r.io, given);
-        const path = try r.trace.?.begin(r.arena, r.io, given.argv, r.kova);
+        const path = try r.traceBegin(given.argv);
+        if (r.lacksCommand(given.argv)) {
+            try r.traceSkip(path, "candidate lacks command");
+            return omitted;
+        }
         var env: std.process.Environ.Map = undefined;
         given.environ_map = try r.traceEnv(path, given.argv, given.environ_map, &env);
         if (r.trace.?.mode == .emission and given.signals.len != 0 and given.environ_map != options.environ_map) {
@@ -227,14 +261,17 @@ pub const Runner = struct {
         // the command unchanged, including release, target and runtime flags.
         const command = if (given.argv.len >= 2 and std.mem.eql(u8, given.argv[0], r.kova)) given.argv[1] else "";
         const testing = std.mem.eql(u8, command, "test");
-        const stdout = if (testing) try portableTestReplay(r.arena, result.stdout, r.kova, false, &.{}) else result.stdout;
+        const stdout = if (testing and !r.scoring()) try portableTestReplay(r.arena, result.stdout, r.kova, false, &.{}) else result.stdout;
         try trace.result(r.arena, r.io, path, result.term, stdout, result.stderr);
-        // Save the actual bytes of on-disk rewrites, not just the paths a command reports.
-        if (r.trace.?.mode == .command and given.cwd == .dir and
-            ((std.mem.eql(u8, command, "check") and !hasFlag(given.argv[2..], "--internal-format-probe")) or
-                (testing and !hasFlag(given.argv[2..], "--release"))))
-        {
-            try trace.artifacts(r.arena, r.io, path, given.cwd.dir, .sources);
+        if (given.cwd == .dir) {
+            if (r.scoring()) {
+                if (!std.mem.eql(u8, command, "build")) try r.traceWorkspace(path, given.cwd.dir);
+            } else if (r.trace.?.mode == .command and
+                ((std.mem.eql(u8, command, "check") and !hasFlag(given.argv[2..], "--internal-format-probe")) or
+                    (testing and !hasFlag(given.argv[2..], "--release"))))
+            {
+                try trace.artifacts(r.arena, r.io, path, given.cwd.dir, .sources);
+            }
         }
         return result;
     }
@@ -243,7 +280,7 @@ pub const Runner = struct {
         // Result dumps can change diagnostics. The ordinary command pass never
         // enables them, even though it uses the same fixture actions.
         const mode = r.trace.?.mode;
-        if (mode == .command or args.len < 2 or !std.mem.eql(u8, args[0], r.kova)) return parent;
+        if (mode == .command or mode == .scoreboard or args.len < 2 or !std.mem.eql(u8, args[0], r.kova)) return parent;
         const command = args[1];
         const executes = std.mem.eql(u8, command, "test") or std.mem.eql(u8, command, "run");
         if (!executes and !(mode == .emission and std.mem.eql(u8, command, "build"))) return parent;
@@ -261,13 +298,24 @@ pub const Runner = struct {
         return env;
     }
 
-    fn traceArtifacts(r: *Runner, src: Io.Dir) !void {
-        if (r.trace) |t| if (t.mode == .command) try trace.artifacts(r.arena, r.io, t.last.?, src, .products);
+    fn traceWorkspace(r: Runner, path: []const u8, sources: Io.Dir) !void {
+        // The worker keeps compiler caches and fixture setup outside the program's TMPDIR.
+        var scratch = try Io.Dir.cwd().openDir(r.io, r.env.get("TMPDIR").?, .{ .follow_symlinks = false });
+        defer scratch.close(r.io);
+        try trace.artifacts(r.arena, r.io, path, sources, .workspace);
+        try trace.artifacts(r.arena, r.io, path, scratch, .scratch);
+    }
+
+    fn traceArtifacts(r: Runner, products: Io.Dir, sources: Io.Dir) !void {
+        if (r.trace) |t| {
+            if (t.mode == .command or t.mode == .scoreboard) try trace.artifacts(r.arena, r.io, t.last.?, products, .products);
+            if (t.mode == .scoreboard) try r.traceWorkspace(t.last.?, sources);
+        }
     }
 
     fn runTests(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, dev: bool, flags: []const []const u8, measured: ?Action) !std.process.RunResult {
         const original = try r.argv("test", dev, flags);
-        const fix = if (measured != null and hasFlag(flags, "--fixes")) r.fixTimeArg(original, measured.?.index) catch null else null;
+        const fix = if (!r.scoring() and measured != null and hasFlag(flags, "--fixes")) r.fixTimeArg(original, measured.?.index) catch null else null;
         const result_or_error = r.run(.{
             .argv = if (fix) |f| f.argv else original,
             .cwd = .{ .dir = dir },
@@ -282,8 +330,10 @@ pub const Runner = struct {
         var injected: std.ArrayList([]const u8) = .empty;
         if (runtime) |flag| if (std.mem.startsWith(u8, flag, "--sanitize")) try injected.append(r.arena, flag);
         if (r.build_for) |t| if (!t.eql(host_target)) try injected.append(r.arena, try std.mem.concat(r.arena, u8, &.{ "--target=", t.name() }));
-        result.stdout = try portableTestReplay(r.arena, result.stdout, r.kova, release, injected.items);
-        r.blocker = native_protocol.blocker(result.term, result.stderr, native_protocol.test_blocked);
+        if (!r.scoring()) {
+            result.stdout = try portableTestReplay(r.arena, result.stdout, r.kova, release, injected.items);
+            r.blocker = native_protocol.blocker(result.term, result.stderr, native_protocol.test_blocked);
+        }
         return result;
     }
 
@@ -606,24 +656,29 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     r.internals = try internalsFlag(arena, io, case_dir);
     // `--fixes`: each fix that is an edit, applied and checked again, follows what it fixes.
     const result = try r.timedTests(run_dir, &case_env, dev, &.{"--fixes"}, null);
-    if (r.blocker != null) return .failed;
-    if (result.stderr.len > 0) {
-        try out.print("FAIL {s}: kova wrote to stderr:\n{s}\n", .{ name, result.stderr });
-        return .failed;
+    const scoring = r.scoring();
+    const ran_tests = if (scoring) try referenceTestSuccess(r, result.term.success()) else result.term.success();
+    var actual: []const u8 = "";
+    if (!scoring) {
+        if (r.blocker != null) return .failed;
+        if (result.stderr.len > 0) {
+            try out.print("FAIL {s}: kova wrote to stderr:\n{s}\n", .{ name, result.stderr });
+            return .failed;
+        }
+        if (result.term != .exited) {
+            try out.print("FAIL {s}: kova test did not complete ({s}); expected.txt kept\n", .{ name, try status(arena, result.term) });
+            return .failed;
+        }
+        if (try kindMismatch(arena, name, result.stdout)) |problem| {
+            try out.print("FAIL {s}: {s}{s}\n{s}\n", .{ name, problem, if (r.update) "; its expected.txt was not written" else "", result.stdout });
+            return .failed;
+        }
+        const shown = try stableDiagnostics(arena, name, try r.withoutIoNote(result.stdout)) orelse {
+            try out.print("FAIL {s}: expected the C compiler's error before each Kova diagnostic:\n{s}\n", .{ name, result.stdout });
+            return .failed;
+        };
+        actual = try std.fmt.allocPrint(arena, "{s}exit: {s}\n", .{ shown, try status(arena, result.term) });
     }
-    if (result.term != .exited) {
-        try out.print("FAIL {s}: kova test did not complete ({s}); expected.txt kept\n", .{ name, try status(arena, result.term) });
-        return .failed;
-    }
-    if (try kindMismatch(arena, name, result.stdout)) |problem| {
-        try out.print("FAIL {s}: {s}{s}\n{s}\n", .{ name, problem, if (r.update) "; its expected.txt was not written" else "", result.stdout });
-        return .failed;
-    }
-    const shown = try stableDiagnostics(arena, name, try r.withoutIoNote(result.stdout)) orelse {
-        try out.print("FAIL {s}: expected the C compiler's error before each Kova diagnostic:\n{s}\n", .{ name, result.stdout });
-        return .failed;
-    };
-    var actual: []const u8 = try std.fmt.allocPrint(arena, "{s}exit: {s}\n", .{ shown, try status(arena, result.term) });
     // The tests run again with other flags, each with what it wrote and its status.
     if (case_dir.readFileAlloc(io, "tests.txt", arena, .unlimited)) |lines| {
         var cursor: usize = 0;
@@ -652,6 +707,7 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
                 try buildLine(r, run_dir, &parsed.env, dev, flags[1..], line)
             else
                 try r.timedTests(line_dir, &parsed.env, dev or parsed.dev, flags[@intFromBool(parsed.dev)..], line);
+            if (scoring) continue;
             if (r.blocker != null) return .failed;
             // The C compiler's errors as in the first run, whichever compiler wrote them.
             const again_out = try r.withoutIoNote(again.stdout);
@@ -665,7 +721,7 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         }
     } else |_| {}
     // A program's runs, each with what it wrote and its exit status.
-    if (result.term.success()) if (case_dir.readFileAlloc(io, "runs.txt", arena, .unlimited)) |runs| {
+    if (ran_tests) if (case_dir.readFileAlloc(io, "runs.txt", arena, .unlimited)) |runs| {
         const ran = programRuns(r, run_dir, &case_env, runs, dev, expected) catch |err| switch (err) {
             error.NativeDecline => return .failed,
             error.NativeProgramFault => {
@@ -698,10 +754,10 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
     } else |_| {};
     // A library's host program, under AddressSanitizer, or once for each line of
     // `host.txt`.
-    if (host_fixture and result.term.success() and r.leaves(.host, &.{})) {
+    if (host_fixture and ran_tests and r.leaves(.host, &.{})) {
         const library = std.mem.indexOf(u8, expected, "\nlibrary: ") orelse expected.len;
         actual = try std.mem.concat(arena, u8, &.{ actual, expected[library..] });
-    } else if (host_fixture and result.term.success()) switch (try hostRuns(r, case_dir, run_dir, &case_env, name)) {
+    } else if (host_fixture and ran_tests) switch (try hostRuns(r, case_dir, run_dir, &case_env, name)) {
         .shown => |text| actual = try std.mem.concat(arena, u8, &.{ actual, text }),
         .declined => |blocked| {
             r.blocker = blocked;
@@ -709,6 +765,13 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         },
         .failed => return .failed,
     };
+    if (scoring) {
+        const tmp = try std.fs.path.join(arena, &.{ r.tmp, name });
+        var changes: Io.Writer.Allocating = .init(arena);
+        _ = try checkRewrite(r, case_dir, tmp, &case_env, null, dev or std.mem.startsWith(u8, name, "fmt_"), &changes);
+        try r.trace.?.finish(io);
+        return .passed;
+    }
     if (r.leaves(.front_end, &.{}))
         return if (snapshotMatches(expected, actual)) .passed else mismatch(r, name, expected_file, expected, actual);
     if (case_dir.readFileAlloc(io, "expected-doc.txt", arena, .unlimited)) |wanted| {
@@ -794,6 +857,22 @@ pub fn runCase(r: *Runner, dir: Io.Dir, name: []const u8) !Outcome {
         return .written;
     }
     return if (snapshotMatches(expected_with_docs, actual)) .passed else mismatch(r, name, expected_file, expected_with_docs, actual);
+}
+
+/// The reference's default test decides whether ordinary runs and C hosts are applicable.
+/// A missing or different candidate test must not make those actions disappear.
+fn referenceTestSuccess(r: *Runner, success: bool) !bool {
+    const t = r.trace.?;
+    if (t.reference) |root| {
+        var dir = try Io.Dir.cwd().openDir(r.io, root, .{});
+        defer dir.close(r.io);
+        const value = try dir.readFileAlloc(r.io, "run-eligible", r.arena, .limited(2));
+        return std.mem.eql(u8, value, "1");
+    }
+    var dir = try Io.Dir.cwd().openDir(r.io, t.root, .{});
+    defer dir.close(r.io);
+    try dir.writeFile(r.io, .{ .sub_path = "run-eligible", .data = if (success) "1" else "0" });
+    return success;
 }
 
 fn mismatch(r: *Runner, name: []const u8, expected_file: []const u8, expected: []const u8, actual: []const u8) !Outcome {
@@ -1673,7 +1752,7 @@ fn buildLine(r: *Runner, run_dir: Io.Dir, env: *const std.process.Environ.Map, d
         .cwd = .{ .dir = dest },
         .environ_map = env,
     });
-    try r.traceArtifacts(dest);
+    try r.traceArtifacts(dest, run_dir);
     result.stderr = withoutPackageBanner(result.stderr, package);
     return result;
 }
@@ -1814,7 +1893,7 @@ pub fn execWritten(a: Allocator, io: Io, lifeline_arg: []const u8, args_and_runn
 }
 
 fn checkNativeRun(r: *Runner, term: std.process.Child.Term, text: []const u8) !void {
-    if (r.written_lane) return;
+    if (r.written_lane or r.scoring()) return;
     if (native_protocol.blocker(term, text, native_protocol.run_blocked)) |line| {
         r.blocker = line;
         return error.NativeDecline;
@@ -1854,7 +1933,7 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
             if (name.len == 0 or std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadCwdSymlink;
             for (name) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-' and c != '_') return error.BadCwdSymlink;
             const cwd = try dir.realPathFileAlloc(io, ".", arena);
-            const path = try std.fs.path.join(arena, &.{ r.tmp, name });
+            const path = try std.fs.path.join(arena, &.{ env.get("TMPDIR") orelse r.tmp, name });
             Io.Dir.cwd().symLink(io, cwd, path, .{ .is_directory = true }) catch |err| switch (err) {
                 // The ordinary test may already have made this link.
                 error.PathAlreadyExists => {
@@ -1882,6 +1961,12 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
             std.mem.eql(u8, words[words.len - 1].text, "/dev/full") and
             if (Io.Dir.cwd().access(io, "/dev/full", .{})) |_| false else |_| true;
         if (!r.written_lane and no_full) {
+            if (r.scoring()) {
+                const measured = r.startAction(.run, line);
+                defer Runner.Action.finish(measured);
+                try r.traceSkip(try r.traceBegin(&.{ r.kova, "run" }), "host lacks /dev/full");
+                continue;
+            }
             r.unbuilt = true;
             try out.appendSlice(arena, snapshotSection(expected, &cursor, header));
             continue;
@@ -1935,20 +2020,28 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
         }
         var stdout: @FieldType(temp.RunOptions, "stdout") = .pipe;
         var file: ?Io.File = null;
+        var redirected: ?[]const u8 = null;
         defer if (file) |f| f.close(io);
         var stdin: ?Io.File = null;
+        var missing_input = false;
         defer if (stdin) |f| f.close(io);
         if (words.len >= 4 and std.mem.eql(u8, words[words.len - 4].text, "|") and std.mem.eql(u8, words[words.len - 3].text, "head") and std.mem.eql(u8, words[words.len - 2].text, "-n")) {
             stdout = .{ .head = std.fmt.parseInt(usize, words[words.len - 1].text, 10) catch return error.BadRedirect };
             words = words[0 .. words.len - 4];
         } else if (words.len >= 2 and std.mem.eql(u8, words[words.len - 2].text, ">")) {
-            file = try Io.Dir.cwd().createFile(io, words[words.len - 1].text, .{ .truncate = false });
+            const path = words[words.len - 1].text;
+            file = try Io.Dir.cwd().createFile(io, path, .{ .truncate = false });
+            if (r.scoring() and !std.mem.eql(u8, path, "/dev/full")) redirected = path;
             stdout = .{ .file = file.? };
             words = words[0 .. words.len - 2];
         }
         if (words.len >= 2 and std.mem.eql(u8, words[words.len - 2].text, "<")) {
             const path = words[words.len - 1].text;
-            stdin = dir.openFile(io, path, .{}) catch |err| {
+            stdin = dir.openFile(io, path, .{}) catch |err| missing: {
+                if (r.scoring() and r.trace.?.reference != null and err == error.FileNotFound) {
+                    missing_input = true;
+                    break :missing null;
+                }
                 // A declined program did not write its scratch output. The
                 // consumer can't run with equivalent input (and we must not
                 // run its producer with C to fabricate that prerequisite).
@@ -1998,13 +2091,27 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
         };
         const separator: []const []const u8 = if (!r.written_lane and args.items.len > 0) &.{"--"} else &.{};
         const argv = try std.mem.concat(arena, []const u8, &.{ prefix, separator, args.items });
+        if (r.lacksCommand(argv) or missing_input) {
+            try r.traceSkip(try r.traceBegin(argv), if (r.lacksCommand(argv)) "candidate lacks command" else "missing input from a prior action");
+            continue;
+        }
         if (steps) |typed| {
             if (signals.items.len > 0 or stdout != .pipe or stdin != null) return error.BadRedirect;
             var traced_env: std.process.Environ.Map = undefined;
-            const path = if (r.trace) |*t| try t.begin(arena, io, argv, r.kova) else null;
+            const path = if (r.trace != null) try r.traceBegin(argv) else null;
             const use_env = if (path) |p| (try r.traceEnv(p, argv, &run_env, &traced_env)).? else &run_env;
             const ran = try ttyRun(r, argv, dir, use_env, typed);
-            if (path) |p| try trace.result(arena, io, p, ran.term, ran.shown, "");
+            if (path) |p| {
+                try trace.result(arena, io, p, ran.term, ran.shown, "");
+                if (r.scoring()) {
+                    try r.traceWorkspace(p, dir);
+                    var receipt = try Io.Dir.cwd().openDir(io, p, .{});
+                    defer receipt.close(io);
+                    const state = try std.fmt.allocPrint(arena, "{d} steps typed; terminal restored: {}", .{ ran.typed, ran.restored });
+                    try receipt.writeFile(io, .{ .sub_path = "tty", .data = state });
+                }
+            }
+            if (r.scoring()) continue;
             try out.appendSlice(arena, header);
             const normalized = r.withoutRunnerNote(try std.mem.replaceOwned(u8, arena, ran.shown, "\r\n", "\n"), ran.term);
             try checkNativeRun(r, ran.term, normalized);
@@ -2019,6 +2126,16 @@ fn programRuns(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, run
             continue;
         }
         const result = try r.run(.{ .argv = argv, .cwd = .{ .dir = dir }, .environ_map = &run_env, .stdout = stdout, .stdin = stdin, .signals = signals.items });
+        if (r.scoring()) {
+            if (redirected) |file_path| {
+                const cwd = Io.Dir.cwd();
+                if ((try cwd.statFile(io, file_path, .{})).kind != .file) return error.UnexpectedRedirect;
+                var receipt = try cwd.openDir(io, r.trace.?.last.?, .{});
+                defer receipt.close(io);
+                try cwd.copyFile(file_path, receipt, "redirect", io, .{});
+            }
+            continue;
+        }
         try out.appendSlice(arena, header);
         var shown = result;
         try checkNativeRun(r, result.term, result.stderr);
@@ -2213,7 +2330,8 @@ fn hostRunShown(r: *Runner, dir: Io.Dir, env: *const std.process.Environ.Map, na
     defer lib.close(io);
     const sanitize: []const u8 = if (thread) "--sanitize=thread" else "--sanitize";
     var built = try r.run(.{ .argv = try std.mem.concat(arena, []const u8, &.{&.{ r.kova, "build", "--out-dir=.", "--release", sanitize, case_path }}), .cwd = .{ .dir = lib }, .environ_map = env });
-    try r.traceArtifacts(lib);
+    try r.traceArtifacts(lib, dir);
+    if (r.scoring()) return .{ .text = "" }; // The C toolchain and host are not compiler commands.
     built.stderr = withoutPackageBanner(built.stderr, case_path);
     if (native_protocol.blocker(built.term, built.stderr, native_protocol.build_blocked)) |line|
         return .{ .text = "", .declined = line };
@@ -2520,6 +2638,19 @@ fn checkRewrite(r: *Runner, case_dir: Io.Dir, tmp: []const u8, env: *const std.p
     defer dir.close(io);
 
     const args: []const []const u8 = if (real_writes) &.{ r.kova, "check", r.target } else &.{ r.kova, "check", "--internal-format-probe", r.target };
+    if (r.scoring()) {
+        const options: temp.RunOptions = .{ .argv = args, .cwd = .{ .dir = dir }, .environ_map = env };
+        // The in-memory formatter probe is not a type check. Also run the ordinary
+        // check used by the check lane for fixtures that do not need a dev check.
+        if (!std.mem.startsWith(u8, std.fs.path.basename(tmp), "dev_") and !try caseFile(io, case_dir, "internals.txt")) {
+            var release = options;
+            release.argv = &.{ r.kova, "check", "--release", r.target };
+            _ = try r.run(release);
+        }
+        _ = try r.run(options);
+        if (real_writes) _ = try r.run(options);
+        return null;
+    }
     const first = try r.run(.{ .argv = args, .cwd = .{ .dir = dir }, .environ_map = env });
     if (first.stderr.len > 0) return try std.fmt.allocPrint(arena, "kova check wrote to stderr:\n{s}", .{first.stderr});
     if (!real_writes and !first.term.success()) {
