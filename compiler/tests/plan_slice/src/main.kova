@@ -6,7 +6,6 @@ import std
 import std::env
 import std::fs
 import std::stdout
-import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::seam
@@ -30,7 +29,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         panic("usage: plan_slice (receipt|sweep) STD_PREFIX STD_DIR CAPTURE_DIR...")
     }
     let focused: bool = args[1] == "receipt"
-    let prefix: InstalledPrefix = try installed_prefix(args[2], args[3], io)
+    let prefix: seam::InstalledPrefix = try seam::installed_prefix(args[2], args[3], io)
     var plan = core::Plan.new()
     var total = Tally{ .. }
     var call_abi: bool = false
@@ -247,7 +246,7 @@ fn recorded_plan(dir: String, io: std::Io) List<Recorded>!std::IoError {
 
 fn one(
     plan: mut core::Plan,
-    prefix: InstalledPrefix,
+    prefix: seam::InstalledPrefix,
     dir: String,
     call_abi: bool,
     tally: mut Tally,
@@ -261,24 +260,16 @@ fn one(
         }
         return
     }
-    let read_options: Options = try options_of(core_path, io)
-    let options: seam::OptionsRow = read_options.row
-    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(try load(core_path, io))
+    let read: seam::PlanInput!seam::WireError = seam::read_plan_input(try load(core_path, io), prefix)
     if read.error != null {
         panic("invalid checked image ${core_path}")
     }
-    var image: seam::CheckedImage = own read
-    prefix.bind_dispatches(mut image.module)
-    let m: checked::Module = image.module
+    let input: seam::PlanInput = own read
+    let m: checked::Module = input.image.module
+    let options: seam::OptionsRow = input.options
     // A warm build's plan also reads the replayed body summaries.
     let warm: bool = try fs::stat("${dir}/warm-0.ksw", io) != null
-    let planned: !core::PlanFault = plan_image(
-        mut plan,
-        image,
-        options,
-        warm,
-        read_options.std_packs,
-    )
+    let planned: !core::PlanFault = input.admit(mut plan, warm)
     let refusal: ?String
     if planned.error == null {
         refusal = null
@@ -298,7 +289,7 @@ fn one(
         }
     }
     var rows = List<core::PlanRow>.new()
-    let named: ?String = read_options.out_of_line
+    let named: ?String = input.out_of_line
     if named == null {
         rows->push(lane_row(m, options, null))
     } else {
@@ -470,41 +461,6 @@ fn fields(line: String) List<String> {
     return out
 }
 
-/// Plan the image the way its build did: a program, with the recorded
-/// tier and optimiser settings.
-fn plan_image(
-    plan: mut core::Plan,
-    image: seam::CheckedImage,
-    o: seam::OptionsRow,
-    warm: bool,
-    std_packs: bool,
-) !core::PlanFault {
-    if o.action == 2 || !o.program {
-        return core::PlanFault.Unported{ form: core::PlanForm.ImageKind, function: null }
-    }
-    let settings = core::PlanSettings{
-        release: o.release,
-        trace: o.trace,
-        checks: o.checks,
-        sanitizer: o.sanitizer,
-        dev_operators: (o.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
-        transport: (o.settings & (u32(1) << seam::TRANSPORT)) != 0,
-        loop_text: (o.settings & (u32(1) << seam::LOOP_TEXT)) != 0,
-        system_link: o.system_link,
-        summaries: warm,
-        std_packs: std_packs,
-    }
-    let arches: [2]c_table::Arch = [c_table::Arch.X8664, c_table::Arch.Arm64]
-    let oses: [3]c_table::Os = [c_table::Os.Linux, c_table::Os.Macos, c_table::Os.Windows]
-    let t = c_table::Target{ arch: arches[usize(o.arch)], os: oses[usize(o.os)] }
-    let decoded: List<c_table::Table>!seam::WireError = image.c_tables(t)
-    if decoded.error != null {
-        panic("invalid C tables in checked image")
-    }
-    let tables: List<c_table::Table> = own decoded
-    try plan->program_with_c(image.module, settings, tables[0..])
-}
-
 /// The lane header: what the image was built for, and the optimiser's
 /// settings as its frame.
 fn lane_row(m: checked::Module, o: seam::OptionsRow, named: ?[]u8) core::PlanRow {
@@ -571,33 +527,6 @@ fn hex(bytes: []u8) String {
         out->push(digits[usize(b & 15)])
     }
     return out
-}
-
-/// The image's planning options, read apart so the file's bytes are held
-/// once at a time, and the link names no call splices.
-struct Options {
-    row: seam::OptionsRow,
-    out_of_line: ?String,
-    std_packs: bool,
-}
-
-fn options_of(path: String, io: std::Io) Options!std::IoError {
-    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSC\x03")
-    if opened.error != null {
-        panic("invalid seam fixture ${path}")
-    }
-    let fixture: seam::Fixture = own opened
-    let options: seam::OptionsRow!seam::WireError = fixture.options_row()
-    let named: ?[]u8!seam::WireError = fixture.out_of_line()
-    let packs: bool!seam::WireError = fixture.core_opened_packs()
-    if options.error != null || named.error != null || packs.error != null {
-        panic("invalid options in ${path}")
-    }
-    let text: ?[]u8 = named
-    if text == null {
-        return Options{ row: options, out_of_line: null, std_packs: packs }
-    }
-    return Options{ row: options, out_of_line: String.over(text).clone(), std_packs: packs }
 }
 
 /// ` (NAME)` for a function the image has a row for.

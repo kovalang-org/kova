@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Negative controls for graph-only equality and required witnesses.
 
-Run with the lower_slice binary and the arrays, c-narrow-args and cleanup
-development capture directories (each ending in /one). To run the paired
-row deletion control on another fixture:
+Run with the lower_slice binary, installed std prefix and std source directory,
+then the arrays and cleanup development captures (each ending in /one).
+To check a witness without recorded Plan rows, then delete it on both sides:
 
-    controls.py LOWER_SLICE --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
+    controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
 
-For a generated witness, pass `SCOPE/NAME` as NAME. SOURCE is not read.
+For a generated entry, pass `-` as SOURCE and `SCOPE/NAME` as NAME.
 """
 
 from pathlib import Path
@@ -21,7 +21,12 @@ import tempfile
 
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-program = Path(sys.argv[1])
+program, prefix, std_dir = sys.argv[1:4]
+args = sys.argv[4:]
+
+
+def receipt(capture, *flags):
+    return subprocess.run([program, "receipt", prefix, std_dir, *flags, capture], capture_output=True, text=True)
 
 
 def base_frame(frames, ordinal):
@@ -34,7 +39,7 @@ def base_frame(frames, ordinal):
 
 
 def refused(capture, witness):
-    run = subprocess.run([program, "receipt", f"--require={witness}", capture], capture_output=True, text=True)
+    run = receipt(capture, f"--require={witness}")
     if run.returncode == 0 or f"required witness {witness} matched 0 times" not in run.stdout:
         raise SystemExit(run.stdout + run.stderr)
     return run.stdout
@@ -45,14 +50,16 @@ def witness_row(tape, source, witness):
             if line.startswith("graph\t0\t")]
     if "/" in witness:
         generated = ":".join(part.encode().hex() for part in witness.split("/", 1))
-        (row,) = [line for line, cols in rows if cols[9:11] == [generated, "pre-opt"]]
+        (row,) = [line for line, cols in rows if cols[7] == "generated" and cols[9:11] == [generated, "pre-opt"]]
     else:
+        if source is None:
+            raise SystemExit("a written witness needs its source file")
         pattern = rb"\bfn (?:\([^\n]*\)(?:\.|->))?" + re.escape(witness.encode()) + rb"\("
         spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
-        file = source.name.encode()
+        file_name = source.name.encode()
         (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]
-                  and cols[5] in spans and cols[4] != "-"
-                  and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file]
+                  and cols[4] != "-" and cols[5] in spans
+                  and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file_name]
     return row
 
 
@@ -66,19 +73,37 @@ def delete_witness(changed, source, witness, tape, frames):
     return at, ordinal
 
 
-if sys.argv[2] == "--delete-witness":
-    source, witness, *captures = sys.argv[3:]
+def pre_opt_only(frames):
+    assert frames[:4] == b"CGI3"
+    out = bytearray(frames[:4])
+    at = 4
+    while (size := struct.unpack_from("<I", frames, at)[0]):
+        end = at + 4 + size
+        if struct.unpack_from("<I", frames, at + 12)[0] == 0:
+            out.extend(frames[at:end])
+        at = end
+    return bytes(out) + frames[at:at + 4]
+
+
+if args[0] == "--delete-witness":
+    source, witness, *captures = args[1:]
     for capture in map(Path, captures):
         with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
             changed = Path(scratch)
             shutil.copyfile(capture / "core-0.ksc", changed / "core-0.ksc")
-            tape = (capture / "graphs.tsv").read_text()
-            frames = (capture / "graphs.rows").read_bytes()
-            delete_witness(changed, Path(source), witness, tape, frames)
-            print(f"{capture}: deleted {witness} refused")
+            tape = "".join(line for line in (capture / "graphs.tsv").read_text().splitlines(keepends=True)
+                           if line.startswith("graph\t") and "\tpre-opt\t" in line)
+            frames = pre_opt_only((capture / "graphs.rows").read_bytes())
+            (changed / "graphs.tsv").write_text(tape)
+            (changed / "graphs.rows").write_bytes(frames)
+            run = receipt(changed, f"--require={witness}")
+            if run.returncode != 0:
+                raise SystemExit(run.stdout + run.stderr)
+            delete_witness(changed, None if source == "-" else Path(source), witness, tape, frames)
+            print(f"{capture}: {witness} compared without Plan rows; paired deletion refused")
     sys.exit(0)
 
-arrays, fallback, cleanup = map(Path, sys.argv[2:])
+arrays, cleanup = map(Path, args)
 source = Path(__file__).with_name("input") / "arrays.kova"
 tape = (arrays / "graphs.tsv").read_text()
 frames = (arrays / "graphs.rows").read_bytes()
@@ -100,7 +125,7 @@ with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
     struct.pack_into("<I", altered, abi + 8, 0x4001)
     altered[graph_end - 1] ^= 1
     (changed / "graphs.rows").write_bytes(altered)
-    run = subprocess.run([program, "receipt", "--require=projected", changed], capture_output=True, text=True)
+    run = receipt(changed, "--require=projected")
     if run.returncode != 0:
         raise SystemExit(run.stdout + run.stderr)
 
@@ -114,9 +139,6 @@ with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
     if f"frame {ordinal} DIFFERS" not in out:
         raise SystemExit("changed graph row was not compared")
 
-out = refused(fallback, "back_result")
-if not re.search(r"[1-9][0-9]* fallback-admitted matches", out):
-    raise SystemExit("control image must contain fallback-admitted matches")
 # The cleanup runner produces its indirect call's ABI, unlike the entry ABI.
 name = "core cleanup".encode().hex() + ":" + "run".encode().hex()
 tape = (cleanup / "graphs.tsv").read_text()
@@ -136,8 +158,8 @@ with tempfile.TemporaryDirectory(prefix="lower-slice-") as temp:
     shutil.copyfile(cleanup / "core-0.ksc", changed / "core-0.ksc")
     (changed / "graphs.tsv").write_text(tape)
     (changed / "graphs.rows").write_bytes(frames)
-    result = subprocess.run([program, "receipt", changed], capture_output=True, text=True)
+    result = receipt(changed)
     if result.returncode == 0 or f"frame {ordinal} DIFFERS" not in result.stdout:
         raise SystemExit(result.stdout + result.stderr)
 
-print("lower_slice: omitted inputs ignored; tampered graph/call ABI, deleted and fallback-only witnesses refused")
+print("lower_slice: omitted inputs ignored; tampered graph/call ABI and deleted witnesses refused")
