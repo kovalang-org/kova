@@ -857,7 +857,7 @@ fn (w: mut BodyWorkspace)->walk(
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s or a record of plain data or that moves"
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s, a record of plain data or that moves, or a raw pointer of the slice"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -1078,6 +1078,7 @@ fn (w: mut BodyWorkspace)->statement(
                             mut out,
                             source,
                             arena,
+                            0,
                             input,
                             stmt.value,
                             true,
@@ -1176,12 +1177,9 @@ fn (w: mut BodyWorkspace)->statement(
                 declared = null
             } else {
                 let spelled: String = written.text(source)
-                var ty: ?checked::Type = checked::Type.from_name(spelled)
-                if ty == null {
-                    ty = input.record_named(spelled)
-                }
+                let ty: ?checked::Type = input.local_named(spelled)
                 if ty == null || !input.local_type(ty) {
-                    w.refused = "a local of a type other than an integer, a `bool` or a record of plain data"
+                    w.refused = "a local of a type other than an integer, a `bool`, a record of plain data or a raw pointer to one the table has"
                     return BodyError.OutsideSlice
                 }
                 declared = ty
@@ -1277,6 +1275,10 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             let local: LocalDecl = w.decls[found]
+            if through != null && input.pointee(local.type) != null {
+                w.refused = "a whole write through a raw pointer, which `ptr::write` makes"
+                return BodyError.OutsideSlice
+            }
             // A record of plain data changes only through an operator the
             // file declares; a number only by `+%=` and `-%=`.
             var hint: ?checked::Type = local.type
@@ -1372,6 +1374,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut out,
                 source,
                 arena,
+                base,
                 input,
                 frame.pointer,
                 v,
@@ -1455,8 +1458,12 @@ fn (w: mut BodyWorkspace)->resume(
                 }
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
-            // A `return` of a value that failed is left out of the tree.
-            if out.expr(returned).type != checked::ERR {
+            // A `return` of a value that failed is left out of the tree, as
+            // is one of the address of a place that ends with the function.
+            if (
+                out.expr(returned).type != checked::ERR
+                && !w.returned_address(source, arena, input, frame.value, mut diagnostics)
+            ) {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
                 w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
             }

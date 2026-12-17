@@ -1,0 +1,5 @@
+# pointer-values-reject
+
+Each body has one error of a raw pointer's, `Ptr<T>`, given as a parameter: `ptr::write` of a value of another type (a `bool`, a narrower integer, another pointer) or of a name never declared, and through an integer, whose value is then checked alone; `ptr::add` by an integer other than a `usize` and by a pointer; C's `*p` and Zig's `p.*` of a pointer, and of a pointer moved on, whose fix reads it with `ptr::read`; `ptr::copy` of two pointers, with a count or without, of a pointer and an integer, and of an integer and a pointer; `ptr::read_string` and `ptr::read_bytes` of a pointer to something other than bytes; `ptr::of` of a pointer taken read-only; and a `return` of the address of a local, or of a pointer moved on from it.
+
+Outside the slice, and skipped with their body: a pointer given where another pointer is wanted, `p.* = v` through a pointer, `ptr::read_string`, `ptr::read_bytes` and `ptr::cast` of a pointer they take, and `ptr::move_out` or `ptr::move_in` of a pointer, whose fix is an edit.
