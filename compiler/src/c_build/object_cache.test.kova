@@ -1,0 +1,176 @@
+import std
+import std::fs
+import std::testing
+import std::time
+import kova_selfhost::c_table
+import kova_selfhost::store
+
+const OBJECT_STEM: String = "000102030405060708090a0b0c0d0e0f"
+
+fn cache_write(dir: fs::Dir, name: String, data: []u8, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try dir.create_file(name, io)
+    try file->write(data, io)
+}
+
+fn cache_exists(dir: fs::Dir, name: String, io: std::Io) bool {
+    let file: fs::FileReader!std::IoError = dir.open_reader(name, io)
+    return file.error == null
+}
+
+fn sweep_fixture(root: String, io: std::Io) !std::IoError {
+    let dir: fs::Dir = try fs::Dir.open(root, io)
+    try dir.create_dir("build", io)
+    let build: fs::Dir = try dir.open_dir("build", io)
+    for name in ["tmp-old", "tmp-new", "a.o", "a.deps", "b.o", "b.deps", "c.o", "c.deps"] {
+        try cache_write(dir, name, "four", io)
+    }
+    let now: std::Timestamp = time::now(io)
+    try fs::set_mtime("${root}/tmp-old", now - 7200s, io)
+    for name in ["a.o", "a.deps", "b.o", "b.deps"] {
+        try fs::set_mtime("${root}/${name}", now - 7200s, io)
+    }
+    hold try dir.open_lock(".", fs::LockMode.Shared, io) {
+        testing::expect(pin_object(dir, "b.o", build, "input", io))
+        testing::expect(!pin_object(dir, "c.o", build, "input", io))
+        sweep_objects(dir, 0, io)
+        testing::expect(cache_exists(dir, "tmp-old", io) && cache_exists(dir, "b.deps", io))
+    }
+    sweep_objects(dir, 12, io)
+    testing::expect(!cache_exists(dir, "tmp-old", io) && cache_exists(dir, "tmp-new", io))
+    testing::expect(
+        !cache_exists(dir, "a.deps", io)
+        && !cache_exists(dir, "a.o", io)
+        && !cache_exists(dir, "b.deps", io),
+    )
+    testing::expect(
+        cache_exists(dir, "b.o", io)
+        && cache_exists(dir, "c.o", io)
+        && cache_exists(dir, "c.deps", io),
+    )
+    sweep_objects(dir, 0, io)
+    testing::expect(!cache_exists(dir, "b.o", io))
+    var file: fs::FileReader = try build.open_reader("input", io)
+    testing::expect((try file->read_all(8, io)) == "four")
+}
+
+test "C object eviction leaves pinned build inputs and respects readers" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = sweep_fixture(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("${status.error}")
+    }
+}
+
+fn observed(root: String, names: String, start: u32, len: u32) c_table::Observation {
+    let span = c_table::Span{ start: start, len: len }
+    let path = c_table::FilePath{ local: true, name: span }
+    let full = "${root}/${String.over(span_bytes(names, span))}"
+    let found: Stamp!StatError = stat_path(full)
+    let source: ?c_table::SourceStamp
+    if found.error == null {
+        let st: Stamp = found.observed()
+        let digest: ?store::Key
+        if st.kind == KIND_FILE {
+            let d: store::Key!DigestError = file_digest(full, st)
+            if d.error != null {
+                panic("could not digest fixture")
+            }
+            digest = d
+        } else {
+            digest = null
+        }
+        var row: c_table::SourceStamp = st.source()
+        row.digest = digest
+        source = row
+    } else {
+        source = null
+    }
+    return c_table::Observation{
+        path: path,
+        source: source,
+        directory_listing: false,
+        fixed_path: false,
+    }
+}
+
+fn object_fixture(root: String, io: std::Io) !std::IoError {
+    let parent: fs::Dir = try fs::Dir.open(root, io)
+    try parent.create_dir("old", io)
+    try parent.create_dir("new", io)
+    let a: fs::Dir = try parent.open_dir("old", io)
+    let b: fs::Dir = try parent.open_dir("new", io)
+    let old = "${root}/old"
+    let moved = "${root}/new"
+    try a.create_dir("inc", io)
+    try b.create_dir("inc", io)
+    try cache_write(a, "a.h", "same", io)
+    try a.hard_link("a.h", a, "b.h", io)
+    try cache_write(b, "a.h", "same", io)
+    try b.hard_link("a.h", b, "b.h", io)
+    let names = "a.hb.hincmissing.h"
+    let closure: [_]c_table::Observation = [
+        observed(old, names, 0, 3),
+        observed(old, names, 3, 3),
+        observed(old, names, 6, 3),
+        observed(old, names, 9, 9),
+    ]
+    let read: [_]c_table::FilePath = [closure[0].path, closure[1].path]
+    let wire: List<u8> = encode_object_record(OBJECT_STEM, old, names, closure, read)
+    testing::expect(decode_object_record(String.over(wire[..<(wire.len() - 1)]).clone()) == null)
+    try write_object_record(parent, "source.deps", wire, io)
+    let loaded: ?ObjectRecord = load_object_record(parent, "source.deps", io)
+    if loaded == null {
+        panic("could not read fixture record")
+    }
+    var record: ObjectRecord = own loaded
+    testing::expect(record.object_name() == OBJECT_STEM && record.recorded_root() == old.bytes())
+    testing::expect(
+        record.read.len() == 2 && path_name(record.names(), record.read[1]) == "b.h".bytes(),
+    )
+    testing::expect(record->check(old) == ObjectCheck.Held)
+    testing::expect(record->check(moved) == ObjectCheck.Held)
+    record.observations[0].fixed_path = true
+    testing::expect(record->check(moved) == ObjectCheck.Stale)
+    record.observations[0].fixed_path = false
+    record.observations[2].directory_listing = true
+    testing::expect(record->check(moved) == ObjectCheck.Stale)
+    record.observations[2].directory_listing = false
+    try cache_write(b, "missing.h", "new winner", io)
+    testing::expect(record->check(moved) == ObjectCheck.Stale)
+    try b.remove_file("missing.h", io)
+    // Same bytes, different same-file relation: the preprocessor may now include both.
+    try b.remove_file("b.h", io)
+    try cache_write(b, "b.h", "same", io)
+    testing::expect(record->check(moved) == ObjectCheck.Stale)
+    try fs::set_mtime("${old}/a.h", time::now(io) - 3s, io)
+    testing::expect(record->check(old) == ObjectCheck.Refreshed)
+    testing::expect(record->check(old) == ObjectCheck.Held)
+    let before: List<u8> = record.cache_record_bytes()
+    // Replacing the first alias stages a refresh before the second alias breaks the check.
+    try a.remove_file("a.h", io)
+    try cache_write(a, "a.h", "same", io)
+    for _ in 0..<2 {
+        testing::expect(record->check(old) == ObjectCheck.Stale)
+        testing::expect(record.cache_record_bytes() == before)
+    }
+}
+
+fn (record: ObjectRecord).cache_record_bytes() List<u8> {
+    return encode_object_record(
+        record.object_name(),
+        record.recorded_root(),
+        record.names(),
+        record.observations,
+        record.read,
+    )
+}
+
+test "C object records recheck negative probes, relocation and include identity" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let status: !std::IoError = object_fixture(root, io)
+    try fs::remove_tree(root, io)
+    if status.error != null {
+        panic("${status.error}")
+    }
+}

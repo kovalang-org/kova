@@ -1,0 +1,125 @@
+//! Eviction and pinning of C objects. A linker only sees build-local paths.
+
+import std
+import std::fs
+import std::math
+import std::time
+
+const STALE_TEMP: std::Duration = 3600s
+const UNUSED: std::Duration = 7 * 86400s
+const COPY_CHUNK: usize = 64 * 1024
+
+/// Reclaims abandoned temporary files and expired or over-budget entries. A reader or
+/// publisher with the shared directory lock wins over eviction; sweeping never waits.
+pub fn sweep_objects(dir: fs::Dir, cap: u64, io: std::Io) {
+    if sweep_objects_locked(dir, cap, io).error != null {}
+}
+
+struct ObjectCandidate {
+    entry: usize,
+    used: std::Timestamp,
+    size: u64,
+}
+
+fn (a: ObjectCandidate).older(b: ObjectCandidate) bool {
+    // readdir supplies name order, which the stable sort keeps on ties.
+    return a.used < b.used
+}
+
+fn sweep_objects_locked(dir: fs::Dir, cap: u64, io: std::Io) !std::IoError {
+    hold try dir.open_lock(".", fs::LockMode.Exclusive, io.within(0s)) {
+        let now: std::Timestamp = time::now(io)
+        let entries: List<fs::DirEntry> = try dir.readdir(io)
+        var candidates = List<ObjectCandidate>.new()
+        var size: u64 = 0
+        for i, entry in entries {
+            if entry.kind != fs::Kind.File {
+                continue
+            }
+            let temp: bool = entry.name.starts_with("tmp-")
+            if !temp && !entry.name.ends_with(".o") && !entry.name.ends_with(".deps") {
+                continue
+            }
+            let opened: fs::FileReader!std::IoError = dir.open_reader(entry.name, io)
+            if opened.error != null {
+                continue
+            }
+            let file: fs::FileReader = own opened
+            let st: fs::FileSnapshot!std::IoError = file.snapshot(io)
+            if st.error != null {
+                continue
+            }
+            if temp {
+                if st.mtime < now - STALE_TEMP && dir.remove_file(entry.name, io).error != null {}
+                continue
+            }
+            let used: std::Timestamp = math::max(st.atime, st.mtime)
+            candidates->push(ObjectCandidate{ entry: i, used: used, size: st.size })
+            size += math::min(u64.MAX - size, st.size)
+        }
+        candidates->sort_by(ObjectCandidate.older)
+        for entry in candidates {
+            if entry.used >= now - UNUSED && size <= cap {
+                break
+            }
+            if dir.remove_file(entries[entry.entry].name, io).error == null {
+                size -= entry.size
+            }
+        }
+    }
+}
+
+/// Pins a hit in the build directory, without replacing a name. The caller holds a
+/// shared lock on `cache` across validation, pinning and any record stamp update.
+pub fn pin_object(cache: fs::Dir, name: String, build: fs::Dir, path: String, io: std::Io) bool {
+    let opened: fs::FileReader!std::IoError = cache.open_reader(name, io)
+    if opened.error != null {
+        return false
+    }
+    let source: fs::FileReader = own opened
+    if cache.hard_link(name, build, path, io).error != null {
+        if copy_new_object(source, build, path, io).error != null {
+            return false
+        }
+    }
+    if source.touch_atime(io).error != null {}
+    return true
+}
+
+/// Copies an object into an unoccupied name, including across filesystems. On failure,
+/// leaves no partial file. Hold the destination cache's shared lock when publishing to it.
+pub fn copy_new_object(
+    source: fs::FileReader,
+    into: fs::Dir,
+    path: String,
+    io: std::Io,
+) !std::IoError {
+    let st: fs::FileSnapshot = try source.snapshot(io)
+    let copied: !std::IoError = copy_object_bytes(
+        source,
+        try into.create_file(path, io),
+        st.size,
+        io,
+    )
+    if copied.error != null {
+        if into.remove_file(path, io).error != null {}
+        return copied.error
+    }
+}
+
+fn copy_object_bytes(
+    source: fs::FileReader,
+    dest: own fs::FileWriter,
+    size: u64,
+    io: std::Io,
+) !std::IoError {
+    var out: fs::FileWriter = own dest
+    var bytes = List<u8>.filled(usize(math::min(size, u64(COPY_CHUNK))), 0)
+    var offset: u64 = 0
+    for offset < size {
+        let count = usize(math::min(size - offset, u64(bytes.len())))
+        try source.read_exact_at(offset, mut bytes[..<count], io)
+        try out->write(bytes[..<count], io)
+        offset += u64(count)
+    }
+}

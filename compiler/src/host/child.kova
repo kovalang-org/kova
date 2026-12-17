@@ -1,7 +1,7 @@
 //! Child processes `kova` starts: tools it reads, programs and tests it runs, and itself as a
 //! relay or helper. `std::process` can't give a child `kova`'s own standard streams, close one,
 //! keep a descriptor open in it or give it this process's launch-time signal mask, which these
-//! need, so a `Child` is started by `host.c`'s `posix_spawn`.
+//! need, so a `Child` is started by `host.c`.
 
 import c
 import std
@@ -85,11 +85,16 @@ pub fn Term.of(status: i32) Term {
 pub struct Child implements std::Cleanup {
     pid: i32,
     reaped: bool,
+    exec_read: i32,
 }
 
 /// Starts `argv[0]`, found on the `PATH` where it has no `/`, with `argv` as its arguments.
-#c(blocks)
 pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
+    return try Child.launch(argv, how, "", false)
+}
+
+#c(blocks)
+fn Child.launch(argv: []String, how: Spawn, exe: String, stopped: bool) Child!SystemError {
     let words: List<u8> = nul_separated(argv)
     let env: List<u8>
     let env_count: i64
@@ -102,6 +107,7 @@ pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
     }
     let streams: [3]i32 = [how.stdin.word(), how.stdout.word(), how.stderr.word()]
     var pid: i32 = 0
+    var exec_read: i32 = -1
     let err: i32 = c::kova_host_spawn(
         words,
         words.len(),
@@ -116,12 +122,16 @@ pub fn Child.start(argv: []String, how: Spawn) Child!SystemError {
         how.keep,
         how.keep.len(),
         how.group,
+        exe.bytes(),
+        exe.len(),
+        stopped,
         mut pid,
+        mut exec_read,
     )
     if err != 0 {
         return SystemError{ errno: err }
     }
-    return Child{ pid: pid, reaped: false }
+    return Child{ pid: pid, reaped: false, exec_read: exec_read }
 }
 
 pub fn (ch: Child).id() i32 {
@@ -137,11 +147,20 @@ pub fn (ch: mut Child)->wait() Term!SystemError {
         return SystemError{ errno: err }
     }
     ch.reaped = true
+    if ch.exec_read != -1 {
+        let exec_error: i32 = c::kova_host_exec_error(ch.exec_read)
+        if exec_error != 0 {
+            return SystemError{ errno: exec_error }
+        }
+    }
     return Term.of(status)
 }
 
 #c(blocks)
 fn (ch: mut Child)->cleanup() {
+    if ch.exec_read != -1 {
+        c::kova_host_close(ch.exec_read)
+    }
     if ch.reaped {
         return
     }

@@ -78,14 +78,21 @@ int32_t kova_host_batch_restore(int32_t saved);
 // `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -2 closed, -3 the
 // null device, else that descriptor. `keep` descriptors stay open in it at their numbers;
 // `group`: it leads a process group of its own. It starts with the signal mask this process
-// started with. The child's pid in `pid`; returns errno.
+// started with. `exe_path`, if nonempty, overrides the selected executable but not argv[0].
+// `stopped` stops it before exec and returns a close-on-exec error channel.
+// The child's pid in `pid`; returns errno.
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
-                        const int32_t *keep, size_t keep_len, bool group, int32_t *pid);
+                        const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
+                        bool stopped, int32_t *pid, int32_t *exec_read);
+// Reads the stopped launcher's exec errno; zero where exec closed the pipe.
+int32_t kova_host_exec_error(int32_t fd);
 // Waits for child `pid` (-1: any) and reaps it: its status in `status` (the system's word); errno.
 int32_t kova_host_wait(int32_t pid, int32_t *status);
 // Waits for child `pid` to exit without reaping it; errno.
 int32_t kova_host_wait_exited(int32_t pid);
+// Checks for exit without waiting or reaping, if an exit descriptor is unavailable.
+bool kova_host_exited(int32_t pid);
 // A wait status read: 0 exited (`*value` the code), 1 signalled, 2 stopped (`*value` the signal), 3 other.
 int32_t kova_host_status_kind(int32_t status, int32_t *value);
 // kill(pid, sig): errno, 0 for none.
@@ -171,3 +178,9 @@ int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
 // 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and
 // nanoseconds, then the status change time's. errno.
 int32_t kova_host_stat(const uint8_t *path, size_t path_len, int32_t fd, int64_t *out, size_t out_len);
+
+bool kova_host_trace_supported(void);
+void *kova_host_trace_start(int32_t pid);
+size_t kova_host_trace_join(void *trace);
+size_t kova_host_trace_event(const void *trace, size_t at, uint8_t *path, size_t room, int64_t *words, size_t count);
+void kova_host_trace_free(void *trace);

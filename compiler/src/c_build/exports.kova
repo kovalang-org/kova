@@ -1,0 +1,410 @@
+//! Writes the public C declarations of a Kova library from its checked exports.
+
+import kova_selfhost::checked
+
+/// The public header beside `lib<name>.a` and `shared`, with the static link's `libs`.
+pub fn library_header(m: checked::Module, name: String, shared: String, libs: []String) String {
+    var out = "// ${name}.h: the C API of `${name}`, written by `kova build` with lib${name}.a and ${shared}.\n// Link lib${name}.a with -lm"
+    for lib in libs {
+        out->append(" -l${lib}")
+    }
+    let guard: String = include_guard(name)
+    out->append(
+        ", or ${shared}.\n#ifndef ${guard}\n#define ${guard}\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n#ifdef __cplusplus\nextern \"C\" {\n#endif\n",
+    )
+    let info: ?checked::Image = m.image
+    if info == null {
+        panic("missing checked library image")
+    }
+    for i, k in m.constant_run(info.constants) {
+        if i == 0 || k.doc.count > 0 {
+            out->append("\n")
+        }
+        doc_lines(mut out, m, k.doc)
+        out->append("#define ${String.over(m.text(k.name))} ${int_macro(k)}\n")
+    }
+    var types = HeaderTypes{
+        seen: List<bool>.filled(usize(info.prefix_types) + m.type_rows().len(), false),
+        ..
+    }
+    types->function_types(mut out, m, true)
+    for i, row in m.type_rows() {
+        if row.header {
+            types->define(mut out, m, info.prefix_types + u32(i))
+        }
+    }
+    types->function_types(mut out, m, false)
+    for f in m.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x == null || !x.header {
+            continue
+        }
+        out->append("\n")
+        doc_lines(mut out, m, x.doc)
+        prototype(mut out, m, f, x)
+    }
+    out->append("\n#ifdef __cplusplus\n}\n#endif\n\n#endif\n")
+    return out
+}
+
+fn include_guard(name: String) String {
+    var out = "LIB"
+    for b in name.bytes() {
+        if b >= 'a' && b <= 'z' {
+            out->push(b - ('a' - 'A'))
+        } else if (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+            out->push(b)
+        } else {
+            out->append("_")
+        }
+    }
+    out->append("_H")
+    return out
+}
+
+fn doc_lines(out: mut String, m: checked::Module, doc: checked::Run<checked::Text>) {
+    for t in m.bodies.text_run(doc) {
+        let line = String.over(m.text(t))
+        out->append(line)
+        // Keep a trailing backslash (or its trigraph) from commenting out the declaration.
+        if line.ends_with("\\") || line.ends_with("??/") {
+            out->append(" //")
+        }
+        out->append("\n")
+    }
+}
+
+fn int_macro(k: checked::ExportConst) String {
+    let prefix: String
+    if k.type.is_signed() {
+        prefix = "INT"
+    } else {
+        prefix = "UINT"
+    }
+    let macro = "${prefix}${k.type.bits()}_C"
+    if k.value.high == 0 {
+        if k.hex {
+            return "${macro}(0x${k.value.low:X})"
+        }
+        return "${macro}(${k.value.low})"
+    }
+    let magnitude: u64 = 0 -% k.value.low
+    if magnitude == k.type.min().magnitude {
+        return "(-${macro}(${k.type.max().magnitude}) - 1)"
+    }
+    return "(-${macro}(${magnitude}))"
+}
+
+fn primitive_c_type(t: checked::Type) String {
+    match t.word() {
+        0 => return "uint8_t"
+        1 => return "uint16_t"
+        2 => return "uint32_t"
+        3 => return "uint64_t"
+        4 => return "size_t"
+        5 => return "int8_t"
+        6 => return "int16_t"
+        7 => return "int32_t"
+        8 => return "int64_t"
+        9 => return "ptrdiff_t"
+        10 => return "float"
+        11 => return "double"
+        12 => return "bool"
+        13 => return "kova_string"
+        42 => return "void"
+        _ => panic("not a primitive type in a C declaration")
+    }
+}
+
+fn type_name(m: checked::Module, t: checked::Type) String {
+    let row: ?checked::TypeDecl = m.declaration(t)
+    if row != null {
+        let name = String.over(m.text(row.name))
+        let sep: ?usize = name.last_index_of("::")
+        if sep != null {
+            return name[(sep + 2)..].clone()
+        }
+        return name.clone()
+    }
+    return primitive_c_type(t)
+}
+
+fn pointee(m: checked::Module, t: checked::Type) ?checked::Type {
+    let row: ?checked::TypeDecl = m.declaration(t.base())
+    if row == null {
+        return null
+    }
+    return row.pointee
+}
+
+/// The checked callback behind this raw pointer, if there is one.
+pub fn export_fn_of(m: checked::Module, t: checked::Type) ?checked::ExportFn {
+    let to: ?checked::Type = pointee(m, t)
+    if to == null {
+        return null
+    }
+    let row: ?checked::TypeDecl = m.declaration(to)
+    if row == null || row.export_fn == null {
+        return null
+    }
+    let id: checked::ExportFnId = row.export_fn
+    return m.export_fn(id)
+}
+
+fn prototype(out: mut String, m: checked::Module, f: checked::Function, x: checked::Export) {
+    let ret: checked::Type = f.ret ?? checked::VOID
+    if x.ret == checked::ExportRet.Value {
+        out->append("${type_name(m, ret)} ")
+    } else {
+        out->append("${type_name(m, ret.base())} *")
+    }
+    out->append("${String.over(m.text(f.name))}(")
+    let params: []checked::ExportParam = m.export_param_run(x.params)
+    let body: checked::Body = m.bodies.body(f.body)
+    if params.len() == 0 {
+        out->append("void")
+    }
+    for i, p in params {
+        if i != 0 {
+            out->append(", ")
+        }
+        let local: checked::Local = m.bodies.local(body, u32(i))
+        let name = String.over(m.text(local.name))
+        write_param(mut out, m, p, local.type, name)
+    }
+    out->append(");")
+    var said: bool = x.ret == checked::ExportRet.Optional
+    if said {
+        out->append(" /* NULL if there is none")
+    }
+    for i, p in params {
+        if p.optional {
+            if said {
+                out->append("; ")
+            } else {
+                out->append(" /* ")
+            }
+            let local: checked::Local = m.bodies.local(body, u32(i))
+            out->append("${String.over(m.text(local.name))} may be NULL")
+            said = true
+        }
+    }
+    if said {
+        out->append(" */")
+    }
+    out->append("\n")
+}
+
+fn write_param(
+    out: mut String,
+    m: checked::Module,
+    p: checked::ExportParam,
+    t: checked::Type,
+    name: String,
+) {
+    if p.kind == checked::ExportKind.Raw {
+        write_raw(mut out, m, t, name)
+        return
+    }
+    match p.kind {
+        checked::ExportKind.Value, checked::ExportKind.Pointer => out->append(type_name(m, t))
+        checked::ExportKind.Handle => {
+            if p.mode == checked::ParamMode.Borrow {
+                out->append("const ")
+            }
+            out->append(type_name(m, t.base()))
+        }
+        checked::ExportKind.String => out->append("const char")
+        checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+            if p.kind == checked::ExportKind.Slice {
+                out->append("const ")
+            }
+            out->append(primitive_c_type(p.item))
+        }
+        checked::ExportKind.Raw => panic("raw parameter was already written")
+    }
+    if p.kind != checked::ExportKind.Value {
+        out->append(" *")
+    } else if name != "_" {
+        out->append(" ")
+    }
+    if name != "_" {
+        out->append(name)
+    }
+    if (
+        p.kind == checked::ExportKind.String
+        || p.kind == checked::ExportKind.Slice
+        || p.kind == checked::ExportKind.MutSlice
+    ) {
+        out->append(", size_t")
+        if name != "_" {
+            out->append(" ${name}_len")
+        }
+    }
+}
+
+fn write_raw(out: mut String, m: checked::Module, t: checked::Type, name: String) {
+    let callback: ?checked::ExportFn = export_fn_of(m, t)
+    if callback != null {
+        let spelled = String.over(m.text(callback.header))
+        let slot: ?usize = spelled.index_of("(*)")
+        if slot == null {
+            panic("missing C callback declarator")
+        }
+        out->append(spelled[..<slot])
+        out->append("(*")
+        if name != "_" {
+            out->append(name)
+        }
+        out->append(")")
+        out->append(spelled[(slot + 3)..])
+        return
+    }
+    var count: usize = 0
+    var inner: checked::Type = t
+    for let next = pointee(m, inner) {
+        count += 1
+        inner = next
+    }
+    out->append("${type_name(m, inner)} ")
+    for _ in 0..<count {
+        out->append("*")
+    }
+    if name != "_" {
+        out->append(name)
+    }
+}
+
+struct StructFrame {
+    slot: u32,
+    next: usize = 0,
+}
+
+struct TypeUse {
+    type: checked::Type,
+    kind: checked::ExportKind,
+}
+
+struct HeaderTypes {
+    seen: List<bool>,
+    has_opaque: bool = false,
+    structs: List<StructFrame> = List<StructFrame>.new(),
+    uses: List<TypeUse> = List<TypeUse>.new(),
+}
+
+/// Opaque names first, then definitions, each in signature order. A callback's signature
+/// takes the place of the pointer that names it, including any nested callbacks.
+fn (h: mut HeaderTypes)->function_types(out: mut String, m: checked::Module, opaque_: bool) {
+    for f in m.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x == null || !x.header {
+            continue
+        }
+        let body: checked::Body = m.bodies.body(f.body)
+        for i, p in m.export_param_run(x.params) {
+            h->use_type(mut out, m, m.bodies.local(body, u32(i)).type, p.kind, opaque_)
+        }
+        if f.ret != null {
+            h->use_type(mut out, m, f.ret, return_kind(x.ret), opaque_)
+        }
+    }
+}
+
+fn return_kind(ret: checked::ExportRet) checked::ExportKind {
+    if ret == checked::ExportRet.Value {
+        return checked::ExportKind.Value
+    }
+    return checked::ExportKind.Handle
+}
+
+fn (h: mut HeaderTypes)->use_type(
+    out: mut String,
+    m: checked::Module,
+    t: checked::Type,
+    kind: checked::ExportKind,
+    opaque_: bool,
+) {
+    h.uses->push(TypeUse{ type: t, kind: kind })
+    for let use = h.uses->pop() {
+        match use.kind {
+            checked::ExportKind.Handle => {
+                if opaque_ {
+                    let slot: ?u32 = use.type.base().named_index()
+                    if slot == null {
+                        panic("unnamed C handle")
+                    }
+                    if !h.seen[usize(slot)] {
+                        h.seen[usize(slot)] = true
+                        if !h.has_opaque {
+                            out->append("\n")
+                            h.has_opaque = true
+                        }
+                        let name: String = type_name(m, use.type.base())
+                        out->append("typedef struct ${name} ${name};\n")
+                    }
+                }
+            }
+            checked::ExportKind.Value, checked::ExportKind.Pointer => {
+                if !opaque_ {
+                    let row: ?checked::TypeDecl = m.declaration(use.type)
+                    let slot: ?u32 = use.type.named_index()
+                    if row != null && row.exported && slot != null {
+                        h->define(mut out, m, slot)
+                    }
+                }
+            }
+            checked::ExportKind.Raw => {
+                let cb: ?checked::ExportFn = export_fn_of(m, use.type)
+                if cb != null {
+                    if cb.ret != null {
+                        h.uses->push(TypeUse{ type: cb.ret, kind: return_kind(cb.ret_kind) })
+                    }
+                    let params: []checked::FuncParam = m.func_param_run(cb.params)
+                    let kinds: []checked::ExportParam = m.export_param_run(cb.kinds)
+                    for i in 0..<kinds.len() {
+                        let k: usize = kinds.len() - i - 1
+                        h.uses->push(TypeUse{ type: params[k].type, kind: kinds[k].kind })
+                    }
+                }
+            }
+            checked::ExportKind.String,
+            checked::ExportKind.Slice,
+            checked::ExportKind.MutSlice => {}
+        }
+    }
+}
+
+/// Postorder: a field's struct must be defined before its container.
+fn (h: mut HeaderTypes)->define(out: mut String, m: checked::Module, slot: u32) {
+    if h.seen[usize(slot)] {
+        return
+    }
+    h.seen[usize(slot)] = true
+    h.structs->push(StructFrame{ slot: slot, .. })
+    for h.structs.len() != 0 {
+        let at: usize = h.structs.len() - 1
+        let frame: StructFrame = h.structs[at]
+        let t = checked::Type.of_named(frame.slot)
+        let row: ?checked::TypeDecl = m.declaration(t)
+        if row == null {
+            panic("missing C struct declaration")
+        }
+        let fields: []checked::Field = m.field_run(row.fields)
+        if frame.next < fields.len() {
+            let child: ?u32 = fields[frame.next].type.named_index()
+            h.structs[at].next += 1
+            if child != null && !h.seen[usize(child)] {
+                h.seen[usize(child)] = true
+                h.structs->push(StructFrame{ slot: child, .. })
+            }
+            continue
+        }
+        h.structs->pop()
+        let name: String = type_name(m, t)
+        out->append("\ntypedef struct ${name} {\n")
+        for f in fields {
+            out->append("    ${type_name(m, f.type)} ${String.over(m.text(f.name))};\n")
+        }
+        out->append("} ${name};\n")
+    }
+}

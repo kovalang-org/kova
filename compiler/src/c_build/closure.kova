@@ -3,6 +3,7 @@
 //! header's directory where it is under it, so a closure recorded in one checkout can be
 //! checked in another.
 
+import std
 import kova_selfhost::c_table
 import kova_selfhost::store
 
@@ -61,8 +62,7 @@ pub fn validate(
     check_content: bool,
 ) bool {
     for o in mut observations {
-        let start = usize(o.path.name.start)
-        let name: []u8 = names[start..<(start + usize(o.path.name.len))]
+        let name: []u8 = path_name(names, o.path)
         let expanded: ?List<u8> = expand(root, o.path.local, name)
         if expanded == null {
             return false
@@ -82,11 +82,7 @@ pub fn validate(
         if recorded == null {
             return false
         }
-        let full: Stamp = st
-        var stamp: Stamp = full.observed()
-        if o.directory_listing {
-            stamp = full
-        }
+        let stamp: Stamp = st.observed_stamp(o.directory_listing)
         if (check_content && o.path.local) || stamp != Stamp.recorded(recorded) {
             if !check_content {
                 return false
@@ -101,5 +97,120 @@ pub fn validate(
             o.source = refreshed
         }
     }
+    return true
+}
+
+fn path_name(names: []u8, p: c_table::FilePath) []u8 in names {
+    return span_bytes(names, p.name)
+}
+
+fn span_bytes(bytes: []u8, s: c_table::Span) []u8 in bytes {
+    let at = usize(s.start)
+    return bytes[at..<(at + usize(s.len))]
+}
+
+fn (st: Stamp).observed_stamp(listing: bool) Stamp {
+    if listing {
+        return st
+    }
+    return st.observed()
+}
+
+pub enum ObjectCheck implements std::Equality {
+    Stale,
+    Held,
+    /// The record holds and has new stamps in its own checkout. Write it back.
+    Refreshed,
+}
+
+struct StampRefresh {
+    row: usize,
+    source: c_table::SourceStamp,
+}
+
+/// Whether the recorded lookups still hold in `root`. A relocated local file always proves
+/// its bytes; same-checkout local files need to do so only after a stamp change. A directory
+/// used for search need not keep its inode, but the same files (and directories) must still
+/// alias one another for include deduplication. External paths and directory listings use stamps.
+pub fn validate_object(
+    root: []u8,
+    names: []u8,
+    observations: mut []c_table::Observation,
+    moved: bool,
+) ObjectCheck {
+    var forward = Map<u64, u64>.new()
+    var backward = Map<u64, u64>.new()
+    var refresh = List<StampRefresh>.new()
+    for i, o in observations {
+        if moved && o.path.local && (o.fixed_path || o.directory_listing) {
+            return ObjectCheck.Stale
+        }
+        let expanded: ?List<u8> = expand(root, o.path.local, path_name(names, o.path))
+        if expanded == null {
+            return ObjectCheck.Stale
+        }
+        let path: List<u8> = own expanded
+        if moved && !o.path.local && is_within(root, path) {
+            return ObjectCheck.Stale
+        }
+        let current: Stamp!StatError = stat_path(path)
+        if current.error != null {
+            if current.error == StatError.Missing && o.source == null {
+                continue
+            }
+            return ObjectCheck.Stale
+        }
+        let old_source: ?c_table::SourceStamp = o.source
+        if old_source == null {
+            return ObjectCheck.Stale
+        }
+        let old: Stamp = Stamp.recorded(old_source)
+        let stamp: Stamp = current.observed_stamp(o.directory_listing)
+        if moved || stamp != old {
+            if stamp.kind != old.kind {
+                return ObjectCheck.Stale
+            }
+            if !o.path.local || o.directory_listing {
+                if stamp != old {
+                    return ObjectCheck.Stale
+                }
+            } else if stamp.kind != KIND_DIRECTORY {
+                let want: ?store::Key = old_source.digest
+                if want == null {
+                    return ObjectCheck.Stale
+                }
+                let got: store::Key!DigestError = file_digest(path, stamp)
+                if got.error != null || got != want {
+                    return ObjectCheck.Stale
+                }
+            }
+        }
+        if (
+            !same_alias(mut forward, old.inode, stamp.inode)
+            || !same_alias(mut backward, stamp.inode, old.inode)
+        ) {
+            return ObjectCheck.Stale
+        }
+        if !moved && stamp != old {
+            var newer: c_table::SourceStamp = old_source
+            stamp.record(mut newer)
+            refresh->push(StampRefresh{ row: i, source: newer })
+        }
+    }
+    for change in refresh {
+        observations[change.row].source = change.source
+    }
+    if refresh.len() != 0 {
+        return ObjectCheck.Refreshed
+    }
+    return ObjectCheck.Held
+}
+
+fn same_alias(ids: mut Map<u64, u64>, from: u64, to: u64) bool {
+    let saved: ?u64 = ids.get(from)
+    if saved != null {
+        return saved == to
+    }
+    ids->put(from, to)
     return true
 }

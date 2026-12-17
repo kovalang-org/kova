@@ -1,0 +1,165 @@
+//! Turns the host's lookups into a replayable C object closure. A depfile alone misses
+//! shadowing headers and negative `__has_include` probes.
+
+import kova_selfhost::c_table
+import kova_selfhost::host
+
+pub struct ObjectClosure {
+    pub names: List<u8> = List<u8>.new(),
+    pub observations: List<c_table::Observation> = List<c_table::Observation>.new(),
+}
+
+struct InputLookup {
+    stamp: ?Stamp,
+    changed: bool = false,
+    fixed: bool = false,
+}
+
+/// `primary` is the generated C input, if any. `outputs` and `scratch` must be verified
+/// build-private: absolute output paths and fresh directories inaccessible to other builds,
+/// with no links into input trees. Any other write attempt makes publication unsafe.
+/// The caller still needs to verify the depfile's inputs and digest local files before publishing.
+pub fn object_closure(
+    trace: host::IncludeTrace,
+    root: String,
+    primary: ?String,
+    outputs: []String,
+    scratch: []String,
+) ?ObjectClosure {
+    if trace.count == 0 {
+        return null
+    }
+    var inputs = Map<String, InputLookup>.new()
+    var listings = Map<String, Stamp>.new()
+    var buf = List<u8>.filled(host::TRACE_PATH_ROOM, 0)
+    for i in 0..<trace.count {
+        let event: host::LookupEvent = trace.event(i, mut buf)
+        if event.path_len == 0 {
+            return null
+        }
+        let path = String.over(buf[..<event.path_len])
+        if outputs.contains(path) || private_scratch(path, scratch) {
+            continue
+        }
+        if event.write_ {
+            return null
+        }
+        if event.listing {
+            let stamp = Stamp.native(event.stamp)
+            let previous: ?Stamp = listings.get(path)
+            if previous == null {
+                if listings.len() == MAX_INPUTS {
+                    return null
+                }
+                listings->put(path.clone(), stamp)
+            } else if previous != stamp {
+                return null
+            }
+            continue
+        }
+        let stamp: ?Stamp
+        if event.present {
+            stamp = Stamp.native(event.stamp)
+        } else {
+            stamp = null
+        }
+        if inputs.contains(path) {
+            let old: mut InputLookup = mut inputs->at(path)
+            old.changed = old.changed || old.stamp != stamp
+            old.fixed = old.fixed || event.fixed
+            old.stamp = stamp
+        } else {
+            if inputs.len() == MAX_INPUTS {
+                return null
+            }
+            inputs->put(path.clone(), InputLookup{ stamp: stamp, fixed: event.fixed, .. })
+        }
+    }
+    var closure = ObjectClosure{ .. }
+    for entry in inputs.entries() {
+        let path: String = entry.key
+        if primary != null && path == primary {
+            continue
+        }
+        let info: InputLookup = entry.value
+        if info.changed {
+            return null
+        }
+        let stamp: ?Stamp = info.stamp
+        if primary != null && stamp != null && stamp.kind == KIND_DIRECTORY {
+            let local: ?[]u8 = local_name(root, path)
+            if path == root || (local != null && local == ".".bytes()) {
+                continue
+            }
+        }
+        closure->add(root, path, stamp, false, info.fixed)
+    }
+    for entry in listings.entries() {
+        closure->add(root, entry.key, entry.value, true, false)
+    }
+    if closure.observations.len() == 0 || closure.observations.len() > MAX_INPUTS {
+        return null
+    }
+    if !validate(root, closure.names, mut closure.observations, false) {
+        return null
+    }
+    return closure
+}
+
+fn private_scratch(path: String, scratch: []String) bool {
+    for dir in scratch {
+        if dir == path {
+            return true
+        }
+        let tail: ?[]u8 = local_name(dir, path)
+        if tail != null {
+            for part in String.over(tail).split("/") {
+                if part == ".." {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
+fn (c: mut ObjectClosure)->add(
+    root: String,
+    path: String,
+    stamp: ?Stamp,
+    listing: bool,
+    fixed: bool,
+) {
+    let relative: ?[]u8
+    if !listing && path == root {
+        relative = "."
+    } else {
+        relative = local_name(root, path)
+    }
+    let name: []u8
+    if relative == null {
+        name = path
+    } else {
+        name = relative
+    }
+    let start = u32(c.names.len())
+    c.names->append(name)
+    let source: ?c_table::SourceStamp
+    if stamp == null {
+        source = null
+    } else {
+        source = stamp.source()
+    }
+    c.observations->push(
+        c_table::Observation{
+            path: c_table::FilePath{
+                local: relative != null,
+                name: c_table::Span{ start: start, len: u32(name.len()) },
+            },
+            source: source,
+            directory_listing: listing,
+            fixed_path: fixed && path != root,
+        },
+    )
+}

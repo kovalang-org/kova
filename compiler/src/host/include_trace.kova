@@ -1,0 +1,119 @@
+//! Observe the actual compiler and its children on a cold build. The host shim owns stops
+//! and their servicing thread; the C cache owns the policy for accepting the observations.
+
+import c
+import std
+
+/// GCC can use this stable spelling for the pwd portion of prefix-map flags.
+pub const TRACE_VIRTUAL_CWD: String = "/proc/self/cwd"
+/// Linux PATH_MAX for the lookup and the path it is relative to.
+pub const TRACE_PATH_ROOM: usize = 8192
+
+pub struct IncludeTrace implements std::Cleanup, std::AnyThread {
+    handle: ?AnyPtr = null,
+    pub count: usize = 0,
+}
+
+/// One lookup, reported with the native file stamp where it found something. The path is
+/// written separately; it is not canonicalized through links or normalized across `..`.
+pub struct LookupEvent {
+    pub path_len: usize,
+    pub present: bool,
+    pub listing: bool,
+    pub fixed: bool,
+    pub write_: bool,
+    pub stamp: [7]i64,
+}
+
+pub struct ObservedRun {
+    pub result: RunResult,
+    pub trace: IncludeTrace,
+}
+
+#c(never_blocks)
+pub fn include_trace_supported() bool {
+    return c::kova_host_trace_supported()
+}
+
+/// Runs a compiler with positive, negative and directory-listing observations where available.
+/// An empty trace is a successful fallback to an uncacheable compile, not a build failure.
+/// Resolve the command once: the launcher uses the same argv, cwd, environment and descriptors
+/// as the unobserved run, including with a supplied PATH.
+pub fn run_observed(argv: []String, options: RunOptions, io: std::Io) ObservedRun!RunError {
+    if argv.len() == 0 || options.test_timeout != null || options.program {
+        panic("expected a compiler command without a test deadline")
+    }
+    let exe: String
+    if argv[0].contains("/") {
+        exe = ""
+    } else {
+        let env: List<String>
+        if options.env == null {
+            env = environment()
+        } else {
+            env = options.env.clone()
+        }
+        let found: ?String = find_program(env, argv[0], io)
+        if found == null {
+            return RunError.System{ errno: 2 }
+        }
+        exe = own found
+    }
+    var trace = IncludeTrace{ .. }
+    if include_trace_supported() {
+        let result: RunResult!RunError = run_process(argv, options, exe, true, mut trace)
+        if result.error == null {
+            let ran: RunResult = own result
+            return ObservedRun{ result: own ran, trace: own trace }
+        }
+        if result.error != RunError.ObserverUnavailable {
+            return result.error
+        }
+    }
+    let result: RunResult = try run_process(argv, options, exe, false, mut trace)
+    return ObservedRun{ result: own result, trace: own trace }
+}
+
+#c(never_blocks)
+fn (t: mut IncludeTrace)->start(pid: i32) bool {
+    t.handle = c::kova_host_trace_start(pid)
+    return t.handle != null
+}
+
+#c(blocks)
+fn (t: mut IncludeTrace)->join() {
+    if t.handle != null {
+        t.count = c::kova_host_trace_join(t.handle)
+    }
+}
+
+#c(never_blocks)
+pub fn (t: IncludeTrace).event(at: usize, path: mut []u8) LookupEvent {
+    if at >= t.count || t.handle == null {
+        panic("trace event is out of bounds")
+    }
+    var words = [8]i64.filled(0)
+    let n: usize = c::kova_host_trace_event(
+        t.handle,
+        at,
+        mut path,
+        path.len(),
+        mut words,
+        words.len(),
+    )
+    return LookupEvent{
+        path_len: n,
+        present: (words[0] & 1) != 0,
+        listing: (words[0] & 2) != 0,
+        fixed: (words[0] & 4) != 0,
+        write_: (words[0] & 8) != 0,
+        stamp: [words[1], words[2], words[3], words[4], words[5], words[6], words[7]],
+    }
+}
+
+#c(never_blocks)
+fn (t: mut IncludeTrace)->cleanup() {
+    if t.handle != null {
+        c::kova_host_trace_free(t.handle)
+    }
+}

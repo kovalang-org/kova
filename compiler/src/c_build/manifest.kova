@@ -25,12 +25,20 @@ pub fn encode_manifest(
 ) List<u8> {
     var out = List<u8>.new()
     out->append(table_key)
+    write_observations(mut out, names, observations)
+    return out
+}
+
+fn write_path(out: mut List<u8>, names: []u8, path: c_table::FilePath) {
+    out->push(u8(path.local))
+    out->append(u32.to_little_endian(path.name.len))
+    out->append(path_name(names, path))
+}
+
+fn write_observations(out: mut List<u8>, names: []u8, observations: []c_table::Observation) {
     out->append(u32.to_little_endian(u32(observations.len())))
     for o in observations {
-        out->push(u8(o.path.local))
-        let start = usize(o.path.name.start)
-        out->append(u32.to_little_endian(o.path.name.len))
-        out->append(names[start..<(start + usize(o.path.name.len))])
+        write_path(mut out, names, o.path)
         let source: ?c_table::SourceStamp = o.source
         if source == null {
             out->push(0)
@@ -54,7 +62,6 @@ pub fn encode_manifest(
         out->push(u8(o.directory_listing))
         out->push(u8(o.fixed_path))
     }
-    return out
 }
 
 struct Cursor {
@@ -116,6 +123,27 @@ pub fn decode_manifest(bytes: own List<u8>) ?Manifest {
     for i in 0..<32 {
         key[i] = k[i]
     }
+    let got: ?List<c_table::Observation> = c->observations(bytes)
+    if got == null || c.at != bytes.len() {
+        return null
+    }
+    let observations: List<c_table::Observation> = own got
+    return Manifest{ bytes: own bytes, table_key: key, observations: own observations }
+}
+
+fn (c: mut Cursor)->path(bytes: []u8) c_table::FilePath {
+    let local: bool = c->flag(bytes)
+    return c_table::FilePath{ local: local, name: c->counted_span(bytes) }
+}
+
+fn (c: mut Cursor)->counted_span(bytes: []u8) c_table::Span {
+    let len: u32 = c->dword(bytes)
+    let start = u32(c.at)
+    c->take(bytes, usize(len))
+    return c_table::Span{ start: start, len: len }
+}
+
+fn (c: mut Cursor)->observations(bytes: []u8) ?List<c_table::Observation> {
     let n = usize(c->dword(bytes))
     // Each observation takes at least eight bytes.
     if c.bad || n > MAX_INPUTS || n > (bytes.len() - c.at) / 8 {
@@ -124,10 +152,7 @@ pub fn decode_manifest(bytes: own List<u8>) ?Manifest {
     var observations = List<c_table::Observation>.new()
     observations->reserve(n)
     for _ in 0..<n {
-        let local: bool = c->flag(bytes)
-        let len = usize(c->dword(bytes))
-        let start: usize = c.at
-        c->take(bytes, len)
+        let path: c_table::FilePath = c->path(bytes)
         let source: ?c_table::SourceStamp
         if c->flag(bytes) {
             let kind: []u8 = c->take(bytes, 1)
@@ -167,18 +192,12 @@ pub fn decode_manifest(bytes: own List<u8>) ?Manifest {
         }
         observations->push(
             c_table::Observation{
-                path: c_table::FilePath{
-                    local: local,
-                    name: c_table::Span{ start: u32(start), len: u32(len) },
-                },
+                path: path,
                 source: source,
                 directory_listing: listing,
                 fixed_path: fixed,
             },
         )
     }
-    if c.at != bytes.len() {
-        return null
-    }
-    return Manifest{ bytes: own bytes, table_key: key, observations: own observations }
+    return observations
 }

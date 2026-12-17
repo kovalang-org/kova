@@ -1,0 +1,180 @@
+//! Replay of the object cache's wire and a fresh compiler's ordered package lookups.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::host
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    if args.len() == 4 && args[1] == "sweep" {
+        try evict(args[2], args[3] == "blocked", io)
+        return
+    }
+    if args.len() != 2 {
+        panic("usage: c_objects RECORDINGS")
+    }
+    let work: String = args[1]
+    for driver in ["gcc", "clang"] {
+        try compare("${work}/${driver}", io)
+    }
+    try regressions(args[0], work, io)
+}
+
+fn compare(work: String, io: std::Io) !std::IoError {
+    if try fs::stat("${work}/skip", io) != null {
+        let why: String = try read("${work}/skip", io)
+        try stdout::print("C objects: 6 expected, 0 matched, 6 skipped, 0 unmatched (${why})\n", io)
+        return
+    }
+    let driver: String = try read("${work}/compiler", io)
+    let root = "${work}/package"
+    let out = "${work}/out/port.o"
+    let deps = "${work}/out/port.d"
+    let pwd: String = host::TRACE_VIRTUAL_CWD
+    var env = List<String>.new()
+    for setting in ["PATH=/usr/bin:/bin", "HOME=${work}", "TMPDIR=${work}/tmp", "PWD=${pwd}"] {
+        env->push(setting.clone())
+    }
+    let ran: host::ObservedRun!host::RunError = host::run_observed(
+        [
+            driver,
+            "-I.",
+            "-c",
+            "vendor/source.c",
+            "-ffile-prefix-map=${pwd}=.",
+            "-o",
+            out,
+            "-MD",
+            "-MF",
+            deps,
+        ],
+        host::RunOptions{ cwd: root, env: env, .. },
+        io,
+    )
+    if ran.error != null {
+        panic("could not start observed C compiler: ${ran.error}")
+    }
+    let run: host::ObservedRun = own ran
+    if run.result.term != host::Term.Exited{ code: 0 } {
+        panic("observed C compiler failed: ${String.over(run.result.stderr)}")
+    }
+    let closed: ?c_build::ObjectClosure = c_build::object_closure(
+        run.trace,
+        root,
+        null,
+        [],
+        ["${work}/out", "${work}/tmp"],
+    )
+    if try fs::stat("${work}/reference.deps", io) == null {
+        if closed != null {
+            panic("only the port produced a replayable closure")
+        }
+        try stdout::print(
+            "C objects ${driver}: 6 expected, 0 matched, 6 skipped, 0 unmatched (neither compiler recorded a closure)\n",
+            io,
+        )
+        return
+    }
+    let raw: String = try read("${work}/reference.deps", io)
+    let loaded: ?c_build::ObjectRecord = c_build::decode_object_record(raw.clone())
+    if loaded == null {
+        panic("invalid reference object record")
+    }
+    var record: c_build::ObjectRecord = own loaded
+    let round: List<u8> = c_build::encode_object_record(
+        record.object_name(),
+        record.recorded_root(),
+        record.names(),
+        record.observations,
+        record.read,
+    )
+    if round != raw.bytes() {
+        panic("reference object record changed bytes")
+    }
+    if closed == null {
+        panic("no replayable closure from port (${run.trace.count} events)")
+    }
+    var closure: c_build::ObjectClosure = own closed
+    for path in ["vendor/source.c", "vendor/present.h", "vendor/optional.h"] {
+        let want: ?bool = observed(record.names(), record.observations, path)
+        let got: ?bool = observed(closure.names, closure.observations, path)
+        if want == null || want != got {
+            panic("object observation differs for ${path}: reference ${want}, port ${got}")
+        }
+    }
+    if (
+        record->check(root) != c_build::ObjectCheck.Held
+        || object_check(root, mut closure) != c_build::ObjectCheck.Held
+    ) {
+        panic("a freshly compiled closure was not held")
+    }
+    try write("${root}/vendor/optional.h", "#define OFFSET 4\n", io)
+    let stale: bool = (
+        record->check(root) == c_build::ObjectCheck.Stale
+        && object_check(root, mut closure) == c_build::ObjectCheck.Stale
+    )
+    try fs::remove("${root}/vendor/optional.h", io)
+    if !stale {
+        panic("a previously missing header did not invalidate the closure")
+    }
+    let listings: usize = check_listings(record, closure)
+    let rows: usize = 6 + listings
+    try stdout::print(
+        "C objects ${driver}: ${rows} expected, ${rows} matched, 0 skipped, 0 unmatched\n",
+        io,
+    )
+}
+
+fn check_listings(reference: c_build::ObjectRecord, port: c_build::ObjectClosure) usize {
+    var want = Set<String>.new()
+    for o in reference.observations {
+        if o.directory_listing {
+            want->add(observed_name(reference.names(), o.path).clone())
+        }
+    }
+    var count: usize = 0
+    for o in port.observations {
+        if o.directory_listing {
+            let name: String = observed_name(port.names, o.path)
+            if !want.contains(name) {
+                panic("unexpected directory listing: ${name}")
+            }
+            count += 1
+        }
+    }
+    if count != want.len() {
+        panic("one or more observed directory listings are missing")
+    }
+    return count
+}
+
+fn observed_name(names: []u8, path: c_table::FilePath) String in names {
+    let start = usize(path.name.start)
+    return String.over(names[start..<(start + usize(path.name.len))])
+}
+
+fn object_check(root: String, closure: mut c_build::ObjectClosure) c_build::ObjectCheck {
+    return c_build::validate_object(root, closure.names, mut closure.observations, false)
+}
+
+fn observed(names: []u8, observations: []c_table::Observation, name: String) ?bool {
+    for o in observations {
+        let text: String = observed_name(names, o.path)
+        if o.path.local && (text == name || text == "./${name}") {
+            return o.source != null
+        }
+    }
+    return null
+}
+
+fn read(p: String, io: std::Io) String!std::IoError {
+    var file = try fs::FileReader.open(p, io)
+    return try file->read_all(4 << 20, io)
+}
+
+fn write(p: String, text: String, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}

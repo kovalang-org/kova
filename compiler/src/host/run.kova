@@ -49,6 +49,8 @@ pub enum RunError implements std::Error, std::Equality {
     },
     /// This process can't adopt orphans, which a test deadline needs.
     CaseSubreaper,
+    /// A stopped compiler could not be traced. Retry without the observer.
+    ObserverUnavailable,
 }
 
 /// `env` for a tool: `LC_ALL=C`, so what it says is in English, with ASCII quotes, whatever the
@@ -86,6 +88,17 @@ pub fn tool_env(env: []String) List<String> {
 /// signal was caught before or while it ran, so no more work starts; `Timeout` where a test
 /// deadline passed and its tree was ended.
 pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
+    var trace = IncludeTrace{ .. }
+    return try run_process(argv, options, "", false, mut trace)
+}
+
+fn run_process(
+    argv: []String,
+    options: RunOptions,
+    exe: String,
+    observe: bool,
+    trace: mut IncludeTrace,
+) RunResult!RunError {
     if check_interrupted().error != null {
         return RunError.Interrupted
     }
@@ -106,7 +119,7 @@ pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
     var streams = Streams{ out: try Pipe.open(), err: try Pipe.open() }
     how.stdout = Stream.Fd{ fd: streams.out.write }
     how.stderr = Stream.Fd{ fd: streams.err.write }
-    let started: Child!SystemError = Child.start(argv, how)
+    let started: Child!SystemError = Child.launch(argv, how, exe, observe)
     if started.error != null {
         return RunError.System{ errno: started.error.errno }
     }
@@ -114,7 +127,29 @@ pub fn run(argv: []String, options: RunOptions) RunResult!RunError {
     // The child holds the write ends now; this process's close, so the reads end with it.
     streams.out->close_write()
     streams.err->close_write()
-    var result: RunResult = try streams->watched(child.id(), options.test_timeout)
+    let tracked = Tracked.of(child.id(), false)
+    if observe && !trace->start(child.id()) {
+        // The launcher may not have stopped itself yet. Kill rather than race its stop.
+        child.signal(signal_number(0))
+        (own tracked).untrack()
+        let abandoned: Term!SystemError = child->wait()
+        if abandoned.error != null {
+            return RunError.System{ errno: abandoned.error.errno }
+        }
+        return RunError.ObserverUnavailable
+    }
+    let drained: RunResult!RunError = streams->watched(child.id(), options.test_timeout, observe)
+    if observe {
+        if drained.error != null {
+            child.signal(signal_number(0))
+        }
+        trace->join()
+    }
+    (own tracked).untrack()
+    if drained.error != null {
+        return drained.error
+    }
+    var result: RunResult = own drained
     let ended: Term!SystemError = child->wait()
     if ended.error != null {
         return RunError.System{ errno: ended.error.errno }
@@ -135,14 +170,12 @@ struct Streams {
     err: Pipe,
 }
 
-/// The child's output, read while it is tracked and its deadline watched.
-fn (s: mut Streams)->watched(pid: i32, seconds: ?u32) RunResult!RunError {
+/// The tracked child's output, read while its deadline is watched.
+fn (s: mut Streams)->watched(pid: i32, seconds: ?u32, observe: bool) RunResult!RunError {
     var result = RunResult{ term: Term.Unknown, stdout: List<u8>.new(), stderr: List<u8>.new(), .. }
-    let tracked = Tracked.of(pid, false)
-    var watch: Watch = try Watch.start(pid, seconds)
-    try s->drain(mut watch, mut result)
+    var watch: Watch = try Watch.start(pid, seconds, observe)
+    try s->drain(mut watch, observe, mut result)
     result.expired = watch.expired
-    (own tracked).untrack()
     return result
 }
 
@@ -189,9 +222,8 @@ fn (p: mut Pipe)->cleanup() {
     p->close_write()
 }
 
-/// A test's leader, watched for its exit apart from its output, until its deadline: a pidfd
-/// on Linux, a kqueue on macOS. It leaves the leader waitable, to pin its pid while its tree is
-/// reaped and keep its status for the wait.
+/// A test or observed tool's leader, watched apart from its output: a pidfd on Linux,
+/// a kqueue on macOS. It leaves the leader waitable for its caller.
 struct Watch implements std::Cleanup {
     pid: i32,
     fd: i32,
@@ -202,13 +234,18 @@ struct Watch implements std::Cleanup {
 }
 
 #c(never_blocks)
-fn Watch.start(pid: i32, seconds: ?u32) Watch!RunError {
-    if seconds == null {
+fn Watch.start(pid: i32, seconds: ?u32, observe: bool) Watch!RunError {
+    if seconds == null && !observe {
         return Watch{ pid: pid, fd: -1, deadline_ms: 0, active: false, expired: false }
     }
-    let deadline: i64 = c::kova_host_now_ms() + i64(seconds) * 1000
+    let deadline: i64
+    if seconds != null {
+        deadline = c::kova_host_now_ms() + i64(seconds) * 1000
+    } else {
+        deadline = 0
+    }
     let fd: i32 = c::kova_host_exit_watch(pid)
-    if fd == -2 {
+    if fd == -2 && !observe {
         kill_tree(pid)
         return RunError.System{ errno: 0 }
     }
@@ -227,10 +264,12 @@ fn (w: mut Watch)->cleanup() {
     }
 }
 
-/// The leader exited by its deadline: the orphans it left go.
+/// For a timed test, the orphans go when the leader exits.
 fn (w: mut Watch)->exited() {
     w.active = false
-    reap_adopted(w.pid)
+    if w.deadline_ms != 0 {
+        reap_adopted(w.pid)
+    }
 }
 
 /// The deadline passed: the leader and its tree go.
@@ -272,9 +311,12 @@ fn reap_adopted(leader: i32) {
 
 /// Reads both pipes to their ends, and watches the leader meanwhile.
 #c(blocks)
-fn (s: mut Streams)->drain(watch: mut Watch, result: mut RunResult) !RunError {
+fn (s: mut Streams)->drain(watch: mut Watch, observe: bool, result: mut RunResult) !RunError {
     var buffer = List<u8>.filled(65536, 0)
     for s.out.read != -1 || s.err.read != -1 || watch.active {
+        if observe && check_interrupted().error != null {
+            return RunError.Interrupted
+        }
         var fds = List<i32>.new()
         if s.out.read != -1 {
             fds->push(s.out.read)
@@ -282,19 +324,29 @@ fn (s: mut Streams)->drain(watch: mut Watch, result: mut RunResult) !RunError {
         if s.err.read != -1 {
             fds->push(s.err.read)
         }
+        if watch.active && watch.fd == -2 && c::kova_host_exited(watch.pid) {
+            watch->exited()
+            continue
+        }
         let timeout: i32
-        let watch_fd: i32
-        if watch.active {
+        if watch.active && watch.deadline_ms != 0 {
             let left: i64 = watch.deadline_ms - c::kova_host_now_ms()
             if left <= 0 {
                 watch->expire()
                 continue
             }
-            watch_fd = watch.fd
             timeout = i32(math_min(left, 1 << 30))
+        } else if observe {
+            // Even with no output left, allow interruption before joining the observer.
+            timeout = 100
+        } else {
+            timeout = -1
+        }
+        let watch_fd: i32
+        if watch.active {
+            watch_fd = watch.fd
         } else {
             watch_fd = -1
-            timeout = -1
         }
         let ready: i64 = c::kova_host_ready(fds, fds.len(), watch_fd, timeout)
         if ready < 0 {

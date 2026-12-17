@@ -721,10 +721,111 @@ void kova_host_restore_open_files(void) {
     setrlimit(RLIMIT_NOFILE, &now);
 }
 
+#ifdef __linux__
+static int inherit_fd(int from, int to) {
+    if (from != to) return dup2(from, to) < 0 ? errno : 0;
+    int flags = fcntl(from, F_GETFD);
+    if (flags < 0 || fcntl(from, F_SETFD, flags & ~FD_CLOEXEC) < 0) return errno;
+    return 0;
+}
+
+// A forked launcher uses only async-signal-safe calls. It never runs a shell or changes
+// the prepared argv/envp. The error pipe disappears on exec, unlike its standard streams.
+static int launch_stopped(const char *exe, char **argv, char **envp, const char *cwd, const int32_t *stdio,
+                          size_t stdio_len, const int32_t *keep, size_t keep_len, bool group,
+                          int32_t *pid, int32_t *exec_read) {
+    if (strchr(exe, '/') == NULL) return EINVAL;
+    int32_t report[2];
+    int err = kova_host_pipe(report, 2);
+    if (err != 0) return err;
+    if (report[1] < 3) {
+        int fd = fcntl(report[1], F_DUPFD_CLOEXEC, 3);
+        err = fd < 0 ? errno : 0;
+        close(report[1]);
+        if (err != 0) {
+            close(report[0]);
+            return err;
+        }
+        report[1] = fd;
+    }
+    sigset_t blocked, previous;
+    sigfillset(&blocked);
+    err = pthread_sigmask(SIG_BLOCK, &blocked, &previous);
+    if (err != 0) {
+        close(report[0]);
+        close(report[1]);
+        return err;
+    }
+    pid_t child = fork();
+    if (child != 0) {
+        err = child < 0 ? errno : 0;
+        pthread_sigmask(SIG_SETMASK, &previous, NULL);
+        close(report[1]);
+        if (err != 0) close(report[0]);
+        else {
+            *pid = child;
+            *exec_read = report[0];
+        }
+        return err;
+    }
+
+    close(report[0]);
+    // Match exec's disposition rules before signals can reach the stopped launcher.
+    struct sigaction action = {0}, old;
+    action.sa_handler = SIG_DFL;
+    sigemptyset(&action.sa_mask);
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (sigaction(sig, NULL, &old) == 0 && old.sa_handler != SIG_IGN && old.sa_handler != SIG_DFL)
+            sigaction(sig, &action, NULL);
+    }
+    if ((group && setpgid(0, 0) < 0) || (cwd != NULL && chdir(cwd) < 0)) {
+        err = errno;
+        goto failed;
+    }
+    for (size_t i = 0; i < keep_len; i++) {
+        if ((err = inherit_fd(keep[i], keep[i])) != 0) goto failed;
+    }
+    for (size_t i = 0; i < stdio_len && i < 3; i++) {
+        int from = stdio[i];
+        if (from == -1) continue;
+        if (from == -2) {
+            close((int)i);
+            continue;
+        }
+        if (from == -3) {
+            from = open("/dev/null", O_RDWR);
+            if (from < 0) {
+                err = errno;
+                goto failed;
+            }
+        }
+        err = inherit_fd(from, (int)i);
+        if (stdio[i] == -3 && from != (int)i) close(from);
+        if (err != 0) goto failed;
+    }
+    if (sigprocmask(SIG_SETMASK, &kova_host_start_mask, NULL) == 0 && kill(getpid(), SIGSTOP) == 0)
+        execve(exe, argv, envp);
+    err = errno;
+failed:;
+    int32_t failure = err;
+    while (write(report[1], &failure, sizeof failure) < 0 && errno == EINTR) {}
+    _exit(127);
+}
+#endif
+
+int32_t kova_host_exec_error(int32_t fd) {
+    int32_t err;
+    int64_t n = kova_host_read(fd, (uint8_t *)&err, sizeof err);
+    if (n < 0) return (int32_t)-n;
+    if (n == 0) return 0;
+    return n == sizeof err ? err : EIO;
+}
+
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
-                        const int32_t *keep, size_t keep_len, bool group, int32_t *pid) {
-    char *word_copy = NULL, *env_copy = NULL, *cwd_copy = NULL;
+                        const int32_t *keep, size_t keep_len, bool group, const uint8_t *exe_path, size_t exe_len,
+                        bool stopped, int32_t *pid, int32_t *exec_read) {
+    char *word_copy = NULL, *env_copy = NULL, *cwd_copy = NULL, *exe_copy = NULL;
     char **argv = kova_host_words(words, words_len, count, &word_copy);
     char **envp = environ;
     if (argv == NULL) return ENOMEM;
@@ -737,6 +838,29 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         }
     }
     int err = 0;
+    if (cwd_len > 0) {
+        cwd_copy = strndup((const char *)cwd, cwd_len);
+        if (cwd_copy == NULL) {
+            err = ENOMEM;
+            goto words;
+        }
+    }
+    if (exe_len > 0) {
+        exe_copy = strndup((const char *)exe_path, exe_len);
+        if (exe_copy == NULL) {
+            err = ENOMEM;
+            goto words;
+        }
+    }
+    const char *exe = exe_copy != NULL ? exe_copy : argv[0];
+    if (stopped) {
+#ifdef __linux__
+        err = launch_stopped(exe, argv, envp, cwd_copy, stdio, stdio_len, keep, keep_len, group, pid, exec_read);
+#else
+        err = ENOSYS;
+#endif
+        goto words;
+    }
     posix_spawn_file_actions_t actions;
     posix_spawnattr_t attr;
     if ((err = posix_spawn_file_actions_init(&actions)) != 0) goto words;
@@ -747,14 +871,7 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         (err = posix_spawnattr_setsigmask(&attr, &kova_host_start_mask)) != 0 ||
         (group && (err = posix_spawnattr_setpgroup(&attr, 0)) != 0))
         goto attr;
-    if (cwd_len > 0) {
-        cwd_copy = strndup((const char *)cwd, cwd_len);
-        if (cwd_copy == NULL) {
-            err = ENOMEM;
-            goto attr;
-        }
-        if ((err = posix_spawn_file_actions_addchdir_np(&actions, cwd_copy)) != 0) goto attr;
-    }
+    if (cwd_copy != NULL && (err = posix_spawn_file_actions_addchdir_np(&actions, cwd_copy)) != 0) goto attr;
     for (size_t i = 0; i < keep_len; i++) {
 #ifdef __linux__
         // Even dup2(fd, fd) here clears FD_CLOEXEC (a POSIX spawn file action).
@@ -771,14 +888,15 @@ int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, co
         if (err != 0) goto attr;
     }
     pid_t child;
-    err = strchr(argv[0], '/') != NULL ? posix_spawn(&child, argv[0], &actions, &attr, argv, envp)
-                                       : posix_spawnp(&child, argv[0], &actions, &attr, argv, envp);
+    err = strchr(exe, '/') != NULL ? posix_spawn(&child, exe, &actions, &attr, argv, envp)
+                                   : posix_spawnp(&child, exe, &actions, &attr, argv, envp);
     if (err == 0) *pid = (int32_t)child;
 attr:
     posix_spawnattr_destroy(&attr);
 actions:
     posix_spawn_file_actions_destroy(&actions);
 words:
+    free(exe_copy);
     free(cwd_copy);
     free(argv);
     free(word_copy);
@@ -798,6 +916,11 @@ int32_t kova_host_wait(int32_t pid, int32_t *status) {
         }
         if (errno != EINTR) return errno;
     }
+}
+
+bool kova_host_exited(int32_t pid) {
+    siginfo_t info = {0};
+    return waitid(P_PID, (id_t)pid, &info, WEXITED | WNOWAIT | WNOHANG) == 0 && info.si_pid != 0;
 }
 
 int32_t kova_host_wait_exited(int32_t pid) {
