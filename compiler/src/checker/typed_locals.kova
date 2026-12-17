@@ -20,7 +20,48 @@ import kova_selfhost::parser
 
 /// Locals and their initializers use the same plain-value transfer path.
 fn (input: BodyInput).local_value_type(t: checked::Type) bool {
-    return input.local_type(t) || t.is_float() || input.array_run_type(t)
+    return (
+        input.local_type(t)
+        || t.is_float()
+        || input.array_run_type(t)
+        || input.plain_local_optional(t)
+    )
+}
+
+/// A single absence tag on a value with a checked copy path.
+fn (input: BodyInput).plain_local_optional(t: checked::Type) bool {
+    if t.depth() != 1 {
+        return false
+    }
+    let item: checked::Type = t.item()
+    return (
+        item.is_float()
+        || input.array_run_type(item)
+        || input.installed_plain_record(item) != null
+        || (input.record_row(item) != null && input.plain_type(item))
+    )
+}
+
+/// An immutable local given a present value keeps that proof wherever it is read.
+fn (w: mut BodyWorkspace)->optional_initializer(
+    out: checked::Bodies,
+    input: BodyInput,
+    pending: PendingLocal,
+    value: checked::ExprId,
+) {
+    let ty: ?checked::Type = pending.declared
+    if ty != null && !pending.decl.mutable && input.plain_local_optional(ty) {
+        match out.expr(value).kind {
+            checked::ExprKind.Wrap => {
+                w.moves->declared(w.decls.len())
+                w.moves.flows[w.decls.len() - 1].non_null = NonNull{
+                    at: pending.decl.name.start,
+                    kind: NonNullKind.Declared,
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Resolve a closed nominal in the file's scope. The written-type reader
@@ -54,8 +95,13 @@ fn (input: BodyInput).visible_type_tree(src: diag::Source, ty: checked::Type) bo
     var seen = Set<u32>.new()
     for let next = pending->pop() {
         let base: checked::Type = next.base()
-        if base.is_union() || base == checked::ERR {
+        if base == checked::ERR {
             return false
+        }
+        if base.is_union() {
+            pending->push(base.union_value())
+            pending->push(base.union_error())
+            continue
         }
         let i: ?u32 = base.named_index()
         if i == null || seen.contains(i) {
@@ -125,27 +171,37 @@ fn (input: mut BodyInput)->written_local_name(
             return pointer
         }
     }
-    // Compound non-nominal types have their own contextual readers.
-    if (
-        bare.starts_with("[")
-        || bare.starts_with("?")
-        || bare.starts_with("List<")
-        || bare.contains("!")
-        || bare.contains("(")
-    ) {
-        return null
-    }
-    let ty: ?checked::Type = try input->visible_nominal(src, bare, start + u32(optional))
-    if ty == null {
-        return null
-    }
-    if input.enum_row(ty, true) != null {
-        if optional {
-            return ty.optional()
+    // Use the written-type reader for composed types, but only take rows
+    // that the body's binding and transfer paths know how to use.
+    if text.contains("!") || optional || text.contains("::") {
+        if !bare.starts_with("[_]") {
+            let composed: ?checked::Type = try input->call_written_type(src, text, start)
+            if composed != null && input.visible_type_tree(src, composed) {
+                if (
+                    input.scalar_result(composed)
+                    || input.local_value_type(composed)
+                    || composed == checked::STRING
+                    || input.types.capability(composed) != null
+                ) {
+                    return composed
+                }
+            }
         }
-        return ty
+        return null
     }
-    if !optional && (input.record_row(ty) != null || input.installed_plain_record(ty) != null) {
+    // Other compound types have their own contextual readers.
+    if bare.starts_with("[") || bare.starts_with("List<") || bare.contains("(") {
+        return null
+    }
+    let ty: ?checked::Type = try input->visible_nominal(src, text, start)
+    if (
+        ty != null
+        && (
+            input.enum_row(ty, true) != null
+            || input.record_row(ty) != null
+            || input.installed_plain_record(ty) != null
+        )
+    ) {
         return ty
     }
     return null
