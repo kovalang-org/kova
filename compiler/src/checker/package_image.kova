@@ -27,6 +27,8 @@ pub struct PackageImage {
     generic: bool = false,
     // The functions and instances the image reaches, once its types are.
     walk: ?WitnessReplay = null,
+    // The functions that implement an interface, by position in `functions`.
+    implementing: List<usize> = List<usize>.new(),
     // The std templates the walk specializes, after `functions` (std_instances).
     std_templates: List<StdTemplate> = List<StdTemplate>.new(),
     std_owners: Map<usize, String> = Map<usize, String>.new(),
@@ -147,6 +149,13 @@ fn (image: mut PackageImage)->publish_types(
             }
         }
     }
+    if walk.implementing_unreached() {
+        return CheckGap.of(
+            units[0].src,
+            0,
+            "a function that implements an interface, reached by no other",
+        )
+    }
     image->name_std_owners(mut types, walk)
     image.walk = own walk
     image.prefix_types = types.frozen_len()
@@ -161,6 +170,18 @@ fn (image: mut PackageImage)->publish_types(
         var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
         if layout == null {
             layout = local_record_type(mut image.module, units, packages, types, slot)
+        }
+        if layout == null {
+            let sigs: []PublishedSignature = image.sigs[0..]
+            layout = local_interface_type(
+                mut image.module,
+                units,
+                packages,
+                types,
+                sigs,
+                image.prefix,
+                slot,
+            )
         }
         if layout == null {
             return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
@@ -233,11 +254,14 @@ fn (image: mut PackageImage)->instantiate(
         image->load_std_templates(mut reach, library, mut templates)
     }
     image.demand_template_types(mut types, first_template)
-    if image.generic {
+    reach->note_package_interfaces(types, image.sigs)
+    // An interface value takes its table from the walk.
+    if image.generic || reach.has_borrows() {
         reach->resolve(mut image.module.bodies, mut types, image.sigs, roots)
     } else {
         reach->close_calls(roots)
     }
+    reach->keep_implementing(image.implementing[0..])
     return reach
 }
 
@@ -296,13 +320,14 @@ pub fn (image: own PackageImage).finish() ?checked::Module {
         }
         m->add_function(row)
     }
+    let tables: checked::Run<checked::Table> = published_tables(mut m, walk)
     m.image = checked::Image{
         std_link: checked::Run<checked::Text>{ .. },
         snapshot: [16]u8.filled(0),
         prefix_functions: image.prefix,
         prefix_types: image.prefix_types,
         main: main,
-        tables: checked::Run<checked::Table>{ .. },
+        tables: tables,
         thunks: checked::Run<checked::Thunk>{ .. },
         fn_entries: checked::Run<checked::FnEntry>{ .. },
         hashing: image.hashing,

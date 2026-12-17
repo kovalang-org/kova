@@ -7,6 +7,17 @@ import kova_selfhost::diag
 struct CheckedInterfaces {
     gap: ?CheckGap = null,
     fixed_by: Map<u32, String> = Map<u32, String>.new(),
+    // The body-less slots of the package's interfaces, in slot order.
+    slots: List<InterfaceSlot> = List<InterfaceSlot>.new(),
+}
+
+// A slot of an interface's table, or a function it requires of the type
+// itself, with the declaration its signature is from: `unit` and
+// `name_start`, or null for the `format` of `std::Format`.
+struct InterfaceSlot {
+    callee: Callee,
+    unit: ?u32,
+    name_start: u32,
 }
 
 struct InterfaceMember {
@@ -41,7 +52,6 @@ fn interface_method_index(jobs: []PackageJob, units: []Unit) Map<String, usize> 
 
 fn check_package_interfaces(
     units: []Unit,
-    native: bool,
     first_slot: u32,
     declared: mut Declared,
     types: mut TypeStore,
@@ -50,9 +60,6 @@ fn check_package_interfaces(
     inventory: mut CheckInventory,
 ) CheckedInterfaces!RowError {
     var out = CheckedInterfaces{ .. }
-    if native {
-        return out
-    }
     let first: u32 = types.frozen_len()
     let at: List<DeclAt> = declared_at(units)
     var members = Map<u32, List<InterfaceMember>>.new()
@@ -88,17 +95,16 @@ fn check_package_interfaces(
                     diags.items->keep_first(before)
                 } else {
                     for slot in list {
-                        signatures.attached->push(
-                            slot.dispatch(next_slot, owner, d.value.public, u32(a.unit), u.src),
+                        let callee: Callee = slot.dispatch(
+                            next_slot,
+                            owner,
+                            d.value.public,
+                            u32(a.unit),
+                            u.src,
                         )
+                        out->add_slot(mut signatures, own callee, slot.unit, slot.decl.name.start)
                         next_slot += 1
                     }
-                    // The default is in every dispatch table but is not a
-                    // member the implementor has to write.
-                    signatures.attached->push(
-                        default_format_slot(next_slot, owner, u32(a.unit), u.src),
-                    )
-                    next_slot += 1
                     members->put(owner, own list)
                 }
             }
@@ -115,25 +121,32 @@ fn check_package_interfaces(
         types,
         mut diags,
     )
-    for j in 0..<at.len() {
+    // As Zig's `interfaceSigs`: after every interface's own functions, each
+    // interface's inherited ones, then the `format` of `std::Format`, which
+    // is in every table but is not a function the implementor has to write.
+    for j, a in at {
         let k: u32 = first + u32(j)
         let all: ?List<InterfaceMember> = full.get(k)
         let mine: ?List<InterfaceMember> = members.get(k)
-        if all == null || mine == null {
+        if mine == null {
             continue
         }
-        for slot in all[mine.len()..] {
-            signatures.attached->push(
-                slot.dispatch(
+        if all != null {
+            for slot in all[mine.len()..] {
+                let callee: Callee = slot.dispatch(
                     next_slot,
                     k,
                     types.row(k).public,
                     slot.unit,
                     units[usize(slot.unit)].src,
-                ),
-            )
-            next_slot += 1
+                )
+                out->add_slot(mut signatures, own callee, slot.unit, slot.decl.name.start)
+                next_slot += 1
+            }
         }
+        let format: Callee = default_format_slot(next_slot, k, u32(a.unit), units[a.unit].src)
+        out->add_slot(mut signatures, own format, null, 0)
+        next_slot += 1
     }
     let jobs: []PackageJob = signatures.functions.jobs[0..]
     let methods: Map<String, usize> = interface_method_index(jobs, units)
@@ -392,6 +405,16 @@ fn (member: InterfaceMember).dispatch(
         },
         ..
     }
+}
+
+fn (out: mut CheckedInterfaces)->add_slot(
+    signatures: mut PackageSignatures,
+    callee: own Callee,
+    unit: ?u32,
+    name_start: u32,
+) {
+    signatures.attached->push(callee.clone())
+    out.slots->push(InterfaceSlot{ callee: own callee, unit: unit, name_start: name_start })
 }
 
 fn default_format_slot(slot: u32, owner: u32, file: u32, src: diag::Source) Callee {

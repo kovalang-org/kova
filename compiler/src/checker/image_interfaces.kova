@@ -1,0 +1,214 @@
+//! The interfaces of an executable image, as Zig's checker publishes them:
+//! each interface's row with its slots and the interfaces it extends
+//! (`layoutDecls`), a dispatch row for each slot after the written
+//! functions, the functions that implement an interface as reached, and
+//! the tables `instantiate` makes, each after those of its ancestors.
+
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::package
+
+// After the written functions, the slots of the package's interfaces, in
+// slot order: a dispatch has formal locals and its boundary signature but no
+// statements. The functions that implement an interface are reached, as
+// Zig's image reaches them, with what they call.
+fn (image: mut PackageImage)->publish_interface_slots(
+    input: BodyInput,
+    units: []Unit,
+    interfaces: CheckedInterfaces,
+) ?CheckGap!RowError {
+    if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
+        return null
+    }
+    for entry in interfaces.fixed_by.entries() {
+        let local: ?usize = local_function(image.prefix, image.functions.len(), entry.key)
+        if local != null {
+            image.implementing->push(local)
+        }
+    }
+    if interfaces.slots.len() == 0 {
+        return null
+    }
+    let layouts: Layouts = input.types.layouts()
+    let format: ?StdFile = try input.types.std_format_source()
+    for s in interfaces.slots {
+        let c: Callee = s.callee
+        let unit: usize = usize(s.unit ?? 0)
+        if c.slot != image.prefix + u32(image.functions.len()) {
+            return CheckGap.of(
+                units[unit].src,
+                s.name_start,
+                "interface slots after a function the image lacks",
+            )
+        }
+        if c.kind != SignatureKind.Dispatch {
+            return CheckGap.of(
+                units[unit].src,
+                s.name_start,
+                "an interface's function on the type itself in an executable",
+            )
+        }
+        // The namespace and file of the declaration a slot's signature is
+        // from: an inherited slot's interface, or `std` for `format`.
+        let space: String
+        let file: String
+        let at: diag::LineCol
+        if s.unit != null {
+            let src: diag::Source = units[unit].src
+            space = image_namespace(src, input.packages)
+            file = src.name.clone()
+            at = src.line_col(s.name_start)
+        } else if format != null {
+            space = "S${identity_part(format.module)}"
+            file = format.name.clone()
+            at = diag::LineCol{ line: 0, col: 0 }
+        } else {
+            return CheckGap.of(
+                units[0].src,
+                0,
+                "the `format` slot of an interface without `std::Format`",
+            )
+        }
+        let decl: TypeRow = input.types.row(c.owner ?? 0)
+        let nominal: String = "${image_namespace(record_source(units, decl.src) ?? units[0].src, input.packages)}${identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
+        let identity: String = "V${space}M${nominal}${identity_part(c.short)}"
+        let sig: PublishedSignature = input.types.slot_signature(c)
+        let loc = checked::Loc{
+            file: image.module->intern(file),
+            line: at.line,
+            col: at.col,
+            in_std: s.unit == null,
+        }
+        var row: checked::Function = input.dispatch_function(
+            mut image.module,
+            layouts,
+            sig.clone(),
+            identity,
+            loc,
+            false,
+        )
+        if s.unit == null {
+            // The installed prefix keeps no `std` source, so the place of
+            // `std::Format`'s `format` is unknown here. Nothing lowers a
+            // dispatch's location.
+            row.loc = null
+        }
+        image.functions->push(row)
+        image.sigs->push(own sig)
+    }
+    return null
+}
+
+fn local_function(prefix: u32, written: usize, slot: u32) ?usize {
+    if slot < prefix || usize(slot - prefix) >= written {
+        return null
+    }
+    return usize(slot - prefix)
+}
+
+// A slot's signature as the image's walk reads it: the interface names it,
+// as in `Source.bias`.
+fn (types: TypeStore).slot_signature(c: Callee) PublishedSignature {
+    var place: u8 = 0
+    for k, p in checked::RESULT_PLACES {
+        if p == c.place {
+            place = u8(k)
+        }
+    }
+    let owner: u32 = c.owner ?? 0
+    return PublishedSignature{
+        name: "${types.row(owner).name}.${c.short}",
+        short: c.short.clone(),
+        owner: c.owner,
+        on_value: c.on_value,
+        kind: c.kind,
+        params: c.types.params.clone(),
+        ret: c.types.ret,
+        view: c.view,
+        iterator_: c.iterator_,
+        place: place,
+        ..
+    }
+}
+
+// The file of `std` that declares `std::Format`.
+fn (types: TypeStore).std_format_source() ?StdFile!RowError {
+    let prefix: ?Prefix = types.installed()
+    let format: ?u32 = try types.std_decl("std::Format")
+    if prefix == null || format == null {
+        return null
+    }
+    let src: SourceRef = (try prefix.type_row(format)).src
+    match src {
+        SourceRef.Std => {
+            let files: StdFiles = prefix.std_files()
+            if usize(src.index) < files.len() {
+                return files.at(usize(src.index)).clone()
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// The row of a package's interface: its table's slots, by function slot,
+// and every interface it extends, nearest first. Null for any other row.
+fn local_interface_type(
+    m: mut checked::Module,
+    units: []Unit,
+    packages: package::Packages,
+    types: TypeStore,
+    sigs: []PublishedSignature,
+    prefix: u32,
+    slot: u32,
+) ?checked::TypeDecl {
+    let row: TypeRow = types.row(slot)
+    if row.iface == null || row.open || row.generic != null || row.args.len() != 0 {
+        return null
+    }
+    let src: ?diag::Source = record_source(units, row.src)
+    if src == null {
+        return null
+    }
+    var slots = List<u32>.new()
+    for i in slots_of(sigs, slot) {
+        slots->push(prefix + i)
+    }
+    let identity: String = "N${image_namespace(src, packages)}${identity_part(row.declared_name.clone() ?? row.name.clone())}0:"
+    return checked::TypeDecl{
+        identity: m->intern(identity),
+        name: m->intern(row.name),
+        fields: image_fields(mut m, row.fields),
+        variants: null,
+        interface_: checked::Interface{
+            slots: m.bodies->add_words(slots[0..]),
+            ancestors: m.bodies->add_words(row.implemented[0..]),
+        },
+        needs_drop: !types.is_plain(checked::Type.of_named(slot)),
+        ..
+    }
+}
+
+// The tables the walk made, each with its slots' functions and its
+// ancestors' tables; none while one of them cannot be published.
+fn published_tables(m: mut checked::Module, walk: WitnessReplay) checked::Run<checked::Table> {
+    if !walk.tables_published() {
+        return checked::Run<checked::Table>{ .. }
+    }
+    var rows = List<checked::Table>.new()
+    for t in walk.witness_tables() {
+        let methods: ?List<?u32> = t.methods
+        if methods == null {
+            panic("a published witness table without its functions")
+        }
+        rows->push(
+            checked::Table{
+                iface: t.iface,
+                impl: t.impl,
+                fns: m->add_optional_slots(methods[0..]),
+                bases: m.bodies->add_words(t.bases[0..]),
+            },
+        )
+    }
+    return m->add_tables(rows[0..])
+}

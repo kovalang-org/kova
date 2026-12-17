@@ -56,6 +56,8 @@ pub struct WitnessTable {
     pub impl: checked::Type,
     // Null when the walk can project reach but cannot publish this table.
     pub methods: ?List<?u32>,
+    // The table of each interface `iface` extends, nearest first.
+    pub bases: List<u32> = List<u32>.new(),
 }
 
 // The table selected for one borrow in a concrete instance. The checked
@@ -103,8 +105,12 @@ pub struct WitnessReplay {
     tests: List<VisitRow> = List<VisitRow>.new(),
     later: List<usize> = List<usize>.new(),
     tables: List<WitnessTable> = List<WitnessTable>.new(),
+    // The interfaces whose tables this walk can build.
     flat_interfaces: Set<u32> = Set<u32>.new(),
     incomplete_tables: bool = false,
+    // A function reached only by implementing an interface needs a table
+    // or an instance its body names.
+    implementing_gap: bool = false,
     published: List<usize> = List<usize>.new(),
     instances: List<WitnessInstance> = List<WitnessInstance>.new(),
     type_words: List<checked::Type> = List<checked::Type>.new(),
@@ -164,6 +170,83 @@ pub fn (w: mut WitnessReplay)->note_interfaces(
 
 pub fn (w: WitnessReplay).witness_tables() []WitnessTable in w {
     return w.tables[0..]
+}
+
+// Every interface of the package has its table built, after the tables of
+// the interfaces it extends.
+pub fn (w: mut WitnessReplay)->note_package_interfaces(
+    types: TypeStore,
+    sigs: []PublishedSignature,
+) {
+    for sig in sigs {
+        let owner: ?u32 = sig.owner
+        if sig.kind == SignatureKind.Dispatch && owner != null && owner >= types.frozen_len() {
+            w.flat_interfaces->add(owner)
+        }
+    }
+}
+
+pub fn (w: WitnessReplay).tables_published() bool {
+    return !w.incomplete_tables
+}
+
+// Whether a body or test gives a value where an interface is taken.
+pub fn (w: WitnessReplay).has_borrows() bool {
+    for d in w.demands {
+        match d {
+            WitnessDemand.Borrow => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Zig's image reaches each function that implements an interface, with
+// what it calls, after the walk: no table or instance is made for them.
+pub fn (w: mut WitnessReplay)->keep_implementing(roots: []usize) {
+    var fresh = List<usize>.new()
+    for k in roots {
+        if !w.rows[k].reached {
+            fresh->push(k)
+        }
+    }
+    if fresh.len() == 0 {
+        return
+    }
+    let before: List<bool> = w.reached_rows()
+    w->close_calls(fresh[0..])
+    var gap: bool = false
+    for i, row in w.rows {
+        if !row.reached || before[i] {
+            continue
+        }
+        let run: checked::Range = row.demands
+        for k in run.start..<(run.start + run.len) {
+            let d: WitnessDemand = w.demands[usize(k)]
+            match d {
+                WitnessDemand.Borrow => gap = true
+                WitnessDemand.Call => {
+                    if d.call.type_args.len != 0 {
+                        gap = true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    w.implementing_gap = gap
+}
+
+fn (w: WitnessReplay).reached_rows() List<bool> {
+    var out = List<bool>.new()
+    for row in w.rows {
+        out->push(row.reached)
+    }
+    return out
+}
+
+pub fn (w: WitnessReplay).implementing_unreached() bool {
+    return w.implementing_gap
 }
 
 pub fn (w: WitnessReplay).reached(signature: usize) bool {
@@ -1100,6 +1183,7 @@ fn (w: mut WitnessReplay)->table_for(
     }
     let owner: ?u32 = impl.named_index()
     var methods = List<?u32>.new()
+    var bases = List<u32>.new()
     var complete: bool = false
     if owner != null {
         let row: TypeRow = types.row(owner)
@@ -1109,8 +1193,20 @@ fn (w: mut WitnessReplay)->table_for(
             && impl.depth() == 0
             && row.is_decl(owner)
             && row.generic == null
-            && row.implemented.contains(iface)
+            && types.record_reaches(row, iface)
         )
+        // As Zig's `tableOf`, the tables of the interfaces `iface` extends
+        // are made first.
+        if w.flat_interfaces.contains(iface) {
+            let ancestors: List<u32> = types.row(iface).implemented.clone()
+            for a in ancestors {
+                let base: u32 = w->table_for(types, sigs, a, impl, live)
+                if w.tables[usize(base)].methods == null {
+                    complete = false
+                }
+                bases->push(base)
+            }
+        }
         for x in slots_of(sigs, iface) {
             let want: PublishedSignature = sigs[usize(x)]
             // The implicit formatter occupies a slot but names no function.
@@ -1143,11 +1239,13 @@ fn (w: mut WitnessReplay)->table_for(
     let k = u32(w.tables.len())
     // A projected table may omit ancestors. Do not publish later table
     // ordinals once their positions in the concrete table run are unknown.
-    if complete {
-        w.tables->push(WitnessTable{ iface: iface, impl: impl, methods: own methods })
+    if complete && !w.incomplete_tables {
+        w.tables->push(
+            WitnessTable{ iface: iface, impl: impl, methods: own methods, bases: own bases },
+        )
     } else {
         w.incomplete_tables = true
-        w.tables->push(WitnessTable{ iface: iface, impl: impl, methods: null })
+        w.tables->push(WitnessTable{ iface: iface, impl: impl, methods: null, .. })
     }
     return k
 }
