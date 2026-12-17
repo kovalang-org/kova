@@ -1,0 +1,179 @@
+import std
+import std::fs
+import std::testing
+import std::time
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::host
+
+struct FailingProduct implements std::Reader {
+    input: host::ProductInput,
+    calls: u32 = 0,
+}
+
+fn (from: mut FailingProduct)->read(buf: mut []u8, io: std::Io) ?[]u8!std::IoError in buf {
+    from.calls += 1
+    if from.calls == 2 {
+        return std::IoError.Device
+    }
+    return try from.input->read(mut buf, io)
+}
+
+fn fail_second_product_read(
+    input: own host::ProductInput,
+    to: mut host::ProductWriter,
+    io: std::Io,
+) !std::IoError {
+    var from = FailingProduct{ input: own input, .. }
+    let failed: !std::IoError = copy_product_chunks(mut from, mut to, io)
+    testing::expect(from.calls == 2 && failed.error == std::IoError.Device)
+    if failed.error != null {
+        return failed.error
+    }
+}
+
+struct DecliningProduct implements ProductProducer {
+    wrote: bool = false,
+}
+
+fn (p: mut DecliningProduct)->emit(file: mut std::Writer, io: std::Io) bool!std::IoError {
+    try file->write("declined bytes", io)
+    p.wrote = true
+    return false
+}
+
+test "a producer uses the opened stage even after the destination is renamed and recreated" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let dest = "${folder}/dest"
+    let moved = "${folder}/moved"
+    try fs::mkdir(dest, io)
+    var outputs: BuildOutputs = try build_pair(dest, io)
+    try fs::rename(dest, moved, io)
+    let replacement = "${dest}/${outputs.stage_name}"
+    let original = "${moved}/${outputs.stage_name}"
+    try fs::mkdir(replacement, io)
+    try put_product("${replacement}/mine", "not yours", io)
+    try outputs.write_product(0, "complete bytes", 0o640, io)
+    var declined = DecliningProduct{ .. }
+    testing::expect(!(try outputs.stream_product(0, 0o600, mut declined, io)))
+    testing::expect(declined.wrote)
+    testing::expect((try get_product("${original}/one", io)) == "complete bytes")
+    try expect_only_product(original, "one", io)
+    var report = ""
+    try outputs.write_product(1, "second product", 0o644, io)
+    try outputs->publish(mut report, std::Stop.new(), io)
+    (own outputs).finish()
+    testing::expect((try get_product("${moved}/one", io)) == "complete bytes")
+    testing::expect((try fs::lstat("${dest}/one", io)) == null)
+    try expect_only_product(replacement, "mine", io)
+    try fs::remove_tree(folder, io)
+}
+
+test "product copies refuse a symlink and a FIFO without touching either or staging bytes" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let target = "${folder}/target"
+    let link = "${folder}/link"
+    let fifo = "${folder}/fifo"
+    try put_product(target, "untouched", io)
+    try fs::symlink("target", link, io)
+    let ran: host::RunResult = try host::run(["mkfifo", fifo.clone()], host::RunOptions{ .. })
+    testing::expect(ran.term == (host::Term.Exited{ code: 0 }))
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    let refused_link: !host::FileFailure = outputs.copy_product(0, link, io)
+    let refused_pipe: !host::FileFailure = outputs.copy_product(0, fifo, io)
+    testing::expect(
+        refused_link.error != null && refused_link.error.cause == host::Cause.SymLinkLoop,
+    )
+    testing::expect(
+        refused_pipe.error != null && refused_pipe.error.cause == host::Cause.BadPathName,
+    )
+    testing::expect((try get_product(target, io)) == "untouched")
+    testing::expect((try fs::readlink(link, io)) == "target")
+    let pipe_info: ?fs::Stat = try fs::lstat(fifo, io)
+    testing::expect(pipe_info != null && pipe_info.kind == fs::Kind.Other)
+    let remaining: ?List<fs::DirEntry> = try fs::readdir("${folder}/${outputs.stage_name}", io)
+    testing::expect(remaining != null && remaining.len() == 0)
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
+}
+
+test "a same-filesystem product move preserves the source mtime and permission bits" (io: std::Io) {
+    let folder: String = try fs::mkdtemp(io)
+    let source = "${folder}/source"
+    try put_product(source, "rename bytes", io)
+    let before: fs::Stat = try age_product(source, io)
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    try outputs.move_product(0, source, io)
+    testing::expect((try fs::lstat(source, io)) == null)
+    testing::expect((try get_product(outputs.staged(0), io)) == "rename bytes")
+    let after: ?fs::Stat = try fs::stat(outputs.staged(0), io)
+    testing::expect(after != null && after.mode == before.mode && after.mtime == before.mtime)
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
+}
+
+test "an EXDEV copy leaves both older outputs and its source intact on a second-read failure" (
+    io: std::Io,
+) {
+    if (
+        c_build::host_target().os == c_table::Os.Macos || (try fs::realpath("/dev/shm", io)) == null
+    ) {
+        // No second writable filesystem is assumed on macOS or Linux without shm.
+        return
+    }
+    let folder: String = try fs::mkdtemp(io)
+    let shared = "/dev/shm/kova-product-${output_nonce(io)}"
+    let shm: host::WrittenDir = try host::WrittenDir.open("/dev/shm")
+    try shm.create_dir(shared, 0o700)
+    let source = "${shared}/source"
+    let probe = "${shared}/probe"
+    try put_product(probe, "probe", io)
+    let outputs: BuildOutputs = try build_pair(folder, io)
+    let from: host::WrittenDir = try host::WrittenDir.open(shared)
+    let cross: !host::SystemError = from.transfer("probe", outputs.stage, "probe", false)
+    testing::expect(cross.error != null && host::errno_name(cross.error.errno) == "XDEV")
+    try put_product(source, "portable bytes", io)
+    let before: fs::Stat = try age_product(source, io)
+    let dest = "${folder}/one"
+    try put_product(dest, "published bytes", io)
+    try outputs.write_product(0, "prior stage", 0o600, io)
+    let failed: !host::FileFailure = outputs.move_product_with(
+        0,
+        source,
+        fail_second_product_read,
+        io,
+    )
+    testing::expect(failed.error != null && failed.error.cause == host::Cause.InputOutput)
+    testing::expect((try get_product(source, io)) == "portable bytes")
+    testing::expect((try get_product(dest, io)) == "published bytes")
+    testing::expect((try get_product(outputs.staged(0), io)) == "prior stage")
+    try expect_only_product("${folder}/${outputs.stage_name}", "one", io)
+
+    try outputs.move_product(0, source, io)
+    testing::expect((try fs::lstat(source, io)) == null)
+    testing::expect((try get_product(outputs.staged(0), io)) == "portable bytes")
+    let after: ?fs::Stat = try fs::stat(outputs.staged(0), io)
+    testing::expect(after != null && after.mode == before.mode && after.mtime > before.mtime)
+    (own outputs).finish()
+    try fs::remove_tree(shared, io)
+    try fs::remove_tree(folder, io)
+}
+
+fn expect_only_product(dir: String, name: String, io: std::Io) !std::IoError {
+    let remaining: ?List<fs::DirEntry> = try fs::readdir(dir, io)
+    testing::expect(remaining != null && remaining.len() == 1 && remaining[0].name == name)
+}
+
+fn age_product(path: String, io: std::Io) fs::Stat!std::IoError {
+    try fs::chmod(path, 0o751, io)
+    try fs::set_mtime(path, time::now(io) - 30s, io)
+    let info: ?fs::Stat = try fs::stat(path, io)
+    if info == null {
+        return std::IoError.NotFound
+    }
+    return info
+}

@@ -1458,6 +1458,32 @@ int32_t kova_host_sync_file(int32_t fd) {
     return result == 0 ? 0 : errno;
 }
 
+int32_t kova_host_open_product(int32_t dir, const char *name, uint32_t *mode) {
+    int fd;
+    do fd = openat(dir, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -errno;
+    struct stat st;
+    const int err = fstat(fd, &st) < 0 ? errno : !S_ISREG(st.st_mode) ? EINVAL : 0;
+    if (err == 0) {
+        *mode = st.st_mode & 07777;
+        return fd;
+    }
+    close(fd);
+    return -err;
+}
+
+int32_t kova_host_create_product(int32_t dir, const char *name, uint32_t mode) {
+    int fd;
+    do fd = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    while (fd < 0 && errno == EINTR);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t kova_host_set_file_mode(int32_t fd, uint32_t mode) {
+    return fchmod(fd, mode) == 0 ? 0 : errno;
+}
+
 int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {
     char *z = strndup((const char *)path, path_len);
     if (z == NULL) return -ENOMEM;

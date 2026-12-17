@@ -1,0 +1,226 @@
+//! Finish writing a product before it becomes eligible for set publication.
+
+import std
+import std::path
+import kova_selfhost::host
+
+/// Stage bytes under the output's name, using `mode` less the umask.
+pub fn (outputs: BuildOutputs).write_product(
+    index: usize,
+    bytes: []u8,
+    mode: u32,
+    io: std::Io,
+) !host::FileFailure {
+    var stage: ProductStage = try outputs.open_product(index, mode, io)
+    let written: !std::IoError = stage.file->write(bytes, io)
+    try outputs.finish_product(index, own stage, true, written.error, null, io)
+}
+
+/// A producer writes directly to a private file. False declines the product.
+pub interface ProductProducer {
+    fn (producer: mut Self)->emit(file: mut std::Writer, io: std::Io) bool!std::IoError
+}
+
+/// Stage a generated product as it is written. False leaves the earlier stage alone.
+pub fn (outputs: BuildOutputs).stream_product(
+    index: usize,
+    mode: u32,
+    producer: mut ProductProducer,
+    io: std::Io,
+) bool!host::FileFailure {
+    var stage: ProductStage = try outputs.open_product(index, mode, io)
+    let result: bool!std::IoError = producer->emit(mut stage.file, io)
+    return try outputs.finish_product(
+        index,
+        own stage,
+        result.error == null && result,
+        result.error,
+        null,
+        io,
+    )
+}
+
+/// Copy a private regular product without consuming it, keeping its permission bits.
+pub fn (outputs: BuildOutputs).copy_product(
+    index: usize,
+    source: String,
+    io: std::Io,
+) !host::FileFailure {
+    let doing: host::Doing = outputs.product_doing(index)
+    let from: ProductSource = try open_product_source(source, doing, io)
+    try outputs.copy_product_from(index, own from.file, copy_product_bytes, io)
+}
+
+/// Take a private tool product. A same-filesystem rename preserves the inode
+/// and mtime. An EXDEV copy has a fresh mtime and preserves the source's mode,
+/// rather than creating with the requested output mode less the umask.
+pub fn (outputs: BuildOutputs).move_product(
+    index: usize,
+    source: String,
+    io: std::Io,
+) !host::FileFailure {
+    try outputs.move_product_with(index, source, copy_product_bytes, io)
+}
+
+type ProductCopy = fn(own host::ProductInput, mut host::ProductWriter, std::Io) !std::IoError
+
+fn (outputs: BuildOutputs).move_product_with(
+    index: usize,
+    source: String,
+    copy: ProductCopy,
+    io: std::Io,
+) !host::FileFailure {
+    let doing: host::Doing = outputs.product_doing(index)
+    let from: ProductSource = try open_product_source(source, doing, io)
+    try product_status(from.file.sync().error, doing)
+    try check_output_stop(doing, io)
+    let moved: !host::SystemError = from.dir.transfer(
+        from.name,
+        outputs.stage,
+        outputs.members[index].name,
+        false,
+    )
+    if moved.error == null {
+        return
+    }
+    if host::errno_name(moved.error.errno) != "XDEV" {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(moved.error) }
+    }
+    try outputs.copy_product_from(index, own from.file, copy, io)
+    // The previous result is returned before reaching here on a failed copy.
+    try product_status(from.dir.remove(from.name, false).error, doing)
+}
+
+struct ProductSource {
+    dir: host::WrittenDir,
+    name: String,
+    file: host::ProductInput,
+}
+
+fn open_product_source(
+    source: String,
+    doing: host::Doing,
+    io: std::Io,
+) ProductSource!host::FileFailure {
+    try check_output_stop(doing, io)
+    let dir: host::WrittenDir!host::SystemError = host::WrittenDir.open(path::dirname(source))
+    if dir.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(dir.error) }
+    }
+    let name: String = path::basename(source)
+    let file: host::ProductInput!host::SystemError = dir.open_product(name)
+    if file.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(file.error) }
+    }
+    return ProductSource{ dir: own dir, name: name.clone(), file: own file }
+}
+
+fn (outputs: BuildOutputs).copy_product_from(
+    index: usize,
+    from: own host::ProductInput,
+    copy: ProductCopy,
+    io: std::Io,
+) !host::FileFailure {
+    let mode: u32 = from.mode
+    var stage: ProductStage = try outputs.open_product(index, 0o600, io)
+    let copied: !std::IoError = copy(own from, mut stage.file, io)
+    try outputs.finish_product(index, own stage, true, copied.error, mode, io)
+}
+
+fn copy_product_bytes(
+    from: own host::ProductInput,
+    to: mut host::ProductWriter,
+    io: std::Io,
+) !std::IoError {
+    var input: host::ProductInput = own from
+    try copy_product_chunks(mut input, mut to, io)
+}
+
+fn copy_product_chunks(from: mut std::Reader, to: mut std::Writer, io: std::Io) !std::IoError {
+    var buf = List<u8>.filled(64 * 1024, 0)
+    for {
+        let chunk: ?[]u8 = try from->read(mut buf, io)
+        if chunk == null {
+            return
+        }
+        try to->write(chunk, io)
+    }
+}
+
+struct ProductStage {
+    name: String,
+    file: host::ProductWriter,
+}
+
+fn (outputs: BuildOutputs).open_product(
+    index: usize,
+    mode: u32,
+    io: std::Io,
+) ProductStage!host::FileFailure {
+    let doing: host::Doing = outputs.product_doing(index)
+    let name = ".product-${output_nonce(io)}"
+    try check_output_stop(doing, io)
+    let file: host::ProductWriter!host::SystemError = outputs.stage.create_product(name, mode)
+    if file.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(file.error) }
+    }
+    return ProductStage{ name: own name, file: own file }
+}
+
+fn (outputs: BuildOutputs).finish_product(
+    index: usize,
+    stage: own ProductStage,
+    ready: bool,
+    issue: ?std::IoError,
+    mode: ?u32,
+    io: std::Io,
+) bool!host::FileFailure {
+    let done: bool!host::FileFailure = outputs.commit_product(index, stage, ready, issue, mode, io)
+    if done.error != null || !done {
+        // The open staging directory survives a rename. Cleanup ignores stop.
+        if outputs.stage.remove(stage.name, false).error != null {}
+    }
+    if done.error != null {
+        return done.error
+    }
+    return done
+}
+
+fn (outputs: BuildOutputs).commit_product(
+    index: usize,
+    stage: ProductStage,
+    ready: bool,
+    issue: ?std::IoError,
+    mode: ?u32,
+    io: std::Io,
+) bool!host::FileFailure {
+    let doing: host::Doing = outputs.product_doing(index)
+    if issue != null {
+        let system: ?host::SystemError = stage.file.failure
+        if system != null {
+            return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(system) }
+        }
+        return host::FileFailure.at(doing, issue)
+    }
+    if !ready {
+        return false
+    }
+    try check_output_stop(doing, io)
+    try product_status(stage.file.seal(mode).error, doing)
+    try check_output_stop(doing, io)
+    try product_status(
+        outputs.stage.transfer(stage.name, outputs.stage, outputs.members[index].name, false).error,
+        doing,
+    )
+    return true
+}
+
+fn product_status(issue: ?host::SystemError, doing: host::Doing) !host::FileFailure {
+    if issue != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(issue) }
+    }
+}
+
+fn (outputs: BuildOutputs).product_doing(index: usize) host::Doing {
+    return build_writing(outputs.members[index].shown, outputs.dest_path)
+}
