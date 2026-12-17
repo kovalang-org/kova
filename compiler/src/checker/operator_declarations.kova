@@ -529,6 +529,101 @@ pub fn register_operator(
     operators->push(own accepted)
 }
 
+fn diagnose_operator_method(
+    src: diag::Source,
+    f: ast::Fn,
+    sig: SignatureTypes,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    if (
+        !f.on_value
+        || f.iterator_
+        || f.view != null
+        || f.place != null
+        || f.arrow
+        || f.type_params.len() != 0
+    ) {
+        return
+    }
+    let name: String = f.name.text(src)
+    let op: ast::Operator
+    match name {
+        "plus" => op = ast::Operator.Add
+        "minus" => op = ast::Operator.Sub
+        "times" => op = ast::Operator.Mul
+        "negated" => op = ast::Operator.Neg
+        "eq", "equal", "equals", "eql", "is_equal", "isEqual" => op = ast::Operator.Eq
+        "lt", "less", "less_than", "lessThan" => op = ast::Operator.Lt
+        _ => return
+    }
+    let unary: bool = op == ast::Operator.Neg
+    if (unary && f.params.len() != 1) || (!unary && f.params.len() != 2) {
+        return
+    }
+    for i, p in f.params {
+        if p.mode != null || sig.params[i].type == checked::ERR {
+            return
+        }
+    }
+    let ret: ?ast::Name = f.ret
+    let out: checked::Type = sig.ret ?? checked::ERR
+    if ret == null || out == checked::ERR {
+        return
+    }
+    let left: checked::Type = sig.params[0].type
+    let right: checked::Type = right_operand(sig.params)
+    if op.is_comparison() {
+        if left != right || out != checked::BOOL {
+            return
+        }
+    } else {
+        let scale: bool = types.operator_number(right)
+        if (
+            left == checked::BOOL
+            || types.operator_number(left)
+            || !types.operator_plain(left)
+            || !types.operator_plain(out)
+        ) {
+            return
+        }
+        if (
+            !unary
+            && (
+                right == checked::BOOL
+                || !types.operator_plain(right)
+                || (scale && op != ast::Operator.Mul)
+            )
+        ) {
+            return
+        }
+        if operator_result_shape(op, left, right, out, scale) != null {
+            return
+        }
+    }
+    let symbol: String = op.symbol()
+    let header = ast::FnHeader{
+        operator: op,
+        name: symbol.clone(),
+        params: f.params.clone(),
+        ret: ret.text(src).clone(),
+        ..
+    }
+    let visibility: String
+    if f.public {
+        visibility = "pub "
+    } else {
+        visibility = ""
+    }
+    diags->add(
+        src,
+        f.name.start,
+        "operator-name",
+        "`${name}` has the shape of `${symbol}`; an operator is declared and used by its symbol",
+        "write `${visibility}${header.render(src)}` and use `${symbol}` at its calls",
+    )
+}
+
 fn right_operand(params: []ParamType) checked::Type {
     if params.len() == 1 {
         return checked::VOID

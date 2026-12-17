@@ -4,6 +4,7 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 import std
 
 const FORMAT_PIECE_BYTES: usize = 80
@@ -61,21 +62,96 @@ fn (w: mut BodyWorkspace)->format_next(
             }
         }
     }
-    let value: checked::ExprId
     if s.erred {
-        value = w->err(mut out)
-    } else {
-        let run: checked::Run<checked::Piece> = out->add_pieces(w.format_pieces.items()[s.base..])
-        value = out->add_expr(
-            checked::Expr{
-                type: checked::STRING,
-                kind: checked::ExprKind.Interp{ out: null, pieces: run },
-                ..
-            },
-        )
+        w.format_pieces->cut(s.base)
+        return w->err(mut out)
     }
-    w.format_pieces->cut(s.base)
-    return value
+    return w->interpolation(mut out, s.base)
+}
+
+fn (w: mut BodyWorkspace)->debug_line(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    d: ast::DebugPrint,
+    value: checked::ExprId,
+) ?checked::ExprId!BodyError {
+    let expr: checked::Expr = out.expr(value)
+    if expr.type == checked::ERR {
+        return null
+    }
+    let prefix: String = "${src.name}:${src.line_col(d.start).line}:"
+    let source: ast::ExprRef = d.value.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(source).kind
+    let base: usize = w.format_pieces.len()
+    match kind {
+        ast::ExprKind.String => {
+            let text: String = src.spelling(kind.bytes)
+            let line: String
+            if text.len() == 0 {
+                line = "${prefix}\n"
+            } else {
+                line = "${prefix} ${text}\n"
+            }
+            w.format_pieces->push(checked::Piece.Bytes{ text: out->intern(line) })
+        }
+        ast::ExprKind.Interp => {
+            let text: checked::Text = out->intern("${prefix} ")
+            w.format_pieces->push(checked::Piece.Bytes{ text: text })
+            match expr.kind {
+                checked::ExprKind.Interp => {
+                    for piece in out.piece_run(expr.kind.pieces) {
+                        w.format_pieces->push(piece)
+                    }
+                }
+                _ => panic("a checked interpolation has no pieces")
+            }
+            w.format_pieces->push(checked::Piece.Bytes{ text: out->intern("\n") })
+        }
+        _ => {
+            let t: checked::Type = expr.type
+            if (
+                !t.is_number()
+                && t != checked::BOOL
+                && t != checked::STRING
+                && input.types.pointee(t) == null
+            ) {
+                w.refused = "debug printing a value outside the primitive formatting slice"
+                return BodyError.OutsideSlice
+            }
+            let shown: String = parser::one_line(source_of(src, arena, d.value))
+            w.format_pieces->push(
+                checked::Piece.Bytes{ text: out->intern("${prefix} ${shown} = ") },
+            )
+            w.format_pieces->push(
+                checked::Piece.Value{
+                    expr: value,
+                    spec: checked::Spec{ literal: true, .. },
+                    width: null,
+                    places: null,
+                    loc: w.loc(src, arena.expr(d.value).start),
+                },
+            )
+            w.format_pieces->push(checked::Piece.Bytes{ text: out->intern("\n") })
+            if !w.formats.contains(t) {
+                w.formats->push(t)
+            }
+        }
+    }
+    return w->interpolation(mut out, base)
+}
+
+fn (w: mut BodyWorkspace)->interpolation(out: mut checked::Bodies, base: usize) checked::ExprId {
+    let run: checked::Run<checked::Piece> = out->add_pieces(w.format_pieces.items()[base..])
+    w.format_pieces->cut(base)
+    return out->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.Interp{ out: null, pieces: run },
+            ..
+        },
+    )
 }
 
 fn (w: mut BodyWorkspace)->format_child(s: PendingFormat, turn: FormatTurn, e: ast::ExprRef) {

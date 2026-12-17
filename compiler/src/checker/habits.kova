@@ -1358,6 +1358,37 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "formats.text_call", "formats.format_call", "formats.zig_format" => {
             return try w->start_format_habit(src, arena, input, s, args, line, handler, mut diags)
         }
+        "flags.schema_call" => {
+            let bind: FixModule = input.scope.fix_module(input.modules, "std::flags")
+            let import_line: ?String = bind.import_line
+            let hint: String
+            if import_line != null {
+                hint = habit_import_hint(import_line)
+            } else {
+                hint = ""
+            }
+            let error: diag::Diagnostic = habit_error(
+                src,
+                s.missing_at(),
+                "unknown-function",
+                "${s.missing()}: the parser reads conventions; your code decides which flags and values to accept",
+                "write `var parser = ${bind.name}::Parser.with_program(args)`, then `for let arg = try parser->next()` and handle each flag or positional in the loop${hint}",
+            )
+            return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
+        }
+        "crypto.password_call" => {
+            if src.in_std {
+                return null
+            }
+            let error: diag::Diagnostic = habit_error(
+                src,
+                s.missing_at(),
+                "unknown-function",
+                s.missing(),
+                s.password_habit_fix(input),
+            )
+            return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
+        }
         "crypto.stream_constructor" => {
             return try w->digest_constructor_habit(src, arena, input, s, args, line, mut diags)
         }
@@ -1382,6 +1413,29 @@ fn (w: mut BodyWorkspace)->habit_turn(
     }
     w.refused = "another language's `${s.what()}`, which the habit `${handler}` reads"
     return BodyError.OutsideSlice
+}
+
+// Password records aren't raw key bytes or bcrypt. Don't guess an edit.
+fn (s: HabitShape).password_habit_fix(input: BodyInput) String {
+    let hash: String = "try crypto::hash_password(pw, io)"
+    let verify: String = "try crypto::verify_password(pw, stored)"
+    let steps: String
+    let qualifier: String = last_name(s.qualifier)
+    if qualifier == "bcrypt" {
+        if s.name == "CompareHashAndPassword" || s.name == "checkpw" || s.name == "compare" {
+            steps = "check new PHC records with `${verify}`; existing bcrypt records need a separate migration verifier"
+        } else {
+            steps = "write new PHC records with `${hash}`, without a salt or rounds argument; existing bcrypt records need a separate migration verifier"
+        }
+    } else if qualifier == "argon2" && s.name != "IDKey" {
+        steps = "write with `${hash}`, check with `${verify}` (password first, error on refusal), and check for an upgrade, not just different parameters, with `try crypto::password_needs_rehash(stored)`"
+    } else {
+        steps = "for password storage, write with `${hash}`; for raw key bytes in an existing protocol, std has no equivalent here"
+    }
+    if input.imports("std::crypto") {
+        return steps
+    }
+    return "${steps}; add `import std::crypto`"
 }
 
 // The clock row's broad qualifiers also spell unrelated calls in other

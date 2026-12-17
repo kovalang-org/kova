@@ -64,16 +64,6 @@ fn check_function_signature(
         }
         let short: String = f.name.text(src)
         let row: TypeRow = types.row(i)
-        if (
-            f.on_value
-            && !f.iterator_
-            && f.view == null
-            && f.place == null
-            && !f.arrow
-            && operator_method_name(short)
-        ) {
-            return signature_gap("operator naming on an attached function")
-        }
         if short == "copy" || short == "clone" || short == "cleanup" {
             return signature_gap("copy or cleanup method validation")
         }
@@ -129,8 +119,12 @@ fn check_function_signature(
                 )
             }
         } else if (
-            name == "unknown-type"
-            && recoverable_unknown_type(f, src, file, names, mut diags.items[j])
+            name == "constraint-type"
+            || (is_main && name == "error-type")
+            || (
+                name == "unknown-type"
+                && recoverable_unknown_type(f, src, file, names, mut diags.items[j])
+            )
         ) {
             poison = true
         } else if name != "missing-import" {
@@ -149,7 +143,11 @@ fn check_function_signature(
     if type_gap != null {
         return signature_gap(type_gap.clone())
     }
-    if is_main && !entry_signature(f, src, sig, types, mut diags) {
+    if (
+        is_main
+        && !is_test_file(src.name)
+        && !entry_signature(f, src, sig, types, poison, mut diags)
+    ) {
         return signature_gap("entry point signature validation")
     }
     if sig.params.len() != 0 && !f.on_value && operator == null && f.exported == null {
@@ -758,24 +756,6 @@ fn operator_label(op: ast::Operator, sig: SignatureTypes, types: TypeStore) Stri
     return "${left} ${op.symbol()} ${types.type_name(sig.params[1].type)}"
 }
 
-// These names can require an operator declaration rather than a method.
-fn operator_method_name(name: String) bool {
-    return (
-        name == "plus"
-        || name == "minus"
-        || name == "times"
-        || name == "negated"
-        || name == "eq"
-        || name == "equal"
-        || name == "equals"
-        || name == "eql"
-        || name == "is_equal"
-        || name == "lt"
-        || name == "less"
-        || name == "less_than"
-    )
-}
-
 struct PackageJob {
     unit: usize,
     decl: usize,
@@ -786,6 +766,11 @@ struct PackageJob {
     slot: u32,
     callee: ?Callee = null,
     test_param: ?checked::Type = null,
+}
+
+struct TestSite {
+    unit: usize,
+    start: u32,
 }
 
 struct PackageFunctions {
@@ -828,7 +813,7 @@ fn collect_package_signatures(
     var methods = Set<String>.new()
     var exports = Map<String, ExportSite>.new()
     var usage = List<CheckGap>.new()
-    var test_names = Set<String>.new()
+    var test_names = Map<String, TestSite>.new()
     // Collect every signature before checking constants or bodies.
     for k, u in units {
         let c_at: ?u32 = declared.files[k].c_import
@@ -841,8 +826,33 @@ fn collect_package_signatures(
                     let f: ast::Fn = d.value
                     let short: String = f.name.text(u.src)
                     let in_test: bool = is_test_file(u.src.name)
-                    let named_entry: bool = f.owner == null && f.operator == null && short == "main"
-                    let main_: bool = named_entry && (u.src.root || u.src.is_program()) && !in_test
+                    let named_entry: bool = (
+                        f.owner == null && f.operator == null && short == "main" && !u.src.in_std
+                    )
+                    let entry_module: bool = u.src.root || u.src.is_program()
+                    let main_: bool = named_entry && entry_module
+                    if named_entry {
+                        if !entry_module {
+                            diags->add(
+                                u.src,
+                                f.name.start,
+                                "main-place",
+                                "`main` starts a program, so it is in the package's root module, the files directly in `src/`, or directly in a program's `cmd/<name>/` folder; this file is in `${u.src.module}`",
+                                "move `main` to a file directly in `src/`, as `src/main.kova`, which imports this module for what it needs",
+                            )
+                        } else if in_test {
+                            let base: usize = u.src.name.last_index_of("/") ?? 0
+                            let end: usize = base + (u.src.name[base..].index_of(".test.") ?? 0)
+                            let stem: String = u.src.name[..<end]
+                            diags->add(
+                                u.src,
+                                f.name.start,
+                                "main-place",
+                                "`main` starts a program, and a test file is built only for its tests",
+                                "move `main` to `${stem}.kova`, or to another file of the module that isn't a test file",
+                            )
+                        }
+                    }
                     let before: usize = diags.items.len()
                     let admission: FunctionAdmission = try check_function_signature(
                         units,
@@ -872,17 +882,6 @@ fn collect_package_signatures(
                             return gap
                         }
                         diags.items->keep_first(before)
-                        continue
-                    }
-                    if named_entry && !main_ {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.name.start,
-                            "entry point placement",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
                         continue
                     }
                     let exported: ?u32 = f.exported
@@ -945,6 +944,7 @@ fn collect_package_signatures(
                             continue
                         }
                     } else if owner != null {
+                        diagnose_operator_method(u.src, f, callee.types, types, mut diags)
                         let key: String = "${owner}:${short}"
                         if methods.contains(key) {
                             let gap: CheckGap = CheckGap.of(
@@ -1004,16 +1004,29 @@ fn collect_package_signatures(
                 ast::Decl.Test => {
                     let t: ast::Test = d.value
                     let key: String = "${u.src.module}\x00${t.name}"
-                    if !is_test_file(u.src.name) || test_names.contains(key) {
-                        let gap: CheckGap = CheckGap.of(
+                    if !is_test_file(u.src.name) {
+                        let stem: String = u.src.name[..<(u.src.name.len() - ".kova".len())]
+                        diags->add(
                             u.src,
                             t.start,
-                            "misplaced or duplicate test declaration",
+                            "test-placement",
+                            "a `test` block can only be in a `.test.kova` file",
+                            "move it to `${stem}.test.kova`",
                         )
-                        if inventory->stop(gap, "test body") {
-                            return gap
-                        }
-                        continue
+                    }
+                    let previous: ?TestSite = test_names.get(key)
+                    if previous != null {
+                        let src: diag::Source = units[previous.unit].src
+                        let line: u32 = src.line_col(previous.start).line
+                        diags->add(
+                            u.src,
+                            t.name_start,
+                            "duplicate-test",
+                            "a test named \"${t.name}\" already exists, at ${src.name}:${line}",
+                            "give each test its own name",
+                        )
+                    } else {
+                        test_names->put(own key, TestSite{ unit: k, start: t.start })
                     }
                     let before: usize = diags.items.len()
                     let type: ?checked::Type = test_signature(
@@ -1037,7 +1050,6 @@ fn collect_package_signatures(
                         diags.items->keep_first(before)
                         continue
                     }
-                    test_names->add(own key)
                     jobs->push(
                         PackageJob{
                             unit: k,
@@ -1232,6 +1244,7 @@ fn entry_signature(
     src: diag::Source,
     sig: SignatureTypes,
     types: TypeStore,
+    poison: bool,
     diags: mut diag::DiagnosticList,
 ) bool {
     if f.iterator_ || f.view != null || f.place != null {
@@ -1388,8 +1401,7 @@ fn entry_signature(
                 "there is no type `int`: `main` returns its exit status as a `u8`, from 0 to 255",
                 fix.clone(),
             )
-            // The body checker cannot recover a signature with an error type.
-            return ret != checked::ERR
+            return ret != checked::ERR || poison
         }
         if ret == null {
             return false
