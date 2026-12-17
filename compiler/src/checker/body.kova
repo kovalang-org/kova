@@ -382,6 +382,12 @@ enum CheckFrame {
         state: PendingFormat,
         turn: FormatTurn,
     },
+    /// An independent operand of a rejected process read or write.
+    ProcessOperand {
+        operand: ast::ExprRef,
+        report: ?u32,
+        result: bool,
+    },
     /// Read constant `k` at `node` once its value is worked out.
     ConstRead {
         node: ast::ExprRef,
@@ -619,8 +625,8 @@ pub struct BodyWorkspace {
     /// The call allowed to name an iterator, while its header is checked.
     iterator_header: ?ast::ExprRef = null,
     iterator_body: bool = false,
-    /// Where a habit fix can give the entry point its last parameter, `io`.
-    main_io_at: ?u32 = null,
+    /// Where a habit can insert `args` first on `main` (or `io` when empty).
+    main_args_at: ?u32 = null,
     /// The next outlined pass in this body or the innermost iterator pass.
     outline: u32 = 0,
     /// The body uses a form whose facts this port does not yet seal.
@@ -774,7 +780,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.fixed_signature = false
     w.iterator_header = null
     w.iterator_body = false
-    w.main_io_at = null
+    w.main_args_at = null
     w.outline = 0
     w.receiver_method = null
     w.mem_imported = false
@@ -1053,7 +1059,7 @@ fn (w: mut BodyWorkspace)->walk(
             w.iterator_body = decl.value.iterator_
             let f: ast::Fn = decl.value
             if input.is_main {
-                w.main_io_at = main_io_at(source, f)
+                w.main_args_at = main_args_at(source, f)
             }
             w.fixed_signature = (
                 f.on_value || f.exported != null || f.iterator_ || f.operator != null
@@ -1765,6 +1771,16 @@ fn (w: mut BodyWorkspace)->statement(
                 w.refused = "an assignment that runs a `go` statement"
                 return BodyError.OutsideSlice
             }
+            if w->process_assignment(
+                source,
+                arena,
+                input,
+                a.target.strip_parens(arena),
+                a.value,
+                scope,
+            ) {
+                return
+            }
             let op: ?ast::BinOp = a.op
             // `x.* = v`, and C's `*x = v`, write the whole value through `x`.
             let star: ?ast::ExprRef = c_star(arena, a.target)
@@ -2045,6 +2061,7 @@ fn (w: mut BodyWorkspace)->resume(
                         input,
                         rest,
                         rest.then.read,
+                        rest.then.report,
                         ty,
                         mut diagnostics,
                     )
@@ -2063,6 +2080,12 @@ fn (w: mut BodyWorkspace)->resume(
                 v,
                 mut diagnostics,
             )
+        }
+        CheckFrame.ProcessOperand => {
+            w.release(frame.report, mut diagnostics)
+            if frame.result {
+                value.* = w->err(mut out)
+            }
         }
         CheckFrame.Member => {
             let field: checked::ExprId = try w->field_read(

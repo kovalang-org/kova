@@ -1,6 +1,5 @@
-//! Foreign calls that read this program's environment or process ID. The
-//! replacements take `Io` without adding an error result. A parent's ID
-//! has no replacement.
+//! Foreign reads of the environment, process ID and command line. The
+//! environment and PID replacements take `Io` without adding an error result.
 
 import std
 import kova_selfhost::ast
@@ -12,13 +11,13 @@ enum ProcessRead implements std::Equality {
     ParentPid,
     Environ,
     Variable,
+    Args,
 }
 
 /// Keep only the first Io and the first two non-capability arguments. The
 /// second non-capability argument supplies a default only if it is text.
 struct ProcessReadArgs {
     job: ProcessRead,
-    report: u32,
     io: ?ast::ExprRef = null,
     key: ?ast::ExprRef = null,
     fallback: ?ast::ExprRef = null,
@@ -37,37 +36,41 @@ fn (w: mut BodyWorkspace)->process_read(
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
     let go: bool = s.name == "Getenv"
-    let why: String
-    match job {
-        ProcessRead.Pid => why = "this program's process id is `process::pid(io)`, a `u32`"
-        ProcessRead.ParentPid => {
-            why = "a pid this program didn't start may be reused under it, so the parent's has no function"
+    let error: diag::Diagnostic
+    if job == ProcessRead.Args {
+        error = w.argv_diagnostic(
+            src,
+            arena,
+            input,
+            s.node,
+            s.missing_at(),
+            "unknown-function",
+            s.what(),
+            false,
+        )
+    } else {
+        let why: String
+        match job {
+            ProcessRead.Args => panic("command-line advice has its own message")
+            ProcessRead.Pid => why = PID_WHAT
+            ProcessRead.ParentPid => why = PARENT_WHY
+            ProcessRead.Environ => why = ENVIRON_WHAT
+            ProcessRead.Variable => why = VARIABLE_WHAT
         }
-        ProcessRead.Environ => {
-            why = "the whole environment is `env::all(io)`, a `Map<String, String>` copied from it; one variable is `env::get(name, io)`"
-        }
-        ProcessRead.Variable => {
-            why = "one variable of this program's environment is `env::get(name, io)`, a `?String`, null where it isn't set"
-        }
+        error = habit_error(src, s.missing_at(), "unknown-function", "${s.missing()}: ${why}", "")
     }
-    let read = ProcessReadArgs{ job: job, report: u32(w.held.len()), go: go, .. }
-    let error: diag::Diagnostic = habit_error(
-        src,
-        s.missing_at(),
-        "unknown-function",
-        "${s.missing()}: ${why}",
-        "",
-    )
+    let read = ProcessReadArgs{ job: job, go: go, .. }
     if args.len() == 0 {
         diags.items->push(try w->process_read_fix(src, arena, input, s.node, read, own error))
         return CallStart.Failed
     }
+    let held_at: u32 = u32(w.held.len())
     w.held->push(own error)
     let alone = AloneArgs{
         node: s.node,
         next: 0,
         line: line,
-        then: AloneThen.ProcessRead{ read: read },
+        then: AloneThen.ProcessRead{ read: read, report: held_at },
         callbacks: false,
         ..
     }
@@ -76,10 +79,11 @@ fn (w: mut BodyWorkspace)->process_read(
 
 /// The argument itself, not a subexpression, can read a capability or a text
 /// literal even though the ordinary expression slice does not admit them.
-fn (w: BodyWorkspace).is_process_read_operand(arena: ast::Arena, node: ast::ExprRef) bool {
+fn (w: BodyWorkspace).is_process_operand(arena: ast::Arena, node: ast::ExprRef) bool {
     for parent in w.frames.items().reversed() {
         match parent {
             CheckFrame.Done => continue
+            CheckFrame.ProcessOperand => return parent.operand.strip_parens(arena) == node
             CheckFrame.Alone => {
                 match parent.alone.then {
                     AloneThen.ProcessRead => {
@@ -100,6 +104,14 @@ fn (w: BodyWorkspace).is_process_read_operand(arena: ast::Arena, node: ast::Expr
     return false
 }
 
+/// A `null` in a rejected process form needs no type of its own.
+fn process_alone_hint(arena: ast::Arena, operand: ast::ExprRef) ?checked::Type {
+    if null_at(arena, [operand]) != null {
+        return checked::ERR
+    }
+    return alone_hint(arena, operand)
+}
+
 fn process_read_operand(arena: ast::Arena, call: AloneArgs, at: u32) ast::ExprRef {
     return alone_operand(arena, call_args(arena, call.node)[usize(at)])
 }
@@ -111,6 +123,7 @@ fn (w: mut BodyWorkspace)->process_read_next(
     input: BodyInput,
     rest: AloneArgs,
     previous: ProcessReadArgs,
+    held_at: u32,
     t: checked::Type,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
@@ -130,11 +143,11 @@ fn (w: mut BodyWorkspace)->process_read_next(
         }
     }
     var next: AloneArgs = rest
-    next.then = AloneThen.ProcessRead{ read: read }
+    next.then = AloneThen.ProcessRead{ read: read, report: held_at }
     if w->schedule_alone(arena, next) {
         return null
     }
-    let error: diag::Diagnostic = w.held[usize(read.report)].clone()
+    let error: diag::Diagnostic = w.held[usize(held_at)].clone()
     diags.items->push(try w->process_read_fix(src, arena, input, rest.node, read, own error))
     if !rest.line {
         return w->err(mut out)
@@ -150,12 +163,36 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     read: ProcessReadArgs,
     error: own diag::Diagnostic,
 ) diag::Diagnostic!BodyError {
-    var diagnostic: diag::Diagnostic = own error
+    if read.job == ProcessRead.Args {
+        return error
+    }
     if read.job == ProcessRead.ParentPid {
-        diagnostic.fix = "give this program what it needs of its parent as an argument or an environment variable; this program's own is `process::pid(io)`"
+        var diagnostic: diag::Diagnostic = own error
+        diagnostic.fix = PARENT_FIX
         return diagnostic
     }
-    if read.job == ProcessRead.Variable && read.key == null {
+    let key: ?String
+    let operand: ?ast::ExprRef = read.key
+    if operand == null {
+        key = null
+    } else {
+        key = source_of(src, arena, operand)
+    }
+    return try w->process_value_fix(src, arena, input, node, read, key, own error)
+}
+
+/// Build the same qualified replacement for a call, field or index read.
+fn (w: mut BodyWorkspace)->process_value_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    read: ProcessReadArgs,
+    key: ?String,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    var diagnostic: diag::Diagnostic = own error
+    if read.job == ProcessRead.Variable && key == null {
         diagnostic.fix = "write `env::get(name, io)`, with `import std::env` at the top of the file"
         return diagnostic
     }
@@ -177,14 +214,15 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     var note = ""
     match read.job {
         ProcessRead.Pid => text = "${bind.name}::pid(${cap})"
-        ProcessRead.ParentPid => panic("the parent's ID has no replacement")
+        ProcessRead.ParentPid, ProcessRead.Args => {
+            panic("a process read without an I/O replacement")
+        }
         ProcessRead.Environ => text = "${bind.name}::all(${cap})"
         ProcessRead.Variable => {
-            let key: ?ast::ExprRef = read.key
             if key == null {
                 panic("a variable read without a key")
             }
-            let name: String = source_of(src, arena, key)
+            let name: String = key
             if read.go {
                 diagnostic.message->append("; Go's empty text there is `?? \"\"`")
             }
@@ -214,8 +252,8 @@ fn (w: mut BodyWorkspace)->process_read_fix(
         passed == null
         && (local == null || input.types.capability(w.decls[local].type) != "std::Io")
     ) {
-        let at: ?u32 = w.main_io_at
-        if at == null || local != null {
+        let at: ?u32 = w.main_args_at
+        if at == null || input.params.len() != 0 || local != null {
             w.refused = "a process read whose fix must find or pass `io` beyond the entry point"
             return BodyError.OutsideSlice
         }
@@ -258,19 +296,4 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     diagnostic.fix = "${replacement.words}${note}${declaration}"
     diagnostic.edit = own replacement.edit
     return diagnostic
-}
-
-/// On `main` the caller is start-up, so giving it `io` needs no call edits.
-/// This slice changes an empty parameter list; a signature with command-line
-/// arguments is outside the current body checker.
-fn main_io_at(src: diag::Source, f: ast::Fn) ?u32 {
-    if f.params.len() != 0 {
-        return null
-    }
-    let start: usize = usize(f.name.start)
-    let open: ?usize = src.text[start..<usize(f.open)].index_of("(")
-    if open == null {
-        return null
-    }
-    return u32(start + open + 1)
 }

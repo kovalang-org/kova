@@ -1,0 +1,1 @@
+Foreign process and environment values, indexed reads and immutable environment writes. The receipt also checks a real receiver named `process`, a bound `std::env` alias, and the order of nested operand diagnostics.
