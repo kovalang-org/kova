@@ -26,6 +26,7 @@ pub struct Constant {
     pub name: ast::Name,
     /// Its value as written.
     pub written: ast::ExprRef,
+    annotation: ?ast::Name = null,
     pub type: checked::Type,
     pub value: checked::Int128 = checked::Int128{ .. },
     /// Folded fields of a plain record, independent of the scratch checked rows.
@@ -77,6 +78,7 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
                 var row = Constant{
                     name: d.value.name,
                     written: d.value.value,
+                    annotation: written,
                     type: checked::ERR,
                     public: d.value.public,
                     ..
@@ -86,22 +88,12 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
                     row.why = "a constant with no type written"
                 } else {
                     let text: String = written.text(src)
-                    let t: ?checked::Type = checked::Type.from_name(text)
-                    if t != null && scalar(t) {
+                    let t: ?checked::Type = input->constant_type(src, text)
+                    if t != null {
                         row.type = t
                     } else {
-                        let list: ?checked::Type!BodyError = input.types->local_list_type(text)
-                        if list.error == null && list != null {
-                            row.type = list
-                        } else {
-                            let record: ?checked::Type = input.constant_record_type(src, text)
-                            if record != null {
-                                row.type = record
-                            } else {
-                                row.state = ConstState.Refused
-                                row.why = "a constant of a type other than an integer, `bool`, a scalar `List` or a plain record of scalars"
-                            }
-                        }
+                        row.state = ConstState.Refused
+                        row.why = "a constant of a type other than an integer, `bool`, a scalar `List` or a plain record of scalars"
                     }
                 }
                 if out.by_name.get(name) == null {
@@ -129,6 +121,26 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
         }
     }
     return out
+}
+
+fn (input: mut BodyInput)->constant_type(src: diag::Source, text: String) ?checked::Type {
+    let builtin: ?checked::Type = checked::Type.from_name(text)
+    if builtin != null && scalar(builtin) {
+        return builtin
+    }
+    let alias: ?u32!BodyError = input.written_alias(src, text)
+    if alias.error == null && alias != null {
+        let t: ?checked::Type = input.alias_targets.get(alias)
+        if t != null && (scalar(t) || input.types.scalar_list(t) || input.constant_record(src, t)) {
+            return t
+        }
+        return null
+    }
+    let list: ?checked::Type!BodyError = input.types->local_list_type(text)
+    if list.error == null && list != null {
+        return list
+    }
+    return input.constant_record_type(src, text)
 }
 
 /// Work out every constant of `file`, in declaration order, reporting each
@@ -287,13 +299,21 @@ fn (w: mut BodyWorkspace)->check_list_constant(
                     }
                     _ => return BodyError.OutsideSlice
                 }
-                let local: String = ast::to_snake_case(w.constants.rows[usize(k)].name.text(src))
+                let row: Constant = w.constants.rows[usize(k)]
+                let local: String = ast::to_snake_case(row.name.text(src))
+                let annotation: ?ast::Name = row.annotation
+                let shown: String
+                if annotation == null {
+                    shown = name.clone()
+                } else {
+                    shown = annotation.text(src).clone()
+                }
                 diags->add(
                     src,
                     arena.expr(written).start,
                     "constant-value",
-                    "a constant `List`, `Map` or `Set` is an empty one, `${name}.new()`, which allocates nothing, and `${expr_text(src, arena, written)}` is not",
-                    "make it once, as `let ${local}: ${name} = …` in `main` or in a constructor, and pass `${local}` to what needs it",
+                    "a constant `List`, `Map` or `Set` is an empty one, `${shown}.new()`, which allocates nothing, and `${expr_text(src, arena, written)}` is not",
+                    "make it once, as `let ${local}: ${shown} = …` in `main` or in a constructor, and pass `${local}` to what needs it",
                 )
                 w->end_with(k, checked::ERR, checked::Int128{ .. })
                 return
