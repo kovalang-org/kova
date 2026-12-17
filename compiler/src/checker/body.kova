@@ -423,6 +423,7 @@ enum CheckFrame {
     /// An `if`'s condition waiting for its value, then `block`.
     Cond {
         block: ast::Block,
+        at: u32,
     },
     /// The `match` `node` waiting for its value.
     MatchSubject {
@@ -1195,7 +1196,7 @@ fn (w: mut BodyWorkspace)->walk(
                 } else if written == null {
                     mode = ParamMode.Borrow
                 } else {
-                    if !input.owner_type(ty) && input.part_record(ty) == null {
+                    if !input.part_owner(ty) && !input.optional_parts(ty) {
                         w.refused = "an `own` parameter other than a moving record of the slice"
                         return BodyError.OutsideSlice
                     }
@@ -1231,7 +1232,7 @@ fn (w: mut BodyWorkspace)->walk(
                     )
                     && !input.loop_run(ty)
                     && input.types.mutex_info(ty) == null
-                    && input.part_record(ty) == null
+                    && !(mode == ParamMode.Own && input.optional_parts(ty))
                     && !(mode == ParamMode.Borrow && input.borrowed_owner_run(ty))
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
@@ -2417,11 +2418,22 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
             w.moves->arm_start()
-            let local: ?u32 = guarded_c_local(out, input.types, v)
-            if local != null {
-                w.moves.flows[usize(local)].non_null = NonNull{
-                    at: frame.block.start,
-                    kind: NonNullKind.Arm,
+            let operand: ?checked::ExprId = positive_null_local(out, v)
+            if operand != null {
+                let lhs: checked::Expr = out.expr(operand)
+                match lhs.kind {
+                    checked::ExprKind.Local => {
+                        if (
+                            input.optional_parts(lhs.type)
+                            || input.types.c_function(lhs.type) != null
+                        ) {
+                            w.moves.flows[usize(lhs.kind.local)].non_null = NonNull{
+                                at: frame.at,
+                                kind: NonNullKind.Arm,
+                            }
+                        }
+                    }
+                    _ => {}
                 }
             }
             w->open_scope(frame.block, Completion.Arm{ cond: v }, diagnostics.items.len())
@@ -2525,6 +2537,18 @@ fn (w: mut BodyWorkspace)->resume(
             }
             // A `let` given a place names it, and nothing moves; given a
             // view, it is one too.
+            if !l.mutable && own_mark(arena, written) == null && input.part_owner(ty) {
+                let kind: checked::ExprKind = out.expr(v).kind
+                match kind {
+                    checked::ExprKind.Field => {
+                        if w.read_of(out, kind.object) == null {
+                            w.refused = "a read-only name for a nested or narrowed owning field"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => {}
+                }
+            }
             var lies: ?Lies = w->name_place(out, arena, input, taken, v)
             let named: bool = lies != null
             if lies == null {
@@ -2772,7 +2796,7 @@ fn (w: mut BodyWorkspace)->next_arm(arena: ast::Arena, state: IfState, errors: u
         var more: IfState = state
         more.next += 1
         w.frames->push(CheckFrame.If{ state: more })
-        w.frames->push(CheckFrame.Cond{ block: branch.block })
+        w.frames->push(CheckFrame.Cond{ block: branch.block, at: arena.expr(branch.cond).start })
         w.frames->push(CheckFrame.Expr{ node: branch.cond, hint: checked::BOOL, cond: true })
         return
     }

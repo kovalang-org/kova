@@ -364,9 +364,9 @@ fn (s: mut Seal)->keep(out: mut checked::Bodies, action: checked::Action) {
     s->keep_actions(mut out, [action])
 }
 
-/// The operand has finished producing an owner. Borrow it until the
-/// enclosing statement ends, including any exits from a loop pass.
-fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) {
+/// Storage for a temporary owner, whether a later operand consumes it or
+/// the full expression borrows it.
+fn (s: Seal).owner_home(out: mut checked::Bodies, input: checked::OccId) {
     let place: checked::PlaceId = (
         out
         ->fact_rows()
@@ -390,6 +390,12 @@ fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) 
             acquisition: checked::Acquisition.OwnedValue{ site: input },
         },
     )
+}
+
+/// The operand has finished producing an owner. Borrow it until the
+/// enclosing statement ends, including any exits from a loop pass.
+fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) {
+    s.owner_home(mut out, input)
     let target = checked::Target.Temporary{ site: input }
     s.point(
         mut out,
@@ -447,11 +453,18 @@ fn (s: Seal).install(out: mut checked::Bodies, point: checked::Point, binding: u
         kind = checked::ActionKind.ClearLive
     }
     let target = checked::Target.Binding{ binding: checked::BindingId{ index: binding } }
-    let rows: checked::Range = (
-        out
-        ->fact_rows()
-        ->add_actions(s.mark, [checked::Action{ target: target, kind: kind, .. }])
-    )
+    var actions = List<checked::Action>.from([checked::Action{ target: target, kind: kind, .. }])
+    let local: checked::Local = out.local_run(s.locals)[usize(binding)]
+    for i in 0..<local.parts.count {
+        actions->push(
+            checked::Action{
+                target: part_target(binding, i),
+                kind: checked::ActionKind.SetLive,
+                ..
+            },
+        )
+    }
+    let rows: checked::Range = out->fact_rows()->add_actions(s.mark, actions)
     out->fact_rows()->add_point(checked::Cleanup{ point: point, actions: rows, .. })
 }
 
@@ -544,7 +557,11 @@ fn (w: mut SealWork)->body(
         if drops {
             out->fact_rows()->add_owner(checked::BindingOwner{ binding: i, mode: mode })
         }
-        out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: i })
+        let binding = checked::PlaceId{ index: i }
+        out->fact_rows()->set_place(s.mark, id, binding)
+        if local.parts.count != 0 {
+            out->track_binding_parts(s.mark, binding, local.parts)
+        }
         s->close(mut out, id)
     }
     for i in 0..<formals {
@@ -1097,8 +1114,86 @@ fn (s: Seal).field_path(
     return base
 }
 
-/// The place an assignment writes and the store into it. A projected store
-/// in this slice writes plain data, so there is nothing to drop.
+fn part_target(binding: u32, ordinal: u32) checked::Target {
+    return checked::Target.Part{
+        part: checked::PartId{ root: checked::PlaceId{ index: binding }, ordinal: ordinal },
+    }
+}
+
+fn (s: Seal).replace_part(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    place: checked::PlaceId,
+    a: checked::Assign,
+    drops: bool,
+) {
+    let parts: List<checked::Part> = part_members(out.step_run(a.path))
+    let paths: checked::Run<checked::Run<checked::Part>> = (
+        out.local_run(s.locals)[usize(a.local)].parts
+    )
+    let start: u32 = out.fact_rows().next_replacement_part(s.mark)
+    var exact: ?u32 = null
+    var actions = List<checked::Action>.new()
+    for i in 0..<paths.count {
+        let path: checked::Run<checked::Part> = out.path_run(paths)[usize(i)]
+        if part_prefix(out.part_run(path), parts) {
+            if usize(path.count) == parts.len() {
+                exact = i
+            } else {
+                out->fact_rows()->push_replacement_part(i)
+                actions->push(
+                    checked::Action{
+                        target: part_target(a.local, i),
+                        kind: checked::ActionKind.SetLive,
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    if !drops && exact == null && actions.len() == 0 {
+        return
+    }
+    out->fact_rows()->push_replacement(
+        checked::PartialReplacement{
+            site: site,
+            target: place,
+            root: checked::PlaceId{ index: a.local },
+            exact: exact,
+            descendants: checked::Range{ start: start, len: u32(actions.len()) },
+            rebuild_indirect: false,
+        },
+    )
+    let target: checked::Target
+    let guard: checked::Guard
+    if exact != null {
+        target = part_target(a.local, exact)
+        guard = checked::Guard.Live
+        actions->insert_at(
+            0,
+            checked::Action{ target: target, kind: checked::ActionKind.SetLive, .. },
+        )
+    } else {
+        target = checked::Target.Projection{ place: place }
+        guard = checked::Guard.Always
+    }
+    if drops {
+        let drop = checked::Action{ target: target, kind: checked::ActionKind.Drop, guard: guard }
+        s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
+    }
+    if actions.len() != 0 {
+        let rows: checked::Range = out->fact_rows()->add_actions(s.mark, actions)
+        out->fact_rows()->add_point(
+            checked::Cleanup{
+                point: checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
+                actions: rows,
+                ..
+            },
+        )
+    }
+}
+
+/// The place an assignment writes and the store into it.
 fn (s: mut Seal)->destination(
     out: mut checked::Bodies,
     types: TypeStore,
@@ -1110,6 +1205,22 @@ fn (s: mut Seal)->destination(
         checked::Stmt.Assign => {
             let site: checked::OccId = s.current
             let local: u32 = row.assign.local
+            let a: checked::Assign = row.assign
+            let consumed: bool = (
+                a.path.count != 0 && a.op == null && owns_value(out, types, a.value)
+            )
+            let before: ?checked::TailId = s.tail
+            if consumed {
+                s.owner_home(mut out, input)
+                s->keep(
+                    mut out,
+                    checked::Action{
+                        target: checked::Target.Temporary{ site: input },
+                        kind: checked::ActionKind.Drop,
+                        ..
+                    },
+                )
+            }
             let id: checked::OccId = s->open(
                 mut out,
                 checked::Role.Destination,
@@ -1118,6 +1229,9 @@ fn (s: mut Seal)->destination(
             let place: checked::PlaceId = s.field_path(mut out, local, row.assign.path, id)
             out->fact_rows()->set_place(s.mark, id, place)
             s->close(mut out, id)
+            // The projected store commits this operand, keeping only the
+            // expression's original cleanup path.
+            s.tail = before
             // Even for a declared operator, the checked assignment owns
             // a destination and the explicit right operand, not a call node.
             let from: checked::OccId
@@ -1138,7 +1252,9 @@ fn (s: mut Seal)->destination(
             )
             // The local's old value is dropped, where it still holds one,
             // before the new one is installed.
-            if s.bindings[usize(local)].drops {
+            if row.assign.path.count != 0 {
+                s.replace_part(mut out, site, place, row.assign, !types.is_plain(row.assign.type))
+            } else if s.bindings[usize(local)].drops && row.assign.bind == null {
                 let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
                 let drop = checked::Action{
                     target: target,
@@ -1935,6 +2051,25 @@ fn (w: mut SealWork)->expression(
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w.frames->push(SealFrame.Expr{ expr: node.kind.index })
             w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
+        }
+        checked::ExprKind.Taken => {
+            let binding: u32 = node.kind.local
+            let paths: checked::Run<checked::Run<checked::Part>> = (
+                out.local_run(s.locals)[usize(binding)].parts
+            )
+            for i in 0..<paths.count {
+                let path: checked::Run<checked::Part> = out.path_run(paths)[usize(i)]
+                if path.start == node.kind.path.start && path.count == node.kind.path.count {
+                    let clear = checked::Action{
+                        target: part_target(binding, u32(i)),
+                        kind: checked::ActionKind.ClearLive,
+                        ..
+                    }
+                    s.point(mut out, id, checked::PointRole.Take, 0, [clear], s.tail)
+                    break
+                }
+            }
+            s->close(mut out, id)
         }
         checked::ExprKind.Moved => {
             let binding: u32 = node.kind.local

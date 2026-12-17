@@ -70,14 +70,28 @@ fn place_address(
 /// Read the binding and path from the checked operand, without checking it
 /// again. A projection rooted in anything but a local has no path here.
 fn reference_place(bodies: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
+    return inline_place(bodies, value, false)
+}
+
+fn inline_place(bodies: checked::Bodies, value: checked::ExprId, payload: bool) ?ReferencePlace {
     var path = List<checked::PathStep>.new()
     var expr: checked::ExprId = value
     for {
         let kind: checked::ExprKind = bodies.expr(expr).kind
         match kind {
             checked::ExprKind.Field => {
+                if kind.arm != null {
+                    return null
+                }
                 path->push(checked::PathStep.Field{ field: kind.index })
                 expr = kind.object
+            }
+            checked::ExprKind.Payload => {
+                if !payload {
+                    return null
+                }
+                path->push(checked::PathStep.Payload)
+                expr = kind.operand
             }
             checked::ExprKind.Local => {
                 path[0..<path.len()]->reverse()
@@ -164,7 +178,10 @@ fn (w: mut BodyWorkspace)->field_assignment(
         return
     }
     let local: LocalDecl = w.decls[decl]
-    w->use_local(src, input, decl, root.start, mut diags)
+    if input.optional_parts(local.type) {
+        w.refused = "a store through a narrowed owning optional"
+        return BodyError.OutsideSlice
+    }
     var steps = List<checked::PathStep>.new()
     let t: ?checked::Type = try w->field_steps(
         src,
@@ -180,16 +197,7 @@ fn (w: mut BodyWorkspace)->field_assignment(
         w.decls[decl].writes += 1
         return
     }
-    let owning: bool = (
-        a.op == null
-        && steps.len() == 1
-        && input.owner_type(t)
-        && input.part_record(local.type) != null
-    )
-    if owning && w.moves.loops.len() != 0 {
-        w.refused = "an owning field store in a loop"
-        return BodyError.OutsideSlice
-    }
+    let owning: bool = a.op == null && input.part_record(local.type) != null && input.part_owner(t)
     if (
         (!scalar(t) && !owning)
         || (
@@ -215,6 +223,8 @@ fn (w: mut BodyWorkspace)->field_assignment(
             _ => {}
         }
     }
+    let parts: List<checked::Part> = part_members(steps)
+    w->use_part(src, input, decl, parts, root.start, a.op == null, mut diags)
     if local.assigned_call == null {
         w.decls[decl].assigned_call = first_call(src, arena, a.value)
     }
@@ -305,15 +315,17 @@ fn (w: mut BodyWorkspace)->field_store(
     let place: ast::Expr = arena.expr(a.place.strip_parens(arena))
     let actual: checked::Type = out.expr(v).type
     let wanted: checked::Type = projection.type
-    let replaces_owner: bool = actual == wanted && input.owner_type(wanted)
+    let replaces_owner: bool = actual == wanted && input.part_owner(wanted)
     // Transfer the RHS before changing the destination. If both touch the
     // same view, its next read must name the take, not the subsequent store.
     if replaces_owner {
         let target: diag::Spelling = diag::Spelling.span(place.start, place.end)
         try w->move_out(mut out, src, arena, input, a.taken(arena, target), v, mut diags)
-        let field: u32 = direct_field(out, projection.path)
-        w.moves->restore_field(decl, field)
-        w->note_fact_gap("a store to an owning field")
+    }
+    if a.op == null && actual == wanted {
+        let parts: List<checked::Part> = part_members(out.step_run(projection.path))
+        w->use_part(src, input, decl, parts, a.target, true, mut diags)
+        w.moves->restore_part(decl, parts)
     }
     let access = TaskAccess{
         decl: a.decl,
@@ -387,12 +399,4 @@ fn (w: mut BodyWorkspace)->field_store(
             },
         },
     )
-}
-
-fn direct_field(out: checked::Bodies, path: checked::Run<checked::PathStep>) u32 {
-    let step: checked::PathStep = out.step_run(path)[0]
-    match step {
-        checked::PathStep.Field => return step.field
-        _ => panic("an owning record projection other than a field")
-    }
 }

@@ -26,19 +26,17 @@
 //! its condition or range ends it, then the end of a pass, joined in that
 //! order.
 //!
-//! Every move this slice makes is of a record the file declares that
-//! implements `std::Cleanup` itself and has no copy (`Ownership.Owner`), so
-//! the errors' words about plain data and copies are that type's. A
-//! read-only parameter of such a record borrows what the caller owns: a
-//! move out of it is an error, and moves nothing. A move out of a place or
-//! an assignment to it ends the views that lie in it (`views.kova`). Not in
-//! this slice: nested parts, narrowed variants, anonymous functions' captures,
+//! The owned records of this slice have fixed cleanup leaves. Inline part
+//! moves and stores share the whole-local flow (`part_moves.kova`). A
+//! read-only parameter borrows what the caller owns. A move or assignment
+//! ends the views that lie in the place (`views.kova`). Not in this slice:
+//! variant or fallible payloads, anonymous functions' captures,
 //! owning items or parts passed to calls, a `let` given a borrowed parameter with
 //! `own` (whose fix makes the `let` a view where no later statement breaks
 //! one), a move of a parameter of a function declared on a value, exported,
 //! an iterator or an operator, `own` where nothing is taken (each such `own`
-//! leaves the slice), a `let` declared without a value, the narrowing of
-//! optionals and the guard a `bool` local's test gives a move, and the move
+//! leaves the slice), a `let` declared without a value, general narrowing,
+//! the guard a `bool` local's test gives a move, and the move
 //! a diagnostic names as its cause on all diagnostic paths. A `let`
 //! given a place names it instead, and a view never moves (`views.kova`).
 
@@ -109,6 +107,7 @@ struct Flow {
     /// path that moved it.
     moved: ?Move = null,
     fields: checked::Run<FieldMove> = checked::Run<FieldMove>{ .. },
+    fresh: checked::Run<FreshPart> = checked::Run<FreshPart>{ .. },
     /// For a view: the changes, on the paths here, to a place it lies in,
     /// each of which ended it.
     changed: Changes = Changes{ .. },
@@ -143,6 +142,8 @@ struct PendingUse {
     local: u32,
     at: u32,
     depth: u32,
+    path: checked::Run<checked::Part> = checked::Run<checked::Part>{ .. },
+    assign: bool = false,
 }
 
 /// The ends of the paths through an open `if` so far, and the state its
@@ -159,13 +160,13 @@ struct Branch {
 }
 
 /// Approximate stride of a saved flow.
-const FLOW_BYTES: usize = 64
+const FLOW_BYTES: usize = 72
 
 const BRANCH_BYTES: usize = 16
 
 const LOOP_BYTES: usize = 64
 
-const USE_BYTES: usize = 12
+const USE_BYTES: usize = 24
 
 /// Bytes of saved flows and branches kept between bodies.
 const MOVE_KEEP_BYTES: usize = 16384
@@ -177,6 +178,8 @@ pub struct MoveState {
     /// Changes on a new move; a call can skip its late use check otherwise.
     takes: usize = 0,
     fields: work::Work<FieldMove>,
+    fresh: work::Work<FreshPart>,
+    part_steps: work::Work<checked::Part>,
     /// The point being checked can't be reached: after a `return`, or after
     /// an `if` every block of which leaves.
     dead: bool = false,
@@ -198,6 +201,8 @@ pub struct MoveState {
 pub fn MoveState.new() MoveState {
     return MoveState{
         fields: work::Work<FieldMove>.new(),
+        fresh: work::Work<FreshPart>.new(),
+        part_steps: work::Work<checked::Part>.new(),
         saved: work::Work<Flow>.new(),
         branches: work::Work<Branch>.new(),
         loops: work::Work<LoopRows>.new(),
@@ -216,6 +221,8 @@ fn (m: mut MoveState)->reset() {
     }
     m.saved->reset(FLOW_BYTES, MOVE_KEEP_BYTES)
     m.fields->reset(FIELD_MOVE_BYTES, MOVE_KEEP_BYTES)
+    m.fresh->reset(12, MOVE_KEEP_BYTES)
+    m.part_steps->reset(12, MOVE_KEEP_BYTES)
     m.branches->reset(BRANCH_BYTES, MOVE_KEEP_BYTES)
     m.loops->reset(LOOP_BYTES, MOVE_KEEP_BYTES)
     m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
@@ -259,6 +266,7 @@ fn (m: mut MoveState)->join_saved(into: usize, b: Flow) {
     let a: Flow = m.saved.at(into)
     var flow: Flow = a.join(b, mut m.changes)
     flow.fields = m->join_fields(a.fields, b.fields)
+    flow.fresh = m->join_fresh(a.fresh, b.fresh)
     flow.task_borrows = m->join_task_borrows(a.task_borrows, b.task_borrows)
     m.saved->at(into).* = flow
 }
@@ -368,7 +376,7 @@ fn (w: mut BodyWorkspace)->loop_start(input: BodyInput, at: u32) {
     for i in 0..<n {
         let d: LocalDecl = w.decls[i]
         let held: bool = (
-            input.owner_type(d.type)
+            input.part_owner(d.type.base())
             || d.lies.count != 0
             || d.writable_in != null
             || d.group != null
@@ -482,7 +490,7 @@ fn (w: mut BodyWorkspace)->loop_end(
         for i in 0..<n {
             let flow: Flow = w.moves.saved.at(back + i)
             let moved: ?Move = flow.moved
-            if moved == null && flow.changed.count == 0 {
+            if moved == null && flow.changed.count == 0 && flow.fields.count == 0 {
                 continue
             }
             var at: ?u32 = null
@@ -500,7 +508,9 @@ fn (w: mut BodyWorkspace)->loop_end(
                 w->report_held(source, input, i, at, c, true, mut diagnostics)
             }
             if moved != null {
-                w->report_moved(source, input, i, at, moved, true, mut diagnostics)
+                w->report_moved(source, input, i, at, moved, true, [], mut diagnostics)
+            } else {
+                w->loop_part_uses(source, input, i, flow.fields, l.uses, depth, mut diagnostics)
             }
         }
     }
@@ -521,6 +531,8 @@ fn (w: mut BodyWorkspace)->loop_end(
                     earlier.earlier = true
                     from.moved = earlier
                 }
+                let fresh: checked::Run<FreshPart> = w.moves.saved.at(breaks + i).fresh
+                from.fields = w.moves->earlier_parts(from.fields, fresh, depth)
                 w.moves->join_saved(breaks + i, from)
             }
         }
@@ -552,6 +564,10 @@ fn (w: mut BodyWorkspace)->loop_end(
         let d: ?u32 = w.moves.flows[i].pending
         if d != null && d >= depth {
             w.moves.flows[i].pending = null
+            w.moves.flows[i].fresh = checked::Run<FreshPart>{ .. }
+        } else if d != null && w.moves.flows[i].fresh.count != 0 {
+            let fresh: checked::Run<FreshPart> = w.moves.flows[i].fresh
+            w.moves.flows[i].fresh = w.moves->leave_fresh(fresh, depth)
         }
     }
     var kept: usize = usize(l.uses)
@@ -729,7 +745,12 @@ fn (input: BodyInput).plain_type(t: checked::Type) bool {
 /// Whether a local of `t` is in the slice, excluding records held only to drop.
 fn (input: BodyInput).local_type(t: checked::Type) bool {
     let o: ?Ownership = input.ownership(t)
-    return scalar(t) || (o != null && o != Ownership.HeldOnly) || input.pointer_data(t)
+    return (
+        scalar(t)
+        || (o != null && o != Ownership.HeldOnly)
+        || input.pointer_data(t)
+        || input.part_record(t) != null
+    )
 }
 
 /// The declaration row of `t` when it is an enum the package declares, not
@@ -783,6 +804,9 @@ fn (w: mut BodyWorkspace)->moves_type(input: BodyInput, t: checked::Type) bool!B
         || input.pointer_data(t)
     ) {
         return false
+    }
+    if input.part_record(t) != null {
+        return true
     }
     let o: ?Ownership = input.ownership(t)
     if o == null || o == Ownership.HeldOnly {
@@ -1065,7 +1089,7 @@ fn (w: mut BodyWorkspace)->take(
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true
     out->set_expr(v, row)
-    if w.moves.dead || w.moves.flows[decl].moved != null {
+    if w.moves.dead || w.moves.flows[decl].moved != null || w.moves.flows[decl].fields.count != 0 {
         return
     }
     w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
@@ -1158,20 +1182,7 @@ fn (w: mut BodyWorkspace)->use_local(
     at: u32,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    if w.moves.dead {
-        return
-    }
-    w.moves->declared(w.decls.len())
-    let moved: ?Move = w.moves.flows[decl].moved
-    if moved != null {
-        w->report_moved(source, input, decl, at, moved, moved.earlier, mut diagnostics)
-        return
-    }
-    // A value from the head of an open loop: the next pass uses it too.
-    let d: ?u32 = w.moves.flows[decl].pending
-    if d != null && usize(d) <= w.moves.loops.len() {
-        w.moves.uses->push(PendingUse{ local: u32(decl), at: at, depth: d })
-    }
+    w->use_part(source, input, decl, [], at, false, mut diagnostics)
 }
 
 /// Report a use, at `at`, of local `decl`, which move `m` left with no
@@ -1184,6 +1195,7 @@ fn (w: mut BodyWorkspace)->report_moved(
     at: u32,
     m: Move,
     earlier: bool,
+    path: []checked::Part,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let key: u64 = (u64(decl) << 32) | u64(m.at)
@@ -1194,10 +1206,10 @@ fn (w: mut BodyWorkspace)->report_moved(
     }
     w.moves.reported->push(key)
     let l: LocalDecl = w.decls[decl]
-    // The moved value is of the local's type, a record of the package.
-    let record: String = input.types.type_name(l.type)
+    let reason: OwnerReason = input.owner_reason(l.type)
+    let record: String = reason.record
     let x: String = local_name(source, l)
-    used_after_take(source, m, record, mut diagnostics)
+    used_after_take(source, m, reason.no_clone(), mut diagnostics)
     let line: u32 = source.line_col(m.at).line
     let where: String
     if source.line_col(at).line == line {
@@ -1214,11 +1226,25 @@ fn (w: mut BodyWorkspace)->report_moved(
     } else {
         said = "`${x}` was moved ${into} ${where} in an earlier pass of the loop, so it can't be used here"
     }
-    // A record of the file with a `cleanup` of its own, and no copy.
-    let holds: String = "`${x}` is ${diag::an(record)}, which has no copy"
+    let holds: String
+    if record == reason.leaf {
+        holds = "`${x}` is ${diag::an(record)}, which has no copy"
+    } else {
+        holds = "`${x}` holds ${diag::an(reason.leaf)}, which has no copy"
+    }
     let fix: String
     if !earlier {
-        fix = "use it before line ${line}, where it moves: ${holds}"
+        let read: PartRead = part_read(source, input, l, path)
+        if (
+            path.len() != 0
+            && input.types.is_plain(read.type)
+            && source.text[usize(at)..].starts_with(read.text)
+        ) {
+            let saved: String = w.fresh_name(source, input, read.last)
+            fix = "copy what is read of it before line ${line}, where it moves, as ${holds}: `let ${saved}: ${input.type_text(read.type)} = ${read.text}` above that line, then read `${saved}` here"
+        } else {
+            fix = "use it before line ${line}, where it moves: ${holds}"
+        }
     } else if l.mutable {
         fix = "${holds}, so it moves in one pass only: leave the loop after the move, by `break` or `return`, or move it after the loop; or give `${x}` a new value after the move, before the next pass"
     } else {
@@ -1228,19 +1254,18 @@ fn (w: mut BodyWorkspace)->report_moved(
         source,
         at,
         "moved",
-        "${said}: ${diag::an(record)} isn't plain data, as `${record}` implements `std::Cleanup`, with a `cleanup` of its own",
+        "${said}: ${diag::an(record)} isn't plain data, as ${reason.why}",
         own fix,
     )
     diagnostics.items[diagnostics.items.len() - 1].cause = m.at
 }
 
-/// Give the `own-missing` error at move `m`, of a value of the record
-/// `record`, which has no copy, the fix for a place read after it is
+/// Give the `own-missing` error at move `m` the fix for a place read after it is
 /// taken: its edit, `own x`, would leave the error at that read.
 fn used_after_take(
     source: diag::Source,
     m: Move,
-    record: String,
+    no_clone: String,
     diagnostics: mut diag::DiagnosticList,
 ) {
     for i in 0..<diagnostics.items.len() {
@@ -1253,7 +1278,7 @@ fn used_after_take(
         }
         let x: String = source.text[usize(m.at)..<usize(m.end)]
         let written: String = d.edit[0].text.clone()
-        diagnostics.items[i].fix = "${diag::an(record)} has no copy, and `${x}` is used after this: give it away at its last use or after it, with `${written}` there"
+        diagnostics.items[i].fix = "${no_clone}, and `${x}` is used after this: give it away at its last use or after it, with `${written}` there"
         diagnostics.items[i].edit = List<diag::Piece>.new()
         return
     }

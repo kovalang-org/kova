@@ -288,6 +288,18 @@ fn (w: BodyWorkspace).deferred_place_read() bool {
     return false
 }
 
+/// The inner links of a field chain are places, not reads of whole values.
+fn (w: BodyWorkspace).field_prefix() bool {
+    for top in w.frames.items().reversed() {
+        match top {
+            CheckFrame.Done => continue
+            CheckFrame.Member => return true
+            _ => return false
+        }
+    }
+    return false
+}
+
 /// `x.name`: start with the value it reads from.
 fn (w: mut BodyWorkspace)->field_start(
     src: diag::Source,
@@ -400,14 +412,21 @@ fn (w: mut BodyWorkspace)->field_read(
     if field == null {
         return w->err(mut out)
     }
-    let root: ?usize = w.read_of(out, v)
-    if root != null {
-        w->use_fields(src, input, root, field.index, e.start, mut diags)
-    } else if input.part_record(out.expr(v).type) != null {
-        w.refused = "a field of a moving record not directly on a local"
-        return BodyError.OutsideSlice
+    let result: checked::ExprId = field.project(mut out, v, null)
+    if !w.field_prefix() {
+        let place: ?ReferencePlace = inline_place(out, result, true)
+        if place != null {
+            let local: LocalDecl = w.decls[usize(place.local)]
+            if input.part_record(local.type.base()) != null {
+                let path: List<checked::Part> = part_members(place.path)
+                w->use_part(src, input, usize(place.local), path, e.start, false, mut diags)
+            }
+        } else if input.part_record(out.expr(v).type) != null {
+            w.refused = "a field of a moving record not rooted in a local"
+            return BodyError.OutsideSlice
+        }
     }
-    return field.project(mut out, v, null)
+    return result
 }
 
 struct MemberField {
