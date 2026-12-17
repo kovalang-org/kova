@@ -1268,17 +1268,8 @@ fn (w: mut BodyWorkspace)->walk(
                         w.refused = "a writable twin other than a whole scalar view into a plain record"
                         return BodyError.OutsideSlice
                     }
-                } else if (
-                    result == null
-                    || (
-                        !scalar(result)
-                        && result != checked::STRING
-                        && !input.scalar_slice(result)
-                        && !input.owner_type(result)
-                    )
-                ) {
-                    w.refused = "a result marked `in` other than an integer, `bool`, `String`, scalar slice or moving record of the slice"
-                    return BodyError.OutsideSlice
+                } else {
+                    try w->check_view_result(input)
                 }
             }
             for i, param in decl.value.params {
@@ -1303,32 +1294,12 @@ fn (w: mut BodyWorkspace)->walk(
                         w.refused = "a writable interface parameter"
                         return BodyError.OutsideSlice
                     }
-                    if (
-                        !scalar(ty)
-                        && !input.owner_type(ty)
-                        && ty != checked::STRING
-                        && !handle
-                        && !network
-                        && !http
-                        && !input.plain_type(ty)
-                        && input.enum_row(ty, true) == null
-                        && !scalar(input.types.buffer_item(ty) ?? checked::ERR)
-                        && !input.types.scalar_array_tree(ty)
-                    ) {
-                        w.refused = "a `mut` parameter other than a scalar, record or scalar buffer of the slice"
-                        return BodyError.OutsideSlice
-                    }
                     mode = ParamMode.Mut
                 } else if written == null {
                     mode = ParamMode.Borrow
                 } else {
-                    if (
-                        !input.part_owner(ty)
-                        && !input.optional_parts(ty)
-                        && !network
-                        && ty != checked::STRING
-                    ) {
-                        w.refused = "an `own` parameter other than a moving record of the slice"
+                    if !network && !input.owned_formal(ty) {
+                        w.refused = "ownership of a parameter of ${diag::an(input.type_text(ty))}"
                         return BodyError.OutsideSlice
                     }
                     mode = ParamMode.Own
@@ -1346,6 +1317,8 @@ fn (w: mut BodyWorkspace)->walk(
                 let borrowed_file: bool = (
                     mode == ParamMode.Borrow && input.types.file_handle(ty) != null
                 )
+                // Modes control access to a binding, not its storage type.
+                // The statements and operand checks enforce the mode on each use.
                 if (
                     !input.local_type(ty)
                     && !handle
@@ -1354,6 +1327,7 @@ fn (w: mut BodyWorkspace)->walk(
                     && !http
                     && !blank_record
                     && !borrowed_text_run
+                    && !(mode != ParamMode.Borrow && input.copyable_buffer(ty))
                     && !(mode == ParamMode.Borrow && input.types.channel_kind(ty) != null)
                     && !input.types.integer_type(ty)
                     && input.function_type(ty) == null
@@ -1375,6 +1349,10 @@ fn (w: mut BodyWorkspace)->walk(
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
+                    if mode == ParamMode.Mut {
+                        w.refused = "storage of a writable parameter of ${diag::an(input.type_text(ty))}"
+                        return BodyError.OutsideSlice
+                    }
                     if mode != ParamMode.Borrow || input.process_type(ty) == null {
                         w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum with at most one scalar per variant, an interface of the file, a supported slice, array or `List`, a record of plain data or that moves, or a raw pointer of the slice"
                         return BodyError.OutsideSlice
@@ -2743,7 +2721,7 @@ fn (w: mut BodyWorkspace)->resume(
                     k,
                     mut diagnostics,
                 )
-            } else if k != null && (input.paired_view || !scalar(ty)) {
+            } else if k != null && (input.paired_view || !input.types.primitive(ty)) {
                 if own_mark(arena, frame.value) != null {
                     w.refused = "`own` before the value a view's `return` gives"
                     return BodyError.OutsideSlice
@@ -4092,8 +4070,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             w->warn_lock(source, l, locked)
             continue
         }
-        // The drop of an owned record uses its ownership even if the
-        // parameter is never read. Other `own` types are outside the slice.
+        // Dropping an owner uses it even if the parameter is never read.
         if l.param == ParamMode.Own {
             continue
         }

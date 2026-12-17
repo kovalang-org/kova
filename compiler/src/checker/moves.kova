@@ -85,6 +85,8 @@ struct Move {
     at: u32,
     end: u32,
     into: Sink,
+    /// The containing call, for a fix that passes a copy instead.
+    copy_call: ?checked::Span = null,
     /// Made in an earlier pass of a loop, which a `break` above it left with
     /// the value moved: an error at a use after the loop says so.
     earlier: bool = false,
@@ -170,7 +172,7 @@ struct Branch {
 }
 
 /// Approximate stride of a saved flow.
-const FLOW_BYTES: usize = 96
+const FLOW_BYTES: usize = 108
 
 const BRANCH_BYTES: usize = 16
 
@@ -421,6 +423,7 @@ fn (w: mut BodyWorkspace)->loop_start(input: BodyInput, at: u32) {
         let d: LocalDecl = w.decls[i]
         let held: bool = (
             input.part_owner(d.type.base())
+            || input.copyable_buffer(d.type)
             || d.lies.count != 0
             || d.writable_in != null
             || d.group != null
@@ -787,6 +790,27 @@ fn (input: BodyInput).plain_type(t: checked::Type) bool {
     return o != null && o == Ownership.Plain
 }
 
+/// Whole buffers with a known copy. Slices are not owners: `own []T`
+/// transfers their items, not the slice descriptor.
+fn (input: BodyInput).copyable_buffer(t: checked::Type) bool {
+    if t.depth() != 0 {
+        return false
+    }
+    let run: ?RunItems = input.types.run_items(t)
+    return (
+        t == checked::STRING
+        || (
+            run != null
+            && !input.types.is_slice(t)
+            && (input.array_run_item(run.item) || run.item == checked::STRING)
+        )
+    )
+}
+
+fn (input: BodyInput).owned_formal(t: checked::Type) bool {
+    return input.part_owner(t) || input.optional_parts(t) || input.copyable_buffer(t)
+}
+
 /// Whether a local of `t` is in the slice, excluding records held only to drop.
 fn (input: BodyInput).local_type(t: checked::Type) bool {
     let o: ?Ownership = input.ownership(t)
@@ -865,7 +889,7 @@ fn (w: mut BodyWorkspace)->moves_type(input: BodyInput, t: checked::Type) bool!B
     ) {
         return false
     }
-    if input.part_record(t) != null {
+    if input.part_record(t) != null || input.optional_parts(t) {
         return true
     }
     let o: ?Ownership = input.ownership(t)
@@ -942,7 +966,22 @@ fn (w: mut BodyWorkspace)->move_out(
         return
     }
     let buffer_return: bool = t.to == To.Returned && w.returns_owned_buffer(input.types, value)
-    if value.type == checked::STRING {
+    let call_buffer: bool
+    match t.into {
+        Sink.Call => call_buffer = input.copyable_buffer(value.type)
+        _ => call_buffer = false
+    }
+    if call_buffer {
+        match value.kind {
+            checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {}
+            _ => {
+                if !input.types.fresh_list(value) {
+                    w.refused = "taking a computed buffer whose ownership is not known"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+    } else if value.type == checked::STRING {
         match value.kind {
             checked::ExprKind.String, checked::ExprKind.Interp => {}
             _ => {
@@ -1024,7 +1063,24 @@ fn (w: mut BodyWorkspace)->move_out(
                         )
                         return
                     }
-                    w->take(mut out, source, arena, input, inner, t.into, v, mut diagnostics)
+                    if call_buffer && (local.item != null || local.locked != null) {
+                        w.refused = "taking a buffer borrowed by a loop or lock"
+                        return BodyError.OutsideSlice
+                    }
+                    let copy_call: ?checked::Span
+                    if call_buffer {
+                        copy_call = t.span
+                    } else {
+                        copy_call = null
+                    }
+                    let move = Move{
+                        at: arena.expr(inner).start,
+                        end: arena.expr(inner).end,
+                        into: t.into,
+                        copy_call: copy_call,
+                        ..
+                    }
+                    w->take(mut out, source, input, move, v, mut diagnostics)
                     taken = true
                 }
                 _ => {}
@@ -1062,7 +1118,7 @@ fn (w: mut BodyWorkspace)->move_out(
     }
     if taken {
         if mark == null && !t.marked {
-            unmarked_take(source, arena, input, inner, t, mut diagnostics)
+            unmarked_take(source, arena, input, inner, t, call_buffer, mut diagnostics)
         }
         return
     }
@@ -1101,6 +1157,7 @@ fn unmarked_take(
     input: BodyInput,
     inner: ast::ExprRef,
     take: Taken,
+    copyable: bool,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let x: ast::Expr = arena.expr(inner)
@@ -1112,12 +1169,18 @@ fn unmarked_take(
         written = "own ${text}"
     }
     let piece = diag::Piece{ start: x.start, end: x.end, text: written.clone(), .. }
+    let keep: String
+    if copyable {
+        keep = "; to keep `${text}`, give a copy: `${text}.clone()`"
+    } else {
+        keep = ""
+    }
     diagnostics->add_edit(
         source,
         x.start,
         "own-missing",
         "`${text}` is given away ${into_text(source, input, take.into)} here, and can't be used after: a value is taken only where `own` stands before it",
-        "write `${written}`, which gives up `${text}`; this does not copy it",
+        "write `${written}`, which gives up `${text}`; this does not copy it${keep}",
         List<diag::Piece>.from([own piece]),
     )
 }
@@ -1129,10 +1192,8 @@ fn unmarked_take(
 fn (w: mut BodyWorkspace)->take(
     out: mut checked::Bodies,
     source: diag::Source,
-    arena: ast::Arena,
     input: BodyInput,
-    name: ast::ExprRef,
-    into: Sink,
+    move: Move,
     v: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
 ) {
@@ -1145,10 +1206,9 @@ fn (w: mut BodyWorkspace)->take(
     // Each local is declared once, in order: its index is its declaration's.
     let decl = usize(local)
     w.moves->declared(w.decls.len())
-    let x: ast::Expr = arena.expr(name)
-    let access = TaskAccess{ decl: u32(decl), at: x.start, how: How.Moved{ into: into }, .. }
+    let access = TaskAccess{ decl: u32(decl), at: move.at, how: How.Moved{ into: move.into }, .. }
     if !w->borrow_met(source, input, access, mut diagnostics) {
-        w->change_place(out, source, input, access, [], x.end, mut diagnostics)
+        w->change_place(out, source, input, access, [], move.end, mut diagnostics)
     }
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true
@@ -1156,7 +1216,7 @@ fn (w: mut BodyWorkspace)->take(
     if w.moves.dead || w.moves.flows[decl].moved != null || w.moves.flows[decl].fields.count != 0 {
         return
     }
-    w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
+    w.moves.flows[decl].moved = move
     w.moves.takes += 1
 }
 
@@ -1195,11 +1255,17 @@ fn (w: mut BodyWorkspace)->move_parameter(
         fix = "take it with `own`, `${x}: own ${record}`, so its callers give it away, with `own` before it"
     }
     let result: ?checked::Type = input.result
+    let with_copy: String
+    if t.to == To.Argument && input.copyable_buffer(l.type) {
+        with_copy = "${fix}; or move a copy: `${copied_call(source, t.span, name.start, name.end)}`"
+    } else {
+        with_copy = own fix
+    }
     let advice: String
     if t.to == To.Returned && result != null && result != checked::ERR {
-        advice = "return a view: `${input.view_header(x)}`; or ${fix}"
+        advice = "return a view: `${input.view_header(x)}`; or ${with_copy}"
     } else {
-        advice = own fix
+        advice = own with_copy
     }
     diagnostics->add(source, name.start, "move-parameter", own message, own advice)
 }
@@ -1274,10 +1340,7 @@ fn (w: mut BodyWorkspace)->report_moved(
     }
     w.moves.reported->push(key)
     let l: LocalDecl = w.decls[decl]
-    let reason: OwnerReason = input.owner_reason(l.type)
-    let record: String = reason.record
     let x: String = local_name(source, l)
-    used_after_take(source, m, reason.no_clone(), mut diagnostics)
     let line: u32 = source.line_col(m.at).line
     let where: String
     if source.line_col(at).line == line {
@@ -1294,6 +1357,21 @@ fn (w: mut BodyWorkspace)->report_moved(
     } else {
         said = "`${x}` was moved ${into} ${where} in an earlier pass of the loop, so it can't be used here"
     }
+    let copy: ?checked::Span = m.copy_call
+    if copy != null {
+        let replaces: String = copied_call(source, copy, m.at, m.end)
+        var fix: String = "to keep `${x}`, move a copy: `${replaces}`"
+        if earlier && l.mutable {
+            fix->append("; or give `${x}` a new value after the move, before the next pass")
+        }
+        used_after_take(source, m, "", mut diagnostics)
+        diagnostics->add(source, at, "moved", own said, own fix)
+        diagnostics.items[diagnostics.items.len() - 1].cause = m.at
+        return
+    }
+    let reason: OwnerReason = input.owner_reason(l.type)
+    let record: String = reason.record
+    used_after_take(source, m, reason.no_clone(), mut diagnostics)
     let holds: String
     if record == reason.leaf {
         holds = "`${x}` is ${diag::an(record)}, which has no copy"
@@ -1328,6 +1406,25 @@ fn (w: mut BodyWorkspace)->report_moved(
     diagnostics.items[diagnostics.items.len() - 1].cause = m.at
 }
 
+/// Replace the taken name in the original call, dropping a preceding `own`.
+fn copied_call(source: diag::Source, span: checked::Span, at: u32, end: u32) String {
+    var start: u32 = at
+    if (
+        at >= span.start + 4
+        && source.text[usize(at - 4)..<usize(at)] == "own "
+        && (at == span.start + 4 || !name_byte(source.text[usize(at - 5)]))
+    ) {
+        start -= 4
+    }
+    let copy: String = "${source.text[usize(at)..<usize(end)]}.clone()"
+    let prefix: String = source.text[usize(span.start)..<usize(start)]
+    let suffix: String = source.text[usize(end)..<usize(span.end)]
+    if prefix.contains("\n") || suffix.contains("\n") {
+        return copy
+    }
+    return "${prefix}${copy}${suffix}"
+}
+
 /// Give the `own-missing` error at move `m` the fix for a place read after it is
 /// taken: its edit, `own x`, would leave the error at that read.
 fn used_after_take(
@@ -1346,6 +1443,12 @@ fn used_after_take(
         }
         let x: String = source.text[usize(m.at)..<usize(m.end)]
         let written: String = d.edit[0].text.clone()
+        if m.copy_call != null {
+            let copy: String = "${x}.clone()"
+            diagnostics.items[i].fix = "write `${copy}`, a copy, as `${x}` is used after this; `own ${x}` would give it up"
+            diagnostics.items[i].edit[0].text = copy.clone()
+            return
+        }
         diagnostics.items[i].fix = "${no_clone}, and `${x}` is used after this: give it away at its last use or after it, with `${written}` there"
         diagnostics.items[i].edit = List<diag::Piece>.new()
         return

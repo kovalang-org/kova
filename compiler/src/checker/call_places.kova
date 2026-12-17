@@ -1383,6 +1383,32 @@ fn same_call_place(
     }
 }
 
+/// Check that the call can deliver ownership. Operand checks still run in
+/// order, so a failed conversion cannot consume its source.
+fn (w: mut BodyWorkspace)->own_argument(
+    input: BodyInput,
+    ty: checked::Type,
+    generic: bool,
+    task: bool,
+    callee: ?Callee,
+) !BodyError {
+    if generic || (callee != null && callee.view != null) {
+        w.refused = "an owning call with generic substitution or returned provenance"
+        return BodyError.OutsideSlice
+    }
+    if task || w.open_groups.len() != 0 {
+        if task && input.owner_type(ty) {
+            return
+        }
+        w.refused = "giving ${diag::an(input.type_text(ty))} to a call in a taskgroup"
+        return BodyError.OutsideSlice
+    }
+    if !input.owned_formal(ty) {
+        w.refused = "passing ${diag::an(input.type_text(ty))} to an owning parameter"
+        return BodyError.OutsideSlice
+    }
+}
+
 /// Move an argument of the exact formal type. A rejected conversion must
 /// not take its source local; that case never gets here.
 fn (w: mut BodyWorkspace)->call_take(
@@ -1402,7 +1428,10 @@ fn (w: mut BodyWorkspace)->call_take(
     match node.kind {
         ast::ExprKind.Call => name = node.kind.callee.spelling
         ast::ExprKind.MethodCall => name = node.kind.name.spelling
-        _ => panic("an owning argument outside a fixed call")
+        _ => {
+            w.refused = "the destination of an owning operand outside a direct or method call"
+            return BodyError.OutsideSlice
+        }
     }
     let callee: ?Callee = input.callee(src, arena, call.node, call.target)
     let holder: ?u32
@@ -1606,6 +1635,10 @@ fn (w: mut BodyWorkspace)->later_call_move(
             name = src.text[usize(taken.at)..<usize(taken.end)]
         } else {
             name = local_name(src, l)
+        }
+        if input.copyable_buffer(found.type) {
+            w.refused = "an earlier call argument borrowing a buffer taken by a later argument"
+            return BodyError.OutsideSlice
         }
         let no_clone: String = input.owner_reason(found.type).no_clone()
         let p: ast::ExprRef = borrowed_mut(arena, written) ?? written

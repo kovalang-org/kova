@@ -727,6 +727,36 @@ fn (input: BodyInput).scalar_slice(t: checked::Type) bool {
     return item != null && scalar(item)
 }
 
+/// A primitive is returned by copy. Other results need a provenance check
+/// on the value being returned, not just on the type in the signature.
+fn (w: mut BodyWorkspace)->check_view_result(input: BodyInput) !BodyError {
+    let result: ?checked::Type = input.result
+    if result == null || result.is_union() {
+        w.refused = "provenance of a missing or fallible `in` result"
+        return BodyError.OutsideSlice
+    }
+    let base: checked::Type = result.base()
+    if base == checked::ERR || (input.types.is_open(base) && !input.owner_type(result)) {
+        w.refused = "provenance of an unresolved or generic `in` result"
+        return BodyError.OutsideSlice
+    }
+    let slice: ?checked::Type = input.types.slice_item(base)
+    if (
+        !input.types.primitive(result)
+        && !input.local_type(base)
+        && !input.optional_parts(result)
+        && !input.copyable_buffer(base)
+        && !input.array_run_type(base)
+        && !(
+            slice != null
+            && (input.array_run_item(slice) || slice == checked::STRING || input.part_owner(slice))
+        )
+    ) {
+        w.refused = "provenance of an `in` result of ${diag::an(input.type_text(result))}"
+        return BodyError.OutsideSlice
+    }
+}
+
 /// `v`, the value of a `return` written `value`, in a function whose result
 /// is a view into its parameter `k`: the value lies there, in a literal,
 /// or nowhere it outlives. The `return`'s value where it does, else the
@@ -747,12 +777,61 @@ fn (w: mut BodyWorkspace)->view_return(
     let inner: ast::Expr = arena.expr(value.strip_parens(arena))
     let x: String = source.text[usize(inner.start)..<usize(inner.end)]
     let ty: checked::Type = out.expr(v).type
-    let clonable: bool = ty == checked::STRING || input.scalar_slice(ty)
-    if clonable && w.read_of(out, v) == null {
-        w.refused = "an `in` result of `String` or slice other than a whole local or parameter"
-        return BodyError.OutsideSlice
+    let clonable: bool = input.copyable_buffer(ty.base()) || input.types.is_slice(ty.base())
+    var subject: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = out.expr(subject).kind
+        match kind {
+            checked::ExprKind.String, checked::ExprKind.Null => return v
+            checked::ExprKind.Wrap => subject = kind.operand
+            _ => break
+        }
     }
-    let lies: Lies = w->within_of(out, arena, value, v)
+    subject = run_storage(out, subject)
+    let place: ?ReferencePlace = inline_place(out, subject, true)
+    let lies: Lies
+    if place != null {
+        let root: LocalDecl = w.decls[usize(place.local)]
+        if root.locked != null || root.item != null {
+            w.refused = "returning a view through a lock or loop binding"
+            return BodyError.OutsideSlice
+        }
+        if place.path.len() != 0 && input.types.record_layout(root.type) != null {
+            w.refused = "returning a view of a C field that may be a temporary copy"
+            return BodyError.OutsideSlice
+        }
+        if root.writable_in != null {
+            w.refused = "returning a view through a writable local name"
+            return BodyError.OutsideSlice
+        }
+        if root.lies.count != 0 {
+            lies = root.lies
+        } else {
+            lies = w.views->add([Within.Place{ local: place.local }])
+        }
+    } else {
+        let knd: checked::ExprKind = out.expr(subject).kind
+        match knd {
+            checked::ExprKind.ListIndex => {
+                let root: ?usize = w.read_of(out, knd.object)
+                if root == null || w.decls[root].writable_in != null || w.decls[root].item != null {
+                    w.refused = "returning an item view without a whole named backing run"
+                    return BodyError.OutsideSlice
+                }
+                let carrier: LocalDecl = w.decls[root]
+                if carrier.lies.count != 0 {
+                    lies = carrier.lies
+                } else {
+                    lies = w.views->add([Within.Place{ local: u32(root) }])
+                }
+            }
+            checked::ExprKind.StructLit => lies = w->within_of(out, arena, value, subject)
+            _ => {
+                w.refused = "returning a computed view whose backing place is not known"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
     let p: String = local_name(source, w.decls[usize(k)])
     let owner: String = input.view_header(null)
     for i in 0..<usize(lies.count) {
@@ -764,7 +843,18 @@ fn (w: mut BodyWorkspace)->view_return(
                 }
                 let l: LocalDecl = w.decls[usize(q.local)]
                 let name: String = local_name(source, l)
+                if (
+                    subject != v
+                    || (place != null && place.path.len() != 0 && !input.owner_type(ty))
+                ) {
+                    w.refused = "a projected return view with a different backing place"
+                    return BodyError.OutsideSlice
+                }
                 if l.borrowed_param() {
+                    if input.fixed_by != null || (clonable && ty.depth() != 0) {
+                        w.refused = "the owner repair for a return view of a different parameter"
+                        return BodyError.OutsideSlice
+                    }
                     let message: String
                     if x == name {
                         message = "`${input.name}` returns a view into `${p}`, and `${x}` is the parameter `${name}`"
@@ -817,8 +907,9 @@ fn (w: mut BodyWorkspace)->view_return(
                     }
                 }
                 let r: checked::Type = out.expr(v).type
-                if input.record_row(r) == null {
-                    panic("a returned view of no record")
+                if !input.owner_type(r) || input.part_record(r) != null {
+                    w.refused = "returning a view of a literal with untracked storage"
+                    return BodyError.OutsideSlice
                 }
                 diagnostics->add(
                     source,
