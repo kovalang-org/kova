@@ -675,6 +675,95 @@ fn (w: mut BodyWorkspace)->start_array_run(
     return try w->next_array_item(mut out, src, arena, mut input, run, mut diags)
 }
 
+// An array literal where its value is owned: a `let`, a field, an
+// assignment, a `return` or a comparison, whose context gives the type of
+// its items. A comparison beside a run gives only the item type: Zig's
+// `contextFor` takes the literal as a slice of them.
+fn (w: mut BodyWorkspace)->array_literal_want(
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+) ArrayRunWant!BodyError {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e)
+    var owned = false
+    var compared = false
+    if parent != null {
+        match parent {
+            CheckFrame.Local, CheckFrame.RecordField => owned = true
+            CheckFrame.Assign => {
+                owned = (
+                    parent.assign.op == null
+                    && (
+                        w.decls[usize(parent.assign.decl)].once_scope != null
+                        || (want != null && input.array_run_type(want))
+                    )
+                )
+            }
+            CheckFrame.Ret => owned = input.view == null
+            CheckFrame.DefaultValue => owned = true
+            CheckFrame.Binary => compared = parent.binary.op.is_comparison()
+            _ => {}
+        }
+    }
+    if compared && want == null {
+        return ArrayRunWant.Array{ type: null }
+    }
+    if want != null && want != checked::ERR {
+        // The value of an optional, as Zig's `base`; the place wraps it.
+        let base: checked::Type = want.base()
+        if compared && !want.is_optional() {
+            let item: ?checked::Type = input.types.buffer_item(want)
+            if item != null {
+                return ArrayRunWant.Items{ type: item }
+            }
+        } else if owned && !base.is_union() && input.types.array_item(base) != null {
+            return ArrayRunWant.Array{ type: base }
+        }
+    }
+    w.refused = "an array literal outside a checked array or run context"
+    return BodyError.OutsideSlice
+}
+
+// An array literal of number literals and `null`s alone, as in
+// `out == [1, 1, 3]`, takes its type from the other side of an operator.
+fn literal_run(arena: ast::Arena, e: ast::ExprRef) bool {
+    if !is_array_lit(arena, e) {
+        return false
+    }
+    var pending = List<ast::ExprRef>.from([e])
+    for {
+        let next: ?ast::ExprRef = pending->pop()
+        if next == null {
+            return true
+        }
+        let kind: ast::ExprKind = arena.expr(next).kind
+        match kind {
+            ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Null => {}
+            ast::ExprKind.Paren => pending->push(kind.value)
+            ast::ExprKind.Unary => {
+                if kind.op == ast::UnaryOp.Not {
+                    return false
+                }
+                pending->push(kind.operand)
+            }
+            ast::ExprKind.Binary => {
+                if !kind.op.is_arithmetic() {
+                    return false
+                }
+                pending->push(kind.lhs)
+                pending->push(kind.rhs)
+            }
+            ast::ExprKind.ArrayLit => {
+                for x in arena.operands.get(kind.items) {
+                    pending->push(x)
+                }
+            }
+            _ => return false
+        }
+    }
+}
+
 fn array_run_items(arena: ast::Arena, e: ast::ExprRef) []ast::ExprRef in arena {
     let form: ast::ExprKind = arena.expr(e).kind
     match form {
@@ -836,9 +925,11 @@ fn (w: mut BodyWorkspace)->array_item_ready(
         !run.process
         && !input.array_run_item(t)
         && !(owned && input.list_item_storage(t))
+        && !(run.borrowed && input.plain_type(t))
+        && !(run.borrowed && t == checked::STRING && w.lends_item_place(src, arena, run, out, v))
         && !(
             run.borrowed
-            && run.item == checked::STRING
+            && (run.item == null || run.item == checked::STRING)
             && t == checked::STRING
             && out.expr(v).intent.static_string
         )
@@ -922,6 +1013,9 @@ enum RunSliceUse {
     ForeignWrite {
         call: PendingForeign,
     },
+    // A slice read where any value goes: a view of a `String`'s bytes or
+    // of a buffer's items, which lies where its object does.
+    Value,
 }
 
 // Reads of a scalar run and its slice bounds. The view takes shape only
@@ -944,6 +1038,23 @@ fn (w: mut BodyWorkspace)->start_run_slice(
     var foreign = false
     var computed = true
     match use {
+        RunSliceUse.Value => {
+            let form: ast::ExprKind = arena.expr(node).kind
+            match form {
+                ast::ExprKind.Slice => {
+                    for edge in [form.start, form.end] {
+                        if edge != null && changes_place(arena, edge) {
+                            w.refused = "a slice bound that may change or move a place"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    w.frames->push(CheckFrame.SliceRun{ run: SliceRun{ node: node, use: use, .. } })
+                    w.frames->push(CheckFrame.Expr{ node: form.object, hint: null, cond: false })
+                    return
+                }
+                _ => panic("slice turn on another expression")
+            }
+        }
         RunSliceUse.ReadRun, RunSliceUse.ListSource, RunSliceUse.Held => computed = false
         RunSliceUse.Foreign, RunSliceUse.ForeignWrite => foreign = true
         _ => {}
@@ -993,7 +1104,13 @@ fn (w: mut BodyWorkspace)->start_run_slice(
                     match e {
                         ast::ExprKind.Int, ast::ExprKind.Name => {}
                         _ => {
-                            if !computed || !scalar_run_bound(arena, edge) {
+                            let open: bool
+                            if computed {
+                                open = scalar_run_bound(arena, edge)
+                            } else {
+                                open = !changes_place(arena, edge)
+                            }
+                            if !open {
                                 w.refused = "a slice bound outside the side-effect-free scalar slice"
                                 return BodyError.OutsideSlice
                             }
@@ -1010,6 +1127,110 @@ fn (w: mut BodyWorkspace)->start_run_slice(
         }
         _ => panic("slice turn on another expression")
     }
+}
+
+// Whether `e` can change or take a place: a `mut` or `own` operand, a `->`
+// call, an assignment or a `spawn`. A slice bound that can is refused: the
+// object is sliced only once both bounds are evaluated, which needs Zig's
+// later-use check.
+fn changes_place(arena: ast::Arena, e: ast::ExprRef) bool {
+    var scan = PlaceChanges{ .. }
+    ast::walk(e, arena, mut scan)
+    return scan.found
+}
+
+struct PlaceChanges implements ast::Visitor {
+    found: bool = false,
+}
+
+fn (s: mut PlaceChanges)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.BorrowMut, ast::ExprKind.Give, ast::ExprKind.Spawn => s.found = true
+        ast::ExprKind.MethodCall => s.found = k.arrow
+        _ => {}
+    }
+    if s.found {
+        return ast::Walked.Stop
+    }
+    return ast::Walked.Descend
+}
+
+fn (s: mut PlaceChanges)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    s.found = true
+    return ast::Walked.Stop
+}
+
+fn (_: mut PlaceChanges)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut PlaceChanges)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// A `String` place as an item of a literal a read-only call borrows, held
+// while the call runs. Zig's checks of a later argument that changes or
+// takes the place (`same-value`, `moved`) are unported, so the call may
+// have no such argument and name the place nowhere else.
+fn (w: BodyWorkspace).lends_item_place(
+    src: diag::Source,
+    arena: ast::Arena,
+    run: ArrayRun,
+    out: checked::Bodies,
+    v: checked::ExprId,
+) bool {
+    let place: ?ReferencePlace = reference_place(out, v)
+    if place == null {
+        return false
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, run.node)
+    if parent == null {
+        return false
+    }
+    let call: ast::ExprRef
+    match parent {
+        CheckFrame.Call => call = parent.call.node
+        _ => return false
+    }
+    if changes_place(arena, call) {
+        return false
+    }
+    let root: String = local_name(src, w.decls[usize(place.local)])
+    var names = NameSpans{ spans: List<checked::Span>.new() }
+    ast::walk(call, arena, mut names)
+    var uses: usize = 0
+    for span in names.spans {
+        if src.text[usize(span.start)..<usize(span.end)] == root {
+            uses += 1
+        }
+    }
+    return uses == 1
+}
+
+struct NameSpans implements ast::Visitor {
+    spans: List<checked::Span>,
+}
+
+fn (s: mut NameSpans)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let x: ast::Expr = arena.expr(e)
+    match x.kind {
+        ast::ExprKind.Name => s.spans->push(checked::Span{ start: x.start, end: x.end })
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameSpans)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameSpans)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut NameSpans)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 // A computed bound that cannot pass a mutable place or take its owner.
@@ -1098,8 +1319,13 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                     }
                     _ => {}
                 }
+                let value: bool = run.use.value()
                 if target == null && v != null {
-                    run.object = try w->slice_storage(mut out, mut input, v, run.use)
+                    if value {
+                        run.object = try value_slice_object(mut out, mut input, v)
+                    } else {
+                        run.object = try w->slice_storage(mut out, mut input, v, run.use)
+                    }
                 }
                 let colon: ?u32 = form.colon
                 if colon != null {
@@ -1162,6 +1388,19 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                         "slice a list, a slice or a string",
                     )
                     run.failed = true
+                } else if value && v != null {
+                    if writable_slice(src, arena, run.node) {
+                        w.refused = "a slice borrowed with `mut` or `->` as a writable place"
+                        return BodyError.OutsideSlice
+                    }
+                    if read_piece_shape(src, arena, form) {
+                        w.refused = "a slice of a buffer by a count that a `read` may have given"
+                        return BodyError.OutsideSlice
+                    }
+                    try w->value_slice_ready(input, t)
+                    if colon != null && edges[0] == null && edges[1] == null {
+                        return v
+                    }
                 } else if !input.loop_run(t) && !input.list_source_run(t, run.use) {
                     w.refused = "a slice of something other than a supported collection"
                     return BodyError.OutsideSlice
@@ -1241,6 +1480,16 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                 panic("slice has no checked source")
             }
             let base: checked::ExprId = object
+            let slicing = checked::Slicing{
+                object: base,
+                start: run.low,
+                end: run.high,
+                inclusive: form.inclusive,
+                loc: w.loc(src, form.open),
+            }
+            if run.use.value() {
+                return try value_slice(mut out, mut input, slicing)
+            }
             let fields: ?RunItems = input.types.run_items(out.expr(base).type)
             if (
                 fields == null
@@ -1254,23 +1503,120 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                 return BodyError.PrefixDamage
             }
             return out->add_expr(
-                checked::Expr{
-                    type: t,
-                    kind: checked::ExprKind.ListSlice{
-                        slice: checked::Slicing{
-                            object: base,
-                            start: run.low,
-                            end: run.high,
-                            inclusive: form.inclusive,
-                            loc: w.loc(src, form.open),
-                        },
-                    },
-                    ..
-                },
+                checked::Expr{ type: t, kind: checked::ExprKind.ListSlice{ slice: slicing }, .. },
             )
         }
         _ => panic("slice turn on another expression")
     }
+}
+
+// A slice written as a place to change, `mut xs[a..]` or `xs[a..]->f()`:
+// its items are borrowed in place, which a slice read doesn't model.
+fn writable_slice(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) bool {
+    let e: ast::Expr = arena.expr(node)
+    let text: String = src.text
+    var before: usize = usize(e.start)
+    for before > 0 && (text[before - 1] == ' ' || text[before - 1] == '(') {
+        before -= 1
+    }
+    if before >= 3 && text[(before - 3)..<before] == "mut" {
+        return true
+    }
+    var after: usize = usize(e.end)
+    for after < text.len() && (text[after] == ' ' || text[after] == ')') {
+        after += 1
+    }
+    return after + 2 <= text.len() && text[after..<(after + 2)] == "->"
+}
+
+// Zig's `read-piece` fix for `buf[0..<n]` after `n = try r->read(mut buf)`
+// is unported; any such buffer read with a name bound is held back.
+fn read_piece_shape(src: diag::Source, arena: ast::Arena, form: ast::ExprKind) bool {
+    match form {
+        ast::ExprKind.Slice => {
+            let end: ?ast::ExprRef = form.end
+            if form.inclusive || end == null {
+                return false
+            }
+            match arena.expr(form.object.strip_parens(arena)).kind {
+                ast::ExprKind.Name => {}
+                _ => return false
+            }
+            match arena.expr(end.strip_parens(arena)).kind {
+                ast::ExprKind.Name => {}
+                _ => return false
+            }
+            let object: String = source_of(src, arena, form.object.strip_parens(arena))
+            return src.text.contains("read(mut ${object}")
+        }
+        _ => return false
+    }
+}
+
+fn (use: RunSliceUse).value() bool {
+    match use {
+        RunSliceUse.Value => return true
+        _ => return false
+    }
+}
+
+// The object of a slice read: a `String`, or a buffer of any items. The
+// view lies where its object does (`run_storage`).
+fn (w: mut BodyWorkspace)->value_slice_ready(input: BodyInput, t: checked::Type) !BodyError {
+    if t.is_optional() {
+        w.refused = "an optional slice object, whose diagnostic offers a narrowing"
+        return BodyError.OutsideSlice
+    }
+    if t != checked::STRING && input.types.buffer_item(t) == null {
+        w.refused = "a slice of a value other than a number, a String or a buffer"
+        return BodyError.OutsideSlice
+    }
+}
+
+// An array is sliced as the slice of all its items.
+fn value_slice_object(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    value: checked::ExprId,
+) checked::ExprId!BodyError {
+    let item: ?checked::Type = input.types.array_item(out.expr(value).type)
+    if item == null {
+        return value
+    }
+    let t: checked::Type = input.types->slice(item)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    return run_slice_view(mut out, input.types, value, t)
+}
+
+// A view of a `String`'s bytes is a `String`; of a buffer's items, a slice.
+fn value_slice(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    slicing: checked::Slicing,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(slicing.object).type
+    if t == checked::STRING {
+        return out->add_expr(
+            checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.StrSlice{ slice: slicing },
+                ..
+            },
+        )
+    }
+    let item: ?checked::Type = input.types.buffer_item(t)
+    if item == null {
+        panic("a checked slice read of no buffer")
+    }
+    let slice: checked::Type = input.types->slice(item)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    return out->add_expr(
+        checked::Expr{ type: slice, kind: checked::ExprKind.ListSlice{ slice: slicing }, .. },
+    )
 }
 
 fn (input: BodyInput).list_source_run(t: checked::Type, use: RunSliceUse) bool {
@@ -1320,6 +1666,7 @@ fn run_storage(out: checked::Bodies, value: checked::ExprId) checked::ExprId {
         let k: checked::ExprKind = out.expr(expr).kind
         match k {
             checked::ExprKind.ListSlice => expr = k.slice.object
+            checked::ExprKind.StrSlice => expr = k.slice.object
             checked::ExprKind.ArraySlice => expr = k.operand
             checked::ExprKind.AsSlice => expr = k.operand
             _ => return expr
@@ -1811,4 +2158,166 @@ fn (input: mut BodyInput)->call_written_type(
         return null
     }
     return item
+}
+
+// There is no `[item; count]`: Zig's `repeatArray` reports it with the
+// `filled` that makes the array. Only an item with no context to give its
+// type is checked, for the type in the fix.
+fn (w: mut BodyWorkspace)->repeat_array(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId {
+    if want == checked::ERR {
+        return w->err(mut out)
+    }
+    // An argument takes its parameter's type, as Zig's `want` is.
+    var context: ?checked::Type = want
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e)
+    if context == null && parent != null {
+        match parent {
+            CheckFrame.Call => {
+                let call: PendingCall = parent.call
+                let k: usize = usize(call.next) + call.target.skipped()
+                context = input.formal(src, arena, call.node, call.target, k).type
+            }
+            _ => {}
+        }
+    }
+    let form: ast::ExprKind = arena.expr(e).kind
+    match form {
+        ast::ExprKind.Repeat => {
+            let item: ast::ExprRef = form.item
+            if context == null {
+                let alone: bool
+                match arena.expr(item).kind {
+                    ast::ExprKind.Repeat => alone = false
+                    _ => alone = !parser::needs_context(item, arena)
+                }
+                if alone {
+                    w.frames->push(CheckFrame.RepeatItem{ node: e })
+                    w.frames->push(CheckFrame.Expr{ node: item, hint: null, cond: false })
+                    return null
+                }
+            }
+            repeat_report(src, arena, e, repeat_fill(src, arena, input, e, context), mut diags)
+            return w->err(mut out)
+        }
+        _ => panic("a repeat turn on another expression")
+    }
+}
+
+// The item of `[item; count]` with a type of its own has been checked.
+fn (w: mut BodyWorkspace)->repeat_item(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId {
+    let t: checked::Type = out.expr(v).type
+    var fill: ?String = null
+    let x: ast::ExprKind = arena.expr(e).kind
+    match x {
+        ast::ExprKind.Repeat => {
+            if t != checked::ERR {
+                fill = "[${expr_text(src, arena, x.count)}]${input.type_text(t)}.filled(${expr_text(src, arena, x.item)})"
+            }
+        }
+        _ => panic("a repeat item turn on another expression")
+    }
+    repeat_report(src, arena, e, fill, mut diags)
+    return w->err(mut out)
+}
+
+fn repeat_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    fill: ?String,
+    diags: mut diag::DiagnosticList,
+) {
+    let node: ast::Expr = arena.expr(e)
+    match node.kind {
+        ast::ExprKind.Repeat => {
+            let x: String = expr_text(src, arena, node.kind.item)
+            let n: String = expr_text(src, arena, node.kind.count)
+            let message = "there is no `[${x}; ${n}]`: an array of one value repeated is made by its type's `filled`"
+            if fill != null {
+                diags->add_edit(
+                    src,
+                    node.start,
+                    "array-repeat",
+                    own message,
+                    "write `${fill}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: node.start, end: node.end, text: fill.clone(), .. },
+                    ]),
+                )
+            } else {
+                diags->add(
+                    src,
+                    node.start,
+                    "array-repeat",
+                    own message,
+                    "write `[${n}]T.filled(${x})`, `T` the type of an item, as in `[${n}]u32.filled(${x})`",
+                )
+            }
+        }
+        _ => panic("a repeat report on another expression")
+    }
+}
+
+// The `filled` that makes `[item; count]` as a value of `want`, or of an
+// optional or a result of it; an item that is itself repeated gets its own.
+fn repeat_fill(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+) ?String {
+    if want == null {
+        return null
+    }
+    var t: checked::Type = want.base()
+    if t.is_union() {
+        t = t.union_value().base()
+    }
+    let item: checked::Type
+    let slice: ?checked::Type = input.types.slice_item(t)
+    let list: ?checked::Type = input.types.list_item(t)
+    let array: ?checked::Type = input.types.array_item(t)
+    if slice != null {
+        item = slice
+    } else if list != null {
+        item = list
+    } else if array != null {
+        item = array
+    } else {
+        return null
+    }
+    let r: ast::ExprKind = arena.expr(e).kind
+    match r {
+        ast::ExprKind.Repeat => {
+            let n: String = expr_text(src, arena, r.count)
+            var x: ?String = null
+            match arena.expr(r.item).kind {
+                ast::ExprKind.Repeat => x = repeat_fill(src, arena, input, r.item, item)
+                _ => {}
+            }
+            let shown: String = own x ?? expr_text(src, arena, r.item)
+            if list != null {
+                return "${input.type_text(t)}.filled(${n}, ${shown})"
+            }
+            return "[${n}]${input.type_text(item)}.filled(${shown})"
+        }
+        _ => panic("a repeat fill on another expression")
+    }
 }
