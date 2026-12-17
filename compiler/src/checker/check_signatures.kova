@@ -97,8 +97,26 @@ fn check_function_signature(
         mut diags,
     )
     try types.prefix_status()
-    if diags.items.len() != before {
-        return signature_gap("signature type or parameter mode diagnostics")
+    for d in diags.items[before..] {
+        if d.name == "own-plain" || d.name == "capability-mode" {
+            // These errors recover with a borrow. Special headers also
+            // use the written mode to validate their receiver or result.
+            if f.view != null || f.iterator_ || f.on_value {
+                return signature_gap(
+                    "parameter mode recovery in a view, iterator or receiver signature",
+                )
+            }
+        } else if d.name != "missing-import" {
+            return signature_gap("signature type diagnostic `${d.name}` without checked recovery")
+        }
+    }
+    for p in sig.params {
+        if p.type == checked::ERR {
+            return signature_gap("an unresolved parameter type")
+        }
+    }
+    if !is_main && sig.ret == checked::ERR {
+        return signature_gap("an unresolved function result type")
     }
     let type_gap: ?String = sig.generic_signature_gap(scope, types)
     if type_gap != null {
@@ -113,8 +131,8 @@ fn check_function_signature(
             return signature_gap("function attachment validation")
         }
     }
-    if !is_main && operator == null && !sig.plain_signature(f.on_value, types) {
-        return signature_gap("capability parameter number or order validation")
+    if !is_main && (f.owner != null || f.name.text(src) != "main") && operator == null {
+        sig.check_capability_parameters(f, src, types, mut diags)
     }
     if sig.has_interface_placement(types) {
         return signature_gap("interface placement in a signature")
@@ -212,15 +230,210 @@ fn local_receiver(t: checked::Type, src: diag::Source, units: []Unit, types: Typ
     return null
 }
 
-// Name validation is the body checker's job. It reads each formal as a local.
-// The declaration-level rules still require at most one capability, last.
-fn (sig: SignatureTypes).plain_signature(on_value: bool, types: TypeStore) bool {
-    for k, p in sig.params {
-        if !(k == 0 && on_value) && types.capability(p.type) != null && k + 1 != sig.params.len() {
-            return false
+// Check the declaration even when the body does not read its capability.
+fn (sig: SignatureTypes).check_capability_parameters(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let first: usize = usize(f.on_value)
+    var saw_capability = false
+    for k in first..<sig.params.len() {
+        if types.capability(sig.params[k].type) != null {
+            saw_capability = true
+        } else if saw_capability {
+            sig.report_parameter_order(f, src, types, k, mut diags)
+            break
         }
     }
-    return true
+    if src.in_std {
+        return
+    }
+    var world: ?usize = null
+    var scheduler: ?usize = null
+    var first_io: ?usize = null
+    var second_io: ?usize = null
+    var bare_io: ?usize = null
+    for k, p in sig.params {
+        let cap: ?String = types.capability(p.type)
+        if cap == "std::Io" {
+            world = world ?? k
+            if k >= first {
+                if first_io == null {
+                    first_io = k
+                } else {
+                    second_io = second_io ?? k
+                }
+                if p.name == "io" {
+                    bare_io = bare_io ?? k
+                }
+            }
+        } else if cap == "std::Cpu" {
+            if scheduler == null {
+                scheduler = k
+            } else if world == null {
+                let keep: String = sig.params[scheduler].name
+                diags->add(
+                    src,
+                    p.start,
+                    "second-capability",
+                    "a function takes at most one capability, and this is a second `std::Cpu`",
+                    "keep `${keep}` and take a `std::Stop` before it; narrow with `${keep}.until(stop)` where needed",
+                )
+            }
+        }
+    }
+    if world != null && scheduler != null {
+        let world_name: String = capability_param_name(sig.params[world].name, "io")
+        let scheduler_name: String = capability_param_name(sig.params[scheduler].name, "cpu")
+        let written: String = f.params[world].type_name.text(src)
+        diags->add(
+            src,
+            sig.params[scheduler].start,
+            "second-capability",
+            "a function takes at most one capability: `std::Io` or `std::Cpu`, not both",
+            "take only `${world_name}: ${written}`, last, and derive `let ${scheduler_name} = ${world_name}.cpu()` in the body",
+        )
+    } else if first_io != null && second_io != null {
+        // Keep the bare `io` if there is one; otherwise keep the first.
+        let keep: usize = bare_io ?? first_io
+        let remove: usize
+        if keep == first_io {
+            remove = second_io
+        } else {
+            remove = first_io
+        }
+        sig.second_io(f, src, types, remove, mut diags)
+    }
+}
+
+fn (sig: SignatureTypes).report_parameter_order(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    out_of_order: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let first: usize = usize(f.on_value)
+    var fixed = ast::FnHeader.of(f, src)
+    fixed.params->clear()
+    for rank in 0..<2 {
+        for k in first..<sig.params.len() {
+            if usize(types.capability(sig.params[k].type) != null) == rank {
+                fixed.params->push(f.params[k])
+            }
+        }
+    }
+    let p: ast::Param = f.params[out_of_order]
+    diags->add(
+        src,
+        p.name.start,
+        "parameter-order",
+        "`${p.render(src)}` is an ordinary parameter, after a capability: a function takes its capability last",
+        "write `${fixed.render(src)}`, and each call in that order",
+    )
+}
+
+fn capability_param_name(name: String, fallback: String) String {
+    if ast::capability_word(name) == null {
+        return fallback.clone()
+    }
+    return name.clone()
+}
+
+fn (sig: SignatureTypes).second_io(
+    f: ast::Fn,
+    src: diag::Source,
+    types: TypeStore,
+    remove: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let p: ast::Param = f.params[remove]
+    let name: String = sig.params[remove].name
+    let stop: String
+    if name.starts_with("io_") && name.len() > 3 && name != "io_stop" {
+        stop = name[3..].clone()
+    } else {
+        stop = "stop"
+    }
+    var rendered: diag::Source = src.clone()
+    let stop_name: diag::Spelling = rendered->synthesize_spelling(stop)
+    let stop_type: diag::Spelling = rendered->synthesize_spelling("std::Stop")
+    let replacement = ast::Param{
+        name: ast::Name{ start: 0, spelling: stop_name },
+        mode: null,
+        type_name: ast::Name{ start: 0, spelling: stop_type },
+    }
+    var fixed = ast::FnHeader.of(f, src)
+    fixed.params->clear()
+    var inserted = false
+    for k in usize(f.on_value)..<sig.params.len() {
+        if k != remove {
+            if !inserted && types.capability(sig.params[k].type) != null {
+                fixed.params->push(replacement)
+                inserted = true
+            }
+            fixed.params->push(f.params[k])
+        }
+    }
+    if !inserted {
+        fixed.params->push(replacement)
+    }
+    let header: String = fixed.render(rendered)
+    diags->add(
+        src,
+        p.name.start,
+        "second-io",
+        "`${p.render(src)}` is a second `std::Io`: a function takes one, the world, and what its caller decides about part of its waits arrives as a `std::Stop` or a `std::Duration`, by which the function narrows its `io` where the wait is",
+        "take a `std::Stop` in its place, before the capabilities, `${header}`, and narrow `io` where a wait ends at it, `io.until(${stop})`; for a time limit, take `limit: std::Duration` and pass `io.within(limit)`; a function that needs two worlds is two functions",
+    )
+}
+
+// The ordinary result path already transports fixed plain values, and `try`
+// projects the success of a result with a fieldless error. A task still has
+// its own thread, delayed destination and error-payload checks.
+fn (input: BodyInput).fixed_signature_result(
+    callee: ?Callee,
+    result: checked::Type,
+    line: bool,
+    generic: bool,
+    task: bool,
+) bool {
+    if !task && input.fixed_plain_value(callee, result) {
+        return true
+    }
+    if line || callee == null || generic || callee.view != null || callee.iterator_ {
+        return false
+    }
+    if task {
+        return input.plain_tagged(result)
+    }
+    return (
+        result.is_float()
+        || (error_only(result) && input.types.task_error_supported(result.union_error()))
+    )
+}
+
+// Body receipts can supply just types, without a collected package signature.
+fn (input: BodyInput).signature_mode(f: ast::Fn, i: usize) ?ast::Mode {
+    let written: ?ast::Mode = f.params[i].mode
+    if written == null || f.on_value || f.operator != null || f.iterator_ {
+        return written
+    }
+    let callee: ?Callee
+    if input.is_main {
+        callee = input.callees.get("main")
+    } else {
+        callee = input.qualified.get(u64(input.fact_key.ordinal))
+    }
+    if callee != null && i < callee.types.params.len() {
+        let p: ParamType = callee.types.params[i]
+        if p.start == f.params[i].name.start && !p.writable && !p.owned {
+            return null
+        }
+    }
+    return written
 }
 
 fn signature_label(f: ast::Fn, src: diag::Source, c: Callee, types: TypeStore) String {
@@ -292,6 +505,7 @@ fn collect_package_signatures(
     inventory: mut CheckInventory,
     admitted: mut PackageSignatures,
 ) ?CheckGap!RowError {
+    let first_type: u32 = types.published_len()
     var jobs = List<PackageJob>.new()
     var function_names = Names.over(std_assets::PrefixSection.ByName)
     var module_id = Map<String, usize>.new()
@@ -517,6 +731,13 @@ fn collect_package_signatures(
             }
         }
     }
+    // Signature type resolution can intern arrays after the declaration
+    // layout pass. Do not hand an oversized transport to a body or a call.
+    let layout_gap: ?CheckGap = signature_layout_gap(units, jobs, first_type, types)
+    try types.prefix_status()
+    if layout_gap != null {
+        return layout_gap.clone()
+    }
     admitted.* = PackageSignatures{
         functions: PackageFunctions{
             jobs: own jobs,
@@ -528,6 +749,55 @@ fn collect_package_signatures(
         value_fns: own value_fns,
         operators: own operators,
         usage: own usage,
+    }
+    return null
+}
+
+fn signature_layout_gap(units: []Unit, jobs: []PackageJob, first: u32, types: TypeStore) ?CheckGap {
+    // In this slice the only new type that can reach the size cap is an
+    // array or an instance that contains one; nominal types were laid out
+    // before these headers. Function and pointer rows hold no payload.
+    var has_layout = false
+    for i in first..<types.published_len() {
+        let row: TypeRow = types.row(i)
+        if !row.open && !row.pointer && row.func == null && row.is_instance(i) {
+            has_layout = true
+            break
+        }
+    }
+    if !has_layout {
+        return null
+    }
+    let layouts: Layouts = types.layouts()
+    for job in jobs {
+        let callee: ?Callee = job.callee
+        if callee == null {
+            continue
+        }
+        let u: Unit = units[job.unit]
+        let d: ast::Decl = u.file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                for k, p in callee.types.params {
+                    if layouts.of(p.type).size >= MAX_SIZE {
+                        return CheckGap.of(
+                            u.src,
+                            d.value.params[k].type_name.start,
+                            "size diagnostic for a parameter type",
+                        )
+                    }
+                }
+                let ret: ?checked::Type = callee.types.ret
+                if ret != null && layouts.of(ret).size >= MAX_SIZE {
+                    return CheckGap.of(
+                        u.src,
+                        callee.types.ret_at ?? job.span.start,
+                        "size diagnostic for a result type",
+                    )
+                }
+            }
+            _ => panic("a function job has a function declaration")
+        }
     }
     return null
 }
