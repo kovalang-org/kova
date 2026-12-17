@@ -172,6 +172,7 @@ pub fn check_package(
     var unit: ?usize = null
     var function_scope: ?usize = null
     var typing = List<CheckGap>.new()
+    var reach = ErrorReach{ .. }
     for job in functions.jobs {
         let k: usize = job.unit
         if unit != k {
@@ -228,6 +229,7 @@ pub fn check_package(
             }
         }
         let before: usize = diags.items.len()
+        var errors_end: usize = before
         if !image.keep {
             image.module.bodies = checked::Bodies.new()
         }
@@ -269,6 +271,7 @@ pub fn check_package(
         let outcome: BodyOutcome = r
         match outcome {
             BodyOutcome.Published => {
+                errors_end = diags.items.len()
                 authority->observe(workspace, input, job)
                 if (
                     workspace.c_mark != null
@@ -295,24 +298,6 @@ pub fn check_package(
                         // An omitted declaration may be the name this body needs.
                         let gap: CheckGap = diagnostic_gap(d, "unresolved name and its fixes")
                         inventory->unreached(gap.site(), "name resolution and dependent checks")
-                        continue
-                    }
-                    // In development only a reached body's errors are hard
-                    // errors. The package does not yet compute reachability.
-                    if (
-                        !release
-                        && !job.is_main
-                        && !job.test_
-                        && !(job.export_entry && !is_test_file(src.name))
-                        && !d.warning
-                    ) {
-                        let gap: CheckGap = diagnostic_gap(
-                            d,
-                            "development reachability of a body error",
-                        )
-                        if inventory->stop(gap, "") {
-                            return gap
-                        }
                     }
                 }
                 let gap: ?String = workspace.fact_gap
@@ -344,6 +329,25 @@ pub fn check_package(
                 }
             }
         }
+        // Start-up calls `main` (only the root module's when testing), C
+        // each `export fn` outside a test file, and a table or an instance
+        // each function that gives a type an interface's function.
+        let root: bool = (
+            (job.is_main && (!image.tests || src.root))
+            || (job.export_entry && !is_test_file(src.name))
+            || interfaces.fixed_by.contains(job.slot)
+        )
+        reach->note(
+            job,
+            input.name,
+            root,
+            workspace.called,
+            image.module.bodies,
+            first_expr,
+            first_stmt,
+            before,
+            errors_end,
+        )
         mark_calls(
             image.module.bodies,
             job,
@@ -353,6 +357,7 @@ pub fn check_package(
             mut authority.function_values,
         )
     }
+    reach.mark(mut diags.items)
     try input.types.prefix_status()
     let instance_gap: ?CheckGap = declaration_instance_gap(units, input.types, mut inventory)
     if instance_gap != null {
@@ -383,5 +388,14 @@ pub fn check_package(
     if slot_gap != null {
         return slot_gap
     }
-    return image->publish_types(mut input.types, units, input.packages, mut templates)
+    let image_gap: ?CheckGap = image->publish_types(
+        mut input.types,
+        units,
+        input.packages,
+        mut templates,
+    )
+    if !release {
+        warn_unreached(mut diags.items)
+    }
+    return image_gap
 }

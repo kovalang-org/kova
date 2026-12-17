@@ -1,0 +1,146 @@
+//! Which function bodies the tests and `main` reach, for their errors. In a
+//! development check an error in the body of a function nothing reaches is
+//! marked `unreached` and shown as a warning: the tests run while that
+//! function is half-written, and `--release` makes it an error again.
+//!
+//! The roots are the calls of each test's body, `main` (only the root
+//! module's when testing), each `export fn` outside a test file, and each
+//! function that gives a type an interface's function, which a table or an
+//! instance may call though no body shows it. A function is reached through
+//! the calls and function values its body writes. Errors of the parse, the
+//! imports and the declarations aren't marked, since every body is checked
+//! against what they give, nor are a body's missing import and Go forms,
+//! syntax read only for the checker to pick its fix.
+//!
+//! The checker still counts a marked error as an error: it hides the body's
+//! warnings and the package's usage warnings, and no image is made. Only the
+//! report turns it into a warning (`warn_unreached`).
+
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The calls of one checked function body, and its errors in the package's
+// diagnostics.
+struct ReachBody {
+    slot: u32,
+    name: String,
+    calls: List<u32>,
+    first: usize,
+    end: usize,
+}
+
+struct ErrorReach {
+    roots: List<u32> = List<u32>.new(),
+    bodies: List<ReachBody> = List<ReachBody>.new(),
+    by_slot: Map<u32, usize> = Map<u32, usize>.new(),
+}
+
+// Notes the body `job` just checked: its calls, from the expressions and
+// statements from `first_expr` and `first_stmt` on, and its errors in
+// `diags[first..end]`.
+fn (r: mut ErrorReach)->note(
+    job: PackageJob,
+    name: String,
+    root: bool,
+    called: []u32,
+    bodies: checked::Bodies,
+    first_expr: u32,
+    first_stmt: u32,
+    first: usize,
+    end: usize,
+) {
+    // A call is named before its arguments are checked, so an erroneous one
+    // still reaches its function. A function value and a call the checker
+    // writes itself are in the checked body.
+    var calls = List<u32>.from(called)
+    for i in first_expr..<bodies.expr_count() {
+        let e: checked::ExprKind = bodies.expr(checked::ExprId{ index: i }).kind
+        match e {
+            checked::ExprKind.Call => calls->push(e.call.func)
+            checked::ExprKind.Func => calls->push(e.func)
+            _ => {}
+        }
+    }
+    for i in first_stmt..<bodies.stmt_count() {
+        let s: checked::Stmt = bodies.stmt(checked::StmtId{ index: i })
+        match s {
+            checked::Stmt.Call => calls->push(s.call.func)
+            checked::Stmt.Spawn => calls->push(s.spawn_.call.func)
+            _ => {}
+        }
+    }
+    if job.test_ {
+        // A test is no function: what it calls is reached.
+        r.roots->append(own calls)
+        return
+    }
+    if root {
+        r.roots->push(job.slot)
+    }
+    r.by_slot->put(job.slot, r.bodies.len())
+    r.bodies->push(
+        ReachBody{ slot: job.slot, name: name.clone(), calls: own calls, first: first, end: end },
+    )
+}
+
+// Marks the errors of each body no root reaches `unreached`, with the name of
+// its function.
+fn (r: ErrorReach).mark(diags: mut List<diag::Diagnostic>) {
+    var reached = Set<u32>.new()
+    var open: List<u32> = r.roots.clone()
+    for open.len() != 0 {
+        let slot: u32 = open->pop() ?? 0
+        if reached.contains(slot) {
+            continue
+        }
+        reached->add(slot)
+        let k: ?usize = r.by_slot.get(slot)
+        if k != null {
+            let calls: []u32 = r.bodies[k].calls
+            open->append(calls)
+        }
+    }
+    for b in r.bodies {
+        if reached.contains(b.slot) {
+            continue
+        }
+        for i in b.first..<b.end {
+            if !diags[i].warning && !file_error(diags[i].name) {
+                diags[i].unreached = b.name.clone()
+            }
+        }
+    }
+}
+
+// An error a body reports for its whole file, or for syntax the parse read
+// only for the checker's fix: never marked.
+fn file_error(name: String) bool {
+    return (
+        name == "missing-import"
+        || name == "range-loop"
+        || name == "short-decl"
+        || name == "multi-return"
+        || name == "multi-assign"
+    )
+}
+
+// A development report shows each `unreached` error as a warning.
+pub fn warn_unreached(diags: mut List<diag::Diagnostic>) {
+    for i in 0..<diags.len() {
+        if diags[i].unreached != null {
+            diags[i].warning = true
+        }
+    }
+}
+
+// Whether the check found an error, counting one a development report shows
+// as a warning because nothing reaches its body: no image or type write
+// follows it.
+pub fn unreached_or_error(diags: []diag::Diagnostic) bool {
+    for d in diags {
+        if !d.warning || d.unreached != null {
+            return true
+        }
+    }
+    return false
+}
