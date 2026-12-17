@@ -11,8 +11,8 @@
 //!
 //! Not in this slice, and left to the body's other steps: `try spawn` and
 //! the error a block returns, a `spawn` as a method's argument, a capability
-//! given to a task or read other than as a header, a header that is an
-//! expression, arguments given with `own` or `mut`, a function value or
+//! given to a task or read other than as a header, arguments given with
+//! `own` or `mut`, a function value or
 //! an interface value given to a task, a `spawn` in an anonymous function
 //! or a `hold` of its block, a place written from a loop or a branch of its
 //! block, and a `return`, `break` or `continue` inside a block. The facts of
@@ -229,14 +229,84 @@ fn (w: mut BodyWorkspace)->taskgroup_statement(
             }
         }
         _ => {
-            w.refused = "a `taskgroup` header that is an expression"
-            return BodyError.OutsideSlice
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            pending.ok = false
+            w->reject_group_header(
+                mut out,
+                source,
+                arena,
+                input,
+                pending,
+                cap_node,
+                mut diagnostics,
+            )
+            return
         }
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
-    let limit: ?ast::ExprRef = g.limit
+    w->group_after_header(mut out, source, arena, pending, diagnostics.items.len())
+}
+
+/// The header names a capability; an expression takes an independent check
+/// before the header's own error. A `.cpu()` header goes straight to the fix,
+/// since that call is only checked with a binding to give its result a name.
+fn (w: mut BodyWorkspace)->reject_group_header(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingGroup,
+    cap_node: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    var name: String = "io_x"
+    var check: bool = true
+    let kind: ast::ExprKind = arena.expr(cap_node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.name.text(source) == "cpu" {
+                name = "cpu"
+                if !w.fix_name_free(source, input, name) {
+                    name = w.fresh_name(source, input, "cpu_work")
+                }
+                check = false
+            }
+        }
+        ast::ExprKind.Anon, ast::ExprKind.Null => check = false
+        _ => {}
+    }
+    let cap: ast::ExprRef = pending.node.cap
+    let written: String = source_of(source, arena, cap)
+    let refusal: diag::Diagnostic = held_error(
+        source,
+        arena.expr(cap).start,
+        "taskgroup-header",
+        "a `taskgroup`'s header names the capability its tasks run on, and `${written}` is an expression",
+        "bind it on a line of its own before the block, as `let ${name} = ${written}`, and name it: `taskgroup (${name}) {`",
+    )
+    if !check {
+        diagnostics.items->push(own refusal)
+        w->group_after_header(mut out, source, arena, pending, diagnostics.items.len())
+        return
+    }
+    let key = u32(w.held.len())
+    w.held->push(own refusal)
+    let node: ast::ExprRef = past_own(arena, cap)
+    w.frames->push(CheckFrame.GroupHeader{ group: pending, report: key })
+    w.frames->push(CheckFrame.CallbackRead{ node: node, hint: alone_hint(arena, node) })
+}
+
+/// After the header (accepted or not), check its limit and open the body.
+fn (w: mut BodyWorkspace)->group_after_header(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    pending: PendingGroup,
+    errors: usize,
+) {
+    let limit: ?ast::ExprRef = pending.node.limit
     if limit == null {
-        w->open_group(mut out, source, pending, null, diagnostics.items.len())
+        w->open_group(mut out, source, pending, null, errors)
         return
     }
     // A literal takes `usize`; any other value is its own type, which the

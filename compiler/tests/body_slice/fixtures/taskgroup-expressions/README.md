@@ -1,0 +1,1 @@
+A task group names a capability, not an expression. The checker reports errors in the expression before the header error, then checks the limit. A `null` literal (parentheses or not) has no error of its own. A `.cpu()` expression gets the binding fix directly, even with an unknown receiver. Its suggested name avoids names already taken by the function.
