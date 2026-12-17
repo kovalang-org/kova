@@ -17,7 +17,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
     }
 }
 
-/// `plan_slice receipt DIR...`: each `DIR` holds one capture's `core-0.ksc`,
+/// `plan_slice receipt STD_PREFIX STD_DIR DIR...`: each `DIR` holds one capture's `core-0.ksc`,
 /// `graphs.tsv` and `graphs.rows`; a refused check's has no `core-0.ksc`,
 /// and no plan rows. Every plan row of the capture's lane is
 /// counted once: equal, different, unmatched (one side has a row the other
@@ -25,15 +25,16 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// A focused receipt must compare every row and at least one per capture.
 /// A broad sweep also reports images it cannot plan, without failing on them.
 fn replay(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 3 || (args[1] != "receipt" && args[1] != "sweep") {
-        panic("usage: plan_slice (receipt|sweep) CAPTURE_DIR...")
+    if args.len() < 5 || (args[1] != "receipt" && args[1] != "sweep") {
+        panic("usage: plan_slice (receipt|sweep) STD_PREFIX STD_DIR CAPTURE_DIR...")
     }
     let focused: bool = args[1] == "receipt"
+    let prefix: InstalledPrefix = try installed_prefix(args[2], args[3], io)
     var plan = core::Plan.new()
     var total = Tally{ .. }
-    for dir in args[2..] {
+    for dir in args[4..] {
         var tally = Tally{ .. }
-        try one(mut plan, dir, mut tally, io)
+        try one(mut plan, prefix, dir, mut tally, io)
         try stdout::print("${dir}: ${tally.line()}\n", io)
         if (
             focused
@@ -210,7 +211,8 @@ fn without_digest(line: String) String {
     return line[0..<(end - 32)].clone()
 }
 
-fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::IoError {
+fn recorded_plan(dir: String, io: std::Io) List<Recorded>!std::IoError {
+    var prior: ?u32 = null
     var recorded = List<Recorded>.new()
     let receipt: String = try load("${dir}/graphs.tsv", io)
     for line in receipt.lines() {
@@ -221,20 +223,30 @@ fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::I
         let ordinal: u32
         if cols[0] != "lane" {
             let parsed: ?u32 = u32.parse(cols[2])
-            if parsed == null {
-                panic("invalid row in ${dir}/graphs.tsv")
+            if parsed == null || (prior != null && parsed <= prior) {
+                panic("invalid plan row ordinal in ${dir}/graphs.tsv")
             }
             ordinal = parsed
+            prior = parsed
         } else {
             ordinal = LANE_ORDINAL
         }
         recorded->push(Recorded{ line: line.clone(), ordinal: ordinal })
     }
-    tally.rows += recorded.len()
+    return recorded
+}
+
+fn one(
+    plan: mut core::Plan,
+    prefix: InstalledPrefix,
+    dir: String,
+    tally: mut Tally,
+    io: std::Io,
+) !std::IoError {
     let core_path: String = "${dir}/core-0.ksc"
     if try fs::stat(core_path, io) == null {
         // A refused check reaches no plan: its receipt has no plan rows.
-        if recorded.len() != 0 {
+        if (try recorded_plan(dir, io)).len() != 0 {
             panic("${dir}: recorded plan rows without a checked image")
         }
         return
@@ -245,12 +257,14 @@ fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::I
     if read.error != null {
         panic("invalid checked image ${core_path}")
     }
-    let image: seam::CheckedImage = own read
+    var image: seam::CheckedImage = own read
+    prefix.bind_dispatches(mut image.module)
     let m: checked::Module = image.module
-    let frames: Frames = read_frames(try load("${dir}/graphs.rows", io))
     // A warm build's plan also reads the replayed body summaries.
     let warm: bool = try fs::stat("${dir}/warm-0.ksw", io) != null
-    let planned: !core::PlanFault = plan_image(mut plan, m, options, warm)
+    let planned: !core::PlanFault = plan_image(mut plan, m, options, warm, read_options.std_packs)
+    let recorded: List<Recorded> = try recorded_plan(dir, io)
+    tally.rows += recorded.len()
     if planned.error != null {
         match planned.error {
             core::PlanFault.Unported => {
@@ -278,6 +292,7 @@ fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::I
         rows->push(lane_row(m, options, named))
     }
     plan.tape(m, 0, 0, mut rows)
+    let frames: Frames = read_frames(try load("${dir}/graphs.rows", io))
     for k, row in rows {
         if k >= recorded.len() {
             tally.unmatched += 1
@@ -291,7 +306,14 @@ fn one(plan: mut core::Plan, dir: String, tally: mut Tally, io: std::Io) !std::I
             same = r.line == row.text
         } else {
             let want: ?[]u8 = frames.frame(r.ordinal)
-            same = without_digest(r.line) == row.text && want != null && want == frame[0..]
+            var text: String = without_digest(r.line)
+            if row.after_plan {
+                let cols: List<String> = fields(text)
+                if cols.len() == 4 {
+                    text = "${cols[0]}\t${cols[1]}\t${cols[3]}"
+                }
+            }
+            same = text == row.text && want != null && want == frame[0..]
         }
         if same {
             tally.equal += 1
@@ -324,6 +346,7 @@ fn plan_image(
     m: checked::Module,
     o: seam::OptionsRow,
     warm: bool,
+    std_packs: bool,
 ) !core::PlanFault {
     if o.action == 2 || !o.program {
         return core::PlanFault.Unported{ form: core::PlanForm.ImageKind, function: null }
@@ -338,6 +361,7 @@ fn plan_image(
         loop_text: (o.settings & (u32(1) << seam::LOOP_TEXT)) != 0,
         system_link: o.system_link,
         summaries: warm,
+        std_packs: std_packs,
     }
     try plan->program(m, settings)
 }
@@ -376,7 +400,7 @@ fn lane_row(m: checked::Module, o: seam::OptionsRow, named: ?[]u8) core::PlanRow
             w->push(b)
         }
     }
-    return core::PlanRow{ text: own text, frame: own w }
+    return core::PlanRow{ text: own text, frame: own w, .. }
 }
 
 /// The C convention the receipt names for `t`.
@@ -415,6 +439,7 @@ fn hex(bytes: []u8) String {
 struct Options {
     row: seam::OptionsRow,
     out_of_line: ?String,
+    std_packs: bool,
 }
 
 fn options_of(path: String, io: std::Io) Options!std::IoError {
@@ -425,14 +450,15 @@ fn options_of(path: String, io: std::Io) Options!std::IoError {
     let fixture: seam::Fixture = own opened
     let options: seam::OptionsRow!seam::WireError = fixture.options_row()
     let named: ?[]u8!seam::WireError = fixture.out_of_line()
-    if options.error != null || named.error != null {
+    let packs: bool!seam::WireError = fixture.core_opened_packs()
+    if options.error != null || named.error != null || packs.error != null {
         panic("invalid options in ${path}")
     }
     let text: ?[]u8 = named
     if text == null {
-        return Options{ row: options, out_of_line: null }
+        return Options{ row: options, out_of_line: null, std_packs: packs }
     }
-    return Options{ row: options, out_of_line: String.over(text).clone() }
+    return Options{ row: options, out_of_line: String.over(text).clone(), std_packs: packs }
 }
 
 /// ` (NAME)` for a function the image has a row for.

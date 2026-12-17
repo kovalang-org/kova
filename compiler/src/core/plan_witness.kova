@@ -1,0 +1,290 @@
+//! Image demands of a concrete receiver converted to an interface pair.
+
+import kova_selfhost::checked
+
+const WITNESS_SCOPE: String = "core witness"
+const WITNESS_METHOD_SCOPE: String = "core witness method"
+
+struct PlanWitnesses {
+    index: Map<u32, u32> = Map<u32, u32>.new(),
+    tables: List<PlanWitnessTable> = List<PlanWitnessTable>.new(),
+    methods: List<?PlanWitnessMethod> = List<?PlanWitnessMethod>.new(),
+}
+
+struct PlanWitnessTable {
+    name: String,
+    bases: checked::Run<u32>,
+    methods: Run<?PlanWitnessMethod>,
+    display: [2]u32,
+}
+
+struct PlanWitnessMethod {
+    target: u32,
+    receiver: checked::ValueType,
+    shape: u32,
+    receiver_index: u32,
+}
+
+fn (p: mut Plan)->witness_table(m: checked::Module, first: u32) !PlanFault {
+    if p.witnesses.index.get(first) != null {
+        return
+    }
+    if p.settings.std_packs {
+        // An installed table can provide its own slots and adapters.
+        return p.unported(PlanForm.Witness)
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return p.bad()
+    }
+    let tables: []checked::Table = m.table_run(image.tables)
+    var pending = List<u32>.new()
+    pending->push(first)
+    for pending.len() != 0 {
+        let last: usize = pending.len() - 1
+        let at: u32 = pending[last]
+        pending->keep_first(last)
+        if p.witnesses.index.get(at) != null {
+            continue
+        }
+        if usize(at) >= tables.len() {
+            return p.bad()
+        }
+        let row: checked::Table = tables[usize(at)]
+        let iface: checked::TypeDecl = try p.type_row(m, row.iface)
+        let slots: ?checked::Interface = iface.interface_
+        if slots == null || slots.slots.count != row.fns.count {
+            return p.bad()
+        }
+        p.witnesses.index->put(at, u32(p.witnesses.tables.len()))
+        let identity: String = String.over(m.text(iface.identity ?? iface.name))
+        var impl: String = ""
+        try p.key_type(m, mut impl, row.impl)
+        p.discovery->push("witness:${identity}:${impl}")
+        let ty = checked::ValueType{ source: row.impl, .. }
+        var display: [2]u32 = [0, 0]
+        for k, literal in [false, true] {
+            try p->discover_format(m, row.impl, literal)
+            let entry: u32 = try p->intern_display(m, Shown{ ty: ty, literal: literal })
+            if !try p->settle_display(entry) {
+                return p.unported(PlanForm.Display)
+            }
+            display[k] = entry
+        }
+        var name: String = "w"
+        p.spell_type(m, mut name, checked::Type.of_named(row.iface))
+        p.spell_type(m, mut name, row.impl)
+        let methods = Run<?PlanWitnessMethod>{
+            start: u32(p.witnesses.methods.len()),
+            count: row.fns.count,
+        }
+        p.witnesses.tables->push(
+            PlanWitnessTable{
+                name: own name,
+                bases: row.bases,
+                methods: methods,
+                display: display,
+            },
+        )
+        let dispatch: []u32 = m.bodies.word_run(slots.slots)
+        for k, method in m.optional_slot_run(row.fns) {
+            let formed: ?PlanWitnessMethod
+            if method != null {
+                p->request(method)
+                let f: checked::Function = try p.function_row(m, method)
+                let target: String = String.over(m.text(f.identity ?? f.name))
+                p.discovery->push("slot:${identity}:${impl}:${target}")
+                formed = try p->witness_method(m, row.impl, dispatch[k], method, f)
+                if formed == null {
+                    p->gap_entry(method, GapReason.WitnessSlot)
+                }
+            } else {
+                formed = null
+            }
+            p.witnesses.methods->push(formed)
+        }
+        let bases: []u32 = m.bodies.word_run(row.bases)
+        for k in 0..<bases.len() {
+            pending->push(bases[bases.len() - 1 - k])
+        }
+    }
+}
+
+fn (p: mut Plan)->witness_method(
+    m: checked::Module,
+    impl: checked::Type,
+    dispatch: u32,
+    function: u32,
+    f: checked::Function,
+) ?PlanWitnessMethod!PlanFault {
+    let sig: ?checked::DispatchSignature = (try p.function_row(m, dispatch)).dispatch_signature
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if sig == null || at == null || sig.formals.count == 0 {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let actual: checked::Signature = rows.template(facts.template).signature
+    let result = checked::ValueType{ source: f.ret ?? checked::VOID, mode: actual.result.mode }
+    if (
+        actual.result_role != checked::ResultRole.Returned
+        || actual.formals.len != sig.formals.count
+        || result.source != sig.result.source
+        || !try p.same_repr(m, result, sig.result)
+    ) {
+        return null
+    }
+    let receiver: checked::ValueType = binding_type(
+        rows,
+        facts,
+        checked::BindingId{ index: actual.formals.start },
+    )
+    if (
+        receiver.source != impl
+        || try p.value_layout(m, receiver) == null
+        || try p.value_layout(m, checked::ValueType{ source: impl, .. }) == null
+    ) {
+        return null
+    }
+    let formals: []checked::ValueType = m.value_type_run(sig.formals)
+    for k in 1..<actual.formals.len {
+        let given: checked::ValueType = binding_type(
+            rows,
+            facts,
+            checked::BindingId{ index: actual.formals.start + k },
+        )
+        if (
+            given.source != formals[usize(k)].source
+            || !try p.same_repr(m, given, formals[usize(k)])
+        ) {
+            return null
+        }
+    }
+    let layout: ?ValueLayout = try p.value_layout(m, sig.result)
+    if layout == null {
+        return null
+    }
+    let shape: ?u32 = try p->interface_shape(m, layout, formals, false)
+    let target: ?u32 = p.index.get(function)
+    if shape == null || target == null {
+        return null
+    }
+    let index: u32
+    if layout.is_home() {
+        index = 1
+    } else {
+        index = 0
+    }
+    return PlanWitnessMethod{
+        target: target,
+        receiver: receiver,
+        shape: shape,
+        receiver_index: index,
+    }
+}
+
+fn at_type(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+) ?checked::ValueType {
+    let row: ?checked::ValueRow = rows.value(facts, site)
+    if row == null {
+        return null
+    }
+    return checked::ValueType{ source: row.source, mode: row.mode }
+}
+
+fn (p: mut Plan)->witness_pair(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    operand: checked::OccId,
+    table: u32,
+    writable: bool,
+) !PlanFault {
+    try p->witness_table(m, table)
+    let image: ?checked::Image = m.image
+    if image == null {
+        return p.bad()
+    }
+    let row: checked::Table = m.table_run(image.tables)[usize(table)]
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let from: ?checked::ValueType = at_type(rows, s.facts, operand)
+    let to: ?checked::ValueType = at_type(rows, s.facts, site)
+    if from == null || to == null {
+        return p.bad()
+    }
+    let pair: bool
+    match try p.value_shape(m, to) {
+        ValueShape.Interface => pair = true
+        _ => pair = false
+    }
+    if !pair || to.source.named_index() != row.iface || from.source != row.impl {
+        p->gap(s, site, GapReason.WitnessType)
+    } else if !try p.witness_backing(m, s, operand, from, writable) {
+        p->gap(s, site, GapReason.WitnessBacking)
+    }
+    if !writable {
+        try p->require_owner_disposition(m, s, operand)
+    }
+}
+
+fn (p: mut Plan)->witness_upcast(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    operand: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let from: ?checked::ValueType = at_type(rows, s.facts, operand)
+    let to: ?checked::ValueType = at_type(rows, s.facts, site)
+    if from == null || to == null {
+        return p.bad()
+    }
+    let derived: ?u32 = from.source.named_index()
+    let base: ?u32 = to.source.named_index()
+    let view = checked::ValueType{ source: from.source, mode: checked::Mode.ReadView }
+    if (
+        derived != null
+        && base != null
+        && try p.interface_pair(m, from)
+        && try p.interface_argument_covered(m, view, from)
+    ) {
+        let iface: ?checked::Interface = (try p.type_row(m, derived)).interface_
+        if iface != null {
+            for ancestor in m.bodies.word_run(iface.ancestors) {
+                if ancestor == base {
+                    return
+                }
+            }
+        }
+    }
+    p->gap(s, site, GapReason.WitnessBase)
+}
+
+fn (p: Plan).witness_backing(
+    m: checked::Module,
+    s: Scanned,
+    operand: checked::OccId,
+    from: checked::ValueType,
+    writable: bool,
+) bool!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, from)
+    if layout == null {
+        return false
+    }
+    if writable || layout == ValueLayout.Address {
+        return layout == ValueLayout.Address
+    }
+    let stored = checked::ValueType{ source: from.source, .. }
+    let home: bool = m.bodies.fact_rows().temporary_home(s.facts, operand) != null
+    if home || try p.place_read(m, s.facts, operand, ReadRoute.Projected) {
+        return try p.value_layout(m, stored) != null
+    }
+    return (
+        layout != ValueLayout.Callback
+        && !try p.needs_drop(m, from)
+        && try p.installs(m, stored, from)
+    )
+}

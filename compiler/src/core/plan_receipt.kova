@@ -14,6 +14,9 @@ pub struct PlanRow {
     /// them, up to the digest.
     pub text: String,
     pub frame: ?List<u8> = null,
+    /// An emission row whose tape position also counts graphs and passes.
+    /// Its text omits that positional field; its frame still joins by ordinal.
+    pub after_plan: bool = false,
 }
 
 /// The rows of `p`'s plan in lane `lane`, numbered from receipt ordinal
@@ -23,9 +26,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
     var n: u32 = first
     for row in p.constants.rows {
         var w = Words{ .. }
-        w->word(u32(row.type.source.word() & 0xffffffff))
-        w->word(u32(row.type.source.word() >> 32))
-        w->word(u32(mode_index(row.type.mode)))
+        w->value_type(row.type)
         let data: ?StaticRow = row.data
         w->flag(data != null)
         if data != null {
@@ -39,7 +40,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
                 w.bytes->append(p.constants.bytes[usize(t.bytes.start)..<t.bytes.end()])
             }
         }
-        out->push(PlanRow{ text: "plan-constant\t${lane}\t${n}\t", frame: own w.bytes })
+        out->push(PlanRow{ text: "plan-constant\t${lane}\t${n}\t", frame: own w.bytes, .. })
         n += 1
     }
     for k, root in p.roots {
@@ -65,8 +66,9 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         w->flag(e.referenced)
         out->push(
             PlanRow{
-                text: "entry\t${lane}\t${n}\t${k}\t${p.body_key(m, e.function)}\tbase\t",
+                text: "entry\t${lane}\t${n}\t${k}\t${p.body_key(m, e.function)}\t",
                 frame: own w.bytes,
+                ..
             },
         )
         n += 1
@@ -112,6 +114,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
             PlanRow{
                 text: "key-recipe\t${lane}\t${n}\t((\"core key\",${quoted(recipe.name)}),",
                 frame: own w.bytes,
+                ..
             },
         )
         n += 1
@@ -152,6 +155,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         n += 1
     }
+    n = p.witness_recipes(m, lane, n, mut out)
     if p.gaps.len() != 0 {
         let g: PlanGap = p.gaps[0]
         var w = Words{ .. }
@@ -165,7 +169,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
             occurrence = "null"
         }
         let text = "gap\t${lane}\t${n}\t(${p.quoted_gap_entry(m, g)},${quoted(g.reason.text())},${occurrence},"
-        out->push(PlanRow{ text: own text, frame: own w.bytes })
+        out->push(PlanRow{ text: own text, frame: own w.bytes, .. })
         return
     }
     for k, e in p.entries {
@@ -181,6 +185,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
             PlanRow{
                 text: "binding\t${lane}\t${n}\t(${k},(\"kova\",${quoted(identity)}),",
                 frame: own w.bytes,
+                ..
             },
         )
         n += 1
@@ -297,6 +302,87 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         k += 1
     }
+    p.witness_slots(m, lane, mut out)
+}
+
+fn (p: Plan).witness_recipes(
+    m: checked::Module,
+    lane: u32,
+    first: u32,
+    out: mut List<PlanRow>,
+) u32 {
+    var n: u32 = first
+    for table in p.witnesses.tables {
+        var w = Words{ .. }
+        let bases: []u32 = m.bodies.word_run(table.bases)
+        w->word(u32(bases.len()))
+        for base in bases {
+            w->word(base)
+        }
+        out->push(
+            PlanRow{
+                text: "witness-recipe\t${lane}\t${n}\t((${quoted(WITNESS_SCOPE)},${quoted(table.name)}),[${table.display[0]},${table.display[1]}],",
+                frame: own w.bytes,
+                ..
+            },
+        )
+        n += 1
+        for k in 0..<table.methods.count {
+            let method: ?PlanWitnessMethod = p.witnesses.methods[usize(table.methods.start + k)]
+            if method == null {
+                out->push(PlanRow{ text: "witness-method\t${lane}\t${n}\t(${k})", .. })
+            } else {
+                var proto = Words{ .. }
+                proto->value_type(method.receiver)
+                let shape: Shape = p.shapes.shape(method.shape)
+                proto->shape_fields(shape, p.shapes.param_lanes(shape), [], null, [])
+                proto->word(method.receiver_index)
+                proto->word(0)  // the receiver index is a target word
+                out->push(
+                    PlanRow{
+                        text: "witness-method\t${lane}\t${n}\t(${k},${method.target},",
+                        frame: own proto.bytes,
+                        ..
+                    },
+                )
+            }
+            n += 1
+        }
+    }
+    return n
+}
+
+fn (p: Plan).witness_slots(m: checked::Module, lane: u32, out: mut List<PlanRow>) {
+    for table in p.witnesses.tables {
+        var w = Words{ .. }
+        w->word(table.methods.count + table.bases.count + 2)
+        for k in 0..<table.methods.count {
+            let method: ?PlanWitnessMethod = p.witnesses.methods[usize(table.methods.start + k)]
+            w->flag(method != null)
+            if method != null {
+                w->link_name(WITNESS_METHOD_SCOPE, "${k}.${table.name}")
+            }
+        }
+        for base in m.bodies.word_run(table.bases) {
+            let index: ?u32 = p.witnesses.index.get(base)
+            if index == null {
+                panic("a witness has an unplanned base")
+            }
+            w->flag(true)
+            w->link_name(WITNESS_SCOPE, p.witnesses.tables[usize(index)].name)
+        }
+        for display in table.display {
+            w->flag(true)
+            w->link_name(DISPLAY_SCOPE, p.display.entry_rows()[usize(display)].name)
+        }
+        out->push(
+            PlanRow{
+                text: "witness-slots\t${lane}\t((${quoted(WITNESS_SCOPE)},${quoted(table.name)}),",
+                frame: own w.bytes,
+                after_plan: true,
+            },
+        )
+    }
 }
 
 fn (runner: RecipeRunner).walk_result() ?Lane {
@@ -333,13 +419,14 @@ fn internal_binding(
         PlanRow{
             text: "binding\t${lane}\t${n}\t(${k},(${quoted(scope)},${quoted(name)}),",
             frame: own w.bytes,
+            ..
         },
     )
     return n + 1
 }
 
 /// The checked-body key of `function`'s entry, as the receipt names a body;
-/// a function without a source key keeps its link name.
+/// a function without a source key keeps its link name instead of a variant.
 fn (p: Plan).body_key(m: checked::Module, function: u32) String {
     let f: checked::Function!PlanFault = p.function_row(m, function)
     if f.error != null {
@@ -347,7 +434,7 @@ fn (p: Plan).body_key(m: checked::Module, function: u32) String {
     }
     let key: ?checked::BodyKey = f.key
     if key != null {
-        return String.over(m.text(key.text)).clone()
+        return "${String.over(m.text(key.text))}\tbase"
     }
     return "-\t-\t0\t0\tgenerated\tordinary\t${hex("kova")}:${hex(p.identity(m, function))}"
 }
@@ -383,6 +470,10 @@ fn (p: Plan).quoted_gap_entry(m: checked::Module, g: PlanGap) String {
 
 pub fn (r: GapReason).text() String {
     match r {
+        GapReason.WitnessType => return "dyn witness type"
+        GapReason.WitnessBacking => return "dyn receiver backing"
+        GapReason.WitnessSlot => return "witness slot ABI"
+        GapReason.WitnessBase => return "upcast witness base"
         GapReason.NamedAddressPrototype => return "function address prototype or adaptation"
         GapReason.CallbackFacts => return "scoped callback facts"
         GapReason.CallbackPrototype => return "scoped callback prototype"
@@ -591,6 +682,19 @@ fn (w: mut Words)->word(value: u32) {
     w.bytes->push(u8((value >> 8) & 0xff))
     w.bytes->push(u8((value >> 16) & 0xff))
     w.bytes->push(u8(value >> 24))
+}
+
+fn (w: mut Words)->value_type(ty: checked::ValueType) {
+    w->word(u32(ty.source.word() & 0xffffffff))
+    w->word(u32(ty.source.word() >> 32))
+    w->word(u32(mode_index(ty.mode)))
+}
+
+fn (w: mut Words)->link_name(scope: String, spelling: String) {
+    w->word(u32(scope.len()))
+    w.bytes->append(scope)
+    w->word(u32(spelling.len()))
+    w.bytes->append(spelling)
 }
 
 fn (w: mut Words)->flag(value: bool) {
