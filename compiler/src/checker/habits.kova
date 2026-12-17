@@ -1174,6 +1174,7 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "net.limit_reader_call" => {
             return try w->limit_reader_habit(src, arena, s, args, line, mut diags)
         }
+        "utf8.call" => return try w->start_utf8_habit(src, arena, input, s, args, line, mut diags)
         "checksum.stable" => return try w->stable_hash_habit(src, arena, s, args, line, mut diags)
         "crypto.constant_time_call" => {
             return try w->constant_time_habit(src, arena, s, args, line, mut diags)
@@ -1331,6 +1332,24 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
         skip: skip,
         callbacks: callbacks,
     }
+    let first: ?u32 = try w->first_habit_arg(arena, alone, args)
+    if first == null {
+        diags.items->push(own error)
+        return CallStart.Failed
+    }
+    alone.next = first
+    alone.then = AloneThen.Held{ report: u32(w.held.len()) }
+    w.held->push(own error)
+    return CallStart.Alone{ alone: alone, first: args[usize(first)] }
+}
+
+/// The first independent argument, after admitting every argument's written form.
+fn (w: mut BodyWorkspace)->first_habit_arg(
+    arena: ast::Arena,
+    state: AloneArgs,
+    args: []ast::ExprRef,
+) ?u32!BodyError {
+    var alone: AloneArgs = state
     var first: ?u32 = null
     for i, a in args {
         alone.next = u32(i)
@@ -1342,6 +1361,10 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
         }
         match arena.expr(a.strip_parens(arena)).kind {
             ast::ExprKind.Give, ast::ExprKind.BorrowMut => {
+                match alone.then {
+                    AloneThen.Utf8 => continue
+                    _ => {}
+                }
                 w.refused = "an `own` or `mut` argument to another language's function"
                 return BodyError.OutsideSlice
             }
@@ -1352,14 +1375,7 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
             _ => {}
         }
     }
-    if first == null {
-        diags.items->push(own error)
-        return CallStart.Failed
-    }
-    alone.next = first
-    alone.then = AloneThen.Held{ report: u32(w.held.len()) }
-    w.held->push(own error)
-    return CallStart.Alone{ alone: alone, first: args[usize(first)] }
+    return first
 }
 
 /// Rust's `ptr::addr_of(x)` and the names of an address in other languages:
@@ -1848,6 +1864,17 @@ fn HabitFix.whole(src: diag::Source, arena: ast::Arena, node: ast::ExprRef, text
         edit->push(diag::Piece{ start: start, end: end, text: written.clone(), .. })
     }
     return HabitFix{ words: "write `${written}`", edit: own edit, .. }
+}
+
+/// Attach the import named by the fix, after its code edit.
+fn (fix: mut HabitFix)->add_import(src: diag::Source, scope: FileScope, bind: FixModule) {
+    let line: ?String = bind.import_line
+    if line != null {
+        if fix.edit.len() > 0 {
+            fix.edit->push(src.import_piece(scope.last_import, line))
+        }
+        fix.words->append(", with `${line}` at the top of the file")
+    }
 }
 
 fn trim_spaces_end(text: String) String in text {
