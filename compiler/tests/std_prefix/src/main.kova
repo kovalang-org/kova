@@ -33,6 +33,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
     let std_dir: String = args[3]
     let paths: List<String> = try std_paths(std_dir, io)
     var failed: bool = !try controls(image, paths, io)
+    failed = !try damaged_rows(image, paths, io) || failed
     let prefix: checker::Prefix = open(image, paths)
     failed = !try parts_receipt(prefix, std_dir, io) || failed
     if args[4] != "-" {
@@ -225,6 +226,91 @@ fn controls(image: String, paths: []String, io: std::Io) bool!std::IoError {
 }
 
 const PREFIX_IMAGE: String = "std-prefix.image"
+
+/// `image` with type row `k`'s last byte changed: its check no longer holds,
+/// which opening doesn't read.
+fn damage_type_row(image: []u8, paths: []String, k: usize) String {
+    let header: usize = std_assets::HeaderSlots.of(paths).header_size()
+    let types_start: usize = word(image, header + 4 * 14)
+    let end: usize = types_start + word(image, types_start + 4 + 4 * k)
+    var damaged = List<u8>.from(image)
+    damaged[end - 1] ^= 1
+    return String.from(own damaged)
+}
+
+/// A type row damaged inside an image that opens is refused where it is
+/// read: the demand fails and decodes nothing it would have, the store keeps
+/// the row (`damaged`), the types made from it are erred, and nothing
+/// panics. An intact image supplies the type.
+fn damaged_rows(image: String, paths: []String, io: std::Io) bool!std::IoError {
+    var t = Tally{ .. }
+    let whole: checker::Prefix = open(image, paths)
+    let found: ?u32!checker::RowError = whole.name(
+        std_assets::PrefixSection.TypeByName,
+        checker::SLICE_DECL,
+    )
+    if found.error != null || found == null {
+        t->miss("no `std::Slice` in the image")
+        return try t.print(PREFIX_IMAGE, "damaged type rows", io)
+    }
+    let slice: u32 = found
+    var good = checker::TypeStore.new(own whole)
+    good->demand_all()
+    // An instance of `std::Slice` in the prefix, which names its row.
+    var instance: ?u32 = null
+    for i in 0..<good.frozen_len() {
+        if good.row(i).is_instance(i) && good.row(i).generic == slice {
+            instance = i
+            break
+        }
+    }
+    t->check(instance != null, "no instance of `std::Slice` in the image")
+    t->check(good.damaged() == null, "a whole image is damaged")
+    t->check(good->slice(checked::TYPE_U8) != checked::ERR, "`[]u8` of a whole image is erred")
+
+    let bytes: String = damage_type_row(image, paths, usize(slice))
+    t->check(!refused(bytes, paths), "an image with a damaged type row is refused on open")
+    var store = checker::TypeStore.new(open(bytes, paths))
+    t->check(store.damaged() == null && store.holds(0), "row 0 is refused with another damaged")
+    t->check(store->demand(slice) == null, "a damaged type row is decoded")
+    t->check(store.damaged() == slice && !store.holds(slice), "a damaged type row is held")
+    if instance != null {
+        t->check(
+            store->demand(instance) == null && !store.holds(instance) && store.holds(0),
+            "a type row naming a damaged one is decoded",
+        )
+    }
+    t->check(
+        store->slice(checked::TYPE_U8) == checked::ERR,
+        "`[]u8` of a damaged `std::Slice` is made",
+    )
+    let local: u32 = store.len()
+    let src = checker::SourceRef.File{ index: 0 }
+    let damaged = checker::TypeRow{ name: "Damaged", src: src, generic: slice, .. }
+    t->check(
+        store->append(damaged.clone()) == checked::ERR && store.len() == local,
+        "append stores a dependency on a damaged row",
+    )
+    t->check(
+        store->replay(damaged, local) == null && store.len() == local,
+        "replay stores a dependency on a damaged row",
+    )
+    store->append(checker::TypeRow{ name: "Intact", src: src, .. })
+    store->edit(local, own damaged)
+    t->check(store.row(local).name == "Intact", "edit stores a dependency on a damaged row")
+
+    var first = checker::TypeStore.new(open(damage_type_row(bytes, paths, 0), paths))
+    t->check(first.damaged() == 0 && !first.holds(0), "a damaged row 0 is decoded")
+    t->check(
+        first->demand(slice) == null && first.damaged() == 0,
+        "the first damaged row is replaced",
+    )
+    t->check(
+        first->array(987654321, checked::TYPE_U8) == checked::ERR,
+        "an array without an intact std origin is made",
+    )
+    return try t.print(PREFIX_IMAGE, "damaged type rows", io)
+}
 
 fn std_source(f: checker::StdFile, std_dir: String, io: std::Io) diag::Source!std::IoError {
     var src = diag::Source.init(
