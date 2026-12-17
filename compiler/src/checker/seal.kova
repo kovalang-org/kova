@@ -91,6 +91,20 @@ enum SealFrame {
         first: checked::OccId,
         rhs: checked::OccId,
     },
+    // After the optional of the `??` at `id`, whose occurrence is `first`:
+    // the alternative.
+    DefaultAlt {
+        id: checked::OccId,
+        first: checked::OccId,
+        alt: checked::ExprId,
+    },
+    // After both operands of `??`: the unwrapped optional or the
+    // alternative joins the result.
+    DefaultEnd {
+        id: checked::OccId,
+        first: checked::OccId,
+        alt: checked::OccId,
+    },
     // The blocks of the `match` statement at `site`, after its value.
     MatchBlocks {
         site: checked::OccId,
@@ -953,6 +967,35 @@ fn (w: mut SealWork)->body(
                         },
                     )
                 }
+                s->close(mut out, frame.id)
+            }
+            SealFrame.DefaultAlt => {
+                let alt: checked::OccId = out.fact_rows().next(s.mark)
+                w.frames->push(SealFrame.DefaultEnd{ id: frame.id, first: frame.first, alt: alt })
+                w.frames->push(SealFrame.Expr{ expr: frame.alt })
+            }
+            SealFrame.DefaultEnd => {
+                for arm, input in [frame.first, frame.alt] {
+                    let adjustment: checked::Adjustment
+                    if arm == 0 {
+                        adjustment = checked::Adjustment.Unwrap
+                    } else {
+                        adjustment = checked::Adjustment.Pass
+                    }
+                    out->fact_rows()->add_boundary(
+                        checked::Boundary{
+                            ordinal: u32(arm),
+                            site: frame.id,
+                            role: checked::BoundaryRole.JoinInput,
+                            input: input,
+                            destination: checked::Destination.Join{ site: frame.id },
+                            adjustment: adjustment,
+                            ..
+                        },
+                    )
+                }
+                s.point(mut out, frame.id, checked::PointRole.Present, 0, [], s.tail)
+                s.point(mut out, frame.id, checked::PointRole.Absent, 0, [], s.tail)
                 s->close(mut out, frame.id)
             }
             SealFrame.Destination => w->destination(mut out, mut s, types, frame.stmt, frame.input)
@@ -2509,7 +2552,9 @@ fn (w: SealWork).expression_mode(
         checked::ExprKind.ArraySlice, checked::ExprKind.ListSlice, checked::ExprKind.AsSlice => {
             mode = w.item_view(leaf)
         }
-        checked::ExprKind.BorrowedItems, checked::ExprKind.StrBytes => mode = checked::Mode.ReadView
+        checked::ExprKind.BorrowedItems, checked::ExprKind.StrBytes, checked::ExprKind.StrSlice => {
+            mode = checked::Mode.ReadView
+        }
         // An erasure of a place borrowed with `mut` is a writable view of it.
         checked::ExprKind.Dyn => mode = erased_mode(node.kind.borrowed)
         checked::ExprKind.Upcast => mode = erased_mode(node.kind.borrowed)
@@ -2736,6 +2781,19 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.Not => w->operand(id, node.kind.operand)
         checked::ExprKind.BitNot => w->operand(id, node.kind.operand)
         checked::ExprKind.Convert => w->operand(id, node.kind.operand)
+        checked::ExprKind.CheckedConvert => w->operand(id, node.kind.operand)
+        checked::ExprKind.WrapConvert => w->operand(id, node.kind.operand)
+        checked::ExprKind.BitsConvert => w->operand(id, node.kind.operand)
+        // A `String` takes over the list's bytes.
+        checked::ExprKind.ListStr => w->operand(id, node.kind.operand)
+        checked::ExprKind.Parse => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w->borrow_run(out, types, node.kind.operand, first)
+        }
+        checked::ExprKind.Default => {
+            w.frames->push(SealFrame.DefaultAlt{ id: id, first: first, alt: node.kind.alt })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.optional })
+        }
         checked::ExprKind.StructLit => w->seal_literal_fields(id, node.kind.fields)
         checked::ExprKind.Wrap => {
             seal_conversion(mut out, id, first, checked::Adjustment.InjectOptional)
@@ -2797,9 +2855,14 @@ fn (w: mut SealWork)->expression(
                 w.frames->push(SealFrame.Expr{ expr: items[i] })
             }
         }
-        checked::ExprKind.ListSlice => {
+        checked::ExprKind.ListSlice, checked::ExprKind.StrSlice => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
-            let slice: checked::Slicing = node.kind.slice
+            let slice: checked::Slicing
+            match node.kind {
+                checked::ExprKind.ListSlice => slice = node.kind.slice
+                checked::ExprKind.StrSlice => slice = node.kind.slice
+                _ => panic("a slice without its range")
+            }
             if slice.end != null {
                 w.frames->push(SealFrame.Expr{ expr: slice.end })
             }
@@ -2829,7 +2892,26 @@ fn (w: mut SealWork)->expression(
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w->borrow_run(out, types, operand, first)
         }
-        _ => s->close(mut out, id)
+        // Leaves: nothing below them is evaluated.
+        checked::ExprKind.Int,
+        checked::ExprKind.String,
+        checked::ExprKind.Float,
+        checked::ExprKind.ParamFloat,
+        checked::ExprKind.TypeConstant,
+        checked::ExprKind.Bool,
+        checked::ExprKind.Null,
+        checked::ExprKind.ZeroRecord,
+        checked::ExprKind.Prototype,
+        checked::ExprKind.Func,
+        checked::ExprKind.Anon,
+        checked::ExprKind.TaskResult,
+        checked::ExprKind.TaskSlot,
+        checked::ExprKind.GroupError,
+        checked::ExprKind.PtrNull,
+        checked::ExprKind.PtrDrops => s->close(mut out, id)
+        // Closing a form with operands unvisited would publish a tape short
+        // of its occurrences, which core reads as a malformed image.
+        _ => panic("an expression form outside the sealed slice")
     }
 }
 
