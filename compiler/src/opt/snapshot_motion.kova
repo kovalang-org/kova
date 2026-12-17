@@ -1,0 +1,178 @@
+//! Emission of moved copies and their scalar replacements. A move is
+//! placed at a block's top or on an incoming edge, in discovery order.
+
+import std
+import kova_selfhost::core
+
+struct CopyPlacement {
+    block: BlockId,
+    to: ?BlockId = null,
+}
+
+struct CopyRead implements std::Equality {
+    offset: u32,
+    lane: Lane,
+}
+
+struct MovedCopy {
+    at: CopyPlacement,
+    copy: Op,
+    lanes: core::Run<CopyRead>,
+}
+
+struct CopyMotion {
+    moves: List<MovedCopy> = List<MovedCopy>.new(),
+    lanes: List<CopyRead> = List<CopyRead>.new(),
+    values: List<?ValueId> = List<?ValueId>.new(),
+}
+
+fn (m: mut CopyMotion)->add(at: CopyPlacement, copy: Op, lanes: []CopyRead) u32 {
+    let first = u32(m.lanes.len())
+    m.lanes->append(lanes)
+    m.moves->push(
+        MovedCopy{
+            at: at,
+            copy: copy,
+            lanes: core::Run<CopyRead>{ start: first, count: u32(lanes.len()) },
+        },
+    )
+    return first
+}
+
+fn (m: mut CopyMotion)->prepare() {
+    // Stable here: several candidates may place their copies at the same
+    // point, in which case the candidate walk sets their emission order.
+    m.moves->sort_by(fn(a: MovedCopy, b: MovedCopy) bool {
+        return a.at.block.index < b.at.block.index
+    })
+    m.values = List<?ValueId>.filled(m.lanes.len(), null)
+}
+
+fn (m: CopyMotion).first(b: BlockId) usize {
+    var lo: usize = 0
+    var hi: usize = m.moves.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        if m.moves[mid].at.block.index < b.index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo
+}
+
+fn (m: mut CopyMotion)->block_top(w: mut core::Rewriter, b: BlockId) {
+    m->emit_at(mut w, b, null)
+}
+
+fn (m: mut CopyMotion)->emit_at(w: mut core::Rewriter, b: BlockId, to: ?BlockId) {
+    var k: usize = m.first(b)
+    for k < m.moves.len() {
+        let moved: MovedCopy = m.moves[k]
+        if moved.at.block != b {
+            break
+        }
+        if moved.at.to == to {
+            m->emit_move(mut w, moved)
+        }
+        k += 1
+    }
+}
+
+/// End the current block, emitting any moves on its edges. A jump can
+/// still carry its original operands; each branch edge gets a new block,
+/// numbered at its first move and filled in yes-then-no order.
+fn (m: mut CopyMotion)->end(w: mut core::Rewriter, p: mut Payloads, b: BlockId, term: Term) {
+    match term {
+        Term.Jump => m->emit_at(mut w, b, term.to)
+        Term.Branch => {
+            let targets: [2]BlockId = [term.yes, term.no]
+            var vias: [2]?BlockId = [null, null]
+            var k: usize = m.first(b)
+            for k < m.moves.len() && m.moves[k].at.block == b {
+                let to: ?BlockId = m.moves[k].at.to
+                if to != null {
+                    let side: usize
+                    if to != term.yes {
+                        side = 1
+                    } else {
+                        side = 0
+                    }
+                    if vias[side] == null {
+                        vias[side] = w.g->block([])
+                    }
+                }
+                k += 1
+            }
+            if vias[0] != null || vias[1] != null {
+                w.g->end(
+                    Term.Branch{
+                        cond: w.m.value(term.cond),
+                        yes: vias[0] ?? w.m.block(term.yes),
+                        no: vias[1] ?? w.m.block(term.no),
+                    },
+                )
+                for side in 0..<2 {
+                    let via: ?core::Id<core::BlockKey> = vias[side]
+                    if via != null {
+                        w.g->begin(via)
+                        m->emit_at(mut w, b, targets[side])
+                        w.g->end(
+                            Term.Jump{
+                                to: w.m.block(targets[side]),
+                                args: core::Run<ValueId>{ .. },
+                            },
+                        )
+                    }
+                }
+                return
+            }
+        }
+        _ => {}
+    }
+    w->end(mut p, term, [])
+}
+
+fn (m: mut CopyMotion)->emit_move(w: mut core::Rewriter, moved: MovedCopy) {
+    let copy: Op = moved.copy
+    match copy {
+        Op.MemCopy => {
+            let src: ValueId = w.m.value(copy.source)
+            if moved.lanes.count == 0 {
+                emit_copy(mut w, copy, src)
+                return
+            }
+            for j in usize(moved.lanes.start)..<moved.lanes.end() {
+                let read: CopyRead = m.lanes[j]
+                let addr: ValueId = copy_address(mut w.g, src, u64(read.offset))
+                m.values[j] = w.g->emit(read.lane, Op.Load{ pointer: addr })
+            }
+        }
+        _ => panic("move without a copy")
+    }
+}
+
+fn copy_address(g: mut Graph, base: ValueId, offset: u64) ValueId {
+    if offset == 0 {
+        return base
+    }
+    let bytes: ValueId = g->emit(core::WORD, Op.Iconst{ bits: offset })
+    return g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, bytes] })
+}
+
+fn emit_copy(w: mut core::Rewriter, copy: Op, source: ValueId) {
+    match copy {
+        Op.MemCopy => {
+            w.g->effect(
+                Op.MemCopy{
+                    dest: w.m.value(copy.dest),
+                    source: source,
+                    bytes: copy.bytes,
+                    snapshot: copy.snapshot,
+                },
+            )
+        }
+        _ => panic("expected a copy")
+    }
+}

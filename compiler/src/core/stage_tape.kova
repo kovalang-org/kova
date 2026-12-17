@@ -47,8 +47,8 @@ pub struct TapeStage {
     input: u32,
 }
 
-/// A capture's graph rows, read in order. Rows without a preceding pre-opt
-/// row are returned as Other, not as replayable stages.
+/// A capture's graph rows, read in order. Pipeline stages must follow their
+/// body's pre-opt frame. Lowering and native-only rows are not replayable.
 pub struct StageTape {
     /// The capture, for messages.
     label: String,
@@ -65,7 +65,7 @@ pub struct StageTape {
     /// Plan's entries by the key of their body.
     entries: Map<String, u32>,
     result_homes: Map<u64, bool>,
-    copies: Map<u64, TapeCopy>,
+    copies: Map<u64, CopyBinding>,
     targets: Map<u64, TapeTarget>,
     verify_each: Map<u32, bool>,
 }
@@ -102,11 +102,18 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
             break
         }
         let end: usize = r.at + size
+        if size < 16 || end > bytes.len() {
+            panic("${label}: invalid CGI3 frame size")
+        }
         let lane: u32 = r->word(bytes)
         let ordinal: u32 = r->word(bytes)
         let kind: u32 = r->word(bytes)
         let part = usize(r->word(bytes))
-        parts->put(frame_key(lane, ordinal), FramePart{ kind: kind, start: r.at, end: r.at + part })
+        let key: u64 = frame_key(lane, ordinal)
+        if part > end - r.at || (kind != 0 && part != end - r.at) || parts.get(key) != null {
+            panic("${label}: invalid CGI3 frame at lane ${lane}, ordinal ${ordinal}")
+        }
+        parts->put(key, FramePart{ kind: kind, start: r.at, end: r.at + part })
         r.at = end
     }
     return StageTape{
@@ -121,15 +128,14 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
         latest: null,
         entries: Map<String, u32>.new(),
         result_homes: Map<u64, bool>.new(),
-        copies: Map<u64, TapeCopy>.new(),
+        copies: Map<u64, CopyBinding>.new(),
         targets: Map<u64, TapeTarget>.new(),
         verify_each: Map<u32, bool>.new(),
     }
 }
 
 /// The next recorded stage, or null at the end. Pre-opt frames and
-/// specialised copies on the way are noted in `replay`, which starts the
-/// capture's lane at the first call.
+/// specialised copies on the way are noted in `replay`, reset at each lane.
 pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
     for {
         let row: ?TapeRow = t->next_row(mut replay)
@@ -145,9 +151,6 @@ pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
 /// stage, or one of the lane's other rows (plan, resolver, variant and
 /// admission rows), as `next` notes them.
 pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
-    if t.at == 0 {
-        replay->begin_lane()
-    }
     for {
         let read: ?List<String> = t->fields()
         if read == null {
@@ -156,13 +159,14 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         let fields: List<String> = own read
         if fields.len() != 0 && fields[0] == "lane" {
             t.latest = null
+            replay->begin_lane()
         }
         if fields.len() == 4 && fields[0] == "copy-created" {
-            let copy: ?TapeCopy = read_copy(fields[3])
+            let copy: ?CopyBinding = CopyBinding.parse(fields[3])
             if copy != null {
-                replay->note_copy(copy.original, copy.entry)
+                replay->note_copy(copy.original, copy.copy)
                 let lane: u32 = u32.parse(fields[1]) ?? 0
-                t.copies->put(frame_key(lane, copy.variant), copy)
+                t.copies->put(frame_key(lane, copy.ordinal), copy)
             }
             return TapeRow.Other{ fields: own fields }
         }
@@ -184,11 +188,31 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         let key: String = tape_body_key(fields, 3)
         let stage: String = fields[10]
         let status: String = fields[11]
+        let part: FramePart = t.part(lane, ordinal)
+        let has_graph: bool = part.start != part.end
+        let lowering: bool = stage == "translated" || stage == "transport"
+        let valid: bool
         if stage == "pre-opt" {
-            let part: ?FramePart = t.frames.get(frame_key(lane, ordinal))
-            if part != null && part.kind == 0 && part.start < part.end {
-                replay->note_pre_opt(t.rows[part.start..<part.end])
-            }
+            valid = part.kind == 0 && has_graph && status == "verified"
+        } else if lowering || stage == "leading-guard" {
+            valid = (
+                part.kind == 1
+                && has_graph
+                && (status == "verified" || (stage == "translated" && status == "unchecked"))
+            )
+        } else if has_graph {
+            valid = part.kind == 1 && status == "edited"
+        } else {
+            valid = part.kind == 1 && (status == "unchanged" || status == "skipped")
+        }
+        if !valid {
+            panic("${t.label}: lane ${lane} ordinal ${ordinal} ${stage}: status ${status} contradicts its graph frame")
+        }
+        if lowering {
+            return TapeRow.Other{ fields: own fields }
+        }
+        if stage == "pre-opt" {
+            replay->note_pre_opt(t.rows[part.start..<part.end])
             let body = u32(t.bodies.len())
             t.latest = body
             t.keys->put(own key, body)
@@ -197,7 +221,11 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         }
         let body: ?u32 = t.keys.get(key)
         if body == null {
-            return TapeRow.Other{ fields: own fields }
+            // Native emission may pass a recipe through unroll without optimisation.
+            if stage == "unroll" && status == "unchanged" {
+                return TapeRow.Other{ fields: own fields }
+            }
+            panic("${t.label}: lane ${lane} ordinal ${ordinal} ${stage}: no preceding pre-opt frame")
         }
         t.latest = body
         let known: TapeBody = t.bodies[usize(body)]
@@ -210,7 +238,7 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
             if variant == null {
                 panic("specialised body has no variant ordinal")
             }
-            let copied: ?TapeCopy = t.copies.get(frame_key(lane, variant))
+            let copied: ?CopyBinding = t.copies.get(frame_key(lane, variant))
             if copied == null {
                 panic("specialised body has no copy record")
             }
@@ -237,14 +265,9 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
             pre: known.pre,
             input: known.last,
         }
-        // A stage that edited the body's graph is the next one's input. A
-        // leading guard, recorded `verified`, is a graph of its own built
-        // from the body's: the body's late `unroll` reads the body's.
-        if status == "edited" {
-            let frame: ?[]u8 = t.pass_frame(lane, ordinal)
-            if frame != null && frame.len() != 0 {
-                t.bodies[usize(body)].last = ordinal
-            }
+        // A leading guard is its own graph, not the input to late unroll.
+        if has_graph && stage != "leading-guard" {
+            t.bodies[usize(body)].last = ordinal
         }
         return TapeRow.Stage{ stage: own out }
     }
@@ -268,14 +291,14 @@ fn (t: mut StageTape)->fields() ?List<String> {
     return out
 }
 
-struct TapeCopy {
-    original: u32,
-    entry: u32,
-    variant: u32,
+pub struct CopyBinding {
+    pub original: u32,
+    pub copy: u32,
+    pub ordinal: u32,
 }
 
 /// `(TARGET,(ORIGINAL,FORMAL,CODE),COPY,VARIANT)`.
-fn read_copy(value: String) ?TapeCopy {
+pub fn CopyBinding.parse(value: String) ?CopyBinding {
     let open: ?std::Cut = value.cut(",(")
     if open == null {
         return null
@@ -295,7 +318,7 @@ fn read_copy(value: String) ?TapeCopy {
     if to == null || variant == null {
         return null
     }
-    return TapeCopy{ original: from, entry: to, variant: variant }
+    return CopyBinding{ original: from, copy: to, ordinal: variant }
 }
 
 /// Demand's target variants share their numeric IDs with Plan and the
@@ -400,8 +423,8 @@ pub fn (t: StageTape).demanded(s: TapeStage) bool {
             if !s.variant.starts_with("specialised:") || variant == null {
                 panic("${t.label}: demand entry has no matching Plan entry")
             }
-            let copy: ?TapeCopy = t.copies.get(frame_key(s.lane, variant))
-            if copy == null || copy.entry != target.id {
+            let copy: ?CopyBinding = t.copies.get(frame_key(s.lane, variant))
+            if copy == null || copy.copy != target.id {
                 panic("${t.label}: demand entry has no matching copy record")
             }
             return true
@@ -431,9 +454,7 @@ pub fn (t: StageTape).has_input(s: TapeStage) bool {
 
 /// Load the verified pre-opt graph, before any pipeline-wide screen.
 pub fn (t: StageTape).load_pre_opt(replay: mut StageReplay, s: TapeStage) StageOutcome {
-    let pre: []u8 = t.recorded_part(s.lane, s.pre)
-    replay->begin_body(pre)
-    return replay->load(pre, true)
+    return t.load_frames(mut replay, s.lane, s.pre, s.pre)
 }
 
 fn (t: StageTape).recorded_part(lane: u32, ordinal: u32) []u8 in t {
@@ -522,6 +543,11 @@ pub fn (t: StageTape).replay_calls(
     return replay->run_with_calls(t.rows[input.start..<input.end], input.kind == 0, mut pass)
 }
 
+/// Load the graph the recorded stage received, without running a pass.
+pub fn (t: StageTape).load_input(replay: mut StageReplay, s: TapeStage) StageOutcome {
+    return t.load_frames(mut replay, s.lane, s.pre, s.input)
+}
+
 /// Read the latest graph of the body of `s` into `replay`, as the stage
 /// after the last one the tape returned would see it, for its readers
 /// (`StageReplay.graph`). The outcome holds the graph's fault, if any.
@@ -541,8 +567,17 @@ pub fn (t: StageTape).load_latest(replay: mut StageReplay, lane: u32) StageOutco
 
 fn (t: StageTape).load_body(replay: mut StageReplay, lane: u32, body: u32) StageOutcome {
     let known: TapeBody = t.bodies[usize(body)]
-    let pre: FramePart = t.part(lane, known.pre)
-    let input: FramePart = t.part(lane, known.last)
+    return t.load_frames(mut replay, lane, known.pre, known.last)
+}
+
+fn (t: StageTape).load_frames(
+    replay: mut StageReplay,
+    lane: u32,
+    pre_at: u32,
+    input_at: u32,
+) StageOutcome {
+    let pre: FramePart = t.part(lane, pre_at)
+    let input: FramePart = t.part(lane, input_at)
     replay->begin_body(t.rows[pre.start..<pre.end])
     return replay->load(t.rows[input.start..<input.end], input.kind == 0)
 }

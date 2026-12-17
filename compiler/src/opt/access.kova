@@ -32,6 +32,12 @@ pub interface AccessLookup {
     fn (r: mut Self)->resolve_access(entry: u32) Access
 }
 
+/// The calling convention for direct entries, including specialised copies.
+/// This does not imply that a callee has published an access summary.
+pub interface ResultHomes {
+    fn (r: Self).result_home(entry: u32) bool
+}
+
 fn access_bit(lane: usize) u64 {
     if lane >= 64 {
         return 0
@@ -218,6 +224,23 @@ fn PrivateSlots.start(g: Graph) PrivateSlots {
     return PrivateSlots{ slots: List<bool>.filled(g.slot_rows().len(), true), .. }
 }
 
+fn PrivateSlots.collect(g: Graph, p: Payloads, ix: Index, resolver: AccessLookup) PrivateSlots {
+    var s = PrivateSlots.start(g)
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+            let access: Access
+            match row.op {
+                Op.Call => access = resolver.access(p.call(row.op.call).callee)
+                _ => access = Access{ .. }
+            }
+            s->note_op(g, p, ix, row.op, access)
+        }
+        s->note_term(p, ix, g.term_at(b))
+    }
+    return s
+}
+
 fn (s: PrivateSlots).has(slot: u32) bool {
     return s.slots[usize(slot)]
 }
@@ -269,4 +292,61 @@ fn (s: mut PrivateSlots)->escape_operands(ix: Index) {
             s.slots[usize(slot)] = false
         }
     }
+}
+
+/// Input 0 of a result-home body stays fresh if nothing hands out an
+/// address based on it. Fixed projections and known hidden result lanes
+/// are allowed, as are memory accesses that do not store the address.
+fn fresh_result(g: Graph, p: Payloads, ix: Index, homes: ResultHomes) bool {
+    var based = List<bool>.filled(g.lane_rows().len(), false)
+    based[0] = true
+    var operands = List<ValueId>.new()
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+            let op: Op = row.op
+            operands->clear()
+            match op {
+                Op.PtrAdd => {
+                    let base: bool = based[usize(op.pair[0].index)]
+                    if ix.constant(g, op.pair[1]) != null {
+                        let result: ?ValueId = row.result
+                        if result == null {
+                            panic("projection without a result")
+                        }
+                        based[usize(result.index)] = base
+                    } else if base {
+                        return false
+                    }
+                }
+                Op.Load, Op.MemCopy, Op.MemFill => {}
+                Op.Store => operands->push(op.value)
+                Op.Call => {
+                    let call: core::CallRow = p.call(op.call)
+                    let args: []ValueId = p.values(call.args)
+                    let first: usize = usize(homes.result_home(call.callee) && args.len() != 0)
+                    operands->append(args[first..<args.len()])
+                }
+                _ => p.op_uses(op, mut operands)
+            }
+            if based_use(based[0..<based.len()], operands[0..<operands.len()]) {
+                return false
+            }
+        }
+        operands->clear()
+        p.term_uses(g.term_at(b), mut operands)
+        if based_use(based[0..<based.len()], operands[0..<operands.len()]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn based_use(based: []bool, operands: []ValueId) bool {
+    for v in operands {
+        if based[usize(v.index)] {
+            return true
+        }
+    }
+    return false
 }
