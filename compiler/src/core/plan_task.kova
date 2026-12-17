@@ -1,0 +1,636 @@
+//! Task records are planned after their worker operands and deferred write,
+//! in checked occurrence order. The layout uses only sealed checked facts.
+
+import kova_selfhost::checked
+
+const TASK_SCOPE: String = "core task"
+const TASK_CALLBACKS: [4]String = ["run", "discard", "drop", "publish"]
+
+struct PlanTasks {
+    records: List<PlannedTask> = List<PlannedTask>.new(),
+    arguments: List<PlanTaskArgument> = List<PlanTaskArgument>.new(),
+    bindings: List<PlanTaskBinding> = List<PlanTaskBinding>.new(),
+    slots: List<u32> = List<u32>.new(),
+}
+
+fn (t: mut PlanTasks)->clear() {
+    t.records->clear()
+    t.arguments->clear()
+    t.bindings->clear()
+    t.slots->clear()
+}
+
+struct PlannedTask {
+    function: u32,
+    lexical: ?u32,
+    site: checked::OccId,
+    worker: u32,
+    arguments: Run<PlanTaskArgument>,
+    result: checked::ValueType,
+    error_tag: u32,
+    publication: ?PlanTaskPublication,
+    layout: TaskLayout,
+}
+
+/// Occurrences consumed by the walk, cross-checked against the task fact.
+struct TaskSites {
+    call: checked::OccId,
+    write: ?checked::OccId,
+}
+
+struct PlanTaskArgument {
+    capture: checked::Capture,
+    formal: checked::ValueType,
+    stored: checked::ValueType,
+    offset: u32,
+    discard: bool,
+}
+
+struct PlanTaskBinding {
+    binding: u32,
+    offset: u32,
+    parts: u32,
+}
+
+struct PlanTaskPublication {
+    site: checked::OccId,
+    bindings: Run<PlanTaskBinding>,
+    slots: Run<u32>,
+}
+
+struct TaskLayout {
+    size: u32 = 0,
+    alignment: u32,
+}
+
+fn (r: mut TaskLayout)->field(extent: checked::Layout) u32 {
+    let offset = u32(align_to(u64(r.size), extent.align))
+    r.size = offset + u32(extent.size)
+    if extent.align > u64(r.alignment) {
+        r.alignment = u32(extent.align)
+    }
+    return offset
+}
+
+fn (p: mut Plan)->task_turn(
+    m: checked::Module,
+    s: Scanned,
+    c: mut ScanCursor,
+    site: checked::OccId,
+    stmt: checked::StmtId,
+    turn: TaskTurn,
+) !PlanFault {
+    let b: checked::Bodies = m.bodies
+    let node: checked::Stmt = b.stmt(stmt)
+    let task: checked::Spawn
+    match node {
+        checked::Stmt.Spawn => task = node.spawn_
+        _ => return p.bad()
+    }
+    let rows: checked::FactRows = b.fact_rows()
+    match turn {
+        TaskTurn.Call => {
+            let found: ?checked::TaskRecord = task_record_at(rows, s.template, site)
+            let call: checked::OccId = try p.take(rows, s, mut c, checked::Role.Call)
+            if (
+                found == null
+                || found.group.index != task.group
+                || found.propagates_error != task.fails
+                || found.call != call
+                || (found.publication == null) != (task.write == null)
+            ) {
+                return p.bad()
+            }
+            c.task_call = call
+            p.work->push(ScanFrame.Task{ site: site, stmt: stmt, turn: TaskTurn.Write })
+            try p->walk_call(m, s, c, task.call, call)
+        }
+        TaskTurn.Write => {
+            let call: ?checked::OccId = c.task_call
+            if call == null {
+                return p.bad()
+            }
+            c.task_call = null
+            let write: ?checked::StmtId = task.write
+            let publication: ?checked::OccId
+            if write == null {
+                publication = null
+            } else {
+                publication = try p.take(rows, s, mut c, checked::Role.Statement)
+                let found: ?checked::TaskRecord = task_record_at(rows, s.template, site)
+                if found == null || found.publication != publication {
+                    return p.bad()
+                }
+            }
+            let sites = TaskSites{ call: call, write: publication }
+            p.work->push(
+                ScanFrame.Task{ site: site, stmt: stmt, turn: TaskTurn.Slots{ sites: sites } },
+            )
+            if write != null && publication != null {
+                c.phase = ScanPhase.TaskWrite
+                try p->statement(m, s, publication, mut c, write)
+            }
+        }
+        TaskTurn.Slots => {
+            c.phase = ScanPhase.Ordinary
+            p.work->push(
+                ScanFrame.Task{
+                    site: site,
+                    stmt: stmt,
+                    turn: TaskTurn.Record{ sites: turn.sites },
+                },
+            )
+            p.work->push(ScanFrame.Exprs{ run: task.slots, next: 0 })
+        }
+        TaskTurn.Record => {
+            let group: ?checked::StmtId = c.group
+            if group == null || group_at(b, group).local != task.group {
+                return p.bad()
+            }
+            try p->plan_task(m, s, site, task, turn.sites, group_at(b, group).errors)
+        }
+    }
+}
+
+fn group_at(b: checked::Bodies, at: checked::StmtId) checked::Group {
+    let node: checked::Stmt = b.stmt(at)
+    match node {
+        checked::Stmt.Group => return node.group
+        _ => panic("a task scan's group is not a group statement")
+    }
+}
+
+fn capture_operand(capture: checked::Capture) ?checked::OccId {
+    match capture.source {
+        checked::CaptureSource.Operand => return capture.source.operand
+        _ => return null
+    }
+}
+
+fn task_record_at(
+    rows: checked::FactRows,
+    t: checked::Template,
+    site: checked::OccId,
+) ?checked::TaskRecord {
+    for record in rows.task_record_rows(t) {
+        if record.site == site {
+            return record
+        }
+    }
+    return null
+}
+
+fn (p: mut Plan)->plan_task(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    task: checked::Spawn,
+    sites: TaskSites,
+    errors: checked::Run<checked::Type>,
+) !PlanFault {
+    let b: checked::Bodies = m.bodies
+    let rows: checked::FactRows = b.fact_rows()
+    if task.call.through != null || task.call.func >= function_count(m) {
+        return p.unported(PlanForm.Task)
+    }
+    let worker: checked::Function = try p.function_row(m, task.call.func)
+    let at: ?checked::FactsId = b.body(worker.body).facts
+    if at == null {
+        return p.unported(PlanForm.Task)
+    }
+    let worker_facts: checked::Facts = rows.facts(at)
+    let sig: checked::Signature = rows.template(worker_facts.template).signature
+    let result = checked::ValueType{ source: worker.ret ?? checked::VOID, mode: sig.result.mode }
+    let seen: checked::ValueType = (
+        at_type(rows, s.facts, sites.call) ?? checked::ValueType{ source: checked::VOID, .. }
+    )
+    let result_layout: ?ValueLayout = try p.value_layout(m, result)
+    if (
+        sig.result_role != checked::ResultRole.Returned
+        || sig.formals.len != task.call.args.count
+        || result_layout == null
+        || seen.source != result.source
+        || seen.mode != result.mode
+    ) {
+        return p.unported(PlanForm.Task)
+    }
+    var error_tag: u32 = 0
+    if task.fails {
+        if result.source.is_union() {
+            for k, err in b.type_run(errors) {
+                if err == result.source.union_error() {
+                    error_tag = u32(k) + 1
+                    break
+                }
+            }
+        }
+        if error_tag == 0 {
+            return p.unported(PlanForm.Task)
+        }
+    }
+    if !try p->require_drop(m, result) {
+        return p.unported(PlanForm.Task)
+    }
+    var layout = TaskLayout{ alignment: u32(result_layout.extent().align), .. }
+    let captures: []checked::Capture = capture_entries(rows, s.template, site)
+    let n: u32 = sig.formals.len
+    if captures.len() != usize(n + task.slots.count) {
+        return p.unported(PlanForm.Task)
+    }
+    let args = Run<PlanTaskArgument>{ start: u32(p.tasks.arguments.len()), count: n }
+    for k in 0..<n {
+        let formal: checked::ValueType = binding_type(
+            rows,
+            worker_facts,
+            checked::BindingId{ index: sig.formals.start + k },
+        )
+        let boundary: ?checked::Boundary = boundary_at(rows, s.facts, sites.call, k)
+        if (
+            boundary == null
+            || boundary.items != null
+            || boundary.write_back
+            || boundary.borrow_group != checked::BindingId{ index: task.group }
+        ) {
+            return p.unported(PlanForm.Task)
+        }
+        let arg: PlanTaskArgument = try p.task_value(
+            m,
+            formal,
+            captures[usize(k)],
+            k,
+            boundary.input,
+            mut layout,
+        )
+        p.tasks.arguments->push(arg)
+    }
+    let arguments: []PlanTaskArgument = p.tasks.arguments[usize(args.start)..<args.end()]
+    if !task_actions(rows, s.facts, site, arguments) {
+        return p.unported(PlanForm.Task)
+    }
+    let published: ?checked::OccId = sites.write
+    let publication: ?PlanTaskPublication
+    if published != null {
+        publication = try p->task_publication(m, s, published, captures[usize(n)..], mut layout)
+    } else {
+        if captures.len() != usize(n) {
+            return p.bad()
+        }
+        publication = null
+    }
+    p.tasks.records->push(
+        PlannedTask{
+            function: s.function,
+            lexical: s.lexical,
+            site: site,
+            worker: task.call.func,
+            arguments: args,
+            result: result,
+            error_tag: error_tag,
+            publication: publication,
+            layout: layout,
+        },
+    )
+}
+
+fn (p: Plan).task_value(
+    m: checked::Module,
+    formal: checked::ValueType,
+    cap: checked::Capture,
+    ordinal: u32,
+    operand: checked::OccId,
+    layout: mut TaskLayout,
+) PlanTaskArgument!PlanFault {
+    match cap.role {
+        checked::CaptureRole.Worker => {
+            if cap.role.index != ordinal {
+                return p.bad()
+            }
+        }
+        _ => return p.bad()
+    }
+    if capture_operand(cap) != operand {
+        return p.unported(PlanForm.Task)
+    }
+    let repr: ?ValueLayout = try p.value_layout(m, formal)
+    if (
+        repr == null || repr == ValueLayout.Unit || cap.delivery == checked::Delivery.RetainedByTask
+    ) {
+        return p.unported(PlanForm.Task)
+    }
+    var stored: checked::ValueType = formal
+    var discard: bool = false
+    match cap.action {
+        checked::CaptureAction.Narrow => {
+            let named: ?u32 = formal.source.named_index()
+            if repr != ValueLayout.Address || named == null {
+                return p.unported(PlanForm.Task)
+            }
+            let name: []u8 = m.text((try p.type_row(m, named)).name)
+            if name != "std::Io".bytes() && name != "std::Cpu".bytes() {
+                return p.unported(PlanForm.Task)
+            }
+        }
+        checked::CaptureAction.Take => {
+            if cap.delivery != checked::Delivery.PassedToWorker || repr == ValueLayout.Address {
+                return p.unported(PlanForm.Task)
+            }
+            discard = try p.needs_drop(m, stored)
+        }
+        checked::CaptureAction.Snapshot => {
+            let data = checked::ValueType{ source: formal.source, .. }
+            match formal.mode {
+                checked::Mode.ReadView, checked::Mode.ReadPlace, checked::Mode.ReadPlaceLeaf => {
+                    if !try p.same_repr(m, formal, data) {
+                        if try p.needs_drop(m, data) || !try p.installs(m, data, formal) {
+                            return p.unported(PlanForm.Task)
+                        }
+                        stored = data
+                    }
+                }
+                _ => {}
+            }
+        }
+        checked::CaptureAction.Forward => {}
+        _ => return p.unported(PlanForm.Task)
+    }
+    let held: ?ValueLayout = try p.value_layout(m, stored)
+    if held == null {
+        return p.unported(PlanForm.Task)
+    }
+    let offset: u32 = layout->field(held.extent())
+    return PlanTaskArgument{
+        capture: cap,
+        formal: formal,
+        stored: stored,
+        offset: offset,
+        discard: discard,
+    }
+}
+
+/// The three record-wide outcome points act only on captures that own data.
+/// Invocation transfers them in argument order; cancellation drops them in reverse.
+fn task_actions(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+    args: []PlanTaskArgument,
+) bool {
+    let invoked: ?checked::Range = task_checkpoint(
+        rows,
+        facts,
+        site,
+        checked::PointRole.TaskInvoked,
+    )
+    let unstarted: ?checked::Range = task_checkpoint(
+        rows,
+        facts,
+        site,
+        checked::PointRole.TaskUnstarted,
+    )
+    let completed: ?checked::Range = task_checkpoint(
+        rows,
+        facts,
+        site,
+        checked::PointRole.TaskCompleted,
+    )
+    if (
+        invoked == null
+        || unstarted == null
+        || completed == null
+        || invoked.len != unstarted.len
+        || completed.len != 0
+    ) {
+        return false
+    }
+    let transfers: []checked::Action = rows.action_run(facts, invoked)
+    let drops: []checked::Action = rows.action_run(facts, unstarted)
+    var used: usize = 0
+    for arg in args {
+        if !arg.discard {
+            continue
+        }
+        let operand: ?checked::OccId = capture_operand(arg.capture)
+        if (
+            operand == null
+            || used >= transfers.len()
+            || !task_owner_action(transfers[used], checked::ActionKind.Transfer, operand)
+            || !task_owner_action(drops[drops.len() - 1 - used], checked::ActionKind.Drop, operand)
+        ) {
+            return false
+        }
+        used += 1
+    }
+    return used == transfers.len()
+}
+
+/// A deferred write can reach a parent binding by a read, destination,
+/// replacement or cleanup. Save each such binding once, in binding order.
+fn (p: mut Plan)->task_publication(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    captures: []checked::Capture,
+    layout: mut TaskLayout,
+) PlanTaskPublication!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let occ: ?checked::Occurrence = rows.occurrence(s.facts, site)
+    if occ == null {
+        return p.bad()
+    }
+    var used = List<bool>.filled(usize(s.template.binding_count), false)
+    for n in site.index..<occ.end {
+        let id = checked::OccId{ index: n }
+        if rows.occurrence(s.facts, id) == null {
+            continue
+        }
+        let value: ?checked::ValueRow = rows.value(s.facts, id)
+        if value != null && value.backing == checked::Backing.Place {
+            task_use_place(rows, s.facts, value.place, mut used[0..])
+        }
+        for edge in rows.boundaries_at(s.facts, id) {
+            match edge.destination {
+                checked::Destination.Binding => used[usize(edge.destination.binding.index)] = true
+                _ => {}
+            }
+        }
+        for point in rows.points_at(s.facts, id) {
+            try p.task_use_actions(m, s.facts, point.actions, mut used[0..])
+            var tail: ?checked::TailId = point.head
+            for tail != null && tail != point.stop {
+                let link: checked::Tail = rows.tail(s.facts, tail)
+                try p.task_use_actions(m, s.facts, link.actions, mut used[0..])
+                tail = link.parent
+            }
+            try p.task_use_actions(m, s.facts, point.after, mut used[0..])
+        }
+    }
+    for row in rows.replacement_rows(s.template) {
+        if (
+            row.site.index >= site.index
+            && row.site.index < occ.end
+            && rows.occurrence(s.facts, row.site) != null
+        ) {
+            task_use_place(rows, s.facts, row.root, mut used[0..])
+        }
+    }
+    for effect in rows.run_effect_rows(s.template) {
+        match effect.effect {
+            checked::RunEffectKind.TakePrefix => {
+                if used[usize(effect.run.index)] {
+                    return p.unported(PlanForm.Task)
+                }
+            }
+            _ => {}
+        }
+    }
+    let first = u32(p.tasks.bindings.len())
+    for k, save in used {
+        if !save {
+            continue
+        }
+        let binding = u32(k)
+        let parts: u32 = tracked_at(rows, s.template, checked::PlaceId{ index: binding }).len
+        // Cell, owner home, live flag, and one flag per tracked part.
+        let offset: u32 = layout->field(checked::Layout{ size: 8 * (3 + u64(parts)), align: 8 })
+        p.tasks.bindings->push(PlanTaskBinding{ binding: binding, offset: offset, parts: parts })
+    }
+    let slots = Run<u32>{ start: u32(p.tasks.slots.len()), count: u32(captures.len()) }
+    for k, cap in captures {
+        match cap.role {
+            checked::CaptureRole.SavedOperand => {
+                if cap.role.index != u32(k) {
+                    return p.bad()
+                }
+            }
+            _ => return p.bad()
+        }
+        match cap.source {
+            checked::CaptureSource.Operand => {}
+            _ => return p.bad()
+        }
+        let held: ?ValueLayout = try p.value_layout(m, cap.type)
+        if cap.action != checked::CaptureAction.Snapshot || held == null || held.lane_of() == null {
+            return p.unported(PlanForm.Task)
+        }
+        p.tasks.slots->push(layout->field(held.extent()))
+    }
+    return PlanTaskPublication{
+        site: site,
+        bindings: Run<PlanTaskBinding>{ start: first, count: u32(p.tasks.bindings.len()) - first },
+        slots: slots,
+    }
+}
+
+fn (p: Plan).task_use_actions(
+    m: checked::Module,
+    facts: checked::Facts,
+    run: checked::Range,
+    used: mut []bool,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for action in rows.action_run(facts, run) {
+        let target: checked::Target = action.target
+        let owner_only: bool = (
+            action.kind == checked::ActionKind.Drop
+            || action.kind == checked::ActionKind.SetLive
+            || action.kind == checked::ActionKind.ClearLive
+        )
+        match target {
+            checked::Target.Binding => {
+                if owner_only {
+                    let owner: ?checked::BindingOwner = rows.owner_at(facts, target.binding)
+                    if (
+                        owner == null
+                        || !try p.needs_drop(
+                            m,
+                            checked::ValueType{
+                                source: binding_type(rows, facts, target.binding).source,
+                                mode: owner.mode,
+                            },
+                        )
+                    ) {
+                        continue
+                    }
+                }
+                used[usize(target.binding.index)] = true
+            }
+            checked::Target.Projection => {
+                if owner_only {
+                    let source: ?checked::Type = try p.place_type(m, facts, target.place)
+                    if (
+                        source != null
+                        && !try p.needs_drop(m, checked::ValueType{ source: source, .. })
+                    ) {
+                        continue
+                    }
+                }
+                task_use_place(rows, facts, target.place, mut used)
+            }
+            checked::Target.Part => task_use_place(rows, facts, target.part.root, mut used)
+            _ => {}
+        }
+    }
+}
+
+fn task_use_place(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    start: checked::PlaceId,
+    used: mut []bool,
+) {
+    var current: checked::PlaceId = start
+    for {
+        let place: checked::Place = rows.place(facts, current)
+        match place {
+            checked::Place.Binding => {
+                used[usize(place.binding.index)] = true
+                return
+            }
+            checked::Place.Selection => {
+                used[usize(place.binding.index)] = true
+                return
+            }
+            checked::Place.Projected => {
+                let base: checked::ProjectionBase = place.projection.base
+                match base {
+                    checked::ProjectionBase.Place => current = base.place
+                    checked::ProjectionBase.Operand => return
+                }
+            }
+            checked::Place.Synthetic => return
+        }
+    }
+}
+
+fn task_owner_action(
+    action: checked::Action,
+    kind: checked::ActionKind,
+    operand: checked::OccId,
+) bool {
+    if action.kind != kind || action.guard != checked::Guard.Always {
+        return false
+    }
+    match action.target {
+        checked::Target.Temporary => return action.target.site == operand
+        _ => return false
+    }
+}
+
+fn task_checkpoint(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+    role: checked::PointRole,
+) ?checked::Range {
+    for row in rows.points_at(facts, site) {
+        if (
+            row.point.role == role
+            && row.point.ordinal == 0
+            && row.head == row.stop
+            && row.after.len == 0
+        ) {
+            return row.actions
+        }
+    }
+    return null
+}

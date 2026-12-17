@@ -36,10 +36,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         var tally = Tally{ .. }
         try one(mut plan, prefix, dir, mut tally, io)
         try stdout::print("${dir}: ${tally.line()}\n", io)
-        if (
-            focused
-            && (tally.equal == 0 || tally.skipped.len() != 0 || tally.differ + tally.unmatched != 0)
-        ) {
+        if focused && (tally.equal == 0 || tally.refused || tally.differ + tally.unmatched != 0) {
             panic("${dir}: focused receipt must compare at least one row with no skips or mismatches")
         }
         total->add(tally)
@@ -61,6 +58,7 @@ struct Tally {
     equal: usize = 0,
     differ: usize = 0,
     unmatched: usize = 0,
+    refused: bool = false,
     skipped: List<Reason> = List<Reason>.new(),
 }
 
@@ -141,6 +139,7 @@ fn plan_kind(kind: String) bool {
 /// A recorded plan row: its line, and its frame's bytes when its last field
 /// is a digest.
 struct Recorded {
+    kind: String,
     line: String,
     ordinal: u32,
 }
@@ -231,7 +230,7 @@ fn recorded_plan(dir: String, io: std::Io) List<Recorded>!std::IoError {
         } else {
             ordinal = LANE_ORDINAL
         }
-        recorded->push(Recorded{ line: line.clone(), ordinal: ordinal })
+        recorded->push(Recorded{ kind: cols[0].clone(), line: line.clone(), ordinal: ordinal })
     }
     return recorded
 }
@@ -263,23 +262,20 @@ fn one(
     // A warm build's plan also reads the replayed body summaries.
     let warm: bool = try fs::stat("${dir}/warm-0.ksw", io) != null
     let planned: !core::PlanFault = plan_image(mut plan, m, options, warm, read_options.std_packs)
-    let recorded: List<Recorded> = try recorded_plan(dir, io)
-    tally.rows += recorded.len()
-    if planned.error != null {
+    let refusal: ?String
+    if planned.error == null {
+        refusal = null
+    } else {
         match planned.error {
             core::PlanFault.Unported => {
-                if env::get("KOVA_SLICE_VERBOSE", io) != null {
-                    let at: ?u32 = planned.error.function
-                    let name: String
-                    if at != null {
-                        name = "function ${at}${function_name(m, at)}"
-                    } else {
-                        name = "the image"
-                    }
-                    try stdout::print("${dir}: ${name} needs ${planned.error.form.text()}\n", io)
+                let at: ?u32 = planned.error.function
+                let name: String
+                if at != null {
+                    name = "function ${at}${function_name(m, at)}"
+                } else {
+                    name = "the image"
                 }
-                tally->skip("in images that need ${planned.error.form.text()}", recorded.len())
-                return
+                refusal = "${name} needs ${planned.error.form.text()}"
             }
             core::PlanFault.BadImage => panic("${dir}: the checked image contradicts itself")
         }
@@ -291,43 +287,155 @@ fn one(
     } else {
         rows->push(lane_row(m, options, named))
     }
-    plan.tape(m, 0, 0, mut rows)
-    let frames: Frames = read_frames(try load("${dir}/graphs.rows", io))
-    for k, row in rows {
-        if k >= recorded.len() {
-            tally.unmatched += 1
-            try stdout::print("${dir}: planned row UNMATCHED: ${row.text}\n", io)
-            continue
+    let image_row: ?checked::Image = m.image
+    let main_root: bool = (
+        options.action != 2 && options.program && image_row != null && image_row.main != null
+    )
+    let constant_end: usize
+    if refusal == null {
+        plan.tape(m, 0, 0, mut rows)
+        constant_end = 0
+    } else {
+        tally.refused = true
+        if main_root {
+            plan.constant_tape(0, 0, mut rows)
         }
-        let r: Recorded = recorded[k]
-        let frame: ?List<u8> = row.frame
-        let same: bool
-        if frame == null {
-            same = r.line == row.text
-        } else {
-            let want: ?[]u8 = frames.frame(r.ordinal)
-            var text: String = without_digest(r.line)
-            if row.after_plan {
-                let cols: List<String> = fields(text)
-                if cols.len() == 4 {
-                    text = "${cols[0]}\t${cols[1]}\t${cols[3]}"
-                }
-            }
-            same = text == row.text && want != null && want == frame[0..]
-        }
-        if same {
-            tally.equal += 1
-        } else {
-            tally.differ += 1
-            try stdout::print(
-                "${dir}: row ${k} DIFFERS\n  recorded: ${r.line}\n  planned:  ${row.text}\n",
-                io,
-            )
+        constant_end = rows.len()
+        // The program's sole root requests main before any other entries.
+        // Its absolute receipt ordinal depends on the final constant count.
+        if main_root {
+            rows->push(core::PlanRow{ text: "root\t0\t(0,0)", .. })
         }
     }
-    for k in rows.len()..<recorded.len() {
+    let recorded: List<Recorded> = try recorded_plan(dir, io)
+    tally.rows += recorded.len()
+    let frames: Frames = read_frames(try load("${dir}/graphs.rows", io))
+    let verbose: bool = env::get("KOVA_SLICE_VERBOSE", io) != null
+    if refusal != null && verbose {
+        try stdout::print("${dir}: ${refusal}\n", io)
+    }
+    var next: usize = 0
+    var after_constants = false
+    var after_roots = false
+    for k, r in recorded {
+        let partial_root: bool = refusal != null && r.kind == "root"
+        if refusal != null {
+            if (
+                (r.kind == "lane" && k != 0)
+                || (r.kind == "plan-constant" && after_constants)
+                || (partial_root && after_roots)
+            ) {
+                tally.unmatched += 1
+                try stdout::print("${dir}: recorded row UNMATCHED: ${r.line}\n", io)
+                continue
+            }
+            let dependency: ?String
+            match r.kind {
+                "lane" => dependency = null
+                "plan-constant" => {
+                    if next < constant_end {
+                        dependency = null
+                    } else {
+                        dependency = "later constant requests"
+                    }
+                }
+                "root" => {
+                    if main_root {
+                        dependency = null
+                    } else {
+                        dependency = "root selection for this image kind"
+                    }
+                    after_constants = true
+                    after_roots = main_root
+                }
+                _ => {
+                    after_constants = true
+                    after_roots = true
+                    dependency = plan_dependency(r.kind)
+                }
+            }
+            if dependency != null {
+                let reason = "${dependency}: ${refusal}"
+                tally->skip(reason, 1)
+                if verbose {
+                    try stdout::print("${dir}: ${r.kind}:${r.ordinal} SKIPPED: ${reason}\n", io)
+                }
+                continue
+            }
+        }
+        if next == rows.len() {
+            tally.unmatched += 1
+            try stdout::print("${dir}: recorded row UNMATCHED: ${r.line}\n", io)
+            continue
+        }
+        let row: core::PlanRow = rows[next]
+        try compare_row(dir, row, r, frames, partial_root, mut tally, io)
+        next += 1
+    }
+    for k in next..<rows.len() {
         tally.unmatched += 1
-        try stdout::print("${dir}: recorded row UNMATCHED: ${recorded[k].line}\n", io)
+        try stdout::print("${dir}: planned row UNMATCHED: ${rows[k].text}\n", io)
+    }
+}
+
+/// These are final-image rows. The dependency is on the unfinished plan,
+/// not on the position or value of a particular recorded row.
+fn plan_dependency(kind: String) ?String {
+    match kind {
+        "entry" => return "entry coverage and final call/reference counts"
+        "edge", "closure", "outline" => return "complete discovery and final tape ordinals"
+        "recipe",
+        "key-recipe",
+        "clone-recipe",
+        "display-recipe",
+        "visit-recipe",
+        "cleanup-recipe",
+        "task-recipe",
+        "witness-recipe",
+        "witness-method" => return "complete recipe discovery and final tape ordinals"
+        "import", "export", "callback", "binding", "witness-slots" => {
+            return "admission and final image bindings"
+        }
+        "gap" => return "the completed plan's first refusal"
+        _ => return null
+    }
+}
+
+fn compare_row(
+    dir: String,
+    row: core::PlanRow,
+    r: Recorded,
+    frames: Frames,
+    root_without_ordinal: bool,
+    tally: mut Tally,
+    io: std::Io,
+) !std::IoError {
+    let frame: ?List<u8> = row.frame
+    let base: String
+    let same_frame: bool
+    if frame == null {
+        same_frame = true
+        base = r.line.clone()
+    } else {
+        let want: ?[]u8 = frames.frame(r.ordinal)
+        same_frame = want != null && want == frame[0..]
+        base = without_digest(r.line)
+    }
+    var text: String = own base
+    if row.after_plan || root_without_ordinal {
+        let cols: List<String> = fields(text)
+        if cols.len() == 4 {
+            text = "${cols[0]}\t${cols[1]}\t${cols[3]}"
+        }
+    }
+    if same_frame && text == row.text {
+        tally.equal += 1
+    } else {
+        tally.differ += 1
+        try stdout::print(
+            "${dir}: ${r.kind}:${r.ordinal} DIFFERS\n  recorded: ${r.line}\n  planned:  ${row.text}\n",
+            io,
+        )
     }
 }
 

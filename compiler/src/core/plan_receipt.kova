@@ -19,10 +19,9 @@ pub struct PlanRow {
     pub after_plan: bool = false,
 }
 
-/// The rows of `p`'s plan in lane `lane`, numbered from receipt ordinal
-/// `first`. A refused plan's tape ends at its first gap; an admitted one
-/// continues with the private bindings the image's code addresses.
-pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<PlanRow>) {
+/// Completed constants are immutable and appended in discovery order. Even
+/// a stopped walk can compare this prefix, which starts the plan tape.
+pub fn (p: Plan).constant_tape(lane: u32, first: u32, out: mut List<PlanRow>) u32 {
     var n: u32 = first
     for row in p.constants.rows {
         var w = Words{ .. }
@@ -43,6 +42,14 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         out->push(PlanRow{ text: "plan-constant\t${lane}\t${n}\t", frame: own w.bytes, .. })
         n += 1
     }
+    return n
+}
+
+/// The rows of `p`'s plan in lane `lane`, numbered from receipt ordinal
+/// `first`. A refused plan's tape ends at its first gap; an admitted one
+/// continues with the private bindings the image's code addresses.
+pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<PlanRow>) {
+    var n: u32 = p.constant_tape(lane, first, mut out)
     for k, root in p.roots {
         let e: ?u32 = p.index.get(root)
         let entry: String
@@ -155,6 +162,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         n += 1
     }
+    n = p.task_recipes(m, lane, n, mut out)
     n = p.witness_recipes(m, lane, n, mut out)
     if p.gaps.len() != 0 {
         let g: PlanGap = p.gaps[0]
@@ -303,6 +311,56 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         k += 1
     }
     p.witness_slots(m, lane, mut out)
+}
+
+fn (p: Plan).task_recipes(m: checked::Module, lane: u32, first: u32, out: mut List<PlanRow>) u32 {
+    var n: u32 = first
+    for task in p.tasks.records {
+        var w = Words{ .. }
+        w->word(task.arguments.count)
+        for k, arg in p.tasks.arguments[usize(task.arguments.start)..<task.arguments.end()] {
+            w->task_capture(arg.capture, u32(k))
+            w->value_type(arg.formal)
+            w->value_type(arg.stored)
+            w->word(arg.offset)
+            w->word(0)  // value transport
+            w->flag(arg.discard)
+            w->flag(false)  // no retained owner
+        }
+        w->value_type(task.result)
+        w->word(task.error_tag)
+        let publish: ?PlanTaskPublication = task.publication
+        w->flag(publish != null)
+        if publish != null {
+            w->word(publish.site.index)
+            w->word(publish.bindings.count)
+            for saved in p.tasks.bindings[usize(publish.bindings.start)..<publish.bindings.end()] {
+                w->word(saved.binding)
+                w->word(saved.offset)
+                w->word(saved.parts)
+            }
+            w->word(publish.slots.count)
+            for slot in p.tasks.slots[usize(publish.slots.start)..<publish.slots.end()] {
+                w->word(slot)
+            }
+        }
+        w->word(task.layout.size)
+        w->word(task.layout.alignment)
+        var owner_name: String = ""
+        p.append_owner_spelling(m, task.function, task.lexical, mut owner_name)
+        var text: String = "task-recipe\t${lane}\t${n}\t(["
+        for k, role in TASK_CALLBACKS {
+            if k != 0 {
+                text->append(",")
+            }
+            let name: String = "${task.site.index}.${role}.${owner_name}"
+            text->append("(${quoted(TASK_SCOPE)},${quoted(name)})")
+        }
+        text->append("],${task.site.index},")
+        out->push(PlanRow{ text: own text, frame: own w.bytes, .. })
+        n += 1
+    }
+    return n
 }
 
 fn (p: Plan).witness_recipes(
@@ -682,6 +740,28 @@ fn (w: mut Words)->word(value: u32) {
     w.bytes->push(u8((value >> 8) & 0xff))
     w.bytes->push(u8((value >> 16) & 0xff))
     w.bytes->push(u8(value >> 24))
+}
+
+fn (w: mut Words)->task_capture(cap: checked::Capture, ordinal: u32) {
+    w->word(1)  // operand source
+    let operand: ?checked::OccId = capture_operand(cap)
+    if operand == null {
+        panic("a task argument has no operand")
+    }
+    w->word(operand.index)
+    w->word(2)  // worker role
+    w->word(ordinal)
+    w->value_type(cap.type)
+    w->word(u32(checked::tag_of(checked::CAPTURE_ACTIONS[0..], cap.action)))
+    let uses: [4]bool = [cap.uses.read, cap.uses.write, cap.uses.borrow, cap.uses.move]
+    var mask: u32 = 0
+    for k, use in uses {
+        if use {
+            mask |= u32(1) << u32(k)
+        }
+    }
+    w->word(mask)
+    w->word(u32(checked::tag_of(checked::DELIVERIES[0..], cap.delivery)))
 }
 
 fn (w: mut Words)->value_type(ty: checked::ValueType) {

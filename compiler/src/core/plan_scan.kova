@@ -7,11 +7,27 @@
 //! frame pushes its children instead of calling itself, so a deep body
 //! needs no native stack, and the loop stops at the base it started from.
 
+import std
 import kova_selfhost::ast
 import kova_selfhost::checked
 
 /// One pending turn of the walk.
 enum ScanFrame {
+    GroupBody {
+        stmt: checked::StmtId,
+    },
+    GroupEnd {
+        outer: ?checked::StmtId,
+        fail: ?checked::ExprId,
+    },
+    PhaseEnd {
+        old: ScanPhase,
+    },
+    Task {
+        site: checked::OccId,
+        stmt: checked::StmtId,
+        turn: TaskTurn,
+    },
     Iteration {
         site: checked::OccId,
         stmt: checked::StmtId,
@@ -107,8 +123,8 @@ enum ScanFrame {
     },
 }
 
-/// A frame is at most six words and a tag.
-const SCAN_FRAME_BYTES: usize = 56
+/// `Resume` includes the suspended body's task and group context.
+const SCAN_FRAME_BYTES: usize = 72
 
 /// Bytes of frames kept between images.
 const SCAN_KEEP_BYTES: usize = 16384
@@ -176,7 +192,7 @@ fn (p: mut Plan)->start_scan(
         try p->check_value(m, s, binding_occurrence(n))
     }
     let rows: checked::FactRows = m.bodies.fact_rows()
-    var c = ScanCursor{ next: s.template.binding_count + 1 }
+    var c = ScanCursor{ next: s.template.binding_count + 1, .. }
     // Capture operands occupy a prefix of the enclosing body's rows. They
     // supply bindings to the closure; they are not evaluated as statements.
     for anon in m.bodies.anon_run(s.anons) {
@@ -607,8 +623,28 @@ fn target_tag(t: checked::Target) u8 {
     }
 }
 
+enum TaskTurn {
+    Call,
+    Write,
+    Slots {
+        sites: TaskSites,
+    },
+    Record {
+        sites: TaskSites,
+    },
+}
+
+enum ScanPhase implements std::Equality {
+    Ordinary,
+    TaskWrite,
+    GroupFailure,
+}
+
 struct ScanCursor {
     next: u32,
+    group: ?checked::StmtId = null,
+    task_call: ?checked::OccId = null,
+    phase: ScanPhase = ScanPhase.Ordinary,
 }
 
 /// Take the next occurrence, passing over the overlay's holes; it must be
@@ -665,12 +701,31 @@ fn (p: mut Plan)->walk(
     for p.work.len() > base {
         let frame: ScanFrame = p.work->pop(base)
         match frame {
+            ScanFrame.GroupBody => {
+                let group: checked::Group = group_at(b, frame.stmt)
+                p.work->push(ScanFrame.GroupEnd{ outer: c.group, fail: group.fail })
+                c.group = frame.stmt
+                p.work->push(ScanFrame.Block{ stmts: group.body })
+            }
+            ScanFrame.GroupEnd => {
+                c.group = frame.outer
+                let fail: ?checked::ExprId = frame.fail
+                if fail != null {
+                    p.work->push(ScanFrame.PhaseEnd{ old: c.phase })
+                    c.phase = ScanPhase.GroupFailure
+                    p.work->push(ScanFrame.Expr{ expr: fail })
+                }
+            }
+            ScanFrame.PhaseEnd => c.phase = frame.old
+            ScanFrame.Task => try p->task_turn(m, s, mut c, frame.site, frame.stmt, frame.turn)
             ScanFrame.Stmts => {
                 if frame.next < frame.run.count {
                     p.work->push(ScanFrame.Stmts{ run: frame.run, next: frame.next + 1 })
+                    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Statement)
                     try p->statement(
                         m,
                         s,
+                        id,
                         mut c,
                         checked::StmtId{ index: frame.run.start + frame.next },
                     )
@@ -716,7 +771,14 @@ fn (p: mut Plan)->walk(
                             next: ordinal + 1,
                         },
                     )
-                    try p->check_boundary(m, s, frame.site, ordinal, checked::BoundaryRole.Argument)
+                    try p->check_boundary(
+                        m,
+                        s,
+                        frame.site,
+                        ordinal,
+                        checked::BoundaryRole.Argument,
+                        c.task_call == frame.site,
+                    )
                     p.work->push(
                         ScanFrame.Bound{
                             site: frame.site,
@@ -821,19 +883,18 @@ fn (p: mut Plan)->gap(s: Scanned, id: checked::OccId, reason: GapReason) {
 fn (p: mut Plan)->statement(
     m: checked::Module,
     s: Scanned,
+    id: checked::OccId,
     c: mut ScanCursor,
     at: checked::StmtId,
 ) !PlanFault {
     let b: checked::Bodies = m.bodies
-    let rows: checked::FactRows = b.fact_rows()
     let st: checked::Stmt = b.stmt(at)
-    let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Statement)
     p.work->push(ScanFrame.Finish{ occurrence: id })
     match st {
         checked::Stmt.Local => {
             let value: ?checked::ExprId = st.value
             if value != null {
-                try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Binding)
+                try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Binding, false)
                 p.work->push(ScanFrame.Expr{ expr: value })
             }
         }
@@ -861,7 +922,7 @@ fn (p: mut Plan)->statement(
                     _ => {}
                 }
             }
-            try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Store)
+            try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Store, false)
             // `=` works out the value before the place, as does an update
             // of a place a call makes; `op=` reads the place first.
             let destination = ScanFrame.Destination{ bind: a.bind, path: a.path }
@@ -970,15 +1031,18 @@ fn (p: mut Plan)->statement(
         checked::Stmt.AdoptRun => try p->adopt_items(m, s, id, st.run, st.destination)
         checked::Stmt.Group => {
             let group: checked::Group = st.group
-            if group.fail != null || group.errors.count != 0 {
-                return p.unported(PlanForm.Statement)
+            if group.errors.count > 1 {
+                return p.unported(PlanForm.Task)
             }
-            p.work->push(ScanFrame.Block{ stmts: group.body })
+            p.work->push(ScanFrame.GroupBody{ stmt: at })
             let limit: ?checked::ExprId = group.limit
             if limit != null {
                 p.work->push(ScanFrame.Expr{ expr: limit })
             }
             p.work->push(ScanFrame.Expr{ expr: group.cap })
+        }
+        checked::Stmt.Spawn => {
+            p.work->push(ScanFrame.Task{ site: id, stmt: at, turn: TaskTurn.Call })
         }
         _ => return p.unported(PlanForm.Statement)
     }
@@ -1099,7 +1163,7 @@ fn (p: mut Plan)->output(
     id: checked::OccId,
     role: checked::BoundaryRole,
 ) !PlanFault {
-    try p->check_boundary(m, s, id, 0, role)
+    try p->check_boundary(m, s, id, 0, role, false)
     let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, 0)
     if row == null {
         return
@@ -1141,6 +1205,7 @@ fn (p: mut Plan)->check_boundary(
     id: checked::OccId,
     ordinal: u32,
     role: checked::BoundaryRole,
+    task: bool,
 ) !PlanFault {
     let row: ?checked::Boundary = boundary_at(m.bodies.fact_rows(), s.facts, id, ordinal)
     if row == null {
@@ -1148,7 +1213,7 @@ fn (p: mut Plan)->check_boundary(
         return
     }
     let items: ?checked::ItemAdaptation = row.items
-    if items != null {
+    if items != null && !task {
         try p->item_boundary(m, s, id, row.input, items)
     }
     let adj: checked::Adjustment = row.adjustment
@@ -1156,6 +1221,7 @@ fn (p: mut Plan)->check_boundary(
         row.write_back
         && (
             role != checked::BoundaryRole.Argument
+            || task
             || adj != checked::Adjustment.Borrow
             || row.borrow_group != null
         )
@@ -1181,7 +1247,7 @@ fn (p: mut Plan)->check_boundary(
             || (install && adj == checked::Adjustment.Take)
         )
     }
-    if row.role != role || write_back || row.borrow_group != null || !allowed {
+    if row.role != role || write_back || (!task && row.borrow_group != null) || !allowed {
         p->gap(s, id, GapReason.BoundaryAdjustment{ adjustment: adj, role: row.role })
     }
 }
@@ -1214,6 +1280,17 @@ fn (p: mut Plan)->call(
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Call)
+    try p->walk_call(m, s, c, call, id)
+}
+
+fn (p: mut Plan)->walk_call(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    call: checked::Call,
+    id: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
     if call.reversed {
         return p.unported(PlanForm.Call)
     }
@@ -1668,8 +1745,26 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.value })
         }
         checked::ExprKind.Field => p.work->push(ScanFrame.Expr{ expr: k.object })
+        checked::ExprKind.TaskResult, checked::ExprKind.TaskSlot => {
+            if c.phase != ScanPhase.TaskWrite {
+                return p.bad()
+            }
+        }
+        checked::ExprKind.GroupError => {
+            if c.phase != ScanPhase.GroupFailure {
+                return p.bad()
+            }
+        }
         checked::ExprKind.Dyn => {
-            try p->witness_pair(m, s, id, checked::OccId{ index: c.next }, k.table, k.borrowed)
+            try p->witness_pair(
+                m,
+                s,
+                id,
+                checked::OccId{ index: c.next },
+                k.table,
+                k.borrowed,
+                c.task_call,
+            )
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.Upcast => {
