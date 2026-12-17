@@ -1,0 +1,1 @@
+File habits in an entry point without `io` or an error result. The metadata edit adds `io` and its import, while the path join drops its now-unused import. Whole-file advice uses helpers and keeps the operand error before the habit.

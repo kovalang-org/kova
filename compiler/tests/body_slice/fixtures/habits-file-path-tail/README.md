@@ -1,1 +1,1 @@
-Private and update modes, options builders, whole-file helpers, existing `try`, directory walks and permission changes are outside the checked file and path subset.
+Whole-file helper advice and an existing `try` on a disk query compare against the reference. Private and update modes, options builders, directory walks and permission changes still have named refusal reasons.

@@ -7,26 +7,6 @@ import kova_selfhost::diag
 
 const EXECUTABLE_WHAT: String = "this program's own file, absolute, is `process::executable(io)`, which fails where the OS can't tell it"
 
-/// This call is the whole value on the right of a binding or assignment,
-/// or the whole value returned, not an operand within one of them.
-fn (w: BodyWorkspace).process_leads_value(node: ast::ExprRef) bool {
-    for f in w.frames.items().reversed() {
-        match f {
-            CheckFrame.Done => {
-                if f.node != node {
-                    return false
-                }
-            }
-            CheckFrame.Local => return f.local.decl.value == node
-            CheckFrame.Discard => return f.decl.value == node
-            CheckFrame.Assign => return f.assign.op == null && f.assign.value == node
-            CheckFrame.Ret => return f.value == node
-            _ => return false
-        }
-    }
-    return false
-}
-
 enum ProcessRead implements std::Equality {
     Pid,
     ParentPid,
@@ -393,7 +373,7 @@ fn (w: mut BodyWorkspace)->process_io_fix(
     line: bool,
     error: own diag::Diagnostic,
 ) diag::Diagnostic!BodyError {
-    let leads: bool = fallible && (line || w.process_leads_value(node))
+    let leads: bool = fallible && (line || w.is_statement_value(node))
     let passes: bool = leads && input.passes_io(input.result)
     let result: ?checked::Type = input.result
     let add_result: bool = leads && !passes && w.can_add_main_io_result(result)
@@ -474,38 +454,13 @@ fn (w: mut BodyWorkspace)->habit_io_fix(
         code = replacement.edit[0].clone()
     }
     if needs_io && !w.has_named_io(src, input) {
-        let local: ?usize = w.find_local(src, "io")
-        let at: ?u32 = w.main_io_at
-        if at == null || local != null {
+        let param: ?EntryIoFix = w.entry_io_fix(src, input, ret_text)
+        if param == null {
             w.refused = "a process read whose fix must find or pass `io` beyond the entry point"
             return BodyError.OutsideSlice
         }
-        let cap_param: String
-        if input.params.len() == 0 {
-            cap_param = "io: std::Io"
-        } else {
-            cap_param = ", io: std::Io"
-        }
-        header->insert_at(0, diag::Piece{ start: at, end: at, text: own cap_param, .. })
-        var params = ""
-        for i in 0..<input.params.len() {
-            let p: LocalDecl = w.decls[i]
-            let spelling: ?diag::Spelling = p.name
-            let name: String
-            if spelling == null {
-                name = "_"
-            } else {
-                name = src.spelling(spelling)
-            }
-            params->append("${name}: ${input.types.type_name(p.type)}, ")
-        }
-        let ret: String
-        if ret_text == "" {
-            ret = ""
-        } else {
-            ret = " ${ret_text}"
-        }
-        return_note = ", and declare `io` on `main`: `fn main(${params}io: std::Io)${ret}`"
+        header->insert_at(0, param.piece.clone())
+        return_note = param.note.clone()
     }
     let add_std: bool = header.len() > 0 && !input.scope.imported(0) && bind.name != "std"
     if code != null {
@@ -539,6 +494,51 @@ fn (w: mut BodyWorkspace)->habit_io_fix(
     diagnostic.fix = "${replacement.words}${return_note}"
     diagnostic.edit = own replacement.edit
     return diagnostic
+}
+
+struct EntryIoFix {
+    piece: diag::Piece,
+    note: String,
+}
+
+/// Start-up can supply `io` without changing any user-written callers.
+fn (w: BodyWorkspace).entry_io_fix(
+    src: diag::Source,
+    input: BodyInput,
+    result: String,
+) ?EntryIoFix {
+    let at: ?u32 = w.main_io_at
+    if at == null || w.find_local(src, "io") != null {
+        return null
+    }
+    var params = ""
+    for i in 0..<input.params.len() {
+        let p: LocalDecl = w.decls[i]
+        let spelling: ?diag::Spelling = p.name
+        let name: String
+        if spelling == null {
+            name = "_"
+        } else {
+            name = src.spelling(spelling)
+        }
+        params->append("${name}: ${input.types.type_name(p.type)}, ")
+    }
+    let text: String
+    if params == "" {
+        text = "io: std::Io"
+    } else {
+        text = ", io: std::Io"
+    }
+    let ret: String
+    if result == "" {
+        ret = ""
+    } else {
+        ret = " ${result}"
+    }
+    return EntryIoFix{
+        piece: diag::Piece{ start: at, end: at, text: own text, .. },
+        note: ", and declare `io` on `main`: `fn main(${params}io: std::Io)${ret}`",
+    }
 }
 
 /// On `main` the caller is start-up, so adding `io` after `args` needs no call edits.

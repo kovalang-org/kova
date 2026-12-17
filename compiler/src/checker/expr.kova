@@ -115,6 +115,26 @@ fn (w: mut BodyWorkspace)->expression(
     return try w->expr_of(mut out, src, arena, mut input, node, want, mut diags)
 }
 
+/// Whether this expression is the whole value bound, assigned or returned,
+/// not an operand inside one of those statements.
+fn (w: BodyWorkspace).is_statement_value(node: ast::ExprRef) bool {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Done => {
+                if frame.node != node {
+                    return false
+                }
+            }
+            CheckFrame.Local => return frame.local.decl.value == node
+            CheckFrame.Discard => return frame.decl.value == node
+            CheckFrame.Assign => return frame.assign.op == null && frame.assign.value == node
+            CheckFrame.Ret => return frame.value == node
+            _ => return false
+        }
+    }
+    return false
+}
+
 /// The check of `e` itself, before `Done`.
 fn (w: mut BodyWorkspace)->expr_of(
     out: mut checked::Bodies,
@@ -518,11 +538,22 @@ fn (w: mut BodyWorkspace)->expr_of(
         }
         ast::ExprKind.Try => {
             let spawned: ?ast::ExprRef = spawn_of(arena, e)
-            if spawned == null || w.in_constant {
-                w.refused = "a `try` expression other than `try spawn`"
-                return BodyError.OutsideSlice
+            if spawned != null && !w.in_constant {
+                return try w->spawn_expression(mut out, src, arena, input, e, spawned, mut diags)
             }
-            return try w->spawn_expression(mut out, src, arena, input, e, spawned, mut diags)
+            if !w.in_constant && w.is_statement_value(e) {
+                let call: ast::ExprRef = kind.value.strip_parens(arena)
+                match arena.expr(call).kind {
+                    ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.PathCall => {
+                        w.frames->push(CheckFrame.TriedCall{ node: e })
+                        w.frames->push(CheckFrame.Expr{ node: kind.value, hint: null, cond: false })
+                        return null
+                    }
+                    _ => {}
+                }
+            }
+            w.refused = "a `try` other than a leading call that rejects or `try spawn`"
+            return BodyError.OutsideSlice
         }
         ast::ExprKind.StructLit => {
             if w.in_constant {

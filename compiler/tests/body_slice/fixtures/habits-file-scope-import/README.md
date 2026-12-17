@@ -1,0 +1,1 @@
+File reader and disk habits under an existing `try`. The edits keep a module still named by another call and add `io` after the entry point's `args`, preserving its error result. Whole-file helpers cover a non-failing function with `io` already in scope.

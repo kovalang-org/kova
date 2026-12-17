@@ -109,7 +109,12 @@ fn (w: mut BodyWorkspace)->file_habit_call(
     if job == null {
         panic("file habit row without a job")
     }
-    if job != FileJob.Close && !w.has_named_io(src, input) {
+    if (
+        job != FileJob.Close
+        && !input.fact_key.test_
+        && !w.has_named_io(src, input)
+        && w.main_io_at == null
+    ) {
         w.refused = s.whose("fix opens the file through `io`, which the body would take")
         return BodyError.OutsideSlice
     }
@@ -267,7 +272,7 @@ fn (w: mut BodyWorkspace)->file_report(
             let name: ?String = file_argument(src, arena, args, 0)
             diagnostic.fix = file_close_words(name, check.close_writer)
         }
-        _ => diagnostic.fix = try w->file_open_words(src, arena, input, args, check)
+        _ => try w->file_open_advice(src, arena, input, args, check, mut diagnostic)
     }
     return diagnostic
 }
@@ -290,57 +295,137 @@ fn file_close_words(name: ?String, writer: bool) String {
     return close
 }
 
-fn (w: mut BodyWorkspace)->file_open_words(
+fn (w: mut BodyWorkspace)->file_open_advice(
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     args: []ast::ExprRef,
     check: FileHabitCheck,
-) String!BodyError {
+    diagnostic: mut diag::Diagnostic,
+) !BodyError {
     let job: FileJob = check.job
-    if (job == FileJob.Read || job == FileJob.Write) && !input.passes_io(input.result) {
-        w.refused = "a whole-file habit whose advice must handle an error in a helper"
-        return BodyError.OutsideSlice
+    let has_io: bool = w.has_named_io(src, input)
+    var suffix = ""
+    if !input.imports("std::fs") {
+        suffix = ", with `import std::fs` at the top of the file"
     }
+    suffix->append(try w->file_io_advice(src, input))
     let p: String = file_argument(src, arena, args, 0) ?? "path"
-    let hint: String
-    if input.imports("std::fs") {
-        hint = ""
-    } else {
-        hint = ", with `import std::fs` at the top of the file"
-    }
     let mode: ?String = file_open_mode(file_argument(src, arena, args, 2) ?? "")
-    let open: String
-    let offset: String
-    if mode != null {
-        open = "fs::FileWriter.open_mode(${p}, fs::IfExists.Truncate, ${mode}, io)"
-        offset = "making a missing file with the mode `${mode}` less the umask, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open_mode(${p}, fs::IfMissing.Create, ${mode}, io)`"
-    } else {
-        open = "fs::FileWriter.open(${p}, fs::IfExists.Truncate, io)"
-        offset = "with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open(${p}, fs::IfMissing.Fail, io)`"
+    let open: String = file_writer_open(p, mode)
+    let bytes: String = file_argument(src, arena, args, 1) ?? "text"
+    if (job == FileJob.Read || job == FileJob.Write) && !input.passes_io(input.result) {
+        let result: ?checked::Type = input.result
+        if result != null && result.is_union() {
+            w.refused = "a whole-file helper whose caller needs to wrap an `IoError`"
+            return BodyError.OutsideSlice
+        }
+        job.file_helper(
+            p,
+            bytes,
+            mode,
+            suffix,
+            result != null && !w.iterator_body,
+            input.scope.is_test_file,
+            mut diagnostic,
+        )
+        return
     }
     match job {
         FileJob.Open => {
-            return "write `fs::FileReader.open(${p}, io)` to read, or `${open}` to write, ${offset}${hint}"
+            let offset: String
+            if mode != null {
+                offset = "making a missing file with the mode `${mode}` less the umask, with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open_mode(${p}, fs::IfMissing.Create, ${mode}, io)`"
+            } else {
+                offset = "with `fs::IfExists.Append` to keep a file that is there or `fs::IfExists.Fail` to refuse it; for both reading and writing at offsets, use `fs::RandomAccessFile.open(${p}, fs::IfMissing.Fail, io)`"
+            }
+            diagnostic.fix = "write `fs::FileReader.open(${p}, io)` to read, or `${open}` to write, ${offset}${suffix}"
         }
         FileJob.Create => {
-            return "write `fs::FileWriter.open(${p}, fs::IfExists.Truncate, io)`, which empties it, or `fs::IfExists.Fail`, which refuses it${hint}"
+            diagnostic.fix = "write `fs::FileWriter.open(${p}, fs::IfExists.Truncate, io)`, which empties it, or `fs::IfExists.Fail`, which refuses it${suffix}"
         }
         FileJob.Read => {
             let annotation: String
-            if check.path_is_string {
+            if check.path_is_string && has_io {
                 annotation = ": String"
             } else {
                 annotation = ""
             }
-            return "write `var from = try fs::FileReader.open(${p}, io)`, then `let text${annotation} = try from->read_all(1024 * 1024, io)`${hint}"
+            diagnostic.fix = "write `var from = try fs::FileReader.open(${p}, io)`, then `let text${annotation} = try from->read_all(1024 * 1024, io)`${suffix}"
         }
         FileJob.Write => {
-            let bytes: String = file_argument(src, arena, args, 1) ?? "text"
-            return "write `var to = try ${open}`, then `try to->write(${bytes}, io)`${hint}"
+            diagnostic.fix = "write `var to = try ${open}`, then `try to->write(${bytes}, io)`${suffix}"
         }
         _ => panic("not a file open or whole-file habit")
     }
+}
+
+/// Advice for obtaining the capability without changing user-written callers.
+fn (w: mut BodyWorkspace)->file_io_advice(src: diag::Source, input: BodyInput) String!BodyError {
+    if w.has_named_io(src, input) {
+        return ""
+    }
+    if input.fact_key.test_ {
+        return ", and take `(io: std::Io)` after the test's name"
+    }
+    let result: ?checked::Type = input.result
+    let ret: String
+    if result == null {
+        ret = ""
+    } else {
+        ret = input.types.type_name(result)
+    }
+    let entry: ?EntryIoFix = w.entry_io_fix(src, input, ret)
+    if entry == null {
+        w.refused = "a file habit whose fix must find or pass `io` beyond the entry point"
+        return BodyError.OutsideSlice
+    }
+    return entry.note.clone()
+}
+
+fn file_writer_open(path: String, mode: ?String) String {
+    if mode != null {
+        return "fs::FileWriter.open_mode(${path}, fs::IfExists.Truncate, ${mode}, io)"
+    }
+    return "fs::FileWriter.open(${path}, fs::IfExists.Truncate, io)"
+}
+
+/// When the surrounding function has no error result, keep `try` inside a
+/// small helper and show the caller testing the one result it receives.
+fn (job: FileJob).file_helper(
+    path: String,
+    bytes: String,
+    mode: ?String,
+    suffix: String,
+    returns_value: bool,
+    test_file: bool,
+    diagnostic: mut diag::Diagnostic,
+) {
+    let operation: String
+    let helper: String
+    let binding: String
+    let call: String
+    if job == FileJob.Read {
+        operation = "read_all"
+        helper = "    fn read_file(path: String, io: std::Io) String!std::IoError {\n        var from = try fs::FileReader.open(path, io)\n        return try from->read_all(1024 * 1024, io)\n    }\n"
+        binding = "text"
+        call = "read_file(${path}, io)"
+    } else {
+        operation = "write"
+        helper = "    fn write_file(path: String, bytes: []u8, io: std::Io) !std::IoError {\n        var to = try ${file_writer_open("path", mode)}\n        try to->write(bytes, io)\n    }\n"
+        binding = "written"
+        call = "write_file(${path}, ${bytes}, io)"
+    }
+    let leave: String
+    if test_file {
+        leave = "panic(\"${binding} holds an error\")"
+    } else if returns_value {
+        leave = "return …"
+    } else {
+        leave = "return"
+    }
+    diagnostic.fix = "put the open and `${operation}` in a function of their own that returns `std::IoError`, where `try` passes it up, as below${suffix}; then test the error here, as in:"
+    diagnostic.detail = "${helper}    let ${binding} = ${call}\n    if ${binding}.error != null {\n        ${leave}\n    }\n"
 }
 
 /// A written octal mode, omitting the permissions an open would give anyway.
