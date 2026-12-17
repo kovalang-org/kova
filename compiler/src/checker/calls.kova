@@ -45,6 +45,10 @@ pub struct Callee {
 enum CallRef {
     /// The file's function the call names.
     Named,
+    /// A qualified call whose declaration comes from the installed prefix.
+    Installed {
+        slot: u32,
+    },
     /// `input.attached[k]`, with an implicit first argument on a value.
     Attached {
         k: u32,
@@ -180,6 +184,7 @@ fn callee_text(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) String 
     match kind {
         ast::ExprKind.Call => return kind.callee.text(src)
         ast::ExprKind.MethodCall => return kind.name.text(src)
+        ast::ExprKind.PathCall => return kind.name.text(src)
         _ => panic("a call turn on something not a call")
     }
 }
@@ -214,6 +219,7 @@ fn (input: BodyInput).callee(
 ) ?Callee in input {
     match target {
         CallRef.Named => return input.callees.get(callee_text(src, arena, node))
+        CallRef.Installed => return input.installed_callees.get(target.slot)
         CallRef.Attached => return input.attached[usize(target.k)]
         CallRef.Applied, CallRef.Through => return null
     }
@@ -349,6 +355,7 @@ fn (input: BodyInput).call_name(
             }
             return "${input.types.type_name(checked::Type.of_named(owner))}.${callee.short}"
         }
+        CallRef.Installed => return source_of_callee(src, arena, node)
         _ => return callee_text(src, arena, node).clone()
     }
 }
@@ -647,6 +654,7 @@ fn (w: mut BodyWorkspace)->call_target(
                     || (!task && input.types.mutex_info(p.type) != null)
                 )
             )
+            && p.type != checked::STRING
         ) {
             w.refused = "a call of a function with a read-only parameter outside the slice"
             return BodyError.OutsideSlice
@@ -717,6 +725,7 @@ fn (w: mut BodyWorkspace)->call_target(
             && !record_result
             && !mutex_result
             && !(task && input.types.capability(result) != null)
+            && !target.stream_result(line, result)
         ) {
             w.refused = "a call of a function that returns a type other than an integer, a `bool` or a raw pointer, or a task with another result type"
             return BodyError.OutsideSlice
@@ -816,7 +825,9 @@ fn (w: mut BodyWorkspace)->call_target(
             w.refused = "a call missing both its written types and the matching operands"
             return BodyError.OutsideSlice
         }
-        input.call_count(src, arena, node, target, count, mut diags)
+        if !try w->stream_argument_count(src, arena, input, node, target, mut diags) {
+            input.call_count(src, arena, node, target, count, mut diags)
+        }
         w.args->cut(usize(base))
         return CallStart.Failed
     }
@@ -1009,6 +1020,10 @@ fn (input: BodyInput).call_count(
             message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
             let end: u32 = e.kind.callee.start + u32(e.kind.callee.text(src).len())
             head = src.text[usize(e.start)..<usize(end)]
+        }
+        ast::ExprKind.PathCall => {
+            message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
+            head = source_of_callee(src, arena, node)
         }
         _ => panic("a call turn on something not a call")
     }

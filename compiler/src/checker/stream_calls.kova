@@ -1,0 +1,389 @@
+//! The cold checker admits the standard output call as a borrowed text and
+//! capability, and publishes the ordinary same-error `try` statement. The
+//! call target comes from the installed declarations, not a body image.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+fn source_of_callee(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) String {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => return "${kind.module.text(src)}::${kind.name.text(src)}"
+        _ => panic("an installed call without a module")
+    }
+}
+
+fn (w: mut BodyWorkspace)->stream_target(
+    input: mut BodyInput,
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) ?u32!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            if kind.value || kind.type_args != null || kind.name.text(src) != "print" {
+                return null
+            }
+            let m: ?u32 = input.scope.lookup(input.modules, kind.module.text(src))
+            if m == null || input.modules.path(m) != "std::stdout" || !input.scope.imported(m) {
+                return null
+            }
+            let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+            if parent == null {
+                return null
+            }
+            match parent {
+                CheckFrame.TryLine => {}
+                _ => return null
+            }
+            if w.open_groups.len() != 0 {
+                w.refused = "passing `std::Io` to a stream call in an open taskgroup"
+                return BodyError.OutsideSlice
+            }
+            let found: ?u32!RowError = input.function_names.in_module(
+                input.types.installed(),
+                input.modules,
+                m,
+                kind.name.text(src),
+            )
+            if found.error != null {
+                return BodyError.PrefixDamage
+            }
+            let slot: ?u32 = found
+            if slot == null {
+                return null
+            }
+            if input.installed_callees.get(slot) == null {
+                let read: ?Callee!RowError = input.types->stream_signature(slot)
+                if read.error != null {
+                    return BodyError.PrefixDamage
+                }
+                let callee: ?Callee = own read
+                if callee == null {
+                    w.refused = "a stream signature outside the borrowed text and `Io` slice"
+                    return BodyError.OutsideSlice
+                }
+                input.installed_callees->put(slot, own callee)
+            }
+            return slot
+        }
+        _ => panic("a stream lookup on something other than a path")
+    }
+}
+
+/// Read the stable prefix slot's declaration, then demand the types before
+/// the call worklist takes a read-only view of the store.
+fn (s: mut TypeStore)->stream_signature(slot: u32) ?Callee!RowError {
+    let prefix: ?Prefix = s.installed()
+    if prefix == null {
+        return null
+    }
+    let row: []u8 = try prefix.row(
+        std_assets::PrefixSection.Signatures,
+        usize(slot),
+        row_kind("checker.tables.Signature"),
+    )
+    var c = In{ form: RefForm.Image, .. }
+    try c->bytes(row)  // name
+    let public: bool = try c->flag(row)
+    try c->flag(row)  // exported
+    let short: String = try c->text(row)
+    if !public || try c->flag(row) || try c->flag(row) || try c->maybe_word(row) != null {
+        return null  // main, operator or attached declaration
+    }
+    try c->maybe_text(row)  // owner text
+    if try c->flag(row) || try c->flag(row) || try c->flag(row) {
+        return null  // receiver, misdeclared, shape error
+    }
+    try c->source(row)
+    try c->word(row)  // name start
+    try c->word(row)  // line
+    if try c->flag(row) || try c->count(row) != 2 {
+        return null  // test-only or wrong arity
+    }
+    var signature = SignatureTypes{ .. }
+    for _ in 0..<2 {
+        let name: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        if try c->flag(row) || try c->flag(row) {
+            return null  // mut or own
+        }
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        signature.params->push(
+            ParamType{ name: own name, type: ty, writable: false, owned: false, start: start },
+        )
+    }
+    if !try c->flag(row) {
+        return null
+    }
+    let result: checked::Type = try c->type(row)
+    try c->maybe_word(row)  // result start
+    if (
+        try c->flag(row)
+        || try c->maybe_word(row) != null
+        || try c->flag(row)
+        || try c->byte(row) != 0
+        || try c->flag(row)
+        || try c->flag(row)
+        || try c->flag(row)
+        || try c->count(row) != 0
+    ) {
+        return null  // iterator, view, place, must-use, C mark, reader or generic
+    }
+    let text: checked::Type = signature.params[0].type
+    let cap: checked::Type = s->demand_type(signature.params[1].type)
+    if s->demand_type(result) == checked::ERR || cap == checked::ERR {
+        return RowError.Malformed
+    }
+    if text != checked::STRING || s.capability(cap) != "std::Io" || !error_only(result) {
+        return null
+    }
+    signature.ret = result
+    return Callee{ slot: slot, types: own signature, short: own short, .. }
+}
+
+fn (target: CallRef).stream_result(line: bool, t: checked::Type) bool {
+    match target {
+        CallRef.Installed => return !line && error_only(t)
+        _ => return false
+    }
+}
+
+/// A stream call with one argument either omits its last capability or
+/// gives the capability and omits the text. Don't evaluate either as text.
+fn (w: mut BodyWorkspace)->stream_argument_count(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    match target {
+        CallRef.Installed => {}
+        _ => return false
+    }
+    let args: []ast::ExprRef = call_args(arena, node)
+    if args.len() != 1 {
+        return false
+    }
+    let e: ast::Expr = arena.expr(node)
+    let name: String = input.call_name(src, arena, node, target)
+    let written: String = source_of(src, arena, args[0])
+    let last_given: ?usize = w.find_local(src, written)
+    if last_given != null && input.types.capability(w.decls[last_given].type) != null {
+        let formal: String = input.formal_name(src, arena, node, target, 0)
+        diags->add(
+            src,
+            e.start,
+            "argument-count",
+            "`${name}` takes `${formal}: String` before `${written}`, and is given none",
+            "write `${source_of_callee(src, arena, node)}(${formal}, ${written})`, with a `String` for `${formal}`",
+        )
+        return true
+    }
+    let end: usize = usize(arena.expr(args[0]).end)
+    let fixed: String = "${src.text[usize(e.start)..<end]}, io${src.text[end..<usize(e.end)]}"
+    var pieces = List<diag::Piece>.new()
+    let local: ?usize = w.find_local(src, "io")
+    var words: String = "write `${fixed}`"
+    if local == null || input.types.capability(w.decls[local].type) != "std::Io" {
+        let at: ?u32 = w.main_args_at
+        let ret: ?checked::Type = input.result
+        if at == null || input.params.len() != 0 || ret == null || !input.scope.imported(0) {
+            w.refused = "a stream call whose fix must find or pass `io` beyond an empty `main` parameter list"
+            return BodyError.OutsideSlice
+        }
+        pieces->push(diag::Piece{ start: at, end: at, text: "io: std::Io", .. })
+        words->append(
+            ", and declare `io` on `main`: `fn main(io: std::Io) ${input.type_text(ret)}`",
+        )
+    }
+    pieces->push(diag::Piece{ start: e.start, end: e.end, text: own fixed, .. })
+    diags->add_edit(
+        src,
+        e.start,
+        "argument-count",
+        "`${name}` takes `io: std::Io` as its last argument, and is given none: a call that does I/O shows `io` among its arguments",
+        own words,
+        own pieces,
+    )
+    return true
+}
+
+fn (w: mut BodyWorkspace)->try_line(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    operand: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let call: checked::Expr = out.expr(operand)
+    let ret: ?checked::Type = input.result
+    let e: ast::Expr = arena.expr(node)
+    match call.kind {
+        checked::ExprKind.Call => {
+            if (
+                !w.iterator_body
+                && input.installed_callees.get(call.kind.call.func) != null
+                && ret != null
+                && ret.is_union()
+            ) {
+                if call.type.union_error() != ret.union_error() {
+                    match e.kind {
+                        ast::ExprKind.Try => {
+                            try w->stream_try_wrap(
+                                src,
+                                mut input,
+                                e.start,
+                                source_of(src, arena, e.kind.value.strip_parens(arena)),
+                                call.type.union_error(),
+                                ret.union_error(),
+                                mut diags,
+                            )
+                        }
+                        _ => panic("a stream try turn without `try`")
+                    }
+                    return null
+                }
+                w->note_fact_gap("a `try` statement")
+                return out->add_expr(
+                    checked::Expr{
+                        type: checked::VOID,
+                        kind: checked::ExprKind.Try{
+                            operand: operand,
+                            ret: ret,
+                            loc: w.loc(src, e.start),
+                        },
+                        ..
+                    },
+                )
+            }
+        }
+        _ => {}
+    }
+    w.refused = "a `try` statement outside the stream call slice"
+    return BodyError.OutsideSlice
+}
+
+fn (w: mut BodyWorkspace)->stream_try_wrap(
+    src: diag::Source,
+    input: mut BodyInput,
+    at: u32,
+    call: String,
+    from: checked::Type,
+    to: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let k: ?u32 = to.named_index()
+    if k == null {
+        w.refused = "a `try` wrapping an error in an open type"
+        return BodyError.OutsideSlice
+    }
+    if input.types->demand(k) == null {
+        return BodyError.PrefixDamage
+    }
+    let row: TypeRow = input.types.row(k)
+    let theirs: String = input.type_text(from)
+    let ours: String = input.type_text(to)
+    let y: String = w.fresh_name(src, input, "y")
+    let variants: ?List<Variant> = row.variants
+    let how: String
+    let example: String
+    var first: String = ""
+    if variants != null {
+        var held = List<String>.new()
+        var field: String = "cause"
+        for v in variants {
+            for f in v.fields {
+                if f.type == from {
+                    held->push("`${ours}.${v.name.text}`")
+                    field = f.name.clone()
+                    break
+                }
+            }
+        }
+        if held.len() == 0 && row.src.in_std() {
+            first = "return an error type of your own, with a variant that holds ${diag::an(theirs)}, as `${ours}` can't have one added; or "
+            how = "return ${diag::an(ours)} in its place"
+            if variants.len() == 0 {
+                example = ours.clone()
+            } else {
+                let v: Variant = variants[0]
+                let name: String = "${ours}.${v.name.text}"
+                if v.fields.len() == 0 {
+                    example = name.clone()
+                } else {
+                    example = stream_error_record(name, v.fields, checked::ERR, y)
+                }
+            }
+        } else {
+            let which: String
+            if held.len() == 0 {
+                which = "none holds ${diag::an(theirs)} yet: add one"
+            } else if held.len() == 1 {
+                which = "${held[0]} holds ${diag::an(theirs)}"
+            } else {
+                var names: String = held[0].clone()
+                for i in 1..<held.len() {
+                    if i == held.len() - 1 {
+                        names->append(" and ")
+                    } else {
+                        names->append(", ")
+                    }
+                    names->append(held[i])
+                }
+                which = "${names} hold ${diag::an(theirs)}"
+            }
+            how = "wrap it in the variant of `${ours}` that says what failed (${which})"
+            example = "${ours}.…{ ${field}: ${y}.error }"
+        }
+    } else {
+        var holds: bool = false
+        for f in row.fields {
+            holds = holds || f.type == from
+        }
+        let which: String
+        if holds {
+            which = "that holds it"
+        } else {
+            which = "in its place"
+        }
+        how = "return ${diag::an(ours)} ${which}"
+        example = stream_error_record(ours, row.fields, from, y)
+    }
+    diags->add_detail(
+        src,
+        at,
+        "try-wrap",
+        "`${call}` may hold ${diag::an(theirs)}, but `${input.name}` returns errors of `${ours}`, and `try` passes up only an error of the function's own type, never wrapping one",
+        "${first}test the error and ${how}, as in:",
+        "    let ${y}: !${theirs} = ${call}\n    if ${y}.error != null {\n        return ${example}\n    }\n",
+    )
+}
+
+fn stream_error_record(name: String, fields: []Field, from: checked::Type, y: String) String {
+    var text: String = "${name}{"
+    for i, f in fields {
+        if i == 0 {
+            text->append(" ")
+        } else {
+            text->append(", ")
+        }
+        if f.type == from {
+            text->append("${f.name}: ${y}.error")
+        } else {
+            text->append("${f.name}: …")
+        }
+    }
+    if fields.len() != 0 {
+        text->append(" ")
+    }
+    text->append("}")
+    return text
+}
