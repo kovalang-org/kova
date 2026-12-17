@@ -3,9 +3,12 @@
 import std
 import std::fs
 import std::stdout
+import kova_selfhost
 import kova_selfhost::c_build
+import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::link
+import kova_selfhost::target
 
 fn main(args: []String, io: std::Io) !std::IoError {
     if args.len() != 2 {
@@ -25,8 +28,8 @@ fn main(args: []String, io: std::Io) !std::IoError {
         try rows->symbols(objects, key, key == "macho", io)
     }
     let macho_vectors: usize = rows.objects - before_macho_vectors
-    try rows->archive("${root}/library", ["archive_witness_library-reached.o"], io)
-    try rows->archive("${root}/multi", ["z_long_member_for_symbol_kinds.o", "odd", "a.o"], io)
+    try rows->library_archive(root, io)
+    try rows->multi_archive("${root}/multi", io)
     try rows->check_refusals(root, io)
     let total: usize = rows.objects + rows.archives + rows.members + rows.refusals
     try stdout::print(
@@ -99,25 +102,116 @@ fn (r: mut Counts)->symbols(
     r.objects += count
 }
 
-fn (r: mut Counts)->archive(work: String, names: []String, io: std::Io) !std::IoError {
+fn (r: mut Counts)->multi_archive(work: String, io: std::Io) !std::IoError {
     let path = "${work}/port.a"
-    var members = List<String>.new()
-    for name in names {
-        members->push("${work}/inputs/${name}")
-    }
     let run: host::RunResult!c_build::ArchiveError = c_build::write_archive(
         path,
-        members,
+        [
+            "${work}/inputs/z_long_member_for_symbol_kinds.o",
+            "${work}/inputs/odd",
+            "${work}/inputs/a.o",
+        ],
         List<String>.from(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
         io,
     )
     if run.error != null {
         panic("${work}: could not start archiver: ${run.error}")
     }
-    if run.term != host::Term.Exited{ code: 0 } {
+    if run.term != (host::Term.Exited{ code: 0 }) {
         panic("${work}: archiver failed: ${String.over(run.stderr)}")
     }
-    let got: String = try read(path, io)
+    try r->archive(work, try read(path, io), io)
+}
+
+fn (r: mut Counts)->library_archive(root: String, io: std::Io) !std::IoError {
+    let work = "${root}/library"
+    let dest = "${work}/port"
+    let products: [3]String = [
+        "libarchive_witness_library.a",
+        "libarchive_witness_library.so",
+        "archive_witness_library.h",
+    ]
+    let product = "${dest}/${products[0]}"
+    let joined = "${work}/inputs/archive_witness_library-reached.o"
+    let scratch = "${work}/tmp"
+    let stop = std::Stop.new()
+    let prepared: kova_selfhost::BuildOutputs!host::FileFailure = kova_selfhost::BuildOutputs.prepare(
+        work,
+        dest,
+        target::LINUX_X86_64,
+        target::LINUX_X86_64,
+        false,
+        core::Sanitizer.None,
+        products,
+        stop,
+        io,
+    )
+    if prepared.error != null {
+        panic("prepare library products: ${prepared.error}")
+    }
+    var outputs: kova_selfhost::BuildOutputs = own prepared
+    // The other producers are outside this receipt. Fill their slots so the
+    // failed archive is the only reason the output set cannot be published.
+    for i in 1..<products.len() {
+        let wrote: !host::FileFailure = outputs.write_product(i, "fixture companion", 0o644, io)
+        if wrote.error != null {
+            panic("stage companion: ${wrote.error}")
+        }
+    }
+    // Force a partial archive and a failing exit, then try to publish anyway.
+    let failed: host::RunResult!kova_selfhost::LibraryArchiveError = outputs.stage_library_archive(
+        scratch,
+        joined,
+        List<String>.from(["PATH=${root}/refuse-path"]),
+        io,
+    )
+    if failed.error != null {
+        panic("expected a refusing library archiver: ${failed.error}")
+    }
+    if failed.term != (host::Term.Exited{ code: 44 }) {
+        panic("expected exit 44, got ${failed.term}")
+    }
+    let partial = "${scratch}/${products[0]}"
+    r->equal("failed archiver wrote its partial product", try read(partial, io), "partial\n", 1)
+    if try fs::lstat(outputs.staged(0), io) != null {
+        panic("partial archive entered staging")
+    }
+    var report = ""
+    let premature: !host::FileFailure = outputs->publish(mut report, stop, io)
+    if premature.error == null || premature.error.cause != host::Cause.FileNotFound {
+        panic("publishing without the archive should fail: ${premature.error}")
+    }
+    for name in products {
+        if try fs::lstat("${dest}/${name}", io) != null {
+            panic("failed archiver let `${name}` reach the output set")
+        }
+    }
+    r.refusals += 1
+    try fs::remove(partial, io)
+    let made: host::RunResult!kova_selfhost::LibraryArchiveError = outputs.stage_library_archive(
+        scratch,
+        joined,
+        List<String>.from(["PATH=/usr/bin:/bin", "LC_ALL=C"]),
+        io,
+    )
+    if made.error != null {
+        panic("stage library archive: ${made.error}")
+    }
+    if made.term != (host::Term.Exited{ code: 0 }) {
+        panic("stage library archive: ${String.over(made.stderr)}")
+    }
+    if try fs::lstat(product, io) != null || try fs::lstat(partial, io) != null {
+        panic("the finished archive was not moved into private staging")
+    }
+    let published: !host::FileFailure = outputs->publish(mut report, stop, io)
+    if published.error != null {
+        panic("publish library products: ${published.error}")
+    }
+    (own outputs).finish()
+    try r->archive(work, try read(product, io), io)
+}
+
+fn (r: mut Counts)->archive(work: String, got: String, io: std::Io) !std::IoError {
     let opened: link::Members!link::LinkError = link::Members.of(got)
     if opened.error != null {
         panic("${work}: could not open our archive")

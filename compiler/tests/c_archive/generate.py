@@ -176,4 +176,9 @@ for key in ('library', 'multi'):
 object_rows(root)
 (root / 'empty-path').mkdir()
 (root / 'refuse-path').mkdir()
-script(root / 'refuse-path/ar', 'printf "archive output\\n"\nprintf "archive refusal\\n" >&2\nexit 44\n')
+script(root / 'refuse-path/ar', '''\
+case "$2" in */lib*.a) printf 'partial\\n' > "$2";; esac
+printf 'archive output\\n'
+printf 'archive refusal\\n' >&2
+exit 44
+''')

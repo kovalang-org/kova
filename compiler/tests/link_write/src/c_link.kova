@@ -20,14 +20,20 @@ struct LinkCase {
     release: bool = false,
     std_c: bool = false,
     refused: bool = false,
+    plain: bool = false,
+    bad_names: bool = false,
 }
 
 fn cold_links(root: String, std_root: String, bin: String, io: std::Io) !std::IoError {
-    let cases: [4]LinkCase = [
+    let cases: [8]LinkCase = [
         LinkCase{ key: "c-narrow", .. },
         LinkCase{ key: "c-link-dev", std_c: true, .. },
         LinkCase{ key: "c-link-release", release: true, std_c: true, .. },
         LinkCase{ key: "c-link-absent", refused: true, .. },
+        LinkCase{ key: "c-plain", plain: true, .. },
+        LinkCase{ key: "duplicate-sources", plain: true, bad_names: true, .. },
+        LinkCase{ key: "duplicate-std", plain: true, bad_names: true, .. },
+        LinkCase{ key: "runtime-name", plain: true, bad_names: true, .. },
     ]
     let here: c_table::Target = c_build::host_target()
     if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
@@ -46,16 +52,17 @@ fn cold_links(root: String, std_root: String, bin: String, io: std::Io) !std::Io
         panic("an empty PATH entry selected the driver in the working directory")
     }
     for case in cases {
-        try case.cold_link("${root}/${case.key}", std_root, bin, io)
+        try case.cold_link(root, std_root, bin, io)
     }
 }
 
 fn (case: LinkCase).cold_link(
-    work: String,
+    root: String,
     std_root: String,
     bin: String,
     io: std::Io,
 ) !std::IoError {
+    let work = "${root}/${case.key}"
     let pkg = "${work}/package"
     let ref = "${work}/reference"
     let cap = "${work}/capture"
@@ -84,8 +91,16 @@ fn (case: LinkCase).cold_link(
     let cc: List<String> = try host::c_command(env, case.release, false, false, io)
     let flags = c_build::Flags{ cc: own cc, release: case.release, .. }
     var batch = c_build::Objects.new(scratch.clone(), own env)
+    // The failed builds never get to the system capture. Their unaffected
+    // Kova source is identical to the successful plain package's.
+    let image_work: String
+    if case.bad_names {
+        image_work = "${root}/c-plain"
+    } else {
+        image_work = work.clone()
+    }
     let packet: seam::Fixture!seam::WireError = seam::Fixture.open(
-        try load("${work}/system-input.ksx", io),
+        try load("${image_work}/system-input.ksx", io),
         "KSX\x01",
     )
     if packet.error != null {
@@ -116,7 +131,8 @@ fn (case: LinkCase).cold_link(
     var reach: List<String> = c_build::std_c_imports(input.fragments)
     if (
         (case.std_c && (reach.len() != 2 || !reach.contains("math") || !reach.contains("checksum")))
-        || (!case.std_c && reach.len() != 0)
+        || (case.plain && (reach.len() != 1 || !reach.contains("math")))
+        || (!case.std_c && !case.plain && reach.len() != 0)
     ) {
         panic("${case.key}: unexpected std C imports")
     }
@@ -162,14 +178,41 @@ fn (case: LinkCase).cold_link(
         std_objects: own joined,
         libraries: own libs,
     }
-    let ran: host::RunResult!c_build::SystemLinkError = program.system_link(
-        input.machine,
-        flags,
-        input.fragments,
-        input.names,
-        batch.env,
-        io,
-    )
+    let ran: host::RunResult!c_build::SystemLinkError
+    if case.plain {
+        ran = program.link_plain_package(
+            manifest,
+            input.machine,
+            flags,
+            input.fragments,
+            input.names,
+            batch.env,
+            io,
+        )
+    } else {
+        ran = program.system_link(input.machine, flags, input.fragments, input.names, batch.env, io)
+    }
+    if case.bad_names {
+        match ran.error {
+            c_build::SystemLinkError.Diagnostic => {
+                if (
+                    try fs::lstat(program.kova_object, io) != null
+                    || try fs::lstat(program.output, io) != null
+                    || try fs::lstat("${cap}/link.argv", io) != null
+                ) {
+                    panic("${case.key}: refused after writing a link product or launching the link")
+                }
+                var rows = LinkRows{ key: case.key.clone(), .. }
+                rows->equal("diagnostic", ran.error.text, try load("${work}/stderr", io), "bytes")
+                try stdout::print(
+                    "${case.key}: 1 expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; no link launch; inputs: c-plain image/aliases, installed runtime\n",
+                    io,
+                )
+                return
+            }
+            null, _ => panic("${case.key}: expected a name diagnostic, got ${ran.error}")
+        }
+    }
     if ran.error != null {
         panic("couldn't link ${case.key}: ${ran.error}")
     }

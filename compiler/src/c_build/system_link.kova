@@ -8,6 +8,7 @@ import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
+import kova_selfhost::package
 import kova_selfhost::target
 
 pub struct SystemProgram {
@@ -23,6 +24,9 @@ pub struct SystemProgram {
 
 pub enum SystemLinkError implements std::Error {
     Unsupported,
+    Diagnostic {
+        text: String,
+    },
     Object {
         why: link::ObjectError,
     },
@@ -34,7 +38,7 @@ pub enum SystemLinkError implements std::Error {
     },
 }
 
-/// Write the laid Kova image as a PIC object and give it to the system driver.
+/// Link a laid image whose C namespace checks were handled by the caller.
 /// A driver's nonzero exit is a result, not a failure to launch it.
 pub fn (program: SystemProgram).system_link(
     machine: target::Target,
@@ -44,6 +48,68 @@ pub fn (program: SystemProgram).system_link(
     env: List<String>,
     io: std::Io,
 ) host::RunResult!SystemLinkError {
+    try check_system_route(machine, flags)
+    let object: List<u8> = try system_object(machine, fragments, names)
+    return try program.link_system_object(flags, fragments, object, env, io)
+}
+
+/// Cold native link for a single package without C headers or Kova C exports.
+/// `package_objects` must be built from the manifest in source-slot order.
+/// `names` supplies the private aliases for this image and C input set.
+/// Library-member and other driver failures are returned as the raw tool result.
+pub fn (program: SystemProgram).link_plain_package(
+    manifest: package::Manifest,
+    machine: target::Target,
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
+    try check_system_route(machine, flags)
+    if (
+        manifest.requires.len() != 0
+        || manifest.c.sources.len() != program.package_objects.len()
+        || manifest.c.libs.len() != program.libraries.len()
+    ) {
+        return SystemLinkError.Unsupported
+    }
+    for i, lib in manifest.c.libs {
+        if lib.value != program.libraries[i] {
+            return SystemLinkError.Unsupported
+        }
+    }
+    let header: ?fs::Stat!std::IoError = fs::lstat(package::join(manifest.dir, "c.h"), io)
+    if header.error != null {
+        return SystemLinkError.File{ why: header.error }
+    }
+    if header != null {
+        return SystemLinkError.Unsupported
+    }
+    let rows: image::Image = fragments.rows
+    for frag in rows.fragments() {
+        for symbol in rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Exported => {
+                    if fragments.bytes(symbol.linkage.definition.name.scope) == "C".bytes() {
+                        return SystemLinkError.Unsupported
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    var definitions: Map<String, List<usize>> = try program.plain_source_definitions(
+        manifest,
+        machine,
+        io,
+    )
+    let object: List<u8> = try system_object(machine, fragments, names)
+    try program.check_plain_duplicates(manifest, object, mut definitions, io)
+    return try program.link_system_object(flags, fragments, object, env, io)
+}
+
+fn check_system_route(machine: target::Target, flags: Flags) !SystemLinkError {
     let here: c_table::Target = host_target()
     if (
         machine != target::LINUX_X86_64
@@ -58,10 +124,27 @@ pub fn (program: SystemProgram).system_link(
         core::Sanitizer.None => {}
         _ => return SystemLinkError.Unsupported
     }
+}
+
+fn system_object(
+    machine: target::Target,
+    fragments: image::Packet<image::Image>,
+    names: link::ObjectNames,
+) List<u8>!SystemLinkError {
     let object: List<u8>!link::ObjectError = link::write_elf_object(fragments, machine.arch, names)
     if object.error != null {
         return SystemLinkError.Object{ why: object.error }
     }
+    return object
+}
+
+fn (program: SystemProgram).link_system_object(
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    object: []u8,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
     let wrote: !std::IoError = write_link_input(program.kova_object, object, io)
     if wrote.error != null {
         return SystemLinkError.File{ why: wrote.error }

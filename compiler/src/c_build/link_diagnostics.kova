@@ -1,0 +1,217 @@
+//! Pre-link C diagnostics for the single-package Linux system link.
+
+import std
+import kova_selfhost::diag
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::target
+
+// A runtime collision aborts before the image is written as an object.
+fn (program: SystemProgram).plain_source_definitions(
+    manifest: package::Manifest,
+    machine: target::Target,
+    io: std::Io,
+) Map<String, List<usize>>!SystemLinkError {
+    let kept: Set<String> = try runtime_c_names(program.runtime, machine, io)
+    var defines = Map<String, usize>.new()
+    var uses = Map<String, usize>.new()
+    var definitions = Map<String, List<usize>>.new()
+    for i, path in program.package_objects {
+        let file: String = try link_read(path, io)
+        let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(file)
+        // A compiler can produce an object only its linker understands. Leave
+        // that input to the linker rather than guessing what it defines.
+        if symbols.error != null {
+            continue
+        }
+        for sym in symbols {
+            let name = String.over(sym.name(file))
+            if kept.contains(name) {
+                if sym.kind == link::ExternalSymbolKind.Undefined {
+                    if !uses.contains(name) {
+                        uses->put(name.clone(), i)
+                    }
+                } else if !defines.contains(name) {
+                    defines->put(name.clone(), i)
+                }
+                continue
+            }
+            add_definition(mut definitions, name, sym.kind, i, true)
+        }
+    }
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    // The first definition wins over even an earlier reference to this name.
+    for site in defines.entries() {
+        runtime_clash(mut diags, manifest, site.key, site.value, true)
+    }
+    for site in uses.entries() {
+        if !defines.contains(site.key) {
+            runtime_clash(mut diags, manifest, site.key, site.value, false)
+        }
+    }
+    if diags.items.len() != 0 {
+        return link_diagnostics(mut diags)
+    }
+    return definitions
+}
+
+fn (program: SystemProgram).check_plain_duplicates(
+    manifest: package::Manifest,
+    object: []u8,
+    definitions: mut Map<String, List<usize>>,
+    io: std::Io,
+) !SystemLinkError {
+    if definitions.len() == 0 {
+        return
+    }
+    let first_std: usize = program.package_objects.len()
+    let own_object: usize = first_std + program.std_objects.len()
+    // Only entries with a package definition can be diagnosed at a source
+    // slot. An unrelated std or Kova global never enters the map.
+    for i, standard in program.std_objects {
+        let file: String = try link_read(standard.path, io)
+        add_other_definitions(mut definitions, file, first_std + i)
+    }
+    add_other_definitions(mut definitions, object, own_object)
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    for entry in definitions.entries() {
+        let locations: List<usize> = entry.value
+        if locations.len() < 2 {
+            continue
+        }
+        let source: package::Citem = manifest.c.sources[locations[0]]
+        let shown = "`${source.value}`"
+        var others = ""
+        var in_std = false
+        for i, at in locations[1..] {
+            if i != 0 {
+                if i == locations.len() - 2 {
+                    others->append(" and ")
+                } else {
+                    others->append(", ")
+                }
+            }
+            if at < first_std {
+                others->append("`${manifest.c.sources[at].value}`")
+            } else if at < own_object {
+                let module: String = program.std_objects[at - first_std].module
+                others->append("the C of `std::${module.replace_all("/", "::")}`")
+                in_std = true
+            } else {
+                others->append("the program's Kova code")
+            }
+        }
+        let name: String = entry.key
+        let fix: String
+        if in_std {
+            fix = "rename `${name}` in ${shown}, or make it `static` there: the C names of `std`'s C all start with `kova_`, and one without that prefix never clashes with them"
+        } else if locations[locations.len() - 1] == own_object {
+            fix = "rename `${name}` in ${shown}, or make it `static` there"
+        } else {
+            fix = "make it `static` in ${shown}, or rename it there; for C files to share one `${name}`, define it in one alone and declare it `extern` in the others"
+        }
+        diags->add(
+            manifest.src,
+            source.at,
+            "c-link",
+            "${shown} defines `${name}`, and so does ${others}: a program holds one `${name}`",
+            own fix,
+        )
+    }
+    if diags.items.len() != 0 {
+        return link_diagnostics(mut diags)
+    }
+}
+
+fn runtime_c_names(path: String, machine: target::Target, io: std::Io) Set<String>!SystemLinkError {
+    let file: String = try link_read(path, io)
+    let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(file)
+    if symbols.error != null {
+        return SystemLinkError.Diagnostic{
+            text: "error: the runtime for ${machine.name()} isn't an object kova reads (`${path}`): reinstall kova\n",
+        }
+    }
+    var kept = Set<String>.new()
+    for sym in symbols {
+        let name = String.over(sym.name(file))
+        if sym.kind != link::ExternalSymbolKind.Undefined && name.starts_with("kova_") {
+            if !kept.contains(name) {
+                kept->add(name.clone())
+            }
+        }
+    }
+    return kept
+}
+
+fn runtime_clash(
+    diags: mut diag::DiagnosticList,
+    manifest: package::Manifest,
+    name: String,
+    slot: usize,
+    defines: bool,
+) {
+    let source: package::Citem = manifest.c.sources[slot]
+    let role: String
+    let rename: String
+    if defines {
+        role = "defines"
+        rename = "rename it in `${source.value}`, and in `c.h` where it declares it"
+    } else {
+        role = "uses"
+        rename = "rename it in `${source.value}` and in the C that defines it"
+    }
+    diags->add(
+        manifest.src,
+        source.at,
+        "c-name",
+        "`${name}`, a C name the C source `${source.value}` ${role}, is one kova's runtime has too, and a program links the runtime with its names as they are, so the link can't tell the two apart",
+        "${rename}: the C names of kova's runtime all start with `kova_`, and one without that prefix never clashes with them",
+    )
+}
+
+fn add_other_definitions(definitions: mut Map<String, List<usize>>, bytes: []u8, i: usize) {
+    let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(bytes)
+    if symbols.error == null {
+        for sym in symbols {
+            add_definition(mut definitions, String.over(sym.name(bytes)), sym.kind, i, false)
+        }
+    }
+}
+
+fn add_definition(
+    definitions: mut Map<String, List<usize>>,
+    name: String,
+    kind: link::ExternalSymbolKind,
+    object: usize,
+    from_source: bool,
+) {
+    if kind == link::ExternalSymbolKind.Undefined || kind == link::ExternalSymbolKind.Weak {
+        return
+    }
+    let b: []u8 = name
+    if b.len() >= 2 && b[0] == '_' && (b[1] == '_' || (b[1] >= 'A' && b[1] <= 'Z')) {
+        return
+    }
+    let defs: ?mut List<usize> = mut definitions->get(name)
+    if defs != null {
+        if defs[defs.len() - 1] != object {
+            defs->push(object)
+        }
+    } else if from_source {
+        definitions->put(name.clone(), List<usize>.from([object]))
+    }
+}
+
+fn link_read(path: String, io: std::Io) String!SystemLinkError {
+    let file: String!std::IoError = package::read_file(path, io)
+    if file.error != null {
+        return SystemLinkError.File{ why: file.error }
+    }
+    return file
+}
+
+fn link_diagnostics(diags: mut diag::DiagnosticList) SystemLinkError {
+    var text = ""
+    diags->render_captured(mut text)
+    return SystemLinkError.Diagnostic{ text: own text }
+}

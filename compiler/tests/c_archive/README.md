@@ -2,13 +2,16 @@
 
 On Linux x86-64 the generator builds a small C library twice with the reference
 compiler and captures the joined object just before `ar`. The joined object is
-an input, not a matched output. Kova stages a fresh archive through `ar`, then
-the receipt compares all bytes, including the archive headers and symbol index.
-It also checks the member names and payloads against `ar t` and `ar p`. A second
-archive checks a GNU long name, odd-byte padding and three members in
-non-filename order. Its inputs have different mode bits and mtimes between
-recording and replay. Native macOS archive output and the preceding library
-object join are not covered by this receipt.
+an input, not a matched output. The library output path stages a fresh archive
+from that input. A tool that writes a partial file and fails leaves no archive
+in the output stage. Publication also refuses with the companion slots filled
+and leaves every destination absent. A clean retry publishes the archive with
+those fixture companions. The receipt compares all its bytes, including the archive headers and
+symbol index, and checks member names and payloads against `ar t` and `ar p`.
+A second archive checks a GNU long name, odd-byte padding and three members in
+non-filename order, with different mode bits and mtimes between recording and
+replay. Native macOS archive output, the library object join and the shared link
+are not covered.
 
 ELF symbol rows use `readelf`'s table order, bindings and section indices.
 `arm64-macho.hex` is a real object, captured with Clang 21 on Linux using

@@ -98,6 +98,68 @@ def label_stages(reference, std):
     (reference / 'link.argv').write_bytes(b'\0'.join(places.get(w, w) for w in raw))
 
 
+def plain_package(pkg, sources):
+    (pkg / 'src').mkdir(parents=True)
+    items = ', '.join(f'"{name}"' for name in sources)
+    (pkg / 'kova.toml').write_text(f'name = "plain"\nversion = "0.1.0"\n\n[c]\nsources = [{items}]\n')
+    (pkg / 'src/main.kova').write_text('''\
+import std
+import std::math
+import std::stdout
+
+fn main(io: std::Io) !std::IoError {
+    try stdout::print("${math::sin(0.75)}\\n", io)
+}
+''')
+    for name, text in sources.items():
+        (pkg / name).write_text(text)
+
+
+def record_diagnostics(kova, root, cc):
+    failures = {
+        'duplicate-sources': (
+            'c-link', {
+                'z.c': 'int c_spelling __asm__("zed") = 1; int alpha = 2, _Reserved = 3, just_weak = 4;\n',
+                'common.S': '.comm zed,4,4\n.comm alpha,4,4\n.comm _Reserved,4,4\n.weak just_weak\n'
+                            '.data\njust_weak: .long 4\n.section .note.GNU-stack,"",@progbits\n',
+                'a.c': 'int alpha = 5;\n',
+            },
+        ),
+        'duplicate-std': (
+            'c-link', {'z.c': 'double kova_math_sin(double x) { return x; }\n'},
+        ),
+        'runtime-name': (
+            'c-name', {
+                'z.c': 'void kova_panic(void); void copy_failed(void) __asm__("kova_copy_run_fail");\n'
+                       'void (*use_panic)(void) = kova_panic;\n'
+                       'void (*use_copy)(void) = copy_failed;\nint competing = 1;\n',
+                'a.c': 'void panic_name(void) __asm__("kova_panic");\n'
+                       '__attribute__((weak)) void panic_name(void) {}\nint competing = 2;\n',
+            },
+        ),
+    }
+    for key, (category, sources) in failures.items():
+        work = root / key
+        pkg = work / 'package'
+        plain_package(pkg, sources)
+        (work / 'port-out').mkdir()
+        (work / 'tmp').mkdir()
+        capture = work / 'capture'
+        capture.mkdir()
+        env = dict(PATH='/usr/bin:/bin', CC=str(cc), HOME=str(work), TMPDIR=str(work / 'tmp'),
+                   RECORD_C_TOOL=str(capture), LC_ALL='C', KOVA_INTERNAL_NO_STD_PACK='1')
+        (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
+        run = subprocess.run([kova, 'build', f'--out-dir={work / "zig-out"}', '.'], cwd=pkg,
+                             env=env, capture_output=True)
+        if run.returncode != 1 or run.stdout or f'error[{category}]'.encode() not in run.stderr:
+            raise SystemExit(f'{key}: reference did not diagnose {category}: {run}')
+        if (capture / 'link.argv').exists():
+            raise SystemExit(f'{key}: reference launched the link driver before diagnosing {category}')
+        capture.rename(work / 'reference')
+        capture.mkdir()
+        (work / 'stderr').write_bytes(run.stderr)
+
+
 root, kova, repo = map(Path, sys.argv[1:])
 if sys.platform == 'linux' and platform.machine() == 'x86_64':
     root.mkdir(parents=True)
@@ -110,3 +172,7 @@ if sys.platform == 'linux' and platform.machine() == 'x86_64':
     record(kova, witnesses / 'c_link', root / 'c-link-dev', cc, std, mixed=True)
     record(kova, witnesses / 'c_link', root / 'c-link-release', cc, std, release=True, mixed=True)
     record(kova, witnesses / 'c_link_absent', root / 'c-link-absent', cc, std, refused=True)
+    plain = root / 'plain-input'
+    plain_package(plain, {'z.c': '__attribute__((weak)) int entry = 1;\n', 'a.c': 'int entry = 2;\n'})
+    record(kova, plain, root / 'c-plain', cc, std)
+    record_diagnostics(kova, root, cc)
