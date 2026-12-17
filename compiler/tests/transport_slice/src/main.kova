@@ -1,0 +1,81 @@
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || (args[1] != "receipt" && args[1] != "strict") {
+        panic("usage: transport_slice receipt|strict CAPTURE_DIR...")
+    }
+    var total = core::TransportTally{ .. }
+    for dir in args[2..] {
+        var tally = core::TransportTally{ .. }
+        try one(dir, mut tally, io)
+        try stdout::print("${dir}: ${line(tally)}\n", io)
+        total.expected += tally.expected
+        total.rewritten += tally.rewritten
+        total.compared_noop += tally.compared_noop
+        total.inferred_noop += tally.inferred_noop
+        total.skipped += tally.skipped
+        total.differ += tally.differ
+        total.unmatched += tally.unmatched
+    }
+    try stdout::print("total: ${line(total)}\n", io)
+    if total.differ + total.unmatched != 0 {
+        panic("transport receipt differs")
+    }
+    if args[1] == "strict" && (total.rewritten == 0 || total.skipped != 0) {
+        panic("focused transport receipt must rewrite a graph and skip none")
+    }
+}
+
+fn line(t: core::TransportTally) String {
+    return "${t.expected} graphs: ${t.rewritten} rewritten equal, ${t.compared_noop} independent no-op comparisons, ${t.inferred_noop} inferred-input no-ops, ${t.differ} differ, ${t.skipped} skipped, ${t.unmatched} unmatched"
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+fn options(path: String, io: std::Io) seam::OptionsRow!std::IoError {
+    let read: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSC\x03")
+    if read.error != null {
+        panic("invalid fixture ${path}")
+    }
+    let f: seam::Fixture = own read
+    let o: seam::OptionsRow!seam::WireError = f.options_row()
+    if o.error != null {
+        panic("invalid options in ${path}")
+    }
+    return o
+}
+
+fn one(dir: String, tally: mut core::TransportTally, io: std::Io) !std::IoError {
+    let path: String = "${dir}/core-0.ksc"
+    let o: seam::OptionsRow = try options(path, io)
+    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(try load(path, io))
+    if read.error != null {
+        panic("invalid fixture ${path}")
+    }
+    let image: seam::CheckedImage = own read
+    try core::transport_receipt(
+        dir,
+        try load("${dir}/graphs.tsv", io),
+        image.module,
+        core::PlanSettings{
+            trace: o.trace,
+            transport: (o.settings & (u32(1) << seam::TRANSPORT)) != 0,
+            ..
+        },
+        mut tally,
+        io,
+    )
+}

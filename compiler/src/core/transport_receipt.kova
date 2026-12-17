@@ -1,0 +1,595 @@
+//! Receipt adapter for the transport boundary. Only the translated graph
+//! comes from graph rows. Checked signatures, not the recorded transport
+//! recipes or physical shapes, decide which homes the rewrite moves.
+
+import std
+import std::fs
+import std::mem
+import std::stdout
+import kova_selfhost::checked
+
+pub struct TransportTally {
+    pub expected: usize = 0,
+    pub rewritten: usize = 0,
+    pub compared_noop: usize = 0,
+    pub inferred_noop: usize = 0,
+    pub skipped: usize = 0,
+    pub differ: usize = 0,
+    pub unmatched: usize = 0,
+}
+
+struct TransportPair {
+    translated: ?u32 = null,
+    transport: ?u32 = null,
+}
+
+/// Only the three raw frames at this boundary are held at once. Later passes
+/// can account for most of a large image's tape, so skip them by frame size.
+struct TransportFrames {
+    input: fs::FileReader,
+    size: u64,
+    at: u64 = 4,
+}
+
+struct TransportFrame {
+    kind: u32 = u32.MAX,
+    graph_end: usize = 0,
+    end: usize = 0,
+    bytes: List<u8> = List<u8>.new(),
+}
+
+fn TransportFrames.open(path: String, io: std::Io) TransportFrames!std::IoError {
+    let input: fs::FileReader = try fs::FileReader.open(path, io)
+    let stat: fs::Stat = try input.stat(io)
+    var magic = [4]u8.filled(0)
+    try input.read_exact_at(0, mut magic, io)
+    if magic != [67, 71, 73, 51] {
+        panic("${path}: invalid graph fixture magic")
+    }
+    return TransportFrames{ input: own input, size: stat.size, .. }
+}
+
+fn (f: mut TransportFrames)->load(
+    ordinal: u32,
+    out: mut TransportFrame,
+    tally: mut TransportTally,
+    io: std::Io,
+) !std::IoError {
+    out.kind = u32.MAX
+    var head = [20]u8.filled(0)
+    for f.at + u64(head.len()) <= f.size {
+        try f.input.read_exact_at(f.at, mut head, io)
+        var r = Reader{ .. }
+        let bytes: u32 = r->word(head)
+        let lane: u32 = r->word(head)
+        let row: u32 = r->word(head)
+        let kind: u32 = r->word(head)
+        let graph: u32 = r->word(head)
+        if bytes < 16 || graph > bytes - 16 || f.at + u64(bytes) + 4 > f.size {
+            panic("invalid graph fixture frame at byte ${f.at}")
+        }
+        if ordinal != u32.MAX && (lane != 0 || (row != u32.MAX && row > ordinal)) {
+            return
+        }
+        let start: u64 = f.at + u64(head.len())
+        f.at += 4 + u64(bytes)
+        if lane != 0 {
+            continue
+        }
+        if row != ordinal || ordinal == u32.MAX {
+            if kind == 0 {
+                tally.unmatched += 1
+                try stdout::print("verified frame ${row} has no pre-opt TSV row\n", io)
+            }
+            continue
+        }
+        out.kind = kind
+        out.graph_end = usize(graph)
+        out.end = usize(bytes - 16)
+        if out.end > out.bytes.len() {
+            out.bytes = List<u8>.filled(out.end, 0)
+        }
+        try f.input.read_exact_at(start, mut out.bytes[0..<out.end], io)
+        return
+    }
+    var end = [4]u8.filled(0)
+    if f.at + 4 != f.size {
+        panic("truncated graph fixture")
+    }
+    try f.input.read_exact_at(f.at, mut end, io)
+    if end != [0, 0, 0, 0] {
+        panic("missing graph fixture terminator")
+    }
+}
+
+fn (f: TransportFrame).part() []u8 in f {
+    return f.bytes[0..<f.graph_end]
+}
+
+fn (f: TransportFrame).index() []u8 in f {
+    return f.bytes[f.graph_end..<f.end]
+}
+
+struct TransportReplay {
+    plan: Plan,
+    frame: Fixture = Fixture{ .. },
+    before: TransportFrame = TransportFrame{ .. },
+    after: TransportFrame = TransportFrame{ .. },
+    pre: TransportFrame = TransportFrame{ .. },
+    out: Graph = Graph{ .. },
+    written: Writer = Writer{ .. },
+    bindings: u32 = 0,
+    blocked: Map<u32, PlanForm> = Map<u32, PlanForm>.new(),
+}
+
+/// Use the tape only to join a checked body key to a private entry ordinal.
+/// This needs no scan of the body's expressions or other generated entries.
+fn (r: mut TransportReplay)->plan_entries(
+    index: String,
+    m: checked::Module,
+    settings: PlanSettings,
+    entries: mut Map<String, u32>,
+    tally: mut TransportTally,
+    io: std::Io,
+) !std::IoError {
+    r.plan->reset(m, settings)
+    let image: ?checked::Image = m.image
+    if image == null {
+        panic("missing checked image row")
+    }
+    var functions = Map<String, u32>.new()
+    for k, f in m.function_rows() {
+        add_transport_function(mut functions, m, f, image.prefix_functions + u32(k))
+    }
+    for row in m.prefix_function_rows() {
+        add_transport_function(mut functions, m, row.function, row.slot)
+    }
+    for line in index.lines() {
+        // Private bindings follow the declaration entries, then the generated
+        // cleanup/key/clone/display/walk suffix. A missing declaration row
+        // must not make its ordinal look like part of that suffix.
+        if line.starts_with("binding\t0\t") {
+            let fields: List<String> = tape_columns(line)
+            let binding: String = fields[3]
+            let comma: ?usize = binding.index_of(",")
+            if comma == null || !binding.starts_with("(") {
+                panic("invalid private binding row")
+            }
+            let ordinal: u32 = receipt_ordinal(binding[1..<comma])
+            let name: String = binding[(comma + 1)..]
+            if (
+                ordinal != r.bindings
+                || (
+                    usize(ordinal) >= r.plan.entries.len()
+                    && !(
+                        name.starts_with("(\"core cleanup\",")
+                        || name.starts_with("(\"core key\",")
+                        || name.starts_with("(\"core clone\",")
+                        || name.starts_with("(\"core display\",")
+                        || name.starts_with("(\"core walk\",")
+                    )
+                )
+            ) {
+                tally.unmatched += 1
+                try stdout::print("unresolved private binding ${ordinal}\n", io)
+            }
+            r.bindings += 1
+            continue
+        }
+        if !line.starts_with("entry\t0\t") {
+            continue
+        }
+        let fields: List<String> = tape_columns(line)
+        let entry: u32 = receipt_ordinal(fields[3])
+        if usize(entry) != r.plan.entries.len() {
+            tally.unmatched += 1
+            try stdout::print("missing or duplicate entry row at ${entry}\n", io)
+            return
+        }
+        r.plan.entries->push(PlanEntry{ function: 0, .. })
+        if fields[4] == "-" && fields[8] == "generated" {
+            continue
+        }
+        let key: String = transport_key(fields[0..], 4)
+        let role: String = fields[10]
+        let instance: String = "${key}\t${role}"
+        let slot: ?u32 = functions.get(key)
+        if slot == null || entries.get(instance) != null {
+            tally.unmatched += 1
+            try stdout::print(
+                "unresolved or duplicate checked entry join at ${entry} (${instance})\n",
+                io,
+            )
+            continue
+        }
+        let found: checked::Function!PlanFault = r.plan.function_row(m, slot)
+        if found.error != null {
+            panic("missing checked function at slot ${slot}")
+        }
+        let f: checked::Function = found
+        if (
+            role != "base"
+            && (
+                !(role == "wrapper" || role == "body" || role == "run")
+                || f.c_call_mark != checked::CallMark.Blocks
+            )
+        ) {
+            tally.unmatched += 1
+            try stdout::print("invalid checked entry role at ${entry} (${instance})\n", io)
+            continue
+        }
+        entries->put(own instance, entry)
+        // The runner has its own fixed ABI, but its call targets the body.
+        if !settings.transport || role == "run" {
+            continue
+        }
+        if (
+            f.runtime != null
+            || f.dispatch
+            || f.iterator_
+            || heap_check(m, f)
+            || entry_recipe(m, f) != null
+        ) {
+            continue
+        }
+        let body: checked::Body = m.bodies.body(f.body)
+        let id: ?checked::FactsId = body.facts
+        if id == null {
+            r.blocked->put(entry, PlanForm.Signature)
+            continue
+        }
+        let rows: checked::FactRows = m.bodies.fact_rows()
+        let facts: checked::Facts = rows.facts(id)
+        let template: checked::Template = rows.template(facts.template)
+        let logical: ?u32!PlanFault = r.plan->entry_shape(
+            m,
+            facts,
+            template,
+            f.ret ?? checked::VOID,
+            true,
+        )
+        match logical.error {
+            PlanFault.Unported => {
+                r.blocked->put(entry, logical.error.form)
+                continue
+            }
+            PlanFault.BadImage => panic("a checked signature contradicts itself for entry ${entry}")
+            null => {}
+        }
+        if logical == null {
+            r.blocked->put(entry, PlanForm.Signature)
+            continue
+        }
+        r.plan.entries[usize(entry)] = PlanEntry{ function: slot, shape: logical, .. }
+    }
+}
+
+fn add_transport_function(
+    functions: mut Map<String, u32>,
+    m: checked::Module,
+    f: checked::Function,
+    slot: u32,
+) {
+    let key: ?checked::BodyKey = f.key
+    if key != null {
+        functions->put(String.over(m.text(key.text)).clone(), slot)
+    }
+}
+
+fn receipt_ordinal(word: String) u32 {
+    let value: ?u32 = u32.parse(word)
+    if value == null {
+        panic("invalid graph receipt ordinal")
+    }
+    return value
+}
+
+fn transport_key(fields: []String, at: usize) String {
+    return "${fields[at]}\t${fields[at + 1]}\t${fields[at + 2]}\t${fields[at + 3]}\t${fields[at + 4]}\t${fields[at + 5]}"
+}
+
+/// Compare each lane-0 transport pair and check that other pre-opt graphs
+/// need no rewrite. An incomplete pair is unmatched, never an unchanged
+/// graph. A skipped graph names the particular entry layout still missing.
+pub fn transport_receipt(
+    dir: String,
+    index: String,
+    m: checked::Module,
+    settings: PlanSettings,
+    tally: mut TransportTally,
+    io: std::Io,
+) !std::IoError {
+    var r = TransportReplay{ plan: Plan.new(), .. }
+    var entries = Map<String, u32>.new()
+    try r->plan_entries(index, m, settings, mut entries, mut tally, io)
+    var tape: TransportFrames = try TransportFrames.open("${dir}/graphs.rows", io)
+    var pending = Map<String, TransportPair>.new()
+    for line in index.lines() {
+        if (
+            !line.starts_with("graph\t0\t")
+            || !(
+                line.contains("\ttranslated\t")
+                || line.contains("\ttransport\t")
+                || line.contains("\tpre-opt\t")
+            )
+        ) {
+            continue
+        }
+        let fields: List<String> = tape_columns(line)
+        if fields.len() < 12 {
+            continue
+        }
+        let stage: String = fields[10]
+        if stage != "translated" && stage != "transport" && stage != "pre-opt" {
+            continue
+        }
+        let ordinal: u32 = receipt_ordinal(fields[2])
+        let key: String = transport_key(fields[0..], 3)
+        let instance: String = "${key}\t${fields[9]}"
+        if stage != "pre-opt" {
+            var pair: TransportPair = pending.get(instance) ?? TransportPair{ .. }
+            if (
+                (stage == "translated" && pair.translated != null)
+                || (stage == "transport" && pair.transport != null)
+            ) {
+                tally.unmatched += 1
+                try stdout::print("${dir}: duplicate ${stage} frame ${ordinal}\n", io)
+            }
+            if stage == "translated" {
+                pair.translated = ordinal
+            } else {
+                pair.transport = ordinal
+            }
+            pending->put(own instance, pair)
+            continue
+        }
+        tally.expected += 1
+        let pair: TransportPair = pending->remove(instance) ?? TransportPair{ .. }
+        // A specialised copy is translated from the original checked body,
+        // with its original ABI. Specialisation runs after transport.
+        let role: String = fields[9]
+        let specialised: bool = role.starts_with("specialised:")
+        let joined_role: String
+        if specialised {
+            joined_role = "base"
+        } else {
+            joined_role = role
+        }
+        let separate: bool = (
+            (fields[3] == "-" && fields[7] == "generated")
+            || (role == "base" && fields[7].starts_with("closure/"))
+            || role == "c-export"
+            || role.starts_with("c-callback:")
+            || role.starts_with("outline:")
+            || role.starts_with("task:")
+        )
+        let entry: ?u32
+        if !separate {
+            entry = entries.get("${key}\t${joined_role}")
+            if entry == null {
+                tally.unmatched += 1
+                try stdout::print(
+                    "${dir}: unresolved graph entry join at ${ordinal} (${instance})\n",
+                    io,
+                )
+            }
+        } else {
+            entry = null
+        }
+        try r->compare_transport(dir, mut tape, entry, ordinal, pair, mut tally, io)
+    }
+    // An omitted last pre-opt TSV row has no later request to expose it.
+    try tape->load(u32.MAX, mut r.pre, mut tally, io)
+    for row in pending.entries() {
+        tally.unmatched += 1
+        try stdout::print("${dir}: no pre-opt frame for ${row.key}\n", io)
+    }
+}
+
+fn (r: TransportReplay).blocked_transport(entry: ?u32) ?PlanForm {
+    if entry != null {
+        let missing: ?PlanForm = r.blocked.get(entry)
+        if missing != null {
+            return missing
+        }
+    }
+    for inst in r.frame.g.inst_rows() {
+        let op: Op = inst.op
+        match op {
+            Op.Call => {
+                let missing: ?PlanForm = r.blocked.get(r.frame.payloads.call(op.call).callee)
+                if missing != null {
+                    return missing
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (r: mut TransportReplay)->compare_transport(
+    dir: String,
+    tape: mut TransportFrames,
+    entry: ?u32,
+    ordinal: u32,
+    pair: TransportPair,
+    tally: mut TransportTally,
+    io: std::Io,
+) !std::IoError {
+    let actual: ?u32 = pair.transport
+    let before: ?u32 = pair.translated
+    if (
+        (actual == null) != (before == null)
+        || (actual != null && before != null && !(before < actual && actual < ordinal))
+    ) {
+        tally.unmatched += 1
+        try stdout::print("${dir}: incomplete transport/pre-opt frames at ${ordinal}\n", io)
+        return
+    }
+    if before != null && actual != null {
+        try tape->load(before, mut r.before, mut tally, io)
+        try tape->load(actual, mut r.after, mut tally, io)
+    }
+    try tape->load(ordinal, mut r.pre, mut tally, io)
+    if r.pre.kind != 0 || (before != null && (r.before.kind != 1 || r.after.kind != 1)) {
+        tally.unmatched += 1
+        try stdout::print("${dir}: missing graph rows at ${ordinal}\n", io)
+        return
+    }
+    var read = Reader{ .. }
+    if before == null {
+        r.frame->read_rows(r.pre.part(), mut read)
+    } else {
+        r.frame->read_rows(r.before.part(), mut read)
+    }
+    for inst in r.frame.g.inst_rows() {
+        let op: Op = inst.op
+        match op {
+            Op.Call => {
+                let callee: u32 = r.frame.payloads.call(op.call).callee
+                if callee >= r.bindings {
+                    tally.unmatched += 1
+                    try stdout::print(
+                        "${dir}: unresolved callee join ${callee} at ${ordinal}\n",
+                        io,
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    let reason: ?PlanForm = r.blocked_transport(entry)
+    if reason != null {
+        tally.skipped += 1
+        try stdout::print("${dir}: frame ${ordinal} needs ${reason.text()}\n", io)
+        return
+    }
+    let recorded_change: bool = before != null && r.before.part() != r.after.part()
+    let changed: bool = r.frame.g.transport_homes(mut r.frame.payloads, r.plan, entry, mut r.out)
+    if changed != recorded_change {
+        tally.differ += 1
+        try stdout::print(
+            "${dir}: frame ${ordinal}: transport changed=${changed}, recorded ${recorded_change}\n",
+            io,
+        )
+        return
+    }
+    let graph_size: usize
+    if before == null {
+        graph_size = read.at
+    } else {
+        graph_size = r.after.graph_end
+    }
+    let why: String = r->verify_transport(entry, changed, before != null, graph_size)
+    if why != "" {
+        tally.differ += 1
+        try stdout::print("${dir}: frame ${ordinal}: ${why}\n", io)
+    } else if changed {
+        tally.rewritten += 1
+    } else if before != null {
+        tally.compared_noop += 1
+    } else {
+        tally.inferred_noop += 1
+    }
+}
+
+fn (r: mut TransportReplay)->verify_transport(
+    entry: ?u32,
+    changed: bool,
+    paired: bool,
+    graph_size: usize,
+) String {
+    let pre: []u8 = r.pre.part()
+    if graph_size > pre.len() {
+        return "truncated pre-opt graph"
+    }
+    let expected: []u8
+    if paired {
+        expected = r.after.part()
+    } else {
+        expected = pre[0..<graph_size]
+    }
+    if changed {
+        mem::swap(mut r.frame.g, mut r.out)
+    }
+    let transport: ?PlannedTransport
+    if changed && entry != null {
+        transport = r.plan.transport_entry(entry)
+    } else {
+        transport = null
+    }
+    if transport != null {
+        let proto: Shape = r.plan.shapes.shape(transport.physical)
+        r.frame.sig = Signature{ inputs: u32(proto.inputs()), result: proto.result }
+        let rest: []Lane = r.plan.shapes.result_lanes(proto)
+        r.frame.results->clear()
+        r.frame.results->append(rest)
+        var abi = Words{ .. }
+        abi->shape_fields(proto, r.plan.shapes.param_lanes(proto), rest, null, [])
+        r.frame.prototypes[0] = r.frame.abi_bytes->add(abi.bytes[4..])
+    }
+    reset_column(mut r.written.bytes, 1)
+    r.written->graph_rows(r.frame.g, r.frame.payloads, r.frame)
+    let first: ?usize = transport_difference(r.written.bytes[0..], expected)
+    if first != null {
+        return "transport rows differ at byte ${first} (${r.written.bytes.len()} written, ${expected.len()} recorded)"
+    }
+    if paired && pre[0..<graph_size] != expected {
+        return "verified pre-opt graph differs from transport"
+    }
+    var read = Reader{ at: graph_size }
+    r.frame->read_inputs(pre, mut read)
+    if read.at != pre.len() {
+        return "extra bytes in pre-opt verifier inputs"
+    }
+    if changed {
+        r.frame.inputs.rules.after_pass = transport != null
+        // Replace recorded call shapes for rewritten entries with the shapes
+        // we derived. Other bindings and checked layout answers are inputs.
+        for inst in r.frame.g.inst_rows() {
+            let op: Op = inst.op
+            match op {
+                Op.Call => {
+                    let callee: u32 = r.frame.payloads.call(op.call).callee
+                    let sig: ?PlannedTransport = r.plan.transport_entry(callee)
+                    if sig != null {
+                        let id: u32 = r.frame.inputs.shapes->copy_shape(r.plan.shapes, sig.physical)
+                        r.frame.inputs.entries->put(callee, id)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let check: !Fault = r.frame.g.verify(
+        r.frame.payloads,
+        r.frame.sig,
+        r.frame.results[0..],
+        r.frame.inputs,
+        r.frame.layouts,
+        mut r.frame.ix,
+    )
+    if check.error != null {
+        return check.error.describe(r.frame.g, r.frame.payloads, r.frame.inputs.rules)
+    }
+    reset_column(mut r.written.bytes, 1)
+    r.written->index_rows(r.frame.ix)
+    let bad: ?usize = transport_difference(r.written.bytes[0..], r.pre.index())
+    if bad != null {
+        return "pre-opt index differs at byte ${bad}"
+    }
+    return ""
+}
+
+fn transport_difference(mine: []u8, theirs: []u8) ?usize {
+    if mine == theirs {
+        return null
+    }
+    var first: usize = 0
+    for first < mine.len() && first < theirs.len() && mine[first] == theirs[first] {
+        first += 1
+    }
+    return first
+}
