@@ -549,6 +549,11 @@ enum CheckFrame {
     IndexValue {
         node: ast::ExprRef,
         object: checked::ExprId,
+        borrows: ?usize,
+    },
+    StoreIndex {
+        store: ItemStore,
+        borrows: ?usize,
     },
     /// A writable name waiting for its result place.
     NamedPlace {
@@ -690,6 +695,8 @@ pub struct BodyWorkspace {
     args: work::Work<checked::ExprId>,
     type_bindings: work::Work<checked::Type>,
     call_borrows: work::Work<CallBorrow>,
+    write_nodes: work::Work<ast::ExprRef>,
+    write_steps: work::Work<checked::PathStep>,
     /// Calls and comparisons retaining borrow events until their operands finish.
     open_arg_calls: usize = 0,
     /// Pieces of the open interpolations and their body's format demands.
@@ -800,6 +807,8 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         args: work::Work<checked::ExprId>.new(),
         type_bindings: work::Work<checked::Type>.new(),
         call_borrows: work::Work<CallBorrow>.new(),
+        write_nodes: work::Work<ast::ExprRef>.new(),
+        write_steps: work::Work<checked::PathStep>.new(),
         format_pieces: work::Work<checked::Piece>.new(),
         foreign_formats: work::Work<ForeignFormatValue>.new(),
         seal: SealWork.new(),
@@ -833,6 +842,8 @@ fn (w: mut BodyWorkspace)->reset() {
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.type_bindings->reset(8, CHECK_KEEP_BYTES)
     w.call_borrows->reset(CALL_BORROW_BYTES, CHECK_KEEP_BYTES)
+    w.write_nodes->reset(4, CHECK_KEEP_BYTES)
+    w.write_steps->reset(48, CHECK_KEEP_BYTES)
     w.open_arg_calls = 0
     w.format_pieces->reset(FORMAT_PIECE_BYTES, CHECK_KEEP_BYTES)
     w.formats->clear()
@@ -1122,6 +1133,8 @@ fn (w: mut BodyWorkspace)->abandon(
     w.args->cut(0)
     w.type_bindings->cut(0)
     w.call_borrows->cut(0)
+    w.write_nodes->cut(0)
+    w.write_steps->cut(0)
     w.open_arg_calls = 0
     w.format_pieces->cut(0)
     diagnostics.items->keep_first(first_diag)
@@ -1242,6 +1255,7 @@ fn (w: mut BodyWorkspace)->walk(
                         && !input.plain_type(ty)
                         && input.enum_row(ty, true) == null
                         && !scalar(input.types.buffer_item(ty) ?? checked::ERR)
+                        && !input.types.scalar_array_tree(ty)
                     ) {
                         w.refused = "a `mut` parameter other than a scalar, record or scalar buffer of the slice"
                         return BodyError.OutsideSlice
@@ -1296,6 +1310,7 @@ fn (w: mut BodyWorkspace)->walk(
                         )
                     )
                     && !input.loop_run(ty)
+                    && !input.types.scalar_array_tree(ty)
                     && input.types.mutex_info(ty) == null
                     && !(mode == ParamMode.Own && input.optional_parts(ty))
                     && !(mode == ParamMode.Borrow && input.borrowed_owner_run(ty))
@@ -1851,7 +1866,7 @@ fn (w: mut BodyWorkspace)->statement(
                 }
                 if ty == null {
                     ty = try input.types->local_list_type(spelled)
-                    if ty == null && spelled.starts_with("[]") {
+                    if ty == null && !l.mutable && spelled.starts_with("[]") {
                         let item: ?checked::Type = checked::Type.from_name(spelled[2..])
                         if item != null && scalar(item) {
                             ty = input.types->slice(item)
@@ -1993,19 +2008,15 @@ fn (w: mut BodyWorkspace)->statement(
                         mut diagnostics,
                     )
                 }
-                ast::ExprKind.Index => {
-                    if through == null {
-                        return try w->start_chunk_store(source, arena, a, scope)
-                    }
-                    w.refused = "a whole write through an indexed item"
-                    return BodyError.OutsideSlice
-                }
-                ast::ExprKind.Field => {
+                ast::ExprKind.Field, ast::ExprKind.Index => {
                     if through != null {
-                        w.refused = "a whole write through a field"
+                        w.refused = "a whole write through a projection"
                         return BodyError.OutsideSlice
                     }
-                    return try w->field_assignment(
+                    if try w->start_chunk_store(source, arena, a, scope) {
+                        return
+                    }
+                    return try w->projected_assignment(
                         mut out,
                         source,
                         arena,
@@ -2393,7 +2404,7 @@ fn (w: mut BodyWorkspace)->resume(
         }
         CheckFrame.IndexBase => try w->index_base(out, arena, input, frame.node, v, frame.foreign)
         CheckFrame.IndexValue => {
-            value.* = w->index_value(
+            value.* = try w->index_value(
                 mut out,
                 source,
                 arena,
@@ -2401,6 +2412,19 @@ fn (w: mut BodyWorkspace)->resume(
                 frame.node,
                 frame.object,
                 v,
+                frame.borrows,
+                mut diagnostics,
+            )
+        }
+        CheckFrame.StoreIndex => {
+            try w->item_store_index(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.store,
+                v,
+                frame.borrows,
                 mut diagnostics,
             )
         }

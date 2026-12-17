@@ -66,11 +66,6 @@ enum SealFrame {
         site: checked::OccId,
         object: checked::OccId,
     },
-    IndexedRefEnd {
-        site: checked::OccId,
-        base: checked::PlaceId,
-        index: checked::OccId,
-    },
     /// Between the sides of `&&` or `||` at `id`, whose left side is the
     /// occurrence `first`: the right side may not run.
     Bypass {
@@ -100,6 +95,24 @@ enum SealFrame {
     /// and before it for `op=`.
     Destination {
         stmt: checked::StmtId,
+        input: checked::OccId,
+    },
+    PlacePath {
+        site: checked::OccId,
+        base: checked::PlaceId,
+        rest: checked::Run<checked::PathStep>,
+        index: checked::OccId,
+    },
+    StoreOperand {
+        assign: checked::Assign,
+        dest: checked::OccId,
+        input: checked::OccId,
+        before: ?checked::TailId,
+        consumes_owner: bool,
+    },
+    StoreEnd {
+        assign: checked::Assign,
+        dest: checked::OccId,
         input: checked::OccId,
     },
     /// A pass of the loop at `site`, once its header is sealed: its body
@@ -762,14 +775,6 @@ fn (w: mut SealWork)->body(
                 )
                 s->item_projection(mut out, frame.site, holder, subscript)
             }
-            SealFrame.IndexedRefEnd => {
-                s->item_projection(
-                    mut out,
-                    frame.site,
-                    checked::ProjectionBase.Place{ place: frame.base },
-                    frame.index,
-                )
-            }
             SealFrame.NullTestEnd => {
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
@@ -804,7 +809,45 @@ fn (w: mut SealWork)->body(
                 }
                 s->close(mut out, frame.id)
             }
-            SealFrame.Destination => s->destination(mut out, types, frame.stmt, frame.input)
+            SealFrame.Destination => w->destination(mut out, mut s, types, frame.stmt, frame.input)
+            SealFrame.PlacePath => {
+                let result_site: ?checked::OccId
+                if frame.rest.count == 0 {
+                    result_site = frame.site
+                } else {
+                    result_site = null
+                }
+                let projected: checked::PlaceId = s.path_step(
+                    mut out,
+                    frame.base,
+                    checked::Step.Item{ index: frame.index },
+                    result_site,
+                )
+                w->place_path(mut out, mut s, frame.site, projected, frame.rest)
+            }
+            SealFrame.StoreOperand => {
+                if frame.consumes_owner {
+                    // Only field paths consume an owner. Indexed paths can
+                    // borrow temporaries that must live to expression end.
+                    s.tail = frame.before
+                }
+                let a: checked::Assign = frame.assign
+                let from: checked::OccId
+                if a.op == null {
+                    from = frame.input
+                } else {
+                    from = out.fact_rows().next(s.mark)
+                }
+                w.frames->push(
+                    SealFrame.StoreEnd{ assign: frame.assign, dest: frame.dest, input: from },
+                )
+                if a.op != null {
+                    w.frames->push(SealFrame.Expr{ expr: a.value })
+                }
+            }
+            SealFrame.StoreEnd => {
+                s->store_end(mut out, types, frame.assign, frame.dest, frame.input)
+            }
             SealFrame.MatchBlocks => {
                 // A plain subject keeps no temporary. The null block is last.
                 w.frames->push(SealFrame.MatchEnd{ site: frame.site, before: s.tail })
@@ -1159,7 +1202,6 @@ fn (w: mut SealWork)->statement(
                 w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
                 w.frames->push(SealFrame.Expr{ expr: row.assign.value })
             } else {
-                w.frames->push(SealFrame.Expr{ expr: row.assign.value })
                 w.frames->push(SealFrame.Destination{ stmt: stmt, input: input })
             }
         }
@@ -1178,38 +1220,71 @@ fn (w: mut SealWork)->statement(
     }
 }
 
-/// A path of fields has no evaluated index. An intermediate projection
-/// names a place only; the last one attaches to the destination occurrence.
-fn (s: Seal).field_path(
+fn (s: Seal).path_step(
     out: mut checked::Bodies,
-    binding: u32,
-    run: checked::Run<checked::PathStep>,
-    site: ?checked::OccId,
+    base: checked::PlaceId,
+    step: checked::Step,
+    result: ?checked::OccId,
 ) checked::PlaceId {
-    var base = checked::PlaceId{ index: binding }
-    for i in 0..<run.count {
-        let path: checked::PathStep = out.step_run(run)[usize(i)]
-        let step: checked::Step
-        match path {
-            checked::PathStep.Field => step = checked::Step.Field{ field: path.field }
-            _ => panic("a non-field step in a field path")
-        }
-        let result: ?checked::OccId
-        if i + 1 == run.count {
-            result = site
-        } else {
-            result = null
-        }
-        let projection = checked::Place.Projected{
-            projection: checked::Projection{
-                base: checked::ProjectionBase.Place{ place: base },
-                step: step,
-                result: result,
+    return (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Projected{
+                projection: checked::Projection{
+                    base: checked::ProjectionBase.Place{ place: base },
+                    step: step,
+                    result: result,
+                },
             },
+        )
+    )
+}
+
+/// A destination owns each subscript occurrence, once and in path order.
+fn (w: mut SealWork)->place_path(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    site: checked::OccId,
+    root: checked::PlaceId,
+    rest: checked::Run<checked::PathStep>,
+) {
+    var base: checked::PlaceId = root
+    for i in 0..<rest.count {
+        let path: checked::PathStep = out.step_run(rest)[usize(i)]
+        match path {
+            checked::PathStep.Field => {
+                let result: ?checked::OccId
+                if u32(i + 1) == rest.count {
+                    result = site
+                } else {
+                    result = null
+                }
+                base = s.path_step(mut out, base, checked::Step.Field{ field: path.field }, result)
+            }
+            checked::PathStep.Item => {
+                let next: u32 = u32(i + 1)
+                w.frames->push(
+                    SealFrame.PlacePath{
+                        site: site,
+                        base: base,
+                        rest: checked::Run<checked::PathStep>{
+                            start: rest.start + next,
+                            count: rest.count - next,
+                        },
+                        index: out.fact_rows().next(s.mark),
+                    },
+                )
+                w.frames->push(SealFrame.Expr{ expr: path.at.index })
+                return
+            }
+            _ => panic("a step outside the assignment path")
         }
-        base = out->fact_rows()->add_place(s.mark, s.locals.count, projection)
     }
-    return base
+    out->fact_rows()->set_place(s.mark, site, base)
+    s->close(mut out, site)
 }
 
 fn (s: mut Seal)->item_projection(
@@ -1317,8 +1392,9 @@ fn (s: Seal).replace_part(
 }
 
 /// The place an assignment writes and the store into it.
-fn (s: mut Seal)->destination(
+fn (w: mut SealWork)->destination(
     out: mut checked::Bodies,
+    s: mut Seal,
     types: TypeStore,
     stmt: checked::StmtId,
     input: checked::OccId,
@@ -1332,13 +1408,9 @@ fn (s: mut Seal)->destination(
                 checked::Role.Destination,
                 checked::ValueType{ source: copy.type, mode: checked::Mode.WritePlace },
             )
-            let place: checked::PlaceId = s.field_path(mut out, copy.local, copy.path, id)
-            out->fact_rows()->set_place(s.mark, id, place)
-            s->close(mut out, id)
+            w->place_path(mut out, mut s, id, checked::PlaceId{ index: copy.local }, copy.path)
         }
         checked::Stmt.Assign => {
-            let site: checked::OccId = s.current
-            let local: u32 = row.assign.local
             let a: checked::Assign = row.assign
             let consumed: bool = (
                 a.path.count != 0 && a.op == null && owns_value(out, types, a.value)
@@ -1360,64 +1432,80 @@ fn (s: mut Seal)->destination(
                 checked::Role.Destination,
                 checked::ValueType{ source: row.assign.type, mode: checked::Mode.WritePlace },
             )
-            let place: checked::PlaceId = s.field_path(mut out, local, row.assign.path, id)
-            out->fact_rows()->set_place(s.mark, id, place)
-            s->close(mut out, id)
-            // The projected store commits this operand, keeping only the
-            // expression's original cleanup path.
-            s.tail = before
-            // Even for a declared operator, the checked assignment owns
-            // a destination and the explicit right operand, not a call node.
-            let from: checked::OccId
-            if row.assign.op != null {
-                from = out.fact_rows().next(s.mark)
-            } else {
-                from = input
-            }
-            out->fact_rows()->add_boundary(
-                checked::Boundary{
-                    site: site,
-                    role: checked::BoundaryRole.Store,
-                    input: from,
-                    destination: checked::Destination.Place{ site: id },
-                    adjustment: handed(out, types, row.assign.value),
-                    ..
+            w.frames->push(
+                SealFrame.StoreOperand{
+                    assign: a,
+                    dest: id,
+                    input: input,
+                    before: before,
+                    consumes_owner: consumed,
                 },
             )
-            // The local's old value is dropped, where it still holds one,
-            // before the new one is installed.
-            if row.assign.path.count != 0 {
-                s.replace_part(mut out, site, place, row.assign, !types.is_plain(row.assign.type))
-            } else if s.bindings[usize(local)].drops && row.assign.bind == null {
-                let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
-                let drop = checked::Action{
-                    target: target,
-                    kind: checked::ActionKind.Drop,
-                    guard: checked::Guard.Live,
-                }
-                s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
-                s.install(
-                    mut out,
-                    checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
-                    local,
-                    owns_value(out, types, row.assign.value),
-                )
-            } else if (
-                s.bindings[usize(local)].mode == checked::Mode.WritePlace
-                && row.assign.type.named_index() != null
-                && !types.is_plain(row.assign.type)
-            ) {
-                // This value belongs to the caller. Drop it in place, with
-                // no local live flag to clear or set.
-                let drop = checked::Action{
-                    target: checked::Target.Projection{ place: place },
-                    kind: checked::ActionKind.Drop,
-                    guard: checked::Guard.Always,
-                }
-                s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
-            }
+            w->place_path(mut out, mut s, id, checked::PlaceId{ index: a.local }, a.path)
         }
-        _ => panic("a destination outside an assignment")
+        _ => panic("a destination of another statement")
+    }
+}
+
+fn (s: mut Seal)->store_end(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    a: checked::Assign,
+    id: checked::OccId,
+    from: checked::OccId,
+) {
+    let site: checked::OccId = s.current
+    let local: u32 = a.local
+    let base: checked::ProjectionBase = out.fact_rows().operand_base(s.mark, id)
+    let place: checked::PlaceId
+    match base {
+        checked::ProjectionBase.Place => place = base.place
+        _ => panic("an assignment with no destination place")
+    }
+    out->fact_rows()->add_boundary(
+        checked::Boundary{
+            site: site,
+            role: checked::BoundaryRole.Store,
+            input: from,
+            destination: checked::Destination.Place{ site: id },
+            adjustment: handed(out, types, a.value),
+            ..
+        },
+    )
+    // The local's old value is dropped, where it still holds one,
+    // before the new one is installed.
+    if a.path.count != 0 {
+        let steps: []checked::PathStep = out.step_run(a.path)
+        if item_backing(steps).len() == steps.len() {
+            s.replace_part(mut out, site, place, a, !types.is_plain(a.type))
+        }
+    } else if s.bindings[usize(local)].drops && a.bind == null {
+        let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
+        let drop = checked::Action{
+            target: target,
+            kind: checked::ActionKind.Drop,
+            guard: checked::Guard.Live,
+        }
+        s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
+        s.install(
+            mut out,
+            checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
+            local,
+            owns_value(out, types, a.value),
+        )
+    } else if (
+        s.bindings[usize(local)].mode == checked::Mode.WritePlace
+        && a.type.named_index() != null
+        && !types.is_plain(a.type)
+    ) {
+        // This value belongs to the caller. Drop it in place, with
+        // no local live flag to clear or set.
+        let drop = checked::Action{
+            target: checked::Target.Projection{ place: place },
+            kind: checked::ActionKind.Drop,
+            guard: checked::Guard.Always,
+        }
+        s.point(mut out, site, checked::PointRole.BeforeReplace, 0, [drop], s.tail)
     }
 }
 
@@ -2144,7 +2232,7 @@ fn (w: SealWork).expression_mode(
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
         checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
         checked::ExprKind.Call => mode = w.call_result_mode(node.kind.call)
-        checked::ExprKind.Field => {
+        checked::ExprKind.Field, checked::ExprKind.ListIndex => {
             if !types.is_plain(node.type) {
                 mode = checked::Mode.ReadView
             }
@@ -2215,35 +2303,13 @@ fn (w: mut SealWork)->expression(
             s->close(mut out, id)
         }
         checked::ExprKind.Ref => {
-            var path: checked::Run<checked::PathStep> = node.kind.path
-            if path.count != 0 {
-                let last: checked::PathStep = out.step_run(path)[usize(path.count - 1)]
-                match last {
-                    checked::PathStep.Item => {
-                        path.count -= 1
-                        let base: checked::PlaceId = s.field_path(
-                            mut out,
-                            node.kind.local,
-                            path,
-                            null,
-                        )
-                        w.frames->push(
-                            SealFrame.IndexedRefEnd{ site: id, base: base, index: first },
-                        )
-                        w.frames->push(SealFrame.Expr{ expr: last.at.index })
-                        return
-                    }
-                    _ => {}
-                }
-            }
-            let place: checked::PlaceId = s.field_path(mut out, node.kind.local, path, id)
-            out->fact_rows()->set_place(s.mark, id, place)
-            s->close(mut out, id)
+            let root = checked::PlaceId{ index: node.kind.local }
+            w->place_path(mut out, mut s, id, root, node.kind.path)
         }
         checked::ExprKind.ListIndex => {
             w.frames->push(SealFrame.IndexEnd{ site: id, object: first })
             w.frames->push(SealFrame.Expr{ expr: node.kind.at.index })
-            w.frames->push(SealFrame.Expr{ expr: node.kind.object })
+            w->borrow_run(out, types, node.kind.object, first)
         }
         checked::ExprKind.Field => {
             let arm: ?checked::ArmId = node.kind.arm

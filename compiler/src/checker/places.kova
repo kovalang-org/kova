@@ -10,6 +10,7 @@ import kova_selfhost::parser
 struct AssignedProjection {
     path: checked::Run<checked::PathStep>,
     type: checked::Type,
+    indexed: bool = false,
 }
 
 /// The preceding place of a projection, or null at its root.
@@ -34,9 +35,29 @@ fn field_root(arena: ast::Arena, place: ast::ExprRef) ast::ExprRef {
 
 /// Walk to the binding, saving projections in outside-in order.
 fn place_root(arena: ast::Arena, place: ast::ExprRef, path: mut List<ast::ExprRef>) ast::ExprRef {
+    return collect_place(arena, place, false, mut path)
+}
+
+fn collect_place(
+    arena: ast::Arena,
+    place: ast::ExprRef,
+    indexed: bool,
+    path: mut List<ast::ExprRef>,
+) ast::ExprRef {
     var root: ast::ExprRef = place.strip_parens(arena)
     for {
-        let object: ?ast::ExprRef = place_object(arena.expr(root).kind)
+        let kind: ast::ExprKind = arena.expr(root).kind
+        let object: ?ast::ExprRef
+        match kind {
+            ast::ExprKind.Index => {
+                if indexed {
+                    object = kind.object
+                } else {
+                    object = null
+                }
+            }
+            _ => object = place_object(kind)
+        }
         if object == null {
             return root
         }
@@ -118,22 +139,7 @@ fn (w: mut BodyWorkspace)->field_steps(
     for j > 0 {
         j -= 1
         let e: ast::Expr = arena.expr(written[j])
-        match e.kind {
-            ast::ExprKind.Field => {
-                if e.kind.colons || e.kind.arrow != null || e.kind.name.text(src) == "error" {
-                    w.refused = "a place through `::`, `->` or `.error` written as a field"
-                    return BodyError.OutsideSlice
-                }
-            }
-            _ => panic("a non-field in a field path")
-        }
-        let use: FieldUse
-        if write {
-            use = FieldUse.Write
-        } else {
-            use = FieldUse.Read
-        }
-        let field: ?MemberField = try w->member_field(src, arena, input, e, t, use, mut diags)
+        let field: ?MemberField = try w->place_field(src, arena, input, e, t, write, mut diags)
         if field == null {
             return null
         }
@@ -143,8 +149,35 @@ fn (w: mut BodyWorkspace)->field_steps(
     return t
 }
 
+fn (w: mut BodyWorkspace)->place_field(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+    t: checked::Type,
+    write: bool,
+    diags: mut diag::DiagnosticList,
+) ?MemberField!BodyError {
+    match e.kind {
+        ast::ExprKind.Field => {
+            if e.kind.colons || e.kind.arrow != null || e.kind.name.text(src) == "error" {
+                w.refused = "a place through `::`, `->` or `.error` written as a field"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => panic("a non-field in a field path")
+    }
+    let use: FieldUse
+    if write {
+        use = FieldUse.Write
+    } else {
+        use = FieldUse.Read
+    }
+    return try w->member_field(src, arena, input, e, t, use, mut diags)
+}
+
 /// Start a scalar field store or a replacement of a direct owning field.
-fn (w: mut BodyWorkspace)->field_assignment(
+fn (w: mut BodyWorkspace)->projected_assignment(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
@@ -154,7 +187,7 @@ fn (w: mut BodyWorkspace)->field_assignment(
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     var path = List<ast::ExprRef>.new()
-    let root: ast::Expr = arena.expr(place_root(arena, a.target, mut path))
+    let root: ast::Expr = arena.expr(collect_place(arena, a.target, true, mut path))
     let name: String
     match root.kind {
         ast::ExprKind.Name => name = src.spelling(root.kind.text)
@@ -182,6 +215,26 @@ fn (w: mut BodyWorkspace)->field_assignment(
         w.refused = "a store through a narrowed owning optional"
         return BodyError.OutsideSlice
     }
+    for step in path {
+        match arena.expr(step).kind {
+            ast::ExprKind.Index => {
+                let pending = ItemStore{
+                    assign: a,
+                    decl: u32(decl),
+                    root: root.start,
+                    written: w.write_nodes.len(),
+                    steps: w.write_steps.len(),
+                    left: path.len(),
+                    type: local.type,
+                }
+                for node in path {
+                    w.write_nodes->push(node)
+                }
+                return try w->item_store_next(mut out, src, arena, input, pending, mut diags)
+            }
+            _ => {}
+        }
+    }
     var steps = List<checked::PathStep>.new()
     let t: ?checked::Type = try w->field_steps(
         src,
@@ -197,14 +250,41 @@ fn (w: mut BodyWorkspace)->field_assignment(
         w.decls[decl].writes += 1
         return
     }
-    let owning: bool = a.op == null && input.part_record(local.type) != null && input.part_owner(t)
-    let plain_result: bool = (
-        a.op == null && input.plain_type(local.type) && input.plain_call_value(t)
+    let parts: List<checked::Part> = part_members(steps)
+    w->use_part(src, input, decl, parts, root.start, a.op == null, mut diags)
+    let projection = AssignedProjection{ path: out->add_steps(steps), type: t, .. }
+    try w->projected_value(src, arena, input, a, decl, projection, diags.items.len())
+}
+
+fn (w: mut BodyWorkspace)->projected_value(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: ast::Assign,
+    decl: usize,
+    projection: AssignedProjection,
+    errors: usize,
+) !BodyError {
+    let local: LocalDecl = w.decls[decl]
+    let t: checked::Type = projection.type
+    let owning: bool = (
+        !projection.indexed
+        && a.op == null
+        && input.part_record(local.type) != null
+        && input.part_owner(t)
     )
+    let plain_result: bool = (
+        !projection.indexed
+        && a.op == null
+        && input.plain_type(local.type)
+        && input.plain_call_value(t)
+    )
+    let boolean_op: ?String = projection.indexed_bool_op(a.op)
     if (
         (!scalar(t) && !owning && !plain_result)
         || (
             a.op != null
+            && boolean_op == null
             && (!t.is_int() || (a.op != ast::BinOp.AddWrap && a.op != ast::BinOp.SubWrap))
         )
     ) {
@@ -233,8 +313,6 @@ fn (w: mut BodyWorkspace)->field_assignment(
             _ => {}
         }
     }
-    let parts: List<checked::Part> = part_members(steps)
-    w->use_part(src, input, decl, parts, root.start, a.op == null, mut diags)
     if local.assigned_call == null {
         w.decls[decl].assigned_call = first_call(src, arena, a.value)
     }
@@ -247,8 +325,8 @@ fn (w: mut BodyWorkspace)->field_assignment(
                 target: arena.expr(a.target.strip_parens(arena)).start,
                 place: a.target,
                 value: a.value,
-                errors: diags.items.len(),
-                projection: AssignedProjection{ path: out->add_steps(steps), type: t },
+                errors: errors,
+                projection: projection,
                 ..
             },
         },
@@ -295,12 +373,18 @@ fn (w: mut BodyWorkspace)->field_store(
         } else {
             take = "take it as `mut`, `${name}: mut ${ty}`"
         }
+        let copy: String
+        if input.types.is_plain(l.type) {
+            copy = "copy it into a `var` and change that, as in `var ${name}_copy: ${ty} = ${name}`; or, for the caller to see the change, ${take}"
+        } else {
+            copy = "copy it into a `var` and change that, as in `var ${name}_copy: ${ty} = ${name}.clone()`; or, for the caller to see the change, ${take}"
+        }
         diags->add(
             src,
             a.target,
             "assign-parameter",
             "`${name}` is a parameter taken read-only, so it can't change, nor can its fields",
-            "copy it into a `var` and change that, as in `var ${name}_copy: ${ty} = ${name}`; or, for the caller to see the change, ${take}",
+            own copy,
         )
         return
     }
@@ -374,7 +458,7 @@ fn (w: mut BodyWorkspace)->field_store(
         let target: diag::Spelling = diag::Spelling.span(place.start, place.end)
         try w->move_out(mut out, src, arena, input, a.taken(arena, target), v, mut diags)
     }
-    if a.op == null && actual == wanted && !l.chunk_binding() {
+    if !projection.indexed && a.op == null && actual == wanted && !l.chunk_binding() {
         let parts: List<checked::Part> = part_members(out.step_run(projection.path))
         w->use_part(src, input, decl, parts, a.target, true, mut diags)
         w.moves->restore_part(decl, parts)
@@ -392,12 +476,36 @@ fn (w: mut BodyWorkspace)->field_store(
             src,
             input,
             access,
-            out.step_run(projection.path),
+            item_backing(out.step_run(projection.path)),
             place.end,
             mut diags,
         )
     }
     if actual == checked::ERR {
+        return
+    }
+    let boolean_op: ?String = projection.indexed_bool_op(a.op)
+    let op: ?ast::BinOp = a.op
+    if boolean_op != null && op != null {
+        let symbol: String = op.symbol()
+        let target: String = source_of(src, arena, a.place.strip_parens(arena))
+        let value: String = source_of(src, arena, a.value)
+        let replacement: String = "${target} = ${target} ${boolean_op} ${value}"
+        diags->add_edit(
+            src,
+            a.at,
+            "operand-type",
+            "`${symbol}=` works on integers, and `${target}` is a `bool`",
+            "write `${replacement}`",
+            List<diag::Piece>.from([
+                diag::Piece{
+                    start: arena.expr(a.place).start,
+                    end: arena.expr(a.value).end,
+                    text: own replacement,
+                    ..
+                },
+            ]),
+        )
         return
     }
     if actual != wanted {
@@ -464,4 +572,17 @@ fn scalar_store_mismatch(
         "`${target}` is ${diag::an(need)}, but the value is ${diag::an(got)}",
         own fix,
     )
+}
+
+/// The bitwise spellings have no compound logical counterpart.
+fn (projection: AssignedProjection).indexed_bool_op(op: ?ast::BinOp) ?String {
+    if !projection.indexed || projection.type != checked::BOOL || op == null {
+        return null
+    }
+    match op {
+        ast::BinOp.BitAnd => return "&&"
+        ast::BinOp.BitOr => return "||"
+        ast::BinOp.BitXor => return "!="
+        _ => return null
+    }
 }

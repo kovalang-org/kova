@@ -1,10 +1,10 @@
-//! Read-only item views of a named slice of owners. The index is an ordinary
-//! expression edge, not part of the storage identity: all items of one slice
-//! share its borrow. Indexes that can change the base need the later-use check.
+//! Reads and stores share index diagnostics and typed path steps. A checked
+//! index is an expression edge, not a way to prove two items disjoint.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 fn (input: BodyInput).borrowed_owner_run(t: checked::Type) bool {
     let run: ?RunItems = input.types.run_items(t)
@@ -33,42 +33,58 @@ fn (w: mut BodyWorkspace)->index_base(
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Index => {
-            let ty: checked::Type = out.expr(object).type
+            let base: checked::Expr = out.expr(object)
+            let ty: checked::Type = base.type
+            // Indexing arrays in C records is still in the C borrow slice only.
+            if !foreign {
+                match base.kind {
+                    checked::ExprKind.Field => {
+                        if input.types.record_layout(out.expr(base.kind.object).type) != null {
+                            w.refused = "an indexed base other than a read-only slice parameter of owners"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => {}
+                }
+            }
             let root: ?usize = w.read_of(out, object)
-            let fixed: bool = foreign && input.types.scalar_array(ty)
-            if (
-                ty != checked::ERR
-                && !fixed
-                && (
-                    root == null
-                    || w.decls[root].param != ParamMode.Borrow
-                    || !input.borrowed_owner_run(out.expr(object).type)
-                )
-            ) {
-                w.refused = "an indexed base other than a read-only slice parameter of owners"
+            let item: ?checked::Type = input.types.buffer_item(ty)
+            let owner_view: bool = (
+                root != null
+                && w.decls[root].param == ParamMode.Borrow
+                && input.borrowed_owner_run(ty)
+            )
+            if ty != checked::ERR && !owner_view && (item == null || !input.types.is_plain(item)) {
+                w.refused = "an index outside plain buffer items or a read-only slice of owners"
                 return BodyError.OutsideSlice
             }
-            if fixed && reference_place(out, object) == null {
-                w.refused = "a C index without a directly named fixed array"
-                return BodyError.OutsideSlice
-            }
-            match arena.expr(kind.index.strip_parens(arena)).kind {
-                ast::ExprKind.Name => {}
-                _ => {
-                    if !literal_only(arena, kind.index) {
-                        w.refused = "an index other than a name or pure integer expression"
-                        return BodyError.OutsideSlice
+            if foreign || owner_view {
+                match arena.expr(kind.index.strip_parens(arena)).kind {
+                    ast::ExprKind.Name => {}
+                    _ => {
+                        if !literal_only(arena, kind.index) {
+                            w.refused = "a borrowed index other than a name or pure integer expression"
+                            return BodyError.OutsideSlice
+                        }
                     }
                 }
             }
-            w.frames->push(CheckFrame.IndexValue{ node: node, object: object })
-            let hint: ?checked::Type
-            if literal_only(arena, kind.index) {
-                hint = checked::USIZE
-            } else {
-                hint = null
+            if (
+                foreign
+                && input.types.array_item(ty) != null
+                && reference_place(out, object) == null
+            ) {
+                w.refused = "a C index without a directly named fixed array"
+                return BodyError.OutsideSlice
             }
-            w.frames->push(CheckFrame.Expr{ node: kind.index, hint: hint, cond: false })
+            let borrows: ?usize
+            if foreign || owner_view {
+                borrows = null
+            } else {
+                borrows = w->begin_index()
+            }
+            w.frames->push(CheckFrame.IndexValue{ node: node, object: object, borrows: borrows })
+            w->check_subscript(arena, kind.index)
         }
         _ => panic("an index turn on another form")
     }
@@ -82,12 +98,69 @@ fn (w: mut BodyWorkspace)->index_value(
     node: ast::ExprRef,
     object: checked::ExprId,
     subscript: checked::ExprId,
+    borrows: ?usize,
     diags: mut diag::DiagnosticList,
-) checked::ExprId {
-    let t: checked::Type = out.expr(subscript).type
+) checked::ExprId!BodyError {
     let base: checked::Type = out.expr(object).type
-    if t == checked::ERR || base == checked::ERR {
+    let step: ?IndexedItem = w.item_step(out, src, arena, input, node, base, subscript, mut diags)
+    if borrows != null {
+        let changed: bool = (
+            step != null
+            && w.call_borrows.len() != borrows
+            && try w->changed_under_index(
+                out,
+                src,
+                arena,
+                input,
+                node,
+                index_backing(out, object),
+                borrows,
+                mut diags,
+            )
+        )
+        w->close_arg_call()
+        if changed {
+            return w->err(mut out)
+        }
+    }
+    if step == null {
         return w->err(mut out)
+    }
+    let origin: ?checked::LocId
+    if !input.types.is_plain(step.item) {
+        w->note_fact_gap("an indexed item view")
+        origin = null
+    } else {
+        origin = out->add_loc(w.loc(src, arena.expr(node).start))
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: step.item,
+            kind: checked::ExprKind.ListIndex{ object: object, at: step.at },
+            origin: origin,
+            ..
+        },
+    )
+}
+
+struct IndexedItem {
+    item: checked::Type,
+    at: checked::Index,
+}
+
+fn (w: BodyWorkspace).item_step(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    base: checked::Type,
+    subscript: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?IndexedItem {
+    let t: checked::Type = out.expr(subscript).type
+    if t == checked::ERR || base == checked::ERR {
+        return null
     }
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
@@ -108,7 +181,7 @@ fn (w: mut BodyWorkspace)->index_value(
                     "an index is a `usize`, and `${i}` is ${diag::an(input.type_text(t))}",
                     own fix,
                 )
-                return w->err(mut out)
+                return null
             }
             let item: ?checked::Type = input.types.array_item(base)
             if item != null {
@@ -134,47 +207,275 @@ fn (w: mut BodyWorkspace)->index_value(
                                 "`${holder}` is ${diag::an(input.type_text(base))}, whose last item is at ${last}, and the index is ${at.value.low}",
                                 own fix,
                             )
-                            return w->err(mut out)
+                            return null
                         }
                     }
                     _ => {}
                 }
-                return out->add_expr(
-                    checked::Expr{
-                        type: item,
-                        kind: checked::ExprKind.ListIndex{
-                            object: object,
-                            at: checked::Index{
-                                index: subscript,
-                                of: checked::IndexOf.Array,
-                                loc: w.loc(src, kind.open),
-                            },
-                        },
-                        origin: out->add_loc(w.loc(src, arena.expr(node).start)),
-                        ..
+                return IndexedItem{
+                    item: item,
+                    at: checked::Index{
+                        index: subscript,
+                        of: checked::IndexOf.Array,
+                        loc: w.loc(src, kind.open),
                     },
-                )
+                }
             }
             let run: ?RunItems = input.types.run_items(base)
             if run == null {
                 panic("an item without its run")
             }
-            w->note_fact_gap("an indexed item view")
-            return out->add_expr(
-                checked::Expr{
-                    type: run.item,
-                    kind: checked::ExprKind.ListIndex{
-                        object: object,
-                        at: checked::Index{
-                            index: subscript,
-                            of: checked::IndexOf.List{ items: run.items, count: run.count },
-                            loc: w.loc(src, kind.open),
-                        },
-                    },
-                    ..
+            return IndexedItem{
+                item: run.item,
+                at: checked::Index{
+                    index: subscript,
+                    of: checked::IndexOf.List{ items: run.items, count: run.count },
+                    loc: w.loc(src, kind.open),
                 },
-            )
+            }
         }
         _ => panic("an index turn on another form")
     }
+}
+
+fn (w: mut BodyWorkspace)->check_subscript(arena: ast::Arena, subscript: ast::ExprRef) {
+    let hint: ?checked::Type
+    if parser::needs_context(subscript, arena) {
+        hint = checked::USIZE
+    } else {
+        hint = null
+    }
+    w.frames->push(CheckFrame.Expr{ node: subscript, hint: hint, cond: false })
+}
+
+/// Keep completed calls' borrow events through the enclosing index's turn.
+fn (w: mut BodyWorkspace)->begin_index() usize {
+    w.open_arg_calls += 1
+    return w.call_borrows.len()
+}
+
+/// The first item in a path makes its backing storage the relevant place.
+fn item_backing(path: []checked::PathStep) []checked::PathStep in path {
+    for i, step in path {
+        match step {
+            checked::PathStep.Item => return path[0..<i]
+            _ => {}
+        }
+    }
+    return path
+}
+
+fn index_backing(out: checked::Bodies, object: checked::ExprId) ?ReferencePlace {
+    var base: checked::ExprId = object
+    var holder: checked::ExprId = object
+    for {
+        let kind: checked::ExprKind = out.expr(base).kind
+        match kind {
+            checked::ExprKind.ListIndex => {
+                holder = kind.object
+                base = kind.object
+            }
+            checked::ExprKind.Field => base = kind.object
+            _ => return reference_place(out, holder)
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->changed_under_index(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    place: ?ReferencePlace,
+    mark: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let end: usize = w.call_borrows.len()
+    if w.moves.dead || end == mark {
+        return false
+    }
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.Index => {
+            let object: ast::Expr = arena.expr(e.kind.object)
+            if place == null {
+                w.refused = "an effectful index of an unnamed buffer"
+                return BodyError.OutsideSlice
+            }
+            let change: ?CallBorrow = w.overlapping_call_borrow(
+                out,
+                input.types,
+                place,
+                mark,
+                end,
+                object.end,
+            )
+            if change == null {
+                return false
+            }
+            if change.local != place.local {
+                w.refused = "an index that changes its backing through another name"
+                return BodyError.OutsideSlice
+            }
+            let changed: String = source_of(src, arena, change.operand)
+            let holder: String = source_of(src, arena, e.kind.object)
+            let read: String
+            if holder == changed {
+                read = "it"
+            } else {
+                read = "`${holder}`"
+            }
+            let callee: String = change.borrow_name(src, arena, input)
+            let name: String = w.fresh_name(src, input, "y")
+            let fixed: String = in_call(src, e, arena.expr(e.kind.index), name)
+            let expr: String = source_of(src, arena, e.kind.index)
+            diags->add(
+                src,
+                object.start,
+                "same-value",
+                "`${changed}` is borrowed with ${change.borrow_word()} by `${callee}` in the index, so `${holder}[…]` can't read ${read}: an item is reached only once its index has been evaluated",
+                "make the change on a line before: `let ${name}: usize = ${expr}`, then `${fixed}`",
+            )
+            return true
+        }
+        _ => panic("an index check on another form")
+    }
+}
+
+fn (types: TypeStore).scalar_array_tree(t: checked::Type) bool {
+    var item: ?checked::Type = types.array_item(t)
+    for item != null {
+        if scalar(item) {
+            return true
+        }
+        item = types.array_item(item)
+    }
+    return false
+}
+
+/// A scalar store with one or more subscripts. Its path is checked in
+/// diagnostic order; the fact walk orders its operands at run time.
+struct ItemStore {
+    assign: ast::Assign,
+    decl: u32,
+    root: u32,
+    written: usize,
+    steps: usize,
+    left: usize,
+    type: checked::Type,
+}
+
+fn (w: mut BodyWorkspace)->item_store_next(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: ItemStore,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    var store: ItemStore = pending
+    for store.left != 0 {
+        store.left -= 1
+        let node: ast::ExprRef = w.write_nodes.at(store.written + store.left)
+        let expr: ast::Expr = arena.expr(node)
+        match expr.kind {
+            ast::ExprKind.Index => {
+                if input.types.buffer_item(store.type) == null || input.types.is_slice(store.type) {
+                    w.refused = "an item store outside an array or List"
+                    return BodyError.OutsideSlice
+                }
+                let path: []checked::PathStep = (
+                    w.write_steps.items()[store.steps..<w.write_steps.len()]
+                )
+                let borrows: ?usize
+                if item_backing(path).len() != path.len() {
+                    borrows = w->begin_index()
+                } else {
+                    // This index locates the first item, so a call it makes
+                    // hasn't yet found an item whose backing it could lose.
+                    let prefix: List<checked::Part> = part_members(path)
+                    w->use_part(src, input, usize(store.decl), prefix, store.root, false, mut diags)
+                    borrows = null
+                }
+                w.frames->push(CheckFrame.StoreIndex{ store: store, borrows: borrows })
+                w->check_subscript(arena, expr.kind.index)
+                return
+            }
+            ast::ExprKind.Field => {
+                let field: ?MemberField = try w->place_field(
+                    src,
+                    arena,
+                    input,
+                    expr,
+                    store.type,
+                    true,
+                    mut diags,
+                )
+                if field == null {
+                    w->end_item_store(store)
+                    return
+                }
+                store.type = field.type
+                w.write_steps->push(checked::PathStep.Field{ field: field.index })
+            }
+            _ => panic("a non-projection in an item store")
+        }
+    }
+    let path: checked::Run<checked::PathStep> = out->add_steps(
+        w.write_steps.items()[store.steps..<w.write_steps.len()],
+    )
+    w.write_steps->cut(store.steps)
+    w.write_nodes->cut(store.written)
+    let projection = AssignedProjection{ path: path, type: store.type, indexed: true }
+    try w->projected_value(
+        src,
+        arena,
+        input,
+        store.assign,
+        usize(store.decl),
+        projection,
+        diags.items.len(),
+    )
+}
+
+fn (w: mut BodyWorkspace)->end_item_store(store: ItemStore) {
+    w.decls[usize(store.decl)].writes += 1
+    w.write_steps->cut(store.steps)
+    w.write_nodes->cut(store.written)
+}
+
+fn (w: mut BodyWorkspace)->item_store_index(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    store: ItemStore,
+    value: checked::ExprId,
+    mark: ?usize,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let node: ast::ExprRef = w.write_nodes.at(store.written + store.left)
+    let step: ?IndexedItem = w.item_step(out, src, arena, input, node, store.type, value, mut diags)
+    if mark != null {
+        let path: []checked::PathStep = w.write_steps.items()[store.steps..<w.write_steps.len()]
+        let place = ReferencePlace{ local: store.decl, path: item_backing(path).clone() }
+        let changed: bool = (
+            step != null
+            && try w->changed_under_index(out, src, arena, input, node, place, mark, mut diags)
+        )
+        w->close_arg_call()
+        if changed {
+            w->end_item_store(store)
+            return
+        }
+    }
+    if step == null {
+        w->end_item_store(store)
+        return
+    }
+    w.write_steps->push(checked::PathStep.Item{ at: step.at })
+    var next: ItemStore = store
+    next.type = step.item
+    try w->item_store_next(mut out, src, arena, input, next, mut diags)
 }

@@ -2,6 +2,7 @@
 
 import std::hex
 import std::mem
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
@@ -29,11 +30,13 @@ pub fn check_place_row(
     let copies: bool = fixture == "run-copy"
     let chunk: bool = fixture == "for-writable-chunks" && (name == "nested" || name == "indexed")
     let records: bool = fixture == "for-writable-chunks" && name == "records"
-    if !stores && !views && !loop && !copies && !chunk && !records {
+    let indexes: bool = fixture == "item-places" && (name == "arrays" || name == "items")
+    if !stores && !views && !loop && !copies && !chunk && !records && !indexes {
         return
     }
     let stmts: checked::Run<checked::Stmt> = bodies.body(body).stmts
     var record_bindings: u32 = 0
+    var indexed_stores: u32 = 0
     for i in 0..<stmts.count {
         let id = checked::StmtId{ index: stmts.start + i }
         let original: checked::Stmt = bodies.stmt(id)
@@ -118,6 +121,33 @@ pub fn check_place_row(
                 changed = checked::Stmt.CopyRun{ copy: copy }
             }
             checked::Stmt.Assign => {
+                if indexes && original.assign.path.count != 0 {
+                    var has_index: bool = false
+                    for step in bodies.step_run(original.assign.path) {
+                        match step {
+                            checked::PathStep.Item => has_index = true
+                            _ => {}
+                        }
+                    }
+                    if !has_index {
+                        continue
+                    }
+                    var update: checked::Assign = original.assign
+                    if update.op == null {
+                        update.op = ast::BinOp.AddWrap
+                    } else {
+                        update.op = null
+                    }
+                    bodies->set_stmt(id, checked::Stmt.Assign{ assign: update })
+                    require_changed_place(bodies, body, decl, record, key, index)
+                    update = original.assign
+                    update.path.count = 0
+                    bodies->set_stmt(id, checked::Stmt.Assign{ assign: update })
+                    require_changed_place(bodies, body, decl, record, key, index)
+                    bodies->set_stmt(id, original)
+                    indexed_stores += 1
+                    continue
+                }
                 if !stores || original.assign.bind == null {
                     continue
                 }
@@ -163,7 +193,10 @@ pub fn check_place_row(
         bodies->set_stmt(id, original)
         return
     }
-    panic("`${name}`: no checked place or run copy to change")
+    if indexes && indexed_stores == 2 {
+        return
+    }
+    panic("`${name}`: missing checked place controls")
 }
 
 fn require_changed_place(
