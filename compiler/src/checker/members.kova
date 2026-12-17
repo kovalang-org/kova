@@ -286,13 +286,28 @@ fn (w: mut BodyWorkspace)->field_start(
             }
             let object: ast::ExprKind = arena.expr(kind.object.strip_parens(arena)).kind
             match object {
-                ast::ExprKind.Call => {}
-                ast::ExprKind.MethodCall => {
-                    if !object.arrow && !input.c_type_receiver(src, arena, object.object) {
-                        try w->member_object(src, arena, kind.object)
+                ast::ExprKind.Name => {
+                    let name: String = src.spelling(object.text)
+                    if w.find_local(src, name) == null && w.constants.find(name) == null {
+                        let ty: ?checked::Type = checked::Type.from_name(name)
+                        if ty != null {
+                            w.refused = "a member of a built-in type other than a known numeric constant"
+                        } else if try input.habit_type(src, name) {
+                            w.refused = "an unresolved static field of a declared type"
+                        } else {
+                            w.refused = "a field whose receiver is neither a value nor a known type"
+                        }
+                        return BodyError.OutsideSlice
                     }
                 }
-                _ => try w->member_object(src, arena, kind.object)
+                ast::ExprKind.Call,
+                ast::ExprKind.PathCall,
+                ast::ExprKind.MethodCall,
+                ast::ExprKind.Field => {}
+                _ => {
+                    w.refused = "a field of a computed receiver outside the call and projection slice"
+                    return BodyError.OutsideSlice
+                }
             }
             w.frames->push(CheckFrame.Member{ node: node })
             w.frames->push(CheckFrame.Expr{ node: kind.object, hint: null, cond: false })
@@ -312,8 +327,9 @@ fn (w: mut BodyWorkspace)->member_object(
     let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
     match kind {
         ast::ExprKind.Name => {
-            if w.find_local(src, src.spelling(kind.text)) == null {
-                w.refused = "a member of a name that is no local"
+            let name: String = src.spelling(kind.text)
+            if w.find_local(src, name) == null && w.constants.find(name) == null {
+                w.refused = "an unresolved value receiver"
                 return BodyError.OutsideSlice
             }
         }
@@ -783,7 +799,10 @@ fn (w: mut BodyWorkspace)->method_form(
             }
             let receiver: ast::ExprRef = past_own(arena, kind.object)
             match arena.expr(receiver.strip_parens(arena)).kind {
-                ast::ExprKind.StructLit, ast::ExprKind.Call => {}
+                ast::ExprKind.StructLit,
+                ast::ExprKind.Call,
+                ast::ExprKind.PathCall,
+                ast::ExprKind.MethodCall => {}
                 _ => try w->member_object(src, arena, receiver)
             }
         }
@@ -842,6 +861,9 @@ fn (w: mut BodyWorkspace)->method_call(
     match e.kind {
         ast::ExprKind.MethodCall => {
             let object: ast::ExprRef = e.kind.object
+            if try w->start_array_fill(src, arena, mut input, node, want, line) {
+                return null
+            }
             let applied: ?CallRef = try w->list_constructor(src, arena, mut input, node, line)
             let owner: ?u32 = w.type_receiver(src, arena, input, object)
             let k: ?u32
@@ -902,6 +924,35 @@ fn (w: mut BodyWorkspace)->method_call(
                     return null
                 }
                 return w->habit_started(mut out, arena, CallStart.Failed, line)
+            }
+            let installed: ?CallRef = try w->static_installed(src, arena, mut input, node)
+            if installed != null {
+                let turn: CallStart = try w->call_target(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    node,
+                    installed,
+                    want,
+                    line,
+                    mut diags,
+                )
+                var value: ?checked::ExprId = null
+                try w->call_started(
+                    mut out,
+                    src,
+                    arena,
+                    base,
+                    input,
+                    node,
+                    turn,
+                    want,
+                    line,
+                    mut value,
+                    mut diags,
+                )
+                return value
             }
             let habit: ?CallStart = try w->qualified_habit(src, arena, input, node, line, mut diags)
             if habit != null {
@@ -1284,7 +1335,39 @@ fn (w: mut BodyWorkspace)->method_on(
                 return
             }
         }
-        w.refused = "a call of an installed std method, including methods inherited from a slice"
+        if !reachable {
+            w.refused = "a call of an inaccessible installed method"
+            return BodyError.OutsideSlice
+        }
+        let target: ?CallRef = try w.list_mutating_call(src, arena, mut input, node, t)
+        if target != null {
+            w.args->push(v)
+            let turn: CallStart = try w->call_target(
+                mut out,
+                src,
+                arena,
+                input,
+                node,
+                target,
+                want,
+                line,
+                mut diags,
+            )
+            return try w->call_started(
+                mut out,
+                src,
+                arena,
+                base,
+                input,
+                node,
+                turn,
+                want,
+                line,
+                mut value,
+                mut diags,
+            )
+        }
+        w.refused = "an installed method without a supported receiver adaptation or signature"
         return BodyError.OutsideSlice
     }
     if k != null && !reachable {

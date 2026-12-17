@@ -1,0 +1,454 @@
+//! Resolve qualified calls against the installed declarations or the package's
+//! collected signatures before handing them to the ordinary call worklist.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []Unit) {
+    for job in jobs {
+        let given: ?Callee = job.callee
+        if given == null || job.is_main {
+            continue
+        }
+        let d: ast::Decl = units[job.unit].file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                var callee: Callee = given.clone()
+                callee.access = MemberAccess{
+                    src: SourceRef.File{ index: u32(job.unit) },
+                    public: d.value.public,
+                    in_test_file: is_test_file(units[job.unit].src.name),
+                }
+                input.qualified->put(u64(job.slot), own callee)
+            }
+            _ => panic("a package call signature without a function declaration")
+        }
+    }
+}
+
+fn (s: mut TypeStore)->installed_signature(slot: u32, owner: ?u32) ?Callee!RowError {
+    let prefix: ?Prefix = s.installed()
+    if prefix == null {
+        return null
+    }
+    let row: []u8 = try prefix.signature_bytes(slot)
+    var c = In{ form: RefForm.Image, .. }
+    try c->bytes(row)  // name
+    let public: bool = try c->flag(row)
+    try c->flag(row)  // exported
+    let short: String = try c->text(row)
+    if try c->flag(row) || try c->flag(row) || try c->maybe_word(row) != owner {
+        return null  // main, operator or another owner
+    }
+    try c->maybe_text(row)
+    let on_value: bool = try c->flag(row)
+    if try c->flag(row) || try c->flag(row) {
+        return null  // misdeclared or shape error
+    }
+    let src: SourceRef = try c->source(row)
+    try c->word(row)  // name start
+    try c->word(row)  // line
+    let in_test_file: bool = try c->flag(row)
+    var signature = SignatureTypes{ .. }
+    let count: usize = try c->count(row)
+    for _ in 0..<count {
+        let name: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        let writable: bool = try c->flag(row)
+        let owned: bool = try c->flag(row)
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        signature.params->push(
+            ParamType{ name: own name, type: ty, writable: writable, owned: owned, start: start },
+        )
+    }
+    if try c->flag(row) {
+        signature.ret = try c->type(row)
+    }
+    signature.ret_at = try c->maybe_word(row)
+    if (
+        try c->flag(row)
+        || try c->maybe_word(row) != null
+        || try c->flag(row)
+        || try c->byte(row) != 0
+        || try c->flag(row)
+        || try c->flag(row)
+        || try c->flag(row)
+        || try c->count(row) != 0
+    ) {
+        return null  // iterator, view, place, must-use, C mark, reader or generic
+    }
+    for p in signature.params {
+        s->demand_type(p.type)
+    }
+    let ret: ?checked::Type = signature.ret
+    if ret != null {
+        s->demand_type(ret)
+    }
+    try s.prefix_status()
+    return Callee{
+        slot: slot,
+        types: own signature,
+        short: own short,
+        owner: owner,
+        on_value: on_value,
+        access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
+        ..
+    }
+}
+
+fn (w: mut BodyWorkspace)->path_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let turn: ?CallStart = try w->qualified_habit(src, arena, input, node, line, mut diags)
+    if turn != null {
+        return w->habit_started(mut out, arena, turn, line)
+    }
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.PathCall => {
+            let module: String = e.kind.module.text(src)
+            let name: String = e.kind.name.text(src)
+            if e.kind.value || e.kind.type_args != null {
+                w.refused = "a qualified function value or a qualified call with written type arguments"
+                return BodyError.OutsideSlice
+            }
+            if input.ptr_bound == module {
+                if line && name == "copy" {
+                    try w->pointer_copy(mut out, src, arena, input, node, mut diags)
+                    return null
+                }
+                return try w->pointer_call(mut out, src, arena, base, input, node, line, mut diags)
+            }
+            let stream: ?u32 = try w->stream_target(mut input, src, arena, node)
+            let start: CallStart
+            if stream != null {
+                start = try w->call_target(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    node,
+                    CallRef.Installed{ slot: stream },
+                    want,
+                    line,
+                    mut diags,
+                )
+            } else {
+                start = try w->module_call(
+                    mut out,
+                    src,
+                    arena,
+                    mut input,
+                    node,
+                    e.kind.module,
+                    name,
+                    want,
+                    line,
+                    mut diags,
+                )
+            }
+            var value: ?checked::ExprId = null
+            try w->call_started(
+                mut out,
+                src,
+                arena,
+                base,
+                input,
+                node,
+                start,
+                want,
+                line,
+                mut value,
+                mut diags,
+            )
+            return value
+        }
+        _ => panic("a module call without a module")
+    }
+}
+
+fn (w: mut BodyWorkspace)->module_call(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    qualifier: ast::Name,
+    name: String,
+    want: ?checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let written: String = qualifier.text(src)
+    let args: []ast::ExprRef = call_args(arena, node)
+    for bad in input.scope.bad_imports {
+        if bad.name == written {
+            var alone = AloneArgs{
+                node: node,
+                next: 0,
+                line: line,
+                then: AloneThen.Held{ report: null },
+                ..
+            }
+            let first: ?u32 = try w->first_habit_arg(arena, alone, args)
+            if first == null {
+                return CallStart.Failed
+            }
+            alone.next = first
+            return CallStart.Alone{ alone: alone, first: args[usize(first)] }
+        }
+    }
+    let m: ?u32 = input.scope.lookup(input.modules, written)
+    if m == null {
+        let message: String
+        if written.contains("::") {
+            message = "there is no module `${written}`"
+        } else {
+            message = "`${written}` is not an imported module"
+        }
+        let d: diag::Diagnostic = diag::Diagnostic{
+            name: "unknown-module",
+            file: src.name.clone(),
+            line: src.line_col(qualifier.start).line,
+            col: src.line_col(qualifier.start).col,
+            source_index: src.source_index,
+            message: own message,
+            fix: input.modules.near(written, input.packages),
+            ..
+        }
+        return try w->habit_after_args(arena, node, args, line, own d, mut diags)
+    }
+    if m == ROOT_MODULE || (!src.in_std && input.modules.std_only(m)) {
+        w.refused = "a qualified call of the std root or a module reserved for std"
+        return BodyError.OutsideSlice
+    }
+    if m == PTR_MODULE {
+        w.refused = "a `std::ptr` call without its file's import binding"
+        return BodyError.OutsideSlice
+    }
+    let slot: ?u32!RowError = input.function_names.in_module(
+        input.types.installed(),
+        input.modules,
+        m,
+        name,
+    )
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        w.refused = "an unresolved function or type in a known module"
+        return BodyError.OutsideSlice
+    }
+    let key: u64 = u64(slot)
+    if input.qualified.get(key) == null {
+        let prefix: ?Prefix = input.types.installed()
+        if prefix == null || m >= input.modules.user {
+            w.refused = "a qualified call without a collected function signature"
+            return BodyError.OutsideSlice
+        }
+        let read: ?Callee!RowError = input.types->installed_signature(slot, null)
+        if read.error != null {
+            return BodyError.PrefixDamage
+        }
+        let callee: ?Callee = own read
+        if callee == null {
+            w.refused = "an installed module function with generic parameters, a marked result or a special calling mode"
+            return BodyError.OutsideSlice
+        }
+        input.qualified->put(key, own callee)
+    }
+    let callee: ?Callee = input.qualified.get(key)
+    if callee == null || !input.reaches_member(src, callee.access) {
+        w.refused = "a qualified call of an inaccessible function"
+        return BodyError.OutsideSlice
+    }
+    if !can_import(src, input.modules, m, input.packages) {
+        w.refused = "a qualified call of a module outside the package's import surface"
+        return BodyError.OutsideSlice
+    }
+    if written.contains("::") {
+        for p in callee.types.params {
+            if p.writable || p.owned {
+                w.refused = "repairing a whole module path on a call that takes `mut` or `own`"
+                return BodyError.OutsideSlice
+            }
+        }
+        let path: String = input.modules.path(m)
+        let bind: FixModule = input.scope.fix_module(input.modules, path)
+        let name_fix: String = "${bind.name}::${name}"
+        var call: String = "${name_fix}("
+        for k, arg in args {
+            if k != 0 {
+                call->append(", ")
+            }
+            call->append(source_of(src, arena, arg))
+        }
+        call->append(")")
+        var fix: HabitFix = HabitFix.whole(src, arena, node, call)
+        fix->add_import(src, input.scope, bind)
+        let shown: String = "${input.modules.last(m)}::${name}"
+        var error: diag::Diagnostic = habit_error(
+            src,
+            qualifier.start,
+            "module-path",
+            "a function of a module is called by the module's last name, as in `${shown}`, and not by its whole path",
+            fix.words,
+        )
+        error.edit = own fix.edit
+        return try w->habit_after_args(arena, node, args, line, own error, mut diags)
+    }
+    if !input.scope.imported(m) {
+        input.scope.habit_missing_import(
+            input.modules,
+            input.packages,
+            src,
+            qualifier.start,
+            written,
+            m,
+            mut diags,
+        )
+    }
+    return try w->call_target(
+        mut out,
+        src,
+        arena,
+        input,
+        node,
+        CallRef.Qualified{ key: key, receiver: false, item: null },
+        want,
+        line,
+        mut diags,
+    )
+}
+
+/// Resolve a type receiver without evaluating it as an expression. Local
+/// values keep precedence; unresolved dots still get their habit turn.
+fn (w: mut BodyWorkspace)->static_installed(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+) ?CallRef!BodyError {
+    let object: ast::ExprRef = receiver_of(arena, node).strip_parens(arena)
+    match arena.expr(object).kind {
+        ast::ExprKind.Name => {}
+        _ => return null
+    }
+    let written: String = source_of(src, arena, object)
+    if (
+        w.find_local(src, written) != null
+        || w.constants.find(written) != null
+        || input.functions.get(written) != null
+    ) {
+        return null
+    }
+    let name: String = callee_text(src, arena, node)
+    let prefix: ?Prefix = input.types.installed()
+    if prefix == null {
+        return null
+    }
+    let owner: ?u32
+    let slot: ?u32!RowError
+    let builtin: ?checked::Type = checked::Type.from_name(written)
+    if builtin != null && builtin.is_lanes() {
+        owner = null
+        slot = prefix.lane_function(written, name)
+    } else {
+        let nominal: ?u32 = try input.habit_type_row(src, written)
+        if (
+            nominal == null
+            || nominal >= prefix.type_count()
+            || input.type_parameter(written) != null
+        ) {
+            let open: ?usize = written.index_of("<")
+            if open != null && try input.habit_type(src, written[..<open]) {
+                w.refused = "binding the owner of an applied type's static call"
+                return BodyError.OutsideSlice
+            }
+            return null
+        }
+        let row: TypeRow!RowError = prefix.type_row(nominal)
+        if row.error != null {
+            return BodyError.PrefixDamage
+        }
+        if row.alias != null {
+            w.refused = "resolving an installed alias as a static call receiver"
+            return BodyError.OutsideSlice
+        }
+        owner = nominal
+        slot = prefix.attached_slot(nominal, name)
+    }
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        return null
+    }
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.arrow || kind.type_args != null {
+                w.refused = "a static installed call with `->` or written type arguments"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => panic("an installed type call on another expression")
+    }
+    let key: u64 = u64(slot)
+    if input.qualified.get(key) == null {
+        let read: ?Callee!RowError = input.types->installed_signature(slot, owner)
+        if read.error != null {
+            return BodyError.PrefixDamage
+        }
+        let callee: ?Callee = own read
+        if callee == null || callee.on_value || !input.reaches_member(src, callee.access) {
+            w.refused = "an installed static call with a generic, marked, receiver-bound or inaccessible signature"
+            return BodyError.OutsideSlice
+        }
+        input.qualified->put(key, own callee)
+    }
+    return CallRef.Qualified{ key: key, receiver: false, item: null }
+}
+
+/// Built-in receivers have no nominal owner in the attached index. The
+/// prefix's built-in signature run is the lookup table for those receivers.
+fn (p: Prefix).lane_function(owner: String, name: String) ?u32!RowError {
+    let indexes: []u8 = try p.row(
+        std_assets::PrefixSection.Indexes,
+        0,
+        row_kind("checker.std_prefix_rows.Indexes"),
+    )
+    var c = In{ form: RefForm.Image, .. }
+    for _ in 0..<6 {
+        try c->word(indexes)  // the written and nominal Runs, three words each
+    }
+    let count: usize = try c->count(indexes)
+    for _ in 0..<count {
+        let slot: u32 = try c->word(indexes)
+        let row: []u8 = try p.signature_bytes(slot)
+        var sig = In{ form: RefForm.Image, .. }
+        try sig->bytes(row)
+        try sig->flag(row)
+        try sig->flag(row)
+        if try sig->bytes(row) != name.bytes() {
+            continue
+        }
+        if try sig->flag(row) || try sig->flag(row) || try sig->maybe_word(row) != null {
+            continue
+        }
+        if try sig->maybe_text(row) == owner {
+            return slot
+        }
+    }
+    return null
+}

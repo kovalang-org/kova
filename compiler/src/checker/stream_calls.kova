@@ -5,7 +5,6 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
-import kova_selfhost::std_assets
 
 fn source_of_callee(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) String {
     let kind: ast::ExprKind = arena.expr(node).kind
@@ -74,75 +73,28 @@ fn (w: mut BodyWorkspace)->stream_target(
     }
 }
 
-/// Read the stable prefix slot's declaration, then demand the types before
-/// the call worklist takes a read-only view of the store.
 fn (s: mut TypeStore)->stream_signature(slot: u32) ?Callee!RowError {
-    let prefix: ?Prefix = s.installed()
-    if prefix == null {
-        return null
-    }
-    let row: []u8 = try prefix.row(
-        std_assets::PrefixSection.Signatures,
-        usize(slot),
-        row_kind("checker.tables.Signature"),
-    )
-    var c = In{ form: RefForm.Image, .. }
-    try c->bytes(row)  // name
-    let public: bool = try c->flag(row)
-    try c->flag(row)  // exported
-    let short: String = try c->text(row)
-    if !public || try c->flag(row) || try c->flag(row) || try c->maybe_word(row) != null {
-        return null  // main, operator or attached declaration
-    }
-    try c->maybe_text(row)  // owner text
-    if try c->flag(row) || try c->flag(row) || try c->flag(row) {
-        return null  // receiver, misdeclared, shape error
-    }
-    try c->source(row)
-    try c->word(row)  // name start
-    try c->word(row)  // line
-    if try c->flag(row) || try c->count(row) != 2 {
-        return null  // test-only or wrong arity
-    }
-    var signature = SignatureTypes{ .. }
-    for _ in 0..<2 {
-        let name: String = try c->text(row)
-        let ty: checked::Type = try c->type(row)
-        if try c->flag(row) || try c->flag(row) {
-            return null  // mut or own
-        }
-        let start: u32 = (try c->maybe_word(row)) ?? 0
-        signature.params->push(
-            ParamType{ name: own name, type: ty, writable: false, owned: false, start: start },
-        )
-    }
-    if !try c->flag(row) {
-        return null
-    }
-    let result: checked::Type = try c->type(row)
-    try c->maybe_word(row)  // result start
+    let callee: ?Callee = try s->installed_signature(slot, null)
     if (
-        try c->flag(row)
-        || try c->maybe_word(row) != null
-        || try c->flag(row)
-        || try c->byte(row) != 0
-        || try c->flag(row)
-        || try c->flag(row)
-        || try c->flag(row)
-        || try c->count(row) != 0
+        callee == null
+        || callee.types.params.len() != 2
+        || !error_only(callee.types.ret ?? checked::ERR)
     ) {
-        return null  // iterator, view, place, must-use, C mark, reader or generic
-    }
-    let text: checked::Type = signature.params[0].type
-    let cap: checked::Type = s->demand_type(signature.params[1].type)
-    if s->demand_type(result) == checked::ERR || cap == checked::ERR {
-        return RowError.Malformed
-    }
-    if text != checked::STRING || s.capability(cap) != "std::Io" || !error_only(result) {
         return null
     }
-    signature.ret = result
-    return Callee{ slot: slot, types: own signature, short: own short, .. }
+    let first: ParamType = callee.types.params[0]
+    let second: ParamType = callee.types.params[1]
+    if (
+        first.type != checked::STRING
+        || s.capability(second.type) != "std::Io"
+        || first.writable
+        || first.owned
+        || second.writable
+        || second.owned
+    ) {
+        return null
+    }
+    return callee
 }
 
 fn (target: CallRef).stream_result(line: bool, t: checked::Type) bool {

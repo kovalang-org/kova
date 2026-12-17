@@ -64,8 +64,10 @@ pub struct BodyInput {
     pub functions: Map<String, u32> = Map<String, u32>.new(),
     /// The file's functions a body can call by name, by name.
     pub callees: Map<String, Callee> = Map<String, Callee>.new(),
-    /// Installed declarations demanded by calls from this file.
+    /// Qualified signatures keyed by slot; a bound receiver puts its type
+    /// row plus one in the upper word.
     pub installed_callees: Map<u32, Callee> = Map<u32, Callee>.new(),
+    pub qualified: Map<u64, Callee> = Map<u64, Callee>.new(),
     /// The file's functions attached to its records, in declaration order.
     pub attached: List<Callee> = List<Callee>.new(),
     /// Module identities in the package source table's order.
@@ -344,6 +346,7 @@ struct PendingBinary {
     rhs: ast::ExprRef,
     side: Sides,
     errors: usize,
+    compound: bool = false,
 }
 
 enum BinaryTurn {
@@ -619,6 +622,11 @@ enum CheckFrame {
     IteratorReturn {
         at: u32,
         node: ast::ExprRef,
+    },
+    ArrayFill {
+        node: ast::ExprRef,
+        type: checked::Type,
+        want: ?checked::Type,
     },
     RunLiteral {
         node: ast::ExprRef,
@@ -1701,39 +1709,17 @@ fn (w: mut BodyWorkspace)->statement(
                         return
                     }
                     w.frames->push(CheckFrame.Scope{ scope: scope })
-                    let habit: ?CallStart = try w->qualified_habit(
+                    try w->path_call(
+                        mut out,
                         source,
                         arena,
-                        input,
+                        0,
+                        mut input,
                         stmt.value,
+                        null,
                         true,
                         mut diagnostics,
                     )
-                    if habit != null {
-                        w->habit_started(mut out, arena, habit, true)
-                        return
-                    }
-                    if node.kind.name.text(source) == "copy" {
-                        try w->pointer_copy(
-                            mut out,
-                            source,
-                            arena,
-                            input,
-                            stmt.value,
-                            mut diagnostics,
-                        )
-                    } else {
-                        try w->pointer_call(
-                            mut out,
-                            source,
-                            arena,
-                            0,
-                            input,
-                            stmt.value,
-                            true,
-                            mut diagnostics,
-                        )
-                    }
                 }
                 ast::ExprKind.If => {
                     let written: ast::If = node.kind.value
@@ -2074,8 +2060,8 @@ fn (w: mut BodyWorkspace)->statement(
                 )
                 return
             }
-            // A record of plain data changes only through an operator the
-            // file declares; a number only by `+%=` and `-%=`.
+            // A plain record uses its declared operator; an integer takes
+            // the same right operand it would take in a binary expression.
             var hint: ?checked::Type = local.type
             let byte_add: bool = op == ast::BinOp.Add && input.types.byte_list(local.type)
             let string_growth: bool = (
@@ -2099,10 +2085,12 @@ fn (w: mut BodyWorkspace)->statement(
             } else if (
                 local.once_scope == null
                 && op != null
+                && local.type != checked::ERR
+                && !local.type.is_int()
                 && op != ast::BinOp.AddWrap
                 && op != ast::BinOp.SubWrap
             ) {
-                w.refused = "a compound assignment other than `+%=` and `-%=`"
+                w.refused = "a compound assignment to a non-integer without a declared operator"
                 return BodyError.OutsideSlice
             } else if local.type == checked::ERR {
                 hint = null
@@ -2241,6 +2229,19 @@ fn (w: mut BodyWorkspace)->resume(
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, mut input, frame, v, mut diagnostics)
+        }
+        CheckFrame.ArrayFill => {
+            let filled: checked::ExprId = try w->finish_array_fill(
+                mut out,
+                source,
+                arena,
+                input.types,
+                frame.node,
+                frame.type,
+                v,
+            )
+            try w->fits(out, arena, frame.node, filled, frame.want)
+            value.* = filled
         }
         CheckFrame.RecordField => {
             value.* = w->record_field(mut out, source, arena, input.types, frame.record, v)
@@ -2857,8 +2858,11 @@ fn (w: mut BodyWorkspace)->resume(
                 return
             }
             if ty != checked::ERR && !input.local_type(ty) {
+                // Keep a written literal's own diagnostic even when the
+                // rejected item run produced an error expression.
                 let literal_array: bool = (
-                    input.array_run_type(ty) && is_array_lit(arena, past_own(arena, written))
+                    input.array_run_type(ty)
+                    && (is_array_lit(arena, past_own(arena, written)) || filled_array(out.expr(v)))
                 )
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 let text_seed: bool = (
@@ -3123,6 +3127,38 @@ fn (w: mut BodyWorkspace)->resume(
             }
             let bound: ?BoundAssignment
             let op: ?ast::BinOp = a.op
+            if op != null && l.type.is_int() {
+                let operands = PendingBinary{
+                    node: a.place,
+                    op: op,
+                    at: a.at,
+                    want: l.type,
+                    lhs: a.place,
+                    rhs: a.value,
+                    side: Sides.Neither,
+                    errors: a.errors,
+                    compound: true,
+                }
+                if w->wide_shift(
+                    out,
+                    source,
+                    arena,
+                    operands,
+                    input.types,
+                    l.type,
+                    v,
+                    mut diagnostics,
+                ) {
+                    return
+                }
+                if l.type != out.expr(v).type {
+                    w.refused = "a compound assignment with differently typed integer operands"
+                    return BodyError.OutsideSlice
+                }
+                if w->zero_divisor(out, source, arena, operands, input.types, v, mut diagnostics) {
+                    return
+                }
+            }
             if op != null && input.plain_type(l.type) {
                 bound = try w->declared_assignment(
                     source,

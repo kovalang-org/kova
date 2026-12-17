@@ -111,9 +111,12 @@ fn (w: mut BodyWorkspace)->list_constructor(
         }
         _ => panic("constructor lookup on another expression")
     }
-    let result: ?checked::Type = try input.types->local_list_type(spelling)
+    var result: ?checked::Type = try input.types->local_list_type(spelling)
+    if result == null && name == "new" {
+        result = try input->empty_list_type(src, spelling, arena.expr(node).start)
+    }
     if result == null {
-        w.refused = "a List constructor without a written scalar item type"
+        w.refused = "binding an unsupported List item type or passing a non-scalar owning run to `List.from`"
         return BodyError.OutsideSlice
     }
     let row: TypeRow = input.types.row(result.named_index() ?? 0)
@@ -1097,13 +1100,12 @@ fn (w: mut BodyWorkspace)->held_list_method(
             let signature: ?ListMutator!RowError = prefix.list_mutator(
                 row.generic,
                 name,
-                args.len(),
                 row.args[0],
             )
             if signature.error != null {
                 return BodyError.PrefixDamage
             }
-            if signature == null {
+            if signature == null || args.len() != usize(signature.arg != null) {
                 return false
             }
             let at: ast::Expr = arena.expr(k.object.strip_parens(arena))
@@ -1112,12 +1114,16 @@ fn (w: mut BodyWorkspace)->held_list_method(
                 return false
             }
             w.decls[usize(place.local)].writes += 1
-            let formal: ?checked::Type = signature.arg
+            let formal: ?ParamType = signature.arg
             if formal != null {
                 let arg: ast::ExprRef = args[0]
-                w.frames->push(CheckFrame.HeldRunArg{ type: formal })
+                w.frames->push(CheckFrame.HeldRunArg{ type: formal.type })
                 w.frames->push(
-                    CheckFrame.Expr{ node: arg, hint: arg_hint(arena, arg, formal), cond: false },
+                    CheckFrame.Expr{
+                        node: arg,
+                        hint: arg_hint(arena, arg, formal.type),
+                        cond: false,
+                    },
                 )
             }
             return true
@@ -1127,17 +1133,14 @@ fn (w: mut BodyWorkspace)->held_list_method(
 }
 
 struct ListMutator {
-    arg: ?checked::Type,
+    slot: u32,
+    receiver: String,
+    arg: ?ParamType,
 }
 
 /// The refused call needs only a writable receiver, no result, and at
 /// most one scalar argument (the item's type or a concrete scalar).
-fn (p: Prefix).list_mutator(
-    owner: u32,
-    name: String,
-    args: usize,
-    item: checked::Type,
-) ?ListMutator!RowError {
+fn (p: Prefix).list_mutator(owner: u32, name: String, item: checked::Type) ?ListMutator!RowError {
     let slot: ?u32 = try p.attached_slot(owner, name)
     if slot == null {
         return null
@@ -1145,15 +1148,14 @@ fn (p: Prefix).list_mutator(
     let bytes: []u8 = try p.signature_bytes(slot)
     var cursor = In{ form: RefForm.Image, .. }
     let header: AttachedHeader = try cursor->attached_header(bytes, owner, name)
-    if (
-        header.static_
-        || !header.access.public
-        || !header.access.src.in_std()
-        || try cursor->count(bytes) != args + 1
-    ) {
+    if header.static_ || !header.access.public || !header.access.src.in_std() {
         return null
     }
-    try cursor->bytes(bytes)  // receiver name
+    let count: usize = try cursor->count(bytes)
+    if count < 1 || count > 2 {
+        return null
+    }
+    let receiver_name: String = try cursor->text(bytes)
     let receiver: checked::Type = try cursor->type(bytes)
     let writable: bool = try cursor->flag(bytes)
     let owned: bool = try cursor->flag(bytes)
@@ -1165,30 +1167,30 @@ fn (p: Prefix).list_mutator(
     if open.generic != owner || open.args.len() != 1 {
         return null
     }
-    let arg: ?checked::Type
-    if args == 1 {
-        try cursor->bytes(bytes)  // argument name
+    let arg: ?ParamType
+    if count == 2 {
+        let param: String = try cursor->text(bytes)
         let t: checked::Type = try cursor->type(bytes)
         let mut_arg: bool = try cursor->flag(bytes)
         try cursor->flag(bytes)  // ownership is irrelevant for a scalar copy
-        try cursor->maybe_word(bytes)  // start
-        if mut_arg {
+        let at: u32 = (try cursor->maybe_word(bytes)) ?? 0
+        if mut_arg || (t != open.args[0] && !scalar(t)) {
             return null
         }
+        let formal: checked::Type
         if t == open.args[0] {
-            arg = item
-        } else if scalar(t) {
-            arg = t
+            formal = item
         } else {
-            return null
+            formal = t
         }
+        arg = ParamType{ name: own param, type: formal, writable: false, owned: false, start: at }
     } else {
         arg = null
     }
     if try cursor->flag(bytes) {  // has result
         return null
     }
-    return ListMutator{ arg: arg }
+    return ListMutator{ slot: slot, receiver: own receiver_name, arg: own arg }
 }
 
 fn (input: BodyInput).array_run_layout(t: checked::Type) ?checked::Layout {
@@ -1211,4 +1213,195 @@ fn (input: BodyInput).array_run_layout(t: checked::Type) ?checked::Layout {
         layout = then(layout, size)
     }
     return padded(layout)
+}
+
+fn filled_array(v: checked::Expr) bool {
+    match v.kind {
+        checked::ExprKind.ArrayFilled => return true
+        _ => return false
+    }
+}
+
+/// Arrays fill with a single checked item, including when their length is
+/// large. The body never expands the fill to one node per item.
+fn (w: mut BodyWorkspace)->start_array_fill(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    want: ?checked::Type,
+    line: bool,
+) bool!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            let receiver: ast::ExprKind = arena.expr(e.kind.object.strip_parens(arena)).kind
+            let object: String
+            match receiver {
+                ast::ExprKind.Name => object = src.spelling(receiver.text).clone()
+                _ => return false
+            }
+            if !object.starts_with("[") || e.kind.name.text(src) != "filled" {
+                return false
+            }
+            let args: []ast::ExprRef = call_args(arena, node)
+            let array: ?checked::Type = try input->local_array_type(object, arena, node)
+            if (
+                array == null || e.kind.arrow || line || args.len() != 1 || e.kind.type_args != null
+            ) {
+                w.refused = "an array fill without a fixed scalar array and one plain item argument"
+                return BodyError.OutsideSlice
+            }
+            let item: ?checked::Type = input.types.array_item(array)
+            if item == null || !scalar(item) {
+                w.refused = "a fill of a non-scalar array item"
+                return BodyError.OutsideSlice
+            }
+            let arg: ast::ExprRef = args[0]
+            if !plain_arg(arena, arg) {
+                w.refused = "an array fill with an argument mode mark"
+                return BodyError.OutsideSlice
+            }
+            w.frames->push(CheckFrame.ArrayFill{ node: node, type: array, want: want })
+            w.frames->push(
+                CheckFrame.Expr{ node: arg, hint: arg_hint(arena, arg, item), cond: false },
+            )
+            return true
+        }
+        _ => panic("array filling on a non-method expression")
+    }
+}
+
+fn (w: mut BodyWorkspace)->finish_array_fill(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    node: ast::ExprRef,
+    array: checked::Type,
+    item: checked::ExprId,
+) checked::ExprId!BodyError {
+    let actual: checked::Type = out.expr(item).type
+    if actual == checked::ERR {
+        return w->err(mut out)
+    }
+    if actual != types.array_item(array) {
+        w.refused = "an array fill whose item type does not match"
+        return BodyError.OutsideSlice
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: array,
+            kind: checked::ExprKind.ArrayFilled{
+                value: item,
+                loc: w.loc(src, arena.expr(node).start),
+            },
+            ..
+        },
+    )
+}
+
+fn (w: BodyWorkspace).list_mutating_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    receiver: checked::Type,
+) ?CallRef!BodyError {
+    let prefix: ?Prefix = input.types.installed()
+    let row: ?TypeRow = input.types.at(receiver)
+    if (
+        prefix == null || row == null || receiver.depth() != 0 || !input.types.scalar_list(receiver)
+    ) {
+        return null
+    }
+    let owner: ?u32 = row.generic
+    if owner == null || w.open_groups.len() != 0 {
+        return null
+    }
+    let name: String = callee_text(src, arena, node)
+    if !parser::is_one_of(name, ["push", "reserve", "clear", "keep_first", "drop_first"]) {
+        return null
+    }
+    let item: checked::Type = row.args[0]
+    let sig: ?ListMutator!RowError = prefix.list_mutator(owner, name, item)
+    if sig.error != null {
+        return BodyError.PrefixDamage
+    }
+    if sig == null {
+        return null
+    }
+    let key: u64 = ((u64(receiver.named_index() ?? 0) + 1) << 32) | u64(sig.slot)
+    if input.qualified.get(key) == null {
+        var types = SignatureTypes{ .. }
+        types.params->push(
+            ParamType{
+                name: sig.receiver.clone(),
+                type: receiver,
+                writable: true,
+                owned: false,
+                start: 0,
+            },
+        )
+        let arg: ?ParamType = sig.arg
+        if arg != null {
+            types.params->push(arg.clone())
+        }
+        input.qualified->put(
+            key,
+            Callee{
+                slot: sig.slot,
+                types: own types,
+                short: name.clone(),
+                owner: owner,
+                on_value: true,
+                ..
+            },
+        )
+    }
+    return CallRef.Qualified{ key: key, receiver: true, item: item }
+}
+
+fn (input: mut BodyInput)->empty_list_type(
+    src: diag::Source,
+    spelling: String,
+    start: u32,
+) ?checked::Type!BodyError {
+    if !spelling.ends_with(">") {
+        return null
+    }
+    let text: String = spelling[5..<(spelling.len() - 1)]
+    let owner: ?u32!RowError = input.types.std_decl("List")
+    if owner.error != null {
+        return BodyError.PrefixDamage
+    }
+    if owner == null {
+        return null
+    }
+    var names = Declared.of(input.modules.clone())
+    names.files->push(input.scope.clone())
+    names.homes->push(Home.of(src))
+    names.types = input.type_names.clone()
+    names.aliases = input.alias_targets.clone()
+    var diagnostics = diag::DiagnosticList{ .. }
+    let item: checked::Type = WrittenType{
+        text: text.clone(),
+        start: start + 5,
+        at: TypeAt.Local,
+        file: 0,
+    }.resolve(src, [], mut names, mut input.types, mut diagnostics)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    if item == checked::ERR || diagnostics.items.len() != 0 || input.types.is_open(item) {
+        return null
+    }
+    let list: checked::Type = input.types->instance(owner, [item])
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    if list == checked::ERR {
+        return null
+    }
+    return list
 }
