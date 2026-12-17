@@ -23,11 +23,14 @@ fn check_function_signature(
     f: ast::Fn,
     is_main: bool,
     slot: u32,
+    native: bool,
+    header: ?ForeignHeader,
+    packages: package::Packages,
     names: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) FunctionAdmission!RowError {
-    let gap: ?String = function_gap(src, f)
+    let gap: ?String = function_gap(src, f, native)
     if gap != null {
         return signature_gap(gap.clone())
     }
@@ -86,7 +89,23 @@ fn check_function_signature(
     } else {
         owner = null
     }
-    let scope: List<Scoped> = generic_function_scope(f, src, usize(file), mut types)
+    var scope: List<Scoped> = generic_function_scope(f, src, usize(file), mut types)
+    let generics: usize = scope.len()
+    if (
+        !native
+        && header != null
+        && names.files[usize(file)].c != null
+        && !bind_signature_c(f, src, file, header, mut types, mut scope)
+    ) {
+        try types.prefix_status()
+        return signature_gap("a C type outside the checked signature slice")
+    }
+    if scope.len() != generics && (f.public || f.exported != null) {
+        let pkg: ?package::Package = packages.get(src.package)
+        if pkg == null || pkg.exports(src.module) {
+            return signature_gap("a C type in an exposed signature")
+        }
+    }
     let sig: SignatureTypes = signature_types(
         f,
         src,
@@ -99,8 +118,9 @@ fn check_function_signature(
     )
     try types.prefix_status()
     var poison = false
-    for d in diags.items[before..] {
-        if d.name == "own-plain" || d.name == "capability-mode" {
+    for j in before..<diags.items.len() {
+        let name: String = diags.items[j].name.clone()
+        if name == "own-plain" || name == "capability-mode" {
             // These errors recover with a borrow. Special headers also
             // use the written mode to validate their receiver or result.
             if f.view != null || f.iterator_ || f.on_value {
@@ -108,10 +128,13 @@ fn check_function_signature(
                     "parameter mode recovery in a view, iterator or receiver signature",
                 )
             }
-        } else if d.name == "unknown-type" && recoverable_unknown_type(f, src, d) {
+        } else if (
+            name == "unknown-type"
+            && recoverable_unknown_type(f, src, file, names, mut diags.items[j])
+        ) {
             poison = true
-        } else if d.name != "missing-import" {
-            return signature_gap("signature type diagnostic `${d.name}` without checked recovery")
+        } else if name != "missing-import" {
+            return signature_gap("signature type diagnostic `${name}` without checked recovery")
         }
     }
     for p in sig.params {
@@ -122,7 +145,7 @@ fn check_function_signature(
     if !is_main && sig.ret == checked::ERR && !poison {
         return signature_gap("an unresolved function result type")
     }
-    let type_gap: ?String = sig.generic_signature_gap(scope, types)
+    let type_gap: ?String = sig.generic_signature_gap(scope[0..<generics], types)
     if type_gap != null {
         return signature_gap(type_gap.clone())
     }
@@ -140,6 +163,17 @@ fn check_function_signature(
     }
     if sig.has_interface_placement(types) {
         return signature_gap("interface placement in a signature")
+    }
+    if f.marks.len() != 0 && f.marks[0].c_call(src) == ast::CcallMark.Blocks {
+        let label: String
+        if written_owner != null {
+            label = "${written_owner.text(src)}.${f.name.text(src)}"
+        } else {
+            label = f.name.text(src).clone()
+        }
+        if !sig.check_blocks_signature(f, src, label, types, mut diags) {
+            return signature_gap("unported transport under `#c(blocks)`")
+        }
     }
     let public: bool = f.public && (owner == null || types.row(owner).public)
     if public && sig.exposes_private_type(types) {
@@ -172,7 +206,7 @@ fn check_function_signature(
         callee: Callee{
             slot: slot,
             types: own sig,
-            type_params: generic_scope_types(scope),
+            type_params: generic_scope_types(scope[0..<generics]),
             short: f.name.text(src).clone(),
             owner: owner,
             on_value: f.on_value,
@@ -190,12 +224,17 @@ fn check_function_signature(
     }
 }
 
-fn function_gap(src: diag::Source, f: ast::Fn) ?String {
+fn function_gap(src: diag::Source, f: ast::Fn, native: bool) ?String {
     if f.bodyless || f.local != null {
         return "local or bodyless function admission"
     }
-    if f.marks.len() != 0 && !admitted_c_mark(f.marks, src) {
-        return "a function mark other than a single `#c(never_blocks)`"
+    if f.marks.len() != 0 {
+        if f.marks.len() != 1 || f.marks[0].c_call(src) == null {
+            return "function marks other than a single `#c` mark"
+        }
+        if native && !admitted_c_mark(f.marks, src) {
+            return "blocking C marks in the native package image"
+        }
     }
     let name: String = f.name.text(src)
     if (
@@ -209,6 +248,50 @@ fn function_gap(src: diag::Source, f: ast::Fn) ?String {
         return "function name validation"
     }
     return null
+}
+
+// `blocks` checks the same thread transport as `spawn`. This path has no
+// native image: a checked declaration does not yet lower a pool handoff.
+fn (sig: SignatureTypes).check_blocks_signature(
+    f: ast::Fn,
+    src: diag::Source,
+    label: String,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) bool {
+    for i, p in sig.params {
+        if types.capability(p.type) == "std::Io" {
+            diags->add(
+                src,
+                p.start,
+                "blocks-io",
+                "`${label}` can run on another thread under `#c(blocks)`, so it can't take `${p.name}: std::Io`",
+                "use `#c(thread_bound)` to keep the C work on the caller's thread, or use `std::Io` in the caller and put the C work in a separate `#c(blocks)` function",
+            )
+            continue
+        }
+        if f.exported == null && !p.owned && !p.writable && types.is_func(p.type) {
+            let what: String
+            if i == 0 && f.on_value {
+                what = "receiver"
+            } else {
+                what = "parameter"
+            }
+            let written: String = f.params[i].type_name.text(src)
+            diags->add(
+                src,
+                p.start,
+                "blocks-callback",
+                "`${label}`'s ${what} `${p.name}` goes to another thread under `#c(blocks)`, but the callback may borrow values tied to the caller's thread",
+                "use `#c(thread_bound)` to keep the C work on the caller's thread, or take `${p.name}: own ${written}` and pass a declared function at each call",
+            )
+        }
+        if types.task_thread_bound(p.type) != null {
+            return false
+        }
+    }
+    let ret: ?checked::Type = sig.ret
+    return ret == null || types.task_thread_bound(ret.base()) == null
 }
 
 // The nominal declarations admitted here are non-generic structs and enums.
@@ -435,10 +518,31 @@ fn (input: BodyInput).poisoned_signature() bool {
     return input.result == checked::ERR || input.params.contains(checked::ERR)
 }
 
-// Missing bare names and members of the installed std root can poison
-// a formal or result. Other qualifiers can depend on bindings the cold
-// path still refuses, such as a type from the C header.
-fn recoverable_unknown_type(f: ast::Fn, src: diag::Source, d: diag::Diagnostic) bool {
+// Missing-module habit advice used while collecting imports, before the
+// signature type reader can report the other unresolved names in a file.
+fn import_type_advice(
+    path: String,
+    alias: ?String,
+    modules: Modules,
+    rows: package::Packages,
+) ?String {
+    match path.trim_prefix("std::") {
+        "rand", "rng", "rand_core" => {
+            return "write `import std::random`: use `random::PredictableGenerator.new(seed)` for predictable draws, or `random::below(n, io)` and `random::fill(mut buf, io)` when prediction is unsafe"
+        }
+        _ => return modules.import_fix(path, alias, rows)
+    }
+}
+
+// Missing bare names, members of the std root and recognized type habits
+// for missing modules can poison an ordinary parameter or result.
+fn recoverable_unknown_type(
+    f: ast::Fn,
+    src: diag::Source,
+    file: u32,
+    names: Declared,
+    d: mut diag::Diagnostic,
+) bool {
     if (
         f.owner != null
         || f.operator != null
@@ -449,45 +553,172 @@ fn recoverable_unknown_type(f: ast::Fn, src: diag::Source, d: diag::Diagnostic) 
     ) {
         return false
     }
+    let at: u32 = src.line_starts[usize(d.line) - 1] + d.col - 1
     for p in f.params {
-        if poisonable_type_name(src, p.type_name, d) {
+        if unknown_signature_name(src, p.type_name, at, file, names, mut d) {
             return true
         }
     }
     let ret: ?ast::Name = f.ret
-    return ret != null && poisonable_type_name(src, ret, d)
+    return ret != null && unknown_signature_name(src, ret, at, file, names, mut d)
 }
 
-fn poisonable_type_name(src: diag::Source, name: ast::Name, d: diag::Diagnostic) bool {
+fn unknown_signature_name(
+    src: diag::Source,
+    name: ast::Name,
+    at: u32,
+    file: u32,
+    names: Declared,
+    d: mut diag::Diagnostic,
+) bool {
     let text: String = name.text(src)
-    let at: u32 = src.line_starts[usize(d.line) - 1] + d.col - 1
     if at < name.start || at >= name.start + u32(text.len()) {
         return false
     }
     let source: String = src.text[usize(at)..]
-    let std_root: bool = source.starts_with("std::")
     let start: usize
-    if std_root {
+    if source.starts_with("std::") {
         start = 5
     } else {
         start = 0
     }
+    let end: usize = signature_ident_end(source, start)
+    if end == start {
+        return false
+    }
+    if !source[end..].starts_with("::") {
+        return true
+    }
+    let head: String = source[..<end]
+    if (
+        at != name.start
+        || head == "std"
+        || head == "c"
+        || names.files[usize(file)].lookup(names.modules, head) != null
+    ) {
+        return false
+    }
+    let fix: ?TypeFix = TypeSite.MissingModule.find(text)
+    if fix == null {
+        return false
+    }
+    d.message = "there is no type `${text}`: there is no module `${head}`"
+    d.fix = fix.text(names.imported(file, "std"))
+    d.edit->clear()
+    return true
+}
+
+fn signature_ident_end(text: String, start: usize) usize {
     var end: usize = start
-    for end < source.len() {
-        let b: u8 = source[end]
-        if (
-            !(
-                (b >= 'a' && b <= 'z')
-                || (b >= 'A' && b <= 'Z')
-                || (b >= '0' && b <= '9')
-                || b == '_'
-            )
-        ) {
-            break
-        }
+    for end < text.len() && ident_byte(text[end]) {
         end += 1
     }
-    return end > start && !source[end..].starts_with("::")
+    return end
+}
+
+// Bind C type atoms in the file with `import c`. The written-type reader
+// still composes them and checks their placement, modes and results.
+fn bind_signature_c(
+    f: ast::Fn,
+    src: diag::Source,
+    file: u32,
+    header: ForeignHeader,
+    types: mut TypeStore,
+    scope: mut List<Scoped>,
+) bool {
+    for p in f.params {
+        if !bind_signature_c_type(p.type_name, src, file, header, mut types, mut scope) {
+            return false
+        }
+    }
+    let ret: ?ast::Name = f.ret
+    return ret == null || bind_signature_c_type(ret, src, file, header, mut types, mut scope)
+}
+
+fn bind_signature_c_type(
+    written: ast::Name,
+    src: diag::Source,
+    file: u32,
+    header: ForeignHeader,
+    types: mut TypeStore,
+    scope: mut List<Scoped>,
+) bool {
+    let text: String = written.text(src)
+    var k: usize = 0
+    for k < text.len() {
+        if (
+            (k > 0 && (ident_byte(text[k - 1]) || text[k - 1] == ':'))
+            || !text[k..].starts_with("c::")
+        ) {
+            k += 1
+            continue
+        }
+        let end: usize = signature_ident_end(text, k + 3)
+        let name: String = text[(k + 3)..<end]
+        let full: String = text[k..<end]
+        var bound = false
+        for row in scope[0..] {
+            if row.name == full {
+                bound = true
+                break
+            }
+        }
+        if !bound {
+            let t: ?checked::Type = header.bind_signature_c_atom(
+                file,
+                name,
+                written.start + u32(k),
+                mut types,
+            )
+            if t == null {
+                return false
+            }
+            scope->push(Scoped{ name: full.clone(), type: t })
+        }
+        k = end
+    }
+    return true
+}
+
+fn (header: ForeignHeader).bind_signature_c_atom(
+    file: u32,
+    name: String,
+    at: u32,
+    types: mut TypeStore,
+) ?checked::Type {
+    let spelling: ?String = header.record_spelling(name)
+    if spelling != null {
+        let job: JobMark = types->begin()
+        var work = BodyWorkspace.new()
+        let t: checked::Type!BodyError = work->c_record_with_header(
+            mut types,
+            header,
+            SourceRef.File{ index: file },
+            spelling,
+            at,
+        )
+        if t.error != null {
+            types->abort(job)
+            return null
+        }
+        let layout: ?ForeignLayout = types.record_layout(t)
+        if layout == null || layout.unbuilt != null {
+            types->abort(job)
+            return null
+        }
+        types->publish(job)
+        return t
+    }
+    let td: ?u32 = header.typedefs.get(name)
+    if td == null {
+        return null
+    }
+    let t: ?checked::Type = header.type_of(header.table.typedefs()[usize(td)].value.type_)
+    if t == null || t == checked::VOID {
+        return null
+    }
+    types->use_c_name(header.number, name, false)
+    return t
 }
 
 // Body receipts can supply just types, without a collected package signature.
@@ -577,6 +808,7 @@ fn collect_package_signatures(
     first_slot: u32,
     packages: package::Packages,
     native: bool,
+    header: ?ForeignHeader,
     declared: mut Declared,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
@@ -619,6 +851,9 @@ fn collect_package_signatures(
                         f,
                         main_,
                         next_fn,
+                        native,
+                        header,
+                        packages,
                         mut declared,
                         mut types,
                         mut diags,
