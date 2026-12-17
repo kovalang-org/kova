@@ -11,6 +11,55 @@ fn (input: BodyInput).scalar_result(t: checked::Type) bool {
     return t.is_union() && scalar(t.union_value()) && input.enum_row(t.union_error(), false) != null
 }
 
+/// A discarded result is checked only after the call and its operands fit.
+/// An error of a supported local enum is either tested or passed up as-is.
+fn (w: mut BodyWorkspace)->drop_call_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let result: ?checked::Type = input.result_of(src, arena, node, target)
+    if result == null || !result.is_union() {
+        return false
+    }
+    if input.enum_row(result.union_error(), false) == null {
+        w.refused = "discarding an error without a supported error type and repair"
+        return BodyError.OutsideSlice
+    }
+    let caller: checked::Type = input.result ?? checked::VOID
+    let e: ast::Expr = arena.expr(node)
+    let text: String = source_of(src, arena, node)
+    let name: String = input.call_name(src, arena, node, target)
+    let message: String = "`${name}` returns ${diag::an(input.type_text(result))}, and its error can't be dropped unseen"
+    let test_fix: String = "test it: `if ${text}.error != null { … }`; to throw the error away on purpose, leave that block empty"
+    if w.test_body || (caller.is_union() && caller.union_error() == result.union_error()) {
+        if text.contains("::") {
+            w.refused = "a dropped-error edit that may need to requalify a module path"
+            return BodyError.OutsideSlice
+        }
+        let fixed: String = "try ${text}"
+        diags->add_edit(
+            src,
+            e.start,
+            "dropped-error",
+            own message,
+            "pass its error up: `${fixed}`; or ${test_fix}",
+            List<diag::Piece>.from([
+                diag::Piece{ start: e.start, end: e.end, text: own fixed, .. },
+            ]),
+        )
+    } else if caller.base().is_union() {
+        w.refused = "a discarded error that needs a typed binding and an error wrapper"
+        return BodyError.OutsideSlice
+    } else {
+        diags->add(src, e.start, "dropped-error", own message, own test_fix)
+    }
+    return true
+}
+
 fn (input: BodyInput).written_scalar_result(
     src: diag::Source,
     text: String,

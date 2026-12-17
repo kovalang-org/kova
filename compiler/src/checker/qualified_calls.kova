@@ -28,18 +28,23 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
     }
 }
 
-fn (s: mut TypeStore)->installed_signature(slot: u32, owner: ?u32) ?Callee!RowError {
-    return try s->bound_installed_signature(slot, owner, null)
+enum InstalledSignature {
+    Ready {
+        callee: Callee,
+    },
+    Unsupported {
+        reason: String,
+    },
 }
 
-fn (s: mut TypeStore)->bound_installed_signature(
+fn (s: mut TypeStore)->installed_signature(
     slot: u32,
     owner: ?u32,
     binding: ?checked::Type,
-) ?Callee!RowError {
+) InstalledSignature!RowError {
     let prefix: ?Prefix = s.installed()
     if prefix == null {
-        return null
+        return InstalledSignature.Unsupported{ reason: "an installed call without a prefix" }
     }
     let row: []u8 = try prefix.signature_bytes(slot)
     var c = In{ form: RefForm.Image, .. }
@@ -48,12 +53,16 @@ fn (s: mut TypeStore)->bound_installed_signature(
     try c->flag(row)  // exported
     let short: String = try c->text(row)
     if try c->flag(row) || try c->flag(row) || try c->maybe_word(row) != owner {
-        return null  // main, operator or another owner
+        return InstalledSignature.Unsupported{
+            reason: "an installed entry point, operator or mismatched owner",
+        }
     }
     try c->maybe_text(row)
     let on_value: bool = try c->flag(row)
     if try c->flag(row) || try c->flag(row) {
-        return null  // misdeclared or shape error
+        return InstalledSignature.Unsupported{
+            reason: "an installed function with an invalid declaration shape",
+        }
     }
     let src: SourceRef = try c->source(row)
     try c->word(row)  // name start
@@ -75,64 +84,70 @@ fn (s: mut TypeStore)->bound_installed_signature(
         signature.ret = try c->type(row)
     }
     signature.ret_at = try c->maybe_word(row)
-    if (
-        try c->flag(row)
-        || try c->maybe_word(row) != null
-        || try c->flag(row)
-        || try c->byte(row) != 0
-        || try c->flag(row)
-        || try c->flag(row)
-        || try c->flag(row)
-    ) {
-        return null  // iterator, view, place, must-use, C mark or reader
+    let iterates: bool = try c->flag(row)
+    let view: ?u32 = try c->maybe_word(row)
+    let view_error: bool = try c->flag(row)
+    let place: u8 = try c->byte(row)
+    let must_use: bool = try c->flag(row)
+    let c_mark: ?u8
+    if try c->flag(row) {
+        c_mark = try c->byte(row)
+    } else {
+        c_mark = null
+    }
+    let reader: bool = try c->flag(row)
+    if reader || must_use {
+        return InstalledSignature.Unsupported{
+            reason: "an installed call whose result must be kept",
+        }
+    }
+    // A never-blocking wrapper has the ordinary Kova call contract.
+    if c_mark != null && c_mark != 0 {
+        return InstalledSignature.Unsupported{
+            reason: "an installed C wrapper with a blocking or thread-bound call contract",
+        }
+    }
+    if view_error || (view != null && place != 1) || (place != 0 && place != 1) {
+        return InstalledSignature.Unsupported{
+            reason: "an installed result with an unported read-only or optional place origin",
+        }
     }
     let parameters: usize = try c->count(row)
+    var params = List<checked::Type>.new()
+    for _ in 0..<parameters {
+        params->push(try c->type(row))
+    }
+    // The signature records which parameters come from the owner, even
+    // when the method strengthens their constraints under its own names.
+    let owner_count: u64 = try c->wide(row)
     let args: List<checked::Type> = List<checked::Type>.from(s.owner_arguments(binding))
-    if parameters != args.len() {
-        return null  // type parameters of the function itself are not bound by the owner
+    if u64(parameters) != owner_count {
+        return InstalledSignature.Unsupported{
+            reason: "an installed call needing function type argument inference",
+        }
+    }
+    if owner_count != u64(args.len()) {
+        return InstalledSignature.Unsupported{
+            reason: "an installed call without all of its owner's type arguments",
+        }
     }
     if binding != null {
-        if owner == null {
-            return null
-        }
-        var params = List<checked::Type>.new()
-        for _ in 0..<parameters {
-            params->push(try c->type(row))
-        }
-        // A value receiver may add bounds to the declaration's parameters,
-        // as for a slice's numeric reductions.
-        if on_value {
-            if signature.params.len() == 0 {
-                return null
-            }
-            let receiver: checked::Type = s->demand_type(signature.params[0].type)
-            try s.prefix_status()
-            let i: ?u32 = receiver.named_index()
-            if i == null || receiver.depth() != 0 {
-                return null
-            }
-            let pattern: TypeRow = s.row(i)
-            if pattern.decl(i) != owner || !same_types(pattern.args, params) {
-                return null
-            }
-        } else {
-            let declared: TypeRow = try prefix.type_row(owner)
-            if !same_types(declared.args, params) {
-                return null
-            }
-        }
         for k, p in params {
             s->demand_type(p)
             try s.prefix_status()
             if !s.installed_owner_argument(p, args[k]) {
-                return null
+                return InstalledSignature.Unsupported{
+                    reason: "an installed owner argument with an unchecked constraint",
+                }
             }
         }
         for i in 0..<signature.params.len() {
             signature.params[i].type = s->subst(signature.params[i].type, params, args)
             if signature.params[i].type == checked::ERR {
                 try s.prefix_status()
-                return null
+                return InstalledSignature.Unsupported{
+                    reason: "an installed signature with a type that cannot be substituted",
+                }
             }
         }
         let result: ?checked::Type = signature.ret
@@ -140,7 +155,9 @@ fn (s: mut TypeStore)->bound_installed_signature(
             signature.ret = s->subst(result, params, args)
             if signature.ret == checked::ERR {
                 try s.prefix_status()
-                return null
+                return InstalledSignature.Unsupported{
+                    reason: "an installed signature with a type that cannot be substituted",
+                }
             }
         }
     }
@@ -152,14 +169,25 @@ fn (s: mut TypeStore)->bound_installed_signature(
         s->demand_type(ret)
     }
     try s.prefix_status()
-    return Callee{
-        slot: slot,
-        types: own signature,
-        short: own short,
-        owner: owner,
-        on_value: on_value,
-        access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
-        ..
+    let result_place: checked::ResultPlace
+    if place == 1 {
+        result_place = checked::ResultPlace.Whole
+    } else {
+        result_place = checked::ResultPlace.None
+    }
+    return InstalledSignature.Ready{
+        callee: Callee{
+            slot: slot,
+            types: own signature,
+            short: own short,
+            owner: owner,
+            on_value: on_value,
+            iterator_: iterates,
+            view: view,
+            place: result_place,
+            access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
+            ..
+        },
     }
 }
 
@@ -325,16 +353,7 @@ fn (w: mut BodyWorkspace)->module_call(
             w.refused = "a qualified call without a collected function signature"
             return BodyError.OutsideSlice
         }
-        let read: ?Callee!RowError = input.types->installed_signature(slot, null)
-        if read.error != null {
-            return BodyError.PrefixDamage
-        }
-        let callee: ?Callee = own read
-        if callee == null {
-            w.refused = "an installed module function with generic parameters, a marked result or a special calling mode"
-            return BodyError.OutsideSlice
-        }
-        input->cache_qualified(key, own callee)
+        try w->cache_installed_signature(mut input, key, slot, null, null)
     }
     let callee: ?Callee = input.qualified.get(key)
     if callee == null || !input.reaches_member(src, callee.access) {
@@ -532,16 +551,7 @@ fn (w: mut BodyWorkspace)->installed_target(
     }
     let key: u64 = (binding << 32) | u64(slot)
     if input.qualified.get(key) == null {
-        let read: ?Callee!RowError = input.types->bound_installed_signature(slot, owner, instance)
-        if read.error != null {
-            return BodyError.PrefixDamage
-        }
-        let callee: ?Callee = own read
-        if callee == null {
-            w.refused = "an installed signature with unported marks, owner bindings or constraints"
-            return BodyError.OutsideSlice
-        }
-        input->cache_qualified(key, own callee)
+        try w->cache_installed_signature(mut input, key, slot, owner, instance)
     }
     let found: ?Callee = input.qualified.get(key)
     if found == null || found.on_value != receiver || !input.reaches_member(src, found.access) {
@@ -560,6 +570,27 @@ fn (w: mut BodyWorkspace)->installed_target(
         return BodyError.OutsideSlice
     }
     return CallRef.Qualified{ key: key, receiver: receiver, binding: instance }
+}
+
+fn (w: mut BodyWorkspace)->cache_installed_signature(
+    input: mut BodyInput,
+    key: u64,
+    slot: u32,
+    owner: ?u32,
+    instance: ?checked::Type,
+) !BodyError {
+    let read: InstalledSignature!RowError = input.types->installed_signature(slot, owner, instance)
+    if read.error != null {
+        return BodyError.PrefixDamage
+    }
+    let signature: InstalledSignature = own read
+    match signature {
+        InstalledSignature.Ready => input->cache_qualified(key, own signature.callee)
+        InstalledSignature.Unsupported => {
+            w.refused = own signature.reason
+            return BodyError.OutsideSlice
+        }
+    }
 }
 
 /// The installed declaration of a method on a built-in value, rather than

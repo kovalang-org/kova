@@ -788,60 +788,8 @@ fn (w: mut BodyWorkspace)->call_target(
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
-    if (
-        result != null && !applied && !input.passes(result, false) && !place_call && missing == null
-    ) {
-        let task_result_type: bool = (
-            (w.is_task(node) || w.task_probe == node)
-            && result.is_union()
-            && (error_only(result) || scalar(result.union_value()))
-        )
-        let record_result: bool = (
-            callee != null
-            && (
-                (
-                    target.skipped() == 0
-                    && callee.owner != null
-                    && (self_result || input.record_row(result) != null)
-                )
-                || (!generic && !task && callee.view == null && input.part_owner(result))
-            )
-            && (!line || input.plain_type(result))
-        )
-        let mutex_result: bool = (
-            callee != null
-            && callee.view == null
-            && !generic
-            && !line
-            && !task
-            && input.types.mutex_info(result) != null
-        )
-        if (
-            !task_result_type
-            && !(
-                input.scalar_result(result)
-                && !line
-                && !generic
-                && !task
-                && callee != null
-                && callee.view == null
-            )
-            && !record_result
-            && !mutex_result
-            && !input.fixed_signature_result(callee, result, line, generic, task)
-            && !(task && input.types.capability(result) != null)
-            && !target.stream_result(line, result)
-        ) {
-            if (
-                input.types.file_handle(result) != FileHandle.Reader
-                || !w.read_habit_receiver(src, arena, node)
-            ) {
-                w.refused = "a call of a function that returns a type other than an integer, a `bool` or a raw pointer, or a task with another result type"
-                return BodyError.OutsideSlice
-            }
-            // The type chooses a repair; this does not admit temporary file storage.
-            w->note_fact_gap("a returned file reader used by a rejected method call")
-        }
+    if result != null && !applied && !place_call && missing == null {
+        try w->check_call_result(src, arena, input, node, target, callee, result, self_result, line)
     }
     for arg in args {
         match arena.expr(arg).kind {
@@ -1065,6 +1013,93 @@ fn (w: mut BodyWorkspace)->call_target(
         seek_generic_argument(arena, args, mut pending)
     }
     return CallStart.Args{ pending: pending }
+}
+
+/// An ordinary by-value result needs no origin loan. Reuse the same
+/// copy and result shapes that the body and its fact builder understand.
+fn (input: BodyInput).ordinary_call_result(callee: ?Callee, t: checked::Type) bool {
+    if callee != null && (callee.view != null || callee.iterator_) {
+        return false
+    }
+    return (
+        t.is_float()
+        || t.is_lanes()
+        || (callee == null && input.plain_call_value(t))
+        || input.fixed_plain_value(callee, t)
+        || input.scalar_result(t)
+        || (error_only(t) && input.enum_row(t.union_error(), false) != null)
+    )
+}
+
+fn (w: mut BodyWorkspace)->check_call_result(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    callee: ?Callee,
+    result: checked::Type,
+    self_result: bool,
+    line: bool,
+) !BodyError {
+    let task: bool = w.is_task(node)
+    let generic: bool = callee != null && callee.type_params.len() != 0
+    if (
+        input.passes(result, false)
+        || target.stream_result(line, result)
+        || input.fixed_signature_result(callee, result, line, generic, task)
+    ) {
+        return
+    }
+    if task || w.task_probe == node {
+        if result.is_union() && (error_only(result) || scalar(result.union_value())) {
+            return
+        }
+        if (
+            task
+            && (input.types.capability(result) != null || input.fixed_plain_value(callee, result))
+        ) {
+            return
+        }
+        w.refused = "a task result without supported storage or error transport"
+        return BodyError.OutsideSlice
+    }
+    // Pointer expressions can be checked even where standalone call facts
+    // for transporting the result are not emitted yet.
+    if input.pointer_data(result) || input.ordinary_call_result(callee, result) {
+        return
+    }
+    if callee != null {
+        if (
+            target.skipped() == 0
+            && callee.owner != null
+            && (self_result || input.record_row(result) != null)
+            && (!line || input.plain_type(result))
+        ) {
+            return
+        }
+        if !line && callee.view == null && !generic {
+            if input.part_owner(result) || input.types.mutex_info(result) != null {
+                return
+            }
+        }
+    }
+    if (
+        input.types.file_handle(result) == FileHandle.Reader
+        && w.read_habit_receiver(src, arena, node)
+    ) {
+        // The type chooses a repair; this does not admit temporary file storage.
+        w->note_fact_gap("a returned file reader used by a rejected method call")
+        return
+    }
+    if callee != null && callee.view != null {
+        w.refused = "a call returning a view without supported result provenance"
+    } else if result.is_union() {
+        w.refused = "a fallible call without supported success or error storage"
+    } else {
+        w.refused = "a call returning `${input.type_text(result)}` without supported value transport"
+    }
+    return BodyError.OutsideSlice
 }
 
 fn written_call_types(arena: ast::Arena, node: ast::ExprRef) ?ast::TypeArgs in arena {
@@ -1567,9 +1602,11 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
 
 fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked::Type {
     match arena.expr(arg.strip_parens(arena)).kind {
-        ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Binary, ast::ExprKind.Null => {
-            return param
-        }
+        ast::ExprKind.Int,
+        ast::ExprKind.Float,
+        ast::ExprKind.Binary,
+        ast::ExprKind.Null,
+        ast::ExprKind.String => return param
         ast::ExprKind.Name => {
             if scalar_optional(param) {
                 return param
@@ -1719,7 +1756,9 @@ fn (w: mut BodyWorkspace)->call_started(
                     mut diags,
                 )
             } else if line {
-                w->append(base, checked::Stmt.Call{ call: start.call })
+                if !try w->drop_call_error(src, arena, input, node, start.target, mut diags) {
+                    w->append(base, checked::Stmt.Call{ call: start.call })
+                }
             } else {
                 value.* = try w->call_value(
                     mut out,
@@ -2056,7 +2095,11 @@ fn (w: mut BodyWorkspace)->call_argument(
         && input.types.slice_item(p.type) != null
     ) {
         let item: ?checked::Type = input.types.slice_item(p.type)
-        if t == checked::STRING && item == checked::TYPE_U8 && reference_place(out, v) != null {
+        if (
+            t == checked::STRING
+            && item == checked::TYPE_U8
+            && (operand.intent.static_string || reference_place(out, v) != null)
+        ) {
             arg = out->add_expr(
                 checked::Expr{ type: p.type, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
             )
@@ -2188,7 +2231,9 @@ fn (w: mut BodyWorkspace)->call_argument(
         return
     }
     if rest.line {
-        w->append(base, checked::Stmt.Call{ call: made })
+        if !try w->drop_call_error(src, arena, input, rest.node, rest.target, mut diags) {
+            w->append(base, checked::Stmt.Call{ call: made })
+        }
         return
     }
     value.* = try w->call_value(
