@@ -277,11 +277,32 @@ fn (w: mut BodyWorkspace)->field_start(
     arena: ast::Arena,
     input: mut BodyInput,
     node: ast::ExprRef,
+    want: ?checked::Type,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Field => {
+            let constant: ?checked::ExprId = w.parameter_constant(mut out, src, arena, input, node)
+            if constant != null {
+                return constant
+            }
+            let number: ?checked::Type = try w.number_type_named(src, arena, input, kind.object)
+            if number != null {
+                let member: ?checked::ExprId = try w->number_member(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    node,
+                    number,
+                    want,
+                    mut diags,
+                )
+                if member != null {
+                    return member
+                }
+            }
             if kind.colons || kind.arrow != null {
                 w.refused = "a field read written with `::` or `->`"
                 return BodyError.OutsideSlice
@@ -1461,13 +1482,24 @@ fn (w: mut BodyWorkspace)->method_on(
             }
             // Any receiver is borrowed as a slice of all its items, as an
             // argument is: a temporary owner is dropped after the full
-            // expression (the seal's borrow_run).
+            // expression (the seal's borrow_run). A list a `mut` receiver
+            // takes is borrowed by its place (`call_place`).
             let item: ?checked::Type = input.types.buffer_item(t)
             if item == null {
                 w.refused = "an inherited slice method on a receiver without items"
                 return BodyError.OutsideSlice
             }
-            receiver = try w->run_as_slice(mut out, mut input, v, item)
+            let callee: ?Callee = input.callee(src, arena, node, target)
+            if callee != null && callee.types.params[0].writable {
+                if !receiver_arrow(arena, node) {
+                    // Zig's `missing-arrow` names the generic head, `[]T.sort`.
+                    w.refused = "a writable inherited slice method called without `->`"
+                    return BodyError.OutsideSlice
+                }
+                receiver = v
+            } else {
+                receiver = try w->run_as_slice(mut out, mut input, v, item)
+            }
         } else {
             receiver = v
         }
