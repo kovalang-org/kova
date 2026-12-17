@@ -1,12 +1,12 @@
-//! Data-call habits acquire the first argument's type on the existing call
-//! worklist. Other arguments are checked in order for their own diagnostics.
+//! Call habits that need an operand's type use the existing call worklist.
+//! All arguments are checked in order for their own diagnostics.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
-// Keep the chosen rule and one type word on the continuation, not a copy
-// of the arguments or the call's spelling.
+// Keep the chosen rule and the types the rule needs on the continuation,
+// not a copy of the arguments or the call's spelling.
 enum DataHabit {
     Utf8,
     Ascii,
@@ -22,12 +22,16 @@ enum DataHabit {
     Digest {
         job: DigestJob,
     },
+    Http {
+        job: HttpHabit,
+    },
 }
 
 struct DataHabitCheck {
     rule: DataHabit,
     module: bool,
     first: checked::Type = checked::ERR,
+    second: checked::Type = checked::ERR,
     countable_part: bool = false,
 }
 
@@ -35,10 +39,13 @@ fn (check: mut DataHabitCheck)->argument(out: checked::Bodies, at: u32, v: check
     let value: checked::Expr = out.expr(v)
     if at == 0 {
         check.first = value.type
-    } else if at == 1 && check.rule.counts_text() && value.type == checked::STRING {
-        match value.kind {
-            checked::ExprKind.String => check.countable_part = !value.kind.text.is_empty()
-            _ => check.countable_part = true
+    } else if at == 1 {
+        check.second = value.type
+        if check.rule.counts_text() && value.type == checked::STRING {
+            match value.kind {
+                checked::ExprKind.String => check.countable_part = !value.kind.text.is_empty()
+                _ => check.countable_part = true
+            }
         }
     }
 }
@@ -62,11 +69,15 @@ fn (w: mut BodyWorkspace)->start_data_habit(
 ) CallStart!BodyError {
     var check = DataHabitCheck{ rule: rule, module: s.module != null, .. }
     if args.len() > 0 {
-        match arena.expr(alone_operand(arena, args[0]).strip_parens(arena)).kind {
-            ast::ExprKind.String => check.first = checked::STRING
-            ast::ExprKind.Char => check.first = checked::TYPE_U8
-            _ => {}
+        check.first = habit_literal_type(arena, args[0])
+    }
+    match rule {
+        DataHabit.Http => {
+            if args.len() > 1 {
+                check.second = habit_literal_type(arena, args[1])
+            }
         }
+        _ => {}
     }
     if rule.counts_text() && args.len() == 2 {
         let part: ast::ExprKind = arena.expr(alone_operand(arena, args[1]).strip_parens(arena)).kind
@@ -96,6 +107,10 @@ fn (w: mut BodyWorkspace)->start_data_habit(
             alone.callbacks = true
             alone.skip = rule.job.skip
         }
+        DataHabit.Http => {
+            alone.io_text = true
+            alone.callbacks = rule.job.allows_callback()
+        }
         _ => {}
     }
     let first: ?u32 = try w->first_habit_arg(arena, alone, args)
@@ -107,6 +122,14 @@ fn (w: mut BodyWorkspace)->start_data_habit(
     return CallStart.Alone{ alone: alone, first: args[usize(first)] }
 }
 
+fn habit_literal_type(arena: ast::Arena, arg: ast::ExprRef) checked::Type {
+    match arena.expr(alone_operand(arena, arg).strip_parens(arena)).kind {
+        ast::ExprKind.String => return checked::STRING
+        ast::ExprKind.Char => return checked::TYPE_U8
+        _ => return checked::ERR
+    }
+}
+
 fn (w: mut BodyWorkspace)->finish_data_habit(
     src: diag::Source,
     arena: ast::Arena,
@@ -115,15 +138,25 @@ fn (w: mut BodyWorkspace)->finish_data_habit(
     check: DataHabitCheck,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
+    let rule: DataHabit = check.rule
+    let receiver: bool
+    match rule {
+        DataHabit.Http => receiver = rule.job.on_receiver()
+        _ => receiver = false
+    }
     let shape: HabitShape
-    match arena.expr(alone.node).kind {
-        ast::ExprKind.Call => shape = HabitShape.bare(src, arena, alone.node)
-        _ => {
-            let qualified: ?HabitShape = try w->qualified_shape(src, arena, input, alone.node)
-            if qualified == null {
-                panic("a data habit lost its call shape")
+    if receiver {
+        shape = http_receiver_shape(src, arena, alone.node)
+    } else {
+        match arena.expr(alone.node).kind {
+            ast::ExprKind.Call => shape = HabitShape.bare(src, arena, alone.node)
+            _ => {
+                let qualified: ?HabitShape = try w->qualified_shape(src, arena, input, alone.node)
+                if qualified == null {
+                    panic("a data habit lost its call shape")
+                }
+                shape = own qualified
             }
-            shape = own qualified
         }
     }
     var s: HabitShape = own shape
@@ -163,6 +196,18 @@ fn (w: mut BodyWorkspace)->data_report(
             return try w->encoding_report(src, arena, input, s, args, line, rule.job, check.first)
         }
         DataHabit.Digest => return try w->digest_report(src, arena, input, s, rule.job)
+        DataHabit.Http => {
+            return try w->http_report(
+                src,
+                arena,
+                input,
+                s,
+                args,
+                rule.job,
+                check.first,
+                check.second,
+            )
+        }
     }
 }
 

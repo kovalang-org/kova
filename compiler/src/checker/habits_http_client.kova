@@ -1,0 +1,435 @@
+//! HTTP client habits on free calls, on checked receivers and on a send
+//! with an obsolete hop count. Check the operands before writing the repair.
+
+import std
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+const HTTP_ENCODE_PAIRS: String = "for a query, build `http::Params` and write `request->set_query(params)`; for a form body write `http::ClientRequest.form(method, url, params)`; for one path segment write `http::percent_encode(text)`"
+const HTTP_REDIRECT: String = "write `client.send_following_redirects(request, io.within(5s))` to follow up to 10 redirects; to approve each hop yourself, use `send` and read `response.headers.first(\"location\")`"
+
+enum HttpHabit {
+    FreeSend,
+    ClientSend,
+    QueryParse,
+    Urlencode,
+    LimitReader,
+    Query,
+    Encode,
+    BodyPrefix {
+        response: bool,
+    },
+    RedirectSwitch,
+    RedirectCount,
+}
+
+fn (job: HttpHabit).on_receiver() bool {
+    match job {
+        HttpHabit.FreeSend, HttpHabit.QueryParse, HttpHabit.Urlencode, HttpHabit.LimitReader => {
+            return false
+        }
+        _ => return true
+    }
+}
+
+/// These rows check each operand as an independent argument, allowing a
+/// function value and leaving an anonymous function for a signature to check.
+fn (job: HttpHabit).allows_callback() bool {
+    match job {
+        HttpHabit.QueryParse, HttpHabit.Urlencode, HttpHabit.Encode => return true
+        _ => return false
+    }
+}
+
+fn (types: TypeStore).http_type(t: checked::Type) ?String in types {
+    let row: ?u32 = types.std_value_row(t)
+    if row == null {
+        return null
+    }
+    let name: String = types.row(row).name
+    if parser::is_one_of(
+        name,
+        [
+            "http::Client",
+            "http::ClientRequest",
+            "http::Params",
+            "http::Body",
+            "http::ClientResponse",
+        ],
+    ) {
+        return name
+    }
+    return null
+}
+
+fn http_verb(name: String) ?String {
+    for verb in ["Get", "Head", "Post", "Put", "Delete", "Patch", "Options"] {
+        if ascii::equal_ignore_case(verb, name) {
+            return verb.clone()
+        }
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->http_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    line: bool,
+    handler: String,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let job: HttpHabit
+    match handler {
+        "net.query_parse" => job = HttpHabit.QueryParse
+        "net.urlencode_call" => job = HttpHabit.Urlencode
+        "net.limit_reader_call" => job = HttpHabit.LimitReader
+        _ => {
+            if (
+                http_verb(s.name) == null
+                && !parser::is_one_of(
+                    s.name,
+                    ["fetch", "request", "NewRequest", "Do", "Client", "send", "Send"],
+                )
+            ) {
+                w.refused = "an HTTP server or cookie call"
+                return BodyError.OutsideSlice
+            }
+            job = HttpHabit.FreeSend
+        }
+    }
+    return try w->start_data_habit(
+        src,
+        arena,
+        input,
+        s,
+        call_args(arena, s.node),
+        line,
+        DataHabit.Http{ job: job },
+        mut diags,
+    )
+}
+
+fn http_receiver_shape(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) HabitShape {
+    let e: ast::Expr = arena.expr(node)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            return HabitShape{
+                form: HabitForm.Dot,
+                qualifier: source_of(src, arena, e.kind.object),
+                name: e.kind.name.text(src).clone(),
+                node: node,
+                at: e.start,
+                name_at: e.kind.name.start,
+                ..
+            }
+        }
+        _ => panic("an HTTP receiver habit needs a method call")
+    }
+}
+
+fn (w: mut BodyWorkspace)->http_method(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+    line: bool,
+    installed: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let ty: ?String = input.types.http_type(t)
+    if ty == null {
+        return null
+    }
+    let s: HabitShape = http_receiver_shape(src, arena, node)
+    let args: []ast::ExprRef = call_args(arena, node)
+    let job: HttpHabit
+    if installed {
+        if (
+            src.in_std
+            || ty != "http::Client"
+            || s.name != "send_following_redirects"
+            || args.len() != 3
+        ) {
+            return null
+        }
+        job = HttpHabit.RedirectCount
+    } else if (
+        ty == "http::Client"
+        && parser::is_one_of(s.name, ["follow_redirects", "allow_redirects", "CheckRedirect"])
+    ) {
+        job = HttpHabit.RedirectSwitch
+    } else if (
+        ty == "http::Client"
+        && (
+            http_verb(s.name) != null
+            || parser::is_one_of(s.name, ["fetch", "request", "do", "Do", "execute", "call"])
+        )
+    ) {
+        job = HttpHabit.ClientSend
+    } else if ty == "http::ClientRequest" && s.name == "query" {
+        job = HttpHabit.Query
+    } else if ty == "http::Params" && (s.name == "encode" || s.name == "urlencode") {
+        job = HttpHabit.Encode
+    } else if (
+        (ty == "http::Body" || ty == "http::ClientResponse")
+        && (s.name == "read_first" || (ty == "http::ClientResponse" && s.name == "read_up_to"))
+    ) {
+        job = HttpHabit.BodyPrefix{ response: ty == "http::ClientResponse" }
+    } else {
+        return null
+    }
+    return try w->start_data_habit(
+        src,
+        arena,
+        input,
+        s,
+        args,
+        line,
+        DataHabit.Http{ job: job },
+        mut diags,
+    )
+}
+
+/// An operand's spelling without its argument mode mark.
+fn http_arg(
+    src: diag::Source,
+    arena: ast::Arena,
+    args: []ast::ExprRef,
+    n: usize,
+    fallback: String,
+) String {
+    if n >= args.len() {
+        return fallback.clone()
+    }
+    return source_of(src, arena, alone_operand(arena, args[n]))
+}
+
+enum HttpExample implements std::Equality {
+    Known,
+    Unresolved,
+    NeedsJson,
+}
+
+struct HttpRequestFix {
+    text: String,
+    typing: HttpExample,
+}
+
+fn (w: BodyWorkspace).http_request_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    args: []ast::ExprRef,
+    name: String,
+    q: String,
+    first: checked::Type,
+    second: checked::Type,
+) HttpRequestFix {
+    let url: String = http_arg(src, arena, args, 0, "url")
+    if input.types.http_type(first) == "http::ClientRequest" {
+        return HttpRequestFix{ text: own url, typing: HttpExample.Known }
+    }
+    let verb: ?String = http_verb(name)
+    let chosen: String = verb.clone() ?? "Get"
+    let method_value: String = "${q}::Method.${chosen}"
+    let constructor: String = "${q}::ClientRequest"
+    let owned: String
+    if url.ends_with(")") || url.starts_with("\"") {
+        owned = url.clone()
+    } else if args.len() != 0 && http_default_url(arena, args[0]) {
+        owned = "(${url}).clone()"
+    } else {
+        owned = "${url}.clone()"
+    }
+    let local: ?usize = w.find_local(src, "url")
+    let known_url: bool = (
+        first == checked::STRING
+        || (args.len() == 0 && local != null && w.decls[local].type == checked::STRING)
+    )
+    var typing: HttpExample = HttpExample.Unresolved
+    if known_url {
+        typing = HttpExample.Known
+    }
+    if args.len() > 2 && verb != null && chosen != "Get" {
+        let body: String = http_arg(src, arena, args, 1, "body")
+        if second == checked::STRING {
+            return HttpRequestFix{
+                text: "${constructor}.bytes(${method_value}, ${owned}, \"application/json\", ${body})",
+                typing: typing,
+            }
+        }
+        // A bare number cannot infer the generic JSON argument. A typed
+        // document needs the serde check to type the example binding.
+        typing = HttpExample.Unresolved
+        if known_url && second != checked::ERR {
+            typing = HttpExample.NeedsJson
+        }
+        return HttpRequestFix{
+            text: "${constructor}.json(${method_value}, ${owned}, ${body})",
+            typing: typing,
+        }
+    }
+    return HttpRequestFix{ text: "${constructor}.new(${method_value}, ${owned})", typing: typing }
+}
+
+// A clone after a default would copy only its right operand.
+fn http_default_url(arena: ast::Arena, arg: ast::ExprRef) bool {
+    let kind: ast::ExprKind = arena.expr(alone_operand(arena, arg)).kind
+    match kind {
+        ast::ExprKind.Binary => return kind.op == ast::BinOp.Default
+        _ => return false
+    }
+}
+
+fn (w: mut BodyWorkspace)->http_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    job: HttpHabit,
+    first: checked::Type,
+    second: checked::Type,
+) diag::Diagnostic!BodyError {
+    let name: String = s.name
+    let x: String = s.qualifier
+    let message: String
+    let fix: String
+    var at: u32 = s.name_at
+    var rule = "unknown-function"
+    match job {
+        HttpHabit.FreeSend => {
+            let request: HttpRequestFix = w.http_request_fix(
+                src,
+                arena,
+                input,
+                args,
+                name,
+                "http",
+                first,
+                second,
+            )
+            let can_type: bool = (
+                w.has_named_io(src, input)
+                && input.scope.binding(input.modules.find("std::http")) == "http"
+            )
+            if can_type && request.typing == HttpExample.NeedsJson {
+                w.refused = "typing the HTTP send example requires checking its JSON payload"
+                return BodyError.OutsideSlice
+            }
+            let response: String
+            if can_type && request.typing == HttpExample.Known {
+                response = "response: http::ClientResponse"
+            } else {
+                response = "response"
+            }
+            at = s.at
+            message = "there is no `${s.what()}`: a request goes through a client, one value for the program that keeps its connections, and `client.send(request, io)` returns at the response's head"
+            fix = "make the client once, `let client = http::Client.new(http::ClientConfig.standard())`, pass it where requests are sent, and write `var ${response} = try client.send(${request.text}, io.within(5s))`; then test `response.status` and read `response.body->read_all(limit, io)`"
+        }
+        HttpHabit.ClientSend => {
+            let bind: FixModule = input.scope.fix_module(input.modules, "std::http")
+            let request: HttpRequestFix = w.http_request_fix(
+                src,
+                arena,
+                input,
+                args,
+                name,
+                bind.name,
+                first,
+                second,
+            )
+            let replacement: HabitFix = HabitFix.whole(
+                src,
+                arena,
+                s.node,
+                "${x}.send(${request.text}, io.within(5s))",
+            )
+            let error: diag::Diagnostic = habit_error(
+                src,
+                at,
+                rule,
+                "`http::Client` has no function `${name}`: every request is an `http::ClientRequest`, its method an `http::Method`, sent by `send`, which returns at the response's head",
+                "",
+            )
+            return try w->habit_io_fix(
+                src,
+                input,
+                own replacement,
+                "",
+                bind,
+                true,
+                false,
+                own error,
+            )
+        }
+        HttpHabit.QueryParse => {
+            message = "there is no `${s.what()}`: a request's query is already decoded, and reading a form needs the request's media type and a body limit"
+            fix = "read `req.query`, or, for a form body, write `let form = try req->read_form(limit, io)` before any read of `req.body`"
+        }
+        HttpHabit.Urlencode => {
+            message = "there is no `${s.what()}`: a path segment, a query and a form are encoded where they are used"
+            fix = HTTP_ENCODE_PAIRS
+        }
+        HttpHabit.LimitReader => {
+            let real_body: bool = args.len() == 2 && input.types.http_type(first) == "http::Body"
+            let body: String
+            let n: String
+            if real_body {
+                body = http_arg(src, arena, args, 0, "body")
+                n = http_arg(src, arena, args, 1, "n")
+            } else {
+                body = "body"
+                n = "n"
+            }
+            message = "there is no `${s.what()}`: an HTTP body's read takes its byte limit directly"
+            fix = "for an HTTP body, write `try ${body}->read_up_to(${n}, io_request)` for a prefix, or `read_all(limit, io_request)` if a longer body should be an error"
+        }
+        HttpHabit.Query => {
+            let params: String
+            if args.len() == 1 && input.types.http_type(first) == "http::Params" {
+                params = http_arg(src, arena, args, 0, "params")
+            } else {
+                params = "params"
+            }
+            message = "`http::ClientRequest` has no function `query`: `set_query` replaces the query without changing a fragment"
+            fix = "on a `var` request, write `${x}->set_query(${params})` with the pairs in `http::Params`"
+        }
+        HttpHabit.Encode => {
+            message = "`http::Params` has no function `${name}`: the query or form is encoded by the request"
+            fix = HTTP_ENCODE_PAIRS
+        }
+        HttpHabit.BodyPrefix => {
+            let ty: String
+            let body: String
+            if job.response {
+                ty = "http::ClientResponse"
+                body = "${x}.body"
+            } else {
+                ty = "http::Body"
+                body = x.clone()
+            }
+            let n: String = http_arg(src, arena, args, 0, "n")
+            let capability: String = http_arg(src, arena, args, 1, "io_request")
+            message = "`${ty}` has no function `${name}`: `http::Body.read_up_to` reads at most the requested number of bytes and leaves the rest unread"
+            fix = "write `try ${body}->read_up_to(${n}, ${capability})` (a response body needs an `io` with a time limit)"
+        }
+        HttpHabit.RedirectSwitch => {
+            message = "`http::Client` has no function `${name}`: following redirects is a choice at the send, not a client setting"
+            fix = HTTP_REDIRECT
+        }
+        HttpHabit.RedirectCount => {
+            at = s.at
+            rule = "argument-count"
+            message = "`send_following_redirects` takes the request and the `io`, with no hop count at the call: it follows at most 10 redirects"
+            fix = HTTP_REDIRECT
+        }
+    }
+    return habit_error(src, at, rule, message, fix)
+}
