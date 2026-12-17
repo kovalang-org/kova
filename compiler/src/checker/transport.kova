@@ -1,0 +1,110 @@
+// A by-value boundary can carry a tag when it can carry each of its
+// payloads. This says nothing about borrowing, projection or partial moves.
+import kova_selfhost::checked
+
+fn (input: BodyInput).value_transport(t: checked::Type) bool {
+    var pending = List<checked::Type>.from([t])
+    var seen = Set<u32>.new()
+    for let value = pending->pop() {
+        let base: checked::Type = value.base()
+        if base.is_union() {
+            pending->push(base.union_value())
+            pending->push(base.union_error())
+            continue
+        }
+        let i: ?u32 = base.named_index()
+        if base == checked::ERR || (i != null && !input.types.holds(i)) {
+            return false
+        }
+        if input.types.is_slice(base) {
+            return false
+        }
+        if (
+            base == checked::VOID
+            || base == checked::STRING
+            || scalar(base)
+            || base.is_float()
+            || base.is_lanes()
+            || input.pointer_data(base)
+            || input.copyable_buffer(base)
+            || input.array_run_type(base)
+        ) {
+            continue
+        }
+        if i == null || input.types.capability(base) != null {
+            return false
+        }
+        if seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let row: TypeRow = input.types.row(i)
+        if (
+            row.open
+            || row.pending
+            || row.param
+            || row.generic != null
+            || row.alias != null
+            || row.iface != null
+            || row.func != null
+            || row.c_record != null
+            || row.array != null
+            || row.used_up != null
+        ) {
+            return false
+        }
+        // A handle's pointer fields impose ownership rules beyond their
+        // storage shape. Leave foreign owners on their existing path too.
+        if (
+            input.types.handle(i)
+            || input.types.c_owner(i)
+            || (row.drops && !input.part_owner(base))
+        ) {
+            return false
+        }
+        // Whole inline aggregates have no independent place to carry for
+        // each member. Their active fields are handled by the same drop duty.
+        for k in 0..<row.lists() {
+            for f in row.list(k) {
+                if f.is_indirect {
+                    return false
+                }
+                pending->push(f.type)
+            }
+        }
+    }
+    return true
+}
+
+fn (input: BodyInput).transport_call_result(callee: ?Callee, t: checked::Type) bool {
+    return (
+        callee != null
+        && callee.view == null
+        && callee.place == checked::ResultPlace.None
+        && !callee.iterator_
+        && callee.type_params.len() == 0
+        && input.stored_value_transport(t)
+    )
+}
+
+// Closed, non-generic native records can be named and passed by address
+// without admitting moves of their individual fields.
+fn (input: BodyInput).whole_record_transport(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    if i == null || !input.types.holds(i) {
+        return false
+    }
+    let row: TypeRow = input.types.row(i)
+    return row.variants == null && row.fields.len() != 0 && input.value_transport(t)
+}
+
+fn (input: BodyInput).stored_value_transport(t: checked::Type) bool {
+    if t.is_union() {
+        return input.value_transport(t)
+    }
+    return input.whole_record_transport(t)
+}
+
+fn (input: BodyInput).names_owner(t: checked::Type) bool {
+    return input.part_owner(t) || (input.stored_value_transport(t) && input.types.moves(t))
+}

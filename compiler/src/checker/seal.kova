@@ -46,6 +46,8 @@ enum SealFrame {
     },
     FailedTry {
         site: checked::OccId,
+        input: checked::OccId,
+        error_action: ?checked::ActionKind,
     },
     NullTestEnd {
         site: checked::OccId,
@@ -329,6 +331,7 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         let kind: checked::ExprKind = out.expr(payload).kind
         match kind {
             checked::ExprKind.Wrap => payload = kind.operand
+            checked::ExprKind.Fail => payload = kind.operand
             checked::ExprKind.Ok => payload = kind.operand
             _ => break
         }
@@ -340,10 +343,16 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
     if owns_text_temporary(node) {
         return true
     }
-    if node.type.named_index() == null || types.is_plain(node.type) {
+    if types.is_plain(node.type) || types.is_slice(node.type) {
         return false
     }
     match node.kind {
+        checked::ExprKind.Call => return node.intent.output == checked::OutputIntent.ByValue
+        checked::ExprKind.Payload, checked::ExprKind.ErrorOf => return node.intent.take
+        checked::ExprKind.String,
+        checked::ExprKind.StrSlice,
+        checked::ExprKind.BytesStr,
+        checked::ExprKind.Null,
         checked::ExprKind.Local,
         checked::ExprKind.Field,
         checked::ExprKind.Ref,
@@ -712,7 +721,7 @@ fn (w: mut SealWork)->body(
             SealFrame.ResultBase => w->expression(mut out, mut s, types, frame.expr, true)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
             SealFrame.FailedTry => {
-                s.point(mut out, frame.site, checked::PointRole.FailedTry, 0, [], null)
+                s.failed_try(mut out, frame.site, frame.input, frame.error_action)
                 s->close(mut out, frame.site)
             }
             SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input)
@@ -1739,6 +1748,7 @@ fn (w: mut SealWork)->prepare_call_flow(
             if (
                 !input.ordinary_call_result(callee, result)
                 && !input.part_owner(result)
+                && !input.transport_call_result(callee, result)
                 && !kind.admits_plain_result(input.types, result)
                 && !input.types.installed_list_fill(callee, result)
                 && !input.derives_cpu(callee, result)
@@ -1822,8 +1832,12 @@ fn (w: mut SealWork)->prepare_call_flow(
             }
             if input.types.is_slice(arg.type) {
                 mode = checked::Mode.WriteView
-            } else if input.types.is_plain(arg.type) || input.copyable_buffer(arg.type) {
-                // A whole buffer is borrowed by its storage address, not copied at the turn.
+            } else if (
+                input.types.is_plain(arg.type)
+                || input.copyable_buffer(arg.type)
+                || input.whole_record_transport(arg.type)
+            ) {
+                // A whole value is borrowed by its storage address, not copied at the turn.
                 mode = checked::Mode.WritePlace
             } else {
                 return "a writable call argument with unported storage"
@@ -2531,10 +2545,20 @@ fn (w: mut SealWork)->expression(
         }
         checked::ExprKind.Variant => w->seal_literal_fields(id, node.kind.fields)
         checked::ExprKind.Try => {
-            // The checker currently publishes this only for a task group's
-            // fieldless error enum. The failure has no payload drop.
-            w.frames->push(SealFrame.FailedTry{ site: id })
-            w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
+            let operand: checked::ExprId = node.kind.operand
+            let result: checked::Type = out.expr(operand).type
+            let action: ?checked::ActionKind
+            if result.is_union() && !types.is_plain(result.union_error()) {
+                if node.kind.ret == null {
+                    action = checked::ActionKind.Drop
+                } else {
+                    action = checked::ActionKind.Transfer
+                }
+            } else {
+                action = null
+            }
+            w.frames->push(SealFrame.FailedTry{ site: id, input: first, error_action: action })
+            w.frames->push(SealFrame.Expr{ expr: operand })
         }
         checked::ExprKind.Dyn => {
             seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)
@@ -2717,4 +2741,47 @@ fn is_null_value(out: checked::Bodies, id: checked::ExprId) bool {
         checked::ExprKind.Null => return true
         _ => return false
     }
+}
+
+// The error arm exists only on this edge. Transfer it (or drop it after the
+// test diagnostic) before unwinding the live bindings and temporaries.
+fn (s: Seal).failed_try(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    input: checked::OccId,
+    action: ?checked::ActionKind,
+) {
+    if action == null {
+        s.point(mut out, site, checked::PointRole.FailedTry, 0, [], null)
+        return
+    }
+    let place: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Projected{
+                projection: checked::Projection{
+                    base: checked::ProjectionBase.Operand{ operand: input },
+                    step: checked::Step.ErrorArm,
+                    ..
+                },
+            },
+        )
+    )
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: place,
+            begin: checked::Point{ site: site, role: checked::PointRole.FailedTry, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: checked::Acquisition.ErrorPayload{ site: input },
+        },
+    )
+    let flow = checked::Action{
+        target: checked::Target.Projection{ place: place },
+        kind: action,
+        ..
+    }
+    s.point(mut out, site, checked::PointRole.FailedTry, 0, [flow], null)
 }
