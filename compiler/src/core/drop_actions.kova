@@ -48,10 +48,6 @@ fn (w: mut BodyLowering)->drop_value(
         }
         return
     }
-    if at == null {
-        // The private runner call needs the source location of this drop.
-        return Form.Cleanup.unsupported()
-    }
     var done: ?BlockId = null
     if plain_tables && j.form == DropForm.List {
         let run: ItemRun!PlanFault = p.item_run(m, j)
@@ -80,6 +76,13 @@ struct DropPoint {
     at: ?checked::Loc = null,
     replacement: ?DropDestination = null,
     taken_box: ?ValueId = null,
+    operand: ?DropOperand = null,
+}
+
+/// The result home which still holds the selected arm at this edge.
+struct DropOperand {
+    site: checked::OccId,
+    address: ValueId,
 }
 
 struct DropDestination {
@@ -162,6 +165,43 @@ fn (w: mut BodyLowering)->run_actions(
             }
             _ => return Form.Cleanup.unsupported()
         }
+    }
+}
+
+/// An unadopted owning slice drops just the items, not the caller's allocation.
+fn (w: mut BodyLowering)->drop_run_remainder(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    action: checked::Action,
+    at: ?checked::Loc,
+) !LowerFault {
+    let target: checked::Target = action.target
+    match target {
+        checked::Target.Binding => {
+            let i: u32 = target.binding.index
+            if i >= body.bindings {
+                return LowerFault.BadFacts
+            }
+            let cell: Cell = w.cells[usize(i)]
+            let ty: checked::ValueType = cell.stored
+            if ty.mode != checked::Mode.ItemRun || !w.image_planned {
+                return Form.Cleanup.unsupported()
+            }
+            if !try w.owning_drop_type(m, ty) {
+                return
+            }
+            let address: ?ValueId = cell.address
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            let done: ?BlockId = try w->guard_drop(action.guard, cell.flag)
+            try w->drop_home(m, plan, ty, address, at)
+            if done != null {
+                w.graph->close(done)
+            }
+        }
+        _ => return Form.Cleanup.unsupported()
     }
 }
 
@@ -334,6 +374,14 @@ fn (w: mut BodyLowering)->drop_action(
         checked::Target.Part, checked::Target.Projection => {
             let dest: ?DropDestination = point.replacement
             if dest == null {
+                match target {
+                    checked::Target.Projection => {
+                        if action.guard == checked::Guard.Always {
+                            return try w->drop_projection(m, body, plan, point, target.place)
+                        }
+                    }
+                    _ => {}
+                }
                 return Form.Cleanup.unsupported()
             }
             // A generic projection's drop row can survive specialization to plain data.
@@ -383,6 +431,53 @@ fn (w: mut BodyLowering)->drop_action(
         }
         _ => return Form.Cleanup.unsupported()
     }
+}
+
+/// These independent projection drops belong to a particular arm edge,
+/// unlike a replacement, whose owner is the assignment destination.
+fn (w: mut BodyLowering)->drop_projection(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+    id: checked::PlaceId,
+) !LowerFault {
+    let operand: ?DropOperand = point.operand
+    if operand == null || !w.image_planned || point.role != checked::PointRole.Absent {
+        return Form.Cleanup.unsupported()
+    }
+    let place: checked::Place = m.bodies.fact_rows().place(body.facts, id)
+    match place {
+        checked::Place.Projected => {
+            let projection: checked::Projection = place.projection
+            let base: checked::ProjectionBase = projection.base
+            match base {
+                checked::ProjectionBase.Operand => {
+                    if base.operand != operand.site {
+                        return LowerFault.BadFacts
+                    }
+                }
+                _ => return Form.Cleanup.unsupported()
+            }
+            let step: checked::Step = projection.step
+            match step {
+                checked::Step.Payload => {}
+                _ => return Form.Cleanup.unsupported()
+            }
+        }
+        _ => return Form.Cleanup.unsupported()
+    }
+    let given: checked::ValueRow = try value_of(m.bodies, body, operand.site)
+    if !given.source.is_union() || given.mode != checked::Mode.Value {
+        return Form.Cleanup.unsupported()
+    }
+    let ty: checked::ValueType = result_leaf(checked::ValueType{ source: given.source, .. }, false)
+    if !try w.owning_drop_type(m, ty) {
+        // A checked generic projection can specialize to plain data.
+        return
+    }
+    let address: ValueId = w->result_arm_address(operand.address, false)
+    try w->drop_home(m, plan, ty, address, point.at)
 }
 
 fn (w: mut BodyLowering)->drop_pending(
@@ -453,4 +548,128 @@ fn (w: mut BodyLowering)->drop_pending(
     if done != null {
         w.graph->close(done)
     }
+}
+
+fn (w: mut BodyLowering)->call_drop(
+    runner: u32,
+    step: u32,
+    address: ValueId,
+    b: checked::Bodies,
+    at: ?checked::Loc,
+) {
+    let recipe: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: step })
+    let first_item: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let args: Run<ValueId> = w.payloads->add_values([recipe, address, first_item])
+    // Cleanup names the scope exit or statement. With neither, only a
+    // preceding traced call can lend its site, and cleanup never becomes it.
+    var explicit: ?checked::Loc = at
+    if explicit == null {
+        explicit = w.drop_site
+    }
+    let site: ?SiteId
+    if explicit != null {
+        site = w->source_site(b, explicit, true)
+    } else if w.latest_call_site != null {
+        let previous: SiteId = w.latest_call_site
+        var row: Site = w.payloads.site(previous)
+        row.untraced = true
+        site = w.payloads->add_site(row)
+    } else {
+        site = null
+    }
+    let call: CallId = w.payloads->add_call(CallRow{ callee: runner, args: args, site: site, .. })
+    w.graph->effect(Op.Call{ call: call })
+}
+
+/// Statement cleanup also covers exits from nested expressions; the
+/// expression does not supply a new drop site of its own.
+fn statement_drop_site(b: checked::Bodies, stmt: checked::Stmt) ?checked::Loc {
+    let expr: ?checked::ExprId
+    match stmt {
+        checked::Stmt.Local => expr = stmt.value
+        checked::Stmt.Eval => expr = stmt.value
+        checked::Stmt.Call => return drop_call_location(b, stmt.call)
+        checked::Stmt.Iterate => return drop_call_location(b, stmt.iterate.call)
+        checked::Stmt.Yield => expr = stmt.value
+        checked::Stmt.DebugPrint => expr = stmt.line
+        checked::Stmt.If => {
+            if stmt.conds.count == 0 {
+                return null
+            }
+            expr = b.item_run(stmt.conds)[0]
+        }
+        checked::Stmt.Match => expr = stmt.match_.subject
+        checked::Stmt.Loop => expr = stmt.cond
+        checked::Stmt.Range => expr = stmt.range.start
+        checked::Stmt.Each => {
+            if stmt.each.loc != null {
+                return stmt.each.loc
+            }
+            expr = stmt.each.list
+        }
+        checked::Stmt.PtrWrite => expr = stmt.ptr
+        checked::Stmt.PtrFree => expr = stmt.ptr
+        checked::Stmt.PtrCopy => expr = stmt.to
+        checked::Stmt.CopyRun => return stmt.copy.loc
+        checked::Stmt.AdoptRun => return stmt.loc
+        checked::Stmt.Assign => return stmt.assign.loc
+        checked::Stmt.Ret => return stmt.loc
+        checked::Stmt.Break => return stmt.loc
+        checked::Stmt.Continue => return stmt.loc
+        checked::Stmt.Panic => return stmt.loc
+        checked::Stmt.Group => return stmt.group.loc
+        checked::Stmt.Spawn => return stmt.spawn_.loc
+        checked::Stmt.Lock => return stmt.lock_.loc
+        checked::Stmt.Block => return null
+    }
+    if expr == null {
+        return null
+    }
+    return expression_drop_site(b, expr)
+}
+
+fn drop_call_location(b: checked::Bodies, call: checked::Call) ?checked::Loc {
+    let loc: ?checked::LocId = call.loc
+    if loc != null {
+        return b.loc(loc)
+    }
+    return null
+}
+
+fn expression_drop_site(b: checked::Bodies, id: checked::ExprId) ?checked::Loc {
+    let expr: checked::Expr = b.expr(id)
+    let kind: checked::ExprKind = expr.kind
+    var loc: ?checked::LocId = expr.origin
+    match kind {
+        checked::ExprKind.Call => {
+            if kind.call.loc != null {
+                loc = kind.call.loc
+            }
+        }
+        checked::ExprKind.Variant => {
+            if kind.loc != null {
+                return kind.loc
+            }
+        }
+        checked::ExprKind.Format => return kind.loc
+        checked::ExprKind.StrSlice => return kind.slice.loc
+        checked::ExprKind.ListSlice => return kind.slice.loc
+        checked::ExprKind.ArrayFilled => return kind.loc
+        checked::ExprKind.Neg => return kind.loc
+        checked::ExprKind.Binary => return kind.loc
+        checked::ExprKind.Convert => return kind.loc
+        checked::ExprKind.StructLit => return kind.loc
+        checked::ExprKind.Clone => return kind.loc
+        checked::ExprKind.Try => return kind.loc
+        checked::ExprKind.Hash => return kind.loc
+        checked::ExprKind.PtrReadBytes => return kind.loc
+        checked::ExprKind.PtrCopyItems => return kind.loc
+        checked::ExprKind.PtrResize => return kind.loc
+        checked::ExprKind.PtrTryFillBytes => return kind.loc
+        _ => {}
+    }
+    if loc != null {
+        return b.loc(loc)
+    }
+    return null
 }

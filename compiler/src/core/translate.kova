@@ -278,6 +278,7 @@ enum LowerFrame {
     EndBlock {
         id: checked::OccId,
         at: ?checked::Loc,
+        opened: ?checked::Loc,
     },
     /// Lower `expr`; its value goes to the frame below. With `place`, a
     /// binding or field read gives its address, not a copy.
@@ -309,6 +310,10 @@ enum LowerFrame {
     },
     OptionalSome {
         occurrence: checked::OccId,
+    },
+    TakeError {
+        occurrence: checked::OccId,
+        operand: checked::OccId,
     },
     OptionalConvert {
         occurrence: checked::OccId,
@@ -514,6 +519,8 @@ pub struct BodyLowering {
     image_planned: bool = false,
     lexical: ?u32 = null,
     ownership: BodyOwnership = BodyOwnership{ .. },
+    drop_site: ?checked::Loc = null,
+    latest_call_site: ?SiteId = null,
     /// An assignment destination's steps, leaf first.
     path: List<StoreStep> = List<StoreStep>.new(),
     /// Compound assignment indices, evaluated once before the old value.
@@ -679,6 +686,8 @@ fn (w: mut BodyLowering)->clear_job() {
     w.matches->clear()
     w.types->reset()
     w.ownership->reset()
+    w.drop_site = null
+    w.latest_call_site = null
     w.loop = null
     w.graph->reset()
 }
@@ -762,7 +771,10 @@ fn (w: mut BodyLowering)->lower_body(
             // A body with a result leaves only through `return`.
             return LowerFault.BadFacts
         }
-        try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, body.end)
+        if body.end != null {
+            w.drop_site = body.end
+        }
+        try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, null)
         w.graph->end(Term.Ret{ value: null })
     }
     try w->verify_callable_graph(Signature{ inputs: u32(plan.inputs.len()), result: plan.result })
@@ -805,17 +817,23 @@ fn (w: mut BodyLowering)->turn(
                 // Unreachable: no code, and its occurrences are passed over.
                 return null
             }
+            w.drop_site = statement_drop_site(b, stmt)
             try w->statement(m, body, mut cursor, at, stmt, plan, targets)
         }
         LowerFrame.Block => {
             let at: checked::OccId = try cursor->take(b, body, checked::Role.Block)
-            w.frames->push(LowerFrame.EndBlock{ id: at, at: frame.end })
+            w.frames->push(LowerFrame.EndBlock{ id: at, at: frame.end, opened: w.drop_site })
             w.frames->push(LowerFrame.Stmts{ run: frame.stmts, next: 0 })
         }
         LowerFrame.EndBlock => {
-            if w.graph.current != null {
-                try w->actions(m, body, frame.id, checked::PointRole.ScopeEnd, plan, frame.at)
+            w.drop_site = frame.opened
+            if frame.at != null {
+                w.drop_site = frame.at
             }
+            if w.graph.current != null {
+                try w->actions(m, body, frame.id, checked::PointRole.ScopeEnd, plan, null)
+            }
+            w.drop_site = frame.opened
             try cursor->finish(b, body, frame.id)
         }
         LowerFrame.EndStmt => {
@@ -884,6 +902,17 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.TakePart => {
             let value: Repr = try w->take_part(m, body, plan, frame.occurrence)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
+        }
+        LowerFrame.TakeError => {
+            let result: Repr = try w->take_result_error(
+                m,
+                body,
+                plan,
+                frame.occurrence,
+                frame.operand,
+                v,
+            )
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, result)
         }
         LowerFrame.OptionalSome => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
@@ -1171,6 +1200,15 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.ErrorOf => {
+            if !node.intent.take || fact.mode != checked::Mode.Value {
+                return Form.Expression.unsupported()
+            }
+            let operand = checked::OccId{ index: cursor.next }
+            w.frames->push(LowerFrame.TakeError{ occurrence: at, operand: operand })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
         checked::ExprKind.Try => {
             try w->try_start(
                 m,
@@ -1741,21 +1779,4 @@ fn (w: mut BodyLowering)->actions_at(
         plan,
         DropPoint{ site: site, role: role, ordinal: ordinal, at: at, .. },
     )
-}
-
-fn (w: mut BodyLowering)->call_drop(
-    runner: u32,
-    step: u32,
-    address: ValueId,
-    b: checked::Bodies,
-    at: checked::Loc,
-) {
-    let recipe: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: step })
-    let first_item: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
-    let args: Run<ValueId> = w.payloads->add_values([recipe, address, first_item])
-    // The cleanup runtime is private, so this point names the source exit
-    // without treating the call as a new user frame.
-    let site: SiteId = w->source_site(b, at, true)
-    let call: CallId = w.payloads->add_call(CallRow{ callee: runner, args: args, site: site, .. })
-    w.graph->effect(Op.Call{ call: call })
 }

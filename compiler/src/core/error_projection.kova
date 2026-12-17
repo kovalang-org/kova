@@ -1,0 +1,58 @@
+//! Taking a result's error consumes the carrier, even on its success edge.
+
+import kova_selfhost::checked
+
+fn (w: mut BodyLowering)->take_result_error(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    operand: checked::OccId,
+    result: Repr,
+) Repr!LowerFault {
+    let input: checked::ValueRow = try value_of(m.bodies, body, operand)
+    let output: checked::ValueRow = try value_of(m.bodies, body, site)
+    let base: ?ValueId = result.address()
+    if base == null || !input.source.is_union() || input.mode != checked::Mode.Value {
+        return Form.ResultHome.unsupported()
+    }
+    let ty = checked::ValueType{ source: output.source, mode: output.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    let carrier: ?Layout = w->value_layout(m, plan, input.source, input.mode)
+    if layout == null || carrier == null {
+        return Form.Layout.unsupported()
+    }
+    let error = checked::ValueType{ source: input.source.union_error(), .. }
+    if !ty.source.is_optional() || ty.source.item() != error.source {
+        return Form.Layout.unsupported()
+    }
+    let home: ValueId = w->reserve(ty, layout)
+    let tag: ValueId = w->item_address(base, carrier.extent().tag_offset())
+    let failed: ValueId = w->read(Lane.Bool, tag)
+    let take: BlockId = w.graph->block([])
+    let discard: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: failed, yes: take, no: discard })
+    w.graph->begin(take)
+    let value: Repr = try w->read_result_arm(m, plan, error, base, true)
+    let some: Repr = try w->optional_some(m, plan, ty, value)
+    try w->install(m, ty, layout, home, some)
+    try w->actions(m, body, site, checked::PointRole.Present, plan, null)
+    w->jump_if_open(done)
+    w.graph->begin(discard)
+    try w->action_point(
+        m,
+        body,
+        plan,
+        DropPoint{
+            site: site,
+            role: checked::PointRole.Absent,
+            operand: DropOperand{ site: operand, address: base },
+            ..
+        },
+    )
+    try w->install(m, ty, layout, home, Repr.Absent)
+    w->jump_if_open(done)
+    w.graph->begin(done)
+    return try w->snapshot(m, plan, ty, layout, home, false)
+}

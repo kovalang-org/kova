@@ -1,10 +1,9 @@
-//! Optional homes for scalar and string payloads: tagged scalars, or a
-//! string whose null pointer denotes absence. An absent literal does not
-//! reserve storage until installed into a home.
+//! Optional homes for tagged payloads or a String whose null pointer denotes
+//! absence. An absent literal reserves storage only when installed.
 
 import kova_selfhost::checked
 
-fn (t: Types).optional_home(
+fn (t: mut Types)->optional_home(
     m: checked::Module,
     source: checked::Type,
     mode: checked::Mode,
@@ -18,7 +17,9 @@ fn (t: Types).optional_home(
     }
     let item: checked::Type = source.item()
     if scalar_lane(item) == null && item != checked::STRING {
-        return null
+        if mode != checked::Mode.Value || t->tagged_optional_payload(m, item) == null {
+            return null
+        }
     }
     let payload = checked::ValueType{ source: item, mode: mode }
     let layout: ?ValueLayout!PlanFault = t.plan.optional_layout(m, payload)
@@ -46,11 +47,34 @@ fn (w: mut BodyLowering)->optional_some(
     }
     let home: ValueId = w->reserve(ty, layout)
     try w->install(m, checked::ValueType{ source: item, mode: ty.mode }, payload, home, value)
-    let lane: ?Lane = scalar_lane(item)
-    if lane != null {
-        w->set_optional_tag(home, lane)
+    if item != checked::STRING {
+        w->set_optional_tag(home, payload.extent().size)
     }
     return Repr.Object{ address: home, reusable: false, snapshot: false }
+}
+
+/// Unboxed value records with a separate tag use this inline payload path.
+fn (t: mut Types)->tagged_optional_payload(m: checked::Module, ty: checked::Type) ?Extent {
+    let decl: ?checked::TypeDecl = declaration(m, ty)
+    if (
+        ty.is_optional()
+        || decl == null
+        || !field_wise(m, decl)
+        || decl.slice != null
+        || decl.list != null
+    ) {
+        return null
+    }
+    for field in m.field_run(decl.fields) {
+        if field.indirect_ {
+            return null
+        }
+    }
+    let niche: Niche!PlanFault = t.plan.niche(m, checked::ValueType{ source: ty, .. })
+    if niche.error != null || niche != Niche.None {
+        return null
+    }
+    return t->extent(m, ty)
 }
 
 /// A checked conversion leaves the zeroed optional absent on failure. The
@@ -98,14 +122,14 @@ fn (w: mut BodyLowering)->optional_convert(
         value = w.graph->emit(to, Op.NumericConvert{ value: input, checked_at: checked_at })
     }
     w->write(home, value)
-    w->set_optional_tag(home, to)
+    w->set_optional_tag(home, u32(to.bytes()))
     w->jump_if_open(join)
     w.graph->begin(join)
     return Repr.Object{ address: home, reusable: false, snapshot: false }
 }
 
-fn (w: mut BodyLowering)->set_optional_tag(home: ValueId, payload: Lane) {
-    let tag: ValueId = w->item_address(home, u32(payload.bytes()))
+fn (w: mut BodyLowering)->set_optional_tag(home: ValueId, offset: u32) {
+    let tag: ValueId = w->item_address(home, offset)
     let set: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
     w->write(tag, set)
 }
