@@ -13,8 +13,8 @@
 //! A loop over items works out the run once, before the first pass, and
 //! binds each item, and with a first name its index, for the pass. A reversed
 //! run binds only the item, and `.chunks(n)` gives successive slice views.
-//! A read-only scalar item is copied; an item of a record that moves is a
-//! read view. Writable walks bind an item's address or a chunk's slice
+//! Primitive items are copied; other read-only items view the run.
+//! Writable walks bind an item's address or a chunk's slice
 //! descriptor; either changes only the storage it views.
 //!
 //! Not in this slice: iterators other than the free scalar slice
@@ -143,19 +143,33 @@ fn (types: TypeStore).buffer_item(t: checked::Type) ?checked::Type {
     return null
 }
 
-// The supported run parameters: scalar arrays and slices or lists of
-// scalars or of the records that already use the view and move checks.
+// A run can be held if its item has checked storage. Nested runs borrow
+// their backing too; they are not copied as owners just to walk them.
 fn (input: BodyInput).loop_run(t: checked::Type) bool {
-    let array: ?checked::Type = input.types.array_item(t)
-    if array != null {
-        return input.array_run_item(array)
-    }
-    let run: ?RunItems = input.types.run_items(t)
-    return run != null && input.loop_item(run.item)
+    let item: ?checked::Type = input.types.buffer_item(t)
+    return item != null && input.loop_item(item)
 }
 
 fn (input: BodyInput).loop_item(t: checked::Type) bool {
-    return input.array_run_item(t) || input.owner_type(t)
+    var item: checked::Type = t
+    for {
+        let nested: ?checked::Type = input.types.buffer_item(item)
+        if nested == null {
+            break
+        }
+        item = nested
+    }
+    return input.owner_type(item) || input.value_transport(item)
+}
+
+// A result with primitive success is copied like its payload. All other
+// non-primitive items, even plain records, borrow the item in the run.
+fn (types: TypeStore).loop_item_view(t: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        return !types.primitive(base.union_value())
+    }
+    return !types.primitive(t)
 }
 
 // How a run is walked, as the header writes it.
@@ -272,14 +286,37 @@ fn (w: mut BodyWorkspace)->for_statement(
         }
         ast::ForHeader.Range => {
             let r: ast::Range = header.value
-            if literal_mark(arena, r.start, false) || literal_mark(arena, r.end, false) {
-                w.refused = "a float bound of a range"
-                return BodyError.OutsideSlice
-            }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             let start_literal: bool = parser::needs_context(r.start, arena)
             let end_literal: bool = parser::needs_context(r.end, arena)
-            if start_literal && end_literal {
+            let float_bound: ?ast::ExprRef
+            if start_literal && literal_mark(arena, r.start, false) {
+                float_bound = r.start
+            } else if end_literal && literal_mark(arena, r.end, false) {
+                float_bound = r.end
+            } else {
+                float_bound = null
+            }
+            if float_bound != null {
+                float_range(
+                    source,
+                    arena,
+                    float_bound,
+                    "the float `${expr_text(source, arena, float_bound)}`",
+                    mut diagnostics,
+                )
+                let failed: checked::ExprId = w->err(mut out)
+                try w->range_ready(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    state,
+                    failed,
+                    failed,
+                    mut diagnostics,
+                )
+            } else if start_literal && end_literal {
                 if literal_mark(arena, r.start, true) || literal_mark(arena, r.end, true) {
                     let start: String = expr_text(source, arena, r.start)
                     diagnostics->add(
@@ -319,10 +356,6 @@ fn (w: mut BodyWorkspace)->for_statement(
         }
         ast::ForHeader.Each => {
             let x: ast::Each = header.value
-            if x.go_range != null {
-                w.refused = "Go's `range`"
-                return BodyError.OutsideSlice
-            }
             var run = ItemRun{ source: x.items, .. }
             let form: ast::ExprKind = arena.expr(x.items.strip_parens(arena)).kind
             match form {
@@ -330,6 +363,10 @@ fn (w: mut BodyWorkspace)->for_statement(
                     let node: ast::ExprRef = x.items.strip_parens(arena)
                     let callee: ?Callee = input.callees.get(form.callee.text(source))
                     if callee != null && callee.iterator_ {
+                        if x.go_range != null {
+                            w.refused = "Go's `range` over an iterator"
+                            return BodyError.OutsideSlice
+                        }
                         if x.mut_ != null {
                             w.refused = "a writable iterator run"
                             return BodyError.OutsideSlice
@@ -382,13 +419,6 @@ fn (w: mut BodyWorkspace)->for_statement(
                     )
                 }
                 ast::ExprKind.ArrayLit => {
-                    match run.order {
-                        RunOrder.Forward => {}
-                        _ => {
-                            w.refused = "an array literal walked with `.reversed()` or `.chunks(n)`"
-                            return BodyError.OutsideSlice
-                        }
-                    }
                     w.frames->push(
                         CheckFrame.RunLiteral{
                             node: tree,
@@ -397,7 +427,24 @@ fn (w: mut BodyWorkspace)->for_statement(
                         },
                     )
                 }
-                _ => w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
+                _ => {
+                    let kind: ast::ExprKind = arena.expr(tree).kind
+                    var hint: ?checked::Type = null
+                    match kind {
+                        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+                            if tree == x.items.strip_parens(arena) {
+                                w.iterator_header = tree
+                            }
+                        }
+                        ast::ExprKind.Int => {
+                            if x.go_range != null {
+                                hint = checked::USIZE
+                            }
+                        }
+                        _ => {}
+                    }
+                    w.frames->push(CheckFrame.Expr{ node: run.source, hint: hint, cond: false })
+                }
             }
         }
     }
@@ -430,15 +477,50 @@ fn (w: mut BodyWorkspace)->items_ready(
         return
     }
     let x: ast::Each = state.items_header()
-    let list: checked::ExprId = try w->array_as_slice(mut out, mut input, v)
+    let header: ast::ExprRef = x.items.strip_parens(arena)
+    if w.iterator_header == header {
+        w.iterator_header = null
+        let kind: checked::ExprKind = out.expr(v).kind
+        match kind {
+            checked::ExprKind.Call => {
+                if kind.call.facts_result != null {
+                    if x.go_range != null {
+                        w.refused = "Go's `range` over an iterator"
+                        return BodyError.OutsideSlice
+                    }
+                    return try w->iterator_ready(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        state,
+                        v,
+                        mut diagnostics,
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    let array: ?checked::Type = input.types.array_item(out.expr(v).type)
+    let list: checked::ExprId
+    if array != null {
+        if !input.loop_item(array) {
+            w.refused = "a walk over an array of items outside the scalar and plain-record slice"
+            return BodyError.OutsideSlice
+        }
+        let slice: checked::Type = input.types->slice(array)
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        list = run_slice_view(mut out, input.types, v, slice)
+    } else {
+        list = v
+    }
     let t: checked::Type = out.expr(list).type
     if t != checked::ERR {
         let fields: ?RunItems = input.types.run_items(t)
         if fields != null {
-            if x.mut_ != null && !input.array_run_item(fields.item) {
-                w.refused = "a writable run of items outside the scalar and plain-record slice"
-                return BodyError.OutsideSlice
-            }
             if !input.loop_item(fields.item) {
                 w.refused = "a loop over items whose copy or view is outside the slice"
                 return BodyError.OutsideSlice
@@ -491,9 +573,15 @@ fn (w: mut BodyWorkspace)->items_ready(
                 return BodyError.OutsideSlice
             }
         }
-        let text: String = expr_text(source, arena, x.items.strip_parens(arena))
+        let text: String = expr_text(source, arena, header)
         let at: u32 = arena.expr(x.items).start
-        if t == checked::STRING {
+        if x.go_range != null {
+            if !t.is_int() || x.position != null {
+                w.refused = "Go's `range` over a value other than a run or a count"
+                return BodyError.OutsideSlice
+            }
+            go_count(source, arena, state.node, x, t, input, mut diagnostics)
+        } else if t == checked::STRING {
             let utf: FixModule = input.scope.fix_module(input.modules, "std::utf8")
             diagnostics->add(
                 source,
@@ -517,8 +605,12 @@ fn (w: mut BodyWorkspace)->items_ready(
                 own fix,
             )
         } else {
-            w.refused = "a loop over a value with no supported item type or iterator fix"
-            return BodyError.OutsideSlice
+            let fix: ?String = item_run_fix(source, input, x, text, t)
+            if fix == null {
+                w.refused = "a loop over a value with no supported item type or iterator fix"
+                return BodyError.OutsideSlice
+            }
+            diagnostics->add(source, at, "not-iterable", input.not_iterable(text, t), own fix)
         }
     }
     try w->unbound_names(mut out, source, input, x, mut diagnostics)
@@ -592,19 +684,43 @@ fn (w: mut BodyWorkspace)->bind_items(
     let x: ast::Each = state.items_header()
     let header: ast::ExprRef = x.items.strip_parens(arena)
     let text: String = expr_text(source, arena, header)
-    let position: ?ast::Name = x.position
+    let go_index_only: bool = x.go_range != null && x.position == null
+    let position: ?ast::Name
+    if go_index_only {
+        position = x.item
+    } else {
+        position = x.position
+    }
+    if x.go_range != null {
+        match run.order {
+            RunOrder.Forward => {
+                go_run(source, arena, state.node, x, position, text, mut diagnostics)
+            }
+            _ => {
+                w.refused = "Go's `range` over a reversed or chunked run"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
     var misnamed: bool = false
     var reversed: bool = false
     var at: u32 = arena.expr(run.source).start
     var item_type: checked::Type = found.fields.item
     let base: ast::ExprRef = run_base(arena, run.source)
+    let writable: bool = x.mut_ != null
     let storage: checked::ExprId = run_storage(out, found.list)
-    let place: ?ReferencePlace = reference_place(out, storage)
-    if place == null && w.view_of(out, storage) != null {
+    let stored: checked::ExprKind = out.expr(storage).kind
+    var place: ?ReferencePlace = reference_place(out, storage)
+    if !writable {
+        match stored {
+            checked::ExprKind.StrBytes => place = reference_place(out, stored.operand)
+            _ => {}
+        }
+    }
+    if place == null && w.untracked_run_view(out, storage) {
         w.refused = "a computed run that views storage the loop cannot hold"
         return BodyError.OutsideSlice
     }
-    let writable: bool = x.mut_ != null
     var borrowed: bool = true
     match run.order {
         RunOrder.Reverse => {
@@ -635,6 +751,14 @@ fn (w: mut BodyWorkspace)->bind_items(
     } else {
         path = out->add_steps(place.path)
         if writable {
+            let root: LocalDecl = w.decls[usize(place.local)]
+            if (
+                !input.array_run_item(item_type)
+                && (!root.mutable || input.types.is_slice(item_type))
+            ) {
+                w.refused = "a writable run whose item is itself a slice or has no copy for the borrow fix"
+                return BodyError.OutsideSlice
+            }
             borrowed = try w->borrow_loop_run(
                 out,
                 source,
@@ -648,10 +772,15 @@ fn (w: mut BodyWorkspace)->bind_items(
         let written: ast::Expr = arena.expr(header)
         let backing: ast::Expr = arena.expr(base)
         let backing_name: ?diag::Spelling
-        if base != run.source.strip_parens(arena) {
-            backing_name = diag::Spelling.span(backing.start, backing.end)
-        } else {
-            backing_name = null
+        match stored {
+            checked::ExprKind.StrBytes => backing_name = w.decls[usize(place.local)].name
+            _ => {
+                if base != run.source.strip_parens(arena) {
+                    backing_name = diag::Spelling.span(backing.start, backing.end)
+                } else {
+                    backing_name = null
+                }
+            }
         }
         w->hold_run(
             mut out,
@@ -667,15 +796,9 @@ fn (w: mut BodyWorkspace)->bind_items(
     }
     match run.order {
         RunOrder.Forward => {
-            misnamed = w.loop_names(
-                source,
-                arena,
-                input,
-                state.node,
-                x,
-                text,
-                false,
-                mut diagnostics,
+            misnamed = (
+                x.go_range == null
+                && w.loop_names(source, arena, input, state.node, x, text, false, mut diagnostics)
             )
         }
         RunOrder.Reverse => {
@@ -725,6 +848,10 @@ fn (w: mut BodyWorkspace)->bind_items(
         loc: w.loc(source, at),
         ..
     }
+    // The item and index are new on every pass. Only bindings that
+    // precede them participate in the loop's back-edge flow join.
+    w->loop_start(input, state.node.start)
+    w.moves->loop_exit()
     if misnamed {
         try w->unbound_names(mut out, source, input, x, mut diagnostics)
     } else {
@@ -734,15 +861,17 @@ fn (w: mut BodyWorkspace)->bind_items(
         } else {
             other = null
         }
-        head.item = try w->loop_name(
-            mut out,
-            source,
-            input,
-            x.item,
-            item_type,
-            LoopItem{ list: header, role: ItemRole.Item, other: other, chunk: width != null },
-            mut diagnostics,
-        )
+        if !go_index_only {
+            head.item = try w->loop_name(
+                mut out,
+                source,
+                input,
+                x.item,
+                item_type,
+                LoopItem{ list: header, role: ItemRole.Item, other: other, chunk: width != null },
+                mut diagnostics,
+            )
+        }
         let item: ?u32 = head.item
         if item != null {
             if writable && place != null {
@@ -754,18 +883,24 @@ fn (w: mut BodyWorkspace)->bind_items(
                     arena.expr(base),
                     width == null,
                 )
-            } else if !input.types.primitive(item_type) {
-                w->item_view(mut out, arena, run.source, item, found.list, width == null)
+            } else if input.types.loop_item_view(item_type) {
+                w->item_view(mut out, arena, run.source, item, storage, place, width == null)
             }
         }
         if width == null && position != null {
+            let other_item: ?diag::Spelling
+            if go_index_only {
+                other_item = null
+            } else {
+                other_item = x.item.spelling
+            }
             head.index = try w->loop_name(
                 mut out,
                 source,
                 input,
                 position,
                 checked::USIZE,
-                LoopItem{ list: header, role: ItemRole.Index, other: x.item.spelling, .. },
+                LoopItem{ list: header, role: ItemRole.Index, other: other_item, .. },
                 mut diagnostics,
             )
         }
@@ -774,7 +909,7 @@ fn (w: mut BodyWorkspace)->bind_items(
     if borrowed {
         ready.each = head
     }
-    w->start_items(input, ready, diagnostics.items.len())
+    w->open_pass(ready, diagnostics.items.len())
     if place == null && w.place_call_under(out, storage) != null {
         // A C write still needs a tracked backing place for this run.
         let written: ast::Expr = arena.expr(header)
@@ -788,6 +923,26 @@ fn (w: mut BodyWorkspace)->bind_items(
                 writable: false,
             },
         )
+    }
+}
+
+// Unlike a temporary owner, a computed view needs a backing place that
+// the loop can hold. Do not infer that place from the result's type.
+fn (w: BodyWorkspace).untracked_run_view(out: checked::Bodies, storage: checked::ExprId) bool {
+    var value: checked::ExprId = storage
+    for {
+        let kind: checked::ExprKind = out.expr(value).kind
+        match kind {
+            checked::ExprKind.Field => value = kind.object
+            checked::ExprKind.StrBytes => value = kind.operand
+            checked::ExprKind.ListIndex, checked::ExprKind.Payload, checked::ExprKind.Ref => {
+                return true
+            }
+            checked::ExprKind.Call => {
+                return w.seal.call_result_mode(kind.call) == checked::Mode.ReadView
+            }
+            _ => return w.view_of(out, value) != null
+        }
     }
 }
 
@@ -933,13 +1088,13 @@ fn (w: mut BodyWorkspace)->borrow_loop_run(
 }
 
 fn (l: LocalDecl).writable_chunk(types: TypeStore) bool {
-    return l.item != null && l.writable_in != null && types.is_slice(l.type)
+    return l.chunk_binding() && l.writable_in != null && types.is_slice(l.type)
 }
 
-// The run is held for the walk; a writable item names the scalar
-// place the body may change in this pass.
+// The run is held for the walk; a writable item names the place the
+// body may change in this pass.
 fn (l: LocalDecl).writable_item() bool {
-    return l.item != null && l.mutable && l.writable_in != null && scalar(l.type)
+    return l.item != null && l.mutable && l.writable_in != null && !l.chunk_binding()
 }
 
 // A chunk holds its slice by value, not an address of a slice cell.
@@ -1097,10 +1252,22 @@ fn (w: mut BodyWorkspace)->item_view(
     arena: ast::Arena,
     written: ast::ExprRef,
     item: u32,
-    list: checked::ExprId,
+    storage: checked::ExprId,
+    place: ?ReferencePlace,
     in_place: bool,
 ) {
-    let lies: Lies = w->within_of(out, arena, written, run_storage(out, list))
+    let lies: Lies
+    if place != null {
+        let root: LocalDecl = w.decls[usize(place.local)]
+        if root.lies.count != 0 {
+            lies = root.lies
+        } else {
+            let backing: ReferencePlace = w.storage_place(out, place.local, place.path)
+            lies = w.views->add([Within.Place{ local: backing.local }])
+        }
+    } else {
+        lies = w->within_of(out, arena, written, storage)
+    }
     w.decls[usize(item)].lies = lies
     if in_place {
         let id: checked::LocalId = w.decls[usize(item)].local
@@ -1312,6 +1479,10 @@ fn bound_ok(
     if t == checked::ERR || t.is_int() {
         return true
     }
+    if t.is_float() {
+        float_range(source, arena, e, "${diag::an(try scalar_type_name(t))}", mut diagnostics)
+        return false
+    }
     diagnostics->add(
         source,
         arena.expr(e).start,
@@ -1320,6 +1491,22 @@ fn bound_ok(
         "give both bounds one integer type, as in `0..<n`",
     )
     return false
+}
+
+fn float_range(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    what: String,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    diagnostics->add(
+        source,
+        arena.expr(e).start,
+        "range-type",
+        "a range counts integers, so a bound can't be ${what}",
+        "count with an integer and convert it in the body, as in `for i in 0..<10 {` and `let x = f64(i) / 10`",
+    )
 }
 
 // The range's bounds are checked, `start` and `end`: judge them, declare
