@@ -1,0 +1,92 @@
+//! Independent cold body probes for the fragment census. A refused body
+//! does not stop its siblings or prevent another body importing its name.
+
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+
+pub struct NativeProbe {
+    pub emitted: image::Packet<image::Image>,
+    pub refused: Map<String, NativeFault>,
+    pub generated: Map<String, String>,
+}
+
+/// Probe a development image without a pack. This is not image assembly:
+/// imports don't need to resolve for a fragment to be compared by itself.
+pub fn (w: mut NativePipeline)->probe_fragments(
+    m: checked::Module,
+    settings: NativeSettings,
+    cleanup: ?String,
+) NativeProbe!NativeFault {
+    try w->plan_image(m, settings.plan)
+    var gaps = Map<u32, core::PlanGap>.new()
+    for gap in w.plan.gap_rows() {
+        let slot: ?u32 = gap.function
+        if slot == null {
+            return NativeFault.Gap{ gap: gap }
+        }
+        if !gaps.contains(slot) {
+            gaps->put(slot, gap)
+        }
+    }
+    var targets = core::CallTargets.new()
+    w.native->begin_image(false)
+    let count: u32 = u32(w.plan.entry_rows().len())
+    w.native->bind_cleanups(w.plan)
+    for i, job in w.plan.entry_rows() {
+        let row = u32(i)
+        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let shape: ?u32 = job.shape
+        if shape == null || f.identity == null {
+            w.native.bindings->add(core::BindingSpace.Private, "", "")
+            continue
+        }
+        try w.native->bind_private(w.plan, m, job, row)
+        // A scalar prototype is useful even if its body is not implemented.
+        if !job.result_home && f.place == checked::ResultPlace.None {
+            let lane: ?core::Lane = w.plan.shapes.shape(shape).result
+            targets->put(job.function, core::CallTarget{ entry: row, result: lane, .. })
+        }
+    }
+    w.native->name_cleanups(w.plan)
+    w.native.inputs->bind_value_runtime()
+    var out: ImageBuild = new_image(false)
+    var refused = Map<String, NativeFault>.new()
+    for row in 0..<count {
+        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        let f: checked::Function = planned_function(w.plan, m, job.function)
+        let name: ?checked::Text = f.identity
+        if name == null {
+            continue
+        }
+        let gap: ?core::PlanGap = gaps.get(job.function)
+        let admitted: u32!NativeFault = private_admission(f, job, row, false)
+        let failure: ?NativeFault
+        if gap != null {
+            failure = NativeFault.Gap{ gap: gap }
+        } else if admitted.error != null {
+            failure = admitted.error.clone()
+        } else {
+            let compiled: !NativeFault = w->compile_private(
+                m,
+                settings,
+                targets,
+                row,
+                job,
+                f,
+                mut out,
+            )
+            failure = compiled.error.clone()
+        }
+        if failure != null {
+            refused->put(String.over(m.text(name)).clone(), own failure)
+        }
+    }
+    try w.native->emit_cleanups(w.plan, m, targets, cleanup, mut out)
+    out.pool.fragments(mut out.out)
+    return NativeProbe{
+        emitted: own out.out,
+        refused: own refused,
+        generated: w.plan.cold_generated_gaps(),
+    }
+}

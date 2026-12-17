@@ -75,7 +75,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         start = 2
     }
     if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, cleanup:STEP=DIR, transport:DIR or refuse:REASON:DIR)")
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, blockers:[STEP=]DIR, cleanup:STEP=DIR, transport:DIR or refuse:REASON:DIR)")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -88,6 +88,13 @@ fn run(args: []String, io: std::Io) !std::IoError {
     for arg in args[start..] {
         let transport: bool = receipt && arg.starts_with("transport:")
         let startup: bool = receipt && arg.starts_with("startup:")
+        let blockers: bool = receipt && arg.starts_with("blockers:")
+        let census: ?std::Cut
+        if blockers {
+            census = arg["blockers:".len()..].cut("=")
+        } else {
+            census = null
+        }
         let cleanup: ?std::Cut
         if receipt && arg.starts_with("cleanup:") {
             cleanup = arg["cleanup:".len()..].cut("=")
@@ -111,6 +118,10 @@ fn run(args: []String, io: std::Io) !std::IoError {
             dir = arg["transport:".len()..]
         } else if startup {
             dir = arg["startup:".len()..]
+        } else if census != null {
+            dir = census.after
+        } else if blockers {
+            dir = arg["blockers:".len()..]
         } else if cleanup != null {
             dir = cleanup.after
         } else if refuse != null {
@@ -172,7 +183,12 @@ fn run(args: []String, io: std::Io) !std::IoError {
             },
             checked_heap: options.checked_heap,
             literal_switches: (options.settings & 2) != 0,
-            record_graphs: receipt && !transport && !startup && cleanup == null && refuse == null,
+            record_graphs: receipt
+            && !transport
+            && !startup
+            && !blockers
+            && cleanup == null
+            && refuse == null,
             record_transport: transport,
             raw_access_lines: options.passes == 0,
             // Lowering policy: forward-snapshots, path-leaves or memory;
@@ -184,8 +200,24 @@ fn run(args: []String, io: std::Io) !std::IoError {
             input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
             hoist_invariants: (options.passes & 0x1000) != 0,
         }
+        if blockers {
+            if pack_open || options.system_link || options.sanitizer != 0 || transport_enabled {
+                panic("blockers requires an unpacked cold development image without lane transport")
+            }
+            let step: ?String
+            if census == null {
+                step = null
+            } else {
+                step = census.before
+            }
+            try blocker_census(mut w, module, settings, step, dir, io)
+            continue
+        }
         if startup {
-            let adapter: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(module, settings)
+            let adapter: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(
+                module,
+                settings,
+            )
             if adapter.error != null {
                 panic("${dir}: ${adapter.error}")
             }
@@ -303,7 +335,7 @@ fn startup_receipt(dir: String, got: image::Packet<image::Image>, io: std::Io) !
         }
         panic("${dir}: startup KFR differs (first differing row byte ${byte})")
     }
-    if adapter_remainder(row, prefix[0..<prefix.len() - 1]) != null {
+    if adapter_remainder(row, prefix[0..<(prefix.len() - 1)]) != null {
         panic("${dir}: startup comparison accepted a truncated row")
     }
     prefix[8] = prefix[8] ^ 1

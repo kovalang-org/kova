@@ -1,0 +1,164 @@
+//! Join independent probes to the reference by qualified definition, never
+//! by the order in which either compiler discovers bodies.
+
+import std
+import std::stdout
+import kova_selfhost
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+
+fn blocker_census(
+    w: mut kova_selfhost::NativePipeline,
+    module: checked::Module,
+    settings: kova_selfhost::NativeSettings,
+    cleanup: ?String,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let startup: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(
+        module,
+        settings,
+    )
+    let bodies: kova_selfhost::NativeProbe!kova_selfhost::NativeFault = w->probe_fragments(
+        module,
+        settings,
+        cleanup,
+    )
+    var emitted = Map<String, u32>.new()
+    if bodies.error == null {
+        for i, fragment in bodies.emitted.rows.fragments() {
+            let key: String = definition(bodies.emitted.rows, fragment, bodies.emitted.pool())
+            if emitted.contains(key) {
+                panic("duplicate emitted definition ${key}")
+            }
+            emitted->put(own key, u32(i))
+        }
+    } else {
+        match bodies.error {
+            kova_selfhost::NativeFault.Plan, kova_selfhost::NativeFault.Gap => {}
+            _ => panic("${dir}: cleanup probe failed: ${bodies.error}")
+        }
+    }
+    let file: String = try load("${dir}/fragments-0.kfr", io)
+    if !file.starts_with(KFR_MAGIC) || file.len() < 8 {
+        panic("${dir}: invalid fragment header")
+    }
+    let n: u32 = u32.from_little_endian(file[4..<8])
+    let startup_key: String = "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}"
+    var at: usize = 8
+    var matches: u32 = 0
+    var differs: u32 = 0
+    var blocked: u32 = 0
+    var unknown: u32 = 0
+    var seen = Set<String>.new()
+    for i in 0..<n {
+        var one = image::Image.new()
+        let end: usize!image::WireError = one->read_fragment(file, at, false)
+        if end.error != null {
+            panic("${dir}: invalid fragment ${i}")
+        }
+        let key: String = definition(one, one.fragments()[0], file)
+        if seen.contains(key) {
+            panic("${dir}: duplicate reference definition ${key}")
+        }
+        seen->add(key.clone())
+        let row: ?u32 = emitted->remove(key)
+        let actual: ?List<u8>
+        let why: ?String
+        if key == startup_key {
+            if startup.error == null {
+                actual = encoded(startup, 0)
+                why = null
+            } else {
+                actual = null
+                why = refusal_text(startup.error)
+            }
+        } else if bodies.error != null {
+            actual = null
+            why = refusal_text(bodies.error)
+        } else if row != null {
+            actual = encoded(bodies.emitted, usize(row))
+            why = null
+        } else {
+            actual = null
+            why = blocked_reason(bodies, key)
+        }
+        if actual != null {
+            if actual == file[at..<end].bytes() {
+                matches += 1
+                try stdout::print("match\t${i}\t${key}\n", io)
+            } else {
+                differs += 1
+                try stdout::print("differs\t${i}\t${key}\n", io)
+            }
+        } else if why != null {
+            blocked += 1
+            try stdout::print("blocked\t${i}\t${key}\t${why}\n", io)
+        } else {
+            unknown += 1
+            try stdout::print("unattributed\t${i}\t${key}\n", io)
+        }
+        at = end
+    }
+    if at != file.len() || !seen.contains(startup_key) || emitted.len() != 0 {
+        panic("${dir}: missing or extra fragment rows")
+    }
+    try stdout::print(
+        "${dir}: ${n} fragments; ${matches} byte matches with recorded checked inputs, ${differs} differing, ${blocked} blocked, ${unknown} unattributed\n",
+        io,
+    )
+    if differs + unknown != 0 {
+        panic("${dir}: differing or unattributed fragments")
+    }
+}
+
+fn blocked_reason(probe: kova_selfhost::NativeProbe, key: String) ?String {
+    if key.starts_with("kova\t") {
+        let fault: ?kova_selfhost::NativeFault = probe.refused.get(key["kova\t".len()..])
+        if fault != null {
+            return refusal_text(fault)
+        }
+        return null
+    }
+    return probe.generated.get(key).clone()
+}
+
+fn definition(rows: image::Image, fragment: image::Fragment, data: []u8) String {
+    for symbol in rows.symbols(fragment) {
+        let link: image::Linkage = symbol.linkage
+        match link {
+            image::Linkage.Global => return definition_key(link.definition.name, data)
+            image::Linkage.Exported => return definition_key(link.definition.name, data)
+            _ => {}
+        }
+    }
+    panic("a fragment has no named definition")
+}
+
+fn definition_key(name: image::Name, data: []u8) String {
+    return "${String.over(name.scope.view(data))}\t${String.over(name.spelling.view(data))}"
+}
+
+fn refusal_text(fault: kova_selfhost::NativeFault) String {
+    match fault {
+        kova_selfhost::NativeFault.Refused => return fault.reason.clone()
+        kova_selfhost::NativeFault.Gap => return fault.gap.reason.text()
+        kova_selfhost::NativeFault.Plan => {
+            let planning: core::PlanFault = fault.fault
+            match planning {
+                core::PlanFault.Unported => return "${planning.form}: ${planning.form.text()}"
+                _ => {}
+            }
+        }
+        kova_selfhost::NativeFault.Lower => {
+            let lower: core::LowerFault = fault.fault
+            match lower {
+                core::LowerFault.Unsupported => return "${lower.form}: ${lower.form.text()}"
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return "${fault}"
+}

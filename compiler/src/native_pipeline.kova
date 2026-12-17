@@ -227,39 +227,7 @@ pub fn (w: mut NativePipeline)->written(
     for i, job in w.plan.entry_rows() {
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let row = u32(i)
-        let shape: ?u32 = job.shape
-        if shape == null {
-            return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
-        }
-        if job.dev_operator {
-            return NativeFault.Refused{
-                row: row,
-                reason: "development operator optimisation disabled",
-            }
-        }
-        if job.result_home || f.place != checked::ResultPlace.None {
-            return NativeFault.Refused{ row: row, reason: "non-scalar result ABI" }
-        }
-        let flags: ?std_assets::PackFlags = f.pack_flags
-        if flags != null {
-            if row == 0 {
-                return NativeFault.Refused{ row: row, reason: "packed program root" }
-            }
-            if pack == null {
-                return NativeFault.Refused{
-                    row: row,
-                    reason: "packed body needs the written std pack",
-                }
-            }
-            if flags.c != 0 || flags.simulated {
-                return NativeFault.Refused{
-                    row: row,
-                    reason: "packed body needs std C or simulated Io",
-                }
-            }
-        } else if f.runtime != null {
-            return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
-        }
+        let shape: u32 = try private_admission(f, job, row, pack != null)
         try w.native->bind_private(w.plan, m, job, row)
         // Translate calls with their logical ABI. The transport rewrite
         // changes both the callers' operands and the bound entries later.
@@ -298,75 +266,7 @@ pub fn (w: mut NativePipeline)->written(
                 continue
             }
         }
-        let id: u32 = w.native.inputs.entries.get(row) ?? 0
-        let logical: ?u32 = job.shape
-        if logical == null {
-            panic("an admitted body lost its prototype")
-        }
-        let shape: core::Shape = w.plan.shapes.shape(logical)
-        let plan = core::BodyPlan{
-            inputs: w.plan.shapes.entry_inputs(shape),
-            result: shape.result,
-            empty_owners: List<core::EmptyOwnerLayout>.new(),
-            checked: settings.plan.checks,
-            compact_copies: !settings.plan.release,
-            snapshot_copies: settings.snapshot_copies,
-            split_record_init: settings.split_record_init,
-            trace: settings.plan.trace,
-            trace_name: core::trace_name(m, f),
-            raw_access_lines: settings.checked_heap && settings.raw_access_lines,
-            literal_switches: settings.literal_switches,
-            input_views: settings.input_views,
-            hoist_invariants: settings.hoist_invariants,
-            ..
-        }
-        let lowered: !core::LowerFault
-        if w.plan.cleanup_runner() == null {
-            lowered = w.lower->lower(m, f.body, plan, targets)
-        } else {
-            lowered = w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
-        }
-        if lowered.error != null {
-            return NativeFault.Lower{ row: row, fault: lowered.error }
-        }
-        if !w.lower.has_graph() {
-            return NativeFault.Refused{ row: row, reason: "no materialised checked body" }
-        }
-        let key: ?checked::BodyKey = f.key
-        let text: []u8
-        if key == null {
-            text = ""
-        } else {
-            text = m.text(key.text)
-        }
-        let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
-        let payloads: core::Payloads = w.lower.payload_rows()
-        w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
-        if rewritten {
-            try w.native->compile(w.physical, payloads, id, row, text, mut result)
-            if settings.record_transport {
-                let translated: List<u8> = (
-                    w.lower
-                    .verified_graph()
-                    .transport_graph_part(payloads, w.plan, logical)
-                )
-                let physical: List<u8> = w.physical.transport_graph_part(
-                    payloads,
-                    w.plan,
-                    w.plan.physical_shape(logical),
-                )
-                w.transported->push(
-                    NativeTransport{
-                        key: String.over(text).clone(),
-                        translated: own translated,
-                        physical: own physical,
-                    },
-                )
-            }
-            w.physical->reset()
-        } else {
-            try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut result)
-        }
+        try w->compile_private(m, settings, targets, row, job, f, mut result)
     }
     try w.native->emit_cleanups(w.plan, m, targets, null, mut result)
     let constants_start: usize = result.out.rows.fragments().len()
@@ -382,6 +282,122 @@ pub fn (w: mut NativePipeline)->written(
         }
     }
     return result.out
+}
+
+fn private_admission(
+    f: checked::Function,
+    job: core::PlanEntry,
+    row: u32,
+    has_pack: bool,
+) u32!NativeFault {
+    let shape: ?u32 = job.shape
+    if shape == null {
+        return NativeFault.Refused{ row: row, reason: "no private prototype or identity" }
+    }
+    if job.dev_operator {
+        return NativeFault.Refused{ row: row, reason: "development operator optimisation disabled" }
+    }
+    if job.result_home || f.place != checked::ResultPlace.None {
+        return NativeFault.Refused{ row: row, reason: "non-scalar result ABI" }
+    }
+    let flags: ?std_assets::PackFlags = f.pack_flags
+    if flags != null {
+        if row == 0 {
+            return NativeFault.Refused{ row: row, reason: "packed program root" }
+        }
+        if !has_pack {
+            return NativeFault.Refused{ row: row, reason: "packed body needs the written std pack" }
+        }
+        if flags.c != 0 || flags.simulated {
+            return NativeFault.Refused{
+                row: row,
+                reason: "packed body needs std C or simulated Io",
+            }
+        }
+    } else if f.runtime != null {
+        return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
+    }
+    return shape
+}
+
+fn (w: mut NativePipeline)->compile_private(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    row: u32,
+    job: core::PlanEntry,
+    f: checked::Function,
+    out: mut ImageBuild,
+) !NativeFault {
+    let id: u32 = w.native.inputs.entries.get(row) ?? 0
+    let logical: ?u32 = job.shape
+    if logical == null {
+        panic("an admitted body lost its prototype")
+    }
+    let shape: core::Shape = w.plan.shapes.shape(logical)
+    let plan = core::BodyPlan{
+        inputs: w.plan.shapes.entry_inputs(shape),
+        result: shape.result,
+        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        checked: settings.plan.checks,
+        compact_copies: !settings.plan.release,
+        snapshot_copies: settings.snapshot_copies,
+        split_record_init: settings.split_record_init,
+        trace: settings.plan.trace,
+        trace_name: core::trace_name(m, f),
+        raw_access_lines: settings.checked_heap && settings.raw_access_lines,
+        literal_switches: settings.literal_switches,
+        input_views: settings.input_views,
+        hoist_invariants: settings.hoist_invariants,
+        ..
+    }
+    let lowered: !core::LowerFault
+    if w.plan.cleanup_runner() == null {
+        lowered = w.lower->lower(m, f.body, plan, targets)
+    } else {
+        lowered = w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
+    }
+    if lowered.error != null {
+        return NativeFault.Lower{ row: row, fault: lowered.error }
+    }
+    if !w.lower.has_graph() {
+        return NativeFault.Refused{ row: row, reason: "no materialised checked body" }
+    }
+    let key: ?checked::BodyKey = f.key
+    let text: []u8
+    if key == null {
+        text = ""
+    } else {
+        text = m.text(key.text)
+    }
+    let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
+    let payloads: core::Payloads = w.lower.payload_rows()
+    w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
+    if rewritten {
+        try w.native->compile(w.physical, payloads, id, row, text, mut out)
+        if settings.record_transport {
+            let translated: List<u8> = (
+                w.lower
+                .verified_graph()
+                .transport_graph_part(payloads, w.plan, logical)
+            )
+            let physical: List<u8> = w.physical.transport_graph_part(
+                payloads,
+                w.plan,
+                w.plan.physical_shape(logical),
+            )
+            w.transported->push(
+                NativeTransport{
+                    key: String.over(text).clone(),
+                    translated: own translated,
+                    physical: own physical,
+                },
+            )
+        }
+        w.physical->reset()
+    } else {
+        try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut out)
+    }
 }
 
 fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Function {
