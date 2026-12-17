@@ -1,0 +1,171 @@
+//! Data-call habits acquire the first argument's type on the existing call
+//! worklist. Other arguments are checked in order for their own diagnostics.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Keep the chosen rule and one type word on the continuation, not a copy
+// of the arguments or the call's spelling.
+enum DataHabit {
+    Utf8,
+    Encoding {
+        job: EncodingJob,
+    },
+}
+
+struct DataHabitCheck {
+    rule: DataHabit,
+    module: bool,
+    first: checked::Type = checked::ERR,
+}
+
+fn (w: mut BodyWorkspace)->start_data_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    rule: DataHabit,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var check = DataHabitCheck{ rule: rule, module: s.module != null, .. }
+    if args.len() > 0 && literal_text(src, arena, alone_operand(arena, args[0])) != null {
+        check.first = checked::STRING
+    }
+    var alone = AloneArgs{
+        node: s.node,
+        next: 0,
+        line: line,
+        then: AloneThen.DataHabit{ check: check },
+        callbacks: false,
+        ..
+    }
+    match rule {
+        DataHabit.Encoding => {
+            alone.callbacks = true
+            if s.qualifier == "Buffer" {
+                alone.skip = 2  // The second argument is the codec name, not data.
+            }
+        }
+        _ => {}
+    }
+    let first: ?u32 = try w->first_habit_arg(arena, alone, args)
+    if first == null {
+        diags.items->push(try w->data_report(src, arena, input, s, args, line, check))
+        return CallStart.Failed
+    }
+    alone.next = first
+    return CallStart.Alone{ alone: alone, first: args[usize(first)] }
+}
+
+fn (w: mut BodyWorkspace)->finish_data_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    alone: AloneArgs,
+    check: DataHabitCheck,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let shape: HabitShape
+    match arena.expr(alone.node).kind {
+        ast::ExprKind.Call => shape = HabitShape.bare(src, arena, alone.node)
+        _ => {
+            let qualified: ?HabitShape = try w->qualified_shape(src, arena, input, alone.node)
+            if qualified == null {
+                panic("a data habit lost its call shape")
+            }
+            shape = own qualified
+        }
+    }
+    var s: HabitShape = own shape
+    if check.module {
+        let m: ?u32 = input.scope.lookup(input.modules, s.qualifier)
+        if m == null {
+            panic("a data habit lost its module")
+        }
+        s.module = input.modules.path(m).clone()
+    }
+    let args: []ast::ExprRef = call_args(arena, s.node)
+    diags.items->push(try w->data_report(src, arena, input, s, args, alone.line, check))
+}
+
+fn (w: mut BodyWorkspace)->data_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    check: DataHabitCheck,
+) diag::Diagnostic!BodyError {
+    let rule: DataHabit = check.rule
+    match rule {
+        DataHabit.Utf8 => return try w->utf8_report(src, arena, input, s, args, check.first)
+        DataHabit.Encoding => {
+            return try w->encoding_report(src, arena, input, s, args, line, rule.job, check.first)
+        }
+    }
+}
+
+/// A call rewrite may drop the last use of its old module. That case
+/// needs a file-wide use walk.
+fn (w: mut BodyWorkspace)->check_data_call_imports(
+    scope: FileScope,
+    old: String,
+    replacement: String,
+) !BodyError {
+    for m, name in scope.binds {
+        // The unused-root-import diagnostic handles `import std` separately.
+        if (
+            u32(m) != ROOT_MODULE
+            && name != null
+            && names_import(old, name)
+            && !names_import(replacement, name)
+        ) {
+            w.refused = "a text or byte fix that may remove the last use of an import"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// A qualifier is a whole name, and `x.name.field` does not use `name`.
+fn names_import(text: String, name: String) bool {
+    for i in 0..<text.len() {
+        if i > 0 && name_byte(text[i - 1]) {
+            continue
+        }
+        let rest: String = text[i..]
+        if rest.starts_with(name) {
+            let after: String = rest[name.len()..]
+            if (
+                after.starts_with("::")
+                || (after.starts_with(".") && (i == 0 || text[i - 1] != '.'))
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (b: FixModule).hint() String {
+    let line: ?String = b.import_line
+    if line != null {
+        return ", with `${line}` at the top of the file"
+    }
+    return ""
+}
+
+fn (types: TypeStore).text_or_byte_run(t: checked::Type) bool {
+    if (
+        t == checked::STRING
+        || types.array_item(t) == checked::TYPE_U8
+        || types.slice_item(t) == checked::TYPE_U8
+    ) {
+        return true
+    }
+    let run: ?RunItems = types.run_items(t)
+    return run != null && run.item == checked::TYPE_U8
+}

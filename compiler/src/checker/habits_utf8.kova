@@ -5,13 +5,6 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
-/// A unary UTF-8 fix needs the first argument's checked type, not a copy
-/// of the argument values. The worklist visits all arguments before reporting it.
-struct Utf8Check {
-    module: bool,
-    first: checked::Type = checked::ERR,
-}
-
 fn (w: mut BodyWorkspace)->start_utf8_habit(
     src: diag::Source,
     arena: ast::Arena,
@@ -28,80 +21,7 @@ fn (w: mut BodyWorkspace)->start_utf8_habit(
         w.refused = "a UTF-8 conversion, code-point step or append"
         return BodyError.OutsideSlice
     }
-    var check = Utf8Check{ module: s.module != null, .. }
-    if args.len() > 0 && literal_text(src, arena, alone_operand(arena, args[0])) != null {
-        check.first = checked::STRING
-    }
-    var alone = AloneArgs{
-        node: s.node,
-        next: 0,
-        line: line,
-        then: AloneThen.Utf8{ check: check },
-        callbacks: false,
-        ..
-    }
-    let first: ?u32 = try w->first_habit_arg(arena, alone, args)
-    if first == null {
-        diags.items->push(try w->utf8_report(src, arena, input, s, args, check.first))
-        return CallStart.Failed
-    }
-    alone.next = first
-    return CallStart.Alone{ alone: alone, first: args[usize(first)] }
-}
-
-fn (w: mut BodyWorkspace)->finish_utf8_habit(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    alone: AloneArgs,
-    check: Utf8Check,
-    diags: mut diag::DiagnosticList,
-) !BodyError {
-    let shape: HabitShape
-    match arena.expr(alone.node).kind {
-        ast::ExprKind.Call => shape = HabitShape.bare(src, arena, alone.node)
-        _ => {
-            let qualified: ?HabitShape = try w->qualified_shape(src, arena, input, alone.node)
-            if qualified == null {
-                panic("a UTF-8 habit lost its call shape")
-            }
-            shape = own qualified
-        }
-    }
-    var s: HabitShape = own shape
-    if check.module {
-        let m: ?u32 = input.scope.lookup(input.modules, s.qualifier)
-        if m == null {
-            panic("a UTF-8 habit lost its module")
-        }
-        s.module = input.modules.path(m).clone()
-    }
-    diags.items->push(
-        try w->utf8_report(src, arena, input, s, call_args(arena, s.node), check.first),
-    )
-}
-
-/// A bare or qualified call rewrite may drop the last use of its old module.
-/// That case needs a file-wide use walk.
-fn (w: mut BodyWorkspace)->check_utf8_call_imports(
-    scope: FileScope,
-    old: String,
-    replacement: String,
-) !BodyError {
-    for name in scope.binds {
-        if name != null {
-            let path: String = "${name}::"
-            let dot: String = "${name}."
-            if (
-                (old.contains(path) || old.contains(dot))
-                && !replacement.contains(path)
-                && !replacement.contains(dot)
-            ) {
-                w.refused = "a text or byte fix that may remove the last use of an import"
-                return BodyError.OutsideSlice
-            }
-        }
-    }
+    return try w->start_data_habit(src, arena, input, s, args, line, DataHabit.Utf8, mut diags)
 }
 
 /// A single-expression edit, naming the module as the file does.
@@ -122,32 +42,12 @@ fn utf8_edit(
     return error
 }
 
-fn (b: FixModule).hint() String {
-    let line: ?String = b.import_line
-    if line != null {
-        return ", with `${line}` at the top of the file"
-    }
-    return ""
-}
-
 fn literal_text(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) ?String in src {
     let kind: ast::ExprKind = arena.expr(parser::strip_parens(arg, arena)).kind
     match kind {
         ast::ExprKind.String => return src.spelling(kind.bytes)
         _ => return null
     }
-}
-
-fn (types: TypeStore).text_or_byte_run(t: checked::Type) bool {
-    if (
-        t == checked::STRING
-        || types.array_item(t) == checked::TYPE_U8
-        || types.slice_item(t) == checked::TYPE_U8
-    ) {
-        return true
-    }
-    let run: ?RunItems = types.run_items(t)
-    return run != null && run.item == checked::TYPE_U8
 }
 
 fn utf8_unary(name: String) ?String {
@@ -218,7 +118,7 @@ fn (w: mut BodyWorkspace)->utf8_report(
         )
     }
     try w->habit_edit_here(arena, s.node)
-    try w->check_utf8_call_imports(input.scope, source_of(src, arena, s.node), text)
+    try w->check_data_call_imports(input.scope, source_of(src, arena, s.node), text)
     return utf8_edit(src, arena, input.scope, s.node, s.missing_at(), message, text, bind)
 }
 

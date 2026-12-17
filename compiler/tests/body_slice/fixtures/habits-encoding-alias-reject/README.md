@@ -1,0 +1,1 @@
+An imported codec retains its alias without duplicating its import. The uppercase hex fix adds only ASCII. An imported binding that is a suffix or a dotted member of a foreign codec name does not make that call an import exchange.
