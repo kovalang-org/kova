@@ -1,0 +1,81 @@
+//! A plain test table and its written startup adapter.
+
+import kova_selfhost::abi
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+
+const TEST_SCOPE: String = "core entry"
+const TEST_TABLE: String = "tests"
+
+fn is_test_image(m: checked::Module) bool {
+    let meta: ?checked::Image = m.image
+    return meta != null && meta.main == null && m.test_rows().len() != 0
+}
+
+fn (b: mut NativeBackend)->emit_test_startup(m: checked::Module, out: mut ImageBuild) !NativeFault {
+    let tests: []checked::Test = m.test_rows()
+    let table: !image::WireError = test_table(mut out.out, m, tests)
+    if table.error != null {
+        return NativeFault.PackWire{ fault: table.error }
+    }
+    b.bindings->open(core::BindingSpace.Witnesses)
+    b.bindings->add(core::BindingSpace.Witnesses, TEST_SCOPE, TEST_TABLE)
+    let id: u32 = b.inputs->bind_test_startup()
+    var g = core::Graph.new()
+    var p = core::Payloads.new()
+    core::lower_test_startup(tests.len(), mut g, mut p)
+    try b->compile(g, p, core::NoLayouts{}, id, core::BindingSpace.Private, STARTUP, null, mut out)
+}
+
+// The runtime's table has a plain and a simulated function pointer per root.
+// Only the first word is relocated for a plain test; the second stays null.
+fn test_table(
+    packet: mut image::Packet<image::Image>,
+    m: checked::Module,
+    tests: []checked::Test,
+) !image::WireError {
+    if tests.len() > usize(u32.MAX) / 16 {
+        return image::WireError.TooLarge
+    }
+    let bytes: List<u8> = List<u8>.filled(tests.len() * 16, 0)
+    let data: image::Span = try packet->append_bytes(bytes)
+    let table: image::Name = try packet->name(TEST_SCOPE, TEST_TABLE)
+    var symbols = List<image::Symbol>.new()
+    symbols->push(
+        image::Symbol{
+            linkage: image::Linkage.Global{
+                definition: image::Definition{
+                    name: table,
+                    range: image::Range{ section: 0, size: u64(data.len), .. },
+                },
+            },
+            ..
+        },
+    )
+    var fixups = List<image::Fixup>.new()
+    for i, row in tests {
+        let id: ?checked::Text = row.identity
+        if id == null || row.io != checked::TestIo.None {
+            return image::WireError.BadWire
+        }
+        let target: image::Name = try packet->name("kova", m.text(id))
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: u64(i) * 16,
+                symbol: u32(symbols.len()),
+                kind: abi::X86Fixup.Abs64.tag(),
+                ..
+            },
+        )
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: target }, .. })
+    }
+    let section = image::Section{
+        permissions: image::Permissions.ReadOnly,
+        alignment_log: 3,
+        bytes: data,
+        ..
+    }
+    try packet.rows->append_fragment([section], symbols, fixups, [], false)
+}

@@ -1,0 +1,272 @@
+//! Cold development tests of a standalone source pair on x86-64 Linux.
+
+import std
+import std::env
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::link
+import kova_selfhost::package
+
+pub fn test_command(args: []String, started: Started, io: std::Io) u8 {
+    var given: ?String = null
+    var fresh: bool = env::get("KOVA_TEST_FRESH", io) == "1"
+    for arg in args {
+        if arg == "--no-cache" {
+            fresh = true
+        } else if arg == "--fixes" || arg == "--target=linux-x86_64" {
+            continue
+        } else if arg == "--release" {
+            return print_refusal("release test images", "command line", io)
+        } else if arg.starts_with("-") {
+            return print_refusal("test option `${arg}`", "command line", io)
+        } else if given != null {
+            return print_refusal("test arguments after the target", "command line", io)
+        } else {
+            given = arg.clone()
+        }
+    }
+    let input: String = own given ?? "."
+    let result: u8!std::IoError = test_standalone(input, fresh, started, io)
+    if result.error != null {
+        return print_refusal("test file operation: ${result.error}", input, io)
+    }
+    return result
+}
+
+fn test_decl_gap(src: diag::Source, t: ast::Test, tests: bool) ?checker::CheckGap {
+    if !tests {
+        return checker::CheckGap.of(src, 0, "executable non-function declaration")
+    }
+    if t.params.len() != 0 {
+        return checker::CheckGap.of(src, t.start, "test capability parameter")
+    }
+    if t.marks.len() != 0 {
+        return checker::CheckGap.of(src, t.start, "test declaration mark")
+    }
+    return null
+}
+
+fn test_standalone(input: String, fresh: bool, started: Started, io: std::Io) u8!std::IoError {
+    let machine: c_table::Target = c_build::host_target()
+    if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
+        return print_refusal("test target other than x86-64 Linux", input, io)
+    }
+    let entries: List<String> = host::environment()
+    for entry in entries {
+        if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
+            let cut: ?std::Cut = entry.cut("=")
+            if cut != null {
+                return print_refusal("compiler control `${cut.before}`", input, io)
+            }
+        }
+    }
+    let info: ?fs::Stat = try fs::lstat(input, io)
+    if info == null || info.kind != fs::Kind.File {
+        return print_refusal("non-standalone test target", input, io)
+    }
+    let name: String = path::basename(input)
+    let stem: String = name.trim_suffix(".kova").trim_suffix(".test")
+    if !name.ends_with(".kova") || stem == "" || stem == "." || stem == ".." {
+        return print_refusal("standalone test source name", input, io)
+    }
+    let dir: String = input_dir(input, false)
+    let absolute: ?String = try fs::realpath(dir, io)
+    if absolute == null {
+        return print_refusal("standalone source directory", input, io)
+    }
+    if (
+        try nearest_manifest(absolute, io) != null
+        || path_in_fixture(absolute)
+        || path_in_fixture(input)
+    ) {
+        return print_refusal("package or testdata test target routing", input, io)
+    }
+    let files: List<package::File> = try package::standalone_files(dir, stem, io)
+    for f in files {
+        let actual: ?String = try fs::realpath(package::join(dir, f.path), io)
+        if actual == null || path_in_fixture(path::dirname(actual)) {
+            return print_refusal("testdata or missing companion source", f.path, io)
+        }
+    }
+    let trial = CheckInput{
+        dir: dir.clone(),
+        local: package::Local{ files: own files, .. },
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        program: true,
+        tests: true,
+        ..
+    }
+    var inv = checker::CheckInventory{ .. }
+    let attempt: CheckAttempt = trial.run(mut inv, io)
+    match attempt {
+        CheckAttempt.ReadFailed => return attempt.cause
+        CheckAttempt.Refused => return show_gap(attempt.gap, mut inv, io)
+        CheckAttempt.Checked => {
+            if attempt.rewrites.len() != 0 {
+                return print_refusal("test source rewrites", attempt.rewrites[0].name, io)
+            }
+            if attempt.snapshot.diags.len() != 0 {
+                let d: diag::Diagnostic = attempt.snapshot.diags[0]
+                return print_refusal(
+                    "test diagnostic `${d.name}`",
+                    "${d.file}:${d.line}:${d.col}",
+                    io,
+                )
+            }
+            let m: ?checked::Module = attempt.module
+            if m == null {
+                return print_refusal("checked test image", input, io)
+            }
+            if m.test_rows().len() == 0 {
+                try stdout::print("0 tests: 0 passed, 0 failed\n", io)
+                return 0
+            }
+            if !fresh {
+                return print_refusal("test pass cache; use --no-cache", input, io)
+            }
+            return try execute_test_image(m, input, started.program_env, io)
+        }
+    }
+}
+
+fn execute_test_image(
+    m: checked::Module,
+    site: String,
+    program_env: []String,
+    io: std::Io,
+) u8!std::IoError {
+    var pipeline = NativePipeline.new()
+    let settings = NativeSettings{
+        plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
+        checked_heap: false,
+        literal_switches: true,
+        ..
+    }
+    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
+    if probe.error != null {
+        return print_refusal("native test image: ${probe.error}", site, io)
+    }
+    for hole in probe.holes {
+        return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
+    }
+    let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+    let digest: ?[32]u8 = bootstrap_runtime_digest(io)
+    if bin == null || digest == null {
+        return print_refusal(
+            "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_BIN and KOVA_SELFHOST_RUNTIME_ID",
+            site,
+            io,
+        )
+    }
+    var placement = link::Placement.off()
+    let bytes: List<u8>!NativeLinkFault = (own probe).elf(
+        bin,
+        host::IoBackend.Auto,
+        digest,
+        mut placement,
+        io,
+    )
+    if bytes.error != null {
+        return print_refusal("native test link: ${bytes.error}", site, io)
+    }
+    let temp: host::Temp = try host::Temp.make(program_env, "kova-test", io)
+    let result: u8!std::IoError = test_temporary(m, temp.path, bytes, program_env, io)
+    (own temp).finish(io)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn test_temporary(
+    m: checked::Module,
+    dir: String,
+    bytes: []u8,
+    program_env: []String,
+    io: std::Io,
+) u8!std::IoError {
+    let file = "${dir}/tests"
+    try write_temporary(file, bytes, io)
+    // Commit the report only after every root yielded a verdict we support.
+    var report = ""
+    let tests: []checked::Test = m.test_rows()
+    for i, row in tests {
+        let name: String = String.over(m.text(row.name))
+        let source: String = String.over(m.text(row.file))
+        let at: ?checked::Loc = row.loc
+        if at == null {
+            return print_refusal("test source location", source, io)
+        }
+        let site = "${source}:${at.line}"
+        let seed: u64 = test_seed(name)
+        let want: ?checked::TestPanics = row.panics
+        let args: [_]String = [file.clone(), "${i}", "${seed}"]
+        var argv: List<String> = args[0..].clone()
+        let note = "${dir}/panic-${i}"
+        if want != null {
+            argv->push(note.clone())
+        }
+        let result: host::RunResult!host::RunError = host::run(
+            argv,
+            host::RunOptions{ env: program_env.clone(), program: true, test_timeout: 60, .. },
+        )
+        if result.error != null {
+            return print_refusal("written test launch: ${result.error}", site, io)
+        }
+        let passed: bool
+        if want == null {
+            let term: host::Term = result.term
+            match term {
+                host::Term.Exited => passed = term.code == 0
+                _ => passed = false
+            }
+        } else {
+            let exists: ?fs::Stat = try fs::stat(note, io)
+            passed = (
+                exists != null
+                && (try package::read_file(note, io)).starts_with(String.over(m.text(want.text)))
+            )
+        }
+        if !passed {
+            return print_refusal("failed test report", site, io)
+        }
+        report->append("pass  ${source} \"${name}\"\n")
+        // The runtime marks debug output on stderr; Zig shows only those lines.
+        let stderr_text: String = String.over(result.stderr)
+        for line in stderr_text.split("\n") {
+            if line.starts_with("\x1e") {
+                report->append("      ${line[1..]}\n")
+            }
+        }
+    }
+    let suffix: String
+    if tests.len() == 1 {
+        suffix = ""
+    } else {
+        suffix = "s"
+    }
+    try stdout::print(
+        "${report}${tests.len()} test${suffix}: ${tests.len()} passed, 0 failed\n",
+        io,
+    )
+    return 0
+}
+
+fn test_seed(name: String) u64 {
+    var hash: u64 = 0xcbf29ce484222325
+    for byte in name.bytes() {
+        hash = (hash ^ u64(byte)) *% 0x100000001b3
+    }
+    return hash
+}

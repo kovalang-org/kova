@@ -1,6 +1,7 @@
-//! Retain the checked rows for a standalone executable. Diagnostic-only
+//! Retain the checked rows for a standalone program or test executable. Diagnostic-only
 //! checks need not keep a package's bodies alive.
 
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
@@ -23,7 +24,15 @@ pub fn (image: mut PackageImage)->publish(
     src: diag::Source,
     input: BodyInput,
     body: checked::BodyId,
+    decl: ast::Decl,
 ) {
+    match decl {
+        ast::Decl.Test => {
+            publish_test(mut image.module, src, body, decl.value)
+            return
+        }
+        _ => {}
+    }
     let name: String = input.name
     let spelling: checked::Text = image.module->intern(name)
     let identity: checked::Text = image.module->intern("FA0:N${name.len()}:${name}")
@@ -47,7 +56,7 @@ pub fn (image: mut PackageImage)->publish(
 // Body rows keep the checker's type slots. The package suffix is dense;
 // inherited arrays the checker used keep their slots in the sparse prefix.
 fn (image: mut PackageImage)->publish_types(types: TypeStore, units: []Unit) ?CheckGap {
-    if !image.keep || image.main == null {
+    if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
     }
     let prefix: u32 = types.frozen_len()
@@ -87,18 +96,29 @@ fn array_image_row(m: mut checked::Module, row: TypeRow) checked::TypeDecl {
     }
 }
 
-pub fn (image: own PackageImage).finish() ?checked::Module {
-    let main: ?u32 = image.main
-    if main == null {
+pub fn (image: own PackageImage).finish(tests: bool) ?checked::Module {
+    let main: ?u32
+    if tests {
+        main = null
+    } else {
+        main = image.main
+    }
+    if main == null && !tests {
         return null
     }
     var m: checked::Module = own image.module
-    let root: usize = usize(main - image.prefix)
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
     for i, f in image.functions {
         reach->add_body(i, m.bodies, f.body, true)
     }
-    reach->close_calls([root])
+    if main == null {
+        for row in m.test_rows() {
+            reach->add_test(m.bodies, row.body)
+        }
+        reach->close_calls([])
+    } else {
+        reach->close_calls([usize(main - image.prefix)])
+    }
     for i, f in image.functions {
         var row: checked::Function = f
         row.reached = reach.reached(i)

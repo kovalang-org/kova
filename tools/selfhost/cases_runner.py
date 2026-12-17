@@ -23,6 +23,8 @@ from routing import command_ratchet
 COMMANDS = ('check', 'build', 'run', 'test')
 VERDICTS = ('equal', 'unported', 'differs', 'reference-only skip')
 BOOTSTRAP_STD = ('KOVA_SELFHOST_STD_SOURCE', 'KOVA_SELFHOST_STD_PREFIX')
+BOOTSTRAP_PATHS = (*BOOTSTRAP_STD, 'KOVA_SELFHOST_RUNTIME_BIN')
+BOOTSTRAP_ID = 'KOVA_SELFHOST_RUNTIME_ID'
 ERROR = re.compile(rb'(?:[^\n]+:\d+:\d+: )?error\[([\w-]+)\]: ([^\r\n]+)')
 REFUSAL = re.compile(rb'^(?:unported:|(?:[^\n]+:\d+:\d+: )?error\[unported\])', re.MULTILINE)
 CRASH = re.compile(rb'^(?:thread \d+ )?panic:|^Aborted(?: \(core dumped\))?$|this is a bug in kova: please report',
@@ -258,9 +260,11 @@ def sweep(args, paths, health_paths=None):
     started = time.monotonic()
     rows, failures = [], []
     checks = 0
-    # These two explicit bootstrap inputs are not compiler-control overrides. The
-    # reference still discovers std from its own install, verified below.
-    candidate_std = {key: str(Path(os.environ[key]).resolve(strict=True)) for key in BOOTSTRAP_STD if key in os.environ}
+    # Only the candidate uses these explicit bootstrap inputs. The reference
+    # discovers std and the runtime from its own install.
+    candidate_inputs = {key: str(Path(os.environ[key]).resolve(strict=True)) for key in BOOTSTRAP_PATHS if key in os.environ}
+    if BOOTSTRAP_ID in os.environ:
+        candidate_inputs[BOOTSTRAP_ID] = os.environ[BOOTSTRAP_ID]
     os.umask(0o022)
     for path in health_paths if health_paths is not None else paths:
         oracle.require_local_links(path)
@@ -286,7 +290,7 @@ def sweep(args, paths, health_paths=None):
                 oracle.install(args.candidate, exe.parent, sidecars)
                 print(f'{lane}: candidate, {len(paths)} cases ({args.jobs} workers)', flush=True)
                 oracle.case_observer(runner, paths, args.jobs, 'command', {
-                    **candidate_std, 'KOVA_CASE_TRACE_COMMANDS': args.candidate_commands,
+                    **candidate_inputs, 'KOVA_CASE_TRACE_COMMANDS': args.candidate_commands,
                     'KOVA_CASE_TRACE_REFERENCE': str(root / 'receipts-0'),
                 })(side, i)
 
@@ -300,7 +304,7 @@ def sweep(args, paths, health_paths=None):
             # Without inventory, the plain checks already made in the parity pass suffice.
             inventory = inventory_reader()
             remaining = health_paths if inventory else sorted(set(health_paths) - set(paths))
-            count, problems = candidate_checks(args, remaining, base, runner, candidate_std, inventory)
+            count, problems = candidate_checks(args, remaining, base, runner, candidate_inputs, inventory)
             checks = count if inventory else checks + count
             failures.extend(problems)
             if not checks:
