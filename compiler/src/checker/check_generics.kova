@@ -1,0 +1,160 @@
+//! Check each generic definition once with symbolic types. The ordinary call
+//! checker validates arguments; its scalar generic path only binds concrete
+//! scalars or bare symbolic parameters, not growing type arguments. Keep
+//! native instance publication separate from checking a definition.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (declared: Declared).generic_function_gap(
+    src: diag::Source,
+    f: ast::Fn,
+    file: u32,
+    types: TypeStore,
+) ?String!RowError {
+    if f.type_params.len() == 0 {
+        return null
+    }
+    if f.name.text(src) == "main" || f.marks.len() != 0 {
+        return "a generic entry point or marked function"
+    }
+    if f.owner != null || f.operator != null || f.iterator_ || f.view != null || f.place != null {
+        return "a generic attachment, operator, iterator or borrowed result"
+    }
+    for p in f.params {
+        if p.mode != null {
+            return "a generic function with an owned or writable parameter"
+        }
+    }
+    var seen = Set<String>.new()
+    for p in f.type_params {
+        let name: String = p.name.text(src)
+        if (
+            !ast::is_type_name(name)
+            || is_builtin_name(name)
+            || checked::Type.from_name(name) != null
+            || name == "Ptr"
+            || name == "AnyPtr"
+            || seen.contains(name)
+            || (try declared.lookup(types.installed(), file, name)) != null
+        ) {
+            return "generic function type parameter name validation"
+        }
+        seen->add(name.clone())
+        if p.constraints.len() == 0 {
+            continue
+        }
+        if p.constraints.len() != 1 {
+            return "combined bounds on a generic function type parameter"
+        }
+        let bound: String = p.constraints[0].text
+        if numeric_constraint(bound) == 0 && compiler_interface_bound(bound) == 0 {
+            return "generic function bound `${bound}`"
+        }
+        if !declared.imported(file, "std") {
+            return "a generic function bound without its `std` import"
+        }
+    }
+    return null
+}
+
+fn generic_function_scope(
+    f: ast::Fn,
+    src: diag::Source,
+    file: usize,
+    types: mut TypeStore,
+) List<Scoped> {
+    let scope: List<Scoped> = type_params(f.type_params, src, file, mut types)
+    for k, p in f.type_params {
+        if p.constraints.len() == 0 {
+            continue
+        }
+        let slot: u32 = generic_parameter_index(scope[k].type)
+        let bound: String = p.constraints[0].text
+        var row: TypeRow = types.row(slot).clone()
+        row.numeric = numeric_constraint(bound)
+        row.std_ifaces = compiler_interface_bound(bound)
+        if row.numeric != 0 {
+            row.std_ifaces = EQUALITY_IFACE | ORDER_IFACE
+            if row.numeric == INTEGER_BOUND {
+                row.std_ifaces |= HASH_BOUND
+            }
+        }
+        types->edit(slot, own row)
+    }
+    return scope
+}
+
+fn (sig: SignatureTypes).generic_signature_gap(scope: []Scoped, types: TypeStore) ?String {
+    if scope.len() == 0 {
+        return null
+    }
+    // Within this signature slice every occurrence of a type parameter is
+    // the whole type or its optional item. Do not guess the checks that
+    // expanding an open aggregate or a function type would need.
+    for p in sig.params {
+        if !types.simple_open_type(p.type) {
+            return "a compound open parameter of a generic function"
+        }
+    }
+    let ret: ?checked::Type = sig.ret
+    if ret != null && !types.simple_open_type(ret) {
+        return "a compound open result of a generic function"
+    }
+    for p in scope {
+        let row: TypeRow = types.row(generic_parameter_index(p.type))
+        if row.numeric != 0 || (row.std_ifaces & CLONE_BOUND) != 0 {
+            continue
+        }
+        var uses: usize = usize(ret != null && ret.base() == p.type)
+        var borrowed: bool = false
+        for arg in sig.params {
+            if arg.type.base() == p.type {
+                uses += 1
+                borrowed = borrowed || (arg.type == p.type && !arg.owned)
+            }
+        }
+        if uses == 1 && borrowed {
+            // The reference diagnoses this at the declaration and can use
+            // callback evidence to choose its fix.
+            return "a generic function's single-use borrowed type parameter"
+        }
+    }
+    return null
+}
+
+fn (types: TypeStore).simple_open_type(t: checked::Type) bool {
+    if !types.is_open(t) {
+        return true
+    }
+    let row: ?TypeRow = types.at(t.base())
+    return t.depth() <= 1 && row != null && row.param
+}
+
+fn generic_scope_types(scope: []Scoped) List<checked::Type> {
+    var params = List<checked::Type>.new()
+    for p in scope {
+        params->push(p.type)
+    }
+    return params
+}
+
+fn generic_parameter_index(t: checked::Type) u32 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a type parameter has no row")
+    }
+    return i
+}
+
+fn (input: mut BodyInput)->template_scope(callee: ?Callee) {
+    input.type_parameters->clear()
+    if callee == null {
+        return
+    }
+    for t in callee.type_params {
+        let i: u32 = generic_parameter_index(t)
+        input.type_parameters->put(input.types.row(i).name.clone(), t)
+    }
+}
