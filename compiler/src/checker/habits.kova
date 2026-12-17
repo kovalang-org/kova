@@ -1297,6 +1297,7 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "io.random_call" => return try w->random_habit(src, arena, input, s, args, line, mut diags)
         "io.secret_call" => return try w->secret_habit(src, arena, input, s, args, line, mut diags)
         "io.stream_write_call" => return try w->stream_write_habit(src, arena, s, args)
+        "net.net_call" => return try w->net_call(src, arena, input, s, args, line, mut diags)
         "net.urlencode_call" => return try w->urlencode_habit(src, arena, s, args, line, mut diags)
         "net.limit_reader_call" => {
             return try w->limit_reader_habit(src, arena, s, args, line, mut diags)
@@ -1467,14 +1468,26 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
     error: own diag::Diagnostic,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    var alone = AloneArgs{
+    let alone = AloneArgs{
         node: node,
         next: 0,
         line: line,
         then: AloneThen.Held{ report: null },
         skip: skip,
         callbacks: callbacks,
+        ..
     }
+    return try w->start_held_habit(arena, args, alone, own error, mut diags)
+}
+
+fn (w: mut BodyWorkspace)->start_held_habit(
+    arena: ast::Arena,
+    args: []ast::ExprRef,
+    state: AloneArgs,
+    error: own diag::Diagnostic,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var alone: AloneArgs = state
     let first: ?u32 = try w->first_habit_arg(arena, alone, args)
     if first == null {
         diags.items->push(own error)
@@ -1484,6 +1497,36 @@ fn (w: mut BodyWorkspace)->habit_after_args_but(
     alone.then = AloneThen.Held{ report: u32(w.held.len()) }
     w.held->push(own error)
     return CallStart.Alone{ alone: alone, first: args[usize(first)] }
+}
+
+/// The argument itself, not a subexpression, can read a capability or a text
+/// literal even though the ordinary expression slice does not admit them.
+fn (w: BodyWorkspace).is_habit_direct_operand(arena: ast::Arena, node: ast::ExprRef) bool {
+    for parent in w.frames.items().reversed() {
+        match parent {
+            CheckFrame.Done => continue
+            CheckFrame.ProcessOperand => return parent.operand.strip_parens(arena) == node
+            CheckFrame.Alone => {
+                let alone: AloneArgs = parent.alone
+                match alone.then {
+                    AloneThen.ProcessRead => {
+                        let operand: ast::ExprRef = process_read_operand(arena, alone, alone.next)
+                        return operand.strip_parens(arena) == node
+                    }
+                    AloneThen.FileHabit => {}
+                    _ => {
+                        if !alone.io_text {
+                            return false
+                        }
+                    }
+                }
+                let arg: ast::ExprRef = call_args(arena, alone.node)[usize(alone.next)]
+                return alone_operand(arena, arg).strip_parens(arena) == node
+            }
+            _ => return false
+        }
+    }
+    return false
 }
 
 /// The first independent argument, after admitting every argument's written form.
@@ -2016,6 +2059,18 @@ fn HabitFix.region(src: diag::Source, start: u32, end: u32, text: String) HabitF
     return HabitFix{ words: "write `${written}`", edit: own edit, .. }
 }
 
+/// Import advice for an example that already spells the default qualifier.
+fn (input: BodyInput).habit_import_advice(path: String) String {
+    if input.imports(path) {
+        return ""
+    }
+    return habit_import_hint("import ${path}")
+}
+
+fn habit_import_hint(line: String) String {
+    return ", with `${line}` at the top of the file"
+}
+
 /// Attach the import named by the fix, after its code edit.
 fn (fix: mut HabitFix)->add_import(src: diag::Source, scope: FileScope, bind: FixModule) {
     let line: ?String = bind.import_line
@@ -2023,7 +2078,7 @@ fn (fix: mut HabitFix)->add_import(src: diag::Source, scope: FileScope, bind: Fi
         if fix.edit.len() > 0 {
             fix.edit->push(src.import_piece(scope.last_import, line))
         }
-        fix.words->append(", with `${line}` at the top of the file")
+        fix.words->append(habit_import_hint(line))
     }
 }
 

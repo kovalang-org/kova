@@ -118,33 +118,6 @@ fn (w: mut BodyWorkspace)->process_read_start(
     return CallStart.Alone{ alone: alone, first: args[0] }
 }
 
-/// The argument itself, not a subexpression, can read a capability or a text
-/// literal even though the ordinary expression slice does not admit them.
-fn (w: BodyWorkspace).is_process_operand(arena: ast::Arena, node: ast::ExprRef) bool {
-    for parent in w.frames.items().reversed() {
-        match parent {
-            CheckFrame.Done => continue
-            CheckFrame.ProcessOperand => return parent.operand.strip_parens(arena) == node
-            CheckFrame.Alone => {
-                match parent.alone.then {
-                    AloneThen.ProcessRead => {
-                        let operand: ast::ExprRef = process_read_operand(
-                            arena,
-                            parent.alone,
-                            parent.alone.next,
-                        )
-                        return operand.strip_parens(arena) == node
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        return false
-    }
-    return false
-}
-
 /// A `null` in a rejected process form needs no type of its own.
 fn process_alone_hint(arena: ast::Arena, operand: ast::ExprRef) ?checked::Type {
     if null_at(arena, [operand]) != null {
@@ -494,6 +467,43 @@ fn (w: mut BodyWorkspace)->habit_io_fix(
     diagnostic.fix = "${replacement.words}${return_note}"
     diagnostic.edit = own replacement.edit
     return diagnostic
+}
+
+/// Advice for obtaining the capability without changing user-written callers.
+fn (w: mut BodyWorkspace)->habit_io_advice(src: diag::Source, input: BodyInput) String!BodyError {
+    if w.has_named_io(src, input) {
+        return ""
+    }
+    if input.fact_key.test_ {
+        return ", and take `(io: std::Io)` after the test's name"
+    }
+    if w.main_io_at != null {
+        for i, ty in input.params {
+            if input.types.capability(ty) == "std::Cpu" {
+                let spelling: ?diag::Spelling = w.decls[i].name
+                let name: String
+                if spelling == null {
+                    name = "_"
+                } else {
+                    name = src.spelling(spelling)
+                }
+                return "; replace `${name}: std::Cpu` with `io: std::Io` and derive `let ${name} = io.cpu()` in the body; pass `io` at each call"
+            }
+        }
+    }
+    let result: ?checked::Type = input.result
+    let ret: String
+    if result == null {
+        ret = ""
+    } else {
+        ret = input.types.type_name(result)
+    }
+    let entry: ?EntryIoFix = w.entry_io_fix(src, input, ret)
+    if entry == null {
+        w.refused = "a fix that must find or pass `io` beyond the entry point"
+        return BodyError.OutsideSlice
+    }
+    return entry.note.clone()
 }
 
 struct EntryIoFix {

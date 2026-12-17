@@ -1,0 +1,1 @@
+Foreign TCP constructors in dotted and path calls, loose spellings, listener acceptance and the fallback for an unknown `net` function. A missing module import comes before operand errors, and they come before the TCP diagnosis. Advice names the capability that start-up can give to `main`.

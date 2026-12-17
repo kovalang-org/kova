@@ -1,0 +1,1 @@
+Closing a listener or socket half is dropping it. Reading on a write half and writing on a read half name the other half. These missing methods do not check their operands. A declared `close` method on a program type keeps ordinary lookup.
