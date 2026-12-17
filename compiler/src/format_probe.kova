@@ -1,0 +1,161 @@
+//! Report development rewrites without opening any output files.
+
+import std
+import std::math
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::image
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+
+fn format_probe(
+    dir: String,
+    local: package::Local,
+    selection: diag::DiagnosticList,
+    io: std::Io,
+) u8 {
+    let manifest: ?package::Manifest = local.manifest
+    if manifest != null && manifest.requires.len() != 0 {
+        return refuse("format probe dependency selection", "kova.toml:1:1", io)
+    }
+    if local.files.len() == 0 {
+        return 0
+    }
+    if selection.items.len() != 0 {
+        return refuse("format probe package layout", dir, io)
+    }
+    let read: Read!std::IoError = read_sources(dir, local.files, local, [], false, io)
+    if read.error != null {
+        return refuse("format probe source reading", dir, io)
+    }
+    var sources: List<diag::Source> = own read.sources
+    var lexed = List<lexer::Lexed>.new()
+    for src in sources {
+        let tokens: lexer::Lexed = lexer::tokenize(src.text)
+        // A declared habit disables formatting (including type writes) for the selection.
+        if !parser::declared_habits(src.text, tokens.tokens).is_empty() {
+            return 0
+        }
+        lexed->push(own tokens)
+    }
+
+    var reports = diag::DiagnosticList{ .. }
+    var formatter = parser::FormatWorkspace.new()
+    var names = List<String>.new()
+    var may_need_types: ?String = null
+    for i in 0..<sources.len() {
+        let before: usize = reports.items.len()
+        let file: ast::File!parser::Error = parser::parse_in(
+            mut sources[i],
+            mut lexed[i].tokens,
+            mut reports,
+            parser::Habits.new(),
+            false,
+            io,
+        )
+        if file.error != null {
+            return refuse("format probe could not retain a source tree", sources[i].name, io)
+        }
+        if reports.items.len() != before {
+            continue
+        }
+        // Checked formatting already runs a second pass on the new bytes and
+        // verifies that it makes no further change.
+        let formatted: parser::Outcome = formatter->checked(mut sources[i], file, mut lexed[i], io)
+        match formatted {
+            parser::Outcome.Unchanged => {
+                if may_need_types == null && needs_type_check(sources[i], file.arena) {
+                    may_need_types = sources[i].name.clone()
+                }
+            }
+            parser::Outcome.Changed => {
+                names->push(sources[i].name.clone())
+                if may_need_types == null && needs_type_check(formatted.src, formatted.file.arena) {
+                    may_need_types = sources[i].name.clone()
+                }
+            }
+            parser::Outcome.Bug => return refuse("formatter guard", sources[i].name, io)
+        }
+    }
+    // Syntax errors prevent type insertion, but don't stop formatting other files.
+    if may_need_types != null && reports.items.len() == 0 {
+        return refuse("format probe inferred local types", may_need_types, io)
+    }
+    return probe_output(probe_names(names), 0, io)
+}
+
+fn probe_output(text: String, status: u8, io: std::Io) u8 {
+    if stdout::print(text, io).error != null {
+        return 1
+    }
+    return status
+}
+
+/// The formatter alone cannot settle whether these locals get type annotations.
+fn needs_type_check(src: diag::Source, arena: ast::Arena) bool {
+    for s in arena.all_statements() {
+        match s {
+            ast::Stmt.Local => {
+                let l: ast::Local = s.value
+                let value: ?ast::ExprRef = l.value
+                if l.type_name != null || l.pull || value == null {
+                    continue
+                }
+                var inner: ast::ExprRef = value.strip_parens(arena)
+                let k: ast::ExprKind = arena.expr(inner).kind
+                match k {
+                    ast::ExprKind.Try => inner = k.value.strip_parens(arena)
+                    _ => {}
+                }
+                match arena.expr(inner).kind {
+                    ast::ExprKind.Bool, ast::ExprKind.String, ast::ExprKind.Interp => continue
+                    _ => {}
+                }
+                if parser::typed_literal(inner, arena, src) == null {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// The probe exposes the Zig rewrite table's bucket order. This models only
+/// insertion of distinct paths, with linear probing and growth in bucket order.
+fn probe_names(names: []String) String {
+    var slots = List<?usize>.new()
+    for i, name in names {
+        if i == slots.len() * 80 / 100 {
+            var grown = List<?usize>.new()
+            for _ in 0..<math::max(8, slots.len() * 2) {
+                grown->push(null)
+            }
+            for row in slots {
+                if row != null {
+                    place_probe_name(mut grown, row, names[row])
+                }
+            }
+            slots = own grown
+        }
+        place_probe_name(mut slots, i, name)
+    }
+    var output = ""
+    for row in slots {
+        if row != null {
+            output->append("${names[row]}\n")
+        }
+    }
+    return output
+}
+
+fn place_probe_name(slots: mut List<?usize>, row: usize, name: String) {
+    let mask: usize = slots.len() - 1
+    var slot: usize = usize(image::wyhash(0, name) & u64(mask))
+    for slots[slot] != null {
+        slot = (slot + 1) & mask
+    }
+    slots[slot] = row
+}
