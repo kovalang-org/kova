@@ -12,7 +12,7 @@ file, as Zig's install does (a new inode renamed over the old one; a reflink whe
 The key is everything that changes what the build writes: the bytes of every file under the build's
 inputs (INPUTS: tracked, untracked or ignored, since Zig reads them all), COMMAND's arguments after
 `zig build`, the Zig toolchain (`zig env`, which names the native target, and its files), the host CPU
-a native build targets, every KOVA_ and ZIG_ environment variable, and this file. A miss whose inputs
+a native build targets, KOVA_ and ZIG_ build environment variables, and this file. A miss whose inputs
 change during its build is installed but not published. `kova-runtime/commit`, the one installed file
 that describes the checkout rather than its sources, is written for each checkout as build.zig does.
 A stored Debug compiler's debug information names the source paths of the checkout that built it.
@@ -103,7 +103,9 @@ def toolchain(env):
 def inputs(root, args, env):
     """The key's inputs, as stored beside an install."""
     return dict(args=args, sources=sources(root), toolchain=toolchain(env),
-                env={k: v for k, v in sorted(env.items()) if k.startswith(('KOVA_', 'ZIG_'))},
+                # These configure the self-hosted checker, not the Zig build.
+                env={k: v for k, v in sorted(env.items())
+                     if k.startswith(('KOVA_', 'ZIG_')) and not k.startswith('KOVA_SELFHOST_')},
                 recipe=baseline.file_digest(Path(__file__)))
 
 

@@ -666,11 +666,15 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
         for check, (what, where, step, here) in HAND.items()
         if check in hand and only is None and not (check in RUN_WHOLE and check in extra)))
 
+    external_candidate = os.environ.get('KOVA_COMMAND_CANDIDATE') if only == 'command-ratchet' else None
+    auto_candidate = command_count and not external_candidate
+
     def add(name, why, argv=None, run=None, cwd=ROOT, passing=(0,), prepare=None, validate=None, env=None, after=()):
         if (only in (None, name) or (only == 'selfhost' and name in ('selfhost-units', 'release-build', 'compiler-build',
                                                                        'compiler-tests'))
                 or (only == 'compiler-receipts' and name in ('release-build', 'compiler-build'))
-                or (name == 'build' and command_count and only == 'command-ratchet')
+                or (only == 'command-ratchet' and command_count and
+                    (name == 'build' or (auto_candidate and name in ('release-build', 'compiler-build'))))
                 or (name == 'build' and only in ('check', 'cases', 'std-check', 'value-fuzz', 'core', 'cli-smoke',
                                                   'selfhost', 'compiler-receipts', 'c-table-parity', 'seam-fixtures',
                                                   *SUPPLEMENTAL,
@@ -782,7 +786,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             targets[target] = sorted((touched | select(paths, filters)) & paths.keys())
     targets = {target: names for target, names in targets.items() if names != []}
     needs_build = scoped_paths if only in SUPPLEMENTAL else (
-        cases or targets or 'api' in extra or wants_check or wants_fuzz or command_count)
+        cases or targets or 'api' in extra or wants_check or wants_fuzz)
     if only == 'std-check':
         needs_build = 'std-check' in extra
     elif only == 'cli-smoke':
@@ -791,8 +795,10 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # them alone: the store's (shared_build.py), one build for every checkout of those sources. A change to them
     # builds and tests it with the Debug compiler `build` installs, which verifies lowered code.
     receipts = only == 'compiler-receipts' or (only is None and 'compiler-receipts' in extra)
-    kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost' or receipts
+    kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost' or receipts or auto_candidate
     release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
+    ratchet_runner = command_count and not (auto_candidate and release)
+    needs_build = needs_build or ratchet_runner
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
     seam = 'seam-fixtures' in extra or only == 'seam-fixtures'
     fixture = ['c-table-fixture'] if c_table else []
@@ -807,10 +813,11 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     elif 'build' in extra and only is None:
         # Units build only the code their tests reach: whether the compiler and the case runner still build.
         add('build', extra['build'], install('cases-runner', *fixture))
-    if command_count or only == 'command-ratchet':
+    ratchet_argv = [sys.executable, '-B', 'tools/selfhost/cases_runner.py']
+    if not auto_candidate and only == 'command-ratchet':
         add('command-ratchet', f'{command_count} ratcheted compiler actions',
-            [sys.executable, '-B', 'tools/selfhost/cases_runner.py', 'zig-out/bin/kova',
-             '--ratchet', '--scratch', str(scratch)], after=('build',) if command_count else ())
+            [*ratchet_argv, 'zig-out/bin/kova', '--ratchet', '--scratch', str(scratch)],
+            after=('build',) if command_count else ())
     if c_table:
         add('c-table-parity', 'Zig and Kova C table readers on the native archive',
             [*heavy, sys.executable, '-B', 'tools/selfhost/c_table_parity.py', str(scratch / 'c-table')])
@@ -830,7 +837,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             # An optimised build on a miss: heavy.sh's build token. A hit copies the stored install, about a second.
             add(compiler, 'ReleaseFast kova for compiler/: no Zig build input changed',
                 [sys.executable, '-B', SHARED_BUILD, '--into', str(prefix), *queued('build'), 'zig', 'build', 'install',
-                 '-Doptimize=ReleaseFast', '--summary', 'line'])
+                 *(['cases-runner'] if auto_candidate else []), '-Doptimize=ReleaseFast', '--summary', 'line'])
         else:
             prefix, compiler = ROOT / 'zig-out', 'build'
         binary = str(prefix / 'bin/kova')
@@ -850,6 +857,14 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
             prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
+        if auto_candidate:
+            add('command-ratchet', f'{command_count} equal checks and check crash coverage',
+                [*ratchet_argv, binary, str(output / 'kova'), '--runner', str(prefix / 'bin/cases'),
+                 '--candidate-commands=check', '--ratchet', '--no-crash', '--scratch', str(scratch)],
+                after=('compiler-build',), env={
+                    'KOVA_SELFHOST_STD_SOURCE': str(ROOT / 'lib/std'),
+                    'KOVA_SELFHOST_STD_PREFIX': str(prefix / 'bin/kova-runtime/std-prefix.image'),
+                })
         if 'compiler-tests' in extra and only in (None, 'selfhost'):
             flags = ['--no-cache'] if cold else []
             modules = test_modules(ROOT, changed.paths) if only is None else None
@@ -1370,15 +1385,17 @@ def fast(args):
     drivers = args.receipts or ()
     plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only, snapshot_checks=True,
                 update=args.update, cold=args.no_cache, receipt_drivers=drivers)
-    if plan['only'] in (None, 'command-ratchet'):
-        plan['command_count'] = len(command_ratchet(ROOT))
-    # The candidate is outside the tree: a saved pass cannot attest to it.
-    cacheable = not (args.update or plan.get('command_count'))
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)
         base = fast_base(args.base, tree)
+        changed = changes(base, worktree=True, end=tree, env=env)
+        if plan['only'] == 'command-ratchet' or (plan['only'] is None and X86_LINUX and any(
+                path.startswith('compiler/') or path == 'tools/selfhost/cases-ratchet.tsv' for path in changed.paths)):
+            plan['command_count'] = len(command_ratchet(ROOT))
+        # A ratchet run always exercises the candidate, including manually supplied installs.
+        cacheable = not (args.update or plan.get('command_count'))
         if not args.dry_run and cacheable:
             key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
@@ -1387,7 +1404,6 @@ def fast(args):
                 line, *notes = receipt.read_text().rstrip().split('\n')
                 print('\n'.join([line + ' · saved', *notes]))
                 return 0
-        changed = changes(base, worktree=True, end=tree, env=env)
         if args.dry_run:
             return dry_run('fast', changed, *fast_plan(changed, **plan), verbose=args.verbose)
         result = run_steps('fast', changed, *fast_plan(changed, scratch=scratch, **plan), scratch,

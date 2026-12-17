@@ -76,6 +76,13 @@ class SharedBuildTest(unittest.TestCase):
     def key(self, root, args=('install',), env=None):
         return shared_build.baseline.digest(shared_build.inputs(root, list(args), env or self.env))
 
+    def test_thin_check_environment_does_not_change_the_key(self):
+        base = self.key(self.a)
+        thin = dict(self.env, KOVA_SELFHOST_STD_SOURCE='/some/std', KOVA_SELFHOST_STD_PREFIX='/some/image',
+                    KOVA_SELFHOST_INVENTORY='/dev/stderr')
+        self.assertEqual(self.key(self.a, env=thin), base)
+        self.assertNotEqual(self.key(self.a, env=dict(thin, ZIG_GLOBAL_CACHE_DIR='/other/cache')), base)
+
     def run_in(self, root, *args):
         out = io.StringIO()
         with redirect_stdout(out):

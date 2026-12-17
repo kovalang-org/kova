@@ -17,12 +17,16 @@ import time
 
 from compare import first_difference
 import oracle
+import reference_cache
 from routing import command_ratchet
 
 COMMANDS = ('check', 'build', 'run', 'test')
 VERDICTS = ('equal', 'unported', 'differs', 'reference-only skip')
 BOOTSTRAP_STD = ('KOVA_SELFHOST_STD_SOURCE', 'KOVA_SELFHOST_STD_PREFIX')
 ERROR = re.compile(rb'(?:[^\n]+:\d+:\d+: )?error\[([\w-]+)\]: ([^\r\n]+)')
+REFUSAL = re.compile(rb'^(?:unported:|(?:[^\n]+:\d+:\d+: )?error\[unported\])', re.MULTILINE)
+CRASH = re.compile(rb'^(?:thread \d+ )?panic:|^Aborted(?: \(core dumped\))?$|this is a bug in kova: please report',
+                   re.MULTILINE)
 
 
 @dataclass
@@ -32,17 +36,29 @@ class Action:
     skip: str = ''
 
 
-def actions(path):
+def actions(path, lane_root=None, *, checks_only=False):
     """Keys are command, fixture label, occurrence (for repeated format passes)."""
     found = oracle.trace_actions(path)
     if found is None or (path / 'complete').read_bytes() != str(len(found)).encode():
         raise ValueError('missing or incomplete action trace')
+    if lane_root:
+        prefix = os.fsencode(lane_root) + b'/'
+        # A worker's slot depends on the case selection. Neither it nor the
+        # disposable comparison root is part of a compiler action's spelling.
+        worker = re.compile(re.escape(prefix) + rb'active/tmpdir/cases/cases-\d+/')
+
+    def portable(data):
+        return worker.sub(b'<case-work>/', data).replace(prefix, b'<case-lane>/') if lane_root else data
+
     seen = Counter()
     result = {}
     for action in found:
         argv = json.loads((action / 'argv').read_bytes())
+        argv = [os.fsdecode(portable(os.fsencode(arg))) for arg in argv]
         if len(argv) < 2 or argv[0] != '<kova>' or argv[1] not in COMMANDS:
             raise ValueError('not a compiler action')
+        if checks_only and argv[1] != 'check':
+            continue
         label = (action / 'label').read_text()
         key = (argv[1], label)
         seen[key] += 1
@@ -50,15 +66,17 @@ def actions(path):
         skip = skip_file.read_text() if skip_file.exists() else ''
         fields = {}
         if not skip:
-            fields = {stream: (action / stream).read_bytes() for stream in ('exit', 'stdout', 'stderr')}
+            fields = {stream: portable((action / stream).read_bytes()) for stream in ('exit', 'stdout', 'stderr')}
             fields['stderr'] = oracle.action_stderr(path.name, argv[1], fields['stderr'])
-            for name in ('tty', 'redirect'):
-                if (action / name).exists():
-                    fields[name] = (action / name).read_bytes()
-            for sub in ('workspace', 'scratch', 'files') if argv[1] == 'build' else ('workspace', 'scratch'):
-                if not (action / sub).is_dir():
-                    raise ValueError(f'missing {sub} inventory for {argv[1]}')
-                fields.update((f'{sub}/{name}', value) for name, value in oracle.inventory(action / sub))
+            if not checks_only:
+                for name in ('tty', 'redirect'):
+                    if (action / name).exists():
+                        fields[name] = (action / name).read_bytes()
+                subdirs = ('workspace', 'scratch', 'files') if argv[1] == 'build' else ('workspace', 'scratch')
+                for sub in subdirs:
+                    if not (action / sub).is_dir():
+                        raise ValueError(f'missing {sub} inventory for {argv[1]}')
+                    fields.update((f'{sub}/{name}', value) for name, value in oracle.inventory(action / sub))
         result[(*key, seen[key])] = Action(argv, fields, skip)
     return result
 
@@ -70,7 +88,7 @@ def unported(fields):
             return ''
         line = fields['stderr'].removesuffix(b'\n')
         reason, _, site = line.removeprefix(b'unported: ').rpartition(b' at ')
-        if line.startswith(b'unported: ') and b'\n' not in line and reason and site:
+        if line.startswith(b'unported: ') and not (b'\n' in line or b'\r' in line) and reason.strip() and site.strip():
             return reason.decode(errors='replace')
         return ''
     if fields['exit'] not in (b'1', b'125'):
@@ -124,7 +142,10 @@ def compare_cases(paths, artifacts, lane):
         try:
             if left[name] != 'pass' or right[name] != 'pass':
                 raise ValueError(f'case worker did not finish: reference {left[name]}, candidate {right[name]}')
-            a, b = [actions(p / name) for p in artifacts]
+            trace = artifacts[0] / name
+            cache_info = trace / 'cache.json'
+            root, window = json.loads(cache_info.read_text()) if cache_info.exists() else (artifacts[0].parent, lw)
+            a, b = actions(trace, root), actions(artifacts[1] / name, artifacts[1].parent)
         except (OSError, ValueError) as error:
             yield (*prefix, 'case', '', 0, 'differs', 'trace', str(error))
             continue
@@ -133,7 +154,7 @@ def compare_cases(paths, artifacts, lane):
             yield (*prefix, 'case', '', 0, 'differs', 'action order', 'compiler actions reordered')
             continue
         for key in dict.fromkeys((*a, *b)):
-            yield (*prefix, *key, *classify(a.get(key), b.get(key), (lw, rw)))
+            yield (*prefix, *key, *classify(a.get(key), b.get(key), (window, rw)))
 
 
 def table(rows, key, title):
@@ -174,43 +195,159 @@ def ratchet_failures(entries, rows):
             yield f'{key}: {verdict}: {stream} {detail}'
 
 
-def sweep(args, paths):
+def check_health(fields, inventory=None):
+    status = fields['exit']
+    output = (fields['stdout'], fields['stderr'])
+    if not status.isdigit() or int(status) >= 128 or any(CRASH.search(stream) for stream in output):
+        return f'check crashed (exit {status.decode(errors="replace")}): {output[1][:480]!r}'
+    if status not in (b'0', b'1', b'2', b'3', b'125'):
+        return f'unexpected check exit {status.decode()}'
+    if inventory:
+        try:
+            _, ended = inventory(fields)
+        except ValueError as error:
+            return str(error)
+        if not ended:
+            return 'check did not finish its inventory'
+        return ''
+    if (status in (b'3', b'125') or any(REFUSAL.search(stream) for stream in output)) and not unported(fields):
+        return f'malformed check refusal (exit {status.decode()}): {output[1][:480]!r}'
+    return ''
+
+
+def check_receipts(paths, receipt, inventory=None):
+    statuses, skips, _ = json.loads((receipt / 'summary.json').read_text())
+    if statuses.keys() != {p.name for p in paths}:
+        raise ValueError('check report does not cover its selected cases')
+    count, failures = 0, []
+    for path in paths:
+        name = path.name
+        if statuses[name] == 'not-run' and skips.get(name) and not (receipt / name).exists():
+            continue
+        if statuses[name] != 'pass':
+            failures.append(f'{name}: check worker did not finish: {statuses[name]}')
+            continue
+        for (_, label, occurrence), action in actions(receipt / name, checks_only=True).items():
+            count += 1
+            if problem := action.skip or check_health(action.fields, inventory):
+                failures.append(f'{name}: {label} #{occurrence}: {problem}')
+    return count, failures
+
+
+def inventory_reader():
+    if Path(__file__).with_name('check_inventory.py').is_file():
+        from check_inventory import refusal_records
+        return refusal_records
+    return None
+
+
+def candidate_checks(args, paths, base, runner, std, inventory):
+    if not paths:
+        return 0, []
+    extra = {**std, 'KOVA_CASE_TRACE_COMMANDS': 'check'}
+    if inventory:
+        extra['KOVA_SELFHOST_INVENTORY'] = '/dev/stderr'
+    print(f'candidate only: {len(paths)} cases ({args.jobs} workers{", inventory" if inventory else ""})', flush=True)
+    exe = oracle.install(args.candidate, base / 'check-bin', sidecars=False)
+    receipt = base / 'checks'
+    oracle.collect(exe, base, oracle.case_observer(runner, paths, args.jobs, 'command', extra), receipt)
+    return check_receipts(paths, receipt, inventory)
+
+
+def sweep(args, paths, health_paths=None):
     started = time.monotonic()
-    rows = []
+    rows, failures = [], []
+    checks = 0
     # These two explicit bootstrap inputs are not compiler-control overrides. The
     # reference still discovers std from its own install, verified below.
     candidate_std = {key: str(Path(os.environ[key]).resolve(strict=True)) for key in BOOTSTRAP_STD if key in os.environ}
     os.umask(0o022)
-    for path in paths:
+    for path in health_paths if health_paths is not None else paths:
         oracle.require_local_links(path)
     with tempfile.TemporaryDirectory(prefix='kova-command-', dir=args.scratch) as work:
         base = Path(work).resolve()
         runner = base / 'cases'
         shutil.copy2(args.runner.resolve(strict=True), runner)
-        for sidecars in oracle.std_lanes(args.sidecars):
+        for sidecars in oracle.std_lanes(args.sidecars) if paths else ():
             lane = 'installed' if sidecars else 'absent'
             root = base / lane
             root.mkdir()
             # Verify Zig actually uses the requested std route. Partial compilers do not
             # implement the recorder hooks; their install is staged with the same policy.
             reference = oracle.install(args.reference, root / 'probe-bin', sidecars)
-            oracle.check_installed(sidecars, [reference], root)
-            shutil.rmtree(reference.parent)
+            # Checkout provenance is not an input to these compiler actions.
+            (reference.parent / 'kova-runtime/commit').unlink(missing_ok=True)
             exe = root / 'active/bin/kova'
+            cached_reference(args, paths, lane, sidecars, root, runner, reference, exe)
+            if reference.parent.exists():
+                shutil.rmtree(reference.parent)
 
             def observe(side, i):
-                oracle.install((args.reference, args.candidate)[i], exe.parent, sidecars)
-                extra = {'KOVA_CASE_TRACE_COMMANDS': args.candidate_commands if i else ','.join(COMMANDS)}
-                if i:
-                    extra.update(candidate_std)
-                    extra['KOVA_CASE_TRACE_REFERENCE'] = str(root / 'receipts-0')
-                print(f'{lane}: {"candidate" if i else "reference"}, {len(paths)} cases ({args.jobs} workers)', flush=True)
-                oracle.case_observer(runner, paths, args.jobs, 'command', extra)(side, i)
+                oracle.install(args.candidate, exe.parent, sidecars)
+                print(f'{lane}: candidate, {len(paths)} cases ({args.jobs} workers)', flush=True)
+                oracle.case_observer(runner, paths, args.jobs, 'command', {
+                    **candidate_std, 'KOVA_CASE_TRACE_COMMANDS': args.candidate_commands,
+                    'KOVA_CASE_TRACE_REFERENCE': str(root / 'receipts-0'),
+                })(side, i)
 
-            list(oracle.pairs((exe, exe), root, observe))
+            oracle.collect(exe, root, observe, root / 'receipts-1')
             rows.extend(compare_cases(paths, [root / 'receipts-0', root / 'receipts-1'], lane))
+            if health_paths is not None:
+                checks, failures = check_receipts(paths, root / 'receipts-1')
             shutil.rmtree(root)
-    return rows, time.monotonic() - started
+        if health_paths is not None:
+            # Inventory checks can continue past a refusal that stopped the parity check.
+            # Without inventory, the plain checks already made in the parity pass suffice.
+            inventory = inventory_reader()
+            remaining = health_paths if inventory else sorted(set(health_paths) - set(paths))
+            count, problems = candidate_checks(args, remaining, base, runner, candidate_std, inventory)
+            checks = count if inventory else checks + count
+            failures.extend(problems)
+            if not checks:
+                failures.append('no observed check actions')
+            print(f'check no-crash: {checks} actions, {len(failures)} failures', flush=True)
+    return rows, failures, time.monotonic() - started
+
+
+def cached_reference(args, paths, lane, sidecars, root, runner, reference, exe):
+    commands = ','.join(COMMANDS)
+    cache = reference_cache.ReferenceCache(args.reference_cache, reference, runner, sidecars, commands)
+    entries = {path: cache.entry(path) for path in paths}
+    missing = [path for path, entry in entries.items() if not entry.is_dir()]
+    receipts = root / 'receipts-0'
+    if missing:
+        oracle.check_installed(sidecars, [reference], root)
+        print(f'{lane}: reference, {len(missing)} misses, {len(paths) - len(missing)} hits ({args.jobs} workers)', flush=True)
+
+        def observe(side, i):
+            reference.parent.rename(exe.parent)
+            oracle.case_observer(runner, missing, args.jobs, 'command', {'KOVA_CASE_TRACE_COMMANDS': commands})(side, i)
+
+        oracle.collect(exe, root, observe, receipts)
+        statuses, skips, window = json.loads((receipts / 'summary.json').read_text())
+        if statuses.keys() != {p.name for p in missing}:
+            raise ValueError('reference report does not cover its selected cases')
+        for path in missing:
+            trace = receipts / path.name
+            if statuses[path.name] != 'pass' or cache.entry(path) != entries[path]:
+                continue
+            try:
+                observed = actions(trace)
+                files = (value for action in observed.values() for name, value in action.fields.items()
+                         if '/' in name or name == 'redirect')
+                if reference_cache.relocatable(files, root):
+                    reference_cache.publish(entries[path], trace, root, window)
+            except (OSError, ValueError) as error:
+                print(f'{path.name}: not cached: {error}', file=sys.stderr)
+    else:
+        print(f'{lane}: reference, {len(paths)} hits', flush=True)
+        receipts.mkdir()
+        statuses, skips, window = {}, {}, [0, 0]
+    for path, entry in entries.items():
+        if path.name not in statuses:
+            (receipts / path.name).symlink_to(entry, target_is_directory=True)
+            statuses[path.name] = 'pass'
+    (receipts / 'summary.json').write_text(json.dumps([statuses, skips, window]))
 
 
 def case_paths(pattern):
@@ -226,18 +363,24 @@ def main():
                         help='comma-separated implemented commands')
     parser.add_argument('--sidecars', choices=('absent', 'installed', 'both'), default='absent')
     parser.add_argument('--jobs', type=int, choices=(1, 2, 3), default=3)
-    parser.add_argument('--filter', default='', help='substring of a case path')
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument('--filter', default='', help='substring of a case path')
+    selection.add_argument('--cases', type=Path, help='file with one subject/case path per line')
+    parser.add_argument('--reference-cache', type=Path, default=reference_cache.STORE, help='directory for reference traces')
     parser.add_argument('--output', type=Path, help='scoreboard Markdown path (TSV next to it)')
     parser.add_argument('--scratch', type=Path)
     parser.add_argument('--ratchet', action='store_true', help='require the checked-in actions to stay equal')
+    parser.add_argument('--no-crash', action='store_true', help='also check every candidate check for crashes')
     parser.add_argument('--delegated', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args()
     ratchet = command_ratchet(oracle.ROOT) if args.ratchet else set()
-    if args.ratchet and not ratchet:
+    if args.ratchet and not ratchet and not args.no_crash:
         print('command ratchet: empty')
         return 0
-    if args.ratchet and (args.filter or args.sidecars != 'absent'):
+    if args.ratchet and (args.filter or args.cases or args.sidecars != 'absent'):
         parser.error('--ratchet uses exactly its listed cases and no std sidecars')
+    if args.no_crash and (not args.ratchet or args.candidate_commands != 'check'):
+        parser.error('--no-crash requires --ratchet and --candidate-commands=check')
     if not args.reference or not args.candidate:
         parser.error('reference and candidate compiler paths required (candidate may be set by KOVA_COMMAND_CANDIDATE)')
     if args.output and args.output.suffix != '.md':
@@ -245,27 +388,30 @@ def main():
     if set(args.candidate_commands.split(',')) - set(COMMANDS):
         parser.error('--candidate-commands must list check, build, run or test')
     args.reference, args.candidate = [p.resolve(strict=True) for p in (args.reference, args.candidate)]
+    args.reference_cache = args.reference_cache.absolute()
     paths = case_paths(args.filter)
-    if ratchet:
-        selected = {entry[0] for entry in ratchet}
+    health_paths = paths if args.no_crash else None
+    if args.cases or args.ratchet:
+        selected = ({line.strip() for line in args.cases.read_text().splitlines() if line.strip()}
+                    if args.cases else {entry[0] for entry in ratchet})
         paths = [p for p in paths if p.relative_to(oracle.CASES).as_posix() in selected]
         if len(paths) != len(selected):
-            parser.error('ratchet names a case that does not exist')
-    if not paths or len(paths) != len({p.name for p in paths}):
+            parser.error('selection names a case that does not exist')
+    if not (paths or health_paths) or any(len(group) != len({p.name for p in group}) for group in (paths, health_paths or [])):
         parser.error('select at least one case; case names must be unique')
     if not args.delegated and not os.environ.get('KOVA_HEAVY_TOKEN'):
         sys.path.insert(0, str(oracle.ROOT / 'tools'))
         from shared_host import SHARED_HOST
         if prefix := oracle.queue('cases', SHARED_HOST):
             return subprocess.call([*prefix, sys.executable, '-B', __file__, *sys.argv[1:], '--delegated'])
-    rows, elapsed = sweep(args, paths)
+    rows, failures, elapsed = sweep(args, paths, health_paths)
     if args.output or not args.ratchet:
         write_reports(args.output or Path('cases-scoreboard.md'), rows, elapsed)
     totals = Counter(row[5] for row in rows)
     counts = ', '.join(f'{totals[v]} {v}' for v in VERDICTS)
     print(f'command comparison: {len(paths)} cases, {counts}; {elapsed:.1f} s')
     if args.ratchet:
-        failures = list(ratchet_failures(ratchet, rows))
+        failures.extend(ratchet_failures(ratchet, rows))
         for failure in failures:
             print(failure, file=sys.stderr)
         return int(bool(failures))

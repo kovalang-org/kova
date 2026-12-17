@@ -210,15 +210,25 @@ class Fast(unittest.TestCase):
         unrelated, _ = steps(Diff(('design/memory.md',)))
         self.assertTrue({'release-build', 'compiler-build', 'selfhost-units', 'selfhost'}.isdisjoint(unrelated))
 
-    def test_command_ratchet_builds_a_runner_only_for_nonempty_entries(self):
-        diff = Diff(('tools/selfhost/cases_runner.py',))
-        planned, _ = steps(diff, only='command-ratchet')
-        self.assertEqual(set(planned), {'command-ratchet'})
-        self.assertNotIn('command-ratchet', steps(diff)[0])
-        for only in (None, 'command-ratchet'):
-            planned, _ = steps(diff, only=only, command_count=1)
+    def test_command_ratchet_uses_the_compiler_build_without_a_second_install(self):
+        diff = Diff(('compiler/src/check_command.kova',))
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE=''):
+            for only in (None, 'command-ratchet'):
+                planned, _ = steps(diff, only=only, command_count=1)
+                self.assertNotIn('build', planned)
+                self.assertIn('cases-runner', planned['release-build'].argv)
+                ratchet = planned['command-ratchet']
+                self.assertEqual(ratchet.after, ('compiler-build',))
+                self.assertIn(str(t.COMPILER_SCRATCH / 'compiler-out/kova'), ratchet.argv)
+                self.assertIn('--no-crash', ratchet.argv)
+                self.assertEqual(ratchet.env['KOVA_SELFHOST_STD_PREFIX'],
+                                 str(t.RELEASE_PREFIX / 'bin/kova-runtime/std-prefix.image'))
+        with patch.dict(t.os.environ, KOVA_COMMAND_CANDIDATE='/other/kova'):
+            planned, _ = steps(diff, only='command-ratchet', command_count=1)
+            self.assertEqual(set(planned), {'build', 'command-ratchet'})
             self.assertIn('cases-runner', planned['build'].argv)
             self.assertEqual(planned['command-ratchet'].after, ('build',))
+        self.assertEqual(set(steps(diff, only='command-ratchet')[0]), {'command-ratchet'})
 
     def test_a_kova_only_compiler_change_runs_only_kova_checks(self):
         # A MIR edit reaches some receipt drivers, but not all of them.

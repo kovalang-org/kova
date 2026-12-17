@@ -1,11 +1,14 @@
 import csv
 import json
 from pathlib import Path
+import shutil
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cases_runner import Action, actions, classify, compare_cases, ratchet_failures, write_reports
+from cases_runner import Action, actions, check_health, classify, compare_cases, main, ratchet_failures, sweep, write_reports
+import reference_cache
 from routing import command_ratchet
 
 
@@ -98,6 +101,99 @@ class CasesRunner(unittest.TestCase):
             self.assertIn('0/1 cases', output.read_text())
             with output.with_suffix('.tsv').open(newline='') as f:
                 self.assertEqual(next(iter(csv.DictReader(f, delimiter='\t')))['detail'], 'needs a tool')
+
+    def test_no_crash_requires_completed_checks_and_well_formed_refusals(self):
+        fields = {'exit': b'1', 'stdout': b'a:1:1: error[unknown-name]: no such name\n', 'stderr': b''}
+        self.assertFalse(check_health(fields))
+        for status in (b'SIGABRT', b'signal 9', b'134', b'-1'):
+            self.assertIn('crashed', check_health(fields | {'exit': status}))
+        self.assertIn('crashed', check_health(fields | {'stderr': b'panic: unexpected\n'}))
+        self.assertIn('malformed', check_health(fields | {'exit': b'3'}))
+        self.assertIn('malformed', check_health(fields | {'stderr': b'unported: bad at site\n'}))
+        self.assertFalse(check_health({'exit': b'3', 'stdout': b'', 'stderr': b'unported: valid at site\n'}))
+        self.assertIn('did not finish', check_health(fields, lambda _: ([], False)))
+        self.assertFalse(check_health(fields, lambda _: ([], True)))
+
+    def test_case_list_selects_exact_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wanted = root / 'subject/example'
+            wanted.mkdir(parents=True)
+            (root / 'another/example_extra').mkdir(parents=True)
+            listing = root / 'cases.txt'
+            listing.write_text('subject/example\n\n')
+            output = root / 'score.md'
+            argv = ['cases_runner.py', str(listing), str(listing), '--cases', str(listing),
+                    '--output', str(output), '--delegated']
+            with patch('cases_runner.oracle.CASES', root), patch('sys.argv', argv), patch(
+                    'cases_runner.sweep', return_value=([], [], 0)) as observe:
+                main()
+                self.assertEqual(observe.call_args.args[1], [wanted])
+                listing.write_text('subject/missing\n')
+                with patch('sys.stderr'), self.assertRaises(SystemExit):
+                    main()
+
+    def test_reference_cache_reuses_the_trace_but_always_runs_the_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            case = root / 'fixtures/subject/example'
+            case.mkdir(parents=True)
+            (case / 'main.kova').write_text('input')
+            binary = root / 'kova'
+            binary.write_bytes(b'compiler')
+            args = SimpleNamespace(reference=binary, candidate=binary, runner=binary, scratch=root,
+                                   reference_cache=root / 'cache', sidecars='absent', jobs=1, candidate_commands='check')
+            visits = []
+
+            def install(src, target, _):
+                target.mkdir()
+                return Path(shutil.copyfile(src, target / 'kova'))
+
+            def case_observer(_runner, paths, _jobs, _boundary, env):
+                def observe(side, _):
+                    visits.append('candidate' if 'KOVA_CASE_TRACE_REFERENCE' in env else 'reference')
+                    receipt = side.runtime / 'receipts'
+                    trace = receipt / paths[0].name
+                    action = trace / '0'
+                    (action / 'workspace').mkdir(parents=True)
+                    (action / 'scratch').mkdir()
+                    (trace / 'complete').write_text('1')
+                    (trace / 'run-eligible').write_text('1')
+                    work = side.runtime / f'tmpdir/cases/cases-{len(visits)}'
+                    (action / 'argv').write_text(json.dumps(['<kova>', 'check', str(work / 'main.kova')]))
+                    (action / 'label').write_text('default check')
+                    (action / 'exit').write_text('0')
+                    (action / 'stdout').write_text(f'{side.exe}\n{work}/result\n')
+                    (action / 'stderr').touch()
+                    (action / 'workspace/main.kova').write_bytes(b'check wrote these bytes\0')
+                    (receipt / 'summary.json').write_text(json.dumps([{paths[0].name: 'pass'}, {}, [1, 2]]))
+                return observe
+
+            with patch('cases_runner.oracle.CASES', root / 'fixtures'), patch(
+                    'cases_runner.oracle.install', install), patch('cases_runner.oracle.check_installed'), patch(
+                    'cases_runner.oracle.case_observer', case_observer), patch(
+                    'reference_cache.environment_inputs', return_value=['env']) as environment:
+                def run():
+                    rows, failures, _ = sweep(args, [case])
+                    self.assertEqual(rows[0][5], 'equal', rows)
+                    self.assertEqual(failures, [])
+
+                run()
+                run()
+                self.assertEqual(visits, ['reference', 'candidate', 'candidate'])
+                (case / 'main.kova').write_text('changed')
+                run()
+                environment.return_value = ['changed env']
+                run()
+                binary.write_bytes(b'new compiler')
+                run()
+                self.assertEqual(visits[3:], ['reference', 'candidate'] * 3)
+            self.assertFalse(reference_cache.relocatable([str(root / 'scratch').encode()], root))
+            entries = [entry for entry in args.reference_cache.glob('*/*') if entry.is_dir()]
+            self.assertEqual(len(entries), 4)
+            winner = entries[0]
+            reference_cache.publish(winner, entries[1], root, [3, 4])
+            self.assertEqual(json.loads((winner / 'cache.json').read_text())[1], [1, 2])
 
     def test_ratchet_rejects_unported_and_vanished_actions(self):
         with tempfile.TemporaryDirectory() as tmp:
