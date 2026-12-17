@@ -38,7 +38,9 @@ The only skipped root function rows are `pointers.main` (an ordinary Kova call w
 
 `programs/indexed_buffers_ok` compares scalar fixed-array elements passed to C, whether the array is named or is a field of a C record. A writable address retains its subscript and bounds site; a const pointer to a scalar gets a copy. A writable item of a fixed-array walk can pass its place with `mut`. `programs/indexed_buffers_err` compares overlapping indices (without assuming they are distinct), a clash with the whole array, same-call and later buffer writes, and writes to arrays held by loops. An overlap at preflight precedes the index's own range error. A later Kova borrow can invalidate an indexed address; a later C write in place does not. The driver deletes diagnostic rows and the missing-`mut` edit to check that these differences fail the comparison.
 
-Not in this receipt: writable named views or chunks, views of projected or temporary buffer storage, indexed C operands other than scalar elements of fixed arrays with simple subscripts, operands from place-returning calls, a body read late (`body_literals`: the receipt reads every body with its declaration), addresses and calls of `export fn` types, explicit `mut` borrows in variadic calls, C pointers borrowed by address, handle pointers reached through nested places or used outside a direct C argument, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks, non-scalar or variadic function pointers, typedefs in declaration signatures, other narrowing forms, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/writable_chunks_ok` compares writable chunks of named scalar arrays. Each chunk stores a slice by value while keeping the run borrowed. C takes the chunk's items, or a range of them, without copying the items. `programs/writable_chunks_err` compares a change to the held run, overlaps in both operand orders and through the chunk itself, later writes, and a preflight overlap before a bad slice bound. It also compares chunk width and binding diagnostics. The driver rejects missing diagnostic rows and tampered facts.
+
+Not in this receipt: writable `let` views, writable List chunks, chunks and views of projected or temporary buffer storage, indexed C operands other than scalar elements of fixed arrays with simple subscripts, operands from place-returning calls, a body read late (`body_literals`: the receipt reads every body with its declaration), addresses and calls of `export fn` types, explicit `mut` borrows in variadic calls, C pointers borrowed by address, handle pointers reached through nested places or used outside a direct C argument, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks, non-scalar or variadic function pointers, typedefs in declaration signatures, other narrowing forms, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -67,6 +69,8 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/buffer_views_err "$work/buffer_views_err"
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/indexed_buffers_ok "$work/indexed_buffers_ok"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/indexed_buffers_err "$work/indexed_buffers_err"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/writable_chunks_ok "$work/writable_chunks_ok"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid --release compiler/tests/c_checking/programs/writable_chunks_err "$work/writable_chunks_err"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
@@ -81,7 +85,8 @@ compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova
     "$work/fn_ptr/one" main "$work/fn_ptr_errors/one" - \
     "$work/indirect_buffers_ok/one" ranges "$work/indirect_buffers_err/one" - \
     "$work/buffer_views_ok/one" views "$work/buffer_views_err/one" - \
-    "$work/indexed_buffers_ok/one" named,projected,walk "$work/indexed_buffers_err/one" -
+    "$work/indexed_buffers_ok/one" named,projected,walk "$work/indexed_buffers_err/one" - \
+    "$work/writable_chunks_ok/one" array_walk,nested_walk "$work/writable_chunks_err/one" -
 rm -r -- "$work"
 ```
 

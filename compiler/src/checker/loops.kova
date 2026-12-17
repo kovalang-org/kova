@@ -17,7 +17,7 @@
 //! read view. A named scalar array borrowed with `mut` gives writable items.
 //!
 //! Not in this slice: iterators other than the free scalar slice
-//! (`iterators.kova`); writable chunks and projected runs; Go's `range`; `for
+//! (`iterators.kova`); projected runs; Go's `range`; `for
 //! let`; a bound that is a float or of a type parameter.
 
 import std
@@ -359,13 +359,6 @@ fn (w: mut BodyWorkspace)->for_statement(
             }
             let tree: ast::ExprRef = run.source.strip_parens(arena)
             if x.mut_ != null {
-                match run.order {
-                    RunOrder.Chunks => {
-                        w.refused = "a writable chunk run"
-                        return BodyError.OutsideSlice
-                    }
-                    _ => {}
-                }
                 match arena.expr(tree).kind {
                     ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Slice => {}
                     _ => {
@@ -444,6 +437,25 @@ fn (w: mut BodyWorkspace)->items_ready(
         return
     }
     let x: ast::Each = state.items_header()
+    let value: checked::Expr = out.expr(v)
+    if x.mut_ != null && value.type != checked::ERR {
+        match run.order {
+            RunOrder.Chunks => {
+                let place: ?ReferencePlace = reference_place(out, v)
+                if (
+                    place == null
+                    || place.path.len() != 0
+                    || run_base(arena, run.source) != run.source.strip_parens(arena)
+                    || w.decls[usize(place.local)].writable_in != null
+                    || !input.types.scalar_array(value.type)
+                ) {
+                    w.refused = "a writable chunk run other than a whole named scalar array"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => {}
+        }
+    }
     let list: checked::ExprId = try w->array_as_slice(mut out, mut input, v)
     let t: checked::Type = out.expr(list).type
     if t != checked::ERR {
@@ -696,12 +708,18 @@ fn (w: mut BodyWorkspace)->bind_items(
                 return BodyError.PrefixDamage
             }
             if position != null {
+                let mut_word: String
+                if x.mut_ == null {
+                    mut_word = ""
+                } else {
+                    mut_word = "mut "
+                }
                 diagnostics->add(
                     source,
                     position.start,
                     "loop-position",
                     "a loop over `${text}` gives its runs alone, each a slice, with no index",
-                    "write `for ${x.item.text(source)} in ${text} {`; to count the runs, add to a counter in the body",
+                    "write `for ${x.item.text(source)} in ${mut_word}${text} {`; to count the runs, add to a counter in the body",
                 )
             }
         }
@@ -738,7 +756,14 @@ fn (w: mut BodyWorkspace)->bind_items(
         let item: ?u32 = head.item
         if item != null {
             if writable && place != null {
-                w->bind_writable_item(mut out, item, place.local, path, arena.expr(base))
+                w->bind_writable_item(
+                    mut out,
+                    item,
+                    place.local,
+                    path,
+                    arena.expr(base),
+                    width == null,
+                )
             } else if !input.types.primitive(item_type) {
                 w->item_view(mut out, arena, run.source, item, found.list, width == null)
             }
@@ -916,18 +941,24 @@ fn (w: mut BodyWorkspace)->borrow_loop_run(
     return true
 }
 
+fn (l: LocalDecl).writable_chunk(types: TypeStore) bool {
+    return l.item != null && l.writable_in != null && types.is_slice(l.type)
+}
+
 /// The run is held for the walk; a writable item names the scalar
 /// place the body may change in this pass.
 fn (l: LocalDecl).writable_item() bool {
     return l.item != null && l.mutable && l.writable_in != null && scalar(l.type)
 }
 
+/// A chunk holds its slice by value, not an address of a slice cell.
 fn (w: mut BodyWorkspace)->bind_writable_item(
     out: mut checked::Bodies,
     item: u32,
     root: u32,
     path: checked::Run<checked::PathStep>,
     storage: ast::Expr,
+    in_place: bool,
 ) {
     let i: usize = usize(item)
     w.decls[i].mutable = true
@@ -941,7 +972,7 @@ fn (w: mut BodyWorkspace)->bind_writable_item(
     let id: checked::LocalId = w.decls[i].local
     var row: checked::Local = out.local_row(id)
     row.mutable = true
-    row.by_ref = true
+    row.by_ref = in_place
     out->set_local(id, row)
 }
 

@@ -777,7 +777,7 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
         if (
             path != null
             && !w.c_direct_root(path.written_local)
-            && !w.decls[path.written_local].writable_item()
+            && !w.decls[path.written_local].c_writable_item(input.types)
         ) {
             let root: ?u32 = w.run_view_root(input, u32(path.written_local))
             var read_pointer = false
@@ -816,28 +816,31 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
     if a == null || b == null {
         panic("a C call conflict without two places")
     }
-    if (
-        a.written_local != b.written_local
-        && (w.decls[a.written_local].writable_item() || w.decls[b.written_local].writable_item())
-    ) {
-        w.refused = "a C overlap between a writable loop item and its backing array"
-        return BodyError.OutsideSlice
-    }
     let pa: String = "for its ${nth_word(conflict.first)} value"
     let pb: String = "for its ${nth_word(conflict.second)} value"
     let name: String = "c::${p.name}"
+    let x: String = source_of(src, arena, a.operand)
+    let write: String = w.c_write_text(src, a.written_local, b.written_local, x, pa)
     if b.held != CallHold.Write {
         let read_only: ForeignParam = h.param_of(input.types, f, u32(conflict.second))
         match read_only {
             ForeignParam.Pointer => {
                 let read: ast::ExprRef = b.arg.strip_parens(arena)
                 let backing: String = w.c_read_backing(src, arena, input, b.operand)
-                let x: String = source_of(src, arena, a.operand)
                 let view: ?checked::Type = input.types.buffer_item(b.type)
-                let via: bool = read != b.operand || b.local != b.written_local
+                let holder: ?u32 = w.c_item_holder(b.written_local, a.written_local)
+                let via: bool = (
+                    read != b.operand
+                    || (
+                        b.local != b.written_local
+                        && !w.decls[b.written_local].c_writable_item(input.types)
+                    )
+                )
                 let shown: String
                 if via {
                     shown = "`${source_of(src, arena, read)}`, a view of `${backing}`,"
+                } else if holder != null {
+                    shown = "`${backing}`, a place in `${local_name(src, w.decls[usize(holder)])}`,"
                 } else {
                     shown = "`${backing}`"
                 }
@@ -857,7 +860,7 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
                     src,
                     at,
                     "same-value",
-                    "`${name}` ${call_write_text(x, pa, false)}, and borrows ${shown} read-only ${pb}, in the same call: the call would read a value while it changes it",
+                    "`${name}` ${write}, and borrows ${shown} read-only ${pb}, in the same call: the call would read a value while it changes it",
                     own fix,
                 )
                 return true
@@ -871,18 +874,7 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
     if a.indexed && b.indexed && c_index_conflict(src, arena, a, b, name, pa, pb, mut diags) {
         return true
     }
-    let x: String = source_of(src, arena, a.operand)
-    same_call_place(
-        src,
-        arena,
-        a,
-        b,
-        conflict.meeting,
-        name,
-        call_write_text(x, pa, false),
-        pb,
-        mut diags,
-    )
+    same_call_place(src, arena, a, b, conflict.meeting, name, write, pb, mut diags)
     return true
 }
 
@@ -947,6 +939,34 @@ fn (w: BodyWorkspace).c_direct_root(slot: usize) bool {
     return !local.named && local.item == null && local.lies.count == 0 && local.writable_in == null
 }
 
+/// C can write through an element place or through a chunk's slice value.
+fn (l: LocalDecl).c_writable_item(types: TypeStore) bool {
+    return l.writable_item() || l.writable_chunk(types)
+}
+
+/// The overlap already matched storage; name the holder only when the
+/// operands reach it through different bindings.
+fn (w: BodyWorkspace).c_item_holder(item: usize, other: usize) ?u32 {
+    if item != other && w.decls[item].item != null {
+        return w.decls[item].writable_in
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).c_write_text(
+    src: diag::Source,
+    local: usize,
+    other: usize,
+    shown: String,
+    label: String,
+) String {
+    let holder: ?u32 = w.c_item_holder(local, other)
+    if holder == null {
+        return call_write_text(shown, label, false)
+    }
+    return "borrows `${shown}`, a place in `${local_name(src, w.decls[usize(holder)])}`, with `mut` ${label}"
+}
+
 fn c_operand_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
     let leaf: checked::ExprId = run_storage(out, value)
     let kind: checked::ExprKind = out.expr(leaf).kind
@@ -964,7 +984,11 @@ fn (w: BodyWorkspace).c_read_items_place(
     value: checked::ExprId,
 ) ?ReferencePlace {
     let place: ?ReferencePlace = c_operand_place(out, value)
-    if place == null || w.c_direct_root(usize(place.local)) {
+    if (
+        place == null
+        || w.c_direct_root(usize(place.local))
+        || w.decls[usize(place.local)].c_writable_item(input.types)
+    ) {
         return place
     }
     let root: ?u32 = w.run_view_root(input, place.local)
@@ -1211,6 +1235,7 @@ fn (w: mut BodyWorkspace)->c_same_items(
     let args: []ast::ExprRef = call.args(arena)
     var first: ?CallBorrow = null
     var second: usize = 0
+    var read_local: u32 = 0
     for k, a in args {
         if borrowed_mut(arena, a) != null {
             continue
@@ -1233,6 +1258,7 @@ fn (w: mut BodyWorkspace)->c_same_items(
                 if write != null && (first == null || write.at < first.at) {
                     first = write
                     second = k
+                    read_local = read.local
                 }
             }
             _ => {}
@@ -1240,10 +1266,6 @@ fn (w: mut BodyWorkspace)->c_same_items(
     }
     if first == null {
         return false
-    }
-    if w.decls[usize(first.local)].writable_item() {
-        w.refused = "a C overlap between a writable loop item and its backing array"
-        return BodyError.OutsideSlice
     }
     let k: usize = c_borrow_slot(arena, args, first.at)
     let read: ast::ExprRef = args[second]
@@ -1259,11 +1281,18 @@ fn (w: mut BodyWorkspace)->c_same_items(
     }
     let at: u32 = math::max(arena.expr(args[k]).start, arena.expr(read).start)
     let p: ForeignPath = c_path(src, arena, call.node)
+    let write: String = w.c_write_text(
+        src,
+        usize(first.local),
+        usize(read_local),
+        x,
+        "for its ${nth_word(k)} value",
+    )
     diags->add(
         src,
         at,
         "same-value",
-        "`c::${p.name}` borrows `${x}` with `mut` for its ${nth_word(k)} value, and borrows `${y}`, a view of `${backing}`, read-only for its ${nth_word(second)} value, in the same call: the call would read a value while it changes it",
+        "`c::${p.name}` ${write}, and borrows `${y}`, a view of `${backing}`, read-only for its ${nth_word(second)} value, in the same call: the call would read a value while it changes it",
         w.c_borrow_copy(
             src,
             arena,
@@ -1488,6 +1517,10 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
     }
     let l: LocalDecl = w.decls[decl]
     let t: checked::Type = l.type
+    if t == checked::ERR {
+        call.ok = false
+        return true
+    }
     match arena.expr(head).kind {
         ast::ExprKind.Name => {
             if head != whole && !input.types.scalar_array(t) {
@@ -1510,7 +1543,7 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
             return BodyError.OutsideSlice
         }
     }
-    if !w.c_direct_root(decl) && !w.decls[decl].writable_item() {
+    if !w.c_direct_root(decl) && !l.c_writable_item(input.types) {
         w.refused = "a writable C borrow through a named view or loop binding"
         return BodyError.OutsideSlice
     }
@@ -1519,7 +1552,7 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
         return BodyError.OutsideSlice
     }
     if (
-        !w.decls[decl].writable_item()
+        !l.c_writable_item(input.types)
         && !try w->call_borrow_allowed(src, input, decl, inner.start, false, mut diags)
     ) {
         call.ok = false
