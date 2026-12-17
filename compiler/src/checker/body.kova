@@ -80,6 +80,7 @@ pub struct BodyInput {
     pub ptr_bound: ?String = null,
     /// The package's admitted operators, in declaration order.
     pub operators: List<DeclaredOperator> = List<DeclaredOperator>.new(),
+    pub alias_targets: Map<u32, checked::Type> = Map<u32, checked::Type>.new(),
     /// The file's `c.h`, where it imports `c`.
     pub c: ?ForeignHeader = null,
     pub source_ref: SourceRef = SourceRef.File{ index: 0 },
@@ -148,6 +149,7 @@ struct LocalDecl {
     hidden: bool = false,
     /// Declared in code that can't be reached, which has its own warning.
     unreached: bool = false,
+    alias: ?u32 = null,
     reads: u32 = 0,
     writes: u32 = 0,
     /// A `let` declared without a value, and the block that declares it.
@@ -706,6 +708,7 @@ pub struct BodyWorkspace {
     outline: u32 = 0,
     /// The body uses a form whose facts this port does not yet seal.
     fact_gap: ?String = null,
+    operator_aliases: Map<u32, u32> = Map<u32, u32>.new(),
     /// The first local row of the body being checked.
     locals_base: u32 = 0,
     file: checked::Text = checked::EMPTY_TEXT,
@@ -867,6 +870,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.receiver_method = null
     w.mem_imported = false
     w.fact_gap = null
+    w.operator_aliases->clear()
     w.failed = null
     w.unreached = false
     w.warnings.items->clear()
@@ -1326,6 +1330,10 @@ fn (w: mut BodyWorkspace)->walk(
                     w->note_fact_gap("a writable or owned String parameter")
                 }
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
+                w.decls[w.decls.len() - 1].alias = try input.written_alias(
+                    source,
+                    param.type_name.text(source),
+                )
             }
         }
         ast::Decl.Test => {
@@ -1824,6 +1832,15 @@ fn (w: mut BodyWorkspace)->statement(
                     ty = try input.written_scalar_result(source, spelled)
                 }
                 if ty == null {
+                    let alias: ?u32 = try input.written_alias(source, spelled)
+                    if alias != null {
+                        let target: ?checked::Type = input.alias_targets.get(alias)
+                        if target != null && input.alias_spelling(source, alias, target) != null {
+                            ty = target
+                        }
+                    }
+                }
+                if ty == null {
                     ty = try input->local_c_function(spelled)
                 }
                 if ty == null && !l.mutable {
@@ -2067,7 +2084,7 @@ fn (w: mut BodyWorkspace)->statement(
                     w.refused = "`=` to a local of a record of plain data"
                     return BodyError.OutsideSlice
                 }
-                hint = try w->compound_hint(arena, input, op, local.type, a.value)
+                hint = try input->compound_hint(arena, op, local.type, a.value)
             } else if (
                 local.once_scope == null
                 && op != null
@@ -2212,7 +2229,7 @@ fn (w: mut BodyWorkspace)->resume(
 ) !BodyError {
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
-            value.* = try w->give(mut out, source, arena, input, frame, v, mut diagnostics)
+            value.* = try w->give(mut out, source, arena, mut input, frame, v, mut diagnostics)
         }
         CheckFrame.RecordField => {
             value.* = w->record_field(mut out, source, arena, input.types, frame.record, v)
@@ -2887,13 +2904,17 @@ fn (w: mut BodyWorkspace)->resume(
             }
             try w->declare(mut out, source, input, l.name, ty, l.mutable, null, mut diagnostics)
             if pending.declared == null && ty != checked::ERR {
-                try w->type_local(source, arena, input, l, ty)
+                try w->type_local(source, arena, input, l, ty, out, v)
             }
             let k: usize = w.decls.len() - 1
             if lies != null {
                 w.decls[k].lies = lies
                 w.decls[k].named = named
                 w.decls[k].projected_view = w.projected_view_at(out, arena, written, v)
+            }
+            let annotation: ?ast::Name = l.type_name
+            if annotation != null {
+                w.decls[k].alias = try input.written_alias(source, annotation.text(source))
             }
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
             w.decls[k].short = pending.short
@@ -3076,13 +3097,13 @@ fn (w: mut BodyWorkspace)->resume(
                 )
                 return
             }
-            let func: ?u32
+            let bound: ?BoundAssignment
             let op: ?ast::BinOp = a.op
             if op != null && input.plain_type(l.type) {
-                func = try w->declared_assignment(
+                bound = try w->declared_assignment(
                     source,
                     arena,
-                    input,
+                    mut input,
                     op,
                     a.at,
                     a.place,
@@ -3091,7 +3112,7 @@ fn (w: mut BodyWorkspace)->resume(
                     out.expr(v).type,
                     mut diagnostics,
                 )
-                if func == null {
+                if bound == null {
                     return
                 }
             } else {
@@ -3099,16 +3120,19 @@ fn (w: mut BodyWorkspace)->resume(
                     w.refused = "a compound task write to a non-integer without a declared operator"
                     return BodyError.OutsideSlice
                 }
-                func = null
+                bound = null
             }
-            let assign = checked::Assign{
+            var assign = checked::Assign{
                 local: l.local.index - w.locals_base,
                 type: l.type,
                 op: op,
                 value: v,
                 loc: w.loc(source, a.at),
-                func: func,
                 ..
+            }
+            if bound != null {
+                assign.func = bound.func
+                assign.type_args = out->add_types(bound.arguments)
             }
             if task != null {
                 w->spawn_written(

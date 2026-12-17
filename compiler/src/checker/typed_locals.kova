@@ -27,6 +27,8 @@ fn (w: mut BodyWorkspace)->type_local(
     input: BodyInput,
     l: ast::Local,
     ty: checked::Type,
+    out: checked::Bodies,
+    checked_value: checked::ExprId,
 ) !BodyError {
     let value: ?ast::ExprRef = l.value
     if value == null {
@@ -54,7 +56,18 @@ fn (w: mut BodyWorkspace)->type_local(
     if shown {
         return
     }
-    if input.declares_alias() {
+    let alias: ?u32 = w.operator_aliases.get(checked_value.index)
+    let checked_kind: checked::ExprKind = out.expr(checked_value).kind
+    let operator: ?usize
+    match checked_kind {
+        checked::ExprKind.Call => operator = input.arithmetic_operator(checked_kind.call.func)
+        _ => operator = null
+    }
+    if operator != null && input.operators[operator].compound_return_alias {
+        w.refused = "an inferred local type with an alias inside the operator's written result type"
+        return BodyError.OutsideSlice
+    }
+    if input.declares_alias() && operator == null {
         w.refused = "an untyped local in a file that declares a type alias, which the check may write"
         return BodyError.OutsideSlice
     }
@@ -70,7 +83,7 @@ fn (w: mut BodyWorkspace)->type_local(
     if array != null && is_array_lit(arena, inner) {
         text = ": [_]${input.type_text(array)}"
     } else {
-        text = ": ${input.type_text(ty)}"
+        text = ": ${input.alias_spelling(source, alias, ty) ?? input.type_text(ty)}"
     }
     w.typed->push(diag::Piece{ start: end, end: end, text: own text, .. })
 }
@@ -94,6 +107,11 @@ fn (input: BodyInput).shows_type(
 ) ?bool {
     let call: ast::ExprKind = arena.expr(e).kind
     match call {
+        ast::ExprKind.StructLit => {
+            if input.record_named(call.value.type_name.text(src)) == t {
+                return true
+            }
+        }
         ast::ExprKind.Bool => return t == checked::BOOL
         ast::ExprKind.ArrayLit => return false
         ast::ExprKind.MethodCall => {
@@ -163,4 +181,92 @@ fn (input: BodyInput).declares_alias() bool {
         }
     }
     return false
+}
+
+fn (input: BodyInput).arithmetic_operator(slot: u32) ?usize {
+    for i, d in input.operators {
+        if d.callee.slot == slot && !d.op.is_comparison() {
+            return i
+        }
+    }
+    return null
+}
+
+fn (input: BodyInput).written_alias(src: diag::Source, text: String) ?u32!BodyError {
+    if input.alias_targets.len() == 0 {
+        return null
+    }
+    let alias: ?u32!RowError = input.types.type_alias(
+        src,
+        text,
+        input.modules,
+        input.type_names,
+        input.scope,
+    )
+    if alias.error != null {
+        return BodyError.PrefixDamage
+    }
+    return alias
+}
+
+fn (input: BodyInput).alias_spelling(src: diag::Source, alias: ?u32, ty: checked::Type) ?String {
+    if alias == null || input.alias_targets.get(alias) != ty {
+        return null
+    }
+    let row: TypeRow = input.types.row(alias)
+    if row.in_test_file && !input.scope.is_test_file {
+        return null
+    }
+    let name: String = row.declared_name ?? row.name
+    let origin: SourceRef = row.src
+    match origin {
+        SourceRef.File => {
+            let module: String = input.source_modules[usize(origin.index)]
+            if !src.in_std && module == src.module {
+                return name.clone()
+            }
+            let m: ?u32 = input.modules.of_module(module, false)
+            if m != null && row.public && usize(m) < input.scope.binds.len() {
+                let bind: ?String = input.scope.binds[usize(m)]
+                if bind != null {
+                    return "${bind}::${name}"
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->remember_operator_alias(
+    out: checked::Bodies,
+    written: ?u32,
+    result: checked::ExprId,
+    operands: []checked::ExprId,
+) {
+    if written != null {
+        w.operator_aliases->put(result.index, written)
+        return
+    }
+    let ty: checked::Type = out.expr(result).type
+    var shared: ?u32 = null
+    for i, operand in operands {
+        if out.expr(operand).type != ty {
+            return
+        }
+        var alias: ?u32 = w.operator_aliases.get(operand.index)
+        if alias == null {
+            let local: ?usize = w.read_of(out, operand)
+            if local != null {
+                alias = w.decls[local].alias
+            }
+        }
+        if alias == null || (i != 0 && shared != alias) {
+            return
+        }
+        shared = alias
+    }
+    if shared != null {
+        w.operator_aliases->put(result.index, shared)
+    }
 }

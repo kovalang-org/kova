@@ -18,6 +18,9 @@ pub struct DeclaredOperator {
     /// As messages name it: `Meters + Meters`, `-Meters`.
     pub name: String,
     pub callee: Callee,
+    pub scope: List<OperatorParam> = List<OperatorParam>.new(),
+    pub return_alias: ?u32 = null,
+    pub compound_return_alias: bool = false,
     /// Line of the written symbol, for duplicate diagnostics.
     pub line: u32 = 0,
 }
@@ -93,8 +96,7 @@ fn (input: BodyInput).lookup_operator(
 
 /// The number type a literal beside an operand of `on` takes from the
 /// declared `*` or `/` that scales `on`: either side of `*`, the right of `/`.
-fn (w: mut BodyWorkspace)->scalar_context(
-    input: BodyInput,
+fn (input: mut BodyInput)->scalar_context(
     op: ast::BinOp,
     on: checked::Type,
     literal_left: bool,
@@ -108,9 +110,16 @@ fn (w: mut BodyWorkspace)->scalar_context(
         return null
     }
     let d: DeclaredOperator = input.operators[found]
-    // A scalar's type depends on binding the operand of a generic operator.
-    try w->concrete_operator(d)
-    return d.callee.types.params[1].type
+    let bound: List<checked::Type> = input.types.bind_operator(d, on, null)
+    let scalar_type: checked::Type = input.types->subst(
+        d.callee.types.params[1].type,
+        d.callee.type_params,
+        bound,
+    )
+    if scalar_type == checked::ERR {
+        return null
+    }
+    return scalar_type
 }
 
 /// The written name of `t`: a number type's, `bool`, or one of the
@@ -125,38 +134,50 @@ fn (input: BodyInput).operand_type_name(t: checked::Type) String!BodyError {
     return input.types.type_name(t)
 }
 
-/// Whether `d` takes the operands `left` and `right`, as written (a
-/// reversed `k * v` gives them in the other order). An operand that differs
-/// from its parameter, or a declaration that cannot be reached, is reported.
+/// Resolve a bare-pair candidate: operands first, then visibility, then
+/// constraints. A failure does not fall through to a built-in operator.
 fn (w: mut BodyWorkspace)->resolve_operator(
     src: diag::Source,
-    input: BodyInput,
-    d: DeclaredOperator,
+    input: mut BodyInput,
+    slot_at: usize,
     reversed: bool,
     at: u32,
     left: checked::Type,
     right: ?checked::Type,
     diags: mut diag::DiagnosticList,
-) bool!BodyError {
-    try w->concrete_operator(d)
-    var given: List<checked::Type> = List<checked::Type>.new()
+) ?BoundOperator!BodyError {
+    let d: DeclaredOperator = input.operators[slot_at]
+    var given: [2]checked::Type = [left, right ?? checked::VOID]
+    if reversed {
+        given = [given[1], left]
+    }
+    let types: []checked::Type = d.callee.type_params
+    let r: ?checked::Type
     if right == null {
-        given->push(left)
-    } else if reversed {
-        given->push(right)
-        given->push(left)
+        r = null
     } else {
-        given->push(left)
-        given->push(right)
+        r = given[1]
+    }
+    let args: List<checked::Type> = input.types.bind_operator(d, given[0], r)
+    if args.contains(checked::ERR) {
+        diags->add(
+            src,
+            at,
+            "operator-types",
+            "these operands don't give the type parameters of `${d.name}`",
+            "use operand types that match the operator's declaration",
+        )
+        return null
     }
     for k, p in d.callee.types.params {
-        if given[k] == p.type {
+        let formal: checked::Type = input.types->subst(p.type, types, args)
+        if given[k] == formal {
             continue
         }
-        let wanted: String = input.types.type_name(p.type)
+        let wanted: String = input.types.type_name(formal)
         let actual: String = input.types.type_name(given[k])
         let advice: String
-        if input.types.operator_number(given[k]) && input.types.operator_number(p.type) {
+        if input.types.operator_number(given[k]) && input.types.operator_number(formal) {
             advice = "convert the scalar to `${wanted}` explicitly, as in `${wanted}(value)`"
         } else {
             advice = "supply ${diag::an(wanted)} instead"
@@ -168,9 +189,20 @@ fn (w: mut BodyWorkspace)->resolve_operator(
             "`${d.name}` takes ${diag::an(wanted)}, not ${diag::an(actual)}, for `${p.name}`",
             own advice,
         )
-        return false
+        return null
     }
-    return operator_visible(src, input, d, at, mut diags)
+    if !operator_visible(src, input, d, at, mut diags) {
+        return null
+    }
+    if !try w->operator_constraints(src, input, d, at, args, mut diags) {
+        return null
+    }
+    let result: checked::Type = input.types->subst(d.result(), types, args)
+    if result == checked::ERR {
+        w.refused = "an operator result that could not be instantiated"
+        return BodyError.OutsideSlice
+    }
+    return BoundOperator{ result: result, arguments: own args }
 }
 
 fn operator_visible(
@@ -213,13 +245,6 @@ fn (w: BodyWorkspace).reject_constant_operator(
         "write a literal and pin it with a test that computes the value; or make it once, in `main` or in a constructor, and pass it to what needs it",
     )
     return true
-}
-
-fn (w: mut BodyWorkspace)->concrete_operator(d: DeclaredOperator) !BodyError {
-    if d.callee.type_params.len() != 0 {
-        w.refused = "binding a generic operator's type parameters"
-        return BodyError.OutsideSlice
-    }
 }
 
 /// The parameter `e` names, through parentheses: its position among the
@@ -279,6 +304,7 @@ fn (w: mut BodyWorkspace)->operator_call(
     src: diag::Source,
     input: BodyInput,
     d: DeclaredOperator,
+    bound: BoundOperator,
     at: u32,
     operands: []checked::ExprId,
     reversed: bool,
@@ -286,6 +312,7 @@ fn (w: mut BodyWorkspace)->operator_call(
     let call = checked::Call{
         func: d.callee.slot,
         args: out->add_items(operands),
+        type_args: out->add_types(bound.arguments),
         loc: out->add_loc(w.loc(src, at)),
         reversed: reversed,
         ..
@@ -297,16 +324,20 @@ fn (w: mut BodyWorkspace)->operator_call(
             d.callee,
             CallRef.Named,
             call.args,
-            [],
+            bound.arguments,
             CallFacts.Operator{ reversed: reversed },
         )
         if gap != null {
             w->note_fact_gap(gap)
         }
     }
-    return out->add_expr(
-        checked::Expr{ type: d.result(), kind: checked::ExprKind.Call{ call: call }, .. },
+    let result: checked::ExprId = out->add_expr(
+        checked::Expr{ type: bound.result, kind: checked::ExprKind.Call{ call: call }, .. },
     )
+    if !d.op.is_comparison() {
+        w->remember_operator_alias(out, d.return_alias, result, operands)
+    }
+    return result
 }
 
 /// The binary operator `b` on `left` and `right` through the operator the
@@ -315,7 +346,7 @@ fn (w: mut BodyWorkspace)->declared_binary(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     b: PendingBinary,
     left: checked::ExprId,
     right: checked::ExprId,
@@ -331,17 +362,27 @@ fn (w: mut BodyWorkspace)->declared_binary(
     if found == null {
         return null
     }
-    let d: DeclaredOperator = input.operators[found.index]
-    if !try w->resolve_operator(src, input, d, found.reversed, b.at, lt, rt, mut diags) {
+    let bound: ?BoundOperator = try w->resolve_operator(
+        src,
+        mut input,
+        found.index,
+        found.reversed,
+        b.at,
+        lt,
+        rt,
+        mut diags,
+    )
+    if bound == null {
         return w->err(mut out)
     }
+    let d: DeclaredOperator = input.operators[found.index]
     if (
         w.reject_constant_operator(src, d, b.at, mut diags)
         || w.applies_itself(src, arena, input, d, b.at, b.lhs, b.rhs, mut diags)
     ) {
         return w->err(mut out)
     }
-    return w->operator_call(mut out, src, input, d, b.at, [left, right], found.reversed)
+    return w->operator_call(mut out, src, input, d, bound, b.at, [left, right], found.reversed)
 }
 
 /// A concrete local record with a usable numeric field, after lookup found
@@ -522,7 +563,7 @@ fn (w: mut BodyWorkspace)->declared_comparison(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     b: PendingBinary,
     left: checked::ExprId,
     right: checked::ExprId,
@@ -547,6 +588,7 @@ fn (w: mut BodyWorkspace)->declared_comparison(
     let record: ?u32 = input.record_row(t)
     if (
         record == null
+        || input.types.row(record).generic != null
         || input.types.moves(t)
         || input.types.comparison_interface(form.base, t) == null
     ) {
@@ -561,10 +603,20 @@ fn (w: mut BodyWorkspace)->declared_comparison(
     if found == null {
         return null
     }
-    let d: DeclaredOperator = input.operators[found]
-    if !try w->resolve_operator(src, input, d, form.reversed, b.at, lt, rt, mut diags) {
+    let bound: ?BoundOperator = try w->resolve_operator(
+        src,
+        mut input,
+        found,
+        form.reversed,
+        b.at,
+        lt,
+        rt,
+        mut diags,
+    )
+    if bound == null {
         return w->err(mut out)
     }
+    let d: DeclaredOperator = input.operators[found]
     if w.reject_constant_operator(src, d, b.at, mut diags) {
         return w->err(mut out)
     }
@@ -580,6 +632,7 @@ fn (w: mut BodyWorkspace)->declared_comparison(
         src,
         input,
         d,
+        bound,
         b.at,
         [left, right],
         form.reversed,
@@ -598,7 +651,7 @@ fn (w: mut BodyWorkspace)->declared_negation(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     operand: ast::ExprRef,
     at: u32,
     v: checked::ExprId,
@@ -625,17 +678,27 @@ fn (w: mut BodyWorkspace)->declared_negation(
         )
         return w->err(mut out)
     }
-    let d: DeclaredOperator = input.operators[found.index]
-    if !try w->resolve_operator(src, input, d, false, at, t, null, mut diags) {
+    let bound: ?BoundOperator = try w->resolve_operator(
+        src,
+        mut input,
+        found.index,
+        false,
+        at,
+        t,
+        null,
+        mut diags,
+    )
+    if bound == null {
         return w->err(mut out)
     }
+    let d: DeclaredOperator = input.operators[found.index]
     if (
         w.reject_constant_operator(src, d, at, mut diags)
         || w.applies_itself(src, arena, input, d, at, operand, null, mut diags)
     ) {
         return w->err(mut out)
     }
-    return w->operator_call(mut out, src, input, d, at, [v], false)
+    return w->operator_call(mut out, src, input, d, bound, at, [v], false)
 }
 
 /// `k / v` for a `v` whose `/` scales it by a number: scaling divides with
@@ -669,9 +732,8 @@ fn reversed_division(
 /// The type a compound assignment's value `value` is checked against, on a
 /// place of the file's type `place`: a literal takes the number type that
 /// scales it, or the place's type; anything else has its own.
-fn (w: mut BodyWorkspace)->compound_hint(
+fn (input: mut BodyInput)->compound_hint(
     arena: ast::Arena,
-    input: BodyInput,
     op: ast::BinOp,
     place: checked::Type,
     value: ast::ExprRef,
@@ -679,7 +741,7 @@ fn (w: mut BodyWorkspace)->compound_hint(
     if !literal_only(arena, value) {
         return null
     }
-    let scaled: ?checked::Type = try w->scalar_context(input, op, place, false)
+    let scaled: ?checked::Type = try input->scalar_context(op, place, false)
     if scaled != null {
         return scaled
     }
@@ -689,11 +751,11 @@ fn (w: mut BodyWorkspace)->compound_hint(
 /// `place op= value` on a local of the file's type `left`, through the
 /// operator the file declares: the place is read once, then the operator's
 /// result is stored in it, so it must be of the place's type. Returns the
-/// operator's function, or null after an error.
+/// function and its bound arguments, or null after an error.
 fn (w: mut BodyWorkspace)->declared_assignment(
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     op: ast::BinOp,
     at: u32,
     place: ast::ExprRef,
@@ -701,7 +763,7 @@ fn (w: mut BodyWorkspace)->declared_assignment(
     left: checked::Type,
     right: checked::Type,
     diags: mut diag::DiagnosticList,
-) ?u32!BodyError {
+) ?BoundAssignment!BodyError {
     let kind: ?ast::Operator = ast::Operator.from_binary(op)
     let found: ?Candidate
     if kind == null || kind.is_comparison() {
@@ -713,11 +775,21 @@ fn (w: mut BodyWorkspace)->declared_assignment(
         w.refused = "a compound assignment no declared operator takes"
         return BodyError.OutsideSlice
     }
-    let d: DeclaredOperator = input.operators[found.index]
-    if !try w->resolve_operator(src, input, d, false, at, left, right, mut diags) {
+    let bound: ?BoundOperator = try w->resolve_operator(
+        src,
+        mut input,
+        found.index,
+        false,
+        at,
+        left,
+        right,
+        mut diags,
+    )
+    if bound == null {
         return null
     }
-    let result: checked::Type = d.result()
+    let d: DeclaredOperator = input.operators[found.index]
+    let result: checked::Type = bound.result
     if result != left {
         let stored: String = try input.operand_type_name(result)
         let held: String = try input.operand_type_name(left)
@@ -734,5 +806,10 @@ fn (w: mut BodyWorkspace)->declared_assignment(
     if w.applies_itself(src, arena, input, d, at, place, value, mut diags) {
         return null
     }
-    return d.callee.slot
+    return BoundAssignment{ func: d.callee.slot, arguments: bound.arguments.clone() }
+}
+
+struct BoundAssignment {
+    func: u32,
+    arguments: List<checked::Type>,
 }

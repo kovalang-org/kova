@@ -8,9 +8,24 @@ import kova_selfhost::diag
 
 const NAMED_OPERATOR_FIX: String = "use a named function for an operation that needs this signature"
 
-/// Check which written operands can introduce type parameters. The resolved
-/// signature supplies the resulting parameter slots and merged constraints.
-pub fn (types: TypeStore).check_operator_scope(
+/// One parameter introduced by the operands, before it is paired with a
+/// resolved signature slot. Bounds come from the header and the two type
+/// declarations, never from the operator signature's parameter rows.
+pub struct OperatorParam {
+    pub name: String,
+    pub numeric: u8 = 0,
+    pub std_ifaces: u8 = 0,
+    pub interfaces: List<u32> = List<u32>.new(),
+    pub is_error: bool = false,
+    pub unresolved: bool = false,
+}
+
+struct OperatorScopeOrigin {
+    declaration: u32,
+    parameters: List<usize>,
+}
+
+pub fn (types: TypeStore).operator_scope(
     src: diag::Source,
     f: ast::Fn,
     units: []Unit,
@@ -18,7 +33,10 @@ pub fn (types: TypeStore).check_operator_scope(
     names: Names,
     scope: FileScope,
     diags: mut diag::DiagnosticList,
-) !RowError {
+) List<OperatorParam>!RowError {
+    var params = List<OperatorParam>.new()
+    var by_name = Map<String, usize>.new()
+    var origins = List<OperatorScopeOrigin>.new()
     for p in f.params {
         let written: String = p.type_name.text(src)
         let base: String = ast::attachment_base(written)
@@ -48,8 +66,165 @@ pub fn (types: TypeStore).check_operator_scope(
                 "an operator on its module's generic type is declared for the type's own parameters, not for one instance",
                 "write `${base}<${types.args_text(args)}>`, or use a named function for a particular instance",
             )
+            continue
+        }
+        var origin = OperatorScopeOrigin{ declaration: i, parameters: List<usize>.new() }
+        for written_param in listed.split(", ") {
+            let colon: usize = written_param.index_of(": ") ?? written_param.len()
+            let name: String = written_param[..<colon]
+            var k: ?usize = by_name.get(name)
+            if k == null {
+                k = params.len()
+                by_name->put(name.clone(), k)
+                params->push(OperatorParam{ name: name.clone(), .. })
+            }
+            origin.parameters->push(k)
+            if colon != written_param.len() {
+                for bound in written_param[(colon + 2)..].split(" & ") {
+                    let head: ?usize = bound.last_index_of("::")
+                    if head != null && !src.in_std {
+                        let imported: ?u32 = scope.lookup(modules, bound[..<head])
+                        if scope.binding(imported) == null {
+                            params[k].unresolved = true
+                        }
+                    }
+                    let n: u8 = numeric_constraint(bound)
+                    if n != 0 {
+                        params[k].numeric |= n
+                        params[k].std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
+                        if n == INTEGER_BOUND {
+                            params[k].std_ifaces |= HASH_BOUND
+                        }
+                    } else if bound == "std::Error" {
+                        params[k].is_error = true
+                    } else {
+                        let bit: u8 = operator_std_bound(bound)
+                        let iface: ?u32 = try names.type_index(
+                            types.installed(),
+                            modules,
+                            src,
+                            scope,
+                            bound,
+                        )
+                        params[k].std_ifaces |= bit
+                        if (
+                            bit == 0
+                            && iface != null
+                            && types.holds(iface)
+                            && types.row(iface).iface != null
+                        ) {
+                            params[k].std_ifaces |= types.row(iface).std_ifaces & ANY_THREAD
+                            if !params[k].interfaces.contains(iface) {
+                                params[k].interfaces->push(iface)
+                            }
+                        } else if bit == 0 {
+                            params[k].unresolved = true
+                        }
+                    }
+                }
+            }
+        }
+        // A second operand of the same type contributes written bounds, but
+        // inherits the declaration only once.
+        if origins.len() == 0 || origins[0].declaration != i {
+            origins->push(own origin)
         }
     }
+    // Zig checks contradictions between written bounds before inheritance.
+    for k in 0..<params.len() {
+        let p: OperatorParam = params[k]
+        let numeric: u8 = p.numeric
+        if (
+            numeric != 0
+            && (
+                (numeric & (INTEGER_BOUND | FLOAT_BOUND)) == (INTEGER_BOUND | FLOAT_BOUND)
+                || p.is_error
+                || p.interfaces.len() != 0
+                || ((numeric & FLOAT_BOUND) != 0 && (p.std_ifaces & HASH_BOUND) != 0)
+            )
+        ) {
+            params[k].unresolved = true
+        }
+    }
+    for origin in origins {
+        for j, t in types.row(origin.declaration).args {
+            let inherited: TypeRow = types.row(t.named_index() ?? 0)
+            let k: usize = origin.parameters[j]
+            params[k].numeric |= inherited.numeric
+            params[k].std_ifaces |= inherited.std_ifaces
+            params[k].is_error = params[k].is_error || inherited.is_error
+            if inherited.lanes != null || inherited.constraint_error {
+                params[k].unresolved = true
+            }
+            if inherited.constraints.len() != 0 {
+                var combined: List<u32> = inherited.constraints.clone()
+                for iface in params[k].interfaces {
+                    if !combined.contains(iface) {
+                        combined->push(iface)
+                    }
+                }
+                params[k].interfaces = own combined
+            }
+        }
+    }
+    for p in params {
+        if p.unresolved {
+            diags->add(
+                src,
+                f.name.start,
+                "unported",
+                "checking the declared operator's bounds on `${p.name}` is not supported",
+                "",
+            )
+            break
+        }
+    }
+    return params
+}
+
+fn operator_std_bound(written: String) u8 {
+    match written {
+        "std::Equality" => return EQUALITY_IFACE
+        "std::Order" => return ORDER_IFACE
+        "std::Hash" => return HASH_BOUND
+        "std::AnyThread" => return ANY_THREAD
+        "std::Clone" => return CLONE_BOUND
+        _ => return 0
+    }
+}
+
+pub fn (types: TypeStore).type_alias(
+    src: diag::Source,
+    name: String,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+) ?u32!RowError {
+    let i: ?u32 = try names.type_index(types.installed(), modules, src, scope, name)
+    if i != null && types.holds(i) && types.row(i).alias != null {
+        return i
+    }
+    return null
+}
+
+/// Whether an annotation contains an alias the simple alias lookup cannot keep.
+pub fn (types: TypeStore).contains_compound_alias(written: String) bool {
+    if (
+        !written.contains("<")
+        && !written.contains("[")
+        && !written.contains("?")
+        && !written.contains("!")
+        && !written.contains("(")
+    ) {
+        return false
+    }
+    for i in types.frozen_len()..<types.published_len() {
+        let row: TypeRow = types.row(i)
+        if row.alias != null && ast::has_word(written, row.declared_name ?? row.name) {
+            return true
+        }
+    }
+    return false
 }
 
 fn (types: TypeStore).same_operand_parameters(args: []checked::Type, written: String) bool {
@@ -86,6 +261,15 @@ fn (types: TypeStore).operator_nominal(t: checked::Type) ?u32 {
         return null
     }
     return row.decl(i)
+}
+
+/// The declaration a nominal operand contributes to the function identity.
+pub fn (types: TypeStore).operator_operand_name(t: checked::Type) ?String {
+    let i: ?u32 = types.operator_nominal(t)
+    if i == null || i < types.frozen_len() {
+        return null
+    }
+    return types.row(i).name.clone()
 }
 
 fn (types: TypeStore).operator_number(t: checked::Type) bool {
@@ -180,7 +364,7 @@ fn report_operator_mode(
 /// Register in declaration order, with the first valid declaration winning.
 /// `d` supplies resolved types and the signature's display name, not the
 /// outcome of resolving the operator. Generic scope construction precedes
-/// this pass; the signature's parameters carry its resolved constraints.
+/// this pass; the signature supplies type identities, not the operator bounds.
 /// Like signature resolution, this runs even after a written scope diagnostic.
 /// Such a diagnostic fails the check, but does not by itself reserve or bar a key.
 pub fn register_operator(

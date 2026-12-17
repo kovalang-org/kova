@@ -109,7 +109,9 @@ fn register_operators(
     file_index: u32,
     prefix_functions: u32,
     diags: mut diag::DiagnosticList,
-) {
+    compare_scope: bool,
+) usize {
+    var compared: usize = 0
     var scope = checker::FileScope{ is_test_file: false, .. }
     for row in decls.scopes {
         if row.name == src.name {
@@ -129,20 +131,39 @@ fn register_operators(
                     panic("${src.name}:${d.value.name.start}: missing resolved operator signature")
                 }
                 let sig: seam::SignatureRow = decls.signatures[at]
-                if (
-                    types.check_operator_scope(
+                let built: List<checker::OperatorParam>!checker::RowError = types.operator_scope(
+                    src,
+                    d.value,
+                    units,
+                    modules,
+                    type_names,
+                    scope,
+                    mut diags,
+                )
+                if built.error != null {
+                    panic("${src.name}: damaged operator operand type names")
+                }
+                if compare_scope {
+                    compared += calls::check_operator_scope(types, built, sig.type_params)
+                }
+                let ret: ?ast::Name = d.value.ret
+                let alias: ?u32
+                if ret != null {
+                    let index: ?u32!checker::RowError = types.type_alias(
                         src,
-                        d.value,
-                        units,
+                        ret.text(src),
                         modules,
                         type_names,
                         scope,
-                        mut diags,
-                    ).error
-                    != null
-                ) {
-                    panic("${src.name}: damaged operator operand type names")
+                    )
+                    if index.error != null {
+                        panic("${src.name}: damaged operator return type name")
+                    }
+                    alias = index
+                } else {
+                    alias = null
                 }
+                let compound_alias: bool = ret != null && types.contains_compound_alias(ret.text(src))
                 checker::register_operator(
                     mut operators,
                     types,
@@ -153,6 +174,9 @@ fn register_operators(
                         op: op,
                         name: sig.name.clone(),
                         callee: recorded_callee(prefix_functions + u32(at), sig),
+                        scope: own built,
+                        return_alias: alias,
+                        compound_return_alias: alias == null && compound_alias,
                         ..
                     },
                     mut diags,
@@ -161,6 +185,7 @@ fn register_operators(
             _ => {}
         }
     }
+    return compared
 }
 
 /// Run check `check` recorded in `dir` over every function of its file, and
@@ -204,6 +229,7 @@ fn one(
     var file: ast::File = own read
     let parse_diagnostics: usize = diagnostics.items.len()
     let source_signatures: bool = infer::specialization_fixture(fixture)
+    var alias_targets = Map<u32, checked::Type>.new()
     let prepared: checker::TypeStore
     let decls: seam::Declarations
     if source_signatures {
@@ -216,7 +242,7 @@ fn one(
     } else {
         let decls_path: String = "${dir}/front-${check}.ksd"
         let bytes: String = try common::load(decls_path, io)
-        var types: checker::TypeStore = installed.type_store(bytes.clone())
+        var types: checker::TypeStore = installed.type_store(bytes.clone(), mut alias_targets)
         let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own bytes)
         if read_decls.error != null {
             panic("invalid seam fixture ${decls_path}")
@@ -399,10 +425,13 @@ fn one(
         }
     }
     let modules: checker::Modules = checker::Modules.of(front.request.std_modules, units)
+    let generic_reject: bool = fixture == "operators-generic-reject"
+    let generic_operators: bool = fixture == "operators-generic" || generic_reject
+    var scope_rows: usize = 0
     var operators = List<checker::DeclaredOperator>.new()
     for k, unit in front.units {
         if k == usize(file_index) {
-            register_operators(
+            scope_rows += register_operators(
                 mut operators,
                 table,
                 units,
@@ -414,12 +443,13 @@ fn one(
                 u32(k),
                 prefix_functions,
                 mut diagnostics,
+                generic_operators,
             )
         } else {
             var source: diag::Source = unit.src.clone()
             source.source_index = k
             let supporting: ast::File = try operator_support(mut source, io)
-            register_operators(
+            scope_rows += register_operators(
                 mut operators,
                 table,
                 units,
@@ -431,6 +461,7 @@ fn one(
                 u32(k),
                 prefix_functions,
                 mut diagnostics,
+                generic_operators,
             )
         }
     }
@@ -444,6 +475,15 @@ fn one(
         file_scope.last_import = imp.start
     }
     var function_names = checker::Names.over(std_assets::PrefixSection.ByName)
+    if generic_operators {
+        if scope_rows == 0 {
+            panic("missing generic operator scope receipt")
+        }
+        try stdout::print(
+            "${dir} check ${check}: ${scope_rows} operator scope rows equal (changed and deleted scopes refused)\n",
+            io,
+        )
+    }
     for i, sig in decls.signatures {
         if (
             sig.owner != null
@@ -488,6 +528,7 @@ fn one(
         type_names: own type_names,
         ptr_bound: own ptr_bound,
         operators: own operators,
+        alias_targets: own alias_targets,
         import_paths: own import_paths,
         file_bindings: own file_bindings,
         ..
@@ -853,12 +894,20 @@ fn one(
         let strict_constants: bool = (
             fixture == "operators-constant" || fixture == "operators-constant-reject"
         )
-        if strict_constants && (refused_constants.len() != 0 || skipped != 0) {
-            panic("a record constant receipt left a constant or body outside the slice")
+        if (
+            (strict_constants || generic_operators)
+            && (refused_constants.len() != 0 || skipped != 0)
+        ) {
+            panic("${fixture} left a constant or body outside the slice: ${common::skip_reasons(checked_fns)}")
         }
         let tsv: String = try common::load("${dir}/front-${check}.tsv", io)
         let kept: common::Kept
-        if strict_constants || fixture == "habits-http-calls" || fixture == "habits-http-methods" {
+        if (
+            strict_constants
+            || generic_operators
+            || fixture == "habits-http-calls"
+            || fixture == "habits-http-methods"
+        ) {
             // Compare the whole tape, including any recovery edits. There is no row filter.
             kept = common::Kept{ rows: tsv.clone(), skipped: 0, format: 0, reasons: "" }
         } else {
@@ -967,6 +1016,19 @@ fn one(
                     io,
                 )
             }
+            if generic_reject {
+                if diagnostics.items.len() == 0 {
+                    panic("missing rejected generic operator diagnostics")
+                }
+                let refused: usize = calls::generic_operator_diagnostics(
+                    mut diagnostics.items,
+                    expected,
+                )
+                try stdout::print(
+                    "${dir} check ${check}: ${refused} generic operator diagnostic controls refused\n",
+                    io,
+                )
+            }
             if fixture == "operators-constant-reject" {
                 let refused: usize = calls::check_constant_operator_diagnostics(
                     mut diagnostics.items,
@@ -1054,7 +1116,23 @@ fn one(
         }
         // A check with no error writes its types after untyped locals.
         if success {
-            failures += try common::typed_receipt(typed, checked_fns, recorded_text, dir, check, io)
+            let exact: ?usize
+            if fixture != "operators-generic" {
+                exact = null
+            } else if last {
+                exact = 0
+            } else {
+                exact = 4
+            }
+            failures += try common::typed_receipt(
+                typed,
+                checked_fns,
+                recorded_text,
+                dir,
+                check,
+                exact,
+                io,
+            )
         }
     }
     let core_path: String = "${dir}/core-0.ksc"

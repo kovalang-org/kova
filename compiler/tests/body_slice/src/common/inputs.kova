@@ -3,6 +3,7 @@
 import std
 import std::fs
 import kova_selfhost::checker
+import kova_selfhost::checked
 import kova_selfhost::seam
 import kova_selfhost::std_assets
 import kova_selfhost::store
@@ -60,7 +61,10 @@ pub fn (image: Installed).open_prefix() checker::Prefix {
 /// prefix's rows, then the package's rows recorded in the declarations
 /// fixture `ksd`, made by the store's own interning where declaration
 /// collection interned them, then given their recorded columns.
-pub fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
+pub fn (image: Installed).type_store(
+    ksd: own String,
+    aliases: mut Map<u32, checked::Type>,
+) checker::TypeStore {
     var store = checker::TypeStore.new(image.open_prefix())
     if store.damaged() != null {
         return store
@@ -97,13 +101,49 @@ pub fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
             }
             panic("the store makes row ${i}, `${r.name}`, elsewhere")
         }
+        let alias: ?checker::ObjectRef = r.alias
+        if alias != null {
+            let target: checked::Type = alias_target(f, alias.id)
+            if target != checked::ERR {
+                aliases->put(i, target)
+            }
+        }
         recorded->push(own r)
     }
     for k, r in recorded {
         store->edit(first + u32(k), r.clone())
     }
+    for entry in aliases.entries() {
+        store->demand_type(entry.value)
+    }
     store.ready = true
     return store
+}
+
+fn alias_target(f: seam::Fixture, id: u32) checked::Type {
+    let read: ?[]u8!seam::WireError = f.object(usize(id), checker::row_kind("checker.types.Alias"))
+    if read.error != null || read == null {
+        panic("invalid type alias object")
+    }
+    var cursor = checker::In{ .. }
+    let written: []u8!checker::RowError = cursor->bytes(read)
+    let start: u32!checker::RowError = cursor->word(read)
+    let state: u8!checker::RowError = cursor->byte(read)
+    let target: checked::Type!checker::RowError = cursor->type(read)
+    if (
+        written.error != null
+        || start.error != null
+        || state.error != null
+        || target.error != null
+        || cursor.at != read.len()
+        || state > 2
+    ) {
+        panic("malformed type alias object")
+    }
+    if state != 2 {
+        return checked::ERR
+    }
+    return target
 }
 
 pub fn load(path: String, io: std::Io) String!std::IoError {

@@ -109,6 +109,30 @@ fn checked_receipt(
         let template: bool = fn_.template
         let caller_gap: ?String = caller_gaps[fn_index]
         let fate: common::Fate = fn_.fate
+        let name_at: diag::LineCol = src.line_col(fn_.name_at)
+        var decl = seam::FunctionRow{
+            name: fn_.name.clone(),
+            owner: fn_.owner.clone(),
+            on_value: fn_.on_value,
+            package: "root",
+            path: src.name.clone(),
+            loc: checked::Loc{
+                file: module->intern(src.name),
+                line: name_at.line,
+                col: name_at.col,
+                ..
+            },
+            span: fn_.span,
+            role: fn_.role,
+            formals: u32(fn_.params.len()),
+            reached: fn_.reached,
+            result: fn_.result,
+            view: fn_.view,
+            place: fn_.place,
+            operator: fn_.operator,
+            operands: operator_operand_names(input.types, fn_),
+            ..
+        }
         // Build the projection only from the Kova verdict and target key.
         var channel: ?concurrency::ChannelTree = null
         var channel_rows = List<String>.new()
@@ -124,7 +148,13 @@ fn checked_receipt(
         let keyed: ?usize
         if template {
             // Templates have no executable body key in the checked image.
-            keyed = common::identity_row(f, common::plain_identity(label))
+            let identity: String
+            if fn_.operator == null {
+                identity = common::plain_identity(label)
+            } else {
+                identity = decl.identity()
+            }
+            keyed = common::identity_row(f, identity)
         } else {
             keyed = common::function_row_for_key(f, base_key)
         }
@@ -183,6 +213,10 @@ fn checked_receipt(
             continue
         }
         let body: checked::Body = module.bodies.body(id)
+        let generic_target: bool = fixture == "operators-generic" && fn_.name == "generic_result"
+        if generic_target && caller_gap == null {
+            panic("the generic operator caller did not reach concrete call comparison")
+        }
         if template || caller_gap != null {
             if !template {
                 if sig == null || recorded == null {
@@ -197,7 +231,23 @@ fn checked_receipt(
                     sig,
                     instance_keys,
                 )
-                if !try calls::compare_instance_calls(calls, reader, image, dir, base_key, io) {
+                let required: ?usize
+                if generic_target {
+                    required = 3
+                } else {
+                    required = null
+                }
+                if (
+                    !try calls::compare_instance_calls(
+                        calls,
+                        reader,
+                        image,
+                        dir,
+                        base_key,
+                        required,
+                        io,
+                    )
+                ) {
                     differ += 1
                     continue
                 }
@@ -248,39 +298,6 @@ fn checked_receipt(
                 )
             }
             continue
-        }
-        let end: ?checked::Loc = body.end
-        if end == null {
-            panic("a checked body has no end")
-        }
-        let name_at: diag::LineCol = src.line_col(fn_.name_at)
-        // An operator's identity names its operand types the file declares.
-        var operands = List<String>.new()
-        if fn_.operator != null {
-            for t in fn_.params {
-                let i: ?u32 = t.named_index()
-                if i != null && i >= input.types.frozen_len() {
-                    operands->push(input.types.type_name(t))
-                }
-            }
-        }
-        var decl = seam::FunctionRow{
-            name: fn_.name.clone(),
-            owner: fn_.owner.clone(),
-            on_value: fn_.on_value,
-            package: "root",
-            path: src.name.clone(),
-            loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
-            span: fn_.span,
-            role: fn_.role,
-            formals: u32(fn_.params.len()),
-            reached: fn_.reached,
-            result: fn_.result,
-            view: fn_.view,
-            place: fn_.place,
-            operator: fn_.operator,
-            operands: own operands,
-            ..
         }
         var mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
         if constructor_witness {
@@ -616,6 +633,19 @@ fn checked_receipt(
 
 /// Declaration collection names non-executable placeholders by slot.
 /// Template checking can reach one, but it has no identity or body key.
+fn operator_operand_names(types: checker::TypeStore, f: common::Checked) List<String> {
+    var out = List<String>.new()
+    if f.operator != null {
+        for t in f.params {
+            let name: ?String = types.operator_operand_name(t)
+            if name != null {
+                out->push(own name)
+            }
+        }
+    }
+    return out
+}
+
 fn placeholder_reason(
     m: checked::Module,
     i: usize,
