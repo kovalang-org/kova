@@ -38,6 +38,8 @@ pub struct BodyPlan {
     pub trace: bool = false,
     /// The traced name: null for a std body traced without its own lines.
     pub trace_name: ?String = null,
+    /// Note raw read sites for the checking heap in unoptimised graphs.
+    pub raw_access_lines: bool = false,
     /// A `match` on integers may dispatch through a switch.
     pub literal_switches: bool = false,
     /// Simplify reads unchanged inputs in place: a read-only formal's
@@ -260,6 +262,15 @@ enum LowerFrame {
     /// binding or field read gives its address, not a copy.
     Expr {
         expr: checked::ExprId,
+        place: bool,
+    },
+    PointerOffset {
+        turn: PointerOffset,
+    },
+    PointerRead {
+        occurrence: checked::OccId,
+        item: checked::Type,
+        loc: ?checked::LocId,
         place: bool,
     },
     OptionalSome {
@@ -785,6 +796,9 @@ fn (w: mut BodyLowering)->resume(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.PointerOffset, LowerFrame.PointerRead => {
+            return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
+        }
         LowerFrame.OptionalSome => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
@@ -1034,6 +1048,12 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.PtrNull,
+        checked::ExprKind.PtrAdd,
+        checked::ExprKind.PtrAt,
+        checked::ExprKind.PtrRead => {
+            return try w->pointer_turn(m, body, mut cursor, plan, at, node, layout, place)
+        }
         checked::ExprKind.Null => {
             if layout == null {
                 return Form.Layout.unsupported()
@@ -1128,9 +1148,13 @@ fn (w: mut BodyLowering)->expression(
             let child = checked::OccId{ index: cursor.next }
             if place {
                 let base: checked::ValueRow = try value_of(b, body, child)
-                in_place = base.backing == checked::Backing.Place
+                in_place = (
+                    base.backing == checked::Backing.Place || try raw_field_base(b, body, child)
+                )
             } else if in_place {
-                in_place = try w->place_read(m, body, plan, child)
+                in_place = (
+                    try w->place_read(m, body, plan, child) || try raw_field_base(b, body, child)
+                )
             }
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
             return null
@@ -1596,7 +1620,12 @@ fn (w: mut BodyLowering)->run_actions(
             let layout: ?EmptyOwnerLayout = plan.owner_layout(ty.source)
             let flag: ?ValueId = cell.flag
             let address: ?ValueId = cell.address
-            if action.guard != checked::Guard.Live || layout == null || at == null {
+            if (
+                action.guard != checked::Guard.Live
+                || cell.layout.extent().size != 0
+                || layout == null
+                || at == null
+            ) {
                 return Form.Cleanup.unsupported()
             }
             if flag == null || address == null {

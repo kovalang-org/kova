@@ -1,0 +1,226 @@
+//! Raw pointer values. The checked tree represents subtraction as addition
+//! of a wrapping negative index; both scale the index by the pointee's size.
+
+import kova_selfhost::checked
+
+struct PointerOffset {
+    occurrence: checked::OccId,
+    index: checked::ExprId,
+    stride: u32,
+    /// An indexed read, rather than an address computed by `ptr::add`.
+    item: ?checked::Type = null,
+    place: bool = false,
+    base: ?ValueId = null,
+}
+
+fn (w: mut BodyLowering)->pointer_turn(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    node: checked::Expr,
+    layout: ?Layout,
+    place: bool,
+) ?Repr!LowerFault {
+    let b: checked::Bodies = m.bodies
+    match node.kind {
+        checked::ExprKind.PtrNull => {
+            if layout != Layout.Lane{ lane: Lane.Ptr } {
+                return Form.Layout.unsupported()
+            }
+            let value: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
+            try w->finish_expression(m, body, mut cursor, at, plan)
+            return Repr.Lane{ value: value }
+        }
+        _ => {}
+    }
+    let input: checked::ValueRow = try value_of(b, body, checked::OccId{ index: cursor.next })
+    let pointer: ?checked::TypeDecl = declaration(m, input.source)
+    if input.source.is_optional() || pointer == null || pointer.pointee == null {
+        return Form.Layout.unsupported()
+    }
+    let item: checked::Type = pointer.pointee
+    let operand: checked::ExprId
+    let kind: checked::ExprKind = node.kind
+    match kind {
+        checked::ExprKind.PtrRead => {
+            if needs_drop(m, plan, checked::ValueType{ source: item, .. }) {
+                return Form.Ownership.unsupported()
+            }
+            w.frames->push(
+                LowerFrame.PointerRead{
+                    occurrence: at,
+                    item: item,
+                    loc: node.origin,
+                    place: place,
+                },
+            )
+            operand = kind.operand
+        }
+        checked::ExprKind.PtrAdd => {
+            try w->pointer_offset(m, at, item, kind.index, false, false)
+            operand = kind.ptr
+        }
+        checked::ExprKind.PtrAt => {
+            try w->pointer_offset(m, at, item, kind.index, true, place)
+            operand = kind.ptr
+        }
+        _ => return LowerFault.BadFacts
+    }
+    w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+    return null
+}
+
+fn (w: mut BodyLowering)->pointer_offset(
+    m: checked::Module,
+    at: checked::OccId,
+    item: checked::Type,
+    index: checked::ExprId,
+    read: bool,
+    place: bool,
+) !LowerFault {
+    let named: ?u32 = item.base().named_index()
+    if named != null {
+        w.types.plan->realize(m, named)
+    }
+    let stride: ?u32!PlanFault = w.types.plan.run_stride(m, checked::ValueType{ source: item, .. })
+    if stride.error != null || stride == null {
+        return Form.Layout.unsupported()
+    }
+    var turn = PointerOffset{ occurrence: at, index: index, stride: stride, .. }
+    if read {
+        turn.item = item
+        turn.place = place
+    }
+    w.frames->push(LowerFrame.PointerOffset{ turn: turn })
+}
+
+fn (w: mut BodyLowering)->pointer_resume(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    frame: LowerFrame,
+    value: Repr,
+) ?Repr!LowerFault {
+    let at: checked::OccId
+    let result: Repr
+    match frame {
+        LowerFrame.PointerOffset => {
+            let turn: PointerOffset = frame.turn
+            let base: ?ValueId = turn.base
+            if base == null {
+                var next: PointerOffset = turn
+                next.base = try value.lane()
+                w.frames->push(LowerFrame.PointerOffset{ turn: next })
+                w.frames->push(LowerFrame.Expr{ expr: turn.index, place: false })
+                return null
+            }
+            let index: ValueId = try w->lane_of(WORD, value)
+            let address: ValueId = w->offset_item(base, index, turn.stride)
+            at = turn.occurrence
+            if turn.item == null {
+                result = Repr.Lane{ value: address }
+            } else if turn.place {
+                result = Repr.Place{ address: address }
+            } else {
+                result = try w->pointer_load(m, body, plan, at, turn.item, address, false)
+            }
+        }
+        LowerFrame.PointerRead => {
+            at = frame.occurrence
+            let loc: ?checked::LocId = frame.loc
+            if plan.raw_access_lines && plan.trace && loc != null {
+                let site: checked::Loc = m.bodies.loc(loc)
+                if !site.in_std {
+                    let inst = InstId{ index: u32(w.graph.live_insts) }
+                    let source: SiteId = w->site(m.bodies, site)
+                    w.graph->add_access(AccessLine{ inst: inst, site: source })
+                }
+            }
+            let address: ValueId = try value.lane()
+            if frame.place {
+                result = Repr.Place{ address: address }
+            } else {
+                result = try w->pointer_load(m, body, plan, at, frame.item, address, true)
+            }
+            try w->actions(m, body, at, checked::PointRole.Take, plan, null)
+        }
+        _ => return LowerFault.BadFacts
+    }
+    try w->finish_expression(m, body, mut cursor, at, plan)
+    return result
+}
+
+fn (w: mut BodyLowering)->pointer_load(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    at: checked::OccId,
+    item: checked::Type,
+    address: ValueId,
+    c_bool: bool,
+) Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let wanted = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let stored = checked::ValueType{ source: item, .. }
+    if (
+        c_bool
+        && item == checked::BOOL
+        && fact.source == item
+        && w.types->layout(m, fact.source, fact.mode) == Layout.Lane{ lane: Lane.Bool }
+    ) {
+        // A raw byte from C need not already be a canonical bool.
+        let byte: ValueId = w->read(STATUS, address)
+        let zero: ValueId = w.graph->emit(STATUS, Op.Iconst{ bits: 0 })
+        let value: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Ne, pair: [byte, zero] },
+        )
+        return Repr.Lane{ value: value }
+    }
+    // A raw source must be read now: never offer it to snapshot forwarding.
+    return try w->read_item(m, plan, wanted, stored, address, false)
+}
+
+/// A field may read through an immediate raw projection without snapshotting
+/// any enclosing record. The facts must still name the same inline path.
+fn raw_field_base(b: checked::Bodies, body: Lowered, first: checked::OccId) bool!LowerFault {
+    let rows: checked::FactRows = b.fact_rows()
+    var at: checked::OccId = first
+    var expected: ?checked::PlaceId = null
+    for {
+        let input: checked::ValueRow = try value_of(b, body, at)
+        if (
+            input.backing == checked::Backing.None
+            || (expected != null && input.place != expected)
+            || rows.temporary_home(body.facts, at) != null
+        ) {
+            return false
+        }
+        let place: checked::Place = rows.place(body.facts, input.place)
+        match place {
+            checked::Place.Projected => {
+                let p: checked::Projection = place.projection
+                if p.result != at {
+                    return false
+                }
+                let step: checked::Step = p.step
+                match step {
+                    checked::Step.RawItem, checked::Step.Indirection => return true
+                    checked::Step.Field, checked::Step.VariantField => {
+                        let from: checked::ProjectionBase = p.base
+                        match from {
+                            checked::ProjectionBase.Place => expected = from.place
+                            _ => return false
+                        }
+                        at.index += 1
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+}

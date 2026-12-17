@@ -47,11 +47,12 @@ def witness_row(tape, source, witness):
         generated = ":".join(part.encode().hex() for part in witness.split("/", 1))
         (row,) = [line for line, cols in rows if cols[9:11] == [generated, "pre-opt"]]
     else:
-        pattern = rb"\bfn (?:\([^\n]*\)\.)?" + re.escape(witness.encode()) + rb"\("
+        pattern = rb"\bfn (?:\([^\n]*\)(?:\.|->))?" + re.escape(witness.encode()) + rb"\("
         spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
-        file_key = source.name.encode().hex()
+        file = source.name.encode()
         (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]
-                  and cols[4] == file_key and cols[5] in spans]
+                  and cols[5] in spans and cols[4] != "-"
+                  and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file]
     return row
 
 
