@@ -9,8 +9,7 @@ pub fn display_signature() Signature {
     return Signature{ inputs: u32(DISPLAY_INPUTS.len()), .. }
 }
 
-/// Lower a display which calls a written formatter. The operand order of
-/// the wrapper (output, input, inherited site) is not the formatter's.
+/// Lower one display entry: a leaf recipe or a written formatter wrapper.
 pub fn (w: mut BodyLowering)->lower_display(
     m: checked::Module,
     plan: Plan,
@@ -26,7 +25,18 @@ pub fn (w: mut BodyLowering)->lower_display(
     if step == null {
         return Form.Display.unsupported()
     }
+    w.graph->start(DISPLAY_INPUTS[0..])
+    let out: ValueId = entry_input(0)
+    let input: ValueId = entry_input(1)
     match step {
+        DisplayStep.Scalar => try w->display_scalar(out, input, entry.ty.source, step.recipe)
+        DisplayStep.Name => w->append_text(out, step.text)
+        DisplayStep.Variants => {
+            if entry.children.count != 0 {
+                return Form.Display.unsupported()
+            }
+            try w->display_enum(m, plan, entry.ty, out, input)
+        }
         DisplayStep.Custom => {
             let target: ?CallTarget = targets.get(step.function)
             if target == null || target.result != null || target.result_home != null {
@@ -35,18 +45,56 @@ pub fn (w: mut BodyLowering)->lower_display(
             if target.transported {
                 return Form.Transport.unsupported()
             }
-            w.graph->start(DISPLAY_INPUTS[0..])
-            let out = ValueId{ index: 0 }
-            let input = ValueId{ index: 1 }
+            // The wrapper's output and input are reversed for the formatter.
             let self: ValueId = try w->display_operand(m, plan, entry.ty, step.formal, input)
             let call: CallId = w.payloads->add_call(
                 CallRow{ callee: target.entry, args: w.payloads->add_values([self, out]), .. },
             )
             w.graph->effect(Op.Call{ call: call })
-            try w->finish_recipe(display_signature(), null)
         }
         _ => return Form.Display.unsupported()
     }
+    try w->finish_recipe(display_signature(), null)
+}
+
+/// An enum without payloads writes the matching qualified name. As in the
+/// reference graph, a tag not matched by any arm writes nothing.
+fn (w: mut BodyLowering)->display_enum(
+    m: checked::Module,
+    plan: Plan,
+    ty: checked::ValueType,
+    out: ValueId,
+    input: ValueId,
+) !LowerFault {
+    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    if decl == null {
+        return LowerFault.BadPlan
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    let extent: checked::Layout!PlanFault = plan.held_extent(m, ty)
+    if variants == null || extent.error != null {
+        return LowerFault.BadPlan
+    }
+    let tag: ValueId = w->read(ENUM_TAG, w->item_address(input, sum_tag_offset(extent)))
+    let done: BlockId = w.graph->block([])
+    let name: String = String.over(m.text(decl.name))
+    for i, variant in m.variant_run(variants) {
+        let choice: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(i) })
+        let test_: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Eq, pair: [tag, choice] },
+        )
+        let hit: BlockId = w.graph->block([])
+        let next: BlockId = w.graph->block([])
+        w.graph->end(Term.Branch{ cond: test_, yes: hit, no: next })
+        w.graph->begin(hit)
+        let label: String = "${name}.${String.over(m.text(variant.name))}"
+        w->append_text(out, label)
+        w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+        w.graph->begin(next)
+    }
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
 }
 
 fn (w: mut BodyLowering)->display_operand(
@@ -73,12 +121,12 @@ fn (w: mut BodyLowering)->display_operand(
         ValueLayout.Home => {
             // Equal extents do not make copy views representation-compatible.
             // Typed installation is needed for a view that normalizes fields.
-            if !plain_formatter_home(m, shown, formal) {
+            let extent = Extent{ size: u32(layout.size), alignment: u32(layout.alignment) }
+            if !plain_formatter_home(m, shown, formal, extent) {
                 return Form.Display.unsupported()
             }
-            // Unlike a detached argument snapshot, the incoming address
-            // belongs to the display's caller. A value formal takes a copy.
-            let extent = Extent{ size: u32(layout.size), alignment: u32(layout.alignment) }
+            // The display borrows its caller's input. Like an ordinary call
+            // with no detached snapshot, a home formal gets a fresh typed copy.
             let home: ValueId = w->reserve(formal, Layout.Object{ extent: extent })
             try w->copy_object(m, home, source, formal.source, extent)
             return home
@@ -87,16 +135,22 @@ fn (w: mut BodyLowering)->display_operand(
     }
 }
 
-/// A record made only of inline scalar lanes has the same bytes in a value
-/// and a read view. Other homes need typed installation, even when their
-/// size and alignment happen to agree.
+/// An enum stored as just its tag, or a record of inline scalar lanes,
+/// has the same bytes in a value and a read view.
 fn plain_formatter_home(
     m: checked::Module,
     shown: checked::ValueType,
     formal: checked::ValueType,
+    extent: Extent,
 ) bool {
     let decl: ?checked::TypeDecl = declaration(m, formal.source)
-    if decl == null || decl.needs_drop || !field_wise(m, decl) || shown.source != formal.source {
+    if decl == null || decl.needs_drop || shown.source != formal.source {
+        return false
+    }
+    if decl.variants != null {
+        return extent.size == ENUM_TAG.bytes() && extent.alignment == ENUM_TAG.bytes()
+    }
+    if !field_wise(m, decl) {
         return false
     }
     for field in m.field_run(decl.fields) {

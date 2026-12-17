@@ -39,10 +39,16 @@ def refused(capture, witness):
 
 
 def witness_row(tape, source, witness):
-    start = source.read_bytes().index(f"fn {witness}(".encode())
-    (row,) = [line for line in tape.splitlines(keepends=True)
-              if line.startswith("graph\t0\t") and "\tbase\tpre-opt\t" in line
-              and line.split("\t")[5] == str(start)]
+    if "/" in witness:
+        scope, name = witness.split("/", 1)
+        key = scope.encode().hex() + ":" + name.encode().hex()
+        (row,) = [line for line in tape.splitlines(keepends=True)
+                  if line.startswith("graph\t0\t") and f"\t{key}\tpre-opt\t" in line]
+    else:
+        start = source.read_bytes().index(f"fn {witness}(".encode())
+        (row,) = [line for line in tape.splitlines(keepends=True)
+                  if line.startswith("graph\t0\t") and "\tbase\tpre-opt\t" in line
+                  and line.split("\t")[5] == str(start)]
     return row
 
 

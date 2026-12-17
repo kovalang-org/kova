@@ -28,8 +28,8 @@ interpreter) and `{fixtures}` (its recordings, each `{fixtures}/NAME/one`):
 
 `record = "{in}/record.toml"` instead takes the same table from a file the generate step writes.
 
-An argument with `*` stands for the paths it matches, sorted, and must match one. Drivers that record the same
-program with the same flags share one recording.
+A positional argument with `*` stands for the paths it matches, sorted, and must match one. Options beginning
+with `-` are not globbed. Drivers that record the same program with the same flags share one recording.
 
 Migrating a driver from the old list here (a branch that added its receipt to this file's `drivers` and `receipts`,
 to test.py's `compiler receipts` route and to tools/gate/README.md's list): move its generate step, recordings and
@@ -117,7 +117,13 @@ class Driver:
                 yield name.replace('*', star.fullmatch(source)[1]), Path(source), flags
 
     def argv(self):
-        return [path for arg in self.spec['argv'] for path in expand(self.fill(arg), f'{self.name} receipt')]
+        args = []
+        for arg in map(self.fill, self.spec['argv']):
+            if arg.startswith('-'):
+                args.append(arg)
+            else:
+                args.extend(expand(arg, f'{self.name} receipt'))
+        return args
 
 
 def main():
