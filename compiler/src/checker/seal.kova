@@ -1252,9 +1252,9 @@ fn (w: mut SealWork)->call_flow(
     callee: ?Callee,
     target: CallRef,
     args: checked::ExprRun,
-    type_arg: ?checked::Type,
+    type_args: []checked::Type,
 ) ?String {
-    return w->prepare_call_flow(out, input, callee, target, args, type_arg, CallFacts.Ordinary)
+    return w->prepare_call_flow(out, input, callee, target, args, type_args, CallFacts.Ordinary)
 }
 
 fn (w: mut SealWork)->prepare_call_flow(
@@ -1263,11 +1263,10 @@ fn (w: mut SealWork)->prepare_call_flow(
     callee: ?Callee,
     target: CallRef,
     args: checked::ExprRun,
-    type_arg: ?checked::Type,
+    type_args: []checked::Type,
     kind: CallFacts,
 ) ?String {
     let result: ?checked::Type = input.resolved_result(callee, target)
-    var param: ?checked::Type = null
     let origin: ?u32
     let place: checked::ResultPlace
     if callee == null {
@@ -1277,16 +1276,8 @@ fn (w: mut SealWork)->prepare_call_flow(
         if callee.kind == SignatureKind.Constraint {
             return "a call through a type parameter's constraint"
         }
-        if callee.type_params != 0 {
-            param = callee.single_type_param
-            if (
-                param == null
-                || type_arg == null
-                || !scalar(type_arg)
-                || !input.types.unconstrained_param(param)
-            ) {
-                return "a generic call outside the cold scalar instance slice"
-            }
+        if !input.types.scalar_arguments(callee.type_params, type_args) {
+            return "a generic call outside the cold scalar instance slice"
         }
         origin = callee.view
         place = callee.place
@@ -1310,12 +1301,15 @@ fn (w: mut SealWork)->prepare_call_flow(
         if formal.owned {
             return "an owning call argument"
         }
-        let generic_formal: bool = param != null && formal.type.base() == param
-        if (
-            generic_formal
-            && (type_arg == null || arg.type != scalar_formal(formal.type, param, type_arg))
-        ) {
-            return "a generic argument outside the sealed scalar or optional shape"
+        var generic_formal: bool = false
+        if callee != null && type_args.len() != 0 {
+            let k_param: ?usize = scalar_parameter(formal.type, callee.type_params)
+            if k_param != null {
+                generic_formal = true
+                if arg.type != scalar_layer(formal.type, type_args[k_param]) {
+                    return "a generic argument outside the sealed scalar or optional shape"
+                }
+            }
         }
         if !generic_formal && (formal.type.is_optional() || formal.type.is_union()) {
             return "a call with a non-copy argument"
@@ -1682,26 +1676,43 @@ fn (w: mut SealWork)->expression(
     original: bool,
 ) {
     let node: checked::Expr = out.expr(expr)
+    let injection: ?checked::ExprId
+    match node.kind {
+        checked::ExprKind.Wrap => {
+            if scalar_optional(node.type) {
+                injection = node.kind.operand
+            } else {
+                injection = null
+            }
+        }
+        _ => injection = null
+    }
+    let payload: checked::Expr
+    if injection != null {
+        payload = out.expr(injection)
+    } else {
+        payload = node
+    }
     // A local's value that isn't plain data is read as a view of it, or
     // where its binding is the caller's place, as that place; a binding
     // that views its value is read as that view.
     var mode = checked::Mode.Value
-    match node.kind {
+    match payload.kind {
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
-        checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
-        checked::ExprKind.Call => mode = w.call_result_mode(node.kind.call)
+        checked::ExprKind.Local => mode = s.bindings[usize(payload.kind.local)].read_mode
+        checked::ExprKind.Call => mode = w.call_result_mode(payload.kind.call)
         checked::ExprKind.Field => {
-            if !types.is_plain(node.type) {
+            if !types.is_plain(payload.type) {
                 mode = checked::Mode.ReadView
             }
         }
         checked::ExprKind.StructLit => {
-            if node.kind.view || node.kind.borrowed {
+            if payload.kind.view || payload.kind.borrowed {
                 mode = checked::Mode.ReadView
             }
         }
         checked::ExprKind.ArrayLit => {
-            if node.constant_array {
+            if payload.constant_array {
                 mode = checked::Mode.ReadPlace
             }
         }
@@ -1715,6 +1726,13 @@ fn (w: mut SealWork)->expression(
             if w.writable_items.contains(expr.index) {
                 mode = checked::Mode.WriteView
             }
+        }
+    }
+    if injection != null {
+        if mode == checked::Mode.ReadPlace {
+            mode = checked::Mode.ReadPlaceLeaf
+        } else if mode == checked::Mode.WritePlace {
+            mode = checked::Mode.WritePlaceLeaf
         }
     }
     let returned: bool = node.intent.output == checked::OutputIntent.Borrow
@@ -1825,6 +1843,14 @@ fn (w: mut SealWork)->expression(
                     component: null,
                 },
             )
+        }
+        checked::ExprKind.Wrap => {
+            if injection == null {
+                s->close(mut out, id)
+            } else {
+                seal_conversion(mut out, id, first, checked::Adjustment.InjectOptional)
+                w->operand(id, injection)
+            }
         }
         checked::ExprKind.Dyn => {
             seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)

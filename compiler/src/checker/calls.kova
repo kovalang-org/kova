@@ -25,8 +25,7 @@ import kova_selfhost::parser
 pub struct Callee {
     pub slot: u32,
     pub types: SignatureTypes,
-    pub type_params: u32 = 0,
-    pub single_type_param: ?checked::Type = null,
+    pub type_params: List<checked::Type> = List<checked::Type>.new(),
     /// The name a call writes after the dot, of one attached to a record.
     pub short: String = "",
     /// The record it is attached to, by its declaration's index.
@@ -83,8 +82,8 @@ struct PendingCall {
     ok: bool,
     /// On a line of its own: the finished call is a statement with no value.
     line: bool,
-    type_param: ?checked::Type = null,
-    type_arg: ?checked::Type = null,
+    bindings: checked::Range = checked::Range{ .. },
+    missing: ?checked::Type = null,
     scalar_generic: bool = false,
     literals: bool = false,
 }
@@ -516,49 +515,47 @@ fn (w: mut BodyWorkspace)->call_target(
     let skip: usize = target.skipped()
     let count: usize = input.formal_count(src, arena, node, target)
     let task: bool = w.is_task(node)
-    let type_param: ?checked::Type
-    var scalar_generic: bool = false
-    if callee != null && callee.type_params != 0 {
-        // The task's transport and borrow checks need concrete formals.
+    let params: []checked::Type
+    if callee == null {
+        params = []
+    } else {
+        params = callee.type_params
+    }
+    let generic: bool = params.len() != 0
+    var scalar_generic: bool = generic
+    for p in params {
+        scalar_generic = scalar_generic && input.types.unconstrained_param(p)
+    }
+    if generic {
         if w.is_task(node) {
             w.refused = "a `spawn` of a generic function"
             return BodyError.OutsideSlice
         }
-        type_param = callee.single_type_param
-        if type_param != null {
-            scalar_generic = input.types.unconstrained_param(type_param)
-        }
         if (
-            (scalar_generic && callee.owner != null)
-            || skip != 0
-            || type_param == null
-            || (!scalar_generic && input.interface_bound(type_param) == null)
+            skip != 0
+            || (scalar_generic && callee != null && callee.owner != null)
+            || (!scalar_generic && (params.len() != 1 || input.interface_bound(params[0]) == null))
         ) {
-            w.refused = "a generic call other than a bare function with one unconstrained or locally bounded type parameter"
+            w.refused = "a generic call outside bare scalar or single local-interface inference"
             return BodyError.OutsideSlice
         }
-    } else {
-        type_param = null
     }
     let place_call: bool = callee != null && input.fixed_place_call(callee)
     if callee != null && callee.place != checked::ResultPlace.None && !callee.twin && !place_call {
         w.refused = "a call handing out a place outside the fixed whole-place slice"
         return BodyError.OutsideSlice
     }
-    var infers: bool = false
+    var held = List<bool>.new()
+    for _ in params {
+        held->push(false)
+    }
     var writable_args: bool = false
     var owning_args: bool = false
     for k in skip..<count {
         let p: Formal = input.formal(src, arena, node, target, k)
-        if (
-            (
-                p.type == type_param
-                || (scalar_generic && p.type.is_optional() && p.type.item() == type_param)
-            )
-            && !p.writable
-            && !p.owned
-        ) {
-            infers = true
+        let k_param: ?usize = scalar_parameter(p.type, params)
+        if k_param != null && (scalar_generic || !p.type.is_optional()) && !p.writable && !p.owned {
+            held[k_param] = true
             continue
         }
         if input.types.is_open(p.type) {
@@ -576,7 +573,7 @@ fn (w: mut BodyWorkspace)->call_target(
             }
             writable_args = true
             if (
-                type_param != null
+                generic
                 || (callee != null && callee.view != null && !place_call)
                 || !(
                     scalar(p.type)
@@ -591,7 +588,7 @@ fn (w: mut BodyWorkspace)->call_target(
             }
         } else if p.owned {
             if (
-                type_param != null
+                generic
                 || !input.owner_type(p.type)
                 || (w.open_groups.len() != 0 && !task)
                 || (callee != null && callee.view != null)
@@ -607,7 +604,7 @@ fn (w: mut BodyWorkspace)->call_target(
             && !(
                 callee != null
                 && callee.view == null
-                && type_param == null
+                && !generic
                 && (w.open_groups.len() == 0 || w.is_task(node))
                 && input.owner_type(p.type)
             )
@@ -616,7 +613,18 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
     }
-    let result: ?checked::Type = input.result_of(src, arena, node, target)
+    var missing: ?checked::Type = null
+    for k, seen in held {
+        if !seen {
+            missing = params[k]
+            break
+        }
+    }
+    if missing != null && !scalar_generic {
+        w.refused = "a result-only type argument with an interface bound"
+        return BodyError.OutsideSlice
+    }
+    let result: ?checked::Type = input.resolved_result(callee, target)
     if scalar_generic {
         if (
             (callee != null && (callee.view != null || callee.iterator_))
@@ -626,7 +634,7 @@ fn (w: mut BodyWorkspace)->call_target(
             w.refused = "a generic call with result provenance, iterator or task adaptation"
             return BodyError.OutsideSlice
         }
-        if result != null && !scalar(result) && !input.types.is_open(result) {
+        if result != null && !scalar(result) && scalar_parameter(result, params) == null {
             w.refused = "a scalar generic call with a non-scalar result"
             return BodyError.OutsideSlice
         }
@@ -638,11 +646,11 @@ fn (w: mut BodyWorkspace)->call_target(
             self_result = result == checked::Type.of_named(owner)
         }
     }
-    if result != null && input.types.is_open(result) && !self_result {
+    if result != null && input.types.is_open(result) && !self_result && missing == null {
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
-    if result != null && !input.passes(result, false) && !place_call {
+    if result != null && !input.passes(result, false) && !place_call && missing == null {
         let task_result_type: bool = (
             (w.is_task(node) || w.task_probe == node)
             && result.is_union()
@@ -678,8 +686,8 @@ fn (w: mut BodyWorkspace)->call_target(
                 let ta: ast::TypeArgs = arena.type_args.get(e.kind.type_args)
                 if (
                     !scalar_generic
-                    && type_param != null
-                    && infers
+                    && generic
+                    && missing == null
                     && ta.list.len() == 1
                     && !ta.colons
                 ) {
@@ -708,8 +716,7 @@ fn (w: mut BodyWorkspace)->call_target(
         take_mark: w.moves.takes,
         ok: true,
         line: line,
-        type_param: type_param,
-        type_arg: written,
+        missing: missing,
         scalar_generic: scalar_generic,
         ..
     }
@@ -753,17 +760,24 @@ fn (w: mut BodyWorkspace)->call_target(
         }
     }
     if args.len() + skip != count {
+        if missing != null {
+            w.refused = "a call missing both its written types and the matching operands"
+            return BodyError.OutsideSlice
+        }
         input.call_count(src, arena, node, target, count, mut diags)
         w.args->cut(usize(base))
         return CallStart.Failed
     }
-    if type_param != null {
-        if !infers {
-            w.refused = "a generic call without a supported parameter to infer its type argument"
-            return BodyError.OutsideSlice
-        }
+    if generic {
         for k, arg in args {
             let formal: Formal = input.formal(src, arena, node, target, k)
+            if (
+                missing != null
+                && (parser::needs_context(arg, arena) || deferred_scalar(arena, arg))
+            ) {
+                w.refused = "a missing type argument with an operand that needs contextual typing"
+                return BodyError.OutsideSlice
+            }
             if (
                 parser::needs_context(arg, arena)
                 && input.types.is_open(formal.type)
@@ -793,9 +807,6 @@ fn (w: mut BodyWorkspace)->call_target(
         w.refused = "a fixed mode call in an iterator header"
         return BodyError.OutsideSlice
     }
-    if scalar_generic {
-        seek_generic_argument(arena, args, mut pending)
-    }
     let own_receiver: bool = skip != 0 && input.formal(src, arena, node, target, 0).owned
     if (
         (owning_args || own_receiver || writable_args || pending.receiver_write)
@@ -814,7 +825,16 @@ fn (w: mut BodyWorkspace)->call_target(
         // arguments to check normally, against their formals.
         pending.ok = pending.ok && diags.items.len() == errors
     }
+    pending.bindings = checked::Range{ start: u32(w.type_bindings.len()), len: u32(params.len()) }
+    for _ in params {
+        w.type_bindings->push(written ?? checked::ERR)
+    }
     if args.len() == 0 {
+        if missing != null {
+            w.missing_call_types(src, arena, input, pending, params, result, mut diags)
+            w.type_bindings->cut(usize(pending.bindings.start))
+            return CallStart.Failed
+        }
         if pending.receiver_write {
             try w->finish_mut_args(mut out, src, arena, input, pending)
             if w.open_arg_calls == 0 {
@@ -826,9 +846,22 @@ fn (w: mut BodyWorkspace)->call_target(
             return CallStart.Failed
         }
         return CallStart.Done{
-            call: w->made_call(mut out, src, arena, input, node, target, base, e.start, null),
+            call: w->made_call(
+                mut out,
+                src,
+                arena,
+                input,
+                node,
+                target,
+                base,
+                e.start,
+                pending.bindings,
+            ),
             target: target,
         }
+    }
+    if scalar_generic && missing == null {
+        seek_generic_argument(arena, args, mut pending)
     }
     return CallStart.Args{ pending: pending }
 }
@@ -1156,6 +1189,10 @@ fn seek_generic_argument(arena: ast::Arena, args: []ast::ExprRef, call: mut Pend
     }
 }
 
+fn (w: BodyWorkspace).call_bindings(run: checked::Range) []checked::Type in w {
+    return w.type_bindings.items()[usize(run.start)..<usize(run.start + run.len)]
+}
+
 fn (w: mut BodyWorkspace)->generic_arg_hint(
     src: diag::Source,
     arena: ast::Arena,
@@ -1165,45 +1202,62 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
     formal: checked::Type,
     diags: mut diag::DiagnosticList,
 ) ?checked::Type!BodyError {
-    let actual: ?checked::Type = call.type_arg
-    if actual == null && input.types.is_open(formal) {
-        if !call.literals {
-            // An open optional formal wants the whole local, not an
-            // implicit unwrap. Its declared shape permits this read;
-            // only the resulting checked operand binds the parameter.
+    if call.missing != null {
+        // Evidence for the fix is checked as a value on its own.
+        return null
+    }
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    if callee == null {
+        panic("a generic call without a declaration")
+    }
+    let want: checked::Type = scalar_formal(
+        formal,
+        callee.type_params,
+        w.call_bindings(call.bindings),
+    )
+    let kind: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
             if formal.is_optional() {
-                let kind: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
-                match kind {
-                    ast::ExprKind.Name => {
-                        let local: ?usize = w.find_local(src, src.spelling(kind.text))
-                        if local != null && scalar_optional(w.decls[local].type) {
-                            return w.decls[local].type
-                        }
+                let local: ?usize = w.find_local(src, src.spelling(kind.text))
+                if local != null && scalar_optional(w.decls[local].type) {
+                    let actual: checked::Type = w.decls[local].type
+                    if actual != want && want != checked::ERR && w.moves.non_null(local) != null {
+                        w.refused = "a narrowed optional at a generic call with another optional type"
+                        return BodyError.OutsideSlice
                     }
-                    _ => {}
+                    return actual
                 }
             }
             return null
         }
+        _ => {}
+    }
+    let item: checked::Type = want.base()
+    if item == checked::ERR {
+        if !call.literals {
+            return null
+        }
+        // Literal-only inference, including calls typed like number literals
+        // by the destination of their result, is outside this slice.
         w.refused = "a contextual generic argument with no checked type evidence"
         return BodyError.OutsideSlice
     }
-    let want: checked::Type = scalar_formal(formal, call.type_param, actual ?? checked::ERR)
     let lit: ast::ExprRef = arg.strip_parens(arena)
     let row: ast::Expr = arena.expr(lit)
     match row.kind {
         ast::ExprKind.Int => {
-            if !want.is_int() || row.kind.c != null {
-                w.refused = "a contextual integer outside the bare native integer formal slice"
+            if !item.is_int() || row.kind.c != null {
+                w.refused = "a contextual integer outside the native integer formal slice"
                 return BodyError.OutsideSlice
             }
             let v: Exact = Exact.literal(row.kind.magnitude, row.kind.negative)
-            if !v.fits(want) {
-                let low: String = Exact.of_bound(want.min()).text()
-                let high: String = Exact.of_bound(want.max()).text()
+            if !v.fits(item) {
+                let low: String = Exact.of_bound(item.min()).text()
+                let high: String = Exact.of_bound(item.max()).text()
                 let name: String = input.call_name(src, arena, call.node, call.target)
                 let param: String = input.param_text(src, arena, call, usize(call.next))
-                let word: String = number_name(want)
+                let word: String = number_name(item)
                 diags->add(
                     src,
                     row.start,
@@ -1212,6 +1266,18 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
                     "`${name}` takes ${diag::an(word)} for ${param}: pass a value from ${low} to ${high}",
                 )
                 return checked::ERR
+            }
+            return item
+        }
+        ast::ExprKind.Null => {
+            if !want.is_optional() {
+                w.refused = "a null operand of a non-optional inferred formal"
+                return BodyError.OutsideSlice
+            }
+        }
+        ast::ExprKind.Binary => {
+            if want.is_optional() {
+                return null
             }
         }
         _ => {}
@@ -1243,7 +1309,7 @@ fn (w: mut BodyWorkspace)->made_call(
     target: CallRef,
     base: u32,
     at: u32,
-    type_arg: ?checked::Type,
+    bindings: checked::Range,
 ) checked::Call {
     let items: checked::ExprRun = out->add_items(w.args.items()[usize(base)..])
     w.args->cut(usize(base))
@@ -1251,12 +1317,16 @@ fn (w: mut BodyWorkspace)->made_call(
     if callee != null && input.fixed_place_call(callee) {
         w->note_fact_gap("a call handing out a writable place")
     }
+    let types: checked::Run<checked::Type> = out->add_types(w.call_bindings(bindings))
+    if bindings.len != 0 {
+        w.type_bindings->cut(usize(bindings.start))
+    }
     if w.fact_gap == null && w.iterator_header != node {
         let gap: ?String
         if w.is_task(node) {
             gap = task_call_gap(out, input, callee, target, items)
         } else {
-            gap = w.seal->call_flow(out, input, callee, target, items, type_arg)
+            gap = w.seal->call_flow(out, input, callee, target, items, out.type_run(types))
         }
         if gap != null {
             w->note_fact_gap(gap)
@@ -1270,12 +1340,6 @@ fn (w: mut BodyWorkspace)->made_call(
         _ => {
             if callee == null {
                 panic("a checked call of no function")
-            }
-            let types: checked::Run<checked::Type>
-            if type_arg != null {
-                types = out->add_types([type_arg])
-            } else {
-                types = checked::Run<checked::Type>{ .. }
             }
             return checked::Call{ func: callee.slot, args: items, type_args: types, loc: loc, .. }
         }
@@ -1563,7 +1627,14 @@ fn (w: mut BodyWorkspace)->call_argument(
     var rest: PendingCall = call
     var operand: checked::Expr = out.expr(v)
     let t: checked::Type = operand.type
-    let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    let p: Formal = input.resolved_formal(callee, call.target, k + skip)
+    let bind: ?usize
+    if call.bindings.len != 0 && callee != null {
+        bind = scalar_parameter(p.type, callee.type_params)
+    } else {
+        bind = null
+    }
     var arg: checked::ExprId = v
     let iface: ?u32 = input.interface_of(p.type)
     let written: ast::ExprRef = args[k]
@@ -1598,7 +1669,11 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
         _ => {}
     }
-    if t == checked::ERR || (given && diags.items.len() != call.arg_errors) {
+    if rest.missing != null {
+        if bind != null && t != checked::ERR {
+            w->bind_call_type(rest.bindings, bind, p.type, t)
+        }
+    } else if t == checked::ERR || (given && diags.items.len() != call.arg_errors) {
         rest.ok = false
     } else if (p.writable && !given) || borrow != null {
         match operand.kind {
@@ -1608,30 +1683,30 @@ fn (w: mut BodyWorkspace)->call_argument(
                 rest.ok = false
             }
         }
-    } else if (
-        p.type == rest.type_param
-        || (rest.scalar_generic && p.type.is_optional() && p.type.item() == rest.type_param)
-    ) {
-        // The first checked operand wins. A checked optional supplies its
-        // item type, not the optional itself, to a `?T` formal.
-        if rest.type_arg == null {
-            if p.type.is_optional() && t.is_optional() {
-                rest.type_arg = t.item()
-            } else {
-                rest.type_arg = t
-            }
-        }
-        let inferred: checked::Type = rest.type_arg
+    } else if bind != null {
+        let inferred: checked::Type = w->bind_call_type(rest.bindings, bind, p.type, t)
         if rest.scalar_generic && !scalar(inferred) {
             w.refused = "a generic scalar call without concrete scalar evidence"
             return BodyError.OutsideSlice
         }
-        let expected: checked::Type = scalar_formal(p.type, rest.type_param, inferred)
-        if expected != t {
-            if p.type.is_optional() {
-                w.refused = "a generic optional operand that needs a coercion or optional mismatch fix"
-                return BodyError.OutsideSlice
+        let expected: checked::Type = scalar_layer(p.type, inferred)
+        if expected.is_optional() && t == expected.item() {
+            let origin: ?checked::LocId
+            match arena.expr(written.strip_parens(arena)).kind {
+                // The literal takes its optional destination while checking
+                // the expression. A typed operand is wrapped after checking.
+                ast::ExprKind.Int => origin = out->add_loc(w.loc(src, arena.expr(written).start))
+                _ => origin = null
             }
+            arg = out->add_expr(
+                checked::Expr{
+                    type: expected,
+                    kind: checked::ExprKind.Wrap{ operand: v },
+                    origin: origin,
+                    ..
+                },
+            )
+        } else if expected != t {
             rest.ok = false
             try w->mismatch(src, arena, input, rest, expected, t, mut diags)
         }
@@ -1670,7 +1745,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         )
     }
     rest.ok = rest.ok && diags.items.len() == call.arg_errors
-    if rest.scalar_generic {
+    if rest.scalar_generic && rest.missing == null {
         // Inference visits evidence before literals; the checked call keeps
         // operands in source order. Fill the run before writing any slot.
         for w.args.len() < usize(rest.base) + args.len() {
@@ -1681,7 +1756,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         w.args->push(arg)
     }
     rest.next += 1
-    if rest.scalar_generic {
+    if rest.scalar_generic && rest.missing == null {
         seek_generic_argument(arena, args, mut rest)
     }
     if usize(rest.next) < args.len() {
@@ -1695,18 +1770,37 @@ fn (w: mut BodyWorkspace)->call_argument(
         try w->finish_mut_args(mut out, src, arena, input, rest)
     }
     w->close_arg_call()
-    if rest.ok && rest.type_param != null && rest.type_arg != null {
-        rest.ok = try w->call_bound(
+    if rest.missing != null && callee != null {
+        w.missing_call_types(
             src,
             arena,
             input,
             rest,
-            rest.type_param,
-            rest.type_arg,
+            callee.type_params,
+            callee.types.ret,
             mut diags,
         )
+        rest.ok = false
+    }
+    if rest.ok && rest.bindings.len != 0 && callee != null {
+        for i, param in callee.type_params {
+            let arg_type: checked::Type = w.call_bindings(rest.bindings)[i]
+            if arg_type == checked::ERR {
+                w.refused = "a type parameter with no concrete argument evidence"
+                return BodyError.OutsideSlice
+            }
+            if !rest.scalar_generic {
+                rest.ok = try w->call_bound(src, arena, input, rest, param, arg_type, mut diags)
+                if !rest.ok {
+                    break
+                }
+            }
+        }
     }
     if !rest.ok {
+        if rest.bindings.len != 0 {
+            w.type_bindings->cut(usize(rest.bindings.start))
+        }
         w.args->cut(usize(rest.base))
         if !rest.line {
             value.* = w->err(mut out)
@@ -1722,7 +1816,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         call.target,
         rest.base,
         e.start,
-        rest.type_arg,
+        rest.bindings,
     )
     if w.is_task(call.node) {
         value.* = try w->task_result(
@@ -1752,6 +1846,119 @@ fn (w: mut BodyWorkspace)->call_argument(
         rest.want,
         mut diags,
     )
+}
+
+fn (w: mut BodyWorkspace)->bind_call_type(
+    run: checked::Range,
+    k: usize,
+    formal: checked::Type,
+    actual: checked::Type,
+) checked::Type {
+    let slot: usize = usize(run.start) + k
+    let current: checked::Type = w.type_bindings.items()[slot]
+    if current != checked::ERR {
+        return current
+    }
+    let bound: checked::Type
+    if formal.is_optional() && actual.is_optional() {
+        bound = actual.item()
+    } else {
+        bound = actual
+    }
+    w.type_bindings->at(slot).* = bound
+    return bound
+}
+
+/// A result can complete an edit, never a call's type argument table.
+fn (w: BodyWorkspace).missing_call_types(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    params: []checked::Type,
+    result: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) {
+    let missing: ?checked::Type = call.missing
+    if missing == null {
+        panic("a missing type argument diagnostic without an unheld parameter")
+    }
+    let e: ast::Expr = arena.expr(call.node)
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let hint: ?checked::Type = call.want
+    let has_context: bool = result != null && hint != null && hint != checked::ERR
+    let contextual_slot: ?usize
+    if has_context && result != null && hint != null && !hint.base().is_union() {
+        contextual_slot = scalar_parameter(result, params)
+    } else {
+        contextual_slot = null
+    }
+    let bindings: []checked::Type = w.call_bindings(call.bindings)
+    var from_result: bool = false
+    var names: String = ""
+    var types: String = ""
+    var complete: bool = true
+    for k, p in params {
+        let param: String = input.types.type_name(p)
+        var arg: checked::Type = bindings[k]
+        if arg == checked::ERR && k == contextual_slot && hint != null {
+            // A bare result can be injected into an optional destination;
+            // an optional result instead matches its payload there.
+            if hint.is_optional() {
+                arg = hint.item()
+            } else {
+                arg = hint
+            }
+            from_result = true
+        }
+        if k != 0 {
+            if k + 1 == params.len() {
+                names->append(" and ")
+            } else {
+                names->append(", ")
+            }
+            types->append(", ")
+        }
+        names->append("`${param}`")
+        if arg == checked::ERR {
+            complete = false
+            types->append(param)
+        } else {
+            types->append(input.types.type_name(arg))
+        }
+    }
+    let message: String = "no parameter of `${name}` holds `${input.types.type_name(missing)}`, so a call names its type arguments, ${names}, after the function's name"
+    if complete && has_context {
+        let tail: []u8 = src.text[(usize(e.start) + name.len())..<usize(e.end)]
+        let fixed: String = "${name}<${types}>${String.over(tail)}"
+        let code: String
+        let lead: String
+        if from_result {
+            code = "inferred-type-arguments"
+            lead = "${message}: they are never worked out from where its value goes, as a `let`'s type"
+        } else {
+            code = "type-arguments"
+            lead = message.clone()
+        }
+        diags->add_edit(
+            src,
+            e.start,
+            own code,
+            own lead,
+            "write `${fixed}`",
+            List<diag::Piece>.from([
+                diag::Piece{ start: e.start, end: e.end, text: own fixed, .. },
+            ]),
+        )
+    } else {
+        diags->add(
+            src,
+            e.start,
+            "type-arguments",
+            own message,
+            "write them, in the order it declares them: `${name}<${types}>(…)`, with a type for each",
+        )
+    }
 }
 
 /// Check the interface bound only after all arguments fit the inferred type.
@@ -1878,7 +2085,13 @@ fn (w: mut BodyWorkspace)->mismatch(
     let skip: usize = call.target.skipped()
     let k = usize(call.next)
     let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
-    let inferred: bool = p.type == call.type_param
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    let inferred: ?usize
+    if call.bindings.len != 0 && callee != null {
+        inferred = scalar_parameter(p.type, callee.type_params)
+    } else {
+        inferred = null
+    }
     // Two arguments in each other's places, a number literal one of them,
     // have a fix that swaps them, which this slice doesn't write.
     if expected.is_number() {
@@ -1898,15 +2111,23 @@ fn (w: mut BodyWorkspace)->mismatch(
     let arg: ast::Expr = arena.expr(args[k])
     let x: String = src.text[usize(arg.start)..<usize(arg.end)]
     let record: ?u32 = input.record_row(expected)
-    if (!scalar(expected) || !scalar(t)) && !((inferred || p.owned) && record != null) {
+    let optional: bool = (
+        call.scalar_generic && scalar_optional(expected) && (scalar(t) || scalar_optional(t))
+    )
+    if (
+        !optional
+        && (!scalar(expected) || !scalar(t))
+        && !((inferred != null || p.owned) && record != null)
+    ) {
         w.refused = "a mismatched argument whose type is outside the slice"
         return BodyError.OutsideSlice
     }
     let wanted: String = input.types.type_name(expected)
     let actual: String = input.types.type_name(t)
     let inferred_from: String
-    if inferred {
-        inferred_from = " in this call, where `${input.types.type_name(p.type)}` is ${diag::an(wanted)}"
+    if inferred != null && callee != null {
+        let bound: checked::Type = w.call_bindings(call.bindings)[inferred]
+        inferred_from = " in this call, where `${input.types.type_name(callee.type_params[inferred])}` is ${diag::an(input.types.type_name(bound))}"
     } else {
         inferred_from = ""
     }
@@ -1935,6 +2156,8 @@ fn (w: mut BodyWorkspace)->mismatch(
         }
     } else if expected == checked::BOOL && t.is_number() {
         fix = "compare it, as in `${in_call(src, e, arg, "${x} != 0")}`"
+    } else if optional {
+        fix = "pass ${diag::an(wanted)}; there is no conversion from `${actual}`"
     } else if record != null {
         let fields: List<Field> = input.types.row(record).fields
         var literal: String = "${wanted}{"

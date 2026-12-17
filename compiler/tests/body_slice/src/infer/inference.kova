@@ -10,16 +10,19 @@ import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 
-pub fn scalar_arguments(t: checked::Type) String {
-    let name: ?String = checker::builtin_name(t)
-    if name == null || !(t.is_int() || t == checked::BOOL) {
-        panic("not a scalar instance argument")
+pub fn scalar_arguments(args: []checked::Type) String {
+    var key: String = "${args.len()}:"
+    for t in args {
+        let name: ?String = checker::builtin_name(t)
+        if name == null || !(t.is_int() || t == checked::BOOL) {
+            panic("not a scalar instance argument")
+        }
+        key->append("B${name.len()}:${name}")
     }
-    return "1:B${name.len()}:${name}"
+    return key
 }
 
-/// The accepted witness returns a concrete call. Change only its resolved
-/// slot and require the full KSC comparison (not the demand tape) to fail.
+/// The full caller row rejects a changed slot or a missing optional injection.
 pub fn require_caller_control(
     bodies: mut checked::Bodies,
     id: checked::BodyId,
@@ -39,17 +42,18 @@ pub fn require_caller_control(
                     checked::ExprKind.Call => {
                         changed.kind.call.func += 1
                         bodies->set_expr(value, changed)
-                        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+                        reject_caller_change(bodies, id, decl, fixture, row)
                         bodies->set_expr(value, original)
-                        let section: usize = seam::SECTION_FUNCTIONS
-                        let comparison: seam::Comparison!seam::WireError = mine.compare_row(
-                            fixture,
-                            section,
-                            seam::section_row_kind(section),
-                            row,
-                        )
-                        if comparison.error != null || comparison.first == null {
-                            panic("a changed caller slot survived the full KSC comparison")
+                        let injection: checked::ExprId = bodies.item_run(changed.kind.call.args)[0]
+                        let wrap: checked::Expr = bodies.expr(injection)
+                        match wrap.kind {
+                            checked::ExprKind.Wrap => {
+                                let payload: checked::Expr = bodies.expr(wrap.kind.operand)
+                                bodies->set_expr(injection, payload)
+                                reject_caller_change(bodies, id, decl, fixture, row)
+                                bodies->set_expr(injection, wrap)
+                            }
+                            _ => panic("the inference witness must inject its first operand")
                         }
                         return
                     }
@@ -60,6 +64,57 @@ pub fn require_caller_control(
         _ => {}
     }
     panic("the inference witness must return a resolved call")
+}
+
+fn reject_caller_change(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+    fixture: seam::Fixture,
+    row: usize,
+) {
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+    let section: usize = seam::SECTION_FUNCTIONS
+    let comparison: seam::Comparison!seam::WireError = mine.compare_row(
+        fixture,
+        section,
+        seam::section_row_kind(section),
+        row,
+    )
+    if comparison.error != null || comparison.first == null {
+        panic("a changed caller slot or injection survived the full KSC comparison")
+    }
+}
+
+pub fn require_refused_calls(bodies: checked::Bodies, fns: []common::Checked) {
+    let fate: common::Fate = checked_entry(fns).fate
+    match fate {
+        common::Fate.Published => {
+            var tape = checker::WitnessReplay.new(0, 1)
+            tape->add_body(0, bodies, fate.body, false)
+            if tape.call_sites(0).len() != 0 {
+                panic("a refused call survived on the checked body's demand tape")
+            }
+        }
+        _ => panic("the inference diagnostic witness did not publish its erred caller")
+    }
+}
+
+pub fn require_context_edit(items: []diag::Diagnostic, expected: String) {
+    if (
+        items.len() != 2
+        || items[0].name != "type-arguments"
+        || items[0].edit.len() != 0
+        || items[1].name != "inferred-type-arguments"
+        || items[1].edit.len() != 1
+    ) {
+        panic("the result context witness must compare both diagnostics and the contextual edit")
+    }
+    var changed: List<diag::Diagnostic> = items.clone()
+    changed[1].edit->clear()
+    if seam::diagnostic_rows(false, changed) == expected {
+        panic("the result context receipt accepted a deleted edit")
+    }
 }
 
 pub fn require_competing_diagnostics(items: []diag::Diagnostic, expected: String) {
@@ -133,9 +188,9 @@ pub fn scalar_instance_order(
         }
         let target: String
         let slot: u32
-        let argument: ?checked::Type = call.argument
-        if argument != null {
-            let i: ?usize = walk.instance_index(call.slot, argument)
+        let arguments: []checked::Type = walk.arguments(call.type_args)
+        if arguments.len() != 0 {
+            let i: ?usize = walk.instance_index(call.slot, arguments)
             if i == null {
                 panic("an inferred call without an admitted instance")
             }
@@ -147,7 +202,7 @@ pub fn scalar_instance_order(
             target = seam::ordinary_body_key("root", src.name, callee.span, callee.role)
         }
         let actual: checker::WitnessCall = resolved[k]
-        if actual.slot != slot || actual.loc != loc || actual.argument != null {
+        if actual.slot != slot || actual.loc != loc || actual.type_args.len != 0 {
             try stdout::print("${dir}: resolved call ${k} differs from the local demand tape\n", io)
             return 1
         }
@@ -213,7 +268,7 @@ pub fn compare_scalar_leaf(
     bodies: checked::Bodies,
     id: checked::BodyId,
     template: common::Checked,
-    argument: checked::Type,
+    arguments: []checked::Type,
     fixture: seam::Fixture,
     row: usize,
     key: String,
@@ -221,9 +276,10 @@ pub fn compare_scalar_leaf(
     dir: String,
     io: std::Io,
 ) bool!std::IoError {
-    let end: ?checked::Loc = bodies.body(id).end
-    if end == null {
-        panic("a published scalar instance without an end")
+    let body: checked::Body = bodies.body(id)
+    let end: ?checked::Loc = body.end
+    if end == null || body.facts == null {
+        panic("a published scalar instance without an end or sealed facts")
     }
     let at: diag::LineCol = src.line_col(template.name_at)
     var decl = seam::FunctionRow{
@@ -235,7 +291,7 @@ pub fn compare_scalar_leaf(
         role: template.role,
         formals: u32(template.params.len()),
         result: template.result,
-        arguments: scalar_arguments(argument),
+        arguments: scalar_arguments(arguments),
         ..
     }
     let kind: u64 = seam::section_row_kind(seam::SECTION_FUNCTIONS)
@@ -248,6 +304,9 @@ pub fn compare_scalar_leaf(
     )
     if compared.error != null {
         panic("invalid concrete function row")
+    }
+    if compared.opaque != 0 {
+        panic("a scalar instance compared with opaque objects")
     }
     let first: ?seam::Departure = compared.first
     if first != null {
@@ -265,11 +324,14 @@ pub fn compare_scalar_leaf(
         return false
     }
     try stdout::print("${dir}: ${key} concrete row and facts equal (${compared.bytes} bytes)\n", io)
-    let wrong: checked::Type
-    if argument == checked::BOOL {
-        wrong = checked::TYPE_U8
+    var wrong: List<checked::Type> = arguments.clone()
+    if arguments.len() > 1 && arguments[0] != arguments[1] {
+        wrong[0] = arguments[1]
+        wrong[1] = arguments[0]
+    } else if arguments[0] == checked::BOOL {
+        wrong[0] = checked::TYPE_U8
     } else {
-        wrong = checked::BOOL
+        wrong[0] = checked::BOOL
     }
     decl.arguments = scalar_arguments(wrong)
     let control: seam::Encoded = seam::encode_function(bodies, id, decl)
