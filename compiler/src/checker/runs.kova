@@ -551,6 +551,10 @@ enum RunSliceUse {
     Held {
         writable: bool,
     },
+    CopySource,
+    CopyTarget {
+        copy: PendingRunCopy,
+    },
     Foreign,
     ForeignWrite {
         call: PendingForeign,
@@ -574,9 +578,11 @@ fn (w: mut BodyWorkspace)->start_run_slice(
     node: ast::ExprRef,
     use: RunSliceUse,
 ) !BodyError {
-    var foreign = true
+    var foreign = false
+    var computed = true
     match use {
-        RunSliceUse.ReadRun, RunSliceUse.Held => foreign = false
+        RunSliceUse.ReadRun, RunSliceUse.Held => computed = false
+        RunSliceUse.Foreign, RunSliceUse.ForeignWrite => foreign = true
         _ => {}
     }
     let form: ast::ExprKind = arena.expr(node).kind
@@ -624,7 +630,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
                     match e {
                         ast::ExprKind.Int, ast::ExprKind.Name => {}
                         _ => {
-                            if !foreign || !scalar_c_bound(arena, edge) {
+                            if !computed || !scalar_run_bound(arena, edge) {
                                 w.refused = "a slice bound outside the side-effect-free scalar slice"
                                 return BodyError.OutsideSlice
                             }
@@ -643,8 +649,8 @@ fn (w: mut BodyWorkspace)->start_run_slice(
     }
 }
 
-/// Admit computed C bounds that cannot pass a mutable place or take its owner.
-fn scalar_c_bound(arena: ast::Arena, bound: ast::ExprRef) bool {
+/// A computed bound that cannot pass a mutable place or take its owner.
+fn scalar_run_bound(arena: ast::Arena, bound: ast::ExprRef) bool {
     var pending = List<ast::ExprRef>.new()
     pending->push(bound)
     for {
@@ -670,7 +676,7 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
     arena: ast::Arena,
     input: mut BodyInput,
     pending: SliceRun,
-    v: checked::ExprId,
+    v: ?checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     var run: SliceRun = pending
@@ -679,10 +685,22 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
     match form {
         ast::ExprKind.Slice => {
             let edges: [2]?ast::ExprRef = [form.start, form.end]
-            if run.object == null {
-                let t: checked::Type = out.expr(v).type
+            let target: ?PendingRunCopy = run.use.copy_target()
+            if run.next == 0 {
+                let t: checked::Type
+                if target == null {
+                    if v == null {
+                        panic("slice has no source")
+                    }
+                    t = out.expr(v).type
+                } else {
+                    t = w.decls[usize(target.decl)].type
+                }
                 match run.use {
                     RunSliceUse.ForeignWrite => {
+                        if v == null {
+                            panic("writable foreign slice has no source")
+                        }
                         if t == checked::ERR {
                             return w->err(mut out)
                         }
@@ -717,13 +735,19 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                     }
                     _ => {}
                 }
-                run.object = try w->array_as_slice(mut out, mut input, v)
+                if target == null && v != null {
+                    run.object = try w->array_as_slice(mut out, mut input, v)
+                }
                 let colon: ?u32 = form.colon
                 if colon != null {
                     let object: String = source_of(src, arena, form.object)
                     let replacement: String
                     if edges[0] == null && edges[1] == null {
-                        replacement = object.clone()
+                        if target == null || target.assign.op != null {
+                            replacement = object.clone()
+                        } else {
+                            replacement = "${object}[..]"
+                        }
                     } else {
                         let first: ?ast::ExprRef = edges[0]
                         let last: ?ast::ExprRef = edges[1]
@@ -778,10 +802,19 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                 } else if !input.loop_run(t) {
                     w.refused = "a slice of something other than a supported collection"
                     return BodyError.OutsideSlice
-                } else if colon != null && edges[0] == null && edges[1] == null {
+                } else if (
+                    v != null
+                    && target == null
+                    && colon != null
+                    && edges[0] == null
+                    && edges[1] == null
+                ) {
                     return v
                 }
             } else {
+                if v == null {
+                    panic("slice has no evaluated bound")
+                }
                 let ty: checked::Type = out.expr(v).type
                 if ty.is_optional() {
                     w.refused = "an optional slice bound, whose diagnostic offers a narrowing"
@@ -829,10 +862,22 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                     return null
                 }
             }
+            if target != null {
+                var copy: PendingRunCopy = target
+                copy.start = run.low
+                copy.end = run.high
+                copy.bad_bounds = run.failed
+                w->push_run_copy_rhs(arena, copy)
+                return null
+            }
             if run.failed {
                 return w->err(mut out)
             }
-            let base: checked::ExprId = run.object
+            let object: ?checked::ExprId = run.object
+            if object == null {
+                panic("slice has no checked source")
+            }
+            let base: checked::ExprId = object
             let fields: ?RunItems = input.types.run_items(out.expr(base).type)
             if fields == null || !scalar(fields.item) {
                 w.refused = "a slice of non-scalar items"
@@ -920,6 +965,30 @@ fn (w: mut BodyWorkspace)->array_as_slice(
     }
     return out->add_expr(
         checked::Expr{ type: t, kind: checked::ExprKind.ArraySlice{ operand: value }, .. },
+    )
+}
+
+/// Read a whole buffer as a slice of its original items. The caller has
+/// checked that the item type matches its context.
+fn (w: mut BodyWorkspace)->run_as_slice(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    value: checked::ExprId,
+    item: checked::Type,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(value).type
+    if input.types.is_slice(t) {
+        return value
+    }
+    if input.types.array_item(t) != null {
+        return try w->array_as_slice(mut out, mut input, value)
+    }
+    let slice: checked::Type = input.types->slice(item)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    return out->add_expr(
+        checked::Expr{ type: slice, kind: checked::ExprKind.AsSlice{ operand: value }, .. },
     )
 }
 

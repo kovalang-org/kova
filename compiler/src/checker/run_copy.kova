@@ -1,0 +1,526 @@
+//! Copy plain items into a run of named storage. Check the written bounds
+//! before the source for diagnostics; the checked statement evaluates the
+//! source before the destination, like every plain assignment.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct PendingRunCopy {
+    assign: ast::Assign,
+    target: ast::ExprRef,
+    decl: u32,
+    item: checked::Type,
+    start: ?checked::ExprId = null,
+    end: ?checked::ExprId = null,
+    bad_bounds: bool = false,
+}
+
+fn (use: RunSliceUse).copy_target() ?PendingRunCopy {
+    match use {
+        RunSliceUse.CopyTarget => return use.copy
+        _ => return null
+    }
+}
+
+fn (w: mut BodyWorkspace)->start_run_copy(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    a: ast::Assign,
+    target: ast::ExprRef,
+    scope: ScopeState,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let form: ast::ExprKind = arena.expr(target).kind
+    match form {
+        ast::ExprKind.Slice => {
+            let object: ast::ExprKind = arena.expr(form.object.strip_parens(arena)).kind
+            let found: ?usize
+            match object {
+                ast::ExprKind.Name => found = w.find_local(src, src.spelling(object.text))
+                _ => found = null
+            }
+            if found == null {
+                w.refused = "a slice copy whose destination is not a named local or parameter"
+                return BodyError.OutsideSlice
+            }
+            let l: LocalDecl = w.decls[found]
+            let item: ?checked::Type = input.types.buffer_item(l.type)
+            if (
+                item == null
+                || !scalar(item)
+                || l.param == ParamMode.Own
+                || l.writable_in != null
+                || l.locked != null
+                || l.item != null
+                || w.open_groups.len() != 0
+                || (l.param == null && input.types.is_slice(l.type))
+                || (found == 0 && l.param == ParamMode.Borrow && w.receiver_method != null)
+            ) {
+                w.refused = "a slice copy outside ordinary named scalar buffers"
+                return BodyError.OutsideSlice
+            }
+            for edge in [form.start, form.end] {
+                if edge != null && !scalar_run_bound(arena, edge) {
+                    w.refused = "a slice-copy destination bound that may change a place"
+                    return BodyError.OutsideSlice
+                }
+            }
+            let copy = PendingRunCopy{ assign: a, target: target, decl: u32(found), item: item, .. }
+            let at: u32 = arena.expr(form.object.strip_parens(arena)).start
+            w->use_local(src, input, found, at, mut diags)
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            let run = SliceRun{ node: target, use: RunSliceUse.CopyTarget{ copy: copy }, .. }
+            let result: ?checked::ExprId = try w->run_slice_operand(
+                mut out,
+                src,
+                arena,
+                mut input,
+                run,
+                null,
+                mut diags,
+            )
+            if result != null {
+                panic("a copy destination does not produce a value")
+            }
+        }
+        _ => panic("run copy without a slice target")
+    }
+}
+
+fn (w: BodyWorkspace).is_run_copy_source(arena: ast::Arena, node: ast::ExprRef) bool {
+    let frame: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if frame != null {
+        match frame {
+            CheckFrame.CopySource => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn (w: mut BodyWorkspace)->push_run_copy_rhs(arena: ast::Arena, copy: PendingRunCopy) {
+    let rhs: ast::ExprRef = copy.assign.value
+    let tree: ast::ExprRef = rhs.strip_parens(arena)
+    w.frames->push(CheckFrame.CopySource{ copy: copy })
+    if !copy.bad_bounds && copy.assign.op == null {
+        match arena.expr(tree).kind {
+            ast::ExprKind.ArrayLit => {
+                w.frames->push(
+                    CheckFrame.RunLiteral{
+                        node: tree,
+                        want: ArrayRunWant.Items{ type: copy.item },
+                        borrowed: false,
+                    },
+                )
+                return
+            }
+            _ => {}
+        }
+    }
+    match arena.expr(tree).kind {
+        ast::ExprKind.Slice => {
+            w.frames->push(CheckFrame.RunSlice{ node: tree, use: RunSliceUse.CopySource })
+        }
+        _ => {
+            let hint: ?checked::Type
+            if copy.bad_bounds || copy.assign.op != null {
+                hint = alone_hint(arena, rhs)
+            } else {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Expr{ node: rhs, hint: hint, cond: false })
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->finish_run_copy(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    base: usize,
+    copy: PendingRunCopy,
+    rhs: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let a: ast::Assign = copy.assign
+    let r: ast::Expr = arena.expr(copy.target)
+    let f: ast::ExprKind = r.kind
+    match f {
+        ast::ExprKind.Slice => {
+            let decl = usize(copy.decl)
+            let l: LocalDecl = w.decls[decl]
+            let at: u32 = arena.expr(f.object.strip_parens(arena)).start
+            let run: String = source_of(src, arena, copy.target)
+            let object: String = source_of(src, arena, f.object)
+            let given: String = source_of(src, arena, a.value)
+            let actual: checked::Type = out.expr(rhs).type
+            let op: ?ast::BinOp = a.op
+            if op != null {
+                run_copy_operator(
+                    src,
+                    arena,
+                    input.types,
+                    a,
+                    f,
+                    run,
+                    object,
+                    given,
+                    actual,
+                    op,
+                    mut diags,
+                )
+                return
+            }
+            if copy.bad_bounds {
+                return
+            }
+            w.decls[decl].writes += 1
+            w->use_local(src, input, decl, at, mut diags)
+            if !run_copy_writable(src, arena, input, l, f.object, copy.item, mut diags) {
+                return
+            }
+            let access = TaskAccess{ decl: copy.decl, at: at, how: How.Assigned, .. }
+            if !try w->run_write_held(out, src, input, access, [], 0, mut diags) {
+                w->end_place_views(out, input.types, copy.decl, [], at, 0, access.how)
+            }
+            if actual == checked::ERR {
+                return
+            }
+            let want: checked::Type = input.types->slice(copy.item)
+            if input.types.damaged() != null {
+                return BodyError.PrefixDamage
+            }
+            let value: checked::ExprId
+            if actual == checked::STRING && copy.item == checked::TYPE_U8 {
+                value = out->add_expr(
+                    checked::Expr{
+                        type: want,
+                        kind: checked::ExprKind.StrBytes{ operand: rhs },
+                        ..
+                    },
+                )
+            } else if input.types.buffer_item(actual) == copy.item {
+                value = try w->run_as_slice(mut out, mut input, rhs, copy.item)
+            } else {
+                let item: String = input.type_text(copy.item)
+                diags->add(
+                    src,
+                    arena.expr(a.value).start,
+                    "type-mismatch",
+                    "`${run}` is a run of `${item}`s, and `${given}` is ${diag::an(input.type_text(actual))}",
+                    "copy a list, an array or a slice of `${item}`s",
+                )
+                return
+            }
+            let whole: ?u64 = input.types.fixed_run_count(l.type)
+            let start: ?u64 = constant_run_edge(out, copy.start, 0)
+            let end: ?u64 = constant_run_edge(out, copy.end, whole)
+            let count: ?u64 = copy_range_count(start, end, f.inclusive)
+            let written: ast::ExprRef = a.value.strip_parens(arena)
+            if is_array_lit(arena, written) {
+                let items: []ast::ExprRef = array_run_items(arena, written)
+                if items.len() == 1 && (count == 1 || one_written_item(src, arena, copy.target)) {
+                    let lo: String
+                    if f.start == null {
+                        lo = "0"
+                    } else {
+                        lo = source_of(src, arena, f.start)
+                    }
+                    let text: String = "${object}[${lo}] = ${source_of(src, arena, items[0])}"
+                    diags->add_edit(
+                        src,
+                        r.start,
+                        "run-item",
+                        "`${run}` is a run of one item, which is assigned by its index",
+                        "write `${text}`",
+                        List<diag::Piece>.from([
+                            diag::Piece{
+                                start: arena.expr(a.target).start,
+                                end: arena.expr(a.value).end,
+                                text: own text,
+                                ..
+                            },
+                        ]),
+                    )
+                    return
+                }
+            }
+            // Zig diagnoses length mismatches here only for whole arrays
+            // (including literals), not for slices with known-looking bounds.
+            let n: ?u64 = input.types.fixed_run_count(actual)
+            if count != null && n != null && count != n {
+                if start == null || start > u64.MAX - n {
+                    w.refused = "a slice-copy repair whose end exceeds the index type"
+                    return BodyError.OutsideSlice
+                }
+                run_length_error(
+                    src,
+                    arena,
+                    copy.target,
+                    f,
+                    run,
+                    object,
+                    given,
+                    whole,
+                    count,
+                    n,
+                    start + n,
+                    mut diags,
+                )
+                return
+            }
+            let len: String
+            if n == null {
+                len = "${given}.len()"
+            } else {
+                len = "${n}"
+            }
+            let fix: String
+            if f.start == null {
+                fix = "${object}[..<${len}]"
+            } else {
+                let lo: String = run_copy_edge(src, arena, f.start, "0")
+                fix = "${object}[${lo}..<(${lo} + ${len})]"
+            }
+            let repair: checked::Text = out->intern(fix)
+            w->append(
+                base,
+                checked::Stmt.CopyRun{
+                    copy: checked::CopyRun{
+                        local: l.local.index - w.locals_base,
+                        path: checked::Run<checked::PathStep>{ .. },
+                        type: l.type,
+                        start: copy.start,
+                        end: copy.end,
+                        inclusive: f.inclusive,
+                        src: value,
+                        fix: repair,
+                        loc: w.loc(src, f.open),
+                        at: w.loc(src, a.op_start),
+                    },
+                },
+            )
+        }
+        _ => panic("run copy without a slice target")
+    }
+}
+
+fn run_copy_writable(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    l: LocalDecl,
+    object: ast::ExprRef,
+    item: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let at: u32 = arena.expr(object.strip_parens(arena)).start
+    let name: String = local_name(src, l)
+    let ty: String = input.type_text(l.type)
+    if l.param == ParamMode.Borrow {
+        let value: String
+        let owner: String
+        if input.types.array_item(l.type) != null {
+            value = name.clone()
+            owner = ty.clone()
+        } else {
+            value = "${name}.clone()"
+            owner = "List<${input.type_text(item)}>"
+        }
+        diags->add(
+            src,
+            at,
+            "assign-parameter",
+            "`${name}` is a parameter taken read-only, so it can't change",
+            "copy it into a `var` and change that, as in `var ${name}_copy: ${owner} = ${value}`; or, for the caller to see the change, take it as `mut`, `${name}: mut ${ty}`",
+        )
+        return false
+    }
+    if !l.mutable {
+        diags->add(
+            src,
+            at,
+            "assign-let",
+            "`${name}` is declared with `let`, so it can't change",
+            "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
+        )
+        return false
+    }
+    return true
+}
+
+fn (types: TypeStore).fixed_run_count(t: checked::Type) ?u64 {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        return null
+    }
+    return types.row(i).array
+}
+
+fn constant_run_edge(out: checked::Bodies, edge: ?checked::ExprId, omitted: ?u64) ?u64 {
+    if edge == null {
+        return omitted
+    }
+    let k: checked::ExprKind = out.expr(edge).kind
+    match k {
+        checked::ExprKind.Int => {
+            if k.value.high == 0 {
+                return k.value.low
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn copy_range_count(start: ?u64, end: ?u64, inclusive: bool) ?u64 {
+    if start == null || end == null {
+        return null
+    }
+    if end < start {
+        if inclusive && start - end == 1 {
+            return 0
+        }
+        return null
+    }
+    let n: u64 = end - start
+    if !inclusive {
+        return n
+    }
+    if n == u64.MAX {
+        return null
+    }
+    return n + 1
+}
+
+fn one_written_item(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) bool {
+    let f: ast::ExprKind = arena.expr(node).kind
+    match f {
+        ast::ExprKind.Slice => {
+            let lo: ?ast::ExprRef = f.start
+            let hi: ?ast::ExprRef = f.end
+            if lo == null || hi == null {
+                return false
+            }
+            let start: String = source_of(src, arena, lo)
+            let end: ast::ExprRef = hi.strip_parens(arena)
+            if f.inclusive {
+                return start == source_of(src, arena, end)
+            }
+            let b: ast::ExprKind = arena.expr(end).kind
+            match b {
+                ast::ExprKind.Binary => {
+                    if b.op != ast::BinOp.Add || start != source_of(src, arena, b.lhs) {
+                        return false
+                    }
+                    let one: ast::ExprKind = arena.expr(b.rhs.strip_parens(arena)).kind
+                    match one {
+                        ast::ExprKind.Int => return one.magnitude == 1 && !one.negative
+                        _ => return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => panic("one-item check without a slice")
+    }
+}
+
+fn run_copy_edge(src: diag::Source, arena: ast::Arena, e: ?ast::ExprRef, omitted: String) String {
+    if e == null {
+        return omitted.clone()
+    }
+    return parser::range_bound_text(src.text, e, arena)
+}
+
+fn run_length_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    form: ast::ExprKind,
+    run: String,
+    object: String,
+    given: String,
+    whole: ?u64,
+    count: u64,
+    n: u64,
+    end: u64,
+    diags: mut diag::DiagnosticList,
+) {
+    let e: ast::Expr = arena.expr(node)
+    let message: String = "`${run}` is a run of ${count} item${array_plural(count)}, and `${given}` holds ${n}: a copy needs a run of as many items as it copies"
+    if whole != null && end > whole {
+        diags->add(
+            src,
+            e.start,
+            "run-length",
+            own message,
+            "`${object}` holds ${whole} items, so copy ${count} of those `${given}` holds, or give `${object}` a longer type",
+        )
+        return
+    }
+    match form {
+        ast::ExprKind.Slice => {
+            let lo: String = run_copy_edge(src, arena, form.start, "")
+            let text: String = "${object}[${lo}..<${end}]"
+            diags->add_edit(
+                src,
+                e.start,
+                "run-length",
+                own message,
+                "copy over a run of its length: `${text}`",
+                List<diag::Piece>.from([
+                    diag::Piece{ start: e.start, end: e.end, text: own text, .. },
+                ]),
+            )
+        }
+        _ => panic("length repair without a slice")
+    }
+}
+
+fn run_copy_operator(
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    a: ast::Assign,
+    form: ast::ExprKind,
+    run: String,
+    object: String,
+    given: String,
+    actual: checked::Type,
+    op: ast::BinOp,
+    diags: mut diag::DiagnosticList,
+) {
+    let symbol: String = "${op.symbol()}="
+    match form {
+        ast::ExprKind.Slice => {
+            let loop: String
+            if types.buffer_item(actual) != null {
+                let subscript: String
+                if form.start == null {
+                    subscript = "i"
+                } else {
+                    subscript = "${source_of(src, arena, form.start)} + i"
+                }
+                loop = "for i, y in ${given} { ${object}[${subscript}] ${symbol} y }"
+            } else {
+                let lo: String = run_copy_edge(src, arena, form.start, "0")
+                let hi: String = run_copy_edge(src, arena, form.end, "${object}.len()")
+                loop = "for i in ${lo}${range_op(form.inclusive)}${hi} { ${object}[i] ${symbol} ${given} }"
+            }
+            diags->add(
+                src,
+                a.op_start,
+                "run-op",
+                "`${symbol}` changes one value, and `${run}` is a run of items, which `=` alone copies over",
+                "change each item in a loop: `${loop}`",
+            )
+        }
+        _ => panic("compound run assignment without a slice")
+    }
+}
