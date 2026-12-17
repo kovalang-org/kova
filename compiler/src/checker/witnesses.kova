@@ -1,0 +1,521 @@
+//! Resolve the symbolic borrows left by body checking. First close the
+//! entry points over ordinary calls. Then visit reached declarations in
+//! slot order, admitting witnesses and marking their methods reached. A
+//! newly reached method not visited by that sweep waits on the LIFO worklist;
+//! admitting a table must not visit its methods inline.
+
+import kova_selfhost::checked
+import kova_selfhost::work
+
+/// Only the edges that affect the local, non-generic witness walk.
+enum WitnessDemand {
+    Call {
+        slot: u32,
+    },
+    Borrow {
+        iface: u32,
+        impl: checked::Type,
+        /// Null in a body supplied by a different checker.
+        site: ?checked::ExprId,
+    },
+}
+
+struct Witness {
+    iface: u32,
+    impl: checked::Type,
+}
+
+struct VisitRow {
+    demands: checked::Range = checked::Range{ .. },
+    reached: bool = false,
+    visited: bool = false,
+}
+
+pub struct WitnessReplay {
+    prefix: u32,
+    rows: List<VisitRow> = List<VisitRow>.new(),
+    demands: List<WitnessDemand> = List<WitnessDemand>.new(),
+    later: List<usize> = List<usize>.new(),
+    tables: List<Witness> = List<Witness>.new(),
+    frames: work::Work<WitnessFrame>,
+}
+
+pub fn WitnessReplay.new(prefix: u32, signatures: usize) WitnessReplay {
+    var w = WitnessReplay{ prefix: prefix, frames: work::Work<WitnessFrame>.new(), .. }
+    for _ in 0..<signatures {
+        w.rows->push(VisitRow{ .. })
+    }
+    return w
+}
+
+pub fn (w: WitnessReplay).reached(signature: usize) bool {
+    return w.rows[signature].reached
+}
+
+fn (w: mut WitnessReplay)->reach(signature: usize) {
+    if !w.rows[signature].reached {
+        w.rows[signature].reached = true
+        w.later->push(signature)
+    }
+}
+
+fn (w: mut WitnessReplay)->reach_call(slot: u32) {
+    // The installed prefix cannot call a declaration in this package.
+    if slot >= w.prefix && usize(slot - w.prefix) < w.rows.len() {
+        w->reach(usize(slot - w.prefix))
+    }
+}
+
+pub fn (w: mut WitnessReplay)->resolve(
+    out: mut checked::Bodies,
+    sigs: []PublishedSignature,
+    roots: []usize,
+) {
+    for k in roots {
+        w->reach(k)
+    }
+    for {
+        let next: ?usize = w.later->pop()
+        if next == null {
+            break
+        }
+        let run: checked::Range = w.rows[next].demands
+        for i in run.start..<(run.start + run.len) {
+            let d: WitnessDemand = w.demands[usize(i)]
+            match d {
+                WitnessDemand.Call => w->reach_call(d.slot)
+                WitnessDemand.Borrow => {}
+            }
+        }
+    }
+    for i in 0..<sigs.len() {
+        if w.reached(i) {
+            w->visit(mut out, sigs, i)
+        }
+    }
+    for {
+        let next: ?usize = w.later->pop()
+        if next == null {
+            break
+        }
+        w->visit(mut out, sigs, next)
+    }
+    // Diagnostic-only bodies may refer to a table already admitted, but
+    // they must not add one or reach a method.
+    for i in 0..<sigs.len() {
+        w->visit(mut out, sigs, i)
+    }
+}
+
+fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSignature, i: usize) {
+    if w.rows[i].visited || sigs[i].type_params != 0 {
+        return
+    }
+    w.rows[i].visited = true
+    let live: bool = w.reached(i)
+    let run: checked::Range = w.rows[i].demands
+    for k in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(k)]
+        match d {
+            WitnessDemand.Call => {
+                if live {
+                    w->reach_call(d.slot)
+                }
+            }
+            WitnessDemand.Borrow => {
+                let table: u32 = w->table_for(sigs, d.iface, d.impl, live)
+                let site: ?checked::ExprId = d.site
+                if site != null {
+                    var e: checked::Expr = out.expr(site)
+                    match e.kind {
+                        checked::ExprKind.Dyn => e.kind.table = table
+                        _ => panic("a witness without an interface borrow")
+                    }
+                    out->set_expr(site, e)
+                }
+            }
+        }
+    }
+}
+
+fn (w: mut WitnessReplay)->table_for(
+    sigs: []PublishedSignature,
+    iface: u32,
+    impl: checked::Type,
+    live: bool,
+) u32 {
+    for k, t in w.tables {
+        if t.iface == iface && t.impl == impl {
+            return u32(k)
+        }
+    }
+    if !live {
+        return 0
+    }
+    let owner: ?u32 = impl.named_index()
+    if owner != null {
+        for x in slots_of(sigs, iface) {
+            let want: PublishedSignature = sigs[usize(x)]
+            // The implicit formatter is not a function slot in the witness.
+            if want.short == "format" {
+                continue
+            }
+            let found: ?u32 = method(sigs, owner, want.short)
+            if found != null {
+                var target: usize = usize(found)
+                let pair: ?u32 = sigs[target].pair
+                if pair != null && want.params[0].writable != sigs[target].twin {
+                    target = usize(pair - w.prefix)
+                }
+                w->reach(target)
+            }
+        }
+    }
+    let k = u32(w.tables.len())
+    w.tables->push(Witness{ iface: iface, impl: impl })
+    return k
+}
+
+/// Owning-edge order of the specialization walk. Calls request their
+/// target before their arguments. A borrow requests its witness *after*
+/// its operand. Neither allocation order nor source offsets give that order.
+enum WitnessFrame {
+    Body {
+        id: checked::BodyId,
+    },
+    Statements {
+        run: checked::Run<checked::Stmt>,
+        next: u32,
+    },
+    Statement {
+        id: checked::StmtId,
+    },
+    Expression {
+        id: checked::ExprId,
+    },
+    SelectTable {
+        id: checked::ExprId,
+        iface: u32,
+        impl: checked::Type,
+    },
+}
+
+/// Save just the demands of a body, without copying its tree. When a body
+/// is supplied by a different checker, its table words are never read.
+pub fn (w: mut WitnessReplay)->add_body(
+    signature: usize,
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    local: bool,
+) {
+    let start = u32(w.demands.len())
+    w.frames->push(WitnessFrame.Body{ id: id })
+    for w.frames.len() > 0 {
+        let frame: WitnessFrame = w.frames->pop(0)
+        match frame {
+            WitnessFrame.Body => w->body_edges(bodies, frame.id)
+            WitnessFrame.Statements => {
+                if frame.next < frame.run.count {
+                    w.frames->push(WitnessFrame.Statements{ run: frame.run, next: frame.next + 1 })
+                    w.frames->push(
+                        WitnessFrame.Statement{
+                            id: checked::StmtId{ index: frame.run.start + frame.next },
+                        },
+                    )
+                }
+            }
+            WitnessFrame.Statement => w->stmt_edges(bodies, bodies.stmt(frame.id))
+            WitnessFrame.Expression => w->expr_edges(bodies, frame.id)
+            WitnessFrame.SelectTable => {
+                let site: ?checked::ExprId
+                if local {
+                    site = frame.id
+                } else {
+                    site = null
+                }
+                w.demands->push(
+                    WitnessDemand.Borrow{ iface: frame.iface, impl: frame.impl, site: site },
+                )
+            }
+        }
+    }
+    w.rows[signature].demands = checked::Range{ start: start, len: u32(w.demands.len()) - start }
+}
+
+fn (w: mut WitnessReplay)->expr_edge(id: ?checked::ExprId) {
+    if id != null {
+        w.frames->push(WitnessFrame.Expression{ id: id })
+    }
+}
+
+fn (w: mut WitnessReplay)->items_edges(items: []checked::ExprId) {
+    var i: usize = items.len()
+    for i > 0 {
+        i -= 1
+        w->expr_edge(items[i])
+    }
+}
+
+fn (w: mut WitnessReplay)->stmts_edge(run: checked::Run<checked::Stmt>) {
+    if run.count != 0 {
+        w.frames->push(WitnessFrame.Statements{ run: run, next: 0 })
+    }
+}
+
+fn (w: mut WitnessReplay)->body_edges(bodies: checked::Bodies, id: checked::BodyId) {
+    let body: checked::Body = bodies.body(id)
+    w->stmts_edge(body.stmts)
+    let anons: []checked::Anon = bodies.anon_run(body.anons)
+    var i: usize = anons.len()
+    for i > 0 {
+        i -= 1
+        let anon: checked::Anon = anons[i]
+        let captures: []checked::AnonCapture = bodies.anon_capture_run(anon.captures)
+        var j: usize = captures.len()
+        for j > 0 {
+            j -= 1
+            w->expr_edge(captures[j].value)
+        }
+        w.frames->push(WitnessFrame.Body{ id: anon.body })
+    }
+}
+
+fn (w: mut WitnessReplay)->blocks_edges(blocks: []checked::Block) {
+    var i: usize = blocks.len()
+    for i > 0 {
+        i -= 1
+        w->expr_edge(blocks[i].value)
+        w->stmts_edge(blocks[i].stmts)
+    }
+}
+
+fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call) {
+    if call.through == null {
+        w.demands->push(WitnessDemand.Call{ slot: call.func })
+    }
+    w->expr_edge(call.through)
+    w->items_edges(b.item_run(call.args))
+}
+
+fn (w: mut WitnessReplay)->path_edges(path: []checked::PathStep) {
+    var i: usize = path.len()
+    for i > 0 {
+        i -= 1
+        let step: checked::PathStep = path[i]
+        match step {
+            checked::PathStep.Item => w->expr_edge(step.at.index)
+            _ => {}
+        }
+    }
+}
+
+fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
+    match s {
+        checked::Stmt.Local => w->expr_edge(s.value)
+        checked::Stmt.Ret => w->expr_edge(s.value)
+        checked::Stmt.Yield => w->expr_edge(s.value)
+        checked::Stmt.Eval => w->expr_edge(s.value)
+        checked::Stmt.Call => w->call_edges(b, s.call)
+        checked::Stmt.Assign => {
+            let a: checked::Assign = s.assign
+            let func: ?u32 = a.func
+            if func != null {
+                w.demands->push(WitnessDemand.Call{ slot: func })
+            }
+            let rhs_first: bool = a.op == null || a.bind != null
+            if !rhs_first {
+                w->expr_edge(a.value)
+            }
+            w->path_edges(b.step_run(a.path))
+            w->expr_edge(a.bind)
+            if rhs_first {
+                w->expr_edge(a.value)
+            }
+        }
+        checked::Stmt.Block => w->stmts_edge(s.stmts)
+        checked::Stmt.If => {
+            w->blocks_edges(b.block_run(s.blocks))
+            w->items_edges(b.item_run(s.conds))
+        }
+        checked::Stmt.Match => {
+            let more: ?checked::BlockId = s.match_.null_block
+            if more != null {
+                w->blocks_edges([b.block(more)])
+            }
+            w->blocks_edges(b.block_run(s.match_.blocks))
+            w->expr_edge(s.match_.subject)
+        }
+        checked::Stmt.Loop => {
+            w->stmts_edge(s.body)
+            w->expr_edge(s.cond)
+        }
+        checked::Stmt.Range => {
+            w->stmts_edge(s.range.body)
+            w->expr_edge(s.range.end)
+            w->expr_edge(s.range.start)
+        }
+        checked::Stmt.Each => {
+            w->expr_edge(s.each.chunk)
+            w->stmts_edge(s.each.body)
+            w->expr_edge(s.each.list)
+        }
+        checked::Stmt.Iterate => {
+            w->stmts_edge(s.iterate.body)
+            w->call_edges(b, s.iterate.call)
+        }
+        checked::Stmt.Panic => w->expr_edge(s.message)
+        checked::Stmt.DebugPrint => w->expr_edge(s.line)
+        checked::Stmt.Group => {
+            w->expr_edge(s.group.fail)
+            w->stmts_edge(s.group.body)
+            w->expr_edge(s.group.limit)
+            w->expr_edge(s.group.cap)
+        }
+        checked::Stmt.Spawn => {
+            let write: ?checked::StmtId = s.spawn_.write
+            w->items_edges(b.item_run(s.spawn_.slots))
+            if write != null {
+                w.frames->push(WitnessFrame.Statement{ id: write })
+            }
+            w->call_edges(b, s.spawn_.call)
+        }
+        checked::Stmt.Lock => {
+            w->stmts_edge(s.lock_.body)
+            w->expr_edge(s.lock_.mutex)
+        }
+        checked::Stmt.PtrWrite => w->items_edges([s.ptr, s.value])
+        checked::Stmt.PtrFree => w->expr_edge(s.ptr)
+        checked::Stmt.PtrCopy => w->items_edges([s.to, s.from, s.count])
+        checked::Stmt.CopyRun => {
+            let r: checked::CopyRun = s.copy
+            w->expr_edge(r.end)
+            w->expr_edge(r.start)
+            w->path_edges(b.step_run(r.path))
+            w->expr_edge(r.src)
+        }
+        checked::Stmt.Break, checked::Stmt.Continue, checked::Stmt.AdoptRun => {}
+    }
+}
+
+fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
+    let e: checked::Expr = b.expr(id)
+    let k: checked::ExprKind = e.kind
+    match k {
+        checked::ExprKind.Dyn => {
+            let iface: ?u32 = e.type.named_index()
+            if iface == null {
+                panic("an interface borrow of no named type")
+            }
+            w.frames->push(
+                WitnessFrame.SelectTable{ id: id, iface: iface, impl: b.expr(k.operand).type },
+            )
+            w->expr_edge(k.operand)
+        }
+        checked::ExprKind.Call => w->call_edges(b, k.call)
+        checked::ExprKind.Func => w.demands->push(WitnessDemand.Call{ slot: k.func })
+        checked::ExprKind.Binary => w->items_edges([k.lhs, k.rhs])
+        checked::ExprKind.Select => w->items_edges([k.mask, k.a, k.b])
+        checked::ExprKind.PlaceBound => w->items_edges([k.call, k.then])
+        checked::ExprKind.Default => w->items_edges([k.optional, k.alt])
+        checked::ExprKind.ArrayLit => w->items_edges(b.item_run(k.items))
+        checked::ExprKind.BorrowedItems => w->items_edges(b.item_run(k.items))
+        checked::ExprKind.StructLit => w->items_edges(b.item_run(k.fields))
+        checked::ExprKind.Variant => w->items_edges(b.item_run(k.fields))
+        checked::ExprKind.If => {
+            w->blocks_edges(b.block_run(k.blocks))
+            w->items_edges(b.item_run(k.conds))
+        }
+        checked::ExprKind.Interp => {
+            let pieces: []checked::Piece = b.piece_run(k.pieces)
+            var i: usize = pieces.len()
+            for i > 0 {
+                i -= 1
+                let p: checked::Piece = pieces[i]
+                match p {
+                    checked::Piece.Value => {
+                        w->expr_edge(p.places)
+                        w->expr_edge(p.width)
+                        w->expr_edge(p.expr)
+                    }
+                    _ => {}
+                }
+            }
+            w->expr_edge(k.out)
+        }
+        checked::ExprKind.Format => w->items_edges([k.value, k.out])
+        checked::ExprKind.Ref => w->path_edges(b.step_run(k.path))
+        checked::ExprKind.Taken => w->expr_edge(k.projection)
+        checked::ExprKind.ListIndex => w->items_edges([k.object, k.at.index])
+        checked::ExprKind.StrSlice => w->slice_edges(k.slice)
+        checked::ExprKind.ListSlice => w->slice_edges(k.slice)
+        checked::ExprKind.Field => w->expr_edge(k.object)
+        checked::ExprKind.TakenFrom => w->expr_edge(k.object)
+        checked::ExprKind.ArrayFilled => w->expr_edge(k.value)
+        checked::ExprKind.PtrAdd => w->items_edges([k.ptr, k.index])
+        checked::ExprKind.PtrAt => w->items_edges([k.ptr, k.index])
+        checked::ExprKind.PtrReadBytes => w->items_edges([k.ptr, k.count])
+        checked::ExprKind.PtrResize => w->items_edges([k.ptr, k.count])
+        checked::ExprKind.PtrTryFillBytes => w->items_edges([k.ptr, k.count, k.seed])
+        checked::ExprKind.PointerCall => {
+            w->foreign_edges(b.foreign_arg_run(k.args))
+            w->expr_edge(k.through)
+        }
+        checked::ExprKind.ForeignCall => w->foreign_edges(b.foreign_arg_run(k.args))
+        checked::ExprKind.PtrCopyItems => w->foreign_edges(b.foreign_arg_run(k.args))
+        checked::ExprKind.ListStr => w->expr_edge(k.operand)
+        checked::ExprKind.StrLen => w->expr_edge(k.operand)
+        checked::ExprKind.AsSlice => w->expr_edge(k.operand)
+        checked::ExprKind.ArraySlice => w->expr_edge(k.operand)
+        checked::ExprKind.OwnItems => w->expr_edge(k.operand)
+        checked::ExprKind.StrBytes => w->expr_edge(k.operand)
+        checked::ExprKind.BytesStr => w->expr_edge(k.operand)
+        checked::ExprKind.BorrowedSlice => w->expr_edge(k.operand)
+        checked::ExprKind.Parse => w->expr_edge(k.operand)
+        checked::ExprKind.CheckedConvert => w->expr_edge(k.operand)
+        checked::ExprKind.WrapConvert => w->expr_edge(k.operand)
+        checked::ExprKind.BitsConvert => w->expr_edge(k.operand)
+        checked::ExprKind.Neg => w->expr_edge(k.operand)
+        checked::ExprKind.Not => w->expr_edge(k.operand)
+        checked::ExprKind.BitNot => w->expr_edge(k.operand)
+        checked::ExprKind.Convert => w->expr_edge(k.operand)
+        checked::ExprKind.Clone => w->expr_edge(k.operand)
+        checked::ExprKind.Wrap => w->expr_edge(k.operand)
+        checked::ExprKind.Payload => w->expr_edge(k.operand)
+        checked::ExprKind.ErrorOf => w->expr_edge(k.operand)
+        checked::ExprKind.Ok => w->expr_edge(k.operand)
+        checked::ExprKind.Fail => w->expr_edge(k.operand)
+        checked::ExprKind.Try => w->expr_edge(k.operand)
+        checked::ExprKind.Upcast => w->expr_edge(k.operand)
+        checked::ExprKind.Hash => w->expr_edge(k.operand)
+        checked::ExprKind.PtrOf => w->expr_edge(k.operand)
+        checked::ExprKind.AsVoid => w->expr_edge(k.operand)
+        checked::ExprKind.PtrRead => w->expr_edge(k.operand)
+        checked::ExprKind.PtrReadString => w->expr_edge(k.operand)
+        _ => {}
+    }
+}
+
+fn (w: mut WitnessReplay)->foreign_edges(args: []checked::ForeignArg) {
+    var i: usize = args.len()
+    for i > 0 {
+        i -= 1
+        let a: checked::ForeignArg = args[i]
+        match a {
+            checked::ForeignArg.Value => w->expr_edge(a.value)
+            checked::ForeignArg.Pointer => w->expr_edge(a.value)
+            checked::ForeignArg.Read => w->expr_edge(a.value)
+            checked::ForeignArg.Borrowed => w->expr_edge(a.value)
+            checked::ForeignArg.Context => w->expr_edge(a.value)
+            checked::ForeignArg.Items => w->expr_edge(a.value)
+            checked::ForeignArg.String => w->expr_edge(a.value)
+            checked::ForeignArg.Counted => w->expr_edge(a.value)
+            _ => {}
+        }
+    }
+}
+
+fn (w: mut WitnessReplay)->slice_edges(s: checked::Slicing) {
+    w->expr_edge(s.end)
+    w->expr_edge(s.start)
+    w->expr_edge(s.object)
+}

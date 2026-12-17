@@ -29,11 +29,14 @@ pub struct FunctionRow {
     pub loc: checked::Loc,
     /// The declaration's half-open source span, as its body key names it.
     pub span: checked::Span,
+    pub role: checked::BodyRole = checked::BodyRole.Function,
     pub formals: u32,
+    pub reached: bool = true,
     /// Null for a function that returns nothing.
     pub result: ?checked::Type,
     /// Its result is a view, marked `in`.
     pub view: bool = false,
+    pub place: checked::ResultPlace = checked::ResultPlace.None,
     /// The operator it declares, named `name` by its operand types.
     pub operator: ?ast::Operator = null,
     /// For an operator, the names of its operands' types that the package
@@ -251,6 +254,23 @@ fn (e: mut Enc)->maybe_loc(b: checked::Bodies, at: ?checked::Loc) {
     }
 }
 
+/// The recorder's key for a nongeneric function, including the writable
+/// twin's distinct role when it shares the read-only declaration's span.
+pub fn ordinary_body_key(
+    package: String,
+    path: String,
+    span: checked::Span,
+    role: checked::BodyRole,
+) String {
+    let kind: String
+    match role {
+        checked::BodyRole.Function => kind = "function"
+        checked::BodyRole.Writable => kind = "writable"
+        _ => panic("an ordinary function key of another role")
+    }
+    return "${hex::encode(package)}\t${hex::encode(path)}\t${span.start}\t${span.end}\t${kind}\tordinary"
+}
+
 /// Encode the function row for `id`, which must have facts.
 pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRow) Encoded {
     var e = Enc{ inline: work::Work<Inline>.new(), .. }
@@ -276,7 +296,14 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
         place->append("A")
     }
     place->append("${decl.module.len()}:${decl.module}")
-    var identity: String = "F${place}"
+    let twin: bool = decl.role == checked::BodyRole.Writable
+    let prefix: String
+    if twin {
+        prefix = "W"
+    } else {
+        prefix = "F"
+    }
+    var identity: String = "${prefix}${place}"
     let owner: ?String = decl.owner
     if owner != null {
         identity->append("M${place}${owner.len()}:${owner}")
@@ -301,7 +328,7 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     e->text(decl.name)
     e->flag(decl.on_value)
     e->flag(op != null)  // declared_operator
-    e->flag(false)  // twin
+    e->flag(twin)
     e->text(decl.path)
     e->word(decl.formals)
     e->flag(true)
@@ -314,8 +341,8 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
         e->flag(false)
     }
     e->flag(decl.view)
-    e->byte(0)  // place: none
-    e->flag(true)  // reached
+    e->byte(checked::tag_of(checked::RESULT_PLACES, decl.place))
+    e->flag(decl.reached)
     e->flag(false)  // generic
     e->flag(false)  // dispatch
     e->flag(false)  // dispatch_signature
@@ -376,12 +403,11 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
     e->text(decl.path)
     e->word(decl.span.start)
     e->word(decl.span.end)
-    e->byte(0)  // role: function
+    e->byte(checked::tag_of(checked::BODY_ROLES, decl.role))
     e->text("")  // lexical: a top-level body
     e->flag(false)  // template
     e->flag(false)  // arguments
-    let key: String = "${hex::encode(decl.package)}\t${hex::encode(decl.path)}\t${decl.span.start}\t${decl.span.end}\tfunction\tordinary"
-    e->text(key)
+    e->text(ordinary_body_key(decl.package, decl.path, decl.span, decl.role))
     e.out.row_end = u32(e.out.bytes.len())
     var i: usize = 0
     for i < e.queue.len() {
@@ -858,12 +884,18 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->ref(Pending.Expr{ id: node.kind.operand })
         }
         checked::ExprKind.Ref => {
-            if node.kind.path.count != 0 {
-                panic("a borrowed part outside this row writer")
-            }
             e->byte(54)
             e->word(node.kind.local)
-            e->word(0)  // path
+            e->word(node.kind.path.count)
+            for step in b.step_run(node.kind.path) {
+                match step {
+                    checked::PathStep.Field => {
+                        e->byte(0)
+                        e->word(step.field)
+                    }
+                    _ => panic("a borrow path outside this row writer")
+                }
+            }
             e->flag(node.kind.copied)
         }
         checked::ExprKind.PtrRead => {

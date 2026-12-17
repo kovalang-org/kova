@@ -408,9 +408,9 @@ fn (callee: Callee).method_without_parens() bool {
     return !p.writable && !p.owned && callee.short != "cleanup"
 }
 
-/// What a call on a value must be for this slice: written with `.`, with no
-/// type arguments, of a function the compiler doesn't write, on a value
-/// this slice reads members of.
+/// What a call on a value must be for this slice: a read or a place on a
+/// twin's return path, with no type arguments, on a value whose members
+/// this slice reads.
 fn (w: mut BodyWorkspace)->method_form(
     src: diag::Source,
     arena: ast::Arena,
@@ -419,8 +419,8 @@ fn (w: mut BodyWorkspace)->method_form(
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.MethodCall => {
-            if kind.arrow || kind.type_args != null {
-                w.refused = "a call on a value with `->` or type arguments"
+            if kind.type_args != null || (kind.arrow && w.twin_calls.get(node.index) == null) {
+                w.refused = "a call with type arguments or an explicit `->` outside a twin's return path"
                 return BodyError.OutsideSlice
             }
             if copy_word(kind.name.text(src)) {
@@ -566,19 +566,35 @@ fn (w: mut BodyWorkspace)->method_on(
         }
         return
     }
-    let callee: Callee = input.attached[usize(k)]
+    var chosen: u32 = k
+    if w.twin_calls.get(node.index) != null {
+        for i, candidate in input.attached {
+            if candidate.owner == s && candidate.short == name && candidate.twin {
+                chosen = u32(i)
+                break
+            }
+        }
+    }
+    let callee: Callee = input.attached[usize(chosen)]
     if !callee.on_value || callee.short == "cleanup" {
         w.refused = "a call on a value of a function declared on the type, or of `cleanup`"
         return BodyError.OutsideSlice
     }
     let first: ParamType = callee.types.params[0]
-    if first.writable || first.owned {
+    if first.owned || (first.writable && !callee.twin) {
         w.refused = "a call on a value of a function that takes it `mut` or `own`"
         return BodyError.OutsideSlice
     }
-    // The value it is called on is the call's first argument.
-    w.args->push(v)
-    let target = CallRef.Attached{ k: k }
+    // The value it is called on is the call's first argument. A writable
+    // twin calls on the place itself, not a read of it.
+    let receiver: checked::ExprId
+    if callee.twin {
+        receiver = try w->twin_receiver(mut out, input, v)
+    } else {
+        receiver = v
+    }
+    w.args->push(receiver)
+    let target = CallRef.Attached{ k: chosen }
     let start: CallStart = try w->call_target(
         mut out,
         src,

@@ -228,6 +228,10 @@ struct Checked {
     result: ?checked::Type,
     /// Its result is a view, marked `in`.
     view: bool = false,
+    reached: bool = false,
+    signature: ?usize = null,
+    role: checked::BodyRole = checked::BodyRole.Function,
+    place: checked::ResultPlace = checked::ResultPlace.None,
     span: checked::Span,
     /// The opening brace of the body, if checked.
     body_open: ?u32 = null,
@@ -364,7 +368,9 @@ fn one(
         prefix_functions = 0
     }
     var attached = List<checker::Callee>.new()
-    for d in file.decls {
+    var jobs = List<BodyJob>.new()
+    var roots = List<usize>.new()
+    for i, d in file.decls {
         match d {
             ast::Decl.Func => {
                 let fn_name: String = src.spelling(d.value.name.spelling)
@@ -373,45 +379,42 @@ fn one(
                 if plain && d.value.operator == null {
                     functions->put(fn_name.clone(), src.line_col(d.value.name.start).line)
                 }
-                let at: ?usize = signature_at(decls, d.value.name.start)
-                if at != null {
-                    let sig: seam::SignatureRow = decls.signatures[at]
-                    var types = checker::SignatureTypes{ ret: sig.result, .. }
-                    for k, param in sig.params {
-                        types.params->push(
-                            checker::ParamType{
-                                name: param.name.clone(),
-                                type: param.type,
-                                writable: param.writable,
-                                owned: param.owned,
-                                start: d.value.params[k].name.start,
-                            },
-                        )
+                let at: ?usize = signature_at(decls, d.value.name.start, false)
+                jobs->push(BodyJob{ decl: i, signature: at })
+                if at == null {
+                    continue
+                }
+                if (plain && fn_name == "main") || d.value.exported != null {
+                    roots->push(at)
+                }
+                let sig: seam::SignatureRow = decls.signatures[at]
+                let callee: checker::Callee = recorded_callee(prefix_functions + u32(at), sig)
+                let op: ?ast::Operator = sig.operator
+                if !plain {
+                    if sig.owner != null {
+                        attached->push(own callee)
                     }
-                    let callee = checker::Callee{
-                        slot: prefix_functions + u32(at),
-                        types: own types,
-                        short: sig.short.clone(),
-                        owner: sig.owner,
-                        on_value: sig.on_value,
+                } else if op != null {
+                    operators->push(
+                        checker::DeclaredOperator{
+                            op: op,
+                            name: sig.name.clone(),
+                            start: d.value.start,
+                            callee: own callee,
+                        },
+                    )
+                } else {
+                    callees->put(fn_name.clone(), own callee)
+                }
+                if sig.pair != null {
+                    let twin: ?usize = signature_at(decls, d.value.name.start, true)
+                    if twin == null {
+                        panic("a pair with no writable signature")
                     }
-                    let op: ?ast::Operator = sig.operator
-                    if !plain {
-                        if sig.owner != null {
-                            attached->push(own callee)
-                        }
-                    } else if op != null {
-                        operators->push(
-                            checker::DeclaredOperator{
-                                op: op,
-                                name: sig.name.clone(),
-                                start: d.value.start,
-                                callee: own callee,
-                            },
-                        )
-                    } else {
-                        callees->put(fn_name.clone(), own callee)
-                    }
+                    jobs->push(BodyJob{ decl: i, signature: twin })
+                    attached->push(
+                        recorded_callee(prefix_functions + u32(twin), decls.signatures[twin]),
+                    )
                 }
             }
             _ => {}
@@ -430,27 +433,7 @@ fn one(
         if kind != checker::SignatureKind.Dispatch && kind != checker::SignatureKind.Required {
             continue
         }
-        var types = checker::SignatureTypes{ ret: sig.result, .. }
-        for param in sig.params {
-            types.params->push(
-                checker::ParamType{
-                    name: param.name.clone(),
-                    type: param.type,
-                    writable: param.writable,
-                    owned: param.owned,
-                    start: param.start ?? 0,
-                },
-            )
-        }
-        attached->push(
-            checker::Callee{
-                slot: prefix_functions + u32(at),
-                types: own types,
-                short: sig.short.clone(),
-                owner: owner,
-                on_value: sig.on_value,
-            },
-        )
+        attached->push(recorded_callee(prefix_functions + u32(at), sig))
     }
     // Whether each record of the file gives each interface of the file it
     // implements its functions, after declaration collection and before
@@ -485,6 +468,7 @@ fn one(
     }
     // The file's constants are worked out first, in declaration order. The
     // first check of a refused build stops at their errors, before any body.
+    let first_expr: u32 = module.bodies.expr_count()
     let refused_constants: List<String> = workspace->check_constants(
         mut module.bodies,
         src,
@@ -513,8 +497,9 @@ fn one(
     var published: u32 = 0
     var skipped: u32 = 0
     var deepest: usize = 0
-    for i in 0..<file.decls.len() {
-        let d: ast::Decl = file.decls[i]
+    var twin_errors = List<diag::Diagnostic>.new()
+    for job in jobs {
+        let d: ast::Decl = file.decls[job.decl]
         let name_at: u32
         let span: checked::Span
         let body_open: ?u32
@@ -548,8 +533,8 @@ fn one(
             }
             break
         }
-        let sig: ?seam::SignatureRow = signature(decls, name_at)
-        if sig == null {
+        let at: ?usize = job.signature
+        if at == null {
             checked_fns->push(
                 Checked{
                     name: own name,
@@ -566,6 +551,14 @@ fn one(
             skipped += 1
             continue
         }
+        let sig: seam::SignatureRow = decls.signatures[at]
+        let place: checked::ResultPlace = checked::RESULT_PLACES[usize(sig.place)]
+        let role: checked::BodyRole
+        if sig.twin {
+            role = checked::BodyRole.Writable
+        } else {
+            role = checked::BodyRole.Function
+        }
         // An operator is named by its operand types, as `Meters + Meters`.
         if sig.operator != null {
             name = sig.name.clone()
@@ -574,19 +567,12 @@ fn one(
         for param in sig.params {
             params->push(param.type)
         }
-        // The body's fact key names its function slot: the recorded image's
-        // row with this body key, after the installed prefix's functions.
-        var slot: u32 = 0
-        if core_rows != null && plan_inputs != null {
-            let found: ?usize = function_row(core_rows, src.name, span)
-            if found != null {
-                slot = plan_inputs.image.prefix_functions + u32(found)
-            }
-        }
         input.span = span
-        input.fact_key = checked::FactKey{ ordinal: slot, .. }
+        input.fact_key = checked::FactKey{ ordinal: prefix_functions + u32(at), .. }
         // Messages name a function attached to a record after the record.
-        if owner != null {
+        if sig.twin {
+            input.name = sig.name.clone()
+        } else if owner != null {
             input.name = "${owner}.${name}"
         } else {
             input.name = name.clone()
@@ -594,21 +580,26 @@ fn one(
         input.params = params.clone()
         input.result = sig.result
         input.view = sig.view
-        let at: ?usize = signature_at(decls, name_at)
-        if at != null {
-            input.fixed_by = conformed.fixed_by[at].clone()
-        } else {
-            input.fixed_by = null
-        }
+        input.paired_view = sig.pair != null
+        input.twin = sig.twin
+        input.place = place
+        input.fixed_by = conformed.fixed_by[at].clone()
+        let before: usize = diagnostics.items.len()
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut module.bodies,
             mut src,
             mut file,
-            i,
+            job.decl,
             input,
             mut diagnostics,
             io,
         )
+        if sig.twin {
+            for j in before..<diagnostics.items.len() {
+                twin_errors->push(diagnostics.items[j].clone())
+            }
+            diagnostics.items->keep_first(before)
+        }
         let fate: Fate
         if outcome.error != null {
             match outcome.error {
@@ -629,11 +620,13 @@ fn one(
                 checker::BodyOutcome.Published => {
                     fate = Fate.Published{ body: outcome.body }
                     published += 1
-                    for piece in workspace.typed_locals() {
-                        typed->push(piece.clone())
-                    }
-                    if module.bodies.body(outcome.body).erred {
-                        erred = true
+                    if !sig.twin {
+                        for piece in workspace.typed_locals() {
+                            typed->push(piece.clone())
+                        }
+                        if module.bodies.body(outcome.body).erred {
+                            erred = true
+                        }
                     }
                 }
                 checker::BodyOutcome.Unparsed => {
@@ -654,13 +647,35 @@ fn one(
                 params: own params,
                 result: sig.result,
                 view: sig.view != null,
+                signature: at,
+                role: role,
+                place: place,
                 span: span,
                 body_open: body_open,
                 operator: sig.operator,
                 fate: own fate,
                 peaks: peaks,
+                ..
             },
         )
+    }
+    for twin in twin_errors {
+        var duplicate: bool = false
+        for written in diagnostics.items {
+            if (
+                written.file == twin.file
+                && written.line == twin.line
+                && written.col == twin.col
+                && written.name == twin.name
+            ) {
+                duplicate = true
+                break
+            }
+        }
+        if !duplicate {
+            diagnostics.items->push(twin.clone())
+        }
+        erred = true
     }
     try stdout::print(
         "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${skip_reasons(checked_fns)}), deepest check stack ${deepest}\n",
@@ -755,11 +770,48 @@ fn one(
     if plan_inputs == null {
         panic("an accepted check has a checked image")
     }
-    if receipt {
-        failures += try checked_receipt(
+    let witnesses: ?checker::WitnessReplay
+    if has_borrows(module.bodies, first_expr) {
+        var walk: checker::WitnessReplay = try witness_inputs(
             module.bodies,
             checked_fns,
-            input.types,
+            prefix_functions,
+            signatures.len(),
+            core_rows,
+            core_path,
+            src.name,
+            io,
+        )
+        walk->resolve(mut module.bodies, signatures, roots)
+        for i in 0..<checked_fns.len() {
+            let at: ?usize = checked_fns[i].signature
+            if at != null {
+                checked_fns[i].reached = walk.reached(at)
+            }
+        }
+        witnesses = own walk
+    } else {
+        // Other body slices still take reach as a graph and row input.
+        for i in 0..<checked_fns.len() {
+            let row: ?usize = function_row(
+                core_rows,
+                src.name,
+                checked_fns[i].span,
+                checked_fns[i].role,
+            )
+            if row != null {
+                checked_fns[i].reached = recorded_reach(core_rows, row)
+            }
+        }
+        witnesses = null
+    }
+    if receipt {
+        failures += try checked_receipt(
+            mut module,
+            checked_fns,
+            input,
+            decls.signatures,
+            witnesses,
             core_rows,
             src,
             dir,
@@ -778,6 +830,82 @@ fn one(
         io,
     )
     return failures
+}
+
+fn recorded_reach(f: seam::Fixture, i: usize) bool {
+    let row: []u8!seam::WireError = f.row(
+        FUNCTIONS,
+        checker::row_kind("driver.core_fixture.Function"),
+        i,
+    )
+    if row.error != null {
+        panic("invalid checked image row ${i}")
+    }
+    let reached: bool!seam::WireError = seam::function_reached(row)
+    if reached.error != null {
+        panic("invalid checked function header ${i}")
+    }
+    return reached
+}
+
+fn has_borrows(bodies: checked::Bodies, first: u32) bool {
+    for i in first..<bodies.expr_count() {
+        let e: checked::Expr = bodies.expr(checked::ExprId{ index: i })
+        match e.kind {
+            checked::ExprKind.Dyn => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// A refused body is an unported input, not an empty body. Feed the walk
+/// its checked tree (e.g. a task fixture's entry with I/O calls). The walk
+/// reads its call targets and borrow types, not its reach bit or table IDs.
+fn witness_inputs(
+    bodies: checked::Bodies,
+    fns: []Checked,
+    prefix: u32,
+    count: usize,
+    core_rows: seam::Fixture,
+    core_path: String,
+    path: String,
+    io: std::Io,
+) checker::WitnessReplay!std::IoError {
+    var out = checker::WitnessReplay.new(prefix, count)
+    var recorded: ?seam::CheckedImage = null
+    for f in fns {
+        let at: ?usize = f.signature
+        if at == null {
+            continue
+        }
+        let fate: Fate = f.fate
+        match fate {
+            Fate.Published => out->add_body(at, bodies, fate.body, true)
+            Fate.Skipped => {
+                let row: ?usize = function_row(core_rows, path, f.span, f.role)
+                if row == null {
+                    continue
+                }
+                if recorded == null {
+                    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+                        try load(core_path, io),
+                    )
+                    if read.error != null {
+                        panic("invalid checked image for witness inputs")
+                    }
+                    recorded = own read
+                }
+                let id: checked::BodyId = recorded.module.function_rows()[row].body
+                out->add_body(at, recorded.module.bodies, id, false)
+                try stdout::print(
+                    "${path}: witness input for `${f.name}` from its unported body (${fate.why})\n",
+                    io,
+                )
+            }
+        }
+    }
+    return out
 }
 
 /// Compare `typed`, the types the published bodies' checks would write after
@@ -1164,6 +1292,9 @@ fn graphs(
     var absent: u32 = 0
     var claimed = List<u32>.new()
     for f in fns {
+        if !f.reached {
+            continue  // not admitted to lowering
+        }
         let fate: Fate = f.fate
         let id: checked::BodyId
         match fate {
@@ -1266,7 +1397,7 @@ fn graphs(
         if !receipt {
             continue
         }
-        let key: String = "${hex::encode("root")}\t${hex::encode(src.name)}\t${f.span.start}\t${f.span.end}\tfunction\tordinary\tbase\tpre-opt\t"
+        let key: String = "${seam::ordinary_body_key("root", src.name, f.span, f.role)}\tbase\tpre-opt\t"
         let ordinal: ?u32 = graph_row(graph_index, key)
         if ordinal == null {
             mine_unmatched += 1
@@ -1312,7 +1443,6 @@ fn graphs(
     // Every recorded frame is compared, skipped for a named reason, or
     // unmatched: a frame of this file that no function here accounts for.
     let package: String = hex::encode("root")
-    let path: String = hex::encode(src.name)
     var recorded: u32 = 0
     var generated: u32 = 0
     var elsewhere: u32 = 0
@@ -1331,7 +1461,7 @@ fn graphs(
             generated += 1
         } else if frame.package != package {
             elsewhere += 1
-        } else if frame.path == path && declared(fns, frame.start, frame.end) {
+        } else if declared(fns, src.name, frame.key) {
             not_lowered += 1
         } else {
             unmatched += 1
@@ -1354,9 +1484,7 @@ fn graphs(
 struct Frame {
     ordinal: u32,
     package: String,
-    path: String,
-    start: u32,
-    end: u32,
+    key: String,
 }
 
 fn pre_opt_frame(line: String) ?Frame {
@@ -1368,24 +1496,27 @@ fn pre_opt_frame(line: String) ?Frame {
         return null
     }
     let ordinal: ?u32 = u32.parse(fields[2])
-    let start: ?u32 = u32.parse(fields[5])
-    let end: ?u32 = u32.parse(fields[6])
-    if ordinal == null || start == null || end == null {
+    if ordinal == null {
         panic("invalid graph row: ${line}")
     }
-    return Frame{
-        ordinal: ordinal,
-        package: fields[3].clone(),
-        path: fields[4].clone(),
-        start: start,
-        end: end,
-    }
+    return Frame{ ordinal: ordinal, package: fields[3].clone(), key: join_with_tabs(fields[3..<9]) }
 }
 
-/// Whether a function of the file has this span.
-fn declared(fns: []Checked, start: u32, end: u32) bool {
+fn join_with_tabs(parts: []String) String {
+    var key: String = ""
+    for i, part in parts {
+        if i != 0 {
+            key->append("\t")
+        }
+        key->append(part)
+    }
+    return key
+}
+
+/// Whether a function of the file has this body key, including its role.
+fn declared(fns: []Checked, path: String, key: String) bool {
     for f in fns {
-        if f.span.start == start && f.span.end == end {
+        if seam::ordinary_body_key("root", path, f.span, f.role) == key {
             return true
         }
     }
@@ -1393,9 +1524,11 @@ fn declared(fns: []Checked, start: u32, end: u32) bool {
 }
 
 fn checked_receipt(
-    bodies: checked::Bodies,
+    module: mut checked::Module,
     fns: []Checked,
-    types: checker::TypeStore,
+    input: checker::BodyInput,
+    signatures: []seam::SignatureRow,
+    witnesses: ?checker::WitnessReplay,
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
@@ -1416,7 +1549,13 @@ fn checked_receipt(
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
     for fn_ in fns {
-        let found: ?usize = function_row(f, src.name, fn_.span)
+        let label: String
+        if fn_.role == checked::BodyRole.Writable {
+            label = "${fn_.owner}->${fn_.name}"
+        } else {
+            label = fn_.name.clone()
+        }
+        let found: ?usize = function_row(f, src.name, fn_.span, fn_.role)
         if found != null {
             claimed[found] = true
         }
@@ -1434,12 +1573,12 @@ fn checked_receipt(
         if found == null {
             mine_unmatched += 1
             try stdout::print(
-                "${dir}: ${fn_.name} checked row UNMATCHED: no recorded row for its body key\n",
+                "${dir}: ${label} checked row UNMATCHED: no recorded row for its body key\n",
                 io,
             )
             continue
         }
-        let end: ?checked::Loc = bodies.body(id).end
+        let end: ?checked::Loc = module.bodies.body(id).end
         if end == null {
             panic("a checked body has no end")
         }
@@ -1449,8 +1588,8 @@ fn checked_receipt(
         if fn_.operator != null {
             for t in fn_.params {
                 let i: ?u32 = t.named_index()
-                if i != null && i >= types.frozen_len() {
-                    operands->push(types.type_name(t))
+                if i != null && i >= input.types.frozen_len() {
+                    operands->push(input.types.type_name(t))
                 }
             }
         }
@@ -1462,14 +1601,17 @@ fn checked_receipt(
             path: src.name.clone(),
             loc: checked::Loc{ file: end.file, line: name_at.line, col: name_at.col, .. },
             span: fn_.span,
+            role: fn_.role,
             formals: u32(fn_.params.len()),
+            reached: fn_.reached,
             result: fn_.result,
             view: fn_.view,
+            place: fn_.place,
             operator: fn_.operator,
             operands: own operands,
             ..
         }
-        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+        let mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             FUNCTIONS,
@@ -1483,20 +1625,116 @@ fn checked_receipt(
         if first != null {
             differ += 1
             try stdout::print(
-                "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
+                "${dir}: ${label} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
                 io,
             )
         } else {
             equal += 1
             try stdout::print(
-                "${dir}: ${fn_.name} checked row equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                "${dir}: ${label} checked row equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                io,
+            )
+        }
+    }
+    // Dispatch slots have no body key. Join them by their declaration
+    // identity, including the interface on inherited slots like `format`.
+    var dispatches = Map<String, usize>.new()
+    for i, c in claimed {
+        if !c {
+            let row: []u8!seam::WireError = f.row(FUNCTIONS, row_key, i)
+            if row.error != null {
+                panic("invalid checked image row ${i}")
+            }
+            let identity: ?String = row_identity(row)
+            if identity != null && identity.starts_with("V") {
+                dispatches->put(identity.clone(), i)
+            }
+        }
+    }
+    for i, sig in signatures {
+        let owner: ?u32 = sig.owner
+        if (
+            owner == null
+            || owner < input.types.frozen_len()
+            || checker::SignatureKind.of_tag(sig.kind) != checker::SignatureKind.Dispatch
+        ) {
+            continue
+        }
+        let name: String = input.types.row(owner).name
+        let external: ?seam::SignatureSite = sig.dispatch_site
+        let site: seam::SignatureSite
+        let namespace: String
+        if external != null {
+            site = external.clone()
+            namespace = "S${site.module.len()}:${site.module}"
+        } else {
+            let at: diag::LineCol = src.line_col(sig.name_start)
+            site = seam::SignatureSite{
+                path: src.name.clone(),
+                module: "",
+                line: at.line,
+                col: at.col,
+                in_std: false,
+            }
+            namespace = "A0:"
+        }
+        let identity: String = "V${namespace}MA0:${name.len()}:${name}${sig.short.len()}:${sig.short}"
+        let found: ?usize = dispatches.get(identity)
+        if found == null || claimed[found] {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} UNMATCHED: no recorded dispatch row\n",
+                io,
+            )
+            continue
+        }
+        claimed[found] = true
+        let reached: bool
+        if witnesses != null {
+            reached = witnesses.reached(i)
+        } else {
+            reached = recorded_reach(f, found)
+        }
+        let loc = checked::Loc{
+            file: module->intern(site.path),
+            line: site.line,
+            col: site.col,
+            in_std: site.in_std,
+        }
+        let function: checked::Function = input.dispatch_function(
+            mut module,
+            published_signature(sig),
+            identity,
+            loc,
+            reached,
+        )
+        let mine: seam::Encoded = seam::encode_dispatch_function(module, function)
+        let compared: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            FUNCTIONS,
+            row_key,
+            found,
+        )
+        if compared.error != null {
+            panic("invalid dispatch row ${found}")
+        }
+        let first: ?seam::Departure = compared.first
+        if first == null {
+            equal += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
+                io,
+            )
+        } else {
+            differ += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} dispatch row DIFFERS at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded}\n",
                 io,
             )
         }
     }
     var recorded_unmatched: u32 = 0
     var elsewhere: u32 = 0
-    var dispatch: u32 = 0
     for i, c in claimed {
         if c {
             continue
@@ -1505,16 +1743,12 @@ fn checked_receipt(
         if row.error != null {
             panic("invalid checked image row ${i}")
         }
-        // The function of an interface of the file that calls through the
-        // table: no body, so no body key; its identity names the interface
-        // as a type of the package's root module.
         let identity: ?String = row_identity(row)
-        if identity != null && identity.starts_with("V") && identity.contains("MA0:") {
-            dispatch += 1
-            continue
-        }
+        let own_dispatch: bool = (
+            identity != null && identity.starts_with("V") && identity.contains("MA0:")
+        )
         let key: String = row_key_text(row)
-        if !key.starts_with("${hex::encode("root")}\t") {
+        if !own_dispatch && !key.starts_with("${hex::encode("root")}\t") {
             // A body of another package, as an instance `std` gives.
             elsewhere += 1
             continue
@@ -1523,7 +1757,7 @@ fn checked_receipt(
         try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${key}\n", io)
     }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${dispatch} skipped (an interface's function that calls through the table, not written here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies with no recorded row\n",
+        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row\n",
         io,
     )
     return differ + recorded_unmatched + mine_unmatched
@@ -1570,8 +1804,13 @@ fn row_identity(row: []u8) ?String {
 }
 
 /// The recorded function row whose body key is this file and span.
-fn function_row(f: seam::Fixture, path: String, span: checked::Span) ?usize {
-    let key: String = "${hex::encode("root")}\t${hex::encode(path)}\t${span.start}\t${span.end}\tfunction\tordinary"
+fn function_row(
+    f: seam::Fixture,
+    path: String,
+    span: checked::Span,
+    role: checked::BodyRole,
+) ?usize {
+    let key: String = seam::ordinary_body_key("root", path, span, role)
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(FUNCTIONS)
     if count.error != null {
@@ -1643,18 +1882,39 @@ fn graph_row(index: String, key: String) ?u32 {
     return null
 }
 
-fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {
-    let at: ?usize = signature_at(decls, name_at)
-    if at == null {
-        return null
+struct BodyJob {
+    decl: usize,
+    signature: ?usize,
+}
+
+fn recorded_callee(slot: u32, sig: seam::SignatureRow) checker::Callee {
+    var types = checker::SignatureTypes{ ret: sig.result, .. }
+    for param in sig.params {
+        types.params->push(
+            checker::ParamType{
+                name: param.name.clone(),
+                type: param.type,
+                writable: param.writable,
+                owned: param.owned,
+                start: param.start ?? 0,
+            },
+        )
     }
-    return decls.signatures[at].clone()
+    return checker::Callee{
+        slot: slot,
+        types: own types,
+        short: sig.short.clone(),
+        owner: sig.owner,
+        on_value: sig.on_value,
+        view: sig.view,
+        twin: sig.twin,
+    }
 }
 
 /// The position of the recorded signature declared at `name_at`.
-fn signature_at(decls: seam::Declarations, name_at: u32) ?usize {
+fn signature_at(decls: seam::Declarations, name_at: u32, twin: bool) ?usize {
     for i, sig in decls.signatures {
-        if sig.in_file && sig.file == 0 && sig.name_start == name_at {
+        if sig.in_file && sig.file == 0 && sig.name_start == name_at && sig.twin == twin {
             return i
         }
     }

@@ -42,6 +42,10 @@ pub struct BodyInput {
     pub result: ?checked::Type,
     /// The parameter its result is a view into, by index, as `in` names it.
     pub view: ?u32 = null,
+    /// This view declaration has a writable and a read-only form.
+    pub paired_view: bool = false,
+    pub twin: bool = false,
+    pub place: checked::ResultPlace = checked::ResultPlace.None,
     /// The type table: the installed prefix's rows, then the package's, as
     /// declaration collection left them. A body check reads it and makes no
     /// row: a type it would make takes the body outside the slice.
@@ -505,6 +509,8 @@ pub struct BodyWorkspace {
     seal: SealWork,
     moves: MoveState,
     views: ViewState = ViewState{ .. },
+    /// Calls on a path handed out by a writable twin's `return`.
+    twin_calls: Map<u32, bool> = Map<u32, bool>.new(),
     /// How each binding holds its value, for the body's facts.
     modes: List<checked::Mode> = List<checked::Mode>.new(),
     fold: FoldWork,
@@ -517,10 +523,6 @@ pub struct BodyWorkspace {
     in_constant: bool = false,
     /// Errors held until the arguments written before them are checked.
     held: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
-    /// The check's witness tables, in the order its bodies first borrow a
-    /// record as an interface; those from `tables_base` are the body's.
-    tables: List<Witness> = List<Witness>.new(),
-    tables_base: usize = 0,
     /// The names of `c.h` the body's check used, in order, and those its
     /// read made literals.
     c_used: List<ForeignUse> = List<ForeignUse>.new(),
@@ -622,6 +624,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.seal->reset()
     w.moves->reset()
     w.views->reset()
+    w.twin_calls->clear()
     w.fold->reset()
     w.dead_arms->clear()
     w.task = null
@@ -662,7 +665,6 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     io: std::Io,
 ) BodyOutcome!BodyError {
     w->reset()
-    w.tables_base = w.tables.len()
     let first_diag: usize = diagnostics.items.len()
     let written: ast::Decl = file.decls[decl]
     let pending: ?ast::Ref<ast::Pending>
@@ -754,7 +756,11 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     // An error in a body may be what hides a use, so a body with one gets
     // no warning: one of its own, or one reported before it on its lines,
     // as a function's signature an interface gives.
-    if !erred && !error_on_lines(source, diagnostics.items[0..<first_diag], input.span) {
+    if (
+        !input.twin
+        && !erred
+        && !error_on_lines(source, diagnostics.items[0..<first_diag], input.span)
+    ) {
         diagnostics.items->append(mem::replace(mut w.warnings.items, List<diag::Diagnostic>.new()))
     }
     let root: checked::Block = walked
@@ -836,7 +842,6 @@ fn (w: mut BodyWorkspace)->abandon(
     w.pending->cut(0)
     w.args->cut(0)
     diagnostics.items->keep_first(first_diag)
-    w.tables->keep_first(w.tables_base)
     out->rollback(mark)
 }
 
@@ -868,7 +873,18 @@ fn (w: mut BodyWorkspace)->walk(
             let k: ?u32 = input.view
             if k != null {
                 let result: ?checked::Type = input.result
-                if (
+                if input.paired_view {
+                    if (
+                        result == null
+                        || !scalar(result)
+                        || k != 0
+                        || !input.plain_type(input.params[0])
+                        || (input.twin && input.place != checked::ResultPlace.Whole)
+                    ) {
+                        w.refused = "a writable twin other than a whole scalar view into a plain record"
+                        return BodyError.OutsideSlice
+                    }
+                } else if (
                     result == null
                     || !input.owner_type(result)
                     || !input.owner_type(input.params[usize(k)])
@@ -881,14 +897,16 @@ fn (w: mut BodyWorkspace)->walk(
                 let ty: checked::Type = input.params[i]
                 let written: ?ast::Mode = param.mode
                 let mode: ParamMode
-                if written == null {
-                    mode = ParamMode.Borrow
-                } else if written.kind == ast::ModeKind.Mut {
+                if (
+                    (input.twin && i == 0) || (written != null && written.kind == ast::ModeKind.Mut)
+                ) {
                     if !scalar(ty) && !input.owner_type(ty) && !input.plain_type(ty) {
                         w.refused = "a `mut` parameter other than a scalar or record of the slice"
                         return BodyError.OutsideSlice
                     }
                     mode = ParamMode.Mut
+                } else if written == null {
+                    mode = ParamMode.Borrow
                 } else {
                     if !input.owner_type(ty) {
                         w.refused = "an `own` parameter other than a moving record of the slice"
@@ -1062,6 +1080,9 @@ fn (w: mut BodyWorkspace)->statement(
             w.frames->push(
                 CheckFrame.Ret{ span: span, value: returned, errors: diagnostics.items.len() },
             )
+            if input.twin {
+                w->twin_path(arena, returned)
+            }
             w.frames->push(
                 CheckFrame.Expr{ node: past_own(arena, returned), hint: result, cond: false },
             )
@@ -1486,16 +1507,27 @@ fn (w: mut BodyWorkspace)->resume(
                     w.refused = "`own` before the value a view's `return` gives"
                     return BodyError.OutsideSlice
                 }
-                returned = try w->view_return(
-                    mut out,
-                    source,
-                    arena,
-                    input,
-                    frame.value,
-                    v,
-                    k,
-                    mut diagnostics,
-                )
+                if input.paired_view {
+                    if out.expr(v).type != checked::ERR && input.twin_origin(out, v) != k {
+                        if !input.twin {
+                            w.refused = "a paired read-only return that is not a view of the receiver"
+                            return BodyError.OutsideSlice
+                        }
+                        try w->twin_return_error(source, arena, input, frame.value, mut diagnostics)
+                        returned = w->err(mut out)
+                    }
+                } else {
+                    returned = try w->view_return(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        frame.value,
+                        v,
+                        k,
+                        mut diagnostics,
+                    )
+                }
                 // The caller borrows the view the `return` hands back.
                 if out.expr(returned).type != checked::ERR {
                     var row: checked::Expr = out.expr(returned)

@@ -102,6 +102,16 @@ pub struct ParamRow {
     pub start: ?u32 = null,
 }
 
+/// An interface slot's signature can come from outside the file, for
+/// example `format` from `std::Format`.
+pub struct SignatureSite {
+    pub path: String,
+    pub module: String,
+    pub line: u32,
+    pub col: u32,
+    pub in_std: bool,
+}
+
 /// A local signature, as declaration collection published it.
 pub struct SignatureRow {
     pub name: String,
@@ -117,6 +127,7 @@ pub struct SignatureRow {
     pub file: u32,
     pub in_file: bool = true,
     pub name_start: u32,
+    pub dispatch_site: ?SignatureSite = null,
     /// The operator it declares; its name is then its operand types', as
     /// `Meters + Meters`.
     pub operator: ?ast::Operator = null,
@@ -245,6 +256,12 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
         let file: u32 = try c->word(row)
         let name_start: u32 = try c->word(row)
         try c->word(row)  // line
+        let dispatch_site: ?SignatureSite
+        if src_tag == 1 && checker::SignatureKind.of_tag(kind) == checker::SignatureKind.Dispatch {
+            dispatch_site = try f.signature_site(file, name_start)
+        } else {
+            dispatch_site = null
+        }
         try c->flag(row)  // in_test_file
         var params = List<ParamRow>.new()
         for _ in 0..<try c->word(row) {
@@ -282,6 +299,7 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
                 file: file,
                 in_file: src_tag == 0,
                 name_start: name_start,
+                dispatch_site: own dispatch_site,
                 operator: operator,
                 params: own params,
                 result: result,
@@ -306,6 +324,41 @@ pub fn read_declarations(bytes: own String) Declarations!WireError {
         out.types->push(copy(try c->text(row)))
     }
     return out
+}
+
+fn (f: Fixture).signature_site(file: u32, at: u32) SignatureSite!WireError {
+    let row: ?[]u8 = try f.object(usize(file), checker::row_kind("diag.Source"))
+    if row == null {
+        return WireError.BadFixture
+    }
+    var c = Cursor{ .. }
+    let name: []u8 = try c->text(row)
+    try c->maybe_text(row)  // package_path
+    try c->text(row)  // source text
+    let n: u32 = try c->word(row)
+    var line: u32 = 0
+    var start: u32 = 0
+    for i in 0..<n {
+        let offset: u32 = try c->word(row)
+        if offset <= at {
+            line = i + 1
+            start = offset
+        }
+    }
+    let in_std: bool = try c->flag(row)
+    let module: []u8 = try c->text(row)
+    // The only external declaration in a one-file package's interface is the
+    // standard library's `format` slot. Its locations are in std.
+    if line == 0 || !in_std {
+        return WireError.BadFixture
+    }
+    return SignatureSite{
+        path: copy(name),
+        module: copy(module),
+        line: line,
+        col: at - start + 1,
+        in_std: in_std,
+    }
 }
 
 /// The checked image's frame: how many prefix functions and types precede the

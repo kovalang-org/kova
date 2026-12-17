@@ -16,9 +16,9 @@
 //!
 //! A record's value where an interface it implements is taken is borrowed
 //! as it: its address, and the table of its functions for that interface
-//! (the witness). Tables are numbered as the existing compiler's instances
-//! number them: in the order the bodies, in function order, first borrow a
-//! record as an interface.
+//! (the witness). Body checking leaves the borrow symbolic: its type and
+//! operand identify the interface and implementation. The witness walk
+//! selects a table after checking, in specialization visit order.
 
 import std
 import kova_selfhost::ast
@@ -78,6 +78,92 @@ pub struct PublishedSignature {
     /// Declared in the file checked, at `name_start`; else in `std`.
     pub in_file: bool = true,
     pub name_start: u32 = 0,
+}
+
+/// A callable slot has a boundary signature and formal locals, but no
+/// statements, body key or body facts. Plan uses the boundary even when
+/// nothing calls the slot in this build.
+pub fn (input: BodyInput).dispatch_function(
+    m: mut checked::Module,
+    sig: PublishedSignature,
+    identity: String,
+    loc: checked::Loc,
+    reached: bool,
+) checked::Function {
+    let owner: ?u32 = sig.owner
+    if owner == null || sig.kind != SignatureKind.Dispatch {
+        panic("a dispatch slot without an interface")
+    }
+    let mark: checked::BodyMark = m.bodies->mark()
+    var formals = List<checked::ValueType>.new()
+    for i, p in sig.params {
+        let is_origin: bool = sig.view == u32(i)
+        let slice: bool = input.types.is_slice(p.type)
+        let read_view: bool = !p.owned && input.by_address(p.type)
+        let base: checked::Type = p.type.base()
+        let value: checked::Type
+        if base.is_union() {
+            value = base.union_value()
+        } else {
+            value = base
+        }
+        let mode: checked::Mode
+        if !p.writable && !p.owned && input.types.is_func(p.type) {
+            mode = checked::Mode.Callback
+        } else if p.owned && slice {
+            mode = checked::Mode.ItemRun
+        } else if p.writable && slice {
+            mode = checked::Mode.WriteView
+        } else if p.writable {
+            mode = checked::Mode.WritePlace
+        } else if is_origin && p.type.is_optional() {
+            mode = checked::Mode.ReadPlaceLeaf
+        } else if is_origin {
+            mode = checked::Mode.ReadPlace
+        } else if !p.owned && !input.types.primitive(value) {
+            mode = checked::Mode.ReadView
+        } else {
+            mode = checked::Mode.Value
+        }
+        formals->push(checked::ValueType{ source: p.type, mode: mode })
+        let name: checked::Text = m->intern(p.name)
+        m.bodies->add_local(
+            checked::Local{
+                name: name,
+                type: p.type,
+                by_ref: p.writable || is_origin || read_view,
+                read_only: !p.writable && (is_origin || read_view),
+                own_: p.owned,
+                ..
+            },
+        )
+    }
+    let place: checked::ResultPlace = checked::RESULT_PLACES[usize(sig.place)]
+    let ret: checked::Type = sig.ret ?? checked::VOID
+    let locals: checked::Run<checked::Local> = m.bodies.locals_since(mark)
+    let body: checked::BodyId = m.bodies->publish(
+        checked::Body{ locals: locals, stmts: checked::Run<checked::Stmt>{ .. }, .. },
+    )
+    return checked::Function{
+        identity: m->intern(identity),
+        owner: m->intern(input.types.row(owner).name),
+        name: m->intern(sig.short),
+        file: loc.file,
+        params: u32(sig.params.len()),
+        loc: loc,
+        ret: sig.ret,
+        view: sig.view != null,
+        place: place,
+        reached: reached,
+        generic: sig.written && sig.type_params != 0,
+        dispatch: true,
+        dispatch_signature: checked::DispatchSignature{
+            formals: m->add_value_types(formals[0..]),
+            result: checked::ValueType{ source: ret, mode: result_mode(sig.view, place, ret) },
+        },
+        body: body,
+        ..
+    }
 }
 
 /// Its type or its result's had an error: that error is the mistake.
@@ -541,22 +627,4 @@ fn (input: BodyInput).unmet_fix(t: checked::Type, k: u32) ?String {
         return null
     }
     return "give a struct or an enum that implements `${iface}`"
-}
-
-/// The witness table that borrows a value of record `impl` as interface
-/// `iface`: the first body to borrow one so numbers it.
-fn (w: mut BodyWorkspace)->witness(iface: u32, impl: checked::Type) u32 {
-    for k, t in w.tables {
-        if t.iface == iface && t.impl == impl {
-            return u32(k)
-        }
-    }
-    w.tables->push(Witness{ iface: iface, impl: impl })
-    return u32(w.tables.len() - 1)
-}
-
-/// A table of a record's functions for an interface it implements.
-struct Witness {
-    iface: u32,
-    impl: checked::Type,
 }
