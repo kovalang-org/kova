@@ -426,6 +426,7 @@ fn (w: mut BodyWorkspace)->c_place_turn(
     let inner: ast::ExprRef = a.strip_parens(arena)
     match arena.expr(inner).kind {
         ast::ExprKind.Slice => try w->start_run_slice(arena, inner, use)
+        ast::ExprKind.Index => w->foreign_index(arena, inner)
         _ => w.frames->push(CheckFrame.Expr{ node: a, hint: null, cond: false })
     }
 }
@@ -457,7 +458,7 @@ fn (w: mut BodyWorkspace)->pointer_turn(
         _ => {}
     }
     match kind {
-        ast::ExprKind.Slice => {
+        ast::ExprKind.Slice, ast::ExprKind.Index => {
             try w->c_place_turn(arena, a, RunSliceUse.Foreign)
             return
         }
@@ -670,11 +671,15 @@ fn (w: mut BodyWorkspace)->c_pointer_form(
     arg: ast::ExprRef,
     writable: bool,
 ) !BodyError {
-    let root: ast::ExprKind = arena.expr(field_root(arena, run_base(arena, arg))).kind
+    let written: ast::ExprRef = arg.strip_parens(arena)
+    let base: ast::ExprRef = field_root(arena, run_base(arena, arg))
+    let root: ast::ExprKind = arena.expr(base).kind
     match root {
         ast::ExprKind.Index => {
-            w.refused = "an indexed place as a C pointer operand"
-            return BodyError.OutsideSlice
+            if base != written {
+                w.refused = "a projection through an indexed C operand"
+                return BodyError.OutsideSlice
+            }
         }
         _ => {}
     }
@@ -723,7 +728,8 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
             held = CallHold.Write
         }
         let operand: ast::ExprRef = run_base(arena, marked ?? a)
-        let root_form: ast::ExprKind = arena.expr(field_root(arena, operand)).kind
+        let head: ast::ExprRef = c_index_head(arena, operand)
+        let root_form: ast::ExprKind = arena.expr(field_root(arena, head)).kind
         match param {
             ForeignParam.Pointer => try w->c_pointer_form(arena, marked ?? a, marked != null)
             _ => {}
@@ -734,22 +740,45 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
             arena,
             input,
             a,
-            operand,
+            head,
             held,
             mut fields,
         )
+        if head != operand {
+            let item: ?checked::Type
+            if path == null {
+                item = null
+            } else {
+                item = input.types.array_item(path.type)
+            }
+            if path == null || item == null || !scalar(item) {
+                w.refused = "a C index outside a directly named scalar array"
+                return BodyError.OutsideSlice
+            }
+            path.type = item
+            path.operand = operand
+            path.indexed = true
+        }
         if path == null && marked != null {
             // A computed writable place could supply the first
             // overlap. A later direct overlap does not make it safe to skip.
             match root_form {
                 ast::ExprKind.Name => {}
                 _ => {
-                    w.refused = "a computed writable C borrow at call preflight"
+                    if call_syntax(root_form) {
+                        w.refused = "a call result as a writable C borrow"
+                    } else {
+                        w.refused = "a computed writable C borrow at call preflight"
+                    }
                     return BodyError.OutsideSlice
                 }
             }
         }
-        if path != null && !w.c_direct_root(path.written_local) {
+        if (
+            path != null
+            && !w.c_direct_root(path.written_local)
+            && !w.c_writable_item(path.written_local)
+        ) {
             let root: ?u32 = w.run_view_root(input, u32(path.written_local))
             var read_pointer = false
             match param {
@@ -786,6 +815,13 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
     let b: ?WrittenCallPlace = paths[conflict.second]
     if a == null || b == null {
         panic("a C call conflict without two places")
+    }
+    if (
+        a.written_local != b.written_local
+        && (w.c_writable_item(a.written_local) || w.c_writable_item(b.written_local))
+    ) {
+        w.refused = "a C overlap between a writable loop item and its backing array"
+        return BodyError.OutsideSlice
     }
     let pa: String = "for its ${nth_word(conflict.first)} value"
     let pb: String = "for its ${nth_word(conflict.second)} value"
@@ -832,6 +868,9 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
             }
         }
     }
+    if a.indexed && b.indexed && c_index_conflict(src, arena, a, b, name, pa, pb, mut diags) {
+        return true
+    }
     let x: String = source_of(src, arena, a.operand)
     same_call_place(
         src,
@@ -847,13 +886,81 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
     return true
 }
 
+/// The index is evaluated for the address, but cannot separate two places
+/// in the same array. Keep the field path to the array for overlap checks.
+fn c_index_head(arena: ast::Arena, operand: ast::ExprRef) ast::ExprRef {
+    let k: ast::ExprKind = arena.expr(operand).kind
+    match k {
+        ast::ExprKind.Index => return k.object.strip_parens(arena)
+        _ => return operand
+    }
+}
+
+fn c_index_conflict(
+    src: diag::Source,
+    arena: ast::Arena,
+    a: WrittenCallPlace,
+    b: WrittenCallPlace,
+    name: String,
+    pa: String,
+    pb: String,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let left: ast::ExprKind = arena.expr(a.operand).kind
+    let right: ast::ExprKind = arena.expr(b.operand).kind
+    let left_head: ast::ExprRef
+    let left_at: ast::ExprRef
+    let right_head: ast::ExprRef
+    let right_at: ast::ExprRef
+    match left {
+        ast::ExprKind.Index => {
+            left_head = left.object
+            left_at = left.index
+        }
+        _ => return false
+    }
+    match right {
+        ast::ExprKind.Index => {
+            right_head = right.object
+            right_at = right.index
+        }
+        _ => return false
+    }
+    let x: String = source_of(src, arena, a.operand)
+    let y: String = source_of(src, arena, b.operand)
+    if x == y || source_of(src, arena, left_head) != source_of(src, arena, right_head) {
+        return false
+    }
+    let holder: String = source_of(src, arena, left_head.strip_parens(arena))
+    diags->add(
+        src,
+        math::max(arena.expr(a.arg).start, arena.expr(b.arg).start),
+        "same-place",
+        "`${name}` borrows `${x}` with `mut` ${pa}, and borrows `${y}` with `mut` ${pb} in the same call: two items of `${holder}`, which may be one item",
+        "change one item per call; to exchange two items, write `${holder}->swap(${source_of(src, arena, left_at)}, ${source_of(src, arena, right_at)})`",
+    )
+    return true
+}
+
 fn (w: BodyWorkspace).c_direct_root(slot: usize) bool {
     let local: LocalDecl = w.decls[slot]
     return !local.named && local.item == null && local.lies.count == 0 && local.writable_in == null
 }
 
-fn c_items_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
-    return reference_place(out, run_storage(out, value))
+/// The array is held for the walk; a writable item names the scalar
+/// place the body may change in this pass.
+fn (w: BodyWorkspace).c_writable_item(slot: usize) bool {
+    let local: LocalDecl = w.decls[slot]
+    return local.item != null && local.mutable && local.writable_in != null && scalar(local.type)
+}
+
+fn c_operand_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
+    let leaf: checked::ExprId = run_storage(out, value)
+    let kind: checked::ExprKind = out.expr(leaf).kind
+    match kind {
+        checked::ExprKind.ListIndex => return reference_place(out, kind.object)
+        _ => return reference_place(out, leaf)
+    }
 }
 
 /// The argument carries the slice it evaluated; overlap instead follows
@@ -863,7 +970,7 @@ fn (w: BodyWorkspace).c_read_items_place(
     input: BodyInput,
     value: checked::ExprId,
 ) ?ReferencePlace {
-    let place: ?ReferencePlace = c_items_place(out, value)
+    let place: ?ReferencePlace = c_operand_place(out, value)
     if place == null || w.c_direct_root(usize(place.local)) {
         return place
     }
@@ -924,13 +1031,14 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
                 match ref {
                     checked::ExprKind.Ref => {
                         local = ref.local
-                        path = ref.path
+                        let steps: []checked::PathStep = out.step_run(ref.path)
+                        path = c_held_path(ref.path, steps)
                     }
                     _ => panic("a C writable address without a reference")
                 }
             }
             checked::ForeignArg.Items => {
-                let place: ?ReferencePlace = c_items_place(out, arg.value)
+                let place: ?ReferencePlace = c_operand_place(out, arg.value)
                 if place == null {
                     panic("a writable C buffer without its backing place")
                 }
@@ -962,7 +1070,7 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
         return
     }
     if nested != w.call_borrows.len() && call.diag_mark == diags.items.len() {
-        if w.c_same_items(src, arena, out, input, call, nested, mut diags) {
+        if try w->c_same_items(src, arena, out, input, call, nested, mut diags) {
             call.ok = false
             return
         }
@@ -989,6 +1097,26 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
                 }
                 value = arg.value
                 items = false
+            }
+            checked::ForeignArg.Borrowed => {
+                if (
+                    nested != call.borrow_mark
+                    && try w->c_later_index_borrow(
+                        out,
+                        src,
+                        arena,
+                        input,
+                        call.borrow_mark,
+                        nested,
+                        a,
+                        arg.value,
+                        mut diags,
+                    )
+                ) {
+                    call.ok = false
+                    return
+                }
+                continue
             }
             checked::ForeignArg.Pointer => {
                 // An in-place pointer read still holds its field across
@@ -1078,7 +1206,7 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
 
 /// A primitive array isn't held at preflight. The checked item carrier,
 /// unlike a primitive copy, keeps it borrowed through this C call.
-fn (w: BodyWorkspace).c_same_items(
+fn (w: mut BodyWorkspace)->c_same_items(
     src: diag::Source,
     arena: ast::Arena,
     out: checked::Bodies,
@@ -1086,7 +1214,7 @@ fn (w: BodyWorkspace).c_same_items(
     call: PendingForeign,
     nested: usize,
     diags: mut diag::DiagnosticList,
-) bool {
+) bool!BodyError {
     let args: []ast::ExprRef = call.args(arena)
     var first: ?CallBorrow = null
     var second: usize = 0
@@ -1119,6 +1247,10 @@ fn (w: BodyWorkspace).c_same_items(
     }
     if first == null {
         return false
+    }
+    if w.c_writable_item(usize(first.local)) {
+        w.refused = "a C overlap between a writable loop item and its backing array"
+        return BodyError.OutsideSlice
     }
     let k: usize = c_borrow_slot(arena, args, first.at)
     let read: ast::ExprRef = args[second]
@@ -1195,6 +1327,61 @@ fn (change: CallBorrow).borrow_word() String {
         return "`->`"
     }
     return "`mut`"
+}
+
+/// A native call can change the backing of an indexed place after the
+/// address is found. A later C call writes in place and cannot move it.
+fn (w: mut BodyWorkspace)->c_later_index_borrow(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    mark: usize,
+    nested: usize,
+    arg: ast::ExprRef,
+    address: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let ref: checked::ExprKind = out.expr(address).kind
+    match ref {
+        checked::ExprKind.Ref => {
+            let steps: []checked::PathStep = out.step_run(ref.path)
+            let held: checked::Run<checked::PathStep> = c_held_path(ref.path, steps)
+            if held.count == ref.path.count {
+                return false
+            }
+            let end: u32 = arena.expr(arg).end
+            let place = ReferencePlace{ local: ref.local, path: out.step_run(held).clone() }
+            let change: ?CallBorrow = w.overlapping_borrow(
+                out,
+                input.types,
+                place,
+                mark,
+                nested,
+                end,
+                true,
+            )
+            if change == null {
+                return false
+            }
+            if change.local != place.local {
+                w.refused = "a later borrow of a fixed array through another name"
+                return BodyError.OutsideSlice
+            }
+            let read: String = c_borrow_text(src, arena, arg)
+            let changed: String = source_of(src, arena, change.operand)
+            let callee: String = change.borrow_name(src, arena, input)
+            diags->add(
+                src,
+                arena.expr(arg).start,
+                "same-value",
+                "`${read}` is found as it is passed, and `${callee}`, in a later argument, borrows `${changed}` with ${change.borrow_word()} and may move or remove it before the call borrows it with `mut`",
+                "make the change on a line before the call: bind what `${callee}` gives with `let`, and pass that",
+            )
+            return true
+        }
+        _ => panic("a C writable address without a reference")
+    }
 }
 
 fn c_items_may_move(
@@ -1295,7 +1482,8 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
         ast::ExprKind.Slice => return false
         _ => {}
     }
-    let root: ast::Expr = arena.expr(field_root(arena, whole))
+    let head: ast::ExprRef = c_index_head(arena, whole)
+    let root: ast::Expr = arena.expr(field_root(arena, head))
     let decl: ?usize
     match root.kind {
         ast::ExprKind.Name => decl = w.find_local(src, src.spelling(root.kind.text))
@@ -1307,8 +1495,12 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
     }
     let l: LocalDecl = w.decls[decl]
     let t: checked::Type = l.type
-    match inner.kind {
+    match arena.expr(head).kind {
         ast::ExprKind.Name => {
+            if head != whole && !input.types.scalar_array(t) {
+                w.refused = "a writable C index into something other than a fixed scalar array"
+                return BodyError.OutsideSlice
+            }
             if !input.types.c_direct_value(t) && input.types.buffer_item(t) == null {
                 w.refused = "a whole writable C borrow without a supported C layout"
                 return BodyError.OutsideSlice
@@ -1325,7 +1517,7 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
             return BodyError.OutsideSlice
         }
     }
-    if !w.c_direct_root(decl) {
+    if !w.c_direct_root(decl) && !w.c_writable_item(decl) {
         w.refused = "a writable C borrow through a named view or loop binding"
         return BodyError.OutsideSlice
     }
@@ -1333,7 +1525,10 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
         w.refused = "passing a lock's data as a writable C argument"
         return BodyError.OutsideSlice
     }
-    if !try w->call_borrow_allowed(src, input, decl, inner.start, false, mut diags) {
+    if (
+        !w.c_writable_item(decl)
+        && !try w->call_borrow_allowed(src, input, decl, inner.start, false, mut diags)
+    ) {
         call.ok = false
         return true
     }
@@ -1378,7 +1573,7 @@ fn (w: mut BodyWorkspace)->c_writable(
         call.ok = false
         return
     }
-    let ref: ?ReferencePlace = c_items_place(out, v)
+    var ref: ?ReferencePlace = c_operand_place(out, v)
     if ref == null {
         w.refused = "a writable C argument without a checked local place"
         return BodyError.OutsideSlice
@@ -1425,6 +1620,11 @@ fn (w: mut BodyWorkspace)->c_writable(
         }
     }
     if item == null {
+        let kind: checked::ExprKind = out.expr(v).kind
+        match kind {
+            checked::ExprKind.ListIndex => ref.path->push(checked::PathStep.Item{ at: kind.at })
+            _ => {}
+        }
         let path: checked::Run<checked::PathStep> = out->add_steps(ref.path)
         let address: checked::ExprId = place_address(mut out, ref.local, path, t)
         w.c_args->push(checked::ForeignArg.Borrowed{ value: address })
@@ -1433,6 +1633,22 @@ fn (w: mut BodyWorkspace)->c_writable(
         w.seal.writable_items->add(items.index)
         w.c_args->push(checked::ForeignArg.Items{ value: items })
     }
+}
+
+/// Checked C addresses retain their index; the held place stops at the
+/// array because indices never separate scalar places statically.
+fn c_held_path(
+    run: checked::Run<checked::PathStep>,
+    steps: []checked::PathStep,
+) checked::Run<checked::PathStep> {
+    var held: checked::Run<checked::PathStep> = run
+    if run.count != 0 {
+        match steps[steps.len() - 1] {
+            checked::PathStep.Item => held.count -= 1
+            _ => {}
+        }
+    }
+    return held
 }
 
 /// A writable buffer's item type is checked before its bound operands.
@@ -1625,7 +1841,7 @@ fn (w: mut BodyWorkspace)->c_missing_mut(
         }
         _ => {}
     }
-    let place: ?ReferencePlace = c_items_place(out, v)
+    let place: ?ReferencePlace = c_operand_place(out, v)
     if place == null {
         w.refused = "a writable C argument that would need a new local"
         return BodyError.OutsideSlice

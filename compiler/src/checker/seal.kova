@@ -62,6 +62,15 @@ enum SealFrame {
         input: checked::OccId,
         step: checked::Step,
     },
+    IndexEnd {
+        site: checked::OccId,
+        object: checked::OccId,
+    },
+    IndexedRefEnd {
+        site: checked::OccId,
+        base: checked::PlaceId,
+        index: checked::OccId,
+    },
     PayloadEnd {
         id: checked::OccId,
         input: checked::OccId,
@@ -667,6 +676,27 @@ fn (w: mut SealWork)->body(
                 }
                 s->close(mut out, frame.site)
             }
+            SealFrame.IndexEnd => {
+                let subscript: checked::OccId = (
+                    out
+                    .fact_rows()
+                    .after_occurrence(s.mark, frame.object)
+                )
+                let holder: checked::ProjectionBase = (
+                    out
+                    .fact_rows()
+                    .operand_base(s.mark, frame.object)
+                )
+                s->item_projection(mut out, frame.site, holder, subscript)
+            }
+            SealFrame.IndexedRefEnd => {
+                s->item_projection(
+                    mut out,
+                    frame.site,
+                    checked::ProjectionBase.Place{ place: frame.base },
+                    frame.index,
+                )
+            }
             SealFrame.NullTestEnd => {
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
@@ -1086,7 +1116,7 @@ fn (s: Seal).field_path(
     out: mut checked::Bodies,
     binding: u32,
     run: checked::Run<checked::PathStep>,
-    site: checked::OccId,
+    site: ?checked::OccId,
 ) checked::PlaceId {
     var base = checked::PlaceId{ index: binding }
     for i in 0..<run.count {
@@ -1112,6 +1142,31 @@ fn (s: Seal).field_path(
         base = out->fact_rows()->add_place(s.mark, s.locals.count, projection)
     }
     return base
+}
+
+fn (s: mut Seal)->item_projection(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    base: checked::ProjectionBase,
+    subscript: checked::OccId,
+) {
+    let place: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Projected{
+                projection: checked::Projection{
+                    base: base,
+                    step: checked::Step.Item{ index: subscript },
+                    result: site,
+                },
+            },
+        )
+    )
+    out->fact_rows()->set_place(s.mark, site, place)
+    s->close(mut out, site)
 }
 
 fn part_target(binding: u32, ordinal: u32) checked::Target {
@@ -2021,9 +2076,35 @@ fn (w: mut SealWork)->expression(
             s->close(mut out, id)
         }
         checked::ExprKind.Ref => {
-            let place: checked::PlaceId = s.field_path(mut out, node.kind.local, node.kind.path, id)
+            var path: checked::Run<checked::PathStep> = node.kind.path
+            if path.count != 0 {
+                let last: checked::PathStep = out.step_run(path)[usize(path.count - 1)]
+                match last {
+                    checked::PathStep.Item => {
+                        path.count -= 1
+                        let base: checked::PlaceId = s.field_path(
+                            mut out,
+                            node.kind.local,
+                            path,
+                            null,
+                        )
+                        w.frames->push(
+                            SealFrame.IndexedRefEnd{ site: id, base: base, index: first },
+                        )
+                        w.frames->push(SealFrame.Expr{ expr: last.at.index })
+                        return
+                    }
+                    _ => {}
+                }
+            }
+            let place: checked::PlaceId = s.field_path(mut out, node.kind.local, path, id)
             out->fact_rows()->set_place(s.mark, id, place)
             s->close(mut out, id)
+        }
+        checked::ExprKind.ListIndex => {
+            w.frames->push(SealFrame.IndexEnd{ site: id, object: first })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.at.index })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.object })
         }
         checked::ExprKind.Field => {
             w.frames->push(

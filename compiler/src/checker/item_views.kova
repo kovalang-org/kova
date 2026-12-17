@@ -11,19 +11,34 @@ fn (input: BodyInput).borrowed_owner_run(t: checked::Type) bool {
     return run != null && input.types.is_slice(t) && input.owner_type(run.item)
 }
 
+fn (w: mut BodyWorkspace)->foreign_index(arena: ast::Arena, node: ast::ExprRef) {
+    w.frames->push(CheckFrame.IndexBase{ node: node, foreign: true })
+    let k: ast::ExprKind = arena.expr(node).kind
+    match k {
+        ast::ExprKind.Index => {
+            w.frames->push(CheckFrame.Expr{ node: k.object, hint: null, cond: false })
+        }
+        _ => panic("a C index turn on another form")
+    }
+}
+
 fn (w: mut BodyWorkspace)->index_base(
     out: checked::Bodies,
     arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
     object: checked::ExprId,
+    foreign: bool,
 ) !BodyError {
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Index => {
+            let ty: checked::Type = out.expr(object).type
             let root: ?usize = w.read_of(out, object)
+            let fixed: bool = foreign && input.types.scalar_array(ty)
             if (
-                out.expr(object).type != checked::ERR
+                ty != checked::ERR
+                && !fixed
                 && (
                     root == null
                     || w.decls[root].param != ParamMode.Borrow
@@ -31,6 +46,10 @@ fn (w: mut BodyWorkspace)->index_base(
                 )
             ) {
                 w.refused = "an indexed base other than a read-only slice parameter of owners"
+                return BodyError.OutsideSlice
+            }
+            if fixed && reference_place(out, object) == null {
+                w.refused = "a C index without a directly named fixed array"
                 return BodyError.OutsideSlice
             }
             match arena.expr(kind.index.strip_parens(arena)).kind {
@@ -90,6 +109,51 @@ fn (w: mut BodyWorkspace)->index_value(
                     own fix,
                 )
                 return w->err(mut out)
+            }
+            let item: ?checked::Type = input.types.array_item(base)
+            if item != null {
+                let count: u64 = input.types.row(base.named_index() ?? 0).array ?? 0
+                let at: checked::ExprKind = out.expr(subscript).kind
+                match at {
+                    checked::ExprKind.Int => {
+                        if at.value.low >= count {
+                            let holder: String = source_of(src, arena, kind.object)
+                            let last: String
+                            let fix: String
+                            if count == 0 {
+                                last = "-1"
+                                fix = "an array of no items has no item to index"
+                            } else {
+                                last = "${count - 1}"
+                                fix = "index from 0 to ${last}"
+                            }
+                            diags->add(
+                                src,
+                                arena.expr(kind.index).start,
+                                "index-range",
+                                "`${holder}` is ${diag::an(input.type_text(base))}, whose last item is at ${last}, and the index is ${at.value.low}",
+                                own fix,
+                            )
+                            return w->err(mut out)
+                        }
+                    }
+                    _ => {}
+                }
+                return out->add_expr(
+                    checked::Expr{
+                        type: item,
+                        kind: checked::ExprKind.ListIndex{
+                            object: object,
+                            at: checked::Index{
+                                index: subscript,
+                                of: checked::IndexOf.Array,
+                                loc: w.loc(src, kind.open),
+                            },
+                        },
+                        origin: out->add_loc(w.loc(src, arena.expr(node).start)),
+                        ..
+                    },
+                )
             }
             let run: ?RunItems = input.types.run_items(base)
             if run == null {
