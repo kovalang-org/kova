@@ -174,6 +174,41 @@ struct CallFlow {
     result: checked::Mode,
 }
 
+enum CallFacts {
+    Ordinary,
+    Operator {
+        reversed: bool,
+    },
+}
+
+/// The edge ordinal stays in evaluation order; only signature lookup can reverse.
+fn (kind: CallFacts).formal_index(operand: usize) usize {
+    match kind {
+        CallFacts.Operator => {
+            if kind.reversed {
+                return 1 - operand
+            }
+        }
+        CallFacts.Ordinary => {}
+    }
+    return operand
+}
+
+/// Plain aggregate results need no owning result transport.
+fn (kind: CallFacts).admits_plain_result(types: TypeStore, result: checked::Type) bool {
+    match kind {
+        CallFacts.Ordinary => return false
+        CallFacts.Operator => {
+            return (
+                !result.is_optional()
+                && !result.is_union()
+                && !types.moves(result)
+                && types.capability_in(result) == null
+            )
+        }
+    }
+}
+
 pub struct SealWork {
     frames: work::Work<SealFrame>,
     calls: Map<u32, CallFlow> = Map<u32, CallFlow>.new(),
@@ -1043,6 +1078,8 @@ fn (s: mut Seal)->destination(
             let place: checked::PlaceId = s.field_path(mut out, local, row.assign.path, id)
             out->fact_rows()->set_place(s.mark, id, place)
             s->close(mut out, id)
+            // Even for a declared operator, the checked assignment owns
+            // a destination and the explicit right operand, not a call node.
             let from: checked::OccId
             if row.assign.op != null {
                 from = out.fact_rows().next(s.mark)
@@ -1217,6 +1254,18 @@ fn (w: mut SealWork)->call_flow(
     args: checked::ExprRun,
     type_arg: ?checked::Type,
 ) ?String {
+    return w->prepare_call_flow(out, input, callee, target, args, type_arg, CallFacts.Ordinary)
+}
+
+fn (w: mut SealWork)->prepare_call_flow(
+    out: checked::Bodies,
+    input: BodyInput,
+    callee: ?Callee,
+    target: CallRef,
+    args: checked::ExprRun,
+    type_arg: ?checked::Type,
+    kind: CallFacts,
+) ?String {
     let result: ?checked::Type = input.resolved_result(callee, target)
     var param: ?checked::Type = null
     let origin: ?u32
@@ -1247,15 +1296,16 @@ fn (w: mut SealWork)->call_flow(
     }
     if result != null && !scalar(result) {
         if origin == null {
-            return "a call with a non-scalar result"
-        }
-        if result.is_optional() || result.is_union() {
+            if !kind.admits_plain_result(input.types, result) {
+                return "a call with a non-scalar result"
+            }
+        } else if result.is_optional() || result.is_union() {
             return "a call returning a borrowed sum"
         }
     }
     let start: usize = w.argument_modes.len()
     for k, id in out.item_run(args) {
-        let formal: Formal = input.resolved_formal(callee, target, k)
+        let formal: Formal = input.resolved_formal(callee, target, kind.formal_index(k))
         let arg: checked::Expr = out.expr(id)
         if formal.owned {
             return "an owning call argument"
