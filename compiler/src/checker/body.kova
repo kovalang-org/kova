@@ -386,6 +386,7 @@ enum BinaryTurn {
     RightFirst,
     ForeignNull,
     NullBeside,
+    DefaultLeft,
     LeftAfter {
         right: checked::ExprId,
     },
@@ -403,6 +404,7 @@ enum CheckFrame {
     DefaultValue {
         optional: checked::ExprId,
         item: checked::Type,
+        at: u32,
     },
     Scope {
         scope: ScopeState,
@@ -729,6 +731,7 @@ const STMT_BYTES: usize = 128
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
+    presence: PresenceFlow = PresenceFlow{ .. },
     closures: ClosureBody = ClosureBody{ .. },
     decls: List<LocalDecl> = List<LocalDecl>.new(),
     frames: work::Work<CheckFrame>,
@@ -884,6 +887,7 @@ pub fn (w: BodyWorkspace).peak_resume_rows() [4]usize {
 }
 
 fn (w: mut BodyWorkspace)->reset() {
+    w.presence->clear()
     w.closures = ClosureBody{ .. }
     if w.decls.len() > CHECK_KEEP_BYTES / DECL_BYTES {
         w.decls = List<LocalDecl>.new()
@@ -2217,6 +2221,7 @@ fn (w: mut BodyWorkspace)->statement(
             if (
                 local.type != checked::ERR
                 && !input.local_store(local, op)
+                && !(op == null && input.stored_optional(local.type))
                 && !(op == null && input.types.generic_formal(local.type))
                 && !(local.type == checked::STRING && local.writable_item())
                 && local.once_scope == null
@@ -2416,19 +2421,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut diagnostics,
             )
         }
-        CheckFrame.DefaultValue => {
-            if out.expr(frame.optional).type == checked::ERR || out.expr(v).type == checked::ERR {
-                value.* = w->err(mut out)
-            } else {
-                value.* = out->add_expr(
-                    checked::Expr{
-                        type: frame.item,
-                        kind: checked::ExprKind.Default{ optional: frame.optional, alt: v },
-                        ..
-                    },
-                )
-            }
-        }
+        CheckFrame.DefaultValue => value.* = w->finish_default(mut out, frame, v)
         CheckFrame.ArrayFill => {
             let filled: checked::ExprId = try w->finish_array_fill(
                 mut out,
@@ -2908,7 +2901,9 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.IteratorCall => {
             try w->iterator_ready(mut out, source, arena, input, frame.state, v, mut diagnostics)
         }
-        CheckFrame.LoopCond => w->loop_condition(frame.state, v, diagnostics.items.len())
+        CheckFrame.LoopCond => {
+            w->presence_loop_condition(out, input, frame.state, v, diagnostics.items.len())
+        }
         CheckFrame.Bound => {
             try w->bound(mut out, source, arena, input, frame.state, frame.turn, v, mut diagnostics)
         }
@@ -2962,7 +2957,7 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
             w.moves->arm_start()
-            w->presence_edge(out, input, v, true, frame.at)
+            w->presence_edge(out, input, v, true, frame.at, frame.block.start)
             w->open_scope(frame.block, Completion.Arm{ cond: v }, diagnostics.items.len())
         }
         CheckFrame.LockOperand => {
@@ -3609,7 +3604,7 @@ fn (w: mut BodyWorkspace)->finish(
             }
             w.arms->push(Arm{ cond: scope.resume.cond, block: done })
             state->arm_ended(scope)
-            w->presence_edge(out, input, scope.resume.cond, false, state.at)
+            w->presence_edge(out, input, scope.resume.cond, false, state.at, scope.block.start)
             let more: bool = (
                 usize(state.next) < arena.branches.get(state.node.branches).len()
                 || state.node.else_block != null
