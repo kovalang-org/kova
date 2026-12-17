@@ -17,9 +17,8 @@ fn main(args: []String, io: std::Io) !std::IoError {
 
 /// `lower_slice receipt DIR...`: each `DIR` holds one accepted capture's
 /// `core-0.ksc`, `graphs.tsv` and `graphs.rows`. Every pre-optimisation
-/// frame of lane 0 is counted once: equal, matched with recorded inputs,
-/// differing, failed, skipped with its reason, or unmatched. The receipt fails unless none differs, failed
-/// or is unmatched. `lower_slice walk DIR...` lowers without comparing.
+/// frame of lane 0 is counted once. A difference, failure or unmatched
+/// frame fails the receipt. `lower_slice walk DIR...` only lowers.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
         panic("usage: lower_slice walk|receipt CAPTURE_DIR...")
@@ -78,6 +77,7 @@ struct Tally {
     frames: usize = 0,
     equal: usize = 0,
     recorded: usize = 0,
+    fallback: usize = 0,
     differ: usize = 0,
     /// Lowering refused a body it should take: a fault on recorded input.
     failed: usize = 0,
@@ -110,7 +110,7 @@ fn (t: Tally).skips() usize {
 }
 
 fn (t: Tally).line() String {
-    var out = "${t.frames} pre-opt frames: ${t.equal} equal, ${t.recorded} matched with recorded inputs, ${t.skips()} skipped, ${t.differ} differing, ${t.unmatched} unmatched, ${t.failed} failed"
+    var out = "${t.frames} pre-opt frames: ${t.equal} equal, ${t.recorded} matched with recorded inputs, ${t.fallback} fallback-admitted matches, ${t.skips()} skipped, ${t.differ} differing, ${t.unmatched} unmatched, ${t.failed} failed"
     if t.skipped.len() != 0 {
         out->append(" (")
         for k, r in t.skipped {
@@ -128,6 +128,7 @@ fn (t: mut Tally)->add(other: Tally) {
     t.frames += other.frames
     t.equal += other.equal
     t.recorded += other.recorded
+    t.fallback += other.fallback
     t.differ += other.differ
     t.failed += other.failed
     t.unmatched += other.unmatched
@@ -634,8 +635,15 @@ fn one(
             lower.payload_rows(),
             lower.verified_index(),
         )
-        let recorded: bool = !entries.admitted && lower.payload_rows().has_calls()
-        if try tally->compared(compared, what, recorded, io) {
+        let provenance: Provenance
+        if entries.admitted {
+            provenance = Provenance.Plan
+        } else if uses_entry_bindings(graph) {
+            provenance = Provenance.Recorded
+        } else {
+            provenance = Provenance.Fallback
+        }
+        if try tally->compared(compared, what, provenance, io) {
             matched(mut required, String.over(m.text(f.name)))
         }
     }
@@ -647,6 +655,17 @@ fn one(
             panic("${dir}: cleanup book: ${book.differs}")
         }
     }
+}
+
+/// Runtime calls use fixed IDs; only image entries use the fallback join.
+fn uses_entry_bindings(g: core::Graph) bool {
+    for inst in g.inst_rows() {
+        match inst.op {
+            core::Op.Call, core::Op.EntryAddr => return true
+            _ => {}
+        }
+    }
+    return false
 }
 
 fn matched(required: mut Map<String, u32>, name: String) {
@@ -735,7 +754,13 @@ fn one_display(
                 lower.payload_rows(),
                 lower.verified_index(),
             )
-            if try tally->compared(compared, what, !entries.admitted, io) {
+            let provenance: Provenance
+            if entries.admitted {
+                provenance = Provenance.Plan
+            } else {
+                provenance = Provenance.Recorded
+            }
+            if try tally->compared(compared, what, provenance, io) {
                 matched(mut required, "${frame.scope}/${frame.name}")
             }
         }
@@ -744,11 +769,19 @@ fn one_display(
     try tally->skip(what, "display recipes not reached by planning", io)
 }
 
+/// Which inputs made a matching graph possible. A recorded operand or book
+/// takes precedence over falling back to recorded entry admission alone.
+enum Provenance {
+    Plan,
+    Fallback,
+    Recorded,
+}
+
 /// Count a compared frame, naming it as `what` where it isn't equal.
 fn (tally: mut Tally)->compared(
     compared: core::FrameComparison,
     what: String,
-    recorded: bool,
+    provenance: Provenance,
     io: std::Io,
 ) bool!std::IoError {
     if !compared.found {
@@ -763,12 +796,14 @@ fn (tally: mut Tally)->compared(
         }
         try stdout::print("${what} DIFFERS at byte ${compared.first} of ${compared.bytes}\n", io)
     } else {
-        if recorded {
-            tally.recorded += 1
-        } else {
-            tally.equal += 1
+        match provenance {
+            Provenance.Plan => {
+                tally.equal += 1
+                return true
+            }
+            Provenance.Fallback => tally.fallback += 1
+            Provenance.Recorded => tally.recorded += 1
         }
-        return true
     }
     return false
 }
@@ -965,7 +1000,13 @@ fn one_cleanup(
         lower.payload_rows(),
         lower.verified_index(),
     )
-    try tally->compared(compared, what, book.recorded, io)
+    let provenance: Provenance
+    if book.recorded {
+        provenance = Provenance.Recorded
+    } else {
+        provenance = Provenance.Plan
+    }
+    try tally->compared(compared, what, provenance, io)
 }
 
 /// The image's planning options, read apart so the file's bytes are held

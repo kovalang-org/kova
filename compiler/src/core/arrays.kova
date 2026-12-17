@@ -1,0 +1,568 @@
+//! Arrays and their slice views: build in item order, read just the checked
+//! item, and iterate the occupied storage without copying the array.
+
+import kova_selfhost::checked
+
+fn (t: mut Types)->lower_run(
+    m: checked::Module,
+    source: checked::Type,
+    mode: checked::Mode,
+) ?RunLayout {
+    let decl: ?checked::TypeDecl = declaration(m, source)
+    if decl == null || (decl.array == null && decl.slice == null) {
+        return null
+    }
+    if decl.array != null && t->extent(m, source) == null {
+        return null
+    }
+    let slice: ?checked::Type = decl.slice
+    if slice != null {
+        // A slice stores no inline items, so realising its carrier alone
+        // does not realise those items for the stride calculation.
+        t->extent(m, slice)
+    }
+    let run: ?RunLayout!PlanFault = t.plan.run_layout(
+        m,
+        checked::ValueType{ source: source, mode: mode },
+    )
+    if run.error != null || run == null || run.stride == null {
+        return null
+    }
+    return run
+}
+
+/// Resolve an inline run's original backing. The eventual item addresses
+/// must not point into a detached copy of a projected array.
+fn (w: mut BodyLowering)->run_place(
+    m: checked::Module,
+    body: Lowered,
+    first: checked::OccId,
+) bool!LowerFault {
+    let input: checked::ValueRow = try value_of(m.bodies, body, first)
+    if input.backing != checked::Backing.Place {
+        return false
+    }
+    // The body's layouts are lazy: realise the typed projection spine so
+    // the same route query used by Plan can follow it.
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var at: checked::OccId = first
+    for {
+        let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+        let layout: ?Layout = w.types->layout(m, fact.source, fact.mode)
+        if fact.backing != checked::Backing.Place || layout == null {
+            break
+        }
+        let place: checked::Place = rows.place(body.facts, fact.place)
+        match place {
+            checked::Place.Projected => {
+                if place.projection.result != at {
+                    break
+                }
+                at = checked::OccId{ index: at.index + 1 }
+            }
+            _ => break
+        }
+    }
+    let addressed: bool!PlanFault = w.types.plan.place_read(m, body.facts, first, ReadRoute.Run)
+    if addressed.error != null || !addressed {
+        return Form.Array.unsupported()
+    }
+    return true
+}
+
+struct ArrayInit {
+    at: checked::OccId,
+    items: checked::ExprRun,
+    next: u32,
+    home: ValueId,
+    run: RunLayout,
+    element: Layout,
+    place: bool,
+    reusable: bool,
+}
+
+fn (w: mut BodyLowering)->array_literal(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    node: checked::Expr,
+    expr: checked::ExprId,
+    place: bool,
+) ?Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let kind: checked::ExprKind = node.kind
+    let items: checked::ExprRun
+    match kind {
+        checked::ExprKind.ArrayLit => items = kind.items
+        _ => return LowerFault.BadFacts
+    }
+    let run: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
+    if run == null || run.inline_count == null {
+        return Form.Array.unsupported()
+    }
+    if run.inline_count != u64(items.count) {
+        return LowerFault.BadFacts
+    }
+    var addressed: bool = place
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Array.unsupported()
+    }
+    match layout {
+        Layout.Address => addressed = true
+        Layout.Object => {}
+        _ => return Form.Array.unsupported()
+    }
+    if node.constant_array {
+        let data: ?StaticRow!PlanFault = w.types.plan->lay_constant(m, ty, expr)
+        if data.error != null || data == null {
+            return Form.Array.unsupported()
+        }
+        let static_data: StaticId = w.payloads->copy_static(
+            data,
+            w.types.plan.constants.bytes[0..<w.types.plan.constants.bytes.len()],
+            w.types.plan.constants.texts[usize(data.texts.start)..<usize(
+                data.texts.start + data.texts.count
+            )],
+        )
+        reset_column(mut w.types.plan.constants.bytes, 1)
+        reset_column(mut w.types.plan.constants.texts, 16)
+        let home: ValueId = w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: static_data })
+        try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+        return array_repr(home, addressed, false)
+    }
+    let element: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
+    if element == null {
+        return Form.Array.unsupported()
+    }
+    let home: ValueId
+    if addressed {
+        let stored: checked::ValueType = value_mode(ty)
+        let bytes: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+        if bytes == null {
+            return Form.Array.unsupported()
+        }
+        home = w->reserve(stored, bytes)
+    } else {
+        home = w->reserve(ty, layout)
+    }
+    return try w->array_next(
+        m,
+        body,
+        mut cursor,
+        plan,
+        ArrayInit{
+            at: at,
+            items: items,
+            next: 0,
+            home: home,
+            run: run,
+            element: element,
+            place: addressed,
+            reusable: plain_object(m, plan, ty, layout),
+        },
+        null,
+    )
+}
+
+fn array_repr(address: ValueId, place: bool, reusable: bool) Repr {
+    if place {
+        return Repr.Place{ address: address }
+    }
+    return Repr.Object{ address: address, reusable: reusable, snapshot: false }
+}
+
+fn (w: mut BodyLowering)->array_next(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    state: ArrayInit,
+    value: ?Repr,
+) ?Repr!LowerFault {
+    let stride: ?u32 = state.run.stride
+    if stride == null {
+        return LowerFault.BadFacts
+    }
+    if value != null {
+        let address: ValueId = w->item_address(state.home, (state.next - 1) * stride)
+        try w->install(m, state.run.item.source, state.element, address, value)
+    }
+    if state.next == state.items.count {
+        try w->finish_expression(m.bodies, body, mut cursor, state.at, plan)
+        return array_repr(state.home, state.place, state.reusable)
+    }
+    let item: checked::ExprId = m.bodies.item_run(state.items)[usize(state.next)]
+    var next: ArrayInit = state
+    next.next += 1
+    w.frames->push(LowerFrame.ArrayItems{ state: next })
+    w.frames->push(LowerFrame.Expr{ expr: item, place: false })
+    return null
+}
+
+fn (w: mut BodyLowering)->array_fill(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    seed: Repr,
+) Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let run: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if run == null || layout == null || !plain_object(m, plan, ty, layout) {
+        return Form.Array.unsupported()
+    }
+    let element: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
+    let count: ?u64 = run.inline_count
+    let stride: ?u32 = run.stride
+    if element == null || count == null || stride == null {
+        return Form.Array.unsupported()
+    }
+    let home: ValueId = w->reserve(ty, layout)
+    if count <= 8 {
+        for i in 0..<u32(count) {
+            let address: ValueId = w->item_address(home, i * stride)
+            try w->install(m, run.item.source, element, address, seed)
+        }
+    } else if stride == 1 && element.is_lane() {
+        let value: ValueId = try seed.lane()
+        let byte: ValueId = w.graph->emit(STATUS, Op.Convert{ value: value })
+        w.graph->effect(Op.MemFill{ dest: home, byte: byte, bytes: u32(count) })
+    } else {
+        let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        let limit: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: count })
+        let head: BlockId = w.graph->block([WORD])
+        let again: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([])
+        w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([zero]) })
+        w.graph->begin(head)
+        let index = ValueId{ index: w.graph.basic(head).params.start }
+        let address: ValueId = w->offset_item(home, index, stride)
+        try w->install(m, run.item.source, element, address, seed)
+        let next: ValueId = w->arithmetic(WORD, Arithmetic.Add, [index, one])
+        let more: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [next, limit] },
+        )
+        w.graph->end(Term.Branch{ cond: more, yes: again, no: done })
+        w.graph->begin(again)
+        w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([next]) })
+        w.graph->begin(done)
+    }
+    try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+    return array_repr(home, false, true)
+}
+
+fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32) ValueId {
+    let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(stride) })
+    let offset: ValueId = w->arithmetic(WORD, Arithmetic.Mul, [index, size])
+    return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+}
+
+fn (w: mut BodyLowering)->array_item(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    frame: LowerFrame,
+    value: Repr,
+) ?Repr!LowerFault {
+    match frame {
+        LowerFrame.Item => {
+            let base: ?ValueId = frame.base
+            if base == null {
+                let seen: ?ValueId = value.address()
+                if seen == null {
+                    return LowerFault.BadFacts
+                }
+                w.frames->push(
+                    LowerFrame.Item{
+                        occurrence: frame.occurrence,
+                        index: frame.index,
+                        run: frame.run,
+                        base: seen,
+                        place: frame.place,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: frame.index.index, place: false })
+                return null
+            }
+            let index: ValueId = try value.lane()
+            let count: ?u64 = frame.run.inline_count
+            let stride: ?u32 = frame.run.stride
+            if stride == null {
+                return LowerFault.BadFacts
+            }
+            let limit: ValueId = w->run_count(frame.run, base)
+            let guard: ?BlockId = w->check(
+                m.bodies,
+                Predicate.Index{ pair: [index, limit] },
+                frame.index.loc,
+            )
+            let items: ValueId = w->run_items(frame.run, base)
+            let pointer: ValueId = w->offset_item(items, index, stride)
+            if guard != null {
+                let backing: Backing
+                if count != null {
+                    backing = Backing.Array{ count: u32(count) }
+                } else {
+                    backing = Backing.Descriptor{
+                        base: base,
+                        count: frame.run.count_offset,
+                        items: frame.run.items_offset,
+                    }
+                }
+                w.graph->add_item(
+                    ItemBounds{ pointer: pointer, guard: guard, stride: stride, backing: backing },
+                )
+            }
+            let fact: checked::ValueRow = try value_of(m.bodies, body, frame.occurrence)
+            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let v: Repr
+            if frame.place {
+                v = Repr.Place{ address: pointer }
+            } else {
+                v = try w->read_item(m, plan, ty, frame.run.item, pointer, true)
+            }
+            try w->finish_expression(m.bodies, body, mut cursor, frame.occurrence, plan)
+            return v
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+fn (w: mut BodyLowering)->read_item(
+    m: checked::Module,
+    plan: BodyPlan,
+    wanted: checked::ValueType,
+    item: checked::ValueType,
+    pointer: ValueId,
+    forward: bool,
+) Repr!LowerFault {
+    let layout: ?Layout = w->value_layout(m, plan, wanted.source, wanted.mode)
+    if layout == null || wanted.source != item.source {
+        return Form.Array.unsupported()
+    }
+    match layout {
+        Layout.Address => return Repr.Place{ address: pointer }
+        _ => {}
+    }
+    let stored: ?Layout = w->value_layout(m, plan, item.source, item.mode)
+    if stored != layout {
+        return Form.Array.unsupported()
+    }
+    return try w->snapshot(m, plan, wanted, layout, pointer, forward)
+}
+
+fn (w: mut BodyLowering)->each_body(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    site: checked::OccId,
+    each: checked::Each,
+    run: RunLayout,
+    value: Repr,
+) !LowerFault {
+    let stride: ?u32 = run.stride
+    let base: ?ValueId = value.address()
+    if stride == null || base == null {
+        return LowerFault.BadFacts
+    }
+    let items: ValueId = w->run_items(run, base)
+    let limit: ValueId = w->run_count(run, base)
+    let scope: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Block)
+    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let head: BlockId = w.graph->block([WORD])
+    let pass: BlockId = w.graph->block([])
+    let step: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let start: ValueId
+    if each.reversed {
+        start = limit
+    } else {
+        start = zero
+    }
+    w.graph->end(Term.Jump{ to: head, args: w.payloads->add_values([start]) })
+    w.graph->begin(head)
+    let counter = ValueId{ index: w.graph.basic(head).params.start }
+    let bounds: [2]ValueId
+    if each.reversed {
+        bounds = [zero, counter]
+    } else {
+        bounds = [counter, limit]
+    }
+    let more: ValueId = w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: bounds })
+    w.graph->end(Term.Branch{ cond: more, yes: pass, no: done })
+    w.graph->begin(pass)
+    let index: ValueId
+    if each.reversed {
+        let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        index = w->arithmetic(WORD, Arithmetic.Sub, [counter, one])
+    } else {
+        index = counter
+    }
+    let amount: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+    let pointer: ?ValueId
+    if each.item != null {
+        pointer = w->offset_item(items, index, stride)
+    } else {
+        pointer = null
+    }
+    let named: ?u32 = each.index
+    if named != null {
+        if named >= body.bindings {
+            return LowerFault.BadFacts
+        }
+        let cell: ?ValueId = w.cells[usize(named)].address
+        if cell == null {
+            return LowerFault.BadFacts
+        }
+        w->write(cell, index)
+    }
+    let item: ?u32 = each.item
+    if item != null && pointer != null {
+        if item >= body.bindings {
+            return LowerFault.BadFacts
+        }
+        let cell: Cell = w.cells[usize(item)]
+        let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+        let physical: ?Layout = w->value_layout(m, plan, run.item.source, run.item.mode)
+        if (
+            decl != null
+            && decl.array != null
+            && cell.stored.source == run.item.source
+            && cell.layout == physical
+        ) {
+            w.cells[usize(item)].address = pointer
+        } else {
+            let address: ?ValueId = cell.address
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            if (
+                w.graph.snapshot_copies
+                && plain_object(m, plan, cell.stored, cell.layout)
+                && cell.stored.source == run.item.source
+                && cell.layout == physical
+                && plain_snapshot(m, cell.stored.source, cell.layout.extent())
+            ) {
+                w.graph->effect(
+                    Op.MemCopy{
+                        dest: address,
+                        source: pointer,
+                        bytes: cell.layout.extent().size,
+                        snapshot: true,
+                    },
+                )
+            } else {
+                let read: Repr = try w->read_item(m, plan, cell.stored, run.item, pointer, false)
+                try w->install(m, cell.stored.source, cell.layout, address, read)
+            }
+        }
+    }
+    let outer: ?LoopTarget = w.loop
+    w.loop = LoopTarget{ head: step, leave: done, .. }
+    let step_by: ?ValueId
+    if each.reversed {
+        step_by = null
+    } else {
+        step_by = amount
+    }
+    w.frames->push(
+        LowerFrame.EachEnd{
+            site: site,
+            loop: CountedLoop{ head: head, step: step, done: done },
+            next: index,
+            step_by: step_by,
+            outer: outer,
+        },
+    )
+    w.frames->push(LowerFrame.EndBlock{ id: scope, at: each.body_end })
+    w.frames->push(LowerFrame.Stmts{ run: each.body, next: 0 })
+}
+
+fn (w: mut BodyLowering)->each_end(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    loop: CountedLoop,
+    index: ValueId,
+    step_by: ?ValueId,
+    outer: ?LoopTarget,
+    plan: BodyPlan,
+) !LowerFault {
+    if w->begin_step(loop.step) {
+        let next: ValueId
+        if step_by != null {
+            next = w->arithmetic(WORD, Arithmetic.Add, [index, step_by])
+        } else {
+            next = index
+        }
+        w.graph->end(Term.Jump{ to: loop.head, args: w.payloads->add_values([next]) })
+    }
+    w.graph->begin(loop.done)
+    w.loop = outer
+    try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
+}
+
+fn (w: mut BodyLowering)->run_count(run: RunLayout, base: ValueId) ValueId {
+    let count: ?u64 = run.inline_count
+    if count != null {
+        return w.graph->emit(WORD, Op.Iconst{ bits: count })
+    }
+    let at: ValueId = w->item_address(base, run.count_offset)
+    return w->read(WORD, at)
+}
+
+fn (w: mut BodyLowering)->run_items(run: RunLayout, base: ValueId) ValueId {
+    if run.inline_count != null {
+        return base
+    }
+    let at: ValueId = w->item_address(base, run.items_offset)
+    return w->read(Lane.Ptr, at)
+}
+
+fn (w: mut BodyLowering)->array_view(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    run: RunLayout,
+    value: Repr,
+) Repr!LowerFault {
+    let base: ?ValueId = value.address()
+    if base == null {
+        return LowerFault.BadFacts
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let dest: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
+    if dest == null || dest.inline_count != null || dest.item.source != run.item.source {
+        return Form.Array.unsupported()
+    }
+    let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
+    if layout == null {
+        return Form.Array.unsupported()
+    }
+    let count: ValueId = w->run_count(run, base)
+    let home: ValueId
+    if w.graph.compact_copies {
+        home = w.graph->storage(layout.extent().size, layout.extent().alignment)
+    } else {
+        home = w->reserve(checked::ValueType{ source: fact.source, mode: fact.mode }, layout)
+    }
+    let items_at: ValueId = w->item_address(home, dest.items_offset)
+    w->write(items_at, base)
+    let count_at: ValueId = w->item_address(home, dest.count_offset)
+    w->write(count_at, count)
+    try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+    return array_repr(home, false, false)
+}

@@ -77,6 +77,8 @@ pub enum Form implements std::Equality {
     /// A small home that Plan passes in lanes.
     Transport,
     Statement,
+    Array,
+    Each,
     Expression,
     /// A cleanup action other than a scope's live flag and drop.
     Cleanup,
@@ -108,6 +110,8 @@ pub fn (f: Form).text() String {
         Form.ResultHome => return "a result returned through the caller's home"
         Form.Transport => return "a home passed in lanes"
         Form.Statement => return "a statement form not lowered here"
+        Form.Array => return "an array or slice form not lowered here"
+        Form.Each => return "a chunked loop or a run without a supported item layout"
         Form.Expression => return "an expression form not lowered here"
         Form.Cleanup => return "a cleanup action not lowered here"
         Form.Ownership => return "moved parts, owner homes or conditional temporaries"
@@ -306,6 +310,18 @@ enum LowerFrame {
         outer: ?LoopTarget,
     },
     /// A range waiting for its first value, then its last.
+    EachInput {
+        site: checked::OccId,
+        each: checked::Each,
+        run: RunLayout,
+    },
+    EachEnd {
+        site: checked::OccId,
+        loop: CountedLoop,
+        next: ValueId,
+        step_by: ?ValueId,
+        outer: ?LoopTarget,
+    },
     RangeBounds {
         site: checked::OccId,
         range: checked::RangeLoop,
@@ -348,6 +364,23 @@ enum LowerFrame {
     },
     /// An aggregate literal's fields, in order, from `next`; the values so far
     /// are `fields[base..]`.
+    ArrayItems {
+        state: ArrayInit,
+    },
+    ArrayView {
+        occurrence: checked::OccId,
+        run: RunLayout,
+    },
+    ArrayFill {
+        occurrence: checked::OccId,
+    },
+    Item {
+        occurrence: checked::OccId,
+        index: checked::Index,
+        run: RunLayout,
+        base: ?ValueId,
+        place: bool,
+    },
     Record {
         occurrence: checked::OccId,
         fields: checked::ExprRun,
@@ -652,6 +685,18 @@ fn (w: mut BodyLowering)->turn(
         LowerFrame.RangeEnd => try w->range_end(m, body, frame.site, frame.range, frame.outer, plan)
         LowerFrame.MatchNext => try w->match_next(m, body, frame.state, frame.arm, plan)
         LowerFrame.Record => return try w->record_field(m, body, mut cursor, frame, plan)
+        LowerFrame.EachEnd => {
+            try w->each_end(
+                m,
+                body,
+                frame.site,
+                frame.loop,
+                frame.next,
+                frame.step_by,
+                frame.outer,
+                plan,
+            )
+        }
         _ => panic("a lowering frame waiting for a value ran without one")
     }
     return null
@@ -763,6 +808,17 @@ fn (w: mut BodyLowering)->resume(
                 },
             )
         }
+        LowerFrame.ArrayItems => return try w->array_next(m, body, mut cursor, plan, frame.state, v)
+        LowerFrame.ArrayView => {
+            return try w->array_view(m, body, mut cursor, plan, frame.occurrence, frame.run, v)
+        }
+        LowerFrame.ArrayFill => {
+            return try w->array_fill(m, body, mut cursor, plan, frame.occurrence, v)
+        }
+        LowerFrame.Item => return try w->array_item(m, body, mut cursor, plan, frame, v)
+        LowerFrame.EachInput => {
+            try w->each_body(m, body, mut cursor, plan, frame.site, frame.each, frame.run, v)
+        }
         LowerFrame.IfTest => try w->if_test(m, mut cursor, frame.chain, v)
         LowerFrame.LoopTest => {
             let cond: ValueId = try v.lane()
@@ -835,9 +891,60 @@ fn (w: mut BodyLowering)->expression(
                 Layout.Object => in_place = true
                 _ => {}
             }
-            if in_place {
-                in_place = try w->place_read(m, body, plan, checked::OccId{ index: cursor.next })
+            let child = checked::OccId{ index: cursor.next }
+            if place {
+                let base: checked::ValueRow = try value_of(b, body, child)
+                in_place = base.backing == checked::Backing.Place
+            } else if in_place {
+                in_place = try w->place_read(m, body, plan, child)
             }
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
+            return null
+        }
+        checked::ExprKind.ArrayLit => {
+            return try w->array_literal(m, body, mut cursor, plan, at, node, expr, place)
+        }
+        checked::ExprKind.ArraySlice => {
+            let child = checked::OccId{ index: cursor.next }
+            let input: checked::ValueRow = try value_of(b, body, child)
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null || run.inline_count == null {
+                return Form.Array.unsupported()
+            }
+            let in_place: bool = try w->run_place(m, body, child)
+            w.frames->push(LowerFrame.ArrayView{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
+            return null
+        }
+        checked::ExprKind.ArrayFilled => {
+            w.frames->push(LowerFrame.ArrayFill{ occurrence: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
+            return null
+        }
+        checked::ExprKind.ListIndex => {
+            let child = checked::OccId{ index: cursor.next }
+            let input: checked::ValueRow = try value_of(b, body, child)
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null || layout == null {
+                return Form.Array.unsupported()
+            }
+            var in_place: bool = false
+            if run.inline_count != null {
+                match layout {
+                    Layout.Lane => in_place = try w->place_read(m, body, plan, child)
+                    Layout.Object => in_place = try w->place_read(m, body, plan, child)
+                    _ => {}
+                }
+            }
+            w.frames->push(
+                LowerFrame.Item{
+                    occurrence: at,
+                    index: node.kind.at,
+                    run: run,
+                    base: null,
+                    place: place,
+                },
+            )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
             return null
         }

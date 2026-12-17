@@ -74,7 +74,7 @@ fn plain_object(m: checked::Module, plan: BodyPlan, ty: checked::ValueType, layo
         _ => return false
     }
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
-    return decl != null && !needs_drop(m, plan, value_mode(ty))
+    return decl != null && decl.slice == null && !needs_drop(m, plan, value_mode(ty))
 }
 
 fn value_mode(t: checked::ValueType) checked::ValueType {
@@ -160,7 +160,12 @@ fn (w: mut BodyLowering)->reserve_cells(
         var view: ?u32 = null
         if plan.input_views && read_only {
             match cell.layout {
-                Layout.Object => view = cell.layout.extent().size
+                Layout.Object => {
+                    let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+                    if decl == null || (decl.array == null && decl.slice == null) {
+                        view = cell.layout.extent().size
+                    }
+                }
                 Layout.Address => {
                     let held: ?Layout = w->value_layout(
                         m,
@@ -183,12 +188,14 @@ fn (w: mut BodyLowering)->reserve_cells(
                     // Read in its argument home, which the callee neither
                     // changes nor drops.
                     w.cells[usize(binding)].address = incoming
-                    if view != null || plan.hoist_invariants {
+                    let decl: ?checked::TypeDecl = declaration(m, cell.stored.source)
+                    let slice: bool = plan.input_views && decl != null && decl.slice != null
+                    if slice || view != null || plan.hoist_invariants {
                         w.graph->add_home(
                             InputHome{
                                 address: incoming,
                                 bytes: cell.layout.extent().size,
-                                slice: false,
+                                slice: slice,
                                 view: view != null,
                                 copied: false,
                             },
@@ -352,6 +359,15 @@ fn (w: mut BodyLowering)->copy_object(
         return
     }
     let decl: ?checked::TypeDecl = declaration(m, ty)
+    if decl != null && decl.slice != null {
+        if w.graph.compact_copies {
+            w->copy_bytes(dest, source, extent)
+        } else {
+            w->copy_lane(dest, source, 0, Lane.Ptr)
+            w->copy_lane(dest, source, 8, WORD)
+        }
+        return
+    }
     if decl != null && decl.variants != null {
         let offset: u32 = extent.tag_offset()
         w->copy_bytes(dest, source, Extent{ size: offset, alignment: extent.alignment })
@@ -391,7 +407,7 @@ fn (w: mut BodyLowering)->copy_record(
         let lane: ?Lane = scalar_lane(at.type)
         if at.boxed {
             mark_lane(mut bounds, mut covered, at.offset, 8)
-        } else if lane == null && decl != null && field_wise(m, decl) {
+        } else if lane == null && decl != null && decl.slice == null && field_wise(m, decl) {
             // A record's fields, nested records included, as its own lanes.
             var k: u32 = decl.fields.count
             for k > 0 {
@@ -641,6 +657,7 @@ fn (w: mut BodyLowering)->place_read(
                 match step {
                     checked::Step.Field => {}
                     checked::Step.VariantField => {}
+                    checked::Step.Item => {}
                     _ => return false
                 }
                 let child = checked::OccId{ index: id.index + 1 }

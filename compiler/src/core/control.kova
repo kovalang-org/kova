@@ -20,11 +20,15 @@ struct IfChain {
     reaches: bool,
 }
 
-/// A counted loop after its bounds.
-struct RangeState {
+struct CountedLoop {
     head: BlockId,
     step: BlockId,
     done: BlockId,
+}
+
+/// A range after its bounds.
+struct RangeState {
+    loop: CountedLoop,
     index: ValueId,
     limit: ValueId,
     one: ValueId,
@@ -172,7 +176,18 @@ fn (w: mut BodyLowering)->control(
             }
             w.graph->end(Term.Jump{ to: target.head, args: Run<ValueId>{ .. } })
         }
-        checked::Stmt.Each => return Form.Statement.unsupported()
+        checked::Stmt.Each => {
+            let each: checked::Each = stmt.each
+            let child = checked::OccId{ index: cursor.next }
+            let input: checked::ValueRow = try value_of(m.bodies, body, child)
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null || each.chunk != null {
+                return Form.Each.unsupported()
+            }
+            let place: bool = run.inline_count != null && try w->run_place(m, body, child)
+            w.frames->push(LowerFrame.EachInput{ site: at, each: each, run: run })
+            w.frames->push(LowerFrame.Expr{ expr: each.list, place: place })
+        }
         checked::Stmt.Iterate => return Form.Statement.unsupported()
         _ => return Form.Statement.unsupported()
     }
@@ -385,9 +400,7 @@ fn (w: mut BodyLowering)->range_bounds(
         w->write(cell, index)
     }
     let state = RangeState{
-        head: head,
-        step: step,
-        done: done,
+        loop: CountedLoop{ head: head, step: step, done: done },
         index: index,
         limit: limit,
         one: one,
@@ -399,6 +412,30 @@ fn (w: mut BodyLowering)->range_bounds(
     w.frames->push(LowerFrame.Stmts{ run: range.body, next: 0 })
 }
 
+/// A `continue` can be the only way to the increment.
+fn (w: mut BodyLowering)->begin_step(step: BlockId) bool {
+    w->jump_if_open(step)
+    var found: bool = false
+    for row in w.graph.block_rows() {
+        let term: ?Term = row.term
+        if term != null {
+            match term {
+                Term.Jump => {
+                    if term.to == step {
+                        found = true
+                        break
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if found {
+        w.graph->begin(step)
+    }
+    return found
+}
+
 fn (w: mut BodyLowering)->range_end(
     m: checked::Module,
     body: Lowered,
@@ -407,24 +444,7 @@ fn (w: mut BodyLowering)->range_end(
     outer: ?LoopTarget,
     plan: BodyPlan,
 ) !LowerFault {
-    w->jump_if_open(range.step)
-    // A `continue` can be the only way to the increment.
-    var stepped: bool = false
-    for row in w.graph.block_rows() {
-        let term: ?Term = row.term
-        if term != null {
-            match term {
-                Term.Jump => {
-                    if term.to == range.step {
-                        stepped = true
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    if stepped {
-        w.graph->begin(range.step)
+    if w->begin_step(range.loop.step) {
         if range.inclusive {
             // Do not step past the final endpoint, even on continue.
             let at_end: ValueId = w.graph->emit(
@@ -432,7 +452,7 @@ fn (w: mut BodyLowering)->range_end(
                 Op.Compare{ kind: Comparison.Eq, pair: [range.index, range.limit] },
             )
             let advance: BlockId = w.graph->block([])
-            w.graph->end(Term.Branch{ cond: at_end, yes: range.done, no: advance })
+            w.graph->end(Term.Branch{ cond: at_end, yes: range.loop.done, no: advance })
             w.graph->begin(advance)
         }
         let next: ValueId
@@ -455,9 +475,9 @@ fn (w: mut BodyLowering)->range_end(
                 },
             )
         }
-        w.graph->end(Term.Jump{ to: range.head, args: w.payloads->add_values([next]) })
+        w.graph->end(Term.Jump{ to: range.loop.head, args: w.payloads->add_values([next]) })
     }
-    w.graph->begin(range.done)
+    w.graph->begin(range.loop.done)
     w.loop = outer
     try w->actions(m.bodies, body, site, checked::PointRole.LoopExhausted, plan, null)
 }

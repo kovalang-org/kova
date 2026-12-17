@@ -4,8 +4,9 @@
 
 Lane 0's pre-opt rows and binary frames must join one-to-one before lowering or skipping. Each frame is counted once:
 
-- **equal**: verified lowering matches without a recorded binding or recipe book;
+- **equal**: verified lowering matches using Plan admission and no recorded binding or recipe book;
 - **matched with recorded inputs**: verified lowering matches, but serialized a recorded binding (for a direct call or a held owner's cleanup), or used a cleanup book replayed from recorded requests;
+- **fallback-admitted matches**: verified lowering matches without using a recorded binding in the graph, but was admitted using its recorded entry row after image planning declined;
 - **skipped**: the driver prints the body key (or generated name), frame ordinal and the specific unsupported form;
 - **differing**, **unmatched**, or **failed**: the receipt fails.
 
@@ -13,9 +14,11 @@ For an admitted image, Plan supplies entry ABI and ordinals, including the clean
 
 A body that needs lane transport is identified by its planned ABI, by the actual callee's planned ABI, or by a transport rewrite on that body's recorded graph. A warm body is skipped only when its key has a source row in `warm-0.ksw`: materializing those summaries is not part of this driver. A generated display that calls a written formatter uses the formatter's checked formal; a raw home copy is limited to plain scalar records. Other typed installs and display recipes are not lowered here.
 
-`--require=NAME[,NAME...]` before a capture makes named witnesses mandatory. Each must compare equal exactly once, in either matching bucket. Use the function name for a written body or `SCOPE/NAME` for a generated display.
+`--require=NAME[,NAME...]` before a capture makes named witnesses mandatory. Each must compare equal exactly once in the Plan-admitted bucket. Use the function name for a written body or `SCOPE/NAME` for a generated display.
 
-`input/scalars.kova` holds the scalar and call forms the lowering takes, `input/control.kova` its control flow (`else if` chains, conditional and unconditional loops with `break` and `continue`, ranges up and down, `match` on integers and enums by compares) and records (literals, field reads, copies and stores through fields, record formals), `input/homes.kova` nested calls with plain record parameters and results, `input/payloads.kova` tagged enum construction and projections through calls, `input/display.kova` a generated display forwarding a wide record to its formatter, `input/recipes.kova` a call of each kind of supplied body and a float remainder, `input/cleanup.kova` values of each shape a cleanup step takes (records, enums with payloads and boxes, lists of plain items and of owners, a map, a handle map, an inline array, a written cleanup), `input/cleanup_extents.kova` an inline array of enums that changes a cleanup field's offset and a list's stride, `input/switches.kova` the `match`es the planning rule gives one switch (a mask of one or two arms, unsigned and signed, many keys, an enum's tags); the scoreboard packages and the 100k-line package give breadth. From the repository root, with `MAIN` a main commit with a stored install, `KOVA` that install's `bin/kova` and `PREFIX` its directory:
+`controls.py LOWER_SLICE ARRAYS_DEV_ONE C_NARROW_ARGS_ONE` checks that deleting a witness from both receipt files, or requiring a witness from a fallback image, fails.
+
+`input/scalars.kova` holds the scalar and call forms the lowering takes, `input/control.kova` its control flow (`else if` chains, conditional and unconditional loops with `break` and `continue`, ranges up and down, `match` on integers and enums by compares) and records (literals, field reads, copies and stores through fields, record formals), `input/homes.kova` nested calls with plain record parameters and results, `input/payloads.kova` tagged enum construction and projections through calls, `input/arrays.kova` inline and folded arrays, fills, checked indexing, and forward and reversed `for` loops, `input/display.kova` a generated display forwarding a wide record to its formatter, `input/recipes.kova` a call of each kind of supplied body and a float remainder, `input/cleanup.kova` values of each shape a cleanup step takes (records, enums with payloads and boxes, lists of plain items and of owners, a map, a handle map, an inline array, a written cleanup), `input/cleanup_extents.kova` an inline array of enums that changes a cleanup field's offset and a list's stride, `input/switches.kova` the `match`es the planning rule gives one switch (a mask of one or two arms, unsigned and signed, many keys, an enum's tags); the scoreboard packages and the 100k-line package give breadth. From the repository root, with `MAIN` a main commit with a stored install, `KOVA` that install's `bin/kova` and `PREFIX` its directory:
 
 ```sh
 work=$(mktemp -d)
@@ -23,7 +26,7 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/lower_s
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --release compiler/tests/lower_slice/input/scalars.kova "$work/release"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" compiler/tests/lower_slice/input/control.kova "$work/control"
 python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --release compiler/tests/lower_slice/input/control.kova "$work/control-release"
-for name in homes payloads display; do
+for name in homes payloads arrays display; do
   python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" "compiler/tests/lower_slice/input/$name.kova" "$work/$name"
   python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" --release "compiler/tests/lower_slice/input/$name.kova" "$work/$name-release"
 done
@@ -39,6 +42,6 @@ python3 -B tools/selfhost/seam_fixtures.py --main "$MAIN" tools/selfhost/seam_sm
 python3 -B tools/selfhost/seam_corpus.py --main "$MAIN" "$work/corpus" --only scale-100k $(python3 -B tools/selfhost/seam_corpus.py --list - | grep '^score-')
 stash=$PWD/vendor/kstash/linux-x86_64  # the host's kstash archive
 CC="cc -L$PREFIX/lib -L$stash" CPATH="$PREFIX/include:$stash" "$KOVA" build --release compiler/tests/lower_slice
-compiler/tests/lower_slice/kova-out/release/lower_slice receipt "$work"/{scalars,release,control,control-release,homes,homes-release,payloads,payloads-release,display,display-release,switches,switches-release,recipes,recipes-release,cleanup,cleanup-release,cleanup-extents,cleanup-extents-release,smoke}/one "$work"/corpus/*/one
+compiler/tests/lower_slice/kova-out/release/lower_slice receipt "$work"/{scalars,release,control,control-release,homes,homes-release,payloads,payloads-release,arrays,arrays-release,display,display-release,switches,switches-release,recipes,recipes-release,cleanup,cleanup-release,cleanup-extents,cleanup-extents-release,smoke}/one "$work"/corpus/*/one
 rm -r -- "$work"
 ```
