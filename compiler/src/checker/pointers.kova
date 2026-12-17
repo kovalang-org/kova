@@ -10,10 +10,10 @@
 //! A raw pointer of the slice is a `Ptr<T>` the type table has, to an
 //! integer, a `bool` or another such pointer: `ptr::read`, `ptr::write` and
 //! `ptr::add` follow one, a dereference of one is told to read it with
-//! `ptr::read`, and `ptr::of` of a local, borrowed whole, gives one. A form
-//! whose check would go on with what this slice doesn't hold leaves it: the
-//! address of a part of a place or with `mut` of other than a `var`, which a
-//! borrow judges, an argument given with `own`, which a move judges, the
+//! `ptr::read`, and `ptr::of` of a local or `mut` parameter or of a plain
+//! scalar field of one gives one. A form whose check would go on with what
+//! this slice doesn't hold leaves it: the address of an item or a view, or
+//! with `mut` of a read-only place, an argument given with `own`, the
 //! string, bytes and casts a pointer gives, and a copy between a pointer and
 //! a slice. Calls of `ptr::call` and pointer habits not yet checked here
 //! also leave the slice.
@@ -921,30 +921,37 @@ fn (w: mut BodyWorkspace)->address(
     let with_mut: ?ast::ExprRef = borrowed_mut(arena, arg)
     let place: ast::ExprRef = with_mut ?? arg
     let inner: ast::ExprRef = place.strip_parens(arena)
-    let x: String = source_of(src, arena, inner)
-    let kind: ast::ExprKind = arena.expr(inner).kind
-    var found: ?usize = null
-    match kind {
-        ast::ExprKind.Name => found = w.find_local(src, src.spelling(kind.text))
-        // A part of a place stays where the place does.
-        ast::ExprKind.Field, ast::ExprKind.Index => {
-            w.refused = "the address of a field or an item"
-            return BodyError.OutsideSlice
-        }
-        _ => {}
+    let value: ?checked::ExprId = p.first_value
+    if value == null {
+        panic("an address without a checked operand")
     }
-    // A place made here or a parameter given with `mut` is judged as a
-    // borrow first.
-    if with_mut != null && (found == null || w.decls[found].borrowed_param()) {
-        w.refused = "`ptr::of(mut …)` of a place other than a local"
+    let reference: ?ReferencePlace = reference_place(out, value)
+    if reference == null {
+        match arena.expr(inner).kind {
+            ast::ExprKind.Field, ast::ExprKind.Index => {
+                w.refused = "the address of a projection without a supported local root"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    // A place made here or a read-only parameter given with `mut` is
+    // judged as a writable borrow first.
+    if (
+        with_mut != null
+        && (reference == null || w.decls[usize(reference.local)].param == ParamMode.Borrow)
+    ) {
+        w.refused = "`ptr::of(mut …)` of a read-only parameter or a value made here"
         return BodyError.OutsideSlice
     }
-    if found != null && !w.decls[found].borrowed_param() {
-        return try w->local_address(mut out, input, found, with_mut != null)
-    }
-    let ty: String = try w->given_type_name(input, t)
-    if found != null {
-        let name: String = local_name(src, w.decls[found])
+    let x: String = source_of(src, arena, inner)
+    if reference != null {
+        let l: LocalDecl = w.decls[usize(reference.local)]
+        if l.param != ParamMode.Borrow {
+            return try w->local_address(mut out, input, reference, t, with_mut != null)
+        }
+        let name: String = local_name(src, l)
+        let ty: String = input.type_text(l.type)
         diags->add(
             src,
             arena.expr(place).start,
@@ -956,6 +963,7 @@ fn (w: mut BodyWorkspace)->address(
     }
     // A value made here: the fix holds it in a local first, typed where the
     // value doesn't show its type, which a pointer's this slice doesn't tell.
+    let ty: String = try w->given_type_name(input, t)
     if input.pointee(t) != null {
         w.refused = "the address of a raw pointer made where it is written"
         return BodyError.OutsideSlice
@@ -982,24 +990,30 @@ fn (w: mut BodyWorkspace)->address(
     return null
 }
 
-/// The address of local `decl`, with `mut` to change it through: the
-/// local borrowed whole. It counts as a write, as any borrow of it does.
+/// The address of a local place, with `mut` to change it through. It
+/// counts as a write, as any borrow of it does.
 fn (w: mut BodyWorkspace)->local_address(
     out: mut checked::Bodies,
     input: BodyInput,
-    decl: usize,
+    place: ReferencePlace,
+    t: checked::Type,
     with_mut: bool,
 ) checked::ExprId!BodyError {
+    let decl = usize(place.local)
     let l: LocalDecl = w.decls[decl]
+    if l.lies.count != 0 || l.item != null || (with_mut && w.task_borrows.len() != 0) {
+        w.refused = "the address of a view or item, or a mutable address under a task borrow"
+        return BodyError.OutsideSlice
+    }
     if with_mut && !l.mutable {
         w.refused = "`ptr::of(mut …)` of a `let`, which a borrow judges"
         return BodyError.OutsideSlice
     }
-    if !scalar(l.type) && input.pointee(l.type) == null {
-        w.refused = "the address of a local of a type other than an integer, a `bool` or a raw pointer"
+    if !scalar(t) && input.pointee(t) == null {
+        w.refused = "an address pointing to other than an integer, a `bool` or a raw pointer"
         return BodyError.OutsideSlice
     }
-    let pointer: ?checked::Type = try input.body_pointer_to(l.type)
+    let pointer: ?checked::Type = try input.body_pointer_to(t)
     if pointer == null {
         w.refused = "the address of a local whose pointer type the table lacks, which the check would make"
         return BodyError.OutsideSlice
@@ -1009,10 +1023,10 @@ fn (w: mut BodyWorkspace)->local_address(
     w.unsealed = true
     let borrowed: checked::ExprId = out->add_expr(
         checked::Expr{
-            type: l.type,
+            type: t,
             kind: checked::ExprKind.Ref{
-                local: l.local.index - w.locals_base,
-                path: checked::Run<checked::PathStep>{ .. },
+                local: place.local,
+                path: out->add_steps(place.path),
                 copied: false,
             },
             ..
@@ -1054,21 +1068,27 @@ fn (w: BodyWorkspace).returned_address(
                 let place: ast::ExprRef = (borrowed_mut(arena, args[0]) ?? args[0]).strip_parens(
                     arena,
                 )
-                let root: ast::ExprKind = arena.expr(place).kind
+                let root: ast::ExprKind = arena.expr(field_root(arena, place)).kind
                 match root {
                     ast::ExprKind.Name => {
                         let found: ?usize = w.find_local(src, src.spelling(root.text))
-                        if found == null || w.decls[found].borrowed_param() {
+                        if found == null || w.decls[found].param == ParamMode.Mut {
                             return false
                         }
                         let l: LocalDecl = w.decls[found]
                         let name: String = local_name(src, l)
                         let x: String = source_of(src, arena, place)
+                        let lifetime: String
+                        if l.param != null {
+                            lifetime = "a parameter not taken with `mut`, which may be a copy that ends with the function"
+                        } else {
+                            lifetime = "a local, which ends with the function"
+                        }
                         diags->add(
                             src,
                             arena.expr(e).start,
                             "return-address",
-                            "`${name}` is a local, which ends with the function: its address would point at nothing once the function returns",
+                            "`${name}` is ${lifetime}: its address would point at nothing once the function returns",
                             "return `${x}` itself, or take the place as a `mut` parameter, `${name}: mut ${input.type_text(l.type)}`, and return its address",
                         )
                         return true

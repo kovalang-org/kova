@@ -265,7 +265,45 @@ fn (w: mut BodyWorkspace)->field_read(
     v: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    let e: ast::Expr = arena.expr(node)
+    let field: ?MemberField = try w->member_field(
+        src,
+        arena,
+        input,
+        arena.expr(node),
+        out.expr(v).type,
+        false,
+        mut diags,
+    )
+    if field == null {
+        return w->err(mut out)
+    }
+    // Facts of a read of a part of a local are sealed by a later step of
+    // the port.
+    w.unsealed = true
+    return out->add_expr(
+        checked::Expr{
+            type: field.type,
+            kind: checked::ExprKind.Field{ object: v, index: field.index, arm: null },
+            ..
+        },
+    )
+}
+
+struct MemberField {
+    index: u32,
+    type: checked::Type,
+}
+
+/// Lookup and its diagnostics are shared by reads and by paths that write.
+fn (w: mut BodyWorkspace)->member_field(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+    t: checked::Type,
+    write: bool,
+    diags: mut diag::DiagnosticList,
+) ?MemberField!BodyError {
     let object: ast::ExprRef
     let written: ast::Name
     match e.kind {
@@ -275,9 +313,8 @@ fn (w: mut BodyWorkspace)->field_read(
         }
         _ => panic("a field turn on something not a field")
     }
-    let t: checked::Type = out.expr(v).type
     if t == checked::ERR {
-        return w->err(mut out)
+        return null
     }
     let name: String = written.text(src)
     if scalar(t) {
@@ -288,7 +325,7 @@ fn (w: mut BodyWorkspace)->field_read(
             "`${expr_text(src, arena, object)}` is ${diag::an(number_name(t))}, and only a struct has fields",
             "remove `.${name}`",
         )
-        return w->err(mut out)
+        return null
     }
     // An interface's value has the functions its table holds, and no field.
     let iface: ?u32 = input.interface_of(t)
@@ -307,7 +344,7 @@ fn (w: mut BodyWorkspace)->field_read(
             "`${expr_text(src, arena, object)}` is ${diag::an(named)}, an interface, which has functions and no fields",
             own fix,
         )
-        return w->err(mut out)
+        return null
     }
     let s: ?u32 = input.member_index(t)
     if s == null {
@@ -316,23 +353,14 @@ fn (w: mut BodyWorkspace)->field_read(
     }
     let k: ?usize = input.field_on(s, name)
     if k == null {
-        try w->no_field(src, input, e, s, source_of(src, arena, object), written, mut diags)
-        return w->err(mut out)
+        try w->no_field(src, input, e, s, source_of(src, arena, object), written, write, mut diags)
+        return null
     }
     let field_type: checked::Type = input.types.row(s).fields[k].type
     if field_type == checked::ERR {
-        return w->err(mut out)
+        return null
     }
-    // Facts of a read of a part of a local are sealed by a later step of
-    // the port.
-    w.unsealed = true
-    return out->add_expr(
-        checked::Expr{
-            type: field_type,
-            kind: checked::ExprKind.Field{ object: v, index: u32(k), arm: null },
-            ..
-        },
-    )
+    return MemberField{ index: u32(k), type: field_type }
 }
 
 /// Report the field `written`, which record `s` lacks, read from `x`: a
@@ -345,6 +373,7 @@ fn (w: mut BodyWorkspace)->no_field(
     s: u32,
     x: String,
     written: ast::Name,
+    write: bool,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     let name: String = written.text(src)
@@ -368,7 +397,7 @@ fn (w: mut BodyWorkspace)->no_field(
         return
     }
     let callee: Callee = input.attached[usize(k)]
-    if callee.method_without_parens() {
+    if !write && callee.method_without_parens() {
         let end: u32 = written.start + u32(name.len())
         let call: String = "${src.text[usize(e.start)..<usize(end)]}()"
         let piece = diag::Piece{ start: e.start, end: end, text: call.clone(), .. }

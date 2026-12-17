@@ -1,0 +1,301 @@
+//! A place starts at a binding and walks out through its projections.
+//! A write checks the path before its value, without reading the final
+//! field. Borrowing and assignment use the same checked path representation.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct AssignedProjection {
+    path: checked::Run<checked::PathStep>,
+    type: checked::Type,
+}
+
+/// The preceding place of a projection, or null at its root.
+fn place_object(kind: ast::ExprKind) ?ast::ExprRef {
+    match kind {
+        ast::ExprKind.Field => return kind.object
+        _ => return null
+    }
+}
+
+/// The root expression, where only its name or lifetime is needed.
+fn field_root(arena: ast::Arena, place: ast::ExprRef) ast::ExprRef {
+    var root: ast::ExprRef = place.strip_parens(arena)
+    for {
+        let object: ?ast::ExprRef = place_object(arena.expr(root).kind)
+        if object == null {
+            return root
+        }
+        root = object.strip_parens(arena)
+    }
+}
+
+/// Walk to the binding, saving projections in outside-in order.
+fn place_root(arena: ast::Arena, place: ast::ExprRef, path: mut List<ast::ExprRef>) ast::ExprRef {
+    var root: ast::ExprRef = place.strip_parens(arena)
+    for {
+        let object: ?ast::ExprRef = place_object(arena.expr(root).kind)
+        if object == null {
+            return root
+        }
+        path->push(root)
+        root = object.strip_parens(arena)
+    }
+}
+
+struct ReferencePlace {
+    local: u32,
+    path: List<checked::PathStep>,
+}
+
+/// Read the binding and path from the checked operand, without checking it
+/// again. A projection rooted in anything but a local has no path here.
+fn reference_place(bodies: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
+    var path = List<checked::PathStep>.new()
+    var expr: checked::ExprId = value
+    for {
+        let kind: checked::ExprKind = bodies.expr(expr).kind
+        match kind {
+            checked::ExprKind.Field => {
+                path->push(checked::PathStep.Field{ field: kind.index })
+                expr = kind.object
+            }
+            checked::ExprKind.Local => {
+                path[0..<path.len()]->reverse()
+                return ReferencePlace{ local: kind.local, path: own path }
+            }
+            _ => return null
+        }
+    }
+}
+
+/// Start an assignment to a field of a local or parameter. Its fields must
+/// be plain data in this slice; changes to parts of owners need part flow.
+fn (w: mut BodyWorkspace)->field_assignment(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: ast::Assign,
+    scope: ScopeState,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    var path = List<ast::ExprRef>.new()
+    let root: ast::Expr = arena.expr(place_root(arena, a.target, mut path))
+    let name: String
+    match root.kind {
+        ast::ExprKind.Name => name = src.spelling(root.kind.text)
+        _ => {
+            w.refused = "a field assignment rooted in something other than a name"
+            return BodyError.OutsideSlice
+        }
+    }
+    let decl: ?usize = w.find_local(src, name)
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    if decl == null {
+        if (
+            w.constants.find(name) != null
+            || input.functions.get(name) != null
+            || input.record_named(name) != null
+        ) {
+            w.refused = "a field assignment rooted in a constant, function or type"
+            return BodyError.OutsideSlice
+        }
+        try w.unknown_name(src, name, root.start, true, mut diags)
+        return
+    }
+    let local: LocalDecl = w.decls[decl]
+    w->use_local(src, input, decl, root.start, mut diags)
+    var t: checked::Type = local.type
+    var steps = List<checked::PathStep>.new()
+    var j: usize = path.len()
+    for j > 0 {
+        j -= 1
+        let e: ast::Expr = arena.expr(path[j])
+        match e.kind {
+            ast::ExprKind.Field => {
+                if e.kind.colons || e.kind.arrow != null || e.kind.name.text(src) == "error" {
+                    w.refused = "an assignment through `::`, `->` or `.error` written as a field"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => panic("a non-field in a field path")
+        }
+        let field: ?MemberField = try w->member_field(src, arena, input, e, t, true, mut diags)
+        if field == null {
+            w.decls[decl].writes += 1
+            return
+        }
+        t = field.type
+        steps->push(checked::PathStep.Field{ field: field.index })
+    }
+    if (
+        !scalar(t)
+        || (
+            a.op != null
+            && (!t.is_int() || (a.op != ast::BinOp.AddWrap && a.op != ast::BinOp.SubWrap))
+        )
+    ) {
+        w.refused = "a field assignment other than `=`, `+%=` or `-%=` to a scalar"
+        return BodyError.OutsideSlice
+    }
+    if local.item != null || local.named || local.lies.count != 0 {
+        w.refused = "a field assignment through an iterator binding or a named view"
+        return BodyError.OutsideSlice
+    }
+    let initializer: ?ast::ExprRef = local.value
+    if !local.mutable && initializer != null {
+        let k: ast::ExprKind = arena.expr(initializer.strip_parens(arena)).kind
+        match k {
+            ast::ExprKind.Field, ast::ExprKind.Index => {
+                w.refused = "an assignment to a field of a `let` that may hold a copy of a part"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    if local.assigned_call == null {
+        w.decls[decl].assigned_call = first_call(src, arena, a.value)
+    }
+    w.frames->push(
+        CheckFrame.Assign{
+            assign: PendingAssign{
+                decl: u32(decl),
+                op: a.op,
+                at: a.op_start,
+                target: arena.expr(a.target.strip_parens(arena)).start,
+                place: a.target,
+                value: a.value,
+                errors: diags.items.len(),
+                projection: AssignedProjection{ path: out->add_steps(steps), type: t },
+            },
+        },
+    )
+    // `own` on a field's new value is judged by the same move check as a
+    // whole assignment. Its diagnostic for parts isn't in this slice.
+    if past_own(arena, a.value).index != a.value.index {
+        w.refused = "an explicit `own` in a field assignment"
+        return BodyError.OutsideSlice
+    }
+    // Give an untyped literal expression its type, without treating a
+    // typed RHS as an error before the store checks write permission.
+    let hint: ?checked::Type
+    if parser::needs_context(a.value, arena) {
+        hint = t
+    } else {
+        hint = null
+    }
+    w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint, cond: false })
+}
+
+/// The permissions of the root, not the field's type or the root's storage
+/// indirection, say whether a projected assignment can change it.
+fn (w: mut BodyWorkspace)->field_store(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    a: PendingAssign,
+    projection: AssignedProjection,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let decl = usize(a.decl)
+    let l: LocalDecl = w.decls[decl]
+    let name: String = local_name(src, l)
+    let ty: String = input.type_text(l.type)
+    if l.param == ParamMode.Borrow {
+        let receiver: ?diag::Spelling = w.receiver_method
+        let take: String
+        if a.decl == 0 && receiver != null {
+            let short: String = src.spelling(receiver)
+            take = "declare `${short}` on a `mut` value, `fn (${name}: mut ${ty})->${short}(…)`"
+        } else {
+            take = "take it as `mut`, `${name}: mut ${ty}`"
+        }
+        diags->add(
+            src,
+            a.target,
+            "assign-parameter",
+            "`${name}` is a parameter taken read-only, so it can't change, nor can its fields",
+            "copy it into a `var` and change that, as in `var ${name}_copy: ${ty} = ${name}`; or, for the caller to see the change, ${take}",
+        )
+        return
+    }
+    if !l.mutable {
+        diags->add(
+            src,
+            a.target,
+            "assign-let",
+            "`${name}` is declared with `let`, so it can't change, nor can its fields: `let` is deeply immutable",
+            "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
+        )
+        return
+    }
+    if w.task != null {
+        w.refused = "a field assignment of a task result"
+        return BodyError.OutsideSlice
+    }
+    if !w->borrow_met(src, decl, a.target, "assigned", null, mut diags) {
+        w->end_views(decl, a.target, How.Assigned)
+    }
+    let actual: checked::Type = out.expr(v).type
+    if actual == checked::ERR {
+        return
+    }
+    let wanted: checked::Type = projection.type
+    if actual != wanted {
+        if !scalar(actual) {
+            w.refused = "a field assignment of a mismatched non-scalar value"
+            return BodyError.OutsideSlice
+        }
+        let target: String = source_of(src, arena, a.place.strip_parens(arena))
+        let need: String = input.type_text(wanted)
+        let got: String = input.type_text(actual)
+        let fix: String
+        if converts(actual, wanted) {
+            let op: ?ast::BinOp = a.op
+            let symbol: String
+            if op == null {
+                symbol = "="
+            } else {
+                symbol = "${op.symbol()}="
+            }
+            let value: String = converted(src, arena, need, a.value)
+            match arena.expr(a.value).kind {
+                ast::ExprKind.Bool => fix = "write the number, as in `${target} ${symbol} ${value}`"
+                _ => fix = "convert the value, as in `${target} ${symbol} ${value}`"
+            }
+        } else if wanted == checked::BOOL && actual.is_number() {
+            fix = "compare it, as in `${target} = ${expr_text(src, arena, a.value)} != 0`"
+        } else {
+            fix = "assign ${diag::an(need)}; there is no conversion from `${got}`"
+        }
+        diags->add(
+            src,
+            arena.expr(a.value).start,
+            "type-mismatch",
+            "`${target}` is ${diag::an(need)}, but the value is ${diag::an(got)}",
+            own fix,
+        )
+        return
+    }
+    w.unsealed = true
+    w->append(
+        base,
+        checked::Stmt.Assign{
+            assign: checked::Assign{
+                local: l.local.index - w.locals_base,
+                path: projection.path,
+                type: projection.type,
+                op: a.op,
+                value: v,
+                loc: w.loc(src, a.at),
+                ..
+            },
+        },
+    )
+}

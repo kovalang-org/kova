@@ -274,6 +274,7 @@ struct PendingAssign {
     place: ast::ExprRef,
     value: ast::ExprRef,
     errors: usize,
+    projection: ?AssignedProjection = null,
 }
 
 /// Which sides of a binary operator are literal expressions, which take
@@ -543,6 +544,7 @@ pub struct BodyWorkspace {
     /// on a value, exported, an iterator or an operator. A fix that takes a
     /// parameter `own` has other words there.
     fixed_signature: bool = false,
+    receiver_method: ?diag::Spelling = null,
     mem_imported: bool = false,
     /// The arms of a `match` that can never match, by the offset of their
     /// first pattern: they don't count towards whether a path leaves.
@@ -643,6 +645,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.c_mark = null
     w.in_operator = false
     w.fixed_signature = false
+    w.receiver_method = null
     w.mem_imported = false
     w.unsealed = false
     w.failed = null
@@ -739,13 +742,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return walked.error
     }
     // A warning's fix this slice doesn't write leaves the body outside it.
-    let warned: !BodyError = w->warn_unused(
-        source,
-        file.arena,
-        materialized,
-        input,
-        mut diagnostics,
-    )
+    let warned: !BodyError = w->warn_unused(source, file.arena, input, mut diagnostics)
     if warned.error != null {
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         return warned.error
@@ -862,7 +859,10 @@ fn (w: mut BodyWorkspace)->walk(
             w.fixed_signature = (
                 f.on_value || f.exported != null || f.iterator_ || f.operator != null
             )
-            w.name_at = decl.value.name.start
+            if f.on_value {
+                w.receiver_method = f.name.spelling
+            }
+            w.name_at = f.name.start
             // The slice's views are of records that move: a number, a `bool`
             // or plain data returned from a function marked `in` has the
             // existing compiler's other rules.
@@ -1300,8 +1300,23 @@ fn (w: mut BodyWorkspace)->statement(
             let name: String
             match target.kind {
                 ast::ExprKind.Name => name = source.spelling(target.kind.text)
+                ast::ExprKind.Field => {
+                    if through != null {
+                        w.refused = "a whole write through a field"
+                        return BodyError.OutsideSlice
+                    }
+                    return try w->field_assignment(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        a,
+                        scope,
+                        mut diagnostics,
+                    )
+                }
                 _ => {
-                    w.refused = "an assignment to other than a name"
+                    w.refused = "an assignment to other than a name or a field"
                     return BodyError.OutsideSlice
                 }
             }
@@ -1391,6 +1406,7 @@ fn (w: mut BodyWorkspace)->statement(
                         place: a.target,
                         value: a.value,
                         errors: diagnostics.items.len(),
+                        ..
                     },
                 },
             )
@@ -1660,11 +1676,25 @@ fn (w: mut BodyWorkspace)->resume(
         }
         CheckFrame.Assign => {
             let a: PendingAssign = frame.assign
+            w.decls[usize(a.decl)].writes += 1
+            let projection: ?AssignedProjection = a.projection
+            if projection != null {
+                return try w->field_store(
+                    out,
+                    source,
+                    arena,
+                    base,
+                    input,
+                    a,
+                    projection,
+                    v,
+                    mut diagnostics,
+                )
+            }
             // The `spawn` whose result the assignment writes at its block's `}`.
             let task: ?TaskLine = w.task
             w.task = null
             let l: LocalDecl = w.decls[usize(a.decl)]
-            w.decls[usize(a.decl)].writes += 1
             let name: String = local_name(source, l)
             if l.param == ParamMode.Borrow {
                 let t: String = try scalar_type_name(l.type)
@@ -2292,21 +2322,10 @@ fn missing_return(
 fn (w: mut BodyWorkspace)->warn_unused(
     source: diag::Source,
     arena: ast::Arena,
-    function_decl: ast::Decl,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
-    let receiver: ?String
-    match function_decl {
-        ast::Decl.Func => {
-            if function_decl.value.on_value {
-                receiver = function_decl.value.name.text(source).clone()
-            } else {
-                receiver = null
-            }
-        }
-        _ => panic("warnings of no function body")
-    }
+    let receiver: ?diag::Spelling = w.receiver_method
     for i in 0..<w.decls.len() {
         let l: LocalDecl = w.decls[i]
         if l.name == null {
@@ -2354,7 +2373,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
                     } else {
                         args = ""
                     }
-                    fix = "declare it on a read-only value, with a dot: `fn (${name}: ${t}).${receiver}(${args})`, and call it with `.`"
+                    fix = "declare it on a read-only value, with a dot: `fn (${name}: ${t}).${source.spelling(receiver)}(${args})`, and call it with `.`"
                 } else {
                     fix = "take it read-only: `${name}: ${t}`, and pass it without `mut`"
                 }
