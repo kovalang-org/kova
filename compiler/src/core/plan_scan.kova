@@ -140,6 +140,7 @@ const SCAN_KEEP_BYTES: usize = 16384
 enum ScanCallee {
     Direct {
         function: u32,
+        reversed: bool,
     },
     Indirect {
         formals: Run<checked::ValueType>,
@@ -1055,7 +1056,40 @@ fn (p: mut Plan)->statement(
         checked::Stmt.Spawn => {
             p.work->push(ScanFrame.Task{ site: id, stmt: at, turn: TaskTurn.Call })
         }
-        _ => return p.unported(PlanForm.Statement)
+        checked::Stmt.Lock => {
+            let lock_: checked::Lock = st.lock_
+            try p->check_lock(m, s, c, id, lock_.item)
+            p.work->push(ScanFrame.Block{ stmts: lock_.body })
+            p.work->push(ScanFrame.Expr{ expr: lock_.mutex })
+        }
+        checked::Stmt.DebugPrint => return p.unported(PlanForm.Statement)
+    }
+}
+
+/// A lock borrows a mutex in place and binds the protected item by address.
+fn (p: mut Plan)->check_lock(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    item: u32,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let mutex: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+    if mutex == null {
+        return p.bad()
+    }
+    let protected: checked::ValueType = binding_type(
+        rows,
+        s.facts,
+        checked::BindingId{ index: item },
+    )
+    if (
+        mutex.backing != checked::Backing.Place
+        || try p.value_layout(m, checked::ValueType{ source: mutex.source, .. }) == null
+        || try p.value_layout(m, protected) != ValueLayout.Address
+    ) {
+        p->gap(s, id, GapReason.LockPlaceLayout)
     }
 }
 
@@ -1302,11 +1336,11 @@ fn (p: mut Plan)->walk_call(
     id: checked::OccId,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
-    if call.reversed {
-        return p.unported(PlanForm.Call)
+    let through: ?checked::ExprId = call.through
+    if call.reversed && (through != null || call.args.count != 2) {
+        return p.bad()
     }
     p.work->push(ScanFrame.Finish{ occurrence: id })
-    let through: ?checked::ExprId = call.through
     let callee: ScanCallee
     if through == null {
         if call.func >= function_count(m) {
@@ -1314,7 +1348,7 @@ fn (p: mut Plan)->walk_call(
         } else {
             p->request_call(call.func)
         }
-        callee = ScanCallee.Direct{ function: call.func }
+        callee = ScanCallee.Direct{ function: call.func, reversed: call.reversed }
     } else {
         // The callee's fact is after the arguments, despite being evaluated
         // first at run time. Resolve the prototype without scanning either.
@@ -1355,8 +1389,18 @@ fn (p: mut Plan)->argument(
     operand: checked::OccId,
 ) !PlanFault {
     let callee: u32
+    let formal_index: u32
     match target {
-        ScanCallee.Direct => callee = target.function
+        ScanCallee.Direct => {
+            callee = target.function
+            // Reversed operators select formals in reverse. The checked
+            // operands and their boundary rows stay in evaluation order.
+            if target.reversed {
+                formal_index = 1 - ordinal
+            } else {
+                formal_index = ordinal
+            }
+        }
         ScanCallee.Indirect => {
             if ordinal < target.formals.count {
                 let ty: checked::ValueType = (
@@ -1380,13 +1424,13 @@ fn (p: mut Plan)->argument(
     let f: checked::Function = try p.function_row(m, callee)
     let dispatch: ?checked::DispatchSignature = f.dispatch_signature
     if dispatch != null {
-        if ordinal < dispatch.formals.count {
+        if formal_index < dispatch.formals.count {
             try p->argument_backing(
                 m,
                 s,
                 site,
                 boundary_at(m.bodies.fact_rows(), s.facts, site, ordinal),
-                m.value_type_run(dispatch.formals)[usize(ordinal)],
+                m.value_type_run(dispatch.formals)[usize(formal_index)],
                 operand,
             )
         }
@@ -1400,12 +1444,12 @@ fn (p: mut Plan)->argument(
     let callee_facts: checked::Facts = rows.facts(at)
     let callee_template: checked::Template = rows.template(callee_facts.template)
     let formals: checked::Range = callee_template.signature.formals
-    if ordinal >= formals.len {
+    if formal_index >= formals.len {
         return
     }
     let formal: ?checked::ValueRow = rows.value(
         callee_facts,
-        binding_occurrence(formals.start + ordinal),
+        binding_occurrence(formals.start + formal_index),
     )
     if formal == null {
         return p.bad()
@@ -1606,6 +1650,12 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.Func => try p->named_address(m, s, id, k.func)
         checked::ExprKind.Anon => p.work->push(ScanFrame.Closure{ site: id, index: k.anon })
         checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
+        checked::ExprKind.PlaceBound => {
+            if !try p.bound_place(m, s, c, id) {
+                p->gap(s, id, GapReason.BoundPlaceLayout)
+            }
+            p->push_pair(k.call, k.then)
+        }
         checked::ExprKind.PointerCall => return p.unported(PlanForm.ForeignIndirect)
         checked::ExprKind.ForeignCall => {
             let shape: u32 = try p->c_import(String.over(m.text(k.name)))
@@ -1909,6 +1959,38 @@ fn (p: mut Plan)->expression(
         }
         _ => return p.unported(PlanForm.Expression)
     }
+}
+
+/// The call must return an address; the scoped expression forwards the
+/// second operand's representation unchanged. Look past the call's whole
+/// subtree to find the second operand without advancing the walk.
+fn (p: Plan).bound_place(
+    m: checked::Module,
+    s: Scanned,
+    cursor: ScanCursor,
+    id: checked::OccId,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var ahead: ScanCursor = cursor
+    let first: checked::OccId = try p.take(rows, s, mut ahead, checked::Role.Expression)
+    let base: ?checked::ValueRow = rows.value(s.facts, first)
+    if base == null {
+        return false
+    }
+    let address = checked::ValueType{ source: base.source, mode: base.mode }
+    if try p.value_layout(m, address) != ValueLayout.Address {
+        return false
+    }
+    try p.finish(rows, s, mut ahead, first)
+    let tail: checked::OccId = try p.take(rows, s, mut ahead, checked::Role.Expression)
+    let result: ?checked::ValueRow = rows.value(s.facts, tail)
+    let forwarded: ?checked::ValueRow = rows.value(s.facts, id)
+    if result == null || forwarded == null || result.source != forwarded.source {
+        return false
+    }
+    let from = checked::ValueType{ source: result.source, mode: result.mode }
+    let to = checked::ValueType{ source: forwarded.source, mode: forwarded.mode }
+    return try p.value_layout(m, from) != null && try p.same_repr(m, from, to)
 }
 
 /// Two operands, in order.

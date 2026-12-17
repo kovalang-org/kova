@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """Corrupt one compared row at a time and require a difference at that row.
 
-Arguments: [--reader|--foreign] plan_slice, recording std-prefix.image, std source
- directory, and a capture directory. Use --reader with reader_buffer.kova,
- --foreign with c_narrow_args_program, or neither with an unfinished plan.
+Arguments: [--reader|--foreign|--edge PAIR|--constant-run] plan_slice, recording
+ std-prefix.image, std source directory, and a capture directory. Use --reader
+ with reader_buffer.kova, --foreign with c_narrow_args_program, --edge with a
+ call edge such as '(0,1)', or --constant-run with a repeated constant digest.
+ Use no option with an unfinished plan.
 """
 
 from pathlib import Path
@@ -66,6 +68,7 @@ def main():
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     args = sys.argv[1:]
     control = args.pop(0) if args[0].startswith("--") else None
+    edge = args.pop(0) if control == "--edge" else None
     program, prefix, std, source = map(Path, args)
     lines = (source / "graphs.tsv").read_text().splitlines()
     frames = (source / "graphs.rows").read_bytes()
@@ -86,6 +89,24 @@ def main():
     elif control == "--reader":
         reader = ordinal_of(lines, "binding", '"FA0:MA0:10:ByteReader4:read"')
         check("receipt", "binding", reader, new_frames=flip_frame(frames, reader, 0))
+    elif control == "--edge":
+        ordinal = ordinal_of(lines, "edge", edge)
+        key = f"edge\t0\t{ordinal}\t"
+        changed = [f"{key}(0,0)" if line.startswith(key) else line for line in lines]
+        check("receipt", "edge", ordinal, new_lines=changed)
+    elif control == "--constant-run":
+        seen = set()
+        for line in lines:
+            if not line.startswith("plan-constant\t0\t"):
+                continue
+            kind, _, ordinal, digest = line.split("\t")
+            if digest in seen:
+                at = int(ordinal)
+                check("receipt", kind, at, new_frames=flip_frame(frames, at, 0))
+                break
+            seen.add(digest)
+        else:
+            raise SystemExit("no separate constant rows with the same digest")
     elif control is None:
         lane = 0xFFFFFFFF
         check("sweep", "lane", lane, new_frames=flip_frame(frames, lane, 0))
