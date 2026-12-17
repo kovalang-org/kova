@@ -90,6 +90,8 @@ pub enum GapReason implements std::Equality {
     UnresolvedCallEntry,
     BlockResult,
     AggregateArrayFill,
+    BorrowedArrayItem,
+    ConstantArrayLayout,
     CloneOperandLayout,
     /// A formal of `main` startup has no value for.
     StartupParameter,
@@ -108,6 +110,7 @@ pub enum GapReason implements std::Equality {
     CleanupTargetLayout,
     ReplacementTargetType,
     PartialReplacementLayout,
+    PartTakeWithoutOwner,
     InterfaceArgumentLayout,
     ArgumentCopyLayout,
     ArgumentBacking,
@@ -121,6 +124,12 @@ pub enum GapReason implements std::Equality {
     OptionalMatchSubject,
     BorrowedLiteralIndirectField,
     ContiguousRunLayout,
+    SnapshotRunSource,
+    SnapshotRunItem,
+    ListBackingAcquisition,
+    ListBackingLayout,
+    ItemTransferRun,
+    ItemAdoption,
     ContiguousRunItemLayout,
     DescriptorElementType,
     BuiltInIterationLayout,
@@ -151,6 +160,7 @@ pub enum GapReason implements std::Equality {
     TypeConstant,
     IfExpression,
     OptionalNumericConversion,
+    DecimalParse,
     OptionalPlaceFromCopy,
     ForeignPointerOperandLayout,
     ForeignPointerRetypeLayout,
@@ -161,6 +171,13 @@ pub enum GapReason implements std::Equality {
     IterationArrayBackingProjection,
     RunCopyErrorProjection,
     RunCopyLayout,
+    NamedAddressPrototype,
+    CallbackFacts,
+    CallbackPrototype,
+    CallbackCaptureFacts,
+    CallbackCaptureLayout,
+    CallbackOperandLayout,
+    IndirectPrototype,
 }
 
 /// A gap: what core can't build and where. `function` is the body it is in,
@@ -169,6 +186,7 @@ pub enum GapReason implements std::Equality {
 pub struct PlanGap {
     pub function: ?u32,
     pub occurrence: ?checked::OccId,
+    pub lexical: ?u32 = null,
     pub reason: GapReason,
 }
 
@@ -194,13 +212,11 @@ pub enum PlanForm implements std::Equality {
     /// can't enumerate (a `List` without an item type, an owner without
     /// its checked cleanup).
     Cleanup,
-    /// Anonymous functions.
-    Anonymous,
     /// A statement kind this port does not scan.
     Statement,
     /// An expression kind this port does not scan.
     Expression,
-    /// A call through a value, or a function-backed assignment.
+    /// A call with an operand order not scanned here.
     Call,
     /// An operand read through a projection, or a boundary with an item run.
     Operand,
@@ -224,10 +240,9 @@ pub fn (f: PlanForm).text() String {
         PlanForm.Signature => return "an iterator or foreign-convention signature"
         PlanForm.Layout => return "a value layout not derived here"
         PlanForm.Cleanup => return "a cleanup of live parts or one discovery can't enumerate"
-        PlanForm.Anonymous => return "anonymous functions"
         PlanForm.Statement => return "a statement form not scanned here"
         PlanForm.Expression => return "an expression form not scanned here"
-        PlanForm.Call => return "a call through a value or a function-backed assignment"
+        PlanForm.Call => return "a call or adaptation not planned here"
         PlanForm.Operand => return "a projected operand or an item-run boundary"
         PlanForm.Summaries => return "replayed body summaries"
         PlanForm.Display => return "a display recipe not planned here"
@@ -281,14 +296,20 @@ pub struct Plan {
     text_pieces: List<bool> = List<bool>.new(),
     /// The operand the body's `return` being scanned gives back.
     output_input: ?checked::OccId = null,
+    owning_items: ?checked::OccId = null,
+    constants: PlanConstants = PlanConstants{ .. },
     /// Recipes discovery enumerated without planning them, in order.
     discovery: List<String> = List<String>.new(),
+    closures: ClosurePlans = ClosurePlans{ .. },
     /// Core's extents of the image's named types (`plan_extents.kova`).
     extents: Extents,
     outlines: List<IteratorOutline> = List<IteratorOutline>.new(),
     transport: TransportPlans = TransportPlans{ .. },
     clones: ClonePlans = ClonePlans{ .. },
     keys: KeyPlans = KeyPlans{ .. },
+    recipe_walk: RecipeWalk = RecipeWalk{ .. },
+    visits: List<RecipeVisit> = List<RecipeVisit>.new(),
+    runners: [3]bool = [false, false, false],
 }
 
 pub fn Plan.new() Plan {
@@ -330,6 +351,9 @@ pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanF
     if image == null {
         return PlanFault.BadImage{ function: null }
     }
+    for thunk in m.thunk_run(image.thunks) {
+        p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
+    }
     let main: ?u32 = image.main
     if main == null {
         return PlanFault.Unported{ form: PlanForm.ImageKind, function: null }
@@ -351,6 +375,7 @@ pub fn (p: mut Plan)->program(m: checked::Module, settings: PlanSettings) !PlanF
         try p->startup_error(m, main, ret)
     }
     try p->discover(m)
+    p->plan_visits()
 }
 
 /// Startup shows and cleans up an error `main` returns beside nothing or a
@@ -465,12 +490,17 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.root_error = false
     p.discovery->clear()
     p.outlines->clear()
+    p.closures->clear()
+    p.constants->clear()
     p.transport.by_shape->clear()
     p.transport.homes->clear()
     p.clones.known->clear()
     p.clones.recipes->clear()
     p.keys.known->clear()
     p.keys.recipes->clear()
+    p.recipe_walk->clear()
+    p.visits->clear()
+    p.runners = [false, false, false]
     p.text_pieces->clear()
     p.output_input = null
     p.prefix_functions->clear()
@@ -646,10 +676,7 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     if f.pack_flags != null {
         return
     }
-    if row.anons.count != 0 {
-        return p.unported(PlanForm.Anonymous)
-    }
-    try p->scan(m, slot, row, facts, template, ret)
+    try p->scan(m, scan_context(m, slot, row, at, ret, null), row)
 }
 
 /// A std heap NaN check, whose body is a recipe.
@@ -674,7 +701,7 @@ fn placeholder(m: checked::Module, row: checked::Body) bool {
 }
 
 fn (p: mut Plan)->gap_entry(function: u32, reason: GapReason) {
-    p.gaps->push(PlanGap{ function: function, occurrence: null, reason: reason })
+    p.gaps->push(PlanGap{ function: function, occurrence: null, reason: reason, .. })
 }
 
 /// The prototype and result home of an entry with checked binding facts.
@@ -736,20 +763,10 @@ fn (p: mut Plan)->entry_shape(
         if ty == null {
             return p.bad()
         }
-        let formal: ?ValueLayout = try p.value_layout(
-            m,
-            checked::ValueType{ source: ty.source, mode: ty.mode },
-        )
-        if formal == null {
+        if !try p->append_formal(m, checked::ValueType{ source: ty.source, mode: ty.mode }) {
             p.shapes.lanes->keep_first(usize(start))
             return null
         }
-        let lane: ?Lane = formal.lane_for()
-        if lane == null {
-            p.shapes.lanes->keep_first(usize(start))
-            return null
-        }
-        p.shapes.lanes->push(lane)
     }
     let result_lane: ?Lane
     if producer {
@@ -765,6 +782,24 @@ fn (p: mut Plan)->entry_shape(
         try p->plan_transport(m, shape, facts, sig, result_type, home)
     }
     return shape
+}
+
+/// A scoped callback travels as two lanes; every other formal takes one.
+fn (p: mut Plan)->append_formal(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null {
+        return false
+    }
+    if layout == ValueLayout.Callback {
+        p.shapes.lanes->append([Lane.Ptr, Lane.Ptr])
+        return true
+    }
+    let lane: ?Lane = layout.lane_for()
+    if lane == null {
+        return false
+    }
+    p.shapes.lanes->push(lane)
+    return true
 }
 
 /// Commit the argument lanes appended since `start` as one prototype.
@@ -796,6 +831,7 @@ pub enum ValueLayout implements std::Equality {
     },
     Address,
     NullableAddress,
+    Callback,
     Home {
         size: u64,
         alignment: u64,
@@ -812,7 +848,7 @@ pub fn (l: ValueLayout).is_home() bool {
 /// The lane a value of this layout travels in: none for `Unit`.
 pub fn (l: ValueLayout).lane_for() ?Lane {
     match l {
-        ValueLayout.Unit => return null
+        ValueLayout.Unit, ValueLayout.Callback => return null
         ValueLayout.Lane => return l.lane
         _ => return Lane.Ptr
     }
@@ -829,6 +865,7 @@ fn (l: ValueLayout).extent() checked::Layout {
         ValueLayout.Address, ValueLayout.NullableAddress => {
             return checked::Layout{ size: 8, align: 8 }
         }
+        ValueLayout.Callback => return checked::Layout{ size: 16, align: 8 }
         ValueLayout.Home => return checked::Layout{ size: l.size, align: l.alignment }
     }
 }
@@ -892,6 +929,7 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
         checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => {
             return try p.stored_address(m, source)
         }
+        checked::Mode.Callback => return ValueLayout.Callback
         checked::Mode.Value, checked::Mode.Copy => {}
         checked::Mode.ReadView, checked::Mode.WriteView => view = true
         checked::Mode.ItemRun => {

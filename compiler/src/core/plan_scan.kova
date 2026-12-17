@@ -38,16 +38,17 @@ enum ScanFrame {
         run: checked::Run<checked::Block>,
         next: u32,
     },
-    /// A direct call's operands, from `next`.
+    /// A call's operands, from `next`.
     Args {
         site: checked::OccId,
-        call: checked::Call,
+        args: checked::ExprRun,
+        callee: ScanCallee,
         next: u32,
     },
     /// An operand just scanned, and the formal it binds.
     Bound {
         site: checked::OccId,
-        callee: u32,
+        callee: ScanCallee,
         ordinal: u32,
         operand: checked::OccId,
     },
@@ -87,6 +88,19 @@ enum ScanFrame {
         source: checked::OccId,
         destination: checked::OccId,
     },
+    Closure {
+        site: checked::OccId,
+        index: u32,
+    },
+    ArrayEnd {
+        outer: ?checked::OccId,
+    },
+    Resume {
+        owning_items: ?checked::OccId,
+        lexical: ?u32,
+        cursor: ScanCursor,
+        output: ?checked::OccId,
+    },
     /// Leave a subtree: the cursor moves past what it didn't take.
     Finish {
         occurrence: checked::OccId,
@@ -99,44 +113,93 @@ const SCAN_FRAME_BYTES: usize = 56
 /// Bytes of frames kept between images.
 const SCAN_KEEP_BYTES: usize = 16384
 
+enum ScanCallee {
+    Direct {
+        function: u32,
+    },
+    Indirect {
+        formals: Run<checked::ValueType>,
+    },
+}
+
 /// What one body's scan reads.
 struct Scanned {
     function: u32,
+    lexical: ?u32,
+    anons: checked::Run<checked::Anon>,
     facts: checked::Facts,
     template: checked::Template,
     /// The body's result as its signature gives it.
     result: checked::ValueType,
 }
 
-/// Scan the body of `function`, its checked `row` with `facts`.
-fn (p: mut Plan)->scan(
+fn scan_context(
     m: checked::Module,
     function: u32,
     row: checked::Body,
-    facts: checked::Facts,
-    template: checked::Template,
+    at: checked::FactsId,
     ret: checked::Type,
-) !PlanFault {
-    let s = Scanned{
+    lexical: ?u32,
+) Scanned {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let template: checked::Template = rows.template(facts.template)
+    return Scanned{
         function: function,
+        lexical: lexical,
+        anons: row.anons,
         facts: facts,
         template: template,
         result: checked::ValueType{ source: ret, mode: template.signature.result.mode },
     }
-    p.output_input = null
-    try p->scan_cleanup(m, s)
-    for n in 0..<template.binding_count {
-        let id = checked::OccId{ index: n + 1 }
-        try p->check_value(m, s, id)
-    }
-    var cursor = ScanCursor{ next: template.binding_count + 1 }
+}
+
+/// Scan one requested function and any closures encountered in it.
+fn (p: mut Plan)->scan(m: checked::Module, s: Scanned, row: checked::Body) !PlanFault {
     let base: usize = p.work.len()
-    p.work->push(ScanFrame.Stmts{ run: row.stmts, next: 0 })
-    let walked: !PlanFault = p->walk(m, s, mut cursor, base)
+    let walked: !PlanFault = p->walk(m, s, row, base)
     if walked.error != null {
         p.work->cut(base)
         return walked.error
     }
+}
+
+fn (p: mut Plan)->start_scan(
+    m: checked::Module,
+    s: Scanned,
+    row: checked::Body,
+) ScanCursor!PlanFault {
+    p.output_input = null
+    p.owning_items = null
+    try p->scan_cleanup(m, s)
+    for n in 0..<s.template.binding_count {
+        try p->check_value(m, s, binding_occurrence(n))
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var c = ScanCursor{ next: s.template.binding_count + 1 }
+    // Capture operands occupy a prefix of the enclosing body's rows. They
+    // supply bindings to the closure; they are not evaluated as statements.
+    for anon in m.bodies.anon_run(s.anons) {
+        for _ in 0..<anon.captures.count {
+            let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
+            try p.finish(rows, s, mut c, id)
+        }
+    }
+    p.work->push(ScanFrame.Stmts{ run: row.stmts, next: 0 })
+    return c
+}
+
+fn (p: Plan).closure_context(m: checked::Module, function: u32, entry: u32) Scanned!PlanFault {
+    let lexical: ?LexicalClosure = p.closures.rows[usize(entry)].lexical
+    if lexical == null {
+        return p.bad()
+    }
+    let row: checked::Body = m.bodies.body(lexical.anon.body)
+    let at: ?checked::FactsId = row.facts
+    if at == null {
+        return p.bad()
+    }
+    return scan_context(m, function, row, at, lexical.anon.ret ?? checked::VOID, entry)
 }
 
 /// The body's cleanup facts: item-run prefixes it takes, the actions its
@@ -232,7 +295,7 @@ fn (p: mut Plan)->scan_cleanup(m: checked::Module, s: Scanned) !PlanFault {
         }
         let covered: bool
         if place != null {
-            covered = try p->require_partial(m, facts, place, null, ty)
+            covered = try p->require_partial(m, s, place, null, ty)
         } else {
             covered = try p->require_drop(m, ty)
         }
@@ -249,55 +312,10 @@ fn (p: mut Plan)->scan_cleanup(m: checked::Module, s: Scanned) !PlanFault {
             p->gap(s, r.site, GapReason.ReplacementTargetType)
             continue
         }
-        if (
-            !try p->require_partial(
-                m,
-                facts,
-                r.root,
-                r.site,
-                checked::ValueType{ source: source, .. },
-            )
-        ) {
+        if !try p->require_partial(m, s, r.root, r, checked::ValueType{ source: source, .. }) {
             p->gap(s, r.site, GapReason.PartialReplacementLayout)
         }
     }
-}
-
-/// The cleanup of `ty` held at `root`, of the parts its body tracks; at a
-/// replacement `site`, of those the replacement leaves. With no such part
-/// it is the whole value's.
-fn (p: mut Plan)->require_partial(
-    m: checked::Module,
-    facts: checked::Facts,
-    root: checked::PlaceId,
-    site: ?checked::OccId,
-    ty: checked::ValueType,
-) bool!PlanFault {
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    var paths: u32 = tracked_paths(rows, facts, root)
-    if site != null {
-        for r in rows.replacement_rows(rows.template(facts.template)) {
-            if r.site == site {
-                paths = r.descendants.len
-                break
-            }
-        }
-    }
-    if paths == 0 {
-        return try p->require_drop(m, ty)
-    }
-    // A tree of the parts still live: not planned here.
-    return p.unported(PlanForm.Cleanup)
-}
-
-/// How many part paths the body tracks under `root`.
-fn tracked_paths(rows: checked::FactRows, facts: checked::Facts, root: checked::PlaceId) u32 {
-    for row in rows.tracked_parts_rows(rows.template(facts.template)) {
-        if row.root == root {
-            return row.paths.len
-        }
-    }
-    return 0
 }
 
 /// The type of binding `id`'s value.
@@ -634,7 +652,14 @@ fn (p: Plan).finish(
     c.next = row.end
 }
 
-fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: usize) !PlanFault {
+fn (p: mut Plan)->walk(
+    m: checked::Module,
+    root: Scanned,
+    row: checked::Body,
+    base: usize,
+) !PlanFault {
+    var s: Scanned = root
+    var c: ScanCursor = try p->start_scan(m, s, row)
     let b: checked::Bodies = m.bodies
     let rows: checked::FactRows = b.fact_rows()
     for p.work.len() > base {
@@ -680,17 +705,22 @@ fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: 
                 }
             }
             ScanFrame.Args => {
-                let args: []checked::ExprId = b.item_run(frame.call.args)
-                if frame.next < frame.call.args.count {
+                let args: []checked::ExprId = b.item_run(frame.args)
+                if frame.next < frame.args.count {
                     let ordinal: u32 = frame.next
                     p.work->push(
-                        ScanFrame.Args{ site: frame.site, call: frame.call, next: ordinal + 1 },
+                        ScanFrame.Args{
+                            site: frame.site,
+                            args: frame.args,
+                            callee: frame.callee,
+                            next: ordinal + 1,
+                        },
                     )
                     try p->check_boundary(m, s, frame.site, ordinal, checked::BoundaryRole.Argument)
                     p.work->push(
                         ScanFrame.Bound{
                             site: frame.site,
-                            callee: frame.call.func,
+                            callee: frame.callee,
                             ordinal: ordinal,
                             operand: checked::OccId{ index: c.next },
                         },
@@ -745,13 +775,47 @@ fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: 
             }
             ScanFrame.Pieces => try p->piece(m, s, c, frame.site, frame.run, frame.next)
             ScanFrame.InterpEnd => try p->interpolation_end(m, s, frame.site, frame.out)
+            ScanFrame.Closure => {
+                let entry: ?u32 = try p->lexical_entry(m, s, frame.site, frame.index)
+                if entry != null {
+                    let closure: ?LexicalClosure = p.closures.rows[usize(entry)].lexical
+                    if closure == null {
+                        return p.bad()
+                    }
+                    let body: checked::Body = b.body(closure.anon.body)
+                    p.work->push(
+                        ScanFrame.Resume{
+                            owning_items: p.owning_items,
+                            lexical: s.lexical,
+                            cursor: c,
+                            output: p.output_input,
+                        },
+                    )
+                    s = try p.closure_context(m, root.function, entry)
+                    c = try p->start_scan(m, s, body)
+                }
+            }
+            ScanFrame.ArrayEnd => p.owning_items = frame.outer
+            ScanFrame.Resume => {
+                let lexical: ?u32 = frame.lexical
+                if lexical == null {
+                    s = root
+                } else {
+                    s = try p.closure_context(m, root.function, lexical)
+                }
+                c = frame.cursor
+                p.output_input = frame.output
+                p.owning_items = frame.owning_items
+            }
             ScanFrame.Finish => try p.finish(rows, s, mut c, frame.occurrence)
         }
     }
 }
 
 fn (p: mut Plan)->gap(s: Scanned, id: checked::OccId, reason: GapReason) {
-    p.gaps->push(PlanGap{ function: s.function, occurrence: id, reason: reason })
+    p.gaps->push(
+        PlanGap{ function: s.function, occurrence: id, lexical: s.lexical, reason: reason },
+    )
 }
 
 fn (p: mut Plan)->statement(
@@ -903,6 +967,7 @@ fn (p: mut Plan)->statement(
             p.work->push(ScanFrame.Blocks{ run: mt.blocks, next: 0 })
             p.work->push(ScanFrame.Expr{ expr: mt.subject })
         }
+        checked::Stmt.AdoptRun => try p->adopt_items(m, s, id, st.run, st.destination)
         _ => return p.unported(PlanForm.Statement)
     }
 }
@@ -1070,8 +1135,9 @@ fn (p: mut Plan)->check_boundary(
         p->gap(s, id, GapReason.BoundaryFactAbsent)
         return
     }
-    if row.items != null {
-        return p.unported(PlanForm.Operand)
+    let items: ?checked::ItemAdaptation = row.items
+    if items != null {
+        try p->item_boundary(m, s, id, row.input, items)
     }
     let adj: checked::Adjustment = row.adjustment
     let write_back: bool = (
@@ -1136,18 +1202,46 @@ fn (p: mut Plan)->call(
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Call)
-    // A call through a value resolves its prototype; one with reversed
-    // operands binds them to the other formal.
-    if call.through != null || call.reversed {
+    if call.reversed {
         return p.unported(PlanForm.Call)
     }
     p.work->push(ScanFrame.Finish{ occurrence: id })
-    if call.func >= function_count(m) {
-        p->gap(s, id, GapReason.UnresolvedCallEntry)
+    let through: ?checked::ExprId = call.through
+    let callee: ScanCallee
+    if through == null {
+        if call.func >= function_count(m) {
+            p->gap(s, id, GapReason.UnresolvedCallEntry)
+        } else {
+            p->request_call(call.func)
+        }
+        callee = ScanCallee.Direct{ function: call.func }
     } else {
-        p->request_call(call.func)
+        // The callee's fact is after the arguments, despite being evaluated
+        // first at run time. Resolve the prototype without scanning either.
+        var after: ScanCursor = c
+        for _ in 0..<call.args.count {
+            let arg: checked::OccId = try p.take(rows, s, mut after, checked::Role.Expression)
+            try p.finish(rows, s, mut after, arg)
+        }
+        let site: checked::OccId = try p.take(rows, s, mut after, checked::Role.Expression)
+        let value: ?checked::ValueRow = rows.value(s.facts, site)
+        if value == null {
+            return p.bad()
+        }
+        let proto: ?CallablePlan = try p->callable(m, value.source)
+        if proto == null || proto.formals.count != call.args.count {
+            p->gap(s, id, GapReason.IndirectPrototype)
+        }
+        let formals: Run<checked::ValueType>
+        if proto == null {
+            formals = Run<checked::ValueType>{ .. }
+        } else {
+            formals = proto.formals
+        }
+        callee = ScanCallee.Indirect{ formals: formals }
+        p.work->push(ScanFrame.Expr{ expr: through })
     }
-    p.work->push(ScanFrame.Args{ site: id, call: call, next: 0 })
+    p.work->push(ScanFrame.Args{ site: id, args: call.args, callee: callee, next: 0 })
 }
 
 /// An operand bound to a direct call's formal: the formal takes it as
@@ -1156,10 +1250,30 @@ fn (p: mut Plan)->argument(
     m: checked::Module,
     s: Scanned,
     site: checked::OccId,
-    callee: u32,
+    target: ScanCallee,
     ordinal: u32,
     operand: checked::OccId,
 ) !PlanFault {
+    let callee: u32
+    match target {
+        ScanCallee.Direct => callee = target.function
+        ScanCallee.Indirect => {
+            if ordinal < target.formals.count {
+                let ty: checked::ValueType = (
+                    p.closures.formals[usize(target.formals.start + ordinal)]
+                )
+                try p->argument_backing(
+                    m,
+                    s,
+                    site,
+                    boundary_at(m.bodies.fact_rows(), s.facts, site, ordinal),
+                    ty,
+                    operand,
+                )
+            }
+            return
+        }
+    }
     if callee >= function_count(m) {
         return
     }
@@ -1235,6 +1349,12 @@ fn (p: mut Plan)->argument_backing(
     }
     let row: ?checked::Boundary = boundary
     if row == null {
+        return
+    }
+    if formal == ValueLayout.Callback {
+        if given.mode != checked::Mode.Callback {
+            try p->dynamic_callback(m, s, site, dest, given)
+        }
         return
     }
     let copied: ?checked::ValueType = try p.copied_argument_type(m, row, dest)
@@ -1380,6 +1500,8 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.rhs })
             p.work->push(ScanFrame.Expr{ expr: k.lhs })
         }
+        checked::ExprKind.Func => try p->named_address(m, s, id, k.func)
+        checked::ExprKind.Anon => p.work->push(ScanFrame.Closure{ site: id, index: k.anon })
         checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
         // Success of a result: the value it holds, if any, is its operand.
         checked::ExprKind.Ok => {
@@ -1387,6 +1509,17 @@ fn (p: mut Plan)->expression(
             if operand != null {
                 p.work->push(ScanFrame.Expr{ expr: operand })
             }
+        }
+        checked::ExprKind.Taken => {
+            p->check_part_take(rows, s, id)
+            let projection: ?checked::ExprId = k.projection
+            if projection != null {
+                p.work->push(ScanFrame.Expr{ expr: projection })
+            }
+        }
+        checked::ExprKind.TakenFrom => {
+            p->check_part_take(rows, s, id)
+            p.work->push(ScanFrame.Expr{ expr: k.object })
         }
         checked::ExprKind.Moved,
         checked::ExprKind.Null,
@@ -1403,6 +1536,28 @@ fn (p: mut Plan)->expression(
         }
         checked::ExprKind.Wrap => {
             try p->wrap(m, s, c, id, returned)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.Parse => {
+            let operand = checked::OccId{ index: c.next }
+            let input: ?checked::ValueRow = rows.value(s.facts, operand)
+            let result: ?checked::ValueRow = rows.value(s.facts, id)
+            if input == null || result == null {
+                return p.bad()
+            }
+            let shape: ValueShape = try p.value_shape(
+                m,
+                checked::ValueType{ source: input.source, mode: input.mode },
+            )
+            match shape {
+                ValueShape.String => {
+                    if result.source != checked::TYPE_F64.optional() {
+                        p->gap(s, id, GapReason.DecimalParse)
+                    }
+                }
+                _ => p->gap(s, id, GapReason.DecimalParse)
+            }
+            try p->require_owner_disposition(m, s, operand)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.CheckedConvert => {
@@ -1519,6 +1674,41 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.Try => {
             if k.ret == null {
                 return p.unported(PlanForm.Expression)
+            }
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.ArrayLit => {
+            if x.constant_array {
+                try p->constant_array(m, s, id, at, k.items)
+            } else {
+                let value: ?checked::ValueRow = rows.value(s.facts, id)
+                if value == null {
+                    return p.bad()
+                }
+                if try p.needs_drop(
+                    m,
+                    checked::ValueType{ source: value.source, mode: value.mode },
+                ) {
+                    p.work->push(ScanFrame.ArrayEnd{ outer: p.owning_items })
+                    p.owning_items = id
+                }
+                p.work->push(ScanFrame.Exprs{ run: k.items, next: 0 })
+            }
+        }
+        checked::ExprKind.BorrowedItems => {
+            try p->borrowed_items(m, s, c, id, k.items.count)
+            p.work->push(ScanFrame.Exprs{ run: k.items, next: 0 })
+        }
+        checked::ExprKind.OwnItems => {
+            let source: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+            if source == null {
+                return p.bad()
+            }
+            if (
+                try p.run_layout(m, checked::ValueType{ source: source.source, mode: source.mode })
+                == null
+            ) {
+                p->gap(s, id, GapReason.ItemTransferRun)
             }
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }

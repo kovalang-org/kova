@@ -21,6 +21,27 @@ pub struct PlanRow {
 /// continues with the private bindings the image's code addresses.
 pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<PlanRow>) {
     var n: u32 = first
+    for row in p.constants.rows {
+        var w = Words{ .. }
+        w->word(u32(row.type.source.word() & 0xffffffff))
+        w->word(u32(row.type.source.word() >> 32))
+        w->word(u32(mode_index(row.type.mode)))
+        let data: ?StaticRow = row.data
+        w->flag(data != null)
+        if data != null {
+            w->word(data.bytes.count)
+            w.bytes->append(p.constants.bytes[usize(data.bytes.start)..<data.bytes.end()])
+            w->word(data.alignment)
+            w->word(data.texts.count)
+            for t in p.constants.texts[usize(data.texts.start)..<data.texts.end()] {
+                w->word(t.offset)
+                w->word(t.bytes.count)
+                w.bytes->append(p.constants.bytes[usize(t.bytes.start)..<t.bytes.end()])
+            }
+        }
+        out->push(PlanRow{ text: "plan-constant\t${lane}\t${n}\t", frame: own w.bytes })
+        n += 1
+    }
     for k, root in p.roots {
         let e: ?u32 = p.index.get(root)
         let entry: String
@@ -54,8 +75,22 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         out->push(PlanRow{ text: "edge\t${lane}\t${n}\t(${edge[0]},${edge[1]})", .. })
         n += 1
     }
+    var closure_ordinal: u32 = 0
+    for closure in p.closures.rows {
+        if closure.shape != null {
+            out->push(
+                PlanRow{
+                    text: "closure\t${lane}\t${n}\t(${closure_ordinal},(\"core closure\",${quoted(closure.name)}))",
+                    ..
+                },
+            )
+            closure_ordinal += 1
+            n += 1
+        }
+    }
     for k, outline in p.outlines {
-        let name: String = "${outline.pass.site.index}_${String.over(p.identity(m, outline.function))}"
+        var name: String = "${outline.pass.site.index}_"
+        p.append_owner_spelling(m, outline.function, outline.lexical, mut name)
         out->push(
             PlanRow{
                 text: "outline\t${lane}\t${n}\t(${k},(\"core continuation\",${quoted(name)}))",
@@ -81,9 +116,12 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         n += 1
     }
-    for name in p.clones.recipes {
+    for recipe in p.clones.recipes {
         out->push(
-            PlanRow{ text: "clone-recipe\t${lane}\t${n}\t(\"core clone\",${quoted(name)})", .. },
+            PlanRow{
+                text: "clone-recipe\t${lane}\t${n}\t(\"core clone\",${quoted(recipe.name)})",
+                ..
+            },
         )
         n += 1
     }
@@ -91,6 +129,15 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         out->push(
             PlanRow{
                 text: "display-recipe\t${lane}\t${n}\t(${quoted(DISPLAY_SCOPE)},${quoted(entry.name)})",
+                ..
+            },
+        )
+        n += 1
+    }
+    for visit in p.visits {
+        out->push(
+            PlanRow{
+                text: "visit-recipe\t${lane}\t${n}\t((\"core visit\",${quoted(visit.name)}),${visit.runner.text()},${visit.recipe})",
                 ..
             },
         )
@@ -117,7 +164,7 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         } else {
             occurrence = "null"
         }
-        let text = "gap\t${lane}\t${n}\t(${quoted(p.gap_entry_name(m, g))},${quoted(g.reason.text())},${occurrence},"
+        let text = "gap\t${lane}\t${n}\t(${p.quoted_gap_entry(m, g)},${quoted(g.reason.text())},${occurrence},"
         out->push(PlanRow{ text: own text, frame: own w.bytes })
         return
     }
@@ -183,8 +230,17 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         }
         k += 1
     }
-    for name in p.clones.recipes {
-        n = internal_binding(mut out, lane, n, k, "core clone", name, DISPLAY_SHAPE[0..], null)
+    for recipe in p.clones.recipes {
+        n = internal_binding(
+            mut out,
+            lane,
+            n,
+            k,
+            "core clone",
+            recipe.name,
+            DISPLAY_SHAPE[0..],
+            null,
+        )
         k += 1
     }
     for entry in p.display.entry_rows() {
@@ -200,6 +256,60 @@ pub fn (p: Plan).tape(m: checked::Module, lane: u32, first: u32, out: mut List<P
         )
         k += 1
     }
+    for runner in RUNNER_ORDER {
+        if !p.runners[runner.index()] {
+            continue
+        }
+        if runner == RecipeRunner.Hash {
+            n = internal_binding(
+                mut out,
+                lane,
+                n,
+                k,
+                "core walk",
+                runner.text(),
+                DISPLAY_SHAPE[0..],
+                WORD,
+            )
+        } else {
+            let params: [3]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr]
+            n = internal_binding(
+                mut out,
+                lane,
+                n,
+                k,
+                "core walk",
+                runner.text(),
+                params,
+                runner.walk_result(),
+            )
+        }
+        k += 1
+    }
+    for visit in p.visits {
+        var params: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD]
+        if visit.runner == RecipeRunner.Hash {
+            params[2] = WORD
+        }
+        n = internal_binding(
+            mut out,
+            lane,
+            n,
+            k,
+            "core visit",
+            visit.name,
+            params,
+            visit.runner.walk_result(),
+        )
+        k += 1
+    }
+}
+
+fn (runner: RecipeRunner).walk_result() ?Lane {
+    if runner == RecipeRunner.Equal {
+        return Lane.Bool
+    }
+    return null
 }
 
 /// The lanes of the cleanup runner (stack, step, address, item), its
@@ -261,20 +371,31 @@ fn (p: Plan).identity(m: checked::Module, function: u32) []u8 in m {
 }
 
 /// The name a gap reports: its function's, or the image's.
-fn (p: Plan).gap_entry_name(m: checked::Module, g: PlanGap) []u8 in m {
+fn (p: Plan).quoted_gap_entry(m: checked::Module, g: PlanGap) String {
+    let lexical: ?u32 = g.lexical
+    if lexical != null {
+        return quoted(p.closures.rows[usize(lexical)].name)
+    }
     let function: ?u32 = g.function
     if function == null {
-        return "image"
+        return quoted("image")
     }
     let f: checked::Function!PlanFault = p.function_row(m, function)
     if f.error != null {
         panic("a gap names a function without a row")
     }
-    return m.text(f.name)
+    return quoted(m.text(f.name))
 }
 
 pub fn (r: GapReason).text() String {
     match r {
+        GapReason.NamedAddressPrototype => return "function address prototype or adaptation"
+        GapReason.CallbackFacts => return "scoped callback facts"
+        GapReason.CallbackPrototype => return "scoped callback prototype"
+        GapReason.CallbackCaptureFacts => return "scoped callback capture facts"
+        GapReason.CallbackCaptureLayout => return "scoped callback capture layout"
+        GapReason.CallbackOperandLayout => return "scoped callback operand layout"
+        GapReason.IndirectPrototype => return "indirect call prototype"
         GapReason.EntryRecipe => return "entry recipe"
         GapReason.EntrySignature => return "entry signature"
         GapReason.BodyFactsAbsent => return "body facts absent"
@@ -299,6 +420,8 @@ pub fn (r: GapReason).text() String {
         GapReason.ArgumentLayout => return "argument layout"
         GapReason.UnresolvedCallEntry => return "unresolved call entry"
         GapReason.BlockResult => return "block result"
+        GapReason.ConstantArrayLayout => return "constant array storage"
+        GapReason.BorrowedArrayItem => return "borrowed array item layout"
         GapReason.AggregateArrayFill => return "aggregate array fill"
         GapReason.CloneOperandLayout => return "clone operand layout"
         GapReason.StartupParameter => return "startup parameter"
@@ -313,6 +436,7 @@ pub fn (r: GapReason).text() String {
         GapReason.CleanupProjectionType => return "cleanup projection type"
         GapReason.CleanupTargetLayout => return "cleanup target layout"
         GapReason.ReplacementTargetType => return "replacement target type"
+        GapReason.PartTakeWithoutOwner => return "part transfer without a tracked owner"
         GapReason.PartialReplacementLayout => return "partial replacement layout"
         GapReason.InterfaceArgumentLayout => return "interface argument layout"
         GapReason.ArgumentCopyLayout => return "argument copy layout"
@@ -326,6 +450,12 @@ pub fn (r: GapReason).text() String {
         GapReason.MatchSubject => return "match subject"
         GapReason.OptionalMatchSubject => return "optional match subject"
         GapReason.BorrowedLiteralIndirectField => return "borrowed literal with indirect field"
+        GapReason.SnapshotRunSource => return "snapshot run source"
+        GapReason.SnapshotRunItem => return "snapshot run item"
+        GapReason.ListBackingAcquisition => return "item-run List backing acquisition"
+        GapReason.ListBackingLayout => return "item-run List backing layout"
+        GapReason.ItemAdoption => return "item-run adoption layout"
+        GapReason.ItemTransferRun => return "item transfer run layout"
         GapReason.ContiguousRunLayout => return "contiguous run layout"
         GapReason.ContiguousRunItemLayout => return "contiguous run item layout"
         GapReason.DescriptorElementType => return "descriptor element type"
@@ -356,6 +486,7 @@ pub fn (r: GapReason).text() String {
         GapReason.ParamFloat => return "param_float"
         GapReason.TypeConstant => return "type_const"
         GapReason.IfExpression => return "if"
+        GapReason.DecimalParse => return "decimal parse layout"
         GapReason.OptionalNumericConversion => return "optional numeric conversion"
         GapReason.OptionalPlaceFromCopy => return "optional place from a copied value"
         GapReason.ForeignPointerOperandLayout => return "C pointer operand layout"

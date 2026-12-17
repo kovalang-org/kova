@@ -16,15 +16,17 @@ struct KeyId implements std::Equality, std::Hash {
 
 enum KeyPlan {
     Direct,
-    Storage,
+    Generated {
+        node: u32,
+    },
     Written {
         formal: checked::ValueType,
     },
-    Open,
     Missing,
 }
 
 struct KeyRecipe {
+    node: u32,
     type: checked::Type,
     op: KeyOp,
     name: String,
@@ -40,7 +42,7 @@ enum KeyFrame {
         type: checked::Type,
     },
     Finish {
-        id: KeyId,
+        parent: ?u32,
         tag: bool,
         mix: bool,
     },
@@ -66,6 +68,7 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
     let hashing: ?checked::Hashing = image.hashing
     var work = List<KeyFrame>.new()
     work->push(KeyFrame.Enter{ type: type })
+    var parent: ?u32 = null
     for let frame = work->pop() {
         match frame {
             KeyFrame.Enter => {
@@ -77,12 +80,18 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
                 let found: ?KeyPlan = p.keys.known.get(key)
                 if found != null {
                     match found {
-                        KeyPlan.Open, KeyPlan.Missing => return p.unported(PlanForm.Key)
-                        _ => continue
+                        KeyPlan.Generated => p.recipe_walk->link(parent, found.node)
+                        KeyPlan.Missing => return p.unported(PlanForm.Key)
+                        _ => {}
                     }
+                    continue
                 }
-                let next: KeyPlan = try p->key_operation(m, op, input, hashing, mut work)
+                let next: KeyPlan = try p->key_operation(m, op, input, hashing, parent, mut work)
                 match next {
+                    KeyPlan.Generated => {
+                        p.recipe_walk->link(parent, next.node)
+                        parent = next.node
+                    }
                     KeyPlan.Missing => {
                         if key != id {
                             return p.unported(PlanForm.Key)
@@ -101,7 +110,7 @@ fn (p: mut Plan)->key_plan(m: checked::Module, op: KeyOp, type: checked::Type) K
                         p->request(hashing.mix)
                     }
                 }
-                p.keys.known->put(frame.id, KeyPlan.Storage)
+                parent = frame.parent
             }
         }
     }
@@ -121,6 +130,7 @@ fn (p: mut Plan)->key_operation(
     op: KeyOp,
     type: checked::Type,
     hashing: ?checked::Hashing,
+    parent: ?u32,
     work: mut List<KeyFrame>,
 ) KeyPlan!PlanFault {
     let hashing_key: bool = op == KeyOp.Hash
@@ -252,10 +262,11 @@ fn (p: mut Plan)->key_operation(
     }
     var name: String = "${operation}."
     p.spell_type(m, mut name, type)
-    p.keys.recipes->push(KeyRecipe{ type: type, op: op, name: own name })
-    work->push(KeyFrame.Finish{ id: op.key_id(type), tag: tag, mix: mix })
+    let node: u32 = p.recipe_walk->reserve()
+    p.keys.recipes->push(KeyRecipe{ node: node, type: type, op: op, name: own name })
+    work->push(KeyFrame.Finish{ parent: parent, tag: tag, mix: mix })
     work[children_start..]->reverse()
-    return KeyPlan.Open
+    return KeyPlan.Generated{ node: node }
 }
 
 fn derived_key(decl: checked::TypeDecl, op: KeyOp) bool {
@@ -292,10 +303,9 @@ fn (p: Plan).key_admits(
     match key {
         KeyPlan.Direct => return try p.value_layout(m, operand) != null
         KeyPlan.Written => return try p.read_argument_covered(m, key.formal, operand, home)
-        KeyPlan.Storage => {
+        KeyPlan.Generated => {
             return try p.installs(m, checked::ValueType{ source: operand.source, .. }, operand)
         }
         KeyPlan.Missing => return false
-        KeyPlan.Open => return p.bad()
     }
 }

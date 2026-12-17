@@ -1,0 +1,123 @@
+import std::testing
+import kova_selfhost::checked
+
+fn callable_image() checked::Module {
+    var m: checked::Module = checked::Module.new()
+    m.image = checked::Image{
+        std_link: checked::Run<checked::Text>{ .. },
+        snapshot: [16]u8.filled(0),
+        prefix_functions: 0,
+        prefix_types: 0,
+        main: null,
+        tables: checked::Run<checked::Table>{ .. },
+        thunks: checked::Run<checked::Thunk>{ .. },
+        fn_entries: checked::Run<checked::FnEntry>{ .. },
+        hashing: null,
+        constants: checked::Run<checked::ExportConst>{ .. },
+    }
+    return m
+}
+
+fn add_callable_array(m: mut checked::Module, item: checked::Type) checked::Type {
+    let ty: checked::Type = checked::Type.of_named(u32(m.type_rows().len()))
+    let fields: checked::Run<checked::Field> = m->add_fields([
+        checked::Field{ name: checked::EMPTY_TEXT, type: item, .. },
+    ])
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: fields,
+            variants: null,
+            primitive: true,
+            array: 2,
+            ..
+        },
+    )
+    return ty
+}
+
+test "borrowed callable formals copy arrays of Kova functions but not C function pointers" {
+    var m: checked::Module = callable_image()
+    let no_fields = checked::Run<checked::Field>{ .. }
+    let kova_fn: checked::Type = checked::Type.of_named(0)
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: no_fields,
+            variants: null,
+            func: checked::Func{ params: checked::Run<checked::FuncParam>{ .. }, ret: null },
+            primitive: true,
+            ..
+        },
+    )
+    let c_fn: checked::Type = checked::Type.of_named(1)
+    m->add_type(
+        checked::TypeDecl{
+            name: checked::EMPTY_TEXT,
+            fields: no_fields,
+            variants: null,
+            primitive: true,
+            c_signature: checked::FnTypeId{ index: 0 },
+            ..
+        },
+    )
+    let kova_array: checked::Type = add_callable_array(mut m, kova_fn.optional())
+    let c_array: checked::Type = add_callable_array(mut m, c_fn)
+    let kova_nested: checked::Type = add_callable_array(mut m, kova_array)
+    let c_nested: checked::Type = add_callable_array(mut m, c_array.optional())
+    let sources: [6]checked::Type = [
+        kova_fn,
+        c_fn,
+        kova_array,
+        c_array,
+        kova_nested.optional(),
+        c_nested,
+    ]
+    let modes: [6]checked::Mode = [
+        checked::Mode.Callback,
+        checked::Mode.ReadView,
+        checked::Mode.Copy,
+        checked::Mode.ReadView,
+        checked::Mode.Copy,
+        checked::Mode.ReadView,
+    ]
+    let p: Plan = Plan.new()
+    for i, source in sources {
+        let formal: checked::ValueType = try p.callable_formal(
+            m,
+            checked::FuncParam{ type: source, mode: checked::ParamMode.Borrow },
+        )
+        testing::expect(formal.source == source && formal.mode == modes[i])
+    }
+}
+
+test "closure prototypes lead with context after any result home" {
+    var m: checked::Module = callable_image()
+    let params: checked::Run<checked::FuncParam> = m->add_func_params([
+        checked::FuncParam{ type: checked::TYPE_U64, mode: checked::ParamMode.Own },
+    ])
+    let returns: [2]checked::Type = [checked::TYPE_U64, checked::STRING]
+    for result in returns {
+        m->add_type(
+            checked::TypeDecl{
+                name: checked::EMPTY_TEXT,
+                fields: checked::Run<checked::Field>{ .. },
+                variants: null,
+                func: checked::Func{ params: params, ret: result },
+                ..
+            },
+        )
+    }
+    var p: Plan = Plan.new()
+    let scalar: ?CallablePlan = try p->callable(m, checked::Type.of_named(0))
+    let home: ?CallablePlan = try p->callable(m, checked::Type.of_named(1))
+    if scalar == null || home == null {
+        panic("expected both closure prototypes")
+    }
+    let scalar_shape: Shape = p.shapes.shape(scalar.scoped)
+    testing::expect(p.shapes.param_lanes(scalar_shape) == [Lane.Ptr, WORD])
+    testing::expect(scalar_shape.result == WORD)
+    let home_shape: Shape = p.shapes.shape(home.scoped)
+    testing::expect(p.shapes.param_lanes(home_shape) == [Lane.Ptr, Lane.Ptr, WORD])
+    testing::expect(home_shape.result == null)
+}

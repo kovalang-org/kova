@@ -1,0 +1,246 @@
+//! Partial cleanup demand. A split node walks its owning fields in order;
+//! each intact subtree requests the ordinary cleanup for its type. The
+//! paths belong to the checked body, not to the whole-type cleanup book.
+
+import kova_selfhost::checked
+
+enum PartTurn {
+    Value {
+        type: checked::ValueType,
+        paths: Run<checked::Range>,
+    },
+    Fields {
+        fields: checked::Run<checked::Field>,
+        variant: ?u32,
+        next: u32,
+        paths: Run<checked::Range>,
+    },
+    Cut {
+        first: u32,
+    },
+}
+
+/// The tracked paths rooted at a place, as ordinals in the template.
+fn tracked_at(
+    rows: checked::FactRows,
+    template: checked::Template,
+    root: checked::PlaceId,
+) checked::Range {
+    for row in rows.tracked_parts_rows(template) {
+        if row.root == root {
+            return row.paths
+        }
+    }
+    return checked::Range{ start: 0, len: 0 }
+}
+
+fn (p: mut Plan)->require_partial(
+    m: checked::Module,
+    s: Scanned,
+    root: checked::PlaceId,
+    replacement: ?checked::PartialReplacement,
+    ty: checked::ValueType,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let tracked: checked::Range = tracked_at(rows, s.template, root)
+    let table: []checked::Range = rows.part_path_rows(s.template)
+    var paths = List<checked::Range>.new()
+    if replacement == null {
+        if tracked.len == 0 {
+            return try p->require_drop(m, ty)
+        }
+        paths->append(table[usize(tracked.start)..<usize(tracked.start + tracked.len)])
+    } else {
+        let run: checked::Range = replacement.descendants
+        if run.len == 0 {
+            return try p->require_drop(m, ty)
+        }
+        let depth: u32 = try p.part_depth(rows, s.facts, replacement.target)
+        let ordinals: []u32 = rows.replacement_part_rows(s.template)
+        for ordinal in ordinals[usize(run.start)..<usize(run.start + run.len)] {
+            if ordinal >= tracked.len {
+                return p.bad()
+            }
+            let path: checked::Range = table[usize(tracked.start + ordinal)]
+            if depth >= path.len {
+                return p.bad()
+            }
+            paths->push(checked::Range{ start: path.start + depth, len: path.len - depth })
+        }
+    }
+    if try p->part_demands(m, rows.part_rows(s.template), mut paths, ty) {
+        return true
+    }
+    // Even if a split has no layout, its whole type still enumerates the
+    // cleanup demands for every part that might be live.
+    try p->discover_drop(m, ty)
+    return false
+}
+
+fn (p: Plan).part_depth(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    start: checked::PlaceId,
+) u32!PlanFault {
+    var depth: u32 = 0
+    var at: checked::PlaceId = start
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        match place {
+            checked::Place.Projected => {
+                let projection: checked::Projection = place.projection
+                match projection.step {
+                    checked::Step.Field, checked::Step.VariantField => depth += 1
+                    _ => {}
+                }
+                let base: checked::ProjectionBase = projection.base
+                match base {
+                    checked::ProjectionBase.Place => at = base.place
+                    _ => return p.bad()
+                }
+            }
+            _ => return depth
+        }
+    }
+}
+
+fn (p: mut Plan)->part_demands(
+    m: checked::Module,
+    parts: []checked::Part,
+    paths: mut List<checked::Range>,
+    root: checked::ValueType,
+) bool!PlanFault {
+    var work = List<PartTurn>.new()
+    work->push(
+        PartTurn.Value{
+            type: root,
+            paths: Run<checked::Range>{ start: 0, count: u32(paths.len()) },
+        },
+    )
+    for let turn = work->pop() {
+        match turn {
+            PartTurn.Cut => paths->keep_first(usize(turn.first))
+            PartTurn.Fields => {
+                let i: u32 = turn.next
+                if i == turn.fields.count {
+                    continue
+                }
+                work->push(
+                    PartTurn.Fields{
+                        fields: turn.fields,
+                        variant: turn.variant,
+                        next: i + 1,
+                        paths: turn.paths,
+                    },
+                )
+                let field: checked::Field = m.field_run(turn.fields)[usize(i)]
+                let child = checked::ValueType{ source: field.type, .. }
+                if !field.indirect_ && !try p.needs_drop(m, child) {
+                    continue
+                }
+                let first = u32(paths.len())
+                let outer: Run<checked::Range> = turn.paths
+                for k in 0..<outer.count {
+                    let path: checked::Range = paths[usize(outer.start + k)]
+                    if path.len == 0 {
+                        return p.bad()
+                    }
+                    let step: checked::Part = parts[usize(path.start)]
+                    if step.field == i && step.variant == turn.variant && path.len > 1 {
+                        paths->push(checked::Range{ start: path.start + 1, len: path.len - 1 })
+                    }
+                }
+                work->push(PartTurn.Cut{ first: first })
+                work->push(
+                    PartTurn.Value{
+                        type: child,
+                        paths: Run<checked::Range>{ start: first, count: u32(paths.len()) - first },
+                    },
+                )
+            }
+            PartTurn.Value => {
+                if turn.paths.count == 0 {
+                    if !try p->require_drop(m, turn.type) {
+                        return false
+                    }
+                    continue
+                }
+                if try p.value_layout(m, turn.type) == null {
+                    return false
+                }
+                let shape: ValueShape = try p.value_shape(m, turn.type)
+                match shape {
+                    ValueShape.Optional => {
+                        work->push(PartTurn.Value{ type: shape.payload, paths: turn.paths })
+                    }
+                    ValueShape.Result => {
+                        if !try p->require_drop(m, shape.err) {
+                            return false
+                        }
+                        work->push(PartTurn.Value{ type: shape.ok, paths: turn.paths })
+                    }
+                    ValueShape.Object => {
+                        let named: ?u32 = turn.type.source.named_index()
+                        if named == null {
+                            return p.bad()
+                        }
+                        let decl: checked::TypeDecl = try p.type_row(m, named)
+                        if (
+                            decl.drops
+                            || decl.drop_storage != checked::DropStorage.None
+                            || decl.array != null
+                            || decl.list != null
+                        ) {
+                            return false
+                        }
+                        let arms: ?checked::Run<checked::Variant> = decl.variants
+                        if arms == null {
+                            work->push(
+                                PartTurn.Fields{
+                                    fields: decl.fields,
+                                    variant: null,
+                                    next: 0,
+                                    paths: turn.paths,
+                                },
+                            )
+                        } else {
+                            let variants: []checked::Variant = m.variant_run(arms)
+                            var i: u32 = arms.count
+                            for i != 0 {
+                                i -= 1
+                                work->push(
+                                    PartTurn.Fields{
+                                        fields: variants[usize(i)].fields,
+                                        variant: i,
+                                        next: 0,
+                                        paths: turn.paths,
+                                    },
+                                )
+                            }
+                        }
+                    }
+                    _ => return false
+                }
+            }
+        }
+    }
+    return true
+}
+
+/// A take records the part it clears at its own point, before any tail.
+fn (p: mut Plan)->check_part_take(rows: checked::FactRows, s: Scanned, site: checked::OccId) {
+    for point in rows.points_at(s.facts, site) {
+        if point.point.role == checked::PointRole.Take && point.point.ordinal == 0 {
+            for action in rows.action_run(s.facts, point.actions) {
+                if action.kind == checked::ActionKind.ClearLive {
+                    match action.target {
+                        checked::Target.Part => return
+                        _ => {}
+                    }
+                }
+            }
+            break
+        }
+    }
+    p->gap(s, site, GapReason.PartTakeWithoutOwner)
+}

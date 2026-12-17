@@ -292,3 +292,171 @@ fn (p: mut Plan)->run_copy(
         p->gap(s, site, GapReason.RunCopyLayout)
     }
 }
+
+fn (p: mut Plan)->borrowed_items(
+    m: checked::Module,
+    s: Scanned,
+    start: ScanCursor,
+    id: checked::OccId,
+    count: u32,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let value: ?checked::ValueRow = rows.value(s.facts, id)
+    if value == null {
+        return p.bad()
+    }
+    let run: ?RunLayout = try p.run_layout(
+        m,
+        checked::ValueType{ source: value.source, mode: value.mode },
+    )
+    if run == null {
+        return
+    }
+    let view = checked::ValueType{ source: run.item.source, mode: checked::Mode.ReadView }
+    let viewed: ?ValueLayout = try p.value_layout(m, view)
+    let full: ?ValueLayout = try p.value_layout(m, run.item)
+    var element: checked::ValueType = run.item
+    if (
+        viewed != null
+        && full != null
+        && viewed != ValueLayout.Address
+        && viewed != ValueLayout.NullableAddress
+    ) {
+        let a: checked::Layout = viewed.extent()
+        let b: checked::Layout = full.extent()
+        if a.size == b.size && a.align == b.align {
+            element = view
+        }
+    }
+    var c: ScanCursor = start
+    for _ in 0..<count {
+        let item: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
+        try p.finish(rows, s, mut c, item)
+        let fact: ?checked::ValueRow = rows.value(s.facts, item)
+        if fact == null {
+            return p.bad()
+        }
+        if !try p.installs(m, element, checked::ValueType{ source: fact.source, mode: fact.mode }) {
+            p->gap(s, id, GapReason.BorrowedArrayItem)
+        }
+    }
+}
+
+/// The storage a call adapts into an owned item run. Empty, inline and
+/// forwarded runs already carry their layout; a copied or detached run
+/// needs a descriptor whose item and backing the call can use.
+fn (p: mut Plan)->item_boundary(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    input: checked::OccId,
+    items: checked::ItemAdaptation,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    match items {
+        checked::ItemAdaptation.Array, checked::ItemAdaptation.Forward => {}
+        checked::ItemAdaptation.Snapshot => {
+            let row: ?checked::ValueRow = rows.value(s.facts, input)
+            if row == null {
+                return p.bad()
+            }
+            let run: ?ListShape = try p.list_shape(m, row.source)
+            if run == null {
+                p->gap(s, site, GapReason.SnapshotRunSource)
+            } else if try p.value_layout(m, run.item) == null || try p.needs_drop(m, run.item) {
+                p->gap(s, site, GapReason.SnapshotRunItem)
+            }
+        }
+        checked::ItemAdaptation.List => {
+            let owner: ?checked::OccId = list_backing_owner(rows, s.facts, site, items.items)
+            if owner == null {
+                p->gap(s, site, GapReason.ListBackingAcquisition)
+                return
+            }
+            let row: ?checked::ValueRow = rows.value(s.facts, owner)
+            if row == null {
+                return p.bad()
+            }
+            let run: ?ListShape = try p.list_shape(m, row.source)
+            let named: ?u32 = row.source.named_index()
+            if run == null || named == null {
+                p->gap(s, site, GapReason.ListBackingLayout)
+                return
+            }
+            let decl: checked::TypeDecl = try p.type_row(m, named)
+            let words: ?checked::ListFields = decl.list
+            if words == null {
+                return p.bad()
+            }
+            if (
+                decl.fields.count != 4
+                || try p.member_offset(m, row.source, null, 3)
+                    == try p.member_offset(m, row.source, null, words.count)
+                || try p.value_layout(m, run.item) == null
+            ) {
+                p->gap(s, site, GapReason.ListBackingLayout)
+            }
+        }
+    }
+}
+
+fn list_backing_owner(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    site: checked::OccId,
+    items: checked::ListItems,
+) ?checked::OccId {
+    let backing: ?checked::Storage = rows.storage_at(facts, items.backing)
+    if (
+        backing == null
+        || backing.begin.site != site
+        || backing.begin.role != checked::PointRole.CallInvoke
+    ) {
+        return null
+    }
+    let how: checked::Acquisition = backing.acquisition
+    match how {
+        checked::Acquisition.ListBacking => {
+            if how.place != items.owner {
+                return null
+            }
+            let owner: ?checked::Storage = rows.storage_at(facts, how.place)
+            if owner != null {
+                let source: checked::Acquisition = owner.acquisition
+                match source {
+                    checked::Acquisition.OwnedValue => return source.site
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (p: mut Plan)->adopt_items(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    from: u32,
+    to: u32,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let source: checked::ValueType = binding_type(rows, s.facts, checked::BindingId{ index: from })
+    let destination: checked::ValueType = binding_type(
+        rows,
+        s.facts,
+        checked::BindingId{ index: to },
+    )
+    let run: ?ListShape = try p.list_shape(m, source.source)
+    let list: ?ListShape = try p.list_shape(m, destination.source)
+    if (
+        run == null
+        || list == null
+        || run.item.source != list.item.source
+        || run.item.mode != list.item.mode
+        || try p.value_layout(m, run.item) == null
+    ) {
+        p->gap(s, id, GapReason.ItemAdoption)
+    }
+}

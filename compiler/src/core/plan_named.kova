@@ -1,0 +1,295 @@
+//! A declared function used as a value. A bare address can name the entry
+//! only when its logical and offered prototypes already agree and transport
+//! does not change its ABI. Otherwise, plan an adapter.
+
+import std
+import kova_selfhost::checked
+
+struct NamedTarget implements std::Equality, std::Hash {
+    function: u32,
+    source: u64,
+}
+
+struct NamedSite implements std::Equality, std::Hash {
+    target: NamedTarget,
+    scoped: bool,
+}
+
+enum NamedAddress {
+    Direct,
+    Adapter {
+        closure: u32,
+    },
+    Missing,
+}
+
+enum OfferedFormal implements std::Equality {
+    Identity,
+    ReadHome,
+    BorrowOwner,
+    Callback {
+        entry: u32,
+    },
+}
+
+struct NamedAdapter {
+    target: u32,
+    arguments: List<OfferedFormal>,
+}
+
+struct NamedSignature {
+    signature: checked::Signature,
+    facts: ?checked::Facts,
+    dispatch: ?checked::DispatchSignature,
+}
+
+fn named_signature(m: checked::Module, f: checked::Function) ?NamedSignature {
+    let dispatch: ?checked::DispatchSignature = f.dispatch_signature
+    if dispatch != null {
+        return NamedSignature{
+            signature: checked::Signature{
+                formals: checked::Range{ start: 0, len: dispatch.formals.count },
+                result: dispatch.result,
+                ..
+            },
+            facts: null,
+            dispatch: dispatch,
+        }
+    }
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    var sig: checked::Signature = rows.template(facts.template).signature
+    sig.result.source = f.ret ?? checked::VOID
+    return NamedSignature{ signature: sig, facts: facts, dispatch: null }
+}
+
+fn (sig: NamedSignature).formal(m: checked::Module, ordinal: u32) checked::ValueType {
+    let dispatch: ?checked::DispatchSignature = sig.dispatch
+    if dispatch != null {
+        return m.value_type_run(dispatch.formals)[usize(ordinal)]
+    }
+    let facts: ?checked::Facts = sig.facts
+    if facts == null {
+        panic("named signature has no declaration")
+    }
+    let id = checked::BindingId{ index: sig.signature.formals.start + ordinal }
+    return binding_type(m.bodies.fact_rows(), facts, id)
+}
+
+fn (p: mut Plan)->named_address(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    function: u32,
+) !PlanFault {
+    if function >= function_count(m) {
+        // The census, not the plan tape, reports an unresolved address.
+        return p.unported(PlanForm.Call)
+    }
+    p->request(function)
+    let value: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+    if value == null {
+        return p.bad()
+    }
+    let key = NamedSite{
+        target: NamedTarget{ function: function, source: value.source.word() },
+        scoped: value.mode == checked::Mode.Callback,
+    }
+    let prior: ?NamedAddress = p.closures.named.get(key)
+    let address: NamedAddress
+    if prior != null {
+        address = prior
+    } else {
+        address = try p->plan_named_address(m, key, value.source)
+        p.closures.named->put(key, address)
+    }
+    match address {
+        NamedAddress.Missing => p->gap(s, id, GapReason.NamedAddressPrototype)
+        _ => {}
+    }
+}
+
+fn (p: mut Plan)->plan_named_address(
+    m: checked::Module,
+    key: NamedSite,
+    source: checked::Type,
+) NamedAddress!PlanFault {
+    let f: checked::Function = try p.function_row(m, key.target.function)
+    let sig: ?NamedSignature = named_signature(m, f)
+    let thunk: bool = p.closures.thunks.contains(key.target)
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return NamedAddress.Missing
+    }
+    let written: ?checked::Func = (try p.type_row(m, named)).func
+    if written == null {
+        return NamedAddress.Missing
+    }
+    if thunk && !p.closures.adapters.contains(key.target) {
+        try p->note_adapter(m, key.target, source, false)
+        if sig != null && sig.facts != null {
+            for ordinal, param in m.func_param_run(written.params) {
+                if ordinal >= usize(sig.signature.formals.len) {
+                    return p.bad()
+                }
+                if (
+                    param.mode == checked::ParamMode.Own
+                    && !try p.needs_drop(m, sig.formal(m, u32(ordinal)))
+                ) {
+                    try p->discover_drop(m, checked::ValueType{ source: param.type, .. })
+                }
+            }
+        }
+    }
+    let proto: ?CallablePlan = try p->callable(m, source)
+    if (
+        proto == null
+        || sig == null
+        || f.iterator_
+        || proto.formals.count != sig.signature.formals.len
+        || sig.signature.result.source != proto.result.source
+        || !try p.same_repr(m, sig.signature.result, proto.result)
+    ) {
+        return NamedAddress.Missing
+    }
+    let may_transport: bool = p.settings.transport && sig.dispatch == null && !key.scoped
+    var adapted: bool = may_transport && try p.transport_home(m, sig.signature.result) != null
+    var arguments = List<OfferedFormal>.new()
+    for i, param in m.func_param_run(written.params) {
+        let input: checked::ValueType = p.closures.formals[usize(proto.formals.start) + i]
+        let dest: checked::ValueType = sig.formal(m, u32(i))
+        if input.source != dest.source {
+            return NamedAddress.Missing
+        }
+        let adapt: ?OfferedFormal = try p->adapt_named_argument(m, param.mode, input, dest, thunk)
+        if adapt == null {
+            return NamedAddress.Missing
+        }
+        arguments->push(adapt)
+        adapted = (
+            adapted
+            || adapt != OfferedFormal.Identity
+            || (may_transport && try p.transport_home(m, dest) != null)
+        )
+    }
+    if !adapted && !key.scoped {
+        return NamedAddress.Direct
+    }
+    if key.scoped || !thunk {
+        try p->note_adapter(m, key.target, source, key.scoped)
+    }
+    var name: String = "a"
+    var shape: u32 = proto.scoped
+    if key.scoped {
+        name = "s"
+    } else {
+        shape = try p->bare_callable_shape(m, proto)
+    }
+    p.spell_type(m, mut name, source)
+    name->append(".")
+    name->append(String.over(p.identity(m, key.target.function)))
+    let entry = u32(p.closures.rows.len())
+    p.closures.rows->push(
+        PlannedClosure{
+            name: own name,
+            shape: shape,
+            lexical: null,
+            named: NamedAdapter{ target: key.target.function, arguments: own arguments },
+        },
+    )
+    return NamedAddress.Adapter{ closure: entry }
+}
+
+fn (p: mut Plan)->adapt_named_argument(
+    m: checked::Module,
+    mode: checked::ParamMode,
+    input: checked::ValueType,
+    dest: checked::ValueType,
+    thunk: bool,
+) ?OfferedFormal!PlanFault {
+    let from: ?ValueLayout = try p.value_layout(m, input)
+    let to: ?ValueLayout = try p.value_layout(m, dest)
+    if from == null || to == null {
+        return null
+    }
+    if mode == checked::ParamMode.Own && from.lane_of() != null && to == ValueLayout.Callback {
+        let proto: ?CallablePlan = try p->callable(m, input.source)
+        if proto == null {
+            return null
+        }
+        return OfferedFormal.Callback{ entry: try p->intern_dynamic(m, input.source, proto) }
+    }
+    if (
+        thunk
+        && mode == checked::ParamMode.Own
+        && try p.needs_drop(m, input)
+        && !try p.needs_drop(m, dest)
+    ) {
+        if (
+            input.mode == checked::Mode.ItemRun
+            || !from.is_home()
+            || (to != ValueLayout.Address && !try p.installs(m, dest, input))
+        ) {
+            return null
+        }
+        if !try p->require_drop(m, input) {
+            return null
+        }
+        return OfferedFormal.BorrowOwner
+    }
+    let offered: ?OfferedFormal = try p.offered_formal(m, dest, input)
+    if offered != null {
+        return offered
+    }
+    if thunk && mode == checked::ParamMode.Own && from.is_home() && to == ValueLayout.Address {
+        return OfferedFormal.Identity
+    }
+    return null
+}
+
+fn (p: mut Plan)->bare_callable_shape(m: checked::Module, proto: CallablePlan) u32!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, proto.result)
+    if layout == null {
+        return p.bad()
+    }
+    let context: u32
+    if layout.is_home() {
+        context = 1
+    } else {
+        context = 0
+    }
+    let scoped: Shape = p.shapes.shape(proto.scoped)
+    let start = u32(p.shapes.lanes.len())
+    for i in 0..<scoped.params.count {
+        if i != context {
+            let lane: Lane = p.shapes.lanes[usize(scoped.params.start + i)]
+            p.shapes.lanes->push(lane)
+        }
+    }
+    return p->finish_shape(start, scoped.result)
+}
+
+fn (p: mut Plan)->note_adapter(
+    m: checked::Module,
+    target: NamedTarget,
+    source: checked::Type,
+    scoped: bool,
+) !PlanFault {
+    let role: String
+    if scoped {
+        role = "named callback"
+    } else {
+        if p.closures.adapters.contains(target) {
+            return
+        }
+        p.closures.adapters->add(target)
+        role = "function adapter"
+    }
+    var type: String = ""
+    try p.key_type(m, mut type, source)
+    p.discovery->push("${role}:${String.over(p.identity(m, target.function))}:${type}")
+}

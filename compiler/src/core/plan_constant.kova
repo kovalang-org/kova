@@ -1,0 +1,346 @@
+//! Lay out folded array constants in discovery order. The checked items
+//! supply the contents; core's realised layouts supply offsets and padding.
+
+import std
+import kova_selfhost::checked
+
+struct ConstantKey implements std::Equality, std::Hash {
+    type: u64,
+    mode: u8,
+    first: ?u32,
+    count: u32,
+}
+
+struct PlannedConstant {
+    type: checked::ValueType,
+    items: checked::ExprRun,
+    data: ?StaticRow,
+    next: ?u32,
+}
+
+struct PlanConstants {
+    index: Map<ConstantKey, u32> = Map<ConstantKey, u32>.new(),
+    rows: List<PlannedConstant> = List<PlannedConstant>.new(),
+    bytes: List<u8> = List<u8>.new(),
+    texts: List<StaticText> = List<StaticText>.new(),
+}
+
+fn (b: mut PlanConstants)->clear() {
+    b.index->clear()
+    b.rows->clear()
+    b.bytes->clear()
+    b.texts->clear()
+}
+
+fn (p: mut Plan)->constant_array(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    at: checked::ExprId,
+    items: checked::ExprRun,
+) !PlanFault {
+    let value: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, site)
+    if value == null {
+        return p.bad()
+    }
+    let ty = checked::ValueType{ source: value.source, mode: value.mode }
+    let exprs: []checked::ExprId = m.bodies.item_run(items)
+    let child: ?u32
+    if items.count == 0 {
+        child = null
+    } else {
+        child = exprs[0].index
+    }
+    // Reads of one folded array share the checked items, not necessarily
+    // the expression that names them. Empty arrays share no item identity.
+    let key = ConstantKey{
+        type: ty.source.word(),
+        mode: mode_index(ty.mode),
+        first: child,
+        count: items.count,
+    }
+    let head: ?u32 = p.constants.index.get(key)
+    var scan: ?u32 = head
+    for scan != null {
+        let row: PlannedConstant = p.constants.rows[usize(scan)]
+        if same_constant_items(exprs, m.bodies.item_run(row.items)) {
+            if row.data == null {
+                p->gap(s, site, GapReason.ConstantArrayLayout)
+            }
+            return
+        }
+        scan = row.next
+    }
+    let data: ?StaticRow = try p->lay_constant(m, ty, at)
+    p.constants.index->put(key, u32(p.constants.rows.len()))
+    p.constants.rows->push(PlannedConstant{ type: ty, items: items, data: data, next: head })
+    if data == null {
+        p->gap(s, site, GapReason.ConstantArrayLayout)
+    }
+}
+
+fn same_constant_items(a: []checked::ExprId, b: []checked::ExprId) bool {
+    for i in 0..<a.len() {
+        if a[i].index != b[i].index {
+            return false
+        }
+    }
+    return true
+}
+
+struct ConstantAt {
+    source: checked::Type,
+    expr: checked::ExprId,
+    offset: u32,
+}
+
+enum ConstantTurn {
+    Value {
+        at: ConstantAt,
+    },
+    Array {
+        source: checked::Type,
+        items: checked::ExprRun,
+        stride: u32,
+        offset: u32,
+        next: u32,
+    },
+    Fields {
+        fields: checked::Run<checked::Field>,
+        values: checked::ExprRun,
+        cursor: u32,
+        next: u32,
+    },
+}
+
+fn (p: mut Plan)->lay_constant(
+    m: checked::Module,
+    ty: checked::ValueType,
+    expr: checked::ExprId,
+) ?StaticRow!PlanFault {
+    let stored = checked::ValueType{ source: ty.source, .. }
+    let layout: ?ValueLayout = try p.value_layout(m, stored)
+    if layout == null {
+        return null
+    }
+    let extent: checked::Layout = layout.extent()
+    let bytes = Run<u8>{ start: u32(p.constants.bytes.len()), count: u32(extent.size) }
+    let texts = u32(p.constants.texts.len())
+    p.constants.bytes->reserve(usize(bytes.count))
+    for _ in 0..<bytes.count {
+        p.constants.bytes->push(0)
+    }
+    if (
+        !try p->constant_values(
+            m,
+            ConstantAt{ source: ty.source, expr: expr, offset: 0 },
+            bytes.start,
+        )
+    ) {
+        p.constants.bytes->keep_first(usize(bytes.start))
+        p.constants.texts->keep_first(usize(texts))
+        return null
+    }
+    return StaticRow{
+        bytes: bytes,
+        alignment: u32(extent.align),
+        texts: Run<StaticText>{ start: texts, count: u32(p.constants.texts.len()) - texts },
+    }
+}
+
+fn (p: mut Plan)->constant_values(m: checked::Module, root: ConstantAt, base: u32) bool!PlanFault {
+    var work = List<ConstantTurn>.new()
+    work->push(ConstantTurn.Value{ at: root })
+    for let turn = work->pop() {
+        match turn {
+            ConstantTurn.Value => {
+                if !try p->constant_value(m, turn.at, base, mut work) {
+                    return false
+                }
+            }
+            ConstantTurn.Array => {
+                let i: u32 = turn.next
+                if i == turn.items.count {
+                    continue
+                }
+                work->push(
+                    ConstantTurn.Array{
+                        source: turn.source,
+                        items: turn.items,
+                        stride: turn.stride,
+                        offset: turn.offset,
+                        next: i + 1,
+                    },
+                )
+                let item: checked::ExprId = m.bodies.item_run(turn.items)[usize(i)]
+                work->push(
+                    ConstantTurn.Value{
+                        at: ConstantAt{
+                            source: turn.source,
+                            expr: item,
+                            offset: turn.offset + i * turn.stride,
+                        },
+                    },
+                )
+            }
+            ConstantTurn.Fields => {
+                let i: u32 = turn.next
+                if i == turn.fields.count {
+                    continue
+                }
+                let field: checked::Field = m.field_run(turn.fields)[usize(i)]
+                if field.indirect_ || field.c_at != null {
+                    return false
+                }
+                let extent: ?checked::Layout = try p.field_extent(m, field)
+                if extent == null {
+                    return false
+                }
+                let offset = u32(align_to(u64(turn.cursor), extent.align))
+                work->push(
+                    ConstantTurn.Fields{
+                        fields: turn.fields,
+                        values: turn.values,
+                        cursor: offset + u32(extent.size),
+                        next: i + 1,
+                    },
+                )
+                let item: checked::ExprId = m.bodies.item_run(turn.values)[usize(i)]
+                work->push(
+                    ConstantTurn.Value{
+                        at: ConstantAt{ source: field.type, expr: item, offset: offset },
+                    },
+                )
+            }
+        }
+    }
+    return true
+}
+
+fn (p: mut Plan)->constant_value(
+    m: checked::Module,
+    at: ConstantAt,
+    base: u32,
+    work: mut List<ConstantTurn>,
+) bool!PlanFault {
+    let e: checked::ExprKind = m.bodies.expr(at.expr).kind
+    let ty = checked::ValueType{ source: at.source, .. }
+    let repr: ?ValueLayout = try p.value_layout(m, ty)
+    if repr == null {
+        return false
+    }
+    let lane: ?Lane = repr.lane_of()
+    let offset: u32 = base + at.offset
+    match e {
+        checked::ExprKind.Int => {
+            if lane == null {
+                return false
+            }
+            match lane {
+                Lane.Int => constant_bits(mut p.constants.bytes, offset, e.value.low, lane.bytes())
+                _ => return false
+            }
+        }
+        checked::ExprKind.Float => {
+            if lane == Lane.F32 {
+                constant_bits(
+                    mut p.constants.bytes,
+                    offset,
+                    u64(f32.to_bits(f32(f64.from_bits(e.bits)))),
+                    4,
+                )
+            } else if lane == Lane.F64 {
+                constant_bits(mut p.constants.bytes, offset, e.bits, 8)
+            } else {
+                return false
+            }
+        }
+        checked::ExprKind.Bool => {
+            if lane != Lane.Bool {
+                return false
+            }
+            p.constants.bytes[usize(offset)] = 0
+            if e.value {
+                p.constants.bytes[usize(offset)] = 1
+            }
+        }
+        checked::ExprKind.String => {
+            if at.source != checked::STRING {
+                return false
+            }
+            let text: []u8 = m.text(e.text)
+            let bytes = Run<u8>{ start: u32(p.constants.bytes.len()), count: u32(text.len()) }
+            p.constants.bytes->append(text)
+            p.constants.texts->push(StaticText{ offset: at.offset, bytes: bytes })
+            constant_bits(mut p.constants.bytes, offset + 8, u64(bytes.count), 8)
+        }
+        checked::ExprKind.ArrayLit => {
+            let run: ?RunLayout = try p.run_layout(m, ty)
+            if run == null || run.inline_count != u64(e.items.count) || run.stride == null {
+                return false
+            }
+            work->push(
+                ConstantTurn.Array{
+                    source: run.item.source,
+                    items: e.items,
+                    stride: run.stride,
+                    offset: at.offset,
+                    next: 0,
+                },
+            )
+        }
+        checked::ExprKind.StructLit => {
+            return try p->constant_fields(m, at, repr, base, null, e.fields, mut work)
+        }
+        checked::ExprKind.Variant => {
+            return try p->constant_fields(m, at, repr, base, e.index, e.fields, mut work)
+        }
+        _ => return false
+    }
+    return true
+}
+
+fn (p: mut Plan)->constant_fields(
+    m: checked::Module,
+    at: ConstantAt,
+    layout: ValueLayout,
+    base: u32,
+    arm: ?u32,
+    values: checked::ExprRun,
+    work: mut List<ConstantTurn>,
+) bool!PlanFault {
+    let named: ?u32 = at.source.named_index()
+    if named == null || !layout.is_home() {
+        return false
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.c_record != null {
+        return false
+    }
+    let arms: ?checked::Run<checked::Variant> = decl.variants
+    let fields: checked::Run<checked::Field>
+    if arm == null {
+        if arms != null {
+            return false
+        }
+        fields = decl.fields
+    } else {
+        if arms == null || arm >= arms.count {
+            return false
+        }
+        fields = m.variant_run(arms)[usize(arm)].fields
+        let offset: u32 = base + at.offset + sum_tag_offset(layout.extent())
+        constant_bits(mut p.constants.bytes, offset, u64(arm), 4)
+    }
+    if fields.count != values.count {
+        return false
+    }
+    work->push(ConstantTurn.Fields{ fields: fields, values: values, cursor: at.offset, next: 0 })
+    return true
+}
+
+fn constant_bits(out: mut List<u8>, at: u32, bits: u64, size: u32) {
+    for i in 0..<size {
+        out[usize(at + i)] = u8.wrap(bits >> (8 * u64(i)))
+    }
+}

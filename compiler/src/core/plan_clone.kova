@@ -8,12 +8,19 @@ enum ClonePlan {
     Written {
         formal: checked::ValueType,
     },
-    Open,
+    Generated {
+        node: u32,
+    },
 }
 
 struct ClonePlans {
     known: Map<u64, ClonePlan> = Map<u64, ClonePlan>.new(),
-    recipes: List<String> = List<String>.new(),
+    recipes: List<CloneRecipe> = List<CloneRecipe>.new(),
+}
+
+struct CloneRecipe {
+    node: u32,
+    name: String,
 }
 
 enum CloneFrame {
@@ -21,7 +28,7 @@ enum CloneFrame {
         type: checked::Type,
     },
     Finish {
-        type: checked::Type,
+        parent: ?u32,
     },
 }
 
@@ -32,10 +39,29 @@ fn (p: mut Plan)->clone_plan(m: checked::Module, type: checked::Type) ClonePlan!
     }
     var work = List<CloneFrame>.new()
     work->push(CloneFrame.Enter{ type: type })
+    var parent: ?u32 = null
     for let frame = work->pop() {
         match frame {
-            CloneFrame.Enter => try p->clone_type(m, frame.type, mut work)
-            CloneFrame.Finish => p.clones.known->put(frame.type.word(), ClonePlan.Storage)
+            CloneFrame.Enter => {
+                let existing: ?ClonePlan = p.clones.known.get(frame.type.word())
+                if existing != null {
+                    match existing {
+                        ClonePlan.Generated => p.recipe_walk->link(parent, existing.node)
+                        _ => {}
+                    }
+                } else {
+                    let op: ClonePlan = try p->clone_type(m, frame.type, parent, mut work)
+                    p.clones.known->put(frame.type.word(), op)
+                    match op {
+                        ClonePlan.Generated => {
+                            p.recipe_walk->link(parent, op.node)
+                            parent = op.node
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            CloneFrame.Finish => parent = frame.parent
         }
     }
     let planned: ?ClonePlan = p.clones.known.get(type.word())
@@ -48,24 +74,16 @@ fn (p: mut Plan)->clone_plan(m: checked::Module, type: checked::Type) ClonePlan!
 fn (p: mut Plan)->clone_type(
     m: checked::Module,
     type: checked::Type,
+    parent: ?u32,
     work: mut List<CloneFrame>,
-) !PlanFault {
-    let existing: ?ClonePlan = p.clones.known.get(type.word())
-    if existing != null {
-        match existing {
-            // A recursive recipe also needs a runner and a visit entry.
-            ClonePlan.Open => return p.unported(PlanForm.Clone)
-            _ => return
-        }
-    }
+) ClonePlan!PlanFault {
     let ty = checked::ValueType{ source: type, .. }
     let layout: ?ValueLayout = try p.value_layout(m, ty)
     if layout == null {
         return p.unported(PlanForm.Clone)
     }
     if type == checked::STRING || !try p.needs_drop(m, ty) {
-        p.clones.known->put(type.word(), ClonePlan.Storage)
-        return
+        return ClonePlan.Storage
     }
     let at: ?u32 = type.named_index()
     let list_item: ?checked::Type
@@ -80,8 +98,7 @@ fn (p: mut Plan)->clone_type(
                 if formal == null || !layout.is_home() {
                     return p.unported(PlanForm.Clone)
                 }
-                p.clones.known->put(type.word(), ClonePlan.Written{ formal: formal })
-                return
+                return ClonePlan.Written{ formal: formal }
             }
             if decl.drops || decl.handle || decl.c_record != null {
                 return p.unported(PlanForm.Clone)
@@ -90,11 +107,11 @@ fn (p: mut Plan)->clone_type(
     } else {
         list_item = null
     }
-    p.clones.known->put(type.word(), ClonePlan.Open)
     var name: String = "t"
     p.spell_type(m, mut name, type)
-    p.clones.recipes->push(own name)
-    work->push(CloneFrame.Finish{ type: type })
+    let node: u32 = p.recipe_walk->reserve()
+    p.clones.recipes->push(CloneRecipe{ node: node, name: own name })
+    work->push(CloneFrame.Finish{ parent: parent })
     if list_item != null {
         work->push(CloneFrame.Enter{ type: list_item })
     } else if type.is_optional() {
@@ -118,6 +135,7 @@ fn (p: mut Plan)->clone_type(
     } else {
         return p.unported(PlanForm.Clone)
     }
+    return ClonePlan.Generated{ node: node }
 }
 
 fn clone_fields(
@@ -187,7 +205,6 @@ fn (p: Plan).clone_admits(
 ) bool!PlanFault {
     match op {
         ClonePlan.Written => return try p.read_argument_covered(m, op.formal, source, home)
-        ClonePlan.Storage => return try p.installs(m, dest, source)
-        ClonePlan.Open => return p.bad()
+        ClonePlan.Storage, ClonePlan.Generated => return try p.installs(m, dest, source)
     }
 }

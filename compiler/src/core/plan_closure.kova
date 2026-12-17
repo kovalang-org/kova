@@ -1,0 +1,429 @@
+//! Closure entries, with prototypes from the checked function type and
+//! captures from the enclosing body's facts. The scan enters each lexical
+//! body at the use that requests it, before continuing the enclosing walk.
+
+import std
+import kova_selfhost::checked
+
+struct LexicalSite implements std::Equality, std::Hash {
+    function: u32,
+    parent: ?u32,
+    index: u32,
+}
+
+struct LexicalClosure {
+    site: LexicalSite,
+    anon: checked::Anon,
+    enclosing: checked::Facts,
+    occurrence: checked::OccId,
+    path: String,
+}
+
+struct PlannedClosure {
+    name: String,
+    // A refused lexical prototype still has a body to scan for demands.
+    shape: ?u32,
+    lexical: ?LexicalClosure,
+    named: ?NamedAdapter = null,
+}
+
+struct CallablePlan {
+    scoped: u32,
+    result: checked::ValueType,
+    formals: Run<checked::ValueType>,
+}
+
+struct ClosurePlans {
+    rows: List<PlannedClosure> = List<PlannedClosure>.new(),
+    lexical: Map<LexicalSite, u32> = Map<LexicalSite, u32>.new(),
+    dynamic: Map<u64, u32> = Map<u64, u32>.new(),
+    named: Map<NamedSite, NamedAddress> = Map<NamedSite, NamedAddress>.new(),
+    thunks: Set<NamedTarget> = Set<NamedTarget>.new(),
+    adapters: Set<NamedTarget> = Set<NamedTarget>.new(),
+    prototypes: Map<u64, CallablePlan> = Map<u64, CallablePlan>.new(),
+    formals: List<checked::ValueType> = List<checked::ValueType>.new(),
+}
+
+fn (book: mut ClosurePlans)->clear() {
+    book.rows->clear()
+    book.lexical->clear()
+    book.dynamic->clear()
+    book.named->clear()
+    book.thunks->clear()
+    book.adapters->clear()
+    book.prototypes->clear()
+    book.formals->clear()
+}
+
+fn (p: mut Plan)->callable(m: checked::Module, source: checked::Type) ?CallablePlan!PlanFault {
+    let key: ?CallablePlan = p.closures.prototypes.get(source.word())
+    if key != null {
+        return key
+    }
+    let plan: ?CallablePlan = try p->callable_shape(m, source)
+    if plan != null {
+        p.closures.prototypes->put(source.word(), plan)
+    }
+    return plan
+}
+
+fn (p: mut Plan)->callable_shape(
+    m: checked::Module,
+    source: checked::Type,
+) ?CallablePlan!PlanFault {
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return null
+    }
+    let f: ?checked::Func = (try p.type_row(m, named)).func
+    if f == null {
+        return null
+    }
+    let result = checked::ValueType{ source: f.ret ?? checked::VOID, .. }
+    let layout: ?ValueLayout = try p.value_layout(m, result)
+    if layout == null {
+        return null
+    }
+    let start = u32(p.shapes.lanes.len())
+    let first = u32(p.closures.formals.len())
+    if layout.is_home() {
+        p.shapes.lanes->push(Lane.Ptr)
+    }
+    p.shapes.lanes->push(Lane.Ptr)  // the scope's context, after any result home
+    for param in m.func_param_run(f.params) {
+        let ty: checked::ValueType = try p.callable_formal(m, param)
+        if !try p->append_formal(m, ty) {
+            p.shapes.lanes->keep_first(usize(start))
+            p.closures.formals->keep_first(usize(first))
+            return null
+        }
+        p.closures.formals->push(ty)
+    }
+    let out: ?Lane
+    if layout.is_home() {
+        out = null
+    } else {
+        out = layout.lane_for()
+    }
+    return CallablePlan{
+        scoped: p->finish_shape(start, out),
+        result: result,
+        formals: Run<checked::ValueType>{ start: first, count: f.params.count },
+    }
+}
+
+fn (p: Plan).callable_formal(
+    m: checked::Module,
+    param: checked::FuncParam,
+) checked::ValueType!PlanFault {
+    let named: ?u32 = param.type.named_index()
+    let decl: ?checked::TypeDecl
+    if named != null {
+        decl = try p.type_row(m, named)
+    } else {
+        decl = null
+    }
+    let mode: checked::Mode
+    match param.mode {
+        checked::ParamMode.Own => {
+            if decl != null && decl.slice != null {
+                mode = checked::Mode.ItemRun
+            } else {
+                mode = checked::Mode.Value
+            }
+        }
+        checked::ParamMode.Mut => {
+            if decl != null && decl.slice != null {
+                mode = checked::Mode.WriteView
+            } else {
+                mode = checked::Mode.WritePlace
+            }
+        }
+        checked::ParamMode.Borrow => {
+            if decl != null && decl.func != null {
+                mode = checked::Mode.Callback
+            } else if try p.callable_copy_array(m, param.type) {
+                mode = checked::Mode.Copy
+            } else {
+                mode = checked::Mode.ReadView
+            }
+        }
+    }
+    return checked::ValueType{ source: param.type, mode: mode }
+}
+
+/// A borrowed array of scalars or Kova functions is copied at operand
+/// evaluation. Other named leaves (including C function pointers) stay views.
+fn (p: Plan).callable_copy_array(m: checked::Module, source: checked::Type) bool!PlanFault {
+    var item: checked::Type = source.base()
+    if !try p.is_array(m, item) {
+        return false
+    }
+    for {
+        let named: ?u32 = item.named_index()
+        if named == null {
+            return item != checked::STRING && !item.is_union()
+        }
+        let decl: checked::TypeDecl = try p.type_row(m, named)
+        if decl.array == null {
+            return decl.func != null
+        }
+        item = m.field_run(decl.fields)[0].type.base()
+    }
+}
+
+fn (p: Plan).offered_formal(
+    m: checked::Module,
+    actual: checked::ValueType,
+    offered: checked::ValueType,
+) ?OfferedFormal!PlanFault {
+    if actual.source != offered.source {
+        return null
+    }
+    let dest: ?ValueLayout = try p.value_layout(m, actual)
+    if dest == null {
+        return null
+    }
+    if try p.same_repr(m, actual, offered) {
+        return OfferedFormal.Identity
+    }
+    if actual.mode != checked::Mode.ReadView {
+        return null
+    }
+    let input: ?ValueLayout = try p.value_layout(m, offered)
+    if input == null || !input.is_home() {
+        return null
+    }
+    let stored = checked::ValueType{ source: actual.source, .. }
+    if (
+        offered.mode == checked::Mode.Copy
+        && dest == ValueLayout.Address
+        && try p.same_repr(m, stored, offered)
+    ) {
+        return OfferedFormal.Identity
+    }
+    if (
+        actual.source.is_optional()
+        && (offered.mode == checked::Mode.Copy || offered.mode == checked::Mode.Value)
+        && !try p.needs_drop(m, stored)
+    ) {
+        return OfferedFormal.ReadHome
+    }
+    return null
+}
+
+fn (p: Plan).lexical_fits(m: checked::Module, s: Scanned, proto: CallablePlan) bool!PlanFault {
+    let formals: checked::Range = s.template.signature.formals
+    if formals.len != proto.formals.count || !try p.same_repr(m, s.result, proto.result) {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for k in 0..<formals.len {
+        let ty: checked::ValueType = binding_type(
+            rows,
+            s.facts,
+            checked::BindingId{ index: formals.start + k },
+        )
+        if try p.offered_formal(m, ty, p.closures.formals[usize(proto.formals.start + k)]) == null {
+            return false
+        }
+    }
+    return true
+}
+
+fn (p: Plan).append_owner_spelling(
+    m: checked::Module,
+    function: u32,
+    lexical: ?u32,
+    out: mut String,
+) {
+    if lexical != null {
+        out->append(p.closures.rows[usize(lexical)].name)
+    } else {
+        out->append(String.over(p.identity(m, function)))
+    }
+}
+
+fn (p: mut Plan)->lexical_entry(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    index: u32,
+) ?u32!PlanFault {
+    if index >= s.anons.count {
+        return p.bad()
+    }
+    let site = LexicalSite{ function: s.function, parent: s.lexical, index: index }
+    if p.closures.lexical.get(site) != null {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let value: ?checked::ValueRow = rows.value(s.facts, id)
+    if value == null {
+        return p.bad()
+    }
+    let proto: ?CallablePlan = try p->callable(m, value.source)
+    let anon: checked::Anon = m.bodies.anon_run(s.anons)[usize(index)]
+    let body: checked::Body = m.bodies.body(anon.body)
+    let at: ?checked::FactsId = body.facts
+    if at == null {
+        p->gap(s, id, GapReason.CallbackFacts)
+        return null
+    }
+    let child: Scanned = scan_context(m, s.function, body, at, anon.ret ?? checked::VOID, null)
+    let parent: ?u32 = s.lexical
+    let path: String
+    var admitted: bool = proto != null && try p.lexical_fits(m, child, proto)
+    if parent != null {
+        let outer: ?LexicalClosure = p.closures.rows[usize(parent)].lexical
+        if outer == null {
+            return p.bad()
+        }
+        path = "${outer.path}:${index}"
+        admitted = admitted && p.closures.rows[usize(parent)].shape != null
+    } else {
+        path = "${String.over(p.identity(m, s.function))}:${index}"
+    }
+    let shape: ?u32
+    var name: String = ""
+    if admitted && proto != null {
+        if !try p->lexical_captures(m, s, id, child.facts) {
+            return null
+        }
+        shape = proto.scoped
+        name = "c${index}."
+        p.append_owner_spelling(m, s.function, parent, mut name)
+    } else {
+        p->gap(s, id, GapReason.CallbackPrototype)
+        shape = null
+        name = path.clone()
+    }
+    p.discovery->push("closure:${path}")
+    let entry = u32(p.closures.rows.len())
+    p.closures.rows->push(
+        PlannedClosure{
+            name: own name,
+            shape: shape,
+            lexical: LexicalClosure{
+                site: site,
+                anon: anon,
+                enclosing: s.facts,
+                occurrence: id,
+                path: own path,
+            },
+            ..
+        },
+    )
+    if admitted {
+        p.closures.lexical->put(site, entry)
+    }
+    return entry
+}
+
+fn (p: mut Plan)->lexical_captures(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    child: checked::Facts,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for cap in capture_entries(rows, s.template, id) {
+        let src: checked::CaptureSource = cap.source
+        let role: checked::CaptureRole = cap.role
+        match src {
+            checked::CaptureSource.Binding => {
+                match role {
+                    checked::CaptureRole.Lexical => {
+                        let target: checked::ValueType = binding_type(rows, child, role.binding)
+                        let stored: checked::ValueType = binding_type(rows, s.facts, src.binding)
+                        let to: ?ValueLayout = try p.value_layout(m, target)
+                        let from: ?ValueLayout = try p.value_layout(m, stored)
+                        if (
+                            from == null
+                            || to == null
+                            || target.source != stored.source
+                            || (
+                                cap.action != checked::CaptureAction.Snapshot
+                                && cap.action != checked::CaptureAction.Forward
+                            )
+                            || (
+                                to == ValueLayout.Address
+                                && from != ValueLayout.Address
+                                && !try p.same_repr(
+                                    m,
+                                    checked::ValueType{ source: target.source, .. },
+                                    stored,
+                                )
+                            )
+                        ) {
+                            p->gap(s, id, GapReason.CallbackCaptureLayout)
+                        }
+                        continue
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        p->gap(s, id, GapReason.CallbackCaptureFacts)
+        return false
+    }
+    return true
+}
+
+fn capture_entries(
+    rows: checked::FactRows,
+    template: checked::Template,
+    site: checked::OccId,
+) []checked::Capture in rows {
+    for row in rows.capture_site_rows(template) {
+        if row.site == site {
+            let span: checked::Range = row.entries
+            return rows.capture_rows(template)[usize(span.start)..<usize(span.start + span.len)]
+        }
+    }
+    return []
+}
+
+fn (p: mut Plan)->dynamic_callback(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    dest: checked::ValueType,
+    given: checked::ValueType,
+) !PlanFault {
+    let proto: ?CallablePlan = try p->callable(m, dest.source)
+    if proto == null {
+        p->gap(s, site, GapReason.CallbackPrototype)
+        return
+    }
+    let from: ?ValueLayout = try p.value_layout(m, given)
+    if from == null {
+        return
+    }
+    if given.source != dest.source || from.lane_of() == null {
+        p->gap(s, site, GapReason.CallbackOperandLayout)
+        return
+    }
+    try p->intern_dynamic(m, dest.source, proto)
+}
+
+fn (p: mut Plan)->intern_dynamic(
+    m: checked::Module,
+    source: checked::Type,
+    proto: CallablePlan,
+) u32!PlanFault {
+    let known: ?u32 = p.closures.dynamic.get(source.word())
+    if known != null {
+        return known
+    }
+    let entry = u32(p.closures.rows.len())
+    p.closures.dynamic->put(source.word(), entry)
+    var key: String = ""
+    try p.key_type(m, mut key, source)
+    p.discovery->push("dynamic callback:${key}")
+    var name: String = "d"
+    p.spell_type(m, mut name, source)
+    p.closures.rows->push(PlannedClosure{ name: own name, shape: proto.scoped, lexical: null, .. })
+    return entry
+}

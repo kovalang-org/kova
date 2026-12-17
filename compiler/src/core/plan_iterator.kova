@@ -5,6 +5,7 @@ import kova_selfhost::checked
 
 struct IteratorOutline {
     function: u32,
+    lexical: ?u32,
     pass: checked::IteratorPass,
     stmt: checked::StmtId,
     item: Lane,
@@ -45,18 +46,36 @@ fn (p: mut Plan)->iterator_pass(
     } else {
         discarded = false
     }
-    if lane == null {
+    let lexical: ?u32 = s.lexical
+    let blocked: bool = lexical != null && p.closures.rows[usize(lexical)].shape == null
+    if lane == null || blocked {
         p->gap(s, site, GapReason.IteratorPassSignature)
     }
     if discarded {
         p->gap(s, site, GapReason.DiscardedIteratorItem)
     }
     try p->iterator_captures(m, s, site)
-    if lane == null {
-        let name = String.over(p.identity(m, s.function))
-        p.discovery->push("pass:${name}:${site.index}")
+    if lane == null || blocked {
+        if lexical == null {
+            let name = String.over(p.identity(m, s.function))
+            p.discovery->push("pass:${name}:${site.index}")
+        } else {
+            let body: ?LexicalClosure = p.closures.rows[usize(lexical)].lexical
+            if body == null {
+                return p.bad()
+            }
+            p.discovery->push("pass:${body.path}:${site.index}")
+        }
     } else {
-        p.outlines->push(IteratorOutline{ function: s.function, pass: pass, stmt: at, item: lane })
+        p.outlines->push(
+            IteratorOutline{
+                function: s.function,
+                lexical: lexical,
+                pass: pass,
+                stmt: at,
+                item: lane,
+            },
+        )
     }
     let st: checked::Stmt = m.bodies.stmt(at)
     match st {
@@ -71,15 +90,8 @@ fn (p: mut Plan)->iterator_captures(
     site: checked::OccId,
 ) !PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
-    for row in rows.capture_site_rows(s.template) {
-        if row.site == site {
-            let captures: []checked::Capture = rows.capture_rows(s.template)
-            let span: checked::Range = row.entries
-            for cap in captures[usize(span.start)..<usize(span.start + span.len)] {
-                try p->iterator_capture(m, s, site, cap)
-            }
-            return
-        }
+    for cap in capture_entries(rows, s.template, site) {
+        try p->iterator_capture(m, s, site, cap)
     }
 }
 
@@ -100,7 +112,7 @@ fn (p: mut Plan)->iterator_capture(
                         p->gap(s, site, GapReason.IteratorCaptureLayout)
                     }
                     let place = checked::PlaceId{ index: binding.index }
-                    if tracked_paths(rows, s.facts, place) != 0 {
+                    if tracked_at(rows, s.template, place).len != 0 {
                         p->gap(s, site, GapReason.IteratorCaptureParts)
                     }
                 }
