@@ -2,15 +2,18 @@
 //! through the header's table alone. A number of `c.h`, a `#define` or an
 //! enum constant, reads as the literal of its value (`c_literals`), rewritten
 //! before the file is checked, so every rule a literal meets, it meets. A C
-//! function whose parameters and result are numbers is called, its arguments
-//! checked as its parameters take them; a typedef of a number converts as the
-//! number type does. Any other name has the error that says what it is and how
-//! to reach it. Each name used is recorded for the header's published row
+//! function whose parameters are numbers or pointers to them or to `void`
+//! (`c_borrow`), and whose result is a number, is called, its arguments
+//! checked as its parameters take them; one whose result is a pointer, on a
+//! line of its own. A typedef of a number converts as the number type does.
+//! Any other name has the error that says what it is and how to reach it.
+//! Each name used is recorded for the header's published row
 //! (`header_rows`), which the side file checks against `c.h`.
 //!
-//! What this port doesn't check yet leaves the body outside the slice: C
-//! pointers, structs and function pointers, a function's address, a variadic
-//! argument a literal or a pointer gives, and `mut` arguments.
+//! What this port doesn't check yet leaves the body outside the slice: a C
+//! pointer used as a value, structs and function pointers, a function's
+//! address, a variadic argument a literal or a pointer gives, and `mut`
+//! arguments.
 
 import std::ascii
 import std::math
@@ -340,7 +343,7 @@ fn literal_of(
             } else {
                 magnitude = x
             }
-            let digits: diag::Spelling = src->synthesize_spelling("${magnitude}")
+            let digits: diag::Spelling = src->synthesize_spelling(scientific(magnitude))
             let from: ast::Ref<ast::FromC> = arena.from_c->add(
                 ast::FromC{ name: name.clone(), c_type: c_type.clone(), type: type_name.clone() },
             )
@@ -353,6 +356,57 @@ fn literal_of(
             return ast::ExprKind.String{ bytes: bytes }
         }
     }
+}
+
+/// Finite `x` ≥ 0 in scientific notation, its shortest digits that read
+/// back to it: `2.5e-1`, `1e0`, `1.23456e5`, `0e0`.
+fn scientific(x: f64) String {
+    // `${x}` is those digits, with an exponent or without.
+    let shown: String = "${x}"
+    var mantissa: String = shown.clone()
+    var exponent: i64 = 0
+    let e: ?usize = shown.index_of("e")
+    if e != null {
+        mantissa = shown[..<e].clone()
+        let parsed: ?i64 = i64.parse(shown[(e + 1)..])
+        if parsed == null {
+            panic("a float shown with no exponent after its `e`: ${shown}")
+        }
+        exponent = parsed
+    }
+    var digits = ""
+    var whole: i64 = 0
+    var point = false
+    for b in mantissa.bytes() {
+        if b == '.' {
+            point = true
+            continue
+        }
+        if !point {
+            whole += 1
+        }
+        digits->push(b)
+    }
+    // The first digit stands before the point.
+    exponent += whole - 1
+    var first: usize = 0
+    for first < digits.len() && digits[first] == '0' {
+        first += 1
+        exponent -= 1
+    }
+    var last: usize = digits.len()
+    for last > first && digits[last - 1] == '0' {
+        last -= 1
+    }
+    if first == last {
+        return "0e0"
+    }
+    var out: String = digits[first..<(first + 1)].clone()
+    if last > first + 1 {
+        out->append(".${digits[(first + 1)..<last]}")
+    }
+    out->append("e${exponent}")
+    return out
 }
 
 // ---- Names in a body ----
@@ -583,6 +637,7 @@ fn (w: mut BodyWorkspace)->c_statement(
             w.refused = "a C function named on a line of its own"
             return BodyError.OutsideSlice
         }
+        // On a line of its own, the finished call places its statement.
         let made: ?checked::ExprId = try w->foreign_call_of(
             mut out,
             src,
@@ -594,7 +649,7 @@ fn (w: mut BodyWorkspace)->c_statement(
             mut diags,
         )
         if made != null {
-            w->drop_c_result(mut out, src, arena, node, made)
+            panic("a C call on a line of its own with a value")
         }
         return
     }
@@ -664,8 +719,8 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
     let p: ForeignPath = c_path(src, arena, node)
     let e: ast::Expr = arena.expr(node)
     w.calls_c = true
-    if input.exports(p.name) || p.name == "memcpy" {
-        w.refused = "a C call that names an `export fn` of the package, or `memcpy`"
+    if p.name == "memcpy" {
+        w.refused = "a call of C's `memcpy`"
         return BodyError.OutsideSlice
     }
     let fun: c_table::Function = h.table.functions()[usize(f)].value
@@ -678,11 +733,22 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
             _ => {}
         }
     }
+    if input.exports(p.name) {
+        diags->add(
+            src,
+            p.at,
+            "c-callback",
+            "${c_entry_of(p.name)}: Kova code calls `${p.name}` as any function, with the `io` it has",
+            "call `${p.name}(…, io)`, passing the caller's `io` last",
+        )
+        return w->alone(mut out, src, arena, node, null, !line, mut diags)
+    }
     let ret: ?checked::Type = try h.callable(
         src,
         p.at,
         p.name,
         fun,
+        line,
         mut diags,
         w.c_fix_note(),
         mut w.refused,
@@ -721,17 +787,52 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         node: node,
         function: f,
         next: 0,
-        base: u32(w.args.len()),
+        base: u32(w.c_args.len()),
         ret: ret,
         ok: true,
         line: line,
     }
-    if p.args(arena).len() == 0 {
-        return try w->c_called(mut out, src, arena, input, call, mut diags)
+    var value: ?checked::ExprId = null
+    try w->c_arguments(mut out, src, arena, input, call, mut value, mut diags)
+    return value
+}
+
+/// Take the call's arguments from `call.next` on: a `null` or a literal a
+/// C pointer takes is checked now; the first other one has its turn pushed
+/// above the call's frame. Past the last, the call is finished: on a line
+/// of its own its statement is placed, else `value` is its value.
+fn (w: mut BodyWorkspace)->c_arguments(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    var rest: PendingForeign = call
+    let n: usize = c_path(src, arena, call.node).args(arena).len()
+    for usize(rest.next) < n {
+        if !try w->c_argument_now(mut out, src, arena, input, mut rest, mut diags) {
+            w.frames->push(CheckFrame.Foreign{ call: rest })
+            try w->c_argument_turn(src, arena, input, rest)
+            return
+        }
+        rest.next += 1
     }
-    w.frames->push(CheckFrame.Foreign{ call: call })
-    try w->c_argument_turn(src, arena, input, call)
-    return null
+    if !rest.ok {
+        w.c_args->cut(usize(rest.base))
+        if !rest.line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
+    let made: checked::ExprId = w->c_called(mut out, src, arena, input, rest, mut diags)
+    if rest.line {
+        w->drop_c_result(mut out, src, arena, rest.node, made)
+        return
+    }
+    value.* = made
 }
 
 /// Push the turn of argument `call.next`, after checking what a variadic
@@ -748,7 +849,16 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
     }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
-    let t: ?checked::Type = h.param_type(call.function, call.next)
+    let param: ForeignParam = h.param_of(call.function, call.next)
+    var t: ?checked::Type = null
+    match param {
+        ForeignParam.Number => t = param.type
+        ForeignParam.Pointer => {
+            try w->pointer_turn(src, arena, param.pointer, a)
+            return
+        }
+        ForeignParam.Extra => {}
+    }
     if t == null {
         // An argument C's `...` takes: its type is its own.
         let inner: ast::ExprRef = a.strip_parens(arena)
@@ -797,7 +907,18 @@ fn (w: mut BodyWorkspace)->c_argument(
     let p: ForeignPath = c_path(src, arena, call.node)
     var rest: PendingForeign = call
     let t: checked::Type = out.expr(v).type
-    let param: ?checked::Type = h.param_type(call.function, call.next)
+    var param: ?checked::Type = null
+    let kind: ForeignParam = h.param_of(call.function, call.next)
+    match kind {
+        ForeignParam.Number => param = kind.type
+        ForeignParam.Pointer => {
+            try w->pointer_argument(out, src, arena, mut rest, kind.pointer, v, mut diags)
+            rest.next += 1
+            try w->c_arguments(mut out, src, arena, input, rest, mut value, mut diags)
+            return
+        }
+        ForeignParam.Extra => {}
+    }
     if t == checked::ERR {
         rest.ok = false
     } else if param == null {
@@ -825,33 +946,14 @@ fn (w: mut BodyWorkspace)->c_argument(
             own fix,
         )
     }
-    w.args->push(v)
+    w.c_args->push(checked::ForeignArg.Value{ value: v })
     rest.next += 1
-    if usize(rest.next) < p.args(arena).len() {
-        w.frames->push(CheckFrame.Foreign{ call: rest })
-        try w->c_argument_turn(src, arena, input, rest)
-        return
-    }
-    if !rest.ok {
-        w.args->cut(usize(rest.base))
-        if !rest.line {
-            value.* = w->err(mut out)
-        }
-        return
-    }
-    let made: ?checked::ExprId = try w->c_called(mut out, src, arena, input, rest, mut diags)
-    if rest.line {
-        if made != null {
-            w->drop_c_result(mut out, src, arena, rest.node, made)
-        }
-        return
-    }
-    value.* = made
+    try w->c_arguments(mut out, src, arena, input, rest, mut value, mut diags)
 }
 
 /// The finished call: its arguments, as C receives them, from the stack;
-/// the name used and declared. Null on a line of its own, where the caller
-/// places the value; else the value, which must not be `void`.
+/// the name used and declared. On a line of its own, the call, which the
+/// caller places; else its value, which must not be `void`.
 fn (w: mut BodyWorkspace)->c_called(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -859,17 +961,16 @@ fn (w: mut BodyWorkspace)->c_called(
     input: BodyInput,
     call: PendingForeign,
     diags: mut diag::DiagnosticList,
-) ?checked::ExprId!BodyError {
+) checked::ExprId {
     let h: ?ForeignHeader = input.c
     if h == null {
         panic("a C call in a file without a header")
     }
     let p: ForeignPath = c_path(src, arena, call.node)
-    var args = List<checked::ForeignArg>.new()
-    for v in w.args.items()[usize(call.base)..] {
-        args->push(checked::ForeignArg.Value{ value: v })
-    }
-    w.args->cut(usize(call.base))
+    let args: List<checked::ForeignArg> = List<checked::ForeignArg>.from(
+        w.c_args.items()[usize(call.base)..],
+    )
+    w.c_args->cut(usize(call.base))
     w->use_c(p.name, true)
     let at: u32 = arena.expr(call.node).start
     w->foreign_call(at, p.name)
@@ -903,6 +1004,13 @@ fn (w: mut BodyWorkspace)->c_called(
         return w->err(mut out)
     }
     return made
+}
+
+/// What `c::name` is where `name` is an `export fn` of the package that takes
+/// `io`: only C's own call of it by name gets the real one, so Kova code, a
+/// test's on a simulated world too, doesn't reach it through C.
+fn c_entry_of(name: String) String {
+    return "`c::${name}` is the C entry of this package's `export fn ${name}`, which gives it the real `io`, and only C's own call of it by name may get that one"
 }
 
 /// Records a use of `c.h`'s `name`.
@@ -1055,25 +1163,19 @@ fn converted(src: diag::Source, arena: ast::Arena, to: String, x: ast::ExprRef) 
     }
 }
 
-/// The type of parameter `k` of function `f`: null for one past its last,
-/// which a variadic function's `...` takes.
-fn (h: ForeignHeader).param_type(f: u32, k: u32) ?checked::Type {
-    let params: []c_table::TypeId = h.table.parameters(h.table.functions()[usize(f)].value.params)
-    if usize(k) >= params.len() {
-        return null
-    }
-    return h.type_of(params[usize(k)])
-}
-
 /// The result type of C function `name`, `fun`, written at `at`, whose
-/// parameters are each a number here; else null after the error that says
-/// why. A pointer, a struct or a function pointer, which this port doesn't
-/// check yet, leaves the body outside the slice.
+/// parameters each take a number here, or a pointer to one or to `void`;
+/// else null after the error that says why. A pointer result is dropped on
+/// a line of its own, `line`, and `void` there. A struct, a function pointer
+/// or a pointer to either or to a pointer, and a pointer result used as a
+/// value, which this port doesn't check yet, leave the body outside the
+/// slice.
 fn (h: ForeignHeader).callable(
     src: diag::Source,
     at: u32,
     name: String,
     fun: c_table::Function,
+    line: bool,
     diags: mut diag::DiagnosticList,
     note: String,
     refused: mut String,
@@ -1121,8 +1223,22 @@ fn (h: ForeignHeader).callable(
     for p in params {
         let ct: c_table::Ctype = h.table.type_at(p)
         match ct {
-            c_table::Ctype.Pointer, c_table::Ctype.Record => {
-                refused.* = "a C parameter that is a pointer or a struct"
+            c_table::Ctype.Pointer => {
+                match h.table.type_at(ct.to) {
+                    c_table::Ctype.Void => {}
+                    c_table::Ctype.Pointer, c_table::Ctype.Record, c_table::Ctype.Function => {
+                        refused.* = "a C parameter that points to a pointer, a struct or a function"
+                        return BodyError.OutsideSlice
+                    }
+                    _ => {
+                        if !h.allowed(src, at, name, ct.to, mut diags) {
+                            return null
+                        }
+                    }
+                }
+            }
+            c_table::Ctype.Record => {
+                refused.* = "a C parameter that is a struct"
                 return BodyError.OutsideSlice
             }
             _ => {
@@ -1133,8 +1249,15 @@ fn (h: ForeignHeader).callable(
         }
     }
     match ret_type {
-        c_table::Ctype.Pointer, c_table::Ctype.Record => {
-            refused.* = "a C result that is a pointer or a struct"
+        c_table::Ctype.Pointer => {
+            if line {
+                return checked::VOID
+            }
+            refused.* = "a C pointer result used as a value"
+            return BodyError.OutsideSlice
+        }
+        c_table::Ctype.Record => {
+            refused.* = "a C result that is a struct"
             return BodyError.OutsideSlice
         }
         _ => {}

@@ -13,9 +13,11 @@ Per check it:
 
 Every recorded function row of the package is compared, skipped for the reason printed beside it (a body outside the checker's slice), or unmatched. A body outside the slice that used a `c::` name would leave it out of the header row, which then differs.
 
-`programs/accept` calls `c.h`'s functions of numbers, defined in the header and in `sums.c`, as values and on lines of their own, with literal, local and nested arguments and a variadic one; converts through a typedef; and reads an enum constant and `#define`s of numbers, a float and a string as literals, in a constant and in bodies. `programs/reject` has one error per body: a misspelled name (with the names near it, and with none), a constant called, a type as a value, too many arguments, a `i64` and a `bool` where an `i32` is taken, a call of a function that returns nothing as a value, a declaration with no prototype, a variadic `static inline` function, a `long double`, a typedef of a pointer, a C variable (from a body with and without a `#c(…)` mark), a function-like macro, a call with no `#c(…)` mark, an `__int128` constant, a number of `c.h` that doesn't fit, and arguments with errors of their own checked before the call's.
+`programs/pointers` gives C's pointer parameters `null`, string literals and a string `#define` for a `const char *`, a `const uint8_t *` and a `const void *`, and numbers and a `bool`, as locals, literals and sums, C reads through a `const` pointer to them or a `const void *`; it calls `printf` with a format and a number, and drops the pointer `name_of` returns on a line of its own.
 
-Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), a `c::` name an `export fn` that takes `io` gives C (`BodyInput.io_exports`, which the receipt leaves empty), C pointers, structs and their layouts, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/accept` calls `c.h`'s functions of numbers, defined in the header and in `sums.c`, as values and on lines of their own, with literal, local and nested arguments and a variadic one; converts through a typedef; and reads an enum constant and `#define`s of numbers, a float and a string as literals, in a constant and in bodies. `programs/reject` has one error per body: a misspelled name (with the names near it, and with none), a constant called, a type as a value, too many arguments, a `i64` and a `bool` where an `i32` is taken, a call of a function that returns nothing as a value, a declaration with no prototype, a variadic `static inline` function, a `long double`, a typedef of a pointer, a C variable (from a body with and without a `#c(…)` mark), a function-like macro, a call with no `#c(…)` mark, an `__int128` constant, a number of `c.h` that doesn't fit, arguments with errors of their own checked before the call's, a number literal for a pointer to `void` and to a `bool`, a string for a pointer to `int32_t` and for one C writes through, a string with a NUL byte, a `u8` and a number literal for C's `char *`, a pointer to a `long double`, a string's error before a later argument's, and a call through C of the package's `export fn` that takes `io`, as a value and on a line of its own (the driver gives the checker each `export fn` whose last parameter is a `std::Io`; it doesn't check the export's other rules, which these keep).
+
+Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), C pointers given with `mut`, held, returned as values or passed among a variadic function's arguments, a value of a type other than a number for one, raw pointers (`Ptr<T>`), structs and their layouts, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -23,11 +25,12 @@ Captures come from the shared store of a main commit's install (`tools/selfhost/
 work=$(mktemp -d)
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/accept "$work/accept"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/reject "$work/reject"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/pointers "$work/pointers"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
 compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
-    "$work/accept/one" "$work/reject/one"
+    "$work/accept/one" "$work/reject/one" "$work/pointers/one"
 rm -r -- "$work"
 ```
 
