@@ -46,7 +46,8 @@ fn format_probe(
     var reports = diag::DiagnosticList{ .. }
     var formatter = parser::FormatWorkspace.new()
     var names = List<String>.new()
-    var may_need_types = List<String>.new()
+    var needs_types = false
+    var layout_types = false
     for i in 0..<sources.len() {
         let before: usize = reports.items.len()
         let file: ast::File!parser::Error = parser::parse_in(
@@ -81,21 +82,14 @@ fn format_probe(
         let formatted: parser::Outcome = formatter->checked(mut sources[i], file, mut lexed[i], io)
         match formatted {
             parser::Outcome.Unchanged => {
-                if (
-                    (may_need_types.len() == 0 || inv.enabled)
-                    && needs_type_check(sources[i], file.arena)
-                ) {
-                    may_need_types->push(sources[i].name.clone())
-                }
+                needs_types = needs_types || parser::may_insert_local_types(sources[i], file.arena)
             }
             parser::Outcome.Changed => {
                 names->push(sources[i].name.clone())
-                if (
-                    (may_need_types.len() == 0 || inv.enabled)
-                    && needs_type_check(formatted.src, formatted.file.arena)
-                ) {
-                    may_need_types->push(sources[i].name.clone())
-                }
+                layout_types = (
+                    layout_types
+                    || parser::may_insert_local_types(formatted.src, formatted.file.arena)
+                )
             }
             parser::Outcome.Bug => {
                 if !inv.enabled {
@@ -105,17 +99,16 @@ fn format_probe(
             }
         }
     }
-    // Syntax errors prevent type insertion, but don't stop formatting other files.
-    if reports.items.len() == 0 {
-        for name in may_need_types {
-            if !inv.enabled {
-                return refuse("format probe inferred local types", name, mut inv, io)
-            }
-            inv->skip("format probe inferred local types", name, "format probe type annotations")
-        }
-    }
     if inv.records != "" {
         return UNPORTED
+    }
+    // Syntax errors suppress all type writes. At capacity even a repeated
+    // path can grow the rewrite table, changing the order of its keys.
+    if (
+        reports.items.len() == 0
+        && (needs_types || (layout_types && probe_at_capacity(names.len())))
+    ) {
+        return probe_types(dir, local, mut names, mut inv, io)
     }
     return probe_output(probe_names(names), 0, io)
 }
@@ -127,54 +120,109 @@ fn probe_output(text: String, status: u8, io: std::Io) u8 {
     return status
 }
 
-/// The formatter alone cannot settle whether these locals get type annotations.
-fn needs_type_check(src: diag::Source, arena: ast::Arena) bool {
-    for s in arena.all_statements() {
-        match s {
-            ast::Stmt.Local => {
-                let l: ast::Local = s.value
-                let value: ?ast::ExprRef = l.value
-                if l.type_name != null || l.pull || value == null {
-                    continue
-                }
-                var inner: ast::ExprRef = value.strip_parens(arena)
-                let k: ast::ExprKind = arena.expr(inner).kind
-                match k {
-                    ast::ExprKind.Try => inner = k.value.strip_parens(arena)
-                    _ => {}
-                }
-                match arena.expr(inner).kind {
-                    ast::ExprKind.Bool, ast::ExprKind.String, ast::ExprKind.Interp => continue
-                    _ => {}
-                }
-                if parser::typed_literal(inner, arena, src) == null {
-                    return true
+/// The syntax pass has already found all layout writes. Use the cold
+/// checker's own annotation edits, and like a development check, commit the
+/// set only if the package also checks with the new text. Neither pass writes.
+fn probe_types(
+    dir: String,
+    local: package::Local,
+    names: mut List<String>,
+    inv: mut checker::CheckInventory,
+    io: std::Io,
+) u8 {
+    var input = CheckInput{
+        dir: dir.clone(),
+        local: local.clone(),
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        collect_types: true,
+        ..
+    }
+    // The inventory still gets the terminal gap of this probe; it can't
+    // validate a rewrite based on partially checked bodies.
+    var normal = checker::CheckInventory{ .. }
+    let first: CheckAttempt = input.run(mut normal, io)
+    match first {
+        CheckAttempt.Refused => return show_gap(first.gap, mut inv, io)
+        CheckAttempt.ReadFailed => return refuse("format probe source reading", dir, mut inv, io)
+        CheckAttempt.Checked => {
+            if checker::has_error(first.snapshot.diags) {
+                return probe_output(probe_names(names), 0, io)
+            }
+            for src in first.snapshot.sources {
+                let edits: ?List<diag::Piece> = src.inferred_types
+                if edits != null && edits.len() != 0 {
+                    input.inputs.replaced->push(
+                        ReplacedSource{
+                            file: src.name.clone(),
+                            text: diag::apply_edit(src.text, edits),
+                            ..
+                        },
+                    )
                 }
             }
-            _ => {}
+            if input.inputs.replaced.len() == 0 {
+                return probe_output(probe_names(names), 0, io)
+            }
+            for change in first.rewrites {
+                if input.inputs->record_rewrite(change.name, change.text.clone()).error != null {
+                    panic("format probe records layout changes before replay")
+                }
+            }
         }
     }
-    return false
+    let second: CheckAttempt = input.run(mut normal, io)
+    match second {
+        CheckAttempt.Refused => return show_gap(second.gap, mut inv, io)
+        CheckAttempt.ReadFailed => return refuse("format probe source reading", dir, mut inv, io)
+        CheckAttempt.Checked => {
+            if !checker::has_error(second.snapshot.diags) {
+                for src in second.snapshot.sources {
+                    let edits: ?List<diag::Piece> = src.inferred_types
+                    if edits != null && edits.len() != 0 {
+                        return refuse("format probe annotation replay", src.name, mut inv, io)
+                    }
+                }
+                for changed in input.inputs.replaced {
+                    names->push(changed.file.clone())
+                }
+            }
+        }
+    }
+    return probe_output(probe_names(names), 0, io)
 }
 
-/// The probe exposes the Zig rewrite table's bucket order. This models only
-/// insertion of distinct paths, with linear probing and growth in bucket order.
+fn probe_usable_slots(capacity: usize) usize {
+    return capacity * 80 / 100
+}
+
+fn probe_at_capacity(writes: usize) bool {
+    var capacity: usize = 8
+    for writes > probe_usable_slots(capacity) {
+        capacity *= 2
+    }
+    return writes == probe_usable_slots(capacity)
+}
+
+/// Zig's rewrite table grows before looking up a key, even if it is present.
+/// Reinsert old keys in bucket order before processing the current write.
 fn probe_names(names: []String) String {
     var slots = List<?usize>.new()
-    for i, name in names {
-        if i == slots.len() * 80 / 100 {
-            var grown = List<?usize>.new()
-            for _ in 0..<math::max(8, slots.len() * 2) {
-                grown->push(null)
-            }
+    var distinct: usize = 0
+    for i in 0..<names.len() {
+        if distinct == probe_usable_slots(slots.len()) {
+            var grown = List<?usize>.filled(math::max(8, slots.len() * 2), null)
             for row in slots {
                 if row != null {
-                    place_probe_name(mut grown, row, names[row])
+                    place_probe_name(mut grown, row, names)
                 }
             }
             slots = own grown
         }
-        place_probe_name(mut slots, i, name)
+        if place_probe_name(mut slots, i, names) {
+            distinct += 1
+        }
     }
     var output = ""
     for row in slots {
@@ -185,11 +233,19 @@ fn probe_names(names: []String) String {
     return output
 }
 
-fn place_probe_name(slots: mut List<?usize>, row: usize, name: String) {
+fn place_probe_name(slots: mut List<?usize>, row: usize, names: []String) bool {
+    let name: String = names[row]
     let mask: usize = slots.len() - 1
     var slot: usize = usize(image::wyhash(0, name) & u64(mask))
-    for slots[slot] != null {
+    for {
+        let old: ?usize = slots[slot]
+        if old == null {
+            slots[slot] = row
+            return true
+        }
+        if names[old] == name {
+            return false
+        }
         slot = (slot + 1) & mask
     }
-    slots[slot] = row
 }
