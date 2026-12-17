@@ -1,4 +1,4 @@
-//! Specialize the checked trees of sealed scalar bodies.
+//! Specialize sealed checked trees without changing their fact occurrences.
 
 import std
 import kova_selfhost::checked
@@ -47,12 +47,75 @@ fn scalar_layer(formal: checked::Type, item: checked::Type) checked::Type {
     return item
 }
 
-fn (types: TypeStore).scalar_arguments(params: []checked::Type, args: []checked::Type) bool {
+/// A bare interface-bounded parameter can retain its sealed read-view
+/// transport. Numeric, error and compiler-interface bounds are separate.
+fn (types: TypeStore).borrow_parameter(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        t.depth() == 0
+        && row != null
+        && row.param
+        && row.constraints.len() != 0
+        && row.std_ifaces == 0
+        && row.numeric == 0
+        && row.lanes == null
+        && !row.constraint_error
+        && !row.is_error
+    )
+}
+
+fn (types: TypeStore).borrow_argument(
+    param: checked::Type,
+    arg: checked::Type,
+    symbolic: bool,
+) bool {
+    let row: ?TypeRow = types.at(arg)
+    let bound: ?TypeRow = types.at(param)
+    if (
+        arg.depth() != 0
+        || row == null
+        || bound == null
+        || row.generic != null
+        || row.iface != null
+        || row.c_record != null
+        || row.alias != null
+        || row.pointer
+        || row.array != null
+        || row.func != null
+    ) {
+        return false
+    }
+    let offered: []u32
+    if row.param {
+        if !symbolic || !types.borrow_parameter(arg) {
+            return false
+        }
+        offered = row.constraints[0..]
+    } else {
+        if row.open {
+            return false
+        }
+        offered = row.implemented[0..]
+    }
+    for iface in bound.constraints {
+        if !offered.contains(iface) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (types: TypeStore).instance_arguments(params: []checked::Type, args: []checked::Type) bool {
     if params.len() != args.len() {
         return false
     }
     for k, arg in args {
-        if !scalar(arg) || !types.unconstrained_param(params[k]) {
+        let p: checked::Type = params[k]
+        if types.unconstrained_param(p) {
+            if !scalar(arg) {
+                return false
+            }
+        } else if !types.borrow_parameter(p) || !types.borrow_argument(p, arg, false) {
             return false
         }
     }
@@ -83,52 +146,64 @@ pub enum InstanceGap implements std::Error, std::Equality {
     TemplateUnsealed,
     TypeArguments,
     BodyForm,
+    OwnedTransport,
     CallTarget,
+    WitnessTable,
 }
 
 pub fn (gap: InstanceGap).text() String {
     match gap {
         InstanceGap.TemplateAbsent => return "the template was not checked here"
         InstanceGap.TemplateUnsealed => return "the template has no sealed facts"
-        InstanceGap.TypeArguments => return "type arguments outside scalar specialization"
-        InstanceGap.BodyForm => return "checked tree outside the scalar copier"
+        InstanceGap.TypeArguments => return "type arguments outside sealed specialization"
+        InstanceGap.BodyForm => return "checked tree outside the sealed copier"
+        InstanceGap.OwnedTransport => return "an owned formal in a concrete instance"
         InstanceGap.CallTarget => return "a call without a sealed concrete target"
+        InstanceGap.WitnessTable => {
+            return "an interface erasure without a complete concrete witness table"
+        }
     }
 }
 
-struct ScalarCopy {
+struct InstanceCopy {
     replacements: Map<u64, checked::Type>,
     targets: Map<u64, u32>,
+    tables: Map<u32, u32>,
     exprs: Map<u32, checked::ExprId> = Map<u32, checked::ExprId>.new(),
     runs: Map<[2]u32, checked::ExprRun> = Map<[2]u32, checked::ExprRun>.new(),
     pending: work::Work<checked::ExprId>,
 }
 
-fn ScalarCopy.new(
+fn InstanceCopy.new(
     params: []checked::Type,
     args: []checked::Type,
     targets: own Map<u64, u32>,
-) ScalarCopy {
+    tables: own Map<u32, u32>,
+) InstanceCopy {
     var replacements = Map<u64, checked::Type>.new()
     for i, param in params {
         replacements->put(param.word(), args[i])
         replacements->put(param.optional().word(), args[i].optional())
     }
-    return ScalarCopy{
+    return InstanceCopy{
         replacements: own replacements,
         targets: own targets,
+        tables: own tables,
         pending: work::Work<checked::ExprId>.new(),
         ..
     }
 }
 
-fn (c: ScalarCopy).concrete(t: checked::Type) checked::Type {
+fn (c: InstanceCopy).concrete(t: checked::Type) checked::Type {
     return c.replacements.get(t.word()) ?? t
 }
 
 /// Allocate one counterpart per source node before visiting its edges.
 /// With body-local fact occurrences, the old node numbers need no overlay.
-fn (c: mut ScalarCopy)->copy_expr(out: mut checked::Bodies, old: checked::ExprId) checked::ExprId {
+fn (c: mut InstanceCopy)->copy_expr(
+    out: mut checked::Bodies,
+    old: checked::ExprId,
+) checked::ExprId {
     let known: ?checked::ExprId = c.exprs.get(old.index)
     if known != null {
         return known
@@ -141,7 +216,7 @@ fn (c: mut ScalarCopy)->copy_expr(out: mut checked::Bodies, old: checked::ExprId
     return id
 }
 
-fn (c: mut ScalarCopy)->copy_maybe(
+fn (c: mut InstanceCopy)->copy_maybe(
     out: mut checked::Bodies,
     old: ?checked::ExprId,
 ) ?checked::ExprId {
@@ -151,7 +226,7 @@ fn (c: mut ScalarCopy)->copy_maybe(
     return c->copy_expr(mut out, old)
 }
 
-fn (c: mut ScalarCopy)->copy_call(
+fn (c: mut InstanceCopy)->copy_call(
     out: mut checked::Bodies,
     original: checked::Call,
     site: DirectSite,
@@ -191,14 +266,18 @@ fn (c: mut ScalarCopy)->copy_call(
     return call
 }
 
-fn (c: mut ScalarCopy)->patch_expr(out: mut checked::Bodies, old: checked::ExprId) bool {
+fn (c: mut InstanceCopy)->patch_expr(out: mut checked::Bodies, old: checked::ExprId) bool {
     let id: ?checked::ExprId = c.exprs.get(old.index)
     if id == null {
         panic("an expression queued without a copy")
     }
     var e: checked::Expr = out.expr(id)
     if !scalar(e.type) && !scalar_optional(e.type) && e.type != checked::VOID {
-        return false
+        match e.kind {
+            // A nominal local is admitted only at a read-view formal, below.
+            checked::ExprKind.Local, checked::ExprKind.Dyn => {}
+            _ => return false
+        }
     }
     match e.kind {
         checked::ExprKind.Int,
@@ -215,6 +294,14 @@ fn (c: mut ScalarCopy)->patch_expr(out: mut checked::Bodies, old: checked::ExprI
         checked::ExprKind.Wrap => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
         checked::ExprKind.Payload => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
         checked::ExprKind.AsVoid => e.kind.operand = c->copy_expr(mut out, e.kind.operand)
+        checked::ExprKind.Dyn => {
+            let table: ?u32 = c.tables.get(old.index)
+            if table == null || e.kind.borrowed {
+                return false
+            }
+            e.kind.table = table
+            e.kind.operand = c->copy_expr(mut out, e.kind.operand)
+        }
         checked::ExprKind.Call => {
             let call: ?checked::Call = c->copy_call(
                 mut out,
@@ -232,13 +319,33 @@ fn (c: mut ScalarCopy)->patch_expr(out: mut checked::Bodies, old: checked::ExprI
     return true
 }
 
-fn (c: mut ScalarCopy)->copy_tree(out: mut checked::Bodies, body: mut checked::Body) bool {
+fn (c: mut InstanceCopy)->copy_tree(
+    out: mut checked::Bodies,
+    body: mut checked::Body,
+    t: checked::Template,
+) bool {
     var locals = List<checked::Local>.new()
-    for original in out.local_run(body.locals) {
+    for i, original in out.local_run(body.locals) {
         var local: checked::Local = original
         local.type = c.concrete(local.type)
-        if (!scalar(local.type) && !scalar_optional(local.type)) || local.own_ || local.by_ref {
+        if local.own_ || local.by_ref {
             return false
+        }
+        if !scalar(local.type) && !scalar_optional(local.type) {
+            // A substitution may change a borrowed type but not create an
+            // owner, change a place convention, or add a flow obligation.
+            if (
+                i >= usize(t.signature.formals.len)
+                || local.type == original.type
+                || original.type.depth() != 0
+            ) {
+                return false
+            }
+            // Bindings are the first typed occurrences, in local order.
+            let binding: checked::ValueRow = out.fact_rows().value_rows(t)[i]
+            if binding.source != original.type || binding.mode != checked::Mode.ReadView {
+                return false
+            }
         }
         locals->push(local)
     }
@@ -277,7 +384,7 @@ fn (c: mut ScalarCopy)->copy_tree(out: mut checked::Bodies, body: mut checked::B
     return true
 }
 
-fn (c: mut ScalarCopy)->publish(
+fn (c: mut InstanceCopy)->publish(
     out: mut checked::Bodies,
     id: checked::BodyId,
     sig: PublishedSignature,
@@ -288,23 +395,31 @@ fn (c: mut ScalarCopy)->publish(
     if facts == null {
         return InstanceGap.TemplateUnsealed
     }
+    for formal in sig.params {
+        if formal.owned {
+            return InstanceGap.OwnedTransport
+        }
+    }
+    let result: ?checked::Type = sig.ret
     if (
         sig.owner != null
         || sig.view != null
+        || sig.place != 0
         || sig.iterator_
+        || (result != null && !scalar(c.concrete(result)) && !scalar_optional(c.concrete(result)))
         || body.formats.count != 0
         || body.anons.count != 0
         || body.calls_c
     ) {
         return InstanceGap.BodyForm
     }
+    var packet: checked::Facts = out.fact_rows().facts(facts)
+    let template: checked::Template = out.fact_rows().template(packet.template)
     let mark: checked::BodyMark = out->mark()
-    if !c->copy_tree(mut out, mut body) {
+    if !c->copy_tree(mut out, mut body, template) {
         out->rollback(mark)
         return InstanceGap.BodyForm
     }
-    var packet: checked::Facts = out.fact_rows().facts(facts)
-    let template: checked::Template = out.fact_rows().template(packet.template)
     var overlay = List<checked::TypeEdit>.new()
     for i, value in out.fact_rows().value_rows(template) {
         let concrete: checked::Type = c.concrete(value.source)
@@ -316,7 +431,7 @@ fn (c: mut ScalarCopy)->publish(
     packet.type_edits = out->fact_rows()->push_type_edits(overlay)
     let published: checked::FactsId!checked::FactError = out->fact_rows()->publish_facts(packet)
     if published.error != null {
-        panic("an invalid scalar specialization overlay")
+        panic("an invalid specialization overlay")
     }
     body.facts = published
     return out->publish(body)

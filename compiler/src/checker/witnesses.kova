@@ -5,6 +5,7 @@
 //! admitting a table must not visit its methods inline.
 
 import std
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::work
@@ -50,9 +51,11 @@ enum WitnessDemand {
     },
 }
 
-struct Witness {
-    iface: u32,
-    impl: checked::Type,
+pub struct WitnessTable {
+    pub iface: u32,
+    pub impl: checked::Type,
+    /// Null when the walk can project reach but cannot publish this table.
+    pub methods: ?List<?u32>,
 }
 
 /// The table selected for one borrow in a concrete instance. The checked
@@ -98,7 +101,9 @@ pub struct WitnessReplay {
     demands: List<WitnessDemand> = List<WitnessDemand>.new(),
     tests: List<VisitRow> = List<VisitRow>.new(),
     later: List<usize> = List<usize>.new(),
-    tables: List<Witness> = List<Witness>.new(),
+    tables: List<WitnessTable> = List<WitnessTable>.new(),
+    flat_interfaces: Set<u32> = Set<u32>.new(),
+    incomplete_tables: bool = false,
     published: List<usize> = List<usize>.new(),
     instances: List<WitnessInstance> = List<WitnessInstance>.new(),
     type_words: List<checked::Type> = List<checked::Type>.new(),
@@ -117,6 +122,39 @@ pub fn WitnessReplay.new(prefix: u32, signatures: usize) WitnessReplay {
         w.rows->push(VisitRow{ .. })
     }
     return w
+}
+
+/// Register the interfaces whose base tables are known to be empty.
+pub fn (w: mut WitnessReplay)->note_interfaces(
+    file: ast::File,
+    file_index: u32,
+    types: TypeStore,
+    sigs: []PublishedSignature,
+) {
+    for sig in sigs {
+        let owner: ?u32 = sig.owner
+        if (
+            sig.kind != SignatureKind.Dispatch || owner == null || w.flat_interfaces.contains(owner)
+        ) {
+            continue
+        }
+        let row: TypeRow = types.row(owner)
+        match row.src {
+            SourceRef.File => {
+                if row.src.index == file_index {
+                    let decl: ?ast::Interface = declared_iface(file, row.name_start)
+                    if decl != null && decl.extends_.len() == 0 {
+                        w.flat_interfaces->add(owner)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn (w: WitnessReplay).witness_tables() []WitnessTable in w {
+    return w.tables[0..]
 }
 
 pub fn (w: WitnessReplay).reached(signature: usize) bool {
@@ -287,19 +325,19 @@ pub fn (w: mut WitnessReplay)->resolve(
     w->close_calls(roots)
     for i in 0..<sigs.len() {
         if w.reached(i) {
-            w->visit(mut out, sigs, i)
+            w->visit(mut out, types, sigs, i)
             w->visit_instances(mut out, mut types, sigs)
         }
     }
     for i in 0..<w.tests.len() {
         let run: checked::Range = w.tests[i].demands
-        w->visit_demands(mut out, sigs, run, true)
+        w->visit_demands(mut out, types, sigs, run, true)
         w->visit_instances(mut out, mut types, sigs)
     }
     for {
         let next: ?usize = w.later->pop()
         if next != null {
-            w->visit(mut out, sigs, next)
+            w->visit(mut out, types, sigs, next)
             w->visit_instances(mut out, mut types, sigs)
         } else if w.pending_types.len() != 0 {
             w->reach_held_hooks(types, sigs)
@@ -311,7 +349,7 @@ pub fn (w: mut WitnessReplay)->resolve(
     // Finish emission reach first. Instances requested only for diagnostics
     // may refer to a table already admitted, but cannot add or reach one.
     for i in 0..<sigs.len() {
-        w->visit(mut out, sigs, i)
+        w->visit(mut out, types, sigs, i)
         w->visit_instances(mut out, mut types, sigs)
     }
     w->close_publications()
@@ -400,7 +438,12 @@ fn resolve_direct_site(out: mut checked::Bodies, site: DirectSite, slot: u32) {
     }
 }
 
-fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSignature, i: usize) {
+fn (w: mut WitnessReplay)->visit(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    sigs: []PublishedSignature,
+    i: usize,
+) {
     if w.rows[i].visited || sigs[i].type_params.len() != 0 {
         return
     }
@@ -411,11 +454,12 @@ fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSign
         w->hold_type(ret)
     }
     let run: checked::Range = w.rows[i].demands
-    w->visit_demands(mut out, sigs, run, live)
+    w->visit_demands(mut out, types, sigs, run, live)
 }
 
 fn (w: mut WitnessReplay)->visit_demands(
     out: mut checked::Bodies,
+    types: TypeStore,
     sigs: []PublishedSignature,
     run: checked::Range,
     live: bool,
@@ -430,7 +474,7 @@ fn (w: mut WitnessReplay)->visit_demands(
                 }
             }
             WitnessDemand.Borrow => {
-                let table: u32 = w->table_for(sigs, d.iface, d.impl, live)
+                let table: u32 = w->table_for(types, sigs, d.iface, d.impl, live)
                 let site: ?checked::ExprId = d.site
                 if site != null {
                     var e: checked::Expr = out.expr(site)
@@ -607,7 +651,9 @@ fn (w: mut WitnessReplay)->visit_instances(
         let calls: u32 = u32(w.resolved_calls.len())
         let run: checked::Range = w.rows[f.signature].demands
         var targets = Map<u64, u32>.new()
+        var tables = Map<u32, u32>.new()
         var unresolved: bool = false
+        var missing_table: bool = false
         for k in run.start..<(run.start + run.len) {
             let d: WitnessDemand = w.demands[usize(k)]
             match d {
@@ -641,8 +687,20 @@ fn (w: mut WitnessReplay)->visit_instances(
                         sig.type_params,
                         w.arguments(f.type_args),
                     )
-                    let table: u32 = w->table_for(sigs, d.iface, impl, f.reached)
+                    let table: u32 = w->table_for(types, sigs, d.iface, impl, f.reached)
                     w.selections->push(WitnessSelection{ iface: d.iface, impl: impl, table: table })
+                    let site: ?checked::ExprId = d.site
+                    if f.reached {
+                        if (
+                            site == null
+                            || impl == checked::ERR
+                            || w.tables[usize(table)].methods == null
+                        ) {
+                            missing_table = true
+                        } else {
+                            tables->put(site.index, table)
+                        }
+                    }
                 }
                 WitnessDemand.Held => {
                     if f.reached {
@@ -673,10 +731,12 @@ fn (w: mut WitnessReplay)->visit_instances(
             w.instances[next].gap = InstanceGap.TemplateAbsent
         } else if unresolved {
             w.instances[next].gap = InstanceGap.CallTarget
-        } else if !types.scalar_arguments(sig.type_params, args) {
+        } else if missing_table {
+            w.instances[next].gap = InstanceGap.WitnessTable
+        } else if !types.instance_arguments(sig.type_params, args) {
             w.instances[next].gap = InstanceGap.TypeArguments
         } else {
-            var copy = ScalarCopy.new(sig.type_params, args, own targets)
+            var copy = InstanceCopy.new(sig.type_params, args, own targets, own tables)
             let instance: checked::BodyId!InstanceGap = copy->publish(
                 mut out,
                 body,
@@ -856,14 +916,29 @@ pub fn (w: WitnessReplay).instance_at_slot(slot: u32) ?usize {
     return usize(slot - first)
 }
 
+/// Canonical argument spellings from the check's package and type names.
+/// A body key, unlike a function identity, carries dependency versions.
+pub struct InstanceArguments {
+    pub body: String,
+    pub identity: String,
+}
+
 /// Append the instance suffix to the declarations of the same check. A
 /// refused or diagnostic-only slot stays reserved but has no executable key.
 /// Plan reads the concrete rows through the usual function table.
-pub fn (w: WitnessReplay).append_instances(m: mut checked::Module, origins: []?checked::BodyKey) {
-    if m.function_rows().len() != w.rows.len() || origins.len() != w.rows.len() {
+pub fn (w: WitnessReplay).append_instances(
+    m: mut checked::Module,
+    origins: []?checked::BodyKey,
+    arguments: []InstanceArguments,
+) {
+    if (
+        m.function_rows().len() != w.rows.len()
+        || origins.len() != w.rows.len()
+        || arguments.len() != w.instances.len()
+    ) {
         panic("specialization needs the declaration table it checked")
     }
-    for instance in w.instances {
+    for i, instance in w.instances {
         var row: checked::Function = m.function_rows()[instance.signature]
         let body: ?checked::BodyId = instance.body
         row.reached = body != null
@@ -877,14 +952,14 @@ pub fn (w: WitnessReplay).append_instances(m: mut checked::Module, origins: []?c
             if source == null || parent == null {
                 panic("a published instance without its declaration origin")
             }
-            let args: String = scalar_argument_key(w.arguments(instance.type_args))
+            let args: InstanceArguments = arguments[i]
             var key: checked::BodyKey = source
             let origin: String = String.over(m.text(key.text))
             let ordinary: String = String.over(m.text(parent))
-            let identity: String = "I${ordinary.len()}:${ordinary}${args}"
-            let concrete: String = checked::concrete_body_key(origin, args)
+            let identity: String = "I${ordinary.len()}:${ordinary}${args.identity}"
+            let concrete: String = checked::concrete_body_key(origin, args.body)
             key.text = m->intern(concrete)
-            key.arguments = m->intern(args)
+            key.arguments = m->intern(args.body)
             key.template = false
             row.identity = m->intern(identity)
             row.key = key
@@ -992,6 +1067,7 @@ pub fn (w: WitnessReplay).borrow_sites(signature: usize) List<checked::ExprId> {
 }
 
 fn (w: mut WitnessReplay)->table_for(
+    types: TypeStore,
     sigs: []PublishedSignature,
     iface: u32,
     impl: checked::Type,
@@ -1009,26 +1085,56 @@ fn (w: mut WitnessReplay)->table_for(
         return 0
     }
     let owner: ?u32 = impl.named_index()
+    var methods = List<?u32>.new()
+    var complete: bool = false
     if owner != null {
+        let row: TypeRow = types.row(owner)
+        complete = (
+            !w.incomplete_tables
+            && w.flat_interfaces.contains(iface)
+            && impl.depth() == 0
+            && row.is_decl(owner)
+            && row.generic == null
+            && row.implemented.contains(iface)
+        )
         for x in slots_of(sigs, iface) {
             let want: PublishedSignature = sigs[usize(x)]
-            // The implicit formatter is not a function slot in the witness.
+            // The implicit formatter occupies a slot but names no function.
             if want.short == "format" {
+                methods->push(null)
                 continue
             }
             let found: ?u32 = method(sigs, owner, want.short)
-            if found != null {
-                var target: usize = usize(found)
-                let pair: ?u32 = sigs[target].pair
-                if pair != null && want.params[0].writable != sigs[target].twin {
-                    target = usize(pair - w.prefix)
-                }
-                w->reach(target)
+            if found == null {
+                complete = false
+                continue
             }
+            var target: ?usize = usize(found)
+            let pair: ?u32 = sigs[target].pair
+            if pair != null && want.params[0].writable != sigs[target].twin {
+                target = w.local_slot(pair)
+            }
+            if target == null {
+                complete = false
+                continue
+            }
+            let given: PublishedSignature = sigs[target]
+            if given.type_params.len() != 0 || given.erred() || !given.same_shape(want, want.ret) {
+                complete = false
+            }
+            w->reach(target)
+            methods->push(w.prefix + u32(target))
         }
     }
     let k = u32(w.tables.len())
-    w.tables->push(Witness{ iface: iface, impl: impl })
+    // A projected table may omit ancestors. Do not publish later table
+    // ordinals once their positions in the concrete table run are unknown.
+    if complete {
+        w.tables->push(WitnessTable{ iface: iface, impl: impl, methods: own methods })
+    } else {
+        w.incomplete_tables = true
+        w.tables->push(WitnessTable{ iface: iface, impl: impl, methods: null })
+    }
     return k
 }
 

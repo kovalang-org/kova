@@ -52,9 +52,7 @@ fn assert_budget_step_retained(bodies: checked::Bodies, fate: common::Fate) {
     panic("the budget-exhausted step did not retain its checked add")
 }
 
-/// Construct concrete keys from the template's source and the inferred type,
-/// before opening any concrete function row. The one-file body slice infers
-/// scalars and ordinary nominal types declared in its anonymous root module.
+/// Construct keys before opening any concrete function row.
 pub fn witness_keys(
     walk: checker::WitnessReplay,
     fns: []common::Checked,
@@ -63,45 +61,17 @@ pub fn witness_keys(
 ) List<String> {
     var keys = List<String>.new()
     for instance in walk.instance_rows() {
-        let types_given: []checked::Type = walk.arguments(instance.type_args)
-        let named: ?u32 = types_given[0].named_index()
-        let args: String
-        let nominal: ?String
-        if named == null {
-            args = checker::scalar_argument_key(types_given)
-            nominal = null
+        let args: checker::InstanceArguments = infer::argument_names(
+            types,
+            walk.arguments(instance.type_args),
+        )
+        let f: common::Checked = infer::instance_template(fns, instance.signature)
+        if instance.reached {
+            let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
+            keys->push(seam::concrete_body_key(ordinary, args.body))
         } else {
-            if (
-                types_given.len() != 1
-                || named < types.frozen_len()
-                || !types.row(named).is_decl(named)
-            ) {
-                panic("a generic witness argument outside the receipt's nominal type keys")
-            }
-            let name: String = types.row(named).name
-            nominal = "${name.len()}:${name}0:"
-            args = "1:NA0:L${nominal}"
-        }
-        var found: bool = false
-        for f in fns {
-            if f.signature == instance.signature {
-                if instance.reached {
-                    let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
-                    keys->push(seam::concrete_body_key(ordinary, args))
-                } else {
-                    let parent: String = common::plain_identity(f.name)
-                    if nominal == null {
-                        keys->push("I${parent.len()}:${parent}${args}")
-                    } else {
-                        keys->push("I${parent.len()}:${parent}1:NA0:${nominal}")
-                    }
-                }
-                found = true
-                break
-            }
-        }
-        if !found {
-            panic("a witness instance without a local source key")
+            let parent: String = common::plain_identity(f.name)
+            keys->push("I${parent.len()}:${parent}${args.identity}")
         }
     }
     return keys
@@ -304,13 +274,14 @@ fn same_call_rows(mine: []String, want: []String) bool {
     return true
 }
 
-/// Compare sealed scalar copies in full; otherwise project call targets and
+/// Compare sealed copies in full; otherwise project call targets and
 /// (interface, substituted operand type, selected table) rows. Returns skipped
 /// full rows, differences, unmatched concrete keys and fully matched copies.
 pub fn witness_receipt(
     mine: checker::WitnessReplay,
     bodies: checked::Bodies,
     fns: []common::Checked,
+    types: checker::TypeStore,
     src: diag::Source,
     keys: []String,
     image: checked::Module,
@@ -328,6 +299,8 @@ pub fn witness_receipt(
     var unmatched: usize = 0
     for i, instance in mine.instance_rows() {
         let key: String = keys[i]
+        let full: bool = instance.body != null
+        let args: []checked::Type = mine.arguments(instance.type_args)
         let row: ?usize
         if instance.reached {
             row = common::function_row_for_key(fixture, key)
@@ -356,13 +329,30 @@ pub fn witness_receipt(
             )
             continue
         }
-        if instance.body != null {
+        if full {
             let template: common::Checked = infer::instance_template(fns, instance.signature)
-            if try infer::compare_scalar_instance(
+            var display = List<String>.new()
+            for arg in args {
+                display->push(types.type_name(arg))
+            }
+            let target: String = "${template.name}<${common::join(display)}>"
+            let required: bool = expect.targets.contains(target)
+            let dispatch_control: bool = required && instance.selections.len != 0
+            if dispatch_control {
+                let meta: ?checked::Image = image.image
+                if meta == null || mine.instance_slot(i) != meta.prefix_functions + u32(row) {
+                    outcomes[1] += 1
+                    try stdout::print("${dir}: ${key}: concrete function slot differs\n", io)
+                    continue
+                }
+            }
+            if try infer::compare_instance(
                 bodies,
                 instance,
                 template,
-                mine.arguments(instance.type_args),
+                types,
+                args,
+                dispatch_control,
                 fixture,
                 row,
                 key,
@@ -371,6 +361,7 @@ pub fn witness_receipt(
                 io,
             ) {
                 outcomes[3] += 1
+                expect.targets->remove(target)
             } else {
                 outcomes[1] += 1
             }

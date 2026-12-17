@@ -252,11 +252,142 @@ pub fn scalar_instance_order(
     return failures
 }
 
-pub fn compare_scalar_instance(
+/// The same instances can be discovered for checking before a root reaches
+/// them. The reached walk must redo witness selection and keep their slots.
+pub fn revalidate_borrowed(
+    walk: mut checker::WitnessReplay,
+    bodies: mut checked::Bodies,
+    types: mut checker::TypeStore,
+    sigs: []checker::PublishedSignature,
+    roots: []usize,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    walk->resolve(mut bodies, mut types, sigs, [])
+    let before: List<checker::WitnessInstance> = walk.instance_rows().clone()
+    if before.len() != 2 || walk.published_instances().len() != 0 {
+        panic("expected two diagnostic-only witness instances before reach")
+    }
+    for old in before {
+        if old.reached || old.body != null || old.gap != null || old.selections.len != 1 {
+            panic("a diagnostic-only witness instance published or skipped validation")
+        }
+    }
+    walk->resolve(mut bodies, mut types, sigs, roots)
+    if (
+        walk.instance_rows().len() != before.len()
+        || walk.published_instances().len() != before.len()
+    ) {
+        panic("revalidated witness instances changed slots or failed to publish")
+    }
+    for i, old in before {
+        let now: checker::WitnessInstance = walk.instance_rows()[i]
+        if (
+            now.signature != old.signature
+            || now.type_args.start != old.type_args.start
+            || now.type_args.len != old.type_args.len
+            || !now.reached
+            || now.body == null
+            || now.gap != null
+            || now.selections.len != 1
+            || now.selections.start <= old.selections.start
+        ) {
+            panic("reach did not revalidate and materialize the original witness slot")
+        }
+    }
+    try stdout::print("${dir}: revalidated two diagnostic-only witness slots on reach\n", io)
+}
+
+pub fn borrowed_instance_order(
+    walk: checker::WitnessReplay,
+    keys: []String,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    var published = List<String>.new()
+    for index in walk.published_instances() {
+        published->push(keys[index].clone())
+    }
+    let events: String = try common::load("${dir}/bodies.tsv", io)
+    let discoveries: List<String> = concrete_events(events, "discover", "discovered")
+    let publications: List<String> = concrete_events(events, "publish", "published")
+    let failed: u32 = try same_tape(keys, discoveries, "borrowed discoveries", dir, io)
+    return failed + try same_tape(published, publications, "borrowed publications", dir, io)
+}
+
+/// Compare the actual ordered table rows, not just the table IDs used by
+/// erasures. The checked image is opened only after local specialization.
+pub fn borrowed_tables(
+    walk: checker::WitnessReplay,
+    recorded: checked::Module,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    let image: ?checked::Image = recorded.image
+    if image == null {
+        panic("missing checked image for concrete witnesses")
+    }
+    let want: []checked::Table = recorded.table_run(image.tables)
+    let mine: []checker::WitnessTable = walk.witness_tables()
+    if mine.len() != want.len() {
+        try stdout::print(
+            "${dir}: witness tables: ${mine.len()} produced, ${want.len()} recorded\n",
+            io,
+        )
+        return 1
+    }
+    for i, t in mine {
+        let ref: checked::Table = want[i]
+        let fns: ?List<?u32> = t.methods
+        if (
+            t.iface != ref.iface
+            || t.impl != ref.impl
+            || ref.bases.count != 0
+            || fns == null
+            || fns[0..] != recorded.optional_slot_run(ref.fns)
+        ) {
+            try stdout::print("${dir}: witness table ${i} differs\n", io)
+            return 1
+        }
+    }
+    try stdout::print("${dir}: ${mine.len()} ordered witness tables equal\n", io)
+    return 0
+}
+
+/// This one-file receipt names local types in the anonymous root module.
+pub fn argument_names(types: checker::TypeStore, args: []checked::Type) checker::InstanceArguments {
+    var body: String = "${args.len()}:"
+    var identity: String = body.clone()
+    for t in args {
+        let nominal_index: ?u32 = t.named_index()
+        if nominal_index == null {
+            let word: String = checker::scalar_argument_key([t])
+            body->append(word.trim_prefix("1:"))
+            identity->append(word.trim_prefix("1:"))
+        } else {
+            if (
+                nominal_index < types.frozen_len()
+                || !types.row(nominal_index).is_decl(nominal_index)
+            ) {
+                panic("a generic witness argument outside the receipt's nominal type keys")
+            }
+            let row: checker::TypeRow = types.row(nominal_index)
+            let name: String = (row.declared_name ?? row.name).clone()
+            let nominal: String = "${name.len()}:${name}0:"
+            body->append("NA0:L${nominal}")
+            identity->append("NA0:${nominal}")
+        }
+    }
+    return checker::InstanceArguments{ body: own body, identity: own identity }
+}
+
+pub fn compare_instance(
     bodies: checked::Bodies,
     instance: checker::WitnessInstance,
     template: common::Checked,
-    arguments: []checked::Type,
+    types: checker::TypeStore,
+    args: []checked::Type,
+    dispatch_control: bool,
     fixture: seam::Fixture,
     row: usize,
     key: String,
@@ -266,14 +397,15 @@ pub fn compare_scalar_instance(
 ) bool!std::IoError {
     let id: ?checked::BodyId = instance.body
     if id == null {
-        panic("missing scalar instance body")
+        panic("missing concrete instance body")
     }
     let body: checked::Body = bodies.body(id)
     let end: ?checked::Loc = body.end
     if end == null || body.facts == null {
-        panic("a published scalar instance without an end or sealed facts")
+        panic("a published concrete instance without an end or sealed facts")
     }
     let at: diag::LineCol = src.line_col(template.name_at)
+    let names: checker::InstanceArguments = argument_names(types, args)
     var decl = seam::FunctionRow{
         name: template.name.clone(),
         package: "root",
@@ -282,8 +414,9 @@ pub fn compare_scalar_instance(
         span: template.span,
         role: template.role,
         formals: u32(template.params.len()),
+        reached: instance.reached,
         result: instance.result,
-        arguments: checker::scalar_argument_key(arguments),
+        arguments: names.clone(),
         ..
     }
     let kind: u64 = seam::section_row_kind(seam::SECTION_FUNCTIONS)
@@ -298,7 +431,7 @@ pub fn compare_scalar_instance(
         panic("invalid concrete function row")
     }
     if compared.opaque != 0 || compared.projected_calls != 0 {
-        panic("a scalar instance compared with opaque objects or projected call targets")
+        panic("a concrete instance compared with opaque objects or projected call targets")
     }
     let first: ?seam::Departure = compared.first
     if first != null {
@@ -329,6 +462,7 @@ pub fn compare_scalar_instance(
                     kind,
                     row,
                 )
+                mine.bytes[usize(obj.start) + 12] ^= 1
                 if changed.error != null || changed.first == null || changed.first.kind != packet {
                     panic("a changed concrete type overlay passed the byte comparison")
                 }
@@ -336,16 +470,37 @@ pub fn compare_scalar_instance(
             }
         }
     }
-    var wrong: List<checked::Type> = arguments.clone()
-    if arguments.len() > 1 && arguments[0] != arguments[1] {
-        wrong[0] = arguments[1]
-        wrong[1] = arguments[0]
-    } else if arguments[0] == checked::BOOL {
+    if dispatch_control {
+        require_dispatch_changes(mut mine, fixture, kind, row)
+        decl.reached = false
+        let unreached: seam::Encoded = seam::encode_function(bodies, id, decl)
+        let changed: seam::Comparison!seam::WireError = unreached.compare_row(
+            fixture,
+            seam::SECTION_FUNCTIONS,
+            kind,
+            row,
+        )
+        decl.reached = true
+        if changed.error != null || changed.first == null {
+            panic("a changed concrete reach bit passed the byte comparison")
+        }
+        try stdout::print(
+            "${dir}: ${key}: changed reach, witness table and call slots refused\n",
+            io,
+        )
+    }
+    var wrong: List<checked::Type> = args.clone()
+    if args.len() > 1 && args[0] != args[1] {
+        wrong[0] = args[1]
+        wrong[1] = args[0]
+    } else if args[0] == checked::BOOL {
         wrong[0] = checked::TYPE_U8
     } else {
         wrong[0] = checked::BOOL
     }
-    decl.arguments = checker::scalar_argument_key(wrong)
+    var changed_key: checker::InstanceArguments = argument_names(types, wrong)
+    changed_key.identity = names.identity.clone()
+    decl.arguments = own changed_key
     let control: seam::Encoded = seam::encode_function(bodies, id, decl)
     let rejected: seam::Comparison!seam::WireError = control.compare_row(
         fixture,
@@ -357,6 +512,51 @@ pub fn compare_scalar_instance(
         panic("changed concrete type argument passed the byte comparison")
     }
     return true
+}
+
+// In a checked.Expr object an eight-byte type precedes the kind. A call
+// then writes its slot; an erasure writes its operand ref and table slot.
+fn require_dispatch_changes(mine: mut seam::Encoded, f: seam::Fixture, kind: u64, row: usize) {
+    let expr: u64 = checker::row_kind("checked.Expr")
+    var tables: u32 = 0
+    var calls: u32 = 0
+    for obj in mine.objects {
+        if obj.kind != expr {
+            continue
+        }
+        let start: usize = usize(obj.start)
+        let offset: usize
+        match mine.bytes[start + 8] {
+            36 => {
+                calls += 1
+                offset = 9
+            }
+            56 => {
+                tables += 1
+                offset = 13
+            }
+            _ => continue
+        }
+        mine.bytes[start + offset] ^= 1
+        let changed: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::SECTION_FUNCTIONS,
+            kind,
+            row,
+        )
+        mine.bytes[start + offset] ^= 1
+        if (
+            changed.error != null
+            || changed.first == null
+            || changed.first.kind != expr
+            || changed.first.offset != offset
+        ) {
+            panic("a changed witness or call slot passed the byte comparison")
+        }
+    }
+    if tables == 0 || calls == 0 {
+        panic("the dispatch receipt must exercise both negative controls")
+    }
 }
 
 pub fn instance_template(fns: []common::Checked, signature: usize) common::Checked in fns {

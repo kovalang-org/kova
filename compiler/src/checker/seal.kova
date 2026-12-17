@@ -1541,18 +1541,19 @@ fn (w: mut SealWork)->prepare_call_flow(
         origin = null
         place = checked::ResultPlace.None
     } else {
-        if callee.kind == SignatureKind.Constraint {
-            return "a call through a type parameter's constraint"
+        if callee.kind == SignatureKind.Constraint && (callee.view != null || callee.iterator_) {
+            return "a constraint call with a borrowed result or iterator"
         }
         if callee.type_params.len() != type_args.len() {
             return "a generic call without its inferred argument vector"
         }
         for i, t in type_args {
-            if (
-                !input.types.unconstrained_param(callee.type_params[i])
-                || !input.types.scalar_evidence(t)
-            ) {
-                return "a generic call outside the cold scalar instance slice"
+            let p: checked::Type = callee.type_params[i]
+            if input.types.unconstrained_param(p) && input.types.scalar_evidence(t) {
+                continue
+            }
+            if !input.types.borrow_parameter(p) || !input.types.borrow_argument(p, t, true) {
+                return "a generic call outside the sealed instance slice"
             }
         }
         origin = callee.view
@@ -1594,6 +1595,12 @@ fn (w: mut SealWork)->prepare_call_flow(
                 if arg.type != scalar_layer(formal.type, type_args[k_param]) {
                     return "a generic argument outside the sealed scalar or optional shape"
                 }
+                if (
+                    input.types.borrow_parameter(formal.type.base())
+                    && (formal.type.is_optional() || formal.writable)
+                ) {
+                    return "a bounded argument outside the bare read-view transport"
+                }
             }
         }
         if (
@@ -1610,8 +1617,19 @@ fn (w: mut SealWork)->prepare_call_flow(
         }
         match arg.kind {
             checked::ExprKind.Dyn => {
-                if arg.kind.borrowed || !input.types.is_plain(out.expr(arg.kind.operand).type) {
-                    return "an interface erasure outside the read-only plain-data subset"
+                let operand: checked::Expr = out.expr(arg.kind.operand)
+                var borrowed_parameter: bool = false
+                match operand.kind {
+                    checked::ExprKind.Local => {
+                        borrowed_parameter = input.types.borrow_parameter(operand.type)
+                    }
+                    _ => {}
+                }
+                if (
+                    arg.kind.borrowed
+                    || (!borrowed_parameter && !input.types.is_plain(operand.type))
+                ) {
+                    return "an interface erasure outside the sealed read-only subset"
                 }
             }
             _ => {}
