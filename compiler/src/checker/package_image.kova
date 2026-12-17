@@ -38,6 +38,12 @@ pub struct PackageImage {
     // The written std pack of a development build, which instances link
     // from (std_instances); the command takes it back for the link.
     pub pack: ?std_assets::Pack = null,
+    // The functions made for each type the package made (type_functions).
+    type_fns: Map<u32, TypeFunctions> = Map<u32, TypeFunctions>.new(),
+    // What keeps a type's functions from being made (type_functions).
+    type_gaps: Map<u32, String> = Map<u32, String>.new(),
+    // The instances only the types' functions reach (type_functions).
+    lazy: Set<usize> = Set<usize>.new(),
 }
 
 pub fn PackageImage.new(keep: bool, tests: bool) PackageImage {
@@ -144,9 +150,11 @@ fn (image: mut PackageImage)->publish_types(
     }
     // Instances may make types, so they are made before the layouts.
     let walk: WitnessReplay = image->instantiate(mut types, mut templates, units, packages)
-    for instance in walk.instance_rows() {
+    for i, instance in walk.instance_rows() {
         let gap: ?InstanceGap = instance.gap
-        if instance.reached && gap != null {
+        // A function only a type's values need (type_functions) that
+        // can't be made stays a template: a body that uses it is refused.
+        if instance.reached && gap != null && !image.lazy.contains(i) {
             return CheckGap.of(units[0].src, 0, "executable generic instance: ${gap.text()}")
         }
         // A local template's instance stays in the scalar slice.
@@ -179,7 +187,6 @@ fn (image: mut PackageImage)->publish_types(
             "a function that implements an interface, reached by no other",
         )
     }
-    image.walk = own walk
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
         if types.holds(slot) {
@@ -187,9 +194,18 @@ fn (image: mut PackageImage)->publish_types(
         }
     }
     for slot in image.prefix_types..<types.published_len() {
-        let row: TypeRow = types.row(slot)
+        let row: TypeRow = types.row(slot).clone()
         let ty: checked::Type = checked::Type.of_named(slot)
         var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
+        if layout != null && !row.open {
+            // Zig's `layoutProperties` names every closed row by its type.
+            var named: checked::TypeDecl = layout
+            var spelled = ""
+            if walk.spell_type(mut types, ty, mut spelled) {
+                named.identity = image.module->intern(spelled)
+            }
+            layout = named
+        }
         if layout == null {
             layout = local_record_type(mut image.module, units, packages, types, slot)
         }
@@ -205,11 +221,35 @@ fn (image: mut PackageImage)->publish_types(
                 slot,
             )
         }
+        let gap: ?String = image.type_gaps.get(slot)
+        if gap != null {
+            return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`: ${gap}")
+        }
+        if layout == null {
+            layout = walk.instance_image_type(mut image.module, mut types, slot)
+        }
         if layout == null {
             return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
         }
-        image.module->add_type(layout)
+        var decl: checked::TypeDecl = layout
+        let fns: ?TypeFunctions = image.type_fns.get(slot)
+        if fns != null {
+            decl.eq = fns.eq
+            decl.lt = fns.lt
+            decl.hash = fns.hash
+            decl.drop = fns.drop
+            decl.clone = fns.clone
+        } else if walk.held.contains(slot) && types.has_functions(slot) {
+            // A held type whose functions weren't made has none to name.
+            return CheckGap.of(
+                units[0].src,
+                0,
+                "executable type layout `${row.name}`: its functions",
+            )
+        }
+        image.module->add_type(decl)
     }
+    image.walk = own walk
     image.library = mem::replace(mut types.prefix, null)
     return null
 }
@@ -240,9 +280,12 @@ fn local_image_type(
         generic: row.open,
         fields: m->add_fields(fields),
         variants: null,
+        equality: !row.open && types.equality_of(ty) == Has.Yes,
         pointee: pointee,
         drops: row.drops,
         needs_drop: !row.open && slice == null && !types.is_plain(ty),
+        primitive: types.primitive(ty),
+        list: types.list_fields(row, row.open),
         array: row.array,
         slice: slice,
         ..
@@ -285,7 +328,9 @@ fn (image: mut PackageImage)->instantiate(
     // An interface value takes its table from the walk.
     if image.generic || reach.has_borrows() {
         reach.std_pack = mem::replace(mut image.pack, null)
-        reach->resolve(mut image.module.bodies, mut types, image.sigs, roots)
+        reach->resolve_reached(mut image.module.bodies, mut types, image.sigs, roots)
+        image->type_functions(mut reach, mut types, mut templates)
+        reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
         image.pack = mem::replace(mut reach.std_pack, null)
     } else {
         reach->close_calls(roots)

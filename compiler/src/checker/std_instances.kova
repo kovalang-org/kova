@@ -38,8 +38,8 @@ struct StdLink {
 
 // The signature of std template `slot`, as instantiation reads it, in the
 // field order `installed_signature` reads. Null for one outside the copier's
-// reach: an entry point, an operator (never linked, written by the
-// compiler's own rules) or a misdeclared one.
+// reach: an entry point or a misdeclared one. A declared operator's is
+// loaded for the functions of the types it compares (type_functions).
 fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
     let row: []u8 = try p.signature_bytes(slot)
     var c = In{ form: RefForm.Image, .. }
@@ -47,8 +47,11 @@ fn (p: Prefix).template_signature(slot: u32) ?PublishedSignature!RowError {
     let public: bool = try c->flag(row)
     try c->flag(row)  // exported
     let short: String = try c->text(row)
-    if try c->flag(row) || try c->flag(row) {
-        return null
+    if try c->flag(row) {
+        return null  // an entry point
+    }
+    if try c->flag(row) {
+        try c->byte(row)  // operator
     }
     try c->maybe_word(row)  // owner
     try c->maybe_text(row)
@@ -150,15 +153,25 @@ fn (image: mut PackageImage)->load_std_templates(
     for row in reach.tests {
         reach.std_template_calls(row.demands, mut calls)
     }
-    var tried = Set<u32>.new()
+    image->load_templates(mut reach, library, mut templates, own calls)
+}
+
+// Load the templates `calls` names, and those their bodies call, that
+// aren't loaded yet.
+fn (image: mut PackageImage)->load_templates(
+    reach: mut WitnessReplay,
+    library: Prefix,
+    templates: mut StdTemplates,
+    calls: own List<u32>,
+) {
     var at: usize = 0
     for at < calls.len() {
         let slot: u32 = calls[at]
         at += 1
-        if tried.contains(slot) {
+        if reach.tried.contains(slot) {
             continue
         }
-        tried->add(slot)
+        reach.tried->add(slot)
         let read: ?PublishedSignature!RowError = library.template_signature(slot)
         if read.error != null {
             continue
@@ -350,7 +363,7 @@ fn (w: WitnessReplay).hash_demands(slots: mut Set<u32>) {
 
 // `args` as an instance identity spells them (Zig's `body_identity`
 // `arguments`, not a receipt's). Null when one has no spelling there: an
-// open type, a parameter, a function or C type, or `err`.
+// open type, a parameter, a C type, or `err`.
 fn (w: WitnessReplay).instance_argument_key(types: mut TypeStore, args: []checked::Type) ?String {
     var key: String = "${args.len()}:"
     for t in args {
@@ -388,10 +401,30 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
         return false
     }
     let row: TypeRow = types.row(i)
-    if row.open || row.param || row.c_record != null || row.func != null {
+    if row.open || row.param || row.c_record != null {
         return false
     }
     let args: List<checked::Type> = row.args.clone()
+    let shape: ?FuncShape = row.func
+    if shape != null {
+        let ret: String
+        if shape.ret {
+            ret = "R"
+        } else {
+            ret = "V"
+        }
+        out->append("F${shape.modes.len()}:${ret}")
+        for mode in shape.modes {
+            out->append(mode.part())
+        }
+        out->append("${args.len()}:")
+        for a in args {
+            if !w.spell_type(mut types, a, mut out) {
+                return false
+            }
+        }
+        return true
+    }
     let count: ?u64 = row.array
     let pointer: bool = row.pointer
     let decl: u32 = row.decl(i)
@@ -419,6 +452,15 @@ fn (w: WitnessReplay).spell_type(types: mut TypeStore, t: checked::Type, out: mu
         }
     }
     return true
+}
+
+// A parameter's mode as an identity spells it: its tag's name.
+fn (mode: ParamMode).part() String {
+    match mode {
+        ParamMode.Borrow => return "6:borrow"
+        ParamMode.Mut => return "3:mut"
+        ParamMode.Own => return "3:own"
+    }
 }
 
 // Zig's `body_identity.namespace` of a declaration's file: `S` and the

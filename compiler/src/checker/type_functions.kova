@@ -1,0 +1,300 @@
+//! The functions a type's values are compared, ordered, hashed, dropped
+//! and cloned with, as the existing compiler's `instantiate` makes them
+//! for each type a compiled body holds (`TypeFns`).
+
+import std
+import kova_selfhost::checked
+import kova_selfhost::std_assets
+
+// By index in the image's functions: an instance for a generic type's.
+pub struct TypeFunctions {
+    pub eq: ?u32 = null,
+    pub lt: ?u32 = null,
+    pub hash: ?u32 = null,
+    pub drop: ?u32 = null,
+    pub clone: ?u32 = null,
+}
+
+// The operators a comparison of `std` calls, by their tags.
+const EQ_OPERATOR: u8 = 5
+const LT_OPERATOR: u8 = 6
+
+// After the walk drains what `main` or the tests reach, as Zig's
+// `instantiate` does after its drain: each type a compiled body holds
+// that the package made from a generic declaration of `std`, in slot
+// order, gets the instances of its `==`, `<`, `hash`, `cleanup` and
+// `clone` its values need, each drained before the next. One made may
+// hold more types, so they are read again until none is left. A type
+// whose functions this port can't find is recorded in `type_gaps` and
+// refused by its layout. An instance only these functions reach is `lazy`:
+// one that can't be copied stays a template, which core refuses to call,
+// so only a body that compares, hashes, drops or clones such a value is
+// refused, not every image that holds one.
+fn (image: mut PackageImage)->type_functions(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+) {
+    var eager = Set<usize>.new()
+    for i, f in reach.instance_rows() {
+        if f.reached {
+            eager->add(i)
+        }
+    }
+    image->make_all_type_functions(mut reach, mut types, mut templates)
+    for i, f in reach.instance_rows() {
+        if f.reached && !eager.contains(i) {
+            image.lazy->add(i)
+        }
+    }
+}
+
+fn (image: mut PackageImage)->make_all_type_functions(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+) {
+    var done = Set<u32>.new()
+    for {
+        var made: bool = false
+        var k: u32 = types.frozen_len()
+        for k < types.published_len() {
+            if reach.held.contains(k) && !done.contains(k) {
+                done->add(k)
+                made = true
+                image->make_type_functions(mut reach, mut types, mut templates, k)
+            }
+            k += 1
+        }
+        if !made {
+            return
+        }
+    }
+}
+
+fn (image: mut PackageImage)->make_type_functions(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+    k: u32,
+) {
+    let row: TypeRow = types.row(k).clone()
+    if row.open || row.param || row.iface != null || !row.is_instance(k) || !row.src.in_std() {
+        return
+    }
+    let owner: u32 = row.decl(k)
+    let decl: TypeRow = types.row(owner).clone()
+    let t: checked::Type = checked::Type.of_named(k)
+    var fns = TypeFunctions{ .. }
+    if (decl.std_ifaces & std_bit(EQ_TAG)) != 0 {
+        let has: Has = types.equality_of(t)
+        if has == Has.Unknown {
+            image->type_gap(k, "whether it has `==`")
+            return
+        }
+        if has == Has.Yes {
+            let made: ?u32!FunctionGap = image->implement(
+                mut reach,
+                mut types,
+                mut templates,
+                k,
+                Wanted.Operator{ tag: EQ_OPERATOR },
+            )
+            if made.error != null {
+                image->type_gap(k, made.error.text())
+                return
+            }
+            fns.eq = made
+        }
+    }
+    if (decl.std_ifaces & std_bit(ORD_TAG)) != 0 {
+        let has: Has = types.ordered_of(t)
+        if has == Has.Unknown {
+            image->type_gap(k, "whether it has `<`")
+            return
+        }
+        if has == Has.Yes {
+            let made: ?u32!FunctionGap = image->implement(
+                mut reach,
+                mut types,
+                mut templates,
+                k,
+                Wanted.Operator{ tag: LT_OPERATOR },
+            )
+            if made.error != null {
+                image->type_gap(k, made.error.text())
+                return
+            }
+            fns.lt = made
+        }
+    }
+    if (decl.std_ifaces & std_bit(HASH_TAG)) != 0 {
+        let has: Has = types.hashed_of(t)
+        if has == Has.Unknown {
+            image->type_gap(k, "whether it has `hash`")
+            return
+        }
+        if has == Has.Yes {
+            let made: ?u32!FunctionGap = image->implement(
+                mut reach,
+                mut types,
+                mut templates,
+                k,
+                Wanted.Attached{ name: "hash" },
+            )
+            if made.error != null {
+                image->type_gap(k, made.error.text())
+                return
+            }
+            fns.hash = made
+        }
+    }
+    if decl.drops {
+        let cleanup: ?u32!FunctionGap = image->implement(
+            mut reach,
+            mut types,
+            mut templates,
+            k,
+            Wanted.Attached{ name: "cleanup" },
+        )
+        if cleanup.error != null {
+            image->type_gap(k, cleanup.error.text())
+            return
+        }
+        fns.drop = cleanup
+        var seen = Set<u32>.new()
+        let has: Has = types.cloned_of(t, mut seen)
+        if has == Has.Unknown {
+            image->type_gap(k, "whether it has `clone`")
+            return
+        }
+        if has == Has.Yes {
+            let clone: ?u32!FunctionGap = image->implement(
+                mut reach,
+                mut types,
+                mut templates,
+                k,
+                Wanted.Attached{ name: "clone" },
+            )
+            if clone.error != null {
+                image->type_gap(k, clone.error.text())
+                return
+            }
+            fns.clone = clone
+        }
+    }
+    image.type_fns->put(k, fns)
+}
+
+fn (image: mut PackageImage)->type_gap(k: u32, what: own String) {
+    image.type_gaps->put(k, own what)
+}
+
+// What keeps a type's function from being made.
+enum FunctionGap implements std::Error, std::Equality {
+    NoStd,
+    Unreadable,
+    NoTemplate,
+    NoInstance,
+}
+
+fn (gap: FunctionGap).text() String {
+    match gap {
+        FunctionGap.NoStd => return "its functions without an installed `std`"
+        FunctionGap.Unreadable => return "a damaged row of `std` for its functions"
+        FunctionGap.NoTemplate => return "a function of it without a template of `std`"
+        FunctionGap.NoInstance => return "a function of it without an instance"
+    }
+}
+
+// The function of a type a comparison or a hook is: a declared operator,
+// or a function attached to the declaration by name.
+enum Wanted {
+    Operator {
+        tag: u8,
+    },
+    Attached {
+        name: String,
+    },
+}
+
+// The instance of what std declares for instance `k`'s declaration, made
+// with `k`'s type arguments and drained; null where std declares none.
+// The error says what this port can't find or make.
+fn (image: mut PackageImage)->implement(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+    k: u32,
+    wanted: Wanted,
+) ?u32!FunctionGap {
+    let owner: u32 = types.row(k).decl(k)
+    let library: ?Prefix = types.installed()
+    if library == null {
+        return FunctionGap.NoStd
+    }
+    let found: ?u32!RowError
+    match wanted {
+        Wanted.Operator => found = library.comparison_slot(wanted.tag, owner)
+        Wanted.Attached => found = library.attached_slot(owner, wanted.name)
+    }
+    if found.error != null {
+        return FunctionGap.Unreadable
+    }
+    let f: ?u32 = found
+    if f == null {
+        return null
+    }
+    let first: usize = image.sigs.len()
+    image->load_templates(mut reach, library, mut templates, List<u32>.from([f]))
+    image.demand_template_types(mut types, first)
+    let signature: ?usize = reach.local_slot(f)
+    let args: List<checked::Type> = types.row(k).args.clone()
+    if signature == null || image.sigs[signature].type_params.len() != args.len() {
+        return FunctionGap.NoTemplate
+    }
+    let run: checked::Range = reach->save_arguments(args)
+    let slot: ?u32 = reach->admit_call(image.sigs[0..], f, run, true)
+    reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+    if slot == null {
+        return FunctionGap.NoInstance
+    }
+    return slot
+}
+
+// Std's declared `==` or `<` (`op`, an operator's tag) on its declaration
+// `decl`, as Zig's `declared_operators.comparison` finds it: both operands
+// the declaration. Null when std declares none.
+fn (p: Prefix).comparison_slot(op: u8, decl: u32) ?u32!RowError {
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.Operators
+    let want: checked::Type = checked::Type.of_named(decl)
+    for i in 0..<try p.count(section) {
+        let bucket: []u8 = try p.row(section, i, 0)
+        var c = In{ .. }
+        for _ in 0..<try c->count(bucket) {
+            let tag: u8 = try c->byte(bucket)
+            let left: checked::Type = try c->type(bucket)
+            let right: checked::Type = try c->type(bucket)
+            let slot: u32 = try c->word(bucket)
+            if tag == op && left == want && right == want {
+                return slot
+            }
+        }
+        if c.at != bucket.len() {
+            return RowError.Malformed
+        }
+    }
+    return null
+}
+
+// Whether `k`, made from a generic declaration of `std`, has functions its
+// values may need: a cleanup, or `==`, `<` or `hash` it may declare.
+fn (types: TypeStore).has_functions(k: u32) bool {
+    let row: TypeRow = types.row(k)
+    if row.open || row.param || row.iface != null || !row.is_instance(k) || !row.src.in_std() {
+        return false
+    }
+    let decl: TypeRow = types.row(row.decl(k))
+    let compared: u8 = std_bit(EQ_TAG) | std_bit(ORD_TAG) | std_bit(HASH_TAG)
+    return decl.drops || (decl.std_ifaces & compared) != 0
+}
