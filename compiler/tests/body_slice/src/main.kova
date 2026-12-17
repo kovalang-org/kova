@@ -1627,7 +1627,8 @@ fn checked_receipt(
     var differ: u32 = 0
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
-    for fn_ in fns {
+    var keyless = Map<u64, usize>.new()
+    for decl_index, fn_ in fns {
         let label: String
         if fn_.role == checked::BodyRole.Writable {
             label = "${fn_.owner}->${fn_.name}"
@@ -1642,9 +1643,17 @@ fn checked_receipt(
         let id: checked::BodyId
         match fate {
             Fate.Published => id = fate.body
-            _ => {
+            Fate.Skipped => {
                 if found != null {
                     skipped += 1
+                    let key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
+                    try stdout::print(
+                        "${dir}: ${label} checked row SKIPPED: ${key} (${fate.why})\n",
+                        io,
+                    )
+                } else if fn_.role == checked::BodyRole.Function {
+                    let at: diag::LineCol = src.line_col(fn_.name_at)
+                    keyless->put((u64(at.line) << 32) | u64(at.col), decl_index)
                 }
                 continue
             }
@@ -1817,29 +1826,70 @@ fn checked_receipt(
     }
     var recorded_unmatched: u32 = 0
     var elsewhere: u32 = 0
+    var recorded: ?seam::CheckedImage = null
     for i, c in claimed {
         if c {
             continue
         }
-        let row: []u8!seam::WireError = f.row(FUNCTIONS, row_key, i)
-        if row.error != null {
-            panic("invalid checked image row ${i}")
+        if recorded == null {
+            let read: seam::CheckedImage!seam::WireError = f.read_checked()
+            if read.error != null {
+                panic("invalid checked image while decoding unclaimed function keys")
+            }
+            recorded = own read
         }
-        let identity: ?String = row_identity(row)
-        let own_dispatch: bool = (
-            identity != null && identity.starts_with("V") && identity.contains("MA0:")
-        )
-        let key: String = row_key_text(row)
-        if !own_dispatch && !key.starts_with("${hex::encode("root")}\t") {
-            // A body of another package, as an instance `std` gives.
+        let row: checked::Function = recorded.module.function_rows()[i]
+        let key: ?checked::BodyKey = row.key
+        if key != null && std_instance(recorded.module.bodies, key) {
             elsewhere += 1
+            let text: String = String.over(recorded.module.text(key.text))
+            try stdout::print(
+                "${dir}: recorded function row ${i} SKIPPED: ${text} (concrete std instance)\n",
+                io,
+            )
             continue
         }
+        // An unreached declaration may have a checked row without a body
+        // key. Join it to a skipped local declaration by its source site.
+        if key == null && !row.reached && !row.dispatch {
+            let loc: ?checked::Loc = row.loc
+            if loc != null && !loc.in_std && recorded.module.text(loc.file) == src.name.bytes() {
+                let site: u64 = (u64(loc.line) << 32) | u64(loc.col)
+                let decl: ?usize = keyless.get(site)
+                if decl != null && recorded.module.text(row.name) == fns[decl].name.bytes() {
+                    let fn_: Checked = fns[decl]
+                    match fn_.fate {
+                        Fate.Skipped => {
+                            keyless->remove(site)
+                            skipped += 1
+                            let local: String = seam::ordinary_body_key(
+                                "root",
+                                src.name,
+                                fn_.span,
+                                fn_.role,
+                            )
+                            try stdout::print(
+                                "${dir}: ${fn_.name} checked row SKIPPED: ${local} (unreached, no recorded body key; ${fn_.fate.why})\n",
+                                io,
+                            )
+                            continue
+                        }
+                        _ => panic("a keyless candidate that was not skipped")
+                    }
+                }
+            }
+        }
         recorded_unmatched += 1
-        try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${key}\n", io)
+        let shown: String
+        if key != null {
+            shown = String.over(recorded.module.text(key.text)).clone()
+        } else {
+            shown = "no body key"
+        }
+        try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${shown}\n", io)
     }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row\n",
+        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row\n",
         io,
     )
     return differ + recorded_unmatched + mine_unmatched
@@ -1855,21 +1905,27 @@ fn where(object: ?u32) String {
     return "object ${object}"
 }
 
-/// The body key a recorded function row ends with, as text: the row's last
-/// counted text.
-fn row_key_text(row: []u8) String {
-    // The key is the row's last counted text; find the count that spans to the end.
-    var at: usize = row.len()
-    for at >= 4 {
-        at -= 1
-        if at + 4 <= row.len() {
-            let n = usize(u32.from_little_endian(row[at..<(at + 4)]))
-            if at + 4 + n == row.len() && n > 0 {
-                return String.over(row[(at + 4)..<row.len()]).clone()
-            }
-        }
+/// This single-file receipt only leaves out concrete std function instances.
+/// The key's text must agree with its decoded origin and arguments.
+fn std_instance(b: checked::Bodies, key: checked::BodyKey) bool {
+    let arguments: ?checked::Text = key.arguments
+    if (
+        arguments == null
+        || key.role != checked::BodyRole.Function
+        || key.span.start >= key.span.end
+        || String.over(b.text(key.package)) != "std"
+        || b.text(key.lexical).len() != 0
+    ) {
+        return false
     }
-    return "?"
+    let path: []u8 = b.text(key.path)
+    let args: []u8 = b.text(arguments)
+    return (
+        path.len() != 0
+        && args.len() != 0
+        && String.over(b.text(key.text))
+            == "${hex::encode("std")}\t${hex::encode(path)}\t${key.span.start}\t${key.span.end}\tfunction\tconcrete${hex::encode(args)}"
+    )
 }
 
 /// A recorded function row's identity: after its absent pack flags, the

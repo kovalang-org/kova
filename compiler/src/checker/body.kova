@@ -143,6 +143,11 @@ struct LocalDecl {
     lies: Lies = Lies{ .. },
     /// A `let` of a place, which a fix gives away with `own` before it.
     named: bool = false,
+    /// A writable `let` aliases this whole local's storage.
+    writable_in: ?u32 = null,
+    /// Where the writable `let` names the place, and its type if written.
+    writable_at: u32 = 0,
+    writable_type: ?diag::Spelling = null,
     /// Set for the counter of a range loop.
     counter: ?Counter = null,
     /// Set for a name a loop over items binds.
@@ -940,9 +945,6 @@ fn (w: mut BodyWorkspace)->walk(
                 w.receiver_method = f.name.spelling
             }
             w.name_at = f.name.start
-            // The slice's views are of records that move: a number, a `bool`
-            // or plain data returned from a function marked `in` has the
-            // existing compiler's other rules.
             if (
                 w.iterator_body
                 && (
@@ -960,14 +962,13 @@ fn (w: mut BodyWorkspace)->walk(
                 w.refused = "a function returning a writable place"
                 return BodyError.OutsideSlice
             }
-            let k: ?u32 = input.view
-            if k != null {
+            if input.view != null {
                 let result: ?checked::Type = input.result
                 if input.paired_view {
                     if (
                         result == null
                         || !scalar(result)
-                        || k != 0
+                        || input.view != 0
                         || !input.plain_type(input.params[0])
                         || (input.twin && input.place != checked::ResultPlace.Whole)
                     ) {
@@ -976,10 +977,14 @@ fn (w: mut BodyWorkspace)->walk(
                     }
                 } else if (
                     result == null
-                    || !input.owner_type(result)
-                    || !input.owner_type(input.params[usize(k)])
+                    || (
+                        !scalar(result)
+                        && result != checked::STRING
+                        && !input.scalar_slice(result)
+                        && !input.owner_type(result)
+                    )
                 ) {
-                    w.refused = "a result marked `in` that isn't a view of a record that moves"
+                    w.refused = "a result marked `in` other than an integer, `bool`, `String`, scalar slice or moving record of the slice"
                     return BodyError.OutsideSlice
                 }
             }
@@ -1345,8 +1350,29 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Local => {
             let l: ast::Local = stmt.value
             let value: ?ast::ExprRef = l.value
-            if value == null || l.place != null || l.pull {
-                w.refused = "a local without a value, of a place, or pulled"
+            if value == null || l.pull {
+                w.refused = "a local without a value or a pulled local"
+                return BodyError.OutsideSlice
+            }
+            let init: ast::Expr = arena.expr(value.strip_parens(arena))
+            match init.kind {
+                ast::ExprKind.BorrowMut => {
+                    w.frames->push(CheckFrame.Scope{ scope: scope })
+                    try w->writable_let(
+                        mut out,
+                        source,
+                        arena,
+                        input,
+                        l,
+                        init.kind.value,
+                        mut diagnostics,
+                    )
+                    return
+                }
+                _ => {}
+            }
+            if l.place != null {
+                w.refused = "a writable local whose initializer is not a `mut` place"
                 return BodyError.OutsideSlice
             }
             let spawned: ?ast::ExprRef = spawn_of(arena, value)
@@ -1382,23 +1408,6 @@ fn (w: mut BodyWorkspace)->statement(
             let declared: ?checked::Type
             let written: ?ast::Name = l.type_name
             if written == null {
-                // The check writes the type of a place a `let` names, or of a
-                // view: a rewrite this port doesn't make.
-                let x: ast::Expr = arena.expr(value.strip_parens(arena))
-                match x.kind {
-                    ast::ExprKind.Name => {
-                        let found: ?usize = w.find_local(source, source.spelling(x.kind.text))
-                        if (
-                            found != null
-                            && input.owner_type(w.decls[found].type)
-                            && (!l.mutable || w.decls[found].lies.count != 0)
-                        ) {
-                            w.refused = "a `let` or `var` of a place or a view with no type written, which the check writes"
-                            return BodyError.OutsideSlice
-                        }
-                    }
-                    _ => {}
-                }
                 declared = null
             } else {
                 let spelled: String = written.text(source)
@@ -1537,13 +1546,22 @@ fn (w: mut BodyWorkspace)->statement(
                 w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
             }
-            if local.param == ParamMode.Mut {
+            let backing: ?u32 = local.writable_in
+            if backing != null || local.param == ParamMode.Mut {
                 if through == null || star != null {
-                    write_through_param(
+                    let what: String
+                    if backing == null {
+                        what = "a parameter taken `mut`, the caller's value"
+                    } else {
+                        let root: String = local_name(source, w.decls[usize(backing)])
+                        what = "a writable view of `${root}`, named on line ${local.line}"
+                    }
+                    write_through(
                         source,
                         arena,
                         a,
                         name,
+                        what,
                         target.start,
                         star != null,
                         mut diagnostics,
@@ -1716,7 +1734,12 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Ret => {
             let k: ?u32 = input.view
             var returned: checked::ExprId = v
-            if k != null {
+            let ty: checked::Type = out.expr(v).type
+            if k != null && ty != checked::ERR && input.result != ty {
+                w.refused = "a returned value whose type does not match the `in` result"
+                return BodyError.OutsideSlice
+            }
+            if k != null && (input.paired_view || !scalar(ty)) {
                 if own_mark(arena, frame.value) != null {
                     w.refused = "`own` before the value a view's `return` gives"
                     return BodyError.OutsideSlice
@@ -1742,12 +1765,6 @@ fn (w: mut BodyWorkspace)->resume(
                         mut diagnostics,
                     )
                 }
-                // The caller borrows the view the `return` hands back.
-                if out.expr(returned).type != checked::ERR {
-                    var row: checked::Expr = out.expr(returned)
-                    row.intent.output = checked::OutputIntent.Borrow
-                    out->set_expr(returned, row)
-                }
             } else {
                 let taken = Taken{
                     written: frame.value,
@@ -1755,8 +1772,16 @@ fn (w: mut BodyWorkspace)->resume(
                     to: To.Returned,
                     span: frame.span,
                     errors: frame.errors,
+                    ..
                 }
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
+            }
+            // A return from an `in` signature has a borrowed delivery even
+            // when the primitive it gives needs no lifetime check.
+            if k != null && out.expr(returned).type != checked::ERR {
+                var row: checked::Expr = out.expr(returned)
+                row.intent.output = checked::OutputIntent.Borrow
+                out->set_expr(returned, row)
             }
             // A `return` of a value that failed is left out of the tree, as
             // is one of the address of a place that ends with the function.
@@ -1898,12 +1923,19 @@ fn (w: mut BodyWorkspace)->resume(
             } else {
                 to = To.Let
             }
+            let type_at: ?u32
+            if l.mutable && pending.declared == null {
+                type_at = local_name_end(source, l)
+            } else {
+                type_at = null
+            }
             let taken = Taken{
                 written: written,
                 into: Sink.Local{ name: l.name.spelling },
                 to: to,
                 span: checked::Span{ start: l.start, end: pending.end },
                 errors: pending.errors,
+                type_at: type_at,
             }
             // A `let` given a place names it, and nothing moves; given a
             // view, it is one too.
@@ -1955,6 +1987,10 @@ fn (w: mut BodyWorkspace)->resume(
             let task: ?TaskLine = w.task
             w.task = null
             let l: LocalDecl = w.decls[usize(a.decl)]
+            if l.writable_in != null {
+                w->use_local(source, input, usize(a.decl), a.target, mut diagnostics)
+                w->read_view(source, input, usize(a.decl), a.target, mut diagnostics)
+            }
             let name: String = local_name(source, l)
             if l.param == ParamMode.Borrow {
                 let t: String = try scalar_type_name(l.type)
@@ -2002,7 +2038,7 @@ fn (w: mut BodyWorkspace)->resume(
             if !w->borrow_met(source, usize(a.decl), a.target, "assigned", skip, mut diagnostics) {
                 w->end_views(usize(a.decl), a.target, How.Assigned)
             }
-            if a.op == null {
+            if a.op == null && l.writable_in == null {
                 // The local holds the new value on this path.
                 if !w.moves.dead {
                     w.moves->declared(w.decls.len())
@@ -2655,6 +2691,46 @@ fn (w: mut BodyWorkspace)->warn_unused(
                 )
             }
             continue
+        }
+        let backing: ?u32 = l.writable_in
+        if backing != null {
+            if l.writes > 0 {
+                continue
+            }
+            let span: ?LocalSpan = l.declared
+            if l.reads > 0 && span != null {
+                let place: String = local_name(source, w.decls[usize(backing)])
+                let written: ?ast::ExprRef = l.value
+                if written == null {
+                    panic("a writable let without a value")
+                }
+                let value: ast::ExprRef = written.strip_parens(arena)
+                let subject: ?ast::ExprRef = borrowed_mut(arena, value)
+                if subject == null {
+                    panic("a writable let without a borrow")
+                }
+                let written_type: ?diag::Spelling = l.writable_type
+                let prefix: String
+                if written_type != null {
+                    prefix = "let ${name}: ${source.spelling(written_type)} = "
+                } else {
+                    prefix = source.text[usize(span.start)..<usize(
+                        arena.expr(written).start
+                    )].clone()
+                }
+                let text: String = "${prefix}${source_of(source, arena, subject)}"
+                w->warn(
+                    source,
+                    l.start,
+                    "unchanged-mut",
+                    "`${name}` is a writable view of `${place}`, but nothing changes through it",
+                    "drop the `mut`, which names it read-only: write `${text}`",
+                )
+                w.warnings.items[w.warnings.items.len() - 1].edit = List<diag::Piece>.from([
+                    diag::Piece{ start: span.start, end: span.end, text: own text, .. },
+                ])
+                continue
+            }
         }
         if l.reads > 0 {
             let declared: ?LocalSpan = l.declared

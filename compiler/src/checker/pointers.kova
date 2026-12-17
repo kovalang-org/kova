@@ -418,7 +418,24 @@ fn (w: mut BodyWorkspace)->pointer_next(
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let next: ?ast::ExprRef = p.value(arena)
-    if next != null {
+    var local: ?usize = null
+    let borrow_at: u32
+    if (
+        next != null
+        && p.rule == PtrRule.Address
+        && borrowed_mut(arena, ptr_args(arena, p.node)[0]) != null
+    ) {
+        // A whole local passed with `mut` is accessed as a place, not read first.
+        let place: ast::Expr = arena.expr(next.strip_parens(arena))
+        match place.kind {
+            ast::ExprKind.Name => local = w.find_local(src, src.spelling(place.kind.text))
+            _ => {}
+        }
+        borrow_at = place.start
+    } else {
+        borrow_at = 0
+    }
+    if next != null && local == null {
         // A count is checked as a `usize`, which a literal takes; any other
         // value has its own type whatever the hint. What `ptr::write` writes
         // is checked as what its pointer points to, and alone where the
@@ -444,7 +461,22 @@ fn (w: mut BodyWorkspace)->pointer_next(
         return try w->pointer_made(mut out, src, arena, base, input, p, mut diags)
     }
     if p.rule == PtrRule.Address {
-        let made: ?checked::ExprId = try w->address(mut out, src, arena, input, p, mut diags)
+        let made: ?checked::ExprId
+        if local != null {
+            let l: LocalDecl = w.decls[local]
+            if l.param == ParamMode.Borrow {
+                w.refused = "`ptr::of(mut …)` of a read-only parameter or a value made here"
+                return BodyError.OutsideSlice
+            }
+            let place = ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() }
+            made = try w->local_address(mut out, input, place, l.type, true)
+            w.decls[local].reads += 1
+            w->use_local(src, input, local, borrow_at, mut diags)
+            w->read_view(src, input, local, borrow_at, mut diags)
+            w->end_views(local, borrow_at, How.BorrowedMut)
+        } else {
+            made = try w->address(mut out, src, arena, input, p, mut diags)
+        }
         if made != null && p.line {
             w.refused = "a value of `std::ptr` on a line of its own, which a warning drops"
             return BodyError.OutsideSlice
@@ -1209,19 +1241,19 @@ fn whole_write_of_var(
     )
 }
 
-/// The caller's cell, unlike a local's own value, is written through `.*`.
-fn write_through_param(
+/// A borrowed cell, unlike a local's own value, is written through `.*`.
+fn write_through(
     src: diag::Source,
     arena: ast::Arena,
     a: ast::Assign,
     name: String,
+    what: String,
     at: u32,
     star: bool,
     diags: mut diag::DiagnosticList,
 ) {
     let edit: diag::Piece = assign_edit(src, arena, a, "${name}.*")
     let fix: String = "write `${edit.text}`"
-    let what: String = "a parameter taken `mut`, the caller's value"
     if star {
         diags->add_edit(
             src,
