@@ -85,6 +85,13 @@ fn (w: mut BodyWorkspace)->repair_lock(decl: usize, writable: bool) {
     var data: LockData = held
     data.repair_mut = writable
     w.decls[decl].locked = data
+    // Only the data of a read-only `lock` is repaired, and only while the
+    // inner block is checked as writable.
+    if writable {
+        w.decls[decl].param = ParamMode.Mut
+    } else {
+        w.decls[decl].param = ParamMode.Borrow
+    }
 }
 
 fn (w: mut BodyWorkspace)->start_lock(
@@ -188,7 +195,7 @@ fn (w: mut BodyWorkspace)->lock_operand(
     let unlock: u32 = out.next_local().index - w.locals_base
     let loc: checked::Loc = w.loc(source, lock_.start)
     if m != null {
-        if !scalar(m.item) || decl == null || w.decls[decl].param != ParamMode.Borrow {
+        if decl == null {
             w.refused = "a `lock` other than on a read-only mutex parameter holding scalar data"
             return BodyError.OutsideSlice
         }
@@ -210,7 +217,6 @@ fn (w: mut BodyWorkspace)->lock_operand(
             loc: loc,
             ..
         }
-        w->note_fact_gap("a mutex lock")
     } else {
         kind = checked::LockKind.Mutex
     }
@@ -260,12 +266,45 @@ fn (w: mut BodyWorkspace)->lock_operand(
                 start: written.start,
                 line: loc.line,
                 mutable: true,
+                param: data_mode(lock_),
                 unreached: w.unreached,
                 locked: LockData{ kind: held, mut_: lock_.mut_, .. },
                 ..
             },
         )
     }
+}
+
+// The data of a `lock` is a place its mutex keeps, which the block borrows
+// as a parameter is borrowed: read-only for `lock`, writable for `lock mut`.
+fn data_mode(lock_: ast::Lock) ParamMode {
+    if lock_.mut_ == null {
+        return ParamMode.Borrow
+    }
+    return ParamMode.Mut
+}
+
+// Whether `l` names a place its owner keeps, so a field read borrows it
+// where it is: a read-only parameter or a lock's data.
+fn (l: LocalDecl).borrowed_in_place() bool {
+    return l.param == ParamMode.Borrow || l.locked != null
+}
+
+// Report a change to `l` at `at` if it is the data of a `lock` that only
+// reads it.
+fn lock_read_only(
+    source: diag::Source,
+    at: u32,
+    l: LocalDecl,
+    what: String,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let locked: ?LockData = l.locked
+    if locked == null || !locked.read_only() {
+        return false
+    }
+    lock_read(source, at, l, what, mut diags)
+    return true
 }
 
 fn lock_read(
@@ -312,5 +351,39 @@ fn (w: mut BodyWorkspace)->warn_lock(source: diag::Source, l: LocalDecl, k: Lock
             "this `lock mut` changes nothing: the block never assigns `${name}`, nor passes it with `mut` or `->`",
             "write `lock ${name} {`, which ${reads}",
         )
+    }
+}
+
+// The mutex is read where it is; then the block, whose every exit unlocks.
+fn (w: mut SealWork)->seal_lock(stmt: checked::StmtId, site: checked::OccId, lock_: checked::Lock) {
+    w.frames->push(SealFrame.LockBody{ stmt: stmt, site: site })
+    w.frames->push(SealFrame.Expr{ expr: lock_.mutex })
+}
+
+fn (w: mut SealWork)->lock_body(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    stmt: checked::StmtId,
+    site: checked::OccId,
+) {
+    let row: checked::Stmt = out.stmt(stmt)
+    match row {
+        checked::Stmt.Lock => {
+            let unlocked: ?checked::TailId = s.tail
+            s->keep(
+                mut out,
+                checked::Action{
+                    target: checked::Target.Binding{
+                        binding: checked::BindingId{ index: row.lock_.hold_ },
+                    },
+                    kind: checked::ActionKind.Unlock,
+                    ..
+                },
+            )
+            // The statement's own end leaves the mutex unlocked.
+            w.frames->push(SealFrame.MatchEnd{ site: site, before: unlocked })
+            w.frames->push(SealFrame.Block{ stmts: row.lock_.body })
+        }
+        _ => panic("a lock body outside a lock statement")
     }
 }

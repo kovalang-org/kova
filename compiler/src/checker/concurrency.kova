@@ -48,6 +48,8 @@ struct PendingGroup {
 enum SpawnPlace implements std::Equality {
     Line,
     Assign,
+    // The only argument of a `->` method that gives nothing.
+    Method,
 }
 
 // The `spawn` of the statement being checked.
@@ -63,6 +65,8 @@ struct TaskLine {
     dest: ?u32,
     // Its call is being checked as the task's.
     started: bool = false,
+    // For a method place, the method call that takes the result.
+    method: ?ast::ExprRef = null,
 }
 
 // The task's call, checked, and what it returns.
@@ -247,9 +251,13 @@ fn (w: mut BodyWorkspace)->spawn_site(arena: ast::Arena, s: ast::Stmt) ?SpawnPla
             let kind: ast::ExprKind = arena.expr(s.value).kind
             match kind {
                 ast::ExprKind.MethodCall => {
-                    for arg in arena.operands.get(kind.args) {
+                    let args: []ast::ExprRef = arena.operands.get(kind.args)
+                    if args.len() == 1 && spawn_of(arena, args[0]) != null {
+                        return SpawnPlace.Method
+                    }
+                    for arg in args {
                         if spawn_of(arena, arg) != null {
-                            w.refused = "a `spawn` as a method's argument"
+                            w.refused = "a `spawn` beside other arguments of a method"
                             return BodyError.OutsideSlice
                         }
                     }
@@ -702,9 +710,31 @@ fn (w: mut BodyWorkspace)->spawn_statement(
     diagnostics: mut diag::DiagnosticList,
 ) bool!BodyError {
     let written: ast::ExprRef
+    // The place the result is written to at the `}`, as written.
+    var place_node: ?ast::ExprRef = null
+    var op: ?ast::BinOp = null
+    var pushed_by: ?ast::ExprRef = null
     match s {
-        ast::Stmt.Expr => written = s.value
-        ast::Stmt.Assign => written = s.value.value
+        ast::Stmt.Expr => {
+            let kind: ast::ExprKind = arena.expr(s.value).kind
+            if place == SpawnPlace.Method {
+                match kind {
+                    ast::ExprKind.MethodCall => {
+                        written = arena.operands.get(kind.args)[0]
+                        place_node = kind.object
+                        pushed_by = s.value
+                    }
+                    _ => panic("a method's spawn on a line with no method call")
+                }
+            } else {
+                written = s.value
+            }
+        }
+        ast::Stmt.Assign => {
+            written = s.value.value
+            place_node = s.value.target
+            op = s.value.op
+        }
         _ => panic("a spawn's line that is no line or assignment")
     }
     let sp: ?ast::ExprRef = spawn_of(arena, written)
@@ -739,15 +769,8 @@ fn (w: mut BodyWorkspace)->spawn_statement(
         panic("a block's local with no block")
     }
     let dest: ?u32
-    if place != SpawnPlace.Assign {
-        dest = null
-    } else {
-        let a: ast::Assign
-        match s {
-            ast::Stmt.Assign => a = s.value
-            _ => panic("a spawn written to a place by no assignment")
-        }
-        let target: ast::Expr = arena.expr(a.target.strip_parens(arena))
+    if place_node != null {
+        let target: ast::Expr = arena.expr(place_node.strip_parens(arena))
         let name: String
         match target.kind {
             ast::ExprKind.Name => name = source.spelling(target.kind.text)
@@ -773,7 +796,7 @@ fn (w: mut BodyWorkspace)->spawn_statement(
         if u32(local) > gi {
             let bname: String = w.block_name(gi)
             let fix: String
-            if a.op == null && l.type != checked::ERR {
+            if place == SpawnPlace.Assign && op == null && l.type != checked::ERR {
                 fix = "declare it above the block, `let ${name}: ${input.type_text(l.type)}`, and use it after the `}`"
             } else {
                 fix = "move the declaration of `${name}`, with its starting value, above the block, and use it after the `}`"
@@ -790,7 +813,7 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             return false
         }
         // `=` in a loop of the block: the last pass's write would win.
-        if a.op == null && u32(w.moves.loops.len()) > group.loops {
+        if place == SpawnPlace.Assign && op == null && u32(w.moves.loops.len()) > group.loops {
             let line: u32 = source.line_col(w.moves.loops.top().at).line
             let refusal: diag::Diagnostic = held_error(
                 source,
@@ -804,6 +827,8 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             return false
         }
         dest = u32(local)
+    } else {
+        dest = null
     }
     w.task = TaskLine{
         written: written,
@@ -812,6 +837,7 @@ fn (w: mut BodyWorkspace)->spawn_statement(
         group: gi,
         place: place,
         dest: dest,
+        method: pushed_by,
         ..
     }
     w.task_out = null
@@ -820,7 +846,7 @@ fn (w: mut BodyWorkspace)->spawn_statement(
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.frames->push(CheckFrame.Spawned)
-    w.frames->push(CheckFrame.Expr{ node: written, hint: null, cond: false })
+    w.frames->push(CheckFrame.Expr{ node: pushed_by ?? written, hint: null, cond: false })
     return false
 }
 
@@ -1028,6 +1054,27 @@ fn (w: mut BodyWorkspace)->spawn_expression(
             return BodyError.OutsideSlice
         }
     }
+}
+
+// Whether `node` is the method call that takes the result of the line's
+// `spawn` at the `}`, after the block's tasks.
+fn (w: BodyWorkspace).takes_task_result(node: ast::ExprRef) bool {
+    let task: ?TaskLine = w.task
+    return task != null && task.method == node
+}
+
+// Whether a use of `decl` on the line is of the place the line's method
+// changes at the `}` of group `gi`, once its tasks have ended. The spawned
+// call's own arguments are no such use.
+fn (w: BodyWorkspace).written_at_end(decl: u32, gi: u32) bool {
+    let task: ?TaskLine = w.task
+    return (
+        task != null
+        && task.method != null
+        && task.dest == decl
+        && task.group == gi
+        && !(task.started && w.task_out == null)
+    )
 }
 
 // Whether `node` is the call of the `spawn` being checked.
@@ -1251,12 +1298,16 @@ fn (w: mut BodyWorkspace)->spawned_line(
     base: usize,
     v: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
-) {
+) !BodyError {
     let task: ?TaskLine = w.task
     let done: ?TaskOut = w.task_out
     w.task = null
     w.task_out = null
     if task == null || done == null || out.expr(v).type == checked::ERR {
+        return
+    }
+    if task.place == SpawnPlace.Method {
+        try w->spawn_pushed(mut out, source, arena, base, task, done, v, mut diagnostics)
         return
     }
     let gives: checked::Type = out.expr(v).type
@@ -1335,7 +1386,23 @@ fn (w: mut BodyWorkspace)->spawn_written(
     if done == null || dest == null {
         return
     }
-    // A place among its own call's arguments: `x = spawn f(x)`.
+    if w.gives_its_place(source, arena, task, dest, target, mut diagnostics) {
+        return
+    }
+    let write: checked::StmtId = out->add_stmt(checked::Stmt.Assign{ assign: assign })
+    w->spawn_publishes(mut out, source, arena, base, task, done, dest, target, write)
+}
+
+// Whether the task's call is given `dest`, the place `target` its result is
+// written to at the `}`: `x = spawn f(x)`. Reported if so.
+fn (w: BodyWorkspace).gives_its_place(
+    source: diag::Source,
+    arena: ast::Arena,
+    task: TaskLine,
+    dest: u32,
+    target: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
     let place: String = source_of(source, arena, target.strip_parens(arena))
     for arg in call_args(arena, task.call) {
         let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? past_own(arena, arg)
@@ -1350,13 +1417,28 @@ fn (w: mut BodyWorkspace)->spawn_written(
                         "`${source_of(source, arena, operand)}` is given to the task, and is also the place its result is written to at the `}`",
                         "write the result to another place, declared above the block, and assign `${place}` from it after the `}`",
                     )
-                    return
+                    return true
                 }
             }
             _ => {}
         }
     }
-    let write: checked::StmtId = out->add_stmt(checked::Stmt.Assign{ assign: assign })
+    return false
+}
+
+// The `spawn` row whose `write` at the `}` changes `dest`, written
+// `target`: the place is borrowed by the block's tasks until then.
+fn (w: mut BodyWorkspace)->spawn_publishes(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    task: TaskLine,
+    done: TaskOut,
+    dest: u32,
+    target: ast::ExprRef,
+    write: checked::StmtId,
+) {
     w->append(base, w.spawn_row(mut out, source, task, done, write))
     let call: ast::Expr = arena.expr(task.call)
     let arg: ast::Expr = arena.expr(target.strip_parens(arena))
@@ -1392,7 +1474,7 @@ fn (w: mut BodyWorkspace)->borrow_met(
     }
     for k in 0..<w.open_groups.len() {
         let gi: u32 = w.open_groups[k]
-        if access.after == gi {
+        if access.after == gi || w.written_at_end(access.decl, gi) {
             continue
         }
         let run: checked::Run<TaskBorrow> = w.moves.flows[usize(gi)].task_borrows
@@ -1534,4 +1616,55 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
         }
     }
     diagnostics->add(source, at, "borrowed-by-task", own message, own fix)
+}
+
+// `results->push(spawn f(x))`, the method call checked as `v`: the method
+// takes the result at the `}`, so it changes its receiver and gives nothing.
+fn (w: mut BodyWorkspace)->spawn_pushed(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    task: TaskLine,
+    done: TaskOut,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let pushed_by: ?ast::ExprRef = task.method
+    let dest: ?u32 = task.dest
+    if pushed_by == null || dest == null {
+        panic("a method's spawn without its method or place")
+    }
+    let object: ast::ExprRef
+    let arrow: bool
+    let m: ast::ExprKind = arena.expr(pushed_by).kind
+    match m {
+        ast::ExprKind.MethodCall => {
+            object = m.object
+            arrow = m.arrow
+        }
+        _ => panic("a method's spawn on a line with no method call")
+    }
+    let x: checked::Expr = out.expr(v)
+    var call: ?checked::Call = null
+    match x.kind {
+        checked::ExprKind.Call => call = x.kind.call
+        _ => {}
+    }
+    var receiver: bool = false
+    if call != null && call.args.count != 0 {
+        match out.expr(out.item_run(call.args)[0]).kind {
+            checked::ExprKind.Ref => receiver = true
+            _ => {}
+        }
+    }
+    if call == null || x.type != checked::VOID || !arrow || !receiver {
+        w.refused = "a `spawn` given to a method that gives a value or doesn't change its receiver"
+        return BodyError.OutsideSlice
+    }
+    if w.gives_its_place(source, arena, task, dest, object, mut diagnostics) {
+        return
+    }
+    let write: checked::StmtId = out->add_stmt(checked::Stmt.Call{ call: call })
+    w->spawn_publishes(mut out, source, arena, base, task, done, dest, object, write)
 }
