@@ -26,6 +26,7 @@ struct PackageJob {
     test_: bool = false,
     slot: u32,
     callee: ?Callee = null,
+    test_param: ?checked::Type = null,
 }
 
 /// Checks every admitted body, including bodies not reached by `main`. The
@@ -72,14 +73,16 @@ pub fn check_package(
     var function_names = Names.over(std_assets::PrefixSection.ByName)
     var module_id = Map<String, usize>.new()
     var by_module = List<List<usize>>.new()
+    var next_fn: u32 = first_slot
     var test_ordinal: u32 = 0
+    var attached = List<Callee>.new()
+    var value_fns = Map<u32, String>.new()
+    var operators = List<DeclaredOperator>.new()
+    var methods = Set<String>.new()
     var usage = List<CheckGap>.new()
     var test_names = Set<String>.new()
     // Collect every signature before checking constants or bodies.
     for k, u in units {
-        if inventory.enabled && u.src.is_program() {
-            continue  // The command already recorded this omitted unit.
-        }
         for imp in u.file.imports {
             if imp.path == "c" {
                 continue
@@ -96,9 +99,26 @@ pub fn check_package(
             match d {
                 ast::Decl.Func => {
                     let f: ast::Fn = d.value
-                    let reason: ?String = function_gap(u.src, f)
-                    if reason != null {
-                        let gap: CheckGap = CheckGap.of(u.src, f.start, reason.clone())
+                    let short: String = f.name.text(u.src)
+                    let in_test: bool = is_test_file(u.src.name)
+                    let named_entry: bool = f.owner == null && f.operator == null && short == "main"
+                    let main_: bool = named_entry && (u.src.root || u.src.is_program()) && !in_test
+                    let before: usize = diags.items.len()
+                    let admission: FunctionAdmission = try check_function_signature(
+                        units,
+                        u.src,
+                        u32(k),
+                        f,
+                        main_,
+                        next_fn,
+                        mut declared,
+                        mut types,
+                        mut diags,
+                    )
+                    try types.prefix_status()
+                    let callee: ?Callee = admission.callee
+                    if callee == null {
+                        let gap: CheckGap = CheckGap.of(u.src, f.start, admission.reason.clone())
                         let remainder: String
                         if f.bodyless {
                             remainder = ""
@@ -108,159 +128,105 @@ pub fn check_package(
                         if inventory->stop(gap, remainder) {
                             return gap
                         }
-                        continue
-                    }
-                    let short: String = f.name.text(u.src)
-                    let in_test: bool = is_test_file(u.src.name)
-                    let main_: bool = short == "main" && (u.src.root || u.src.is_program())
-                    if short == "main" && (!main_ || in_test || f.public) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.name.start,
-                            "entry point placement or visibility",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
-                        continue
-                    }
-                    if in_test && named_in_other_file(units, k, short, true) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.name.start,
-                            "test-only function visibility",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
-                        continue
-                    }
-                    let slot: u32 = first_slot + u32(jobs.len())
-                    let name_key: String = key_of(u.src.prefix(), short)
-                    let previous: ?u32 = try function_names.get(types.installed(), name_key)
-                    if previous != null {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.name.start,
-                            "duplicate function declarations",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
-                        continue
-                    }
-                    let before: usize = diags.items.len()
-                    // Do not recover `int!E` as `u8!E`: recovery needs the
-                    // entry diagnostic, which this command cannot emit yet.
-                    let sig: SignatureTypes = signature_types(
-                        f,
-                        u.src,
-                        u32(k),
-                        [],
-                        mut declared,
-                        false,
-                        mut types,
-                        mut diags,
-                    )
-                    try types.prefix_status()
-                    if diags.items.len() != before {
-                        let gap: CheckGap = diagnostic_gap(
-                            diags.items[before],
-                            "signature type diagnostics",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
                         diags.items->keep_first(before)
                         continue
                     }
-                    if main_ && !sig.entry_signature(types) {
+                    if named_entry && !main_ {
                         let gap: CheckGap = CheckGap.of(
                             u.src,
-                            f.start,
-                            "entry point signature validation",
+                            f.name.start,
+                            "entry point placement",
                         )
                         if inventory->stop(gap, "function body") {
                             return gap
                         }
                         continue
                     }
-                    if (
-                        sig.params.len() != 0
-                        && local_receiver(sig.params[0].type, u.src, units, types)
-                    ) {
-                        let gap: CheckGap = CheckGap.of(
+                    let operator: ?ast::Operator = f.operator
+                    let owner: ?u32 = callee.owner
+                    if operator != null {
+                        let operator_before: usize = diags.items.len()
+                        register_operator(
+                            mut operators,
+                            types,
+                            units,
                             u.src,
-                            f.start,
-                            "function attachment validation",
+                            f,
+                            DeclaredOperator{
+                                op: operator,
+                                name: operator_label(operator, callee.types, types),
+                                callee: callee.clone(),
+                                ..
+                            },
+                            mut diags,
                         )
-                        if inventory->stop(gap, "function body") {
-                            return gap
+                        try types.prefix_status()
+                        if diags.items.len() != operator_before {
+                            let gap: CheckGap = diagnostic_gap(
+                                diags.items[operator_before],
+                                "operator declaration diagnostics",
+                            )
+                            if inventory->stop(gap, "function body") {
+                                return gap
+                            }
+                            diags.items->keep_first(operator_before)
+                            continue
                         }
-                        continue
-                    }
-                    if !sig.plain_signature(types) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.start,
-                            "capability parameter name or order validation",
+                    } else if owner != null {
+                        let key: String = "${owner}:${short}"
+                        if methods.contains(key) {
+                            let gap: CheckGap = CheckGap.of(
+                                u.src,
+                                f.name.start,
+                                "duplicate attached functions",
+                            )
+                            if inventory->stop(gap, "function body") {
+                                return gap
+                            }
+                            continue
+                        }
+                        methods->add(own key)
+                        attached->push(callee.clone())
+                        if f.on_value && value_fns.get(owner) == null {
+                            value_fns->put(owner, short.clone())
+                        }
+                    } else {
+                        let previous: ?u32 = try function_names->claim(
+                            types.installed(),
+                            key_of(u.src.prefix(), short),
+                            next_fn,
                         )
-                        if inventory->stop(gap, "function body") {
-                            return gap
+                        if previous != null {
+                            let gap: CheckGap = CheckGap.of(
+                                u.src,
+                                f.name.start,
+                                "duplicate function declarations",
+                            )
+                            if inventory->stop(gap, "function body") {
+                                return gap
+                            }
+                            continue
                         }
-                        continue
-                    }
-                    if sig.has_interface_placement(types) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.start,
-                            "interface placement in a signature",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
+                        let known: ?usize = module_id.get(u.src.module)
+                        let m: usize = known ?? by_module.len()
+                        if known == null {
+                            module_id->put(u.src.module.clone(), m)
+                            by_module->push(List<usize>.new())
                         }
-                        continue
+                        by_module[m]->push(jobs.len())
                     }
-                    if f.public && sig.exposes_private_type(types) {
-                        let gap: CheckGap = CheckGap.of(
-                            u.src,
-                            f.start,
-                            "private type in a public signature",
-                        )
-                        if inventory->stop(gap, "function body") {
-                            return gap
-                        }
-                        continue
-                    }
-                    function_names.package->put(own name_key, slot)
-                    let known: ?usize = module_id.get(u.src.module)
-                    let m: usize = known ?? by_module.len()
-                    if known == null {
-                        module_id->put(u.src.module.clone(), m)
-                        by_module->push(List<usize>.new())
-                    }
-                    by_module[m]->push(jobs.len())
                     jobs->push(
                         PackageJob{
                             unit: k,
                             decl: i,
                             span: checked::Span{ start: f.start, end: f.end + 1 },
                             is_main: main_,
-                            slot: slot,
-                            callee: Callee{
-                                slot: slot,
-                                types: own sig,
-                                short: short.clone(),
-                                access: MemberAccess{
-                                    src: SourceRef.File{ index: u32(k) },
-                                    public: f.public,
-                                    in_test_file: in_test,
-                                },
-                                ..
-                            },
+                            slot: next_fn,
+                            callee: callee.clone(),
                             ..
                         },
                     )
+                    next_fn += 1
                 }
                 ast::Decl.Test => {
                     let t: ast::Test = d.value
@@ -276,6 +242,28 @@ pub fn check_package(
                         }
                         continue
                     }
+                    let before: usize = diags.items.len()
+                    let type: ?checked::Type = test_signature(
+                        t,
+                        u.src,
+                        u32(k),
+                        mut declared,
+                        mut types,
+                        mut diags,
+                    )
+                    try types.prefix_status()
+                    if type == checked::ERR {
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            t.start,
+                            "test parameter or mark validation",
+                        )
+                        if inventory->stop(gap, "test body") {
+                            return gap
+                        }
+                        diags.items->keep_first(before)
+                        continue
+                    }
                     test_names->add(own key)
                     jobs->push(
                         PackageJob{
@@ -284,6 +272,7 @@ pub fn check_package(
                             span: checked::Span{ start: t.start, end: t.end + 1 },
                             test_: true,
                             slot: test_ordinal,
+                            test_param: type,
                             ..
                         },
                     )
@@ -308,15 +297,19 @@ pub fn check_package(
         params: List<checked::Type>.new(),
         result: null,
         types: own types,
+        value_fns: own value_fns,
+        attached: own attached,
         modules: own declared.modules,
         packages: request.packages.clone(),
         function_names: own function_names,
         type_names: own declared.types,
+        operators: own operators,
         ..
     }
     input->package_call_signatures(jobs, units)
     for u in units {
         input.source_modules->push(u.src.module.clone())
+        input.source_files->push(u.src.name.clone())
     }
     var workspace = BodyWorkspace.new()
     var constants = Map<usize, Constants>.new()
@@ -382,15 +375,29 @@ pub fn check_package(
         input.is_main = job.is_main
         input.params->clear()
         input.result = null
+        input.view = null
+        input.place = checked::ResultPlace.None
         input.name = ""
         let callee: ?Callee = job.callee
         if callee != null {
-            input.name = callee.short.clone()
+            let d: ast::Decl = units[k].file.decls[job.decl]
+            match d {
+                ast::Decl.Func => {
+                    input.name = signature_label(d.value, units[k].src, callee, input.types)
+                }
+                _ => panic("a function job has a function declaration")
+            }
+            input.view = callee.view
+            input.place = callee.place
             for p in callee.types.params {
                 input.params->push(p.type)
             }
             input.result = callee.types.ret
         } else {
+            let param: ?checked::Type = job.test_param
+            if param != null {
+                input.params->push(param)
+            }
             let d: ast::Decl = units[k].file.decls[job.decl]
             match d {
                 ast::Decl.Test => input.name = d.value.name.clone()
@@ -533,7 +540,7 @@ pub fn check_package(
             let decl: ast::Decl = u.file.decls[job.decl]
             match decl {
                 ast::Decl.Func => {
-                    if !decl.value.public {
+                    if !decl.value.public || (job.callee != null && !job.callee.access.public) {
                         let gap: CheckGap = CheckGap.of(
                             u.src,
                             decl.value.name.start,
@@ -660,9 +667,6 @@ fn declaration_gap(
     }
     let heads: List<TypeHead> = type_heads(units)
     for h in heads {
-        if inventory.enabled && units[h.unit].src.is_program() {
-            continue
-        }
         let src: diag::Source = units[h.unit].src
         let name: String = h.declared_name
         if !ast::is_type_name(name) || is_builtin_name(name) || name == "Ptr" || name == "AnyPtr" {
@@ -693,10 +697,6 @@ fn declaration_gap(
     }
     for k in 0..<units.len() {
         let u: Unit = units[k]
-        if inventory.enabled && u.src.is_program() {
-            units[k].file.decls->clear()
-            continue
-        }
         var constants = Set<String>.new()
         var kept = List<usize>.new()
         for i, d in u.file.decls {
@@ -948,89 +948,6 @@ fn has_file_error(items: []diag::Diagnostic, file: String) bool {
     return false
 }
 
-fn function_gap(src: diag::Source, f: ast::Fn) ?String {
-    if f.type_params.len() != 0 {
-        return "generic function admission"
-    }
-    if f.owner != null || f.operator != null || f.iterator_ || f.view != null || f.place != null {
-        return "attached, operator, iterator or view signature admission"
-    }
-    if f.exported != null || f.bodyless || f.local != null {
-        return "exported, local or bodyless function admission"
-    }
-    if f.marks.len() != 0 && !admitted_c_mark(f.marks, src) {
-        return "a function mark other than a single `#c(never_blocks)`"
-    }
-    let name: String = f.name.text(src)
-    if (
-        !ast::is_snake_case(name)
-        || checked::Type.from_name(name) != null
-        || ast::capability_word(name) != null
-    ) {
-        return "function name validation"
-    }
-    var params = Set<String>.new()
-    for p in f.params {
-        let param: String = p.name.text(src)
-        if (
-            param != "_"
-            && (
-                !ast::is_snake_case(param)
-                || checked::Type.from_name(param) != null
-                || params.contains(param)
-            )
-        ) {
-            return "parameter name validation"
-        }
-        if param != "_" {
-            params->add(param.clone())
-        }
-        if p.mode != null {
-            return "parameter mode validation"
-        }
-    }
-    return null
-}
-
-// Only the first formal can require attachment. The nominal declarations
-// admitted here are non-generic structs and enums, not interfaces or aliases.
-fn local_receiver(t: checked::Type, src: diag::Source, units: []Unit, types: TypeStore) bool {
-    let i: ?u32 = t.named_index()
-    if i == null || i < types.frozen_len() {
-        return false
-    }
-    let row: TypeRow = types.row(i)
-    if row.declared_name == null || !row.is_decl(i) {
-        return false
-    }
-    let from: SourceRef = row.src
-    match from {
-        SourceRef.File => return same_module(src, units[usize(from.index)].src)
-        _ => return false
-    }
-}
-
-fn (sig: SignatureTypes).plain_signature(types: TypeStore) bool {
-    for k, p in sig.params {
-        let word: ?String = ast::capability_word(p.name)
-        let cap: ?String = types.capability(p.type)
-        if cap == null {
-            if word != null {
-                return false
-            }
-        } else if (
-            k + 1 != sig.params.len()
-            || (
-                p.name != "_"
-                && !((cap == "std::Io" && word == "io") || (cap == "std::Cpu" && word == "cpu"))
-            )
-        ) {
-            return false
-        }
-    }
-    return true
-}
-
 fn (sig: SignatureTypes).has_interface_placement(types: TypeStore) bool {
     for p in sig.params {
         let iface: ?u32 = types.iface_in(p.type)
@@ -1075,31 +992,6 @@ fn private_type(t: checked::Type, types: TypeStore) bool {
         }
     }
     return false
-}
-
-// Only the canonical startup forms are admitted. The entry-specific errors
-// and fixes are not part of the ordinary signature resolver.
-fn (sig: SignatureTypes).entry_signature(types: TypeStore) bool {
-    for k, p in sig.params {
-        if p.name == "args" && k == 0 && types.slice_item(p.type) == checked::STRING {
-            continue
-        }
-        if (
-            p.name != "io"
-            || types.capability(p.type) != "std::Io"
-            || k > 1
-            || k + 1 != sig.params.len()
-        ) {
-            return false
-        }
-    }
-    let byte: ?checked::Type = checked::Type.from_name("u8")
-    let ret: ?checked::Type = sig.ret
-    return (
-        ret == null
-        || ret == byte
-        || (ret.is_union() && (ret.union_value() == byte || ret.union_value() == checked::VOID))
-    )
 }
 
 fn scalar_signature(text: String) bool {

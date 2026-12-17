@@ -72,6 +72,7 @@ pub struct BodyInput {
     pub attached: List<Callee> = List<Callee>.new(),
     /// Module identities in the package source table's order.
     pub source_modules: List<String> = List<String>.new(),
+    pub source_files: List<String> = List<String>.new(),
     pub modules: Modules = Modules{ .. },
     pub packages: package::Packages = package::Packages{ .. },
     pub scope: FileScope = FileScope{ is_test_file: false, .. },
@@ -951,12 +952,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             }
         }
         ast::Decl.Test => {
-            if !input.fact_key.test_ || input.params.len() != 0 || input.result != null {
+            let test_: ast::Test = written.value
+            if !input.fact_key.test_ || input.result != null {
                 return BodyError.WrongDeclaration
             }
-            let test_: ast::Test = written.value
-            if test_.params.len() != 0 || test_.panics != null {
-                w.refused = "a test with parameters, a mark or an expected panic"
+            if test_.params.len() != input.params.len() {
+                w.refused = "test parameters without a checked signature"
                 return BodyError.OutsideSlice
             }
             if test_.marks.len() != 0 && !admitted_c_mark(test_.marks, source) {
@@ -1036,7 +1037,13 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         return walked.error ?? BodyError.PrefixDamage
     }
     // A warning's fix this slice doesn't write leaves the body outside it.
-    let warned: !BodyError = w->warn_unused(source, file.arena, input, mut diagnostics)
+    let warned: !BodyError = w->warn_unused(
+        source,
+        file.arena,
+        materialized,
+        input,
+        mut diagnostics,
+    )
     if warned.error != null {
         input.types->abort(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
@@ -1384,6 +1391,18 @@ fn (w: mut BodyWorkspace)->walk(
             w.fixed_signature = true
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)
             w.name_at = decl.value.name_start
+            for i, p in decl.value.params {
+                try w->declare(
+                    mut out,
+                    source,
+                    input,
+                    p.name,
+                    input.params[i],
+                    false,
+                    ParamMode.Borrow,
+                    mut diagnostics,
+                )
+            }
         }
         _ => panic("deferred body changed declaration kind")
     }
@@ -3747,19 +3766,38 @@ fn (w: mut BodyWorkspace)->check_local_name(
                 w.refused = "a later local with the name of a Go `switch` header binding"
                 return BodyError.OutsideSlice
             }
+            let subject: String
+            if input.fact_key.test_ {
+                subject = "a test"
+            } else {
+                subject = "a function"
+            }
             diagnostics->add(
                 source,
                 written.start,
                 "shadowing",
                 "`${name}` is already declared on line ${w.decls[earlier].line}",
-                "choose another name: a name means one thing throughout a function",
+                "choose another name: a name means one thing throughout ${subject}",
             )
         } else if function != null {
+            var file: String = source.name.clone()
+            let callee: ?Callee = input.callees.get(name)
+            if callee != null {
+                let from: SourceRef = callee.access.src
+                match from {
+                    SourceRef.File => {
+                        if usize(from.index) < input.source_files.len() {
+                            file = input.source_files[usize(from.index)].clone()
+                        }
+                    }
+                    _ => {}
+                }
+            }
             diagnostics->add(
                 source,
                 written.start,
                 "shadowing",
-                "`${name}` is the name of a function, at ${source.name}:${function}",
+                "`${name}` is the name of a function, at ${file}:${function}",
                 "choose another name: a name means one thing throughout a module",
             )
         }
@@ -3981,6 +4019,7 @@ fn missing_return(
 fn (w: mut BodyWorkspace)->warn_unused(
     source: diag::Source,
     arena: ast::Arena,
+    header_decl: ast::Decl,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
@@ -4036,7 +4075,11 @@ fn (w: mut BodyWorkspace)->warn_unused(
             continue
         }
         if l.param == ParamMode.Mut && (l.writes > 0 || l.reads > 0) {
-            if l.writes == 0 && input.fixed_by == null {
+            if (
+                l.writes == 0
+                && input.fixed_by == null
+                && !(input.place != checked::ResultPlace.None && input.view == u32(i))
+            ) {
                 let t: String = input.type_text(l.type)
                 let fix: String
                 if i == 0 && receiver != null {
@@ -4161,15 +4204,42 @@ fn (w: mut BodyWorkspace)->warn_unused(
             continue
         }
         if l.param != null {
+            if input.fact_key.test_ {
+                w->warn(
+                    source,
+                    l.start,
+                    "unused-parameter",
+                    "the test's parameter `${name}` is never read",
+                    "remove it, and the parentheses: a test that takes no `io` can't reach the OS",
+                )
+                continue
+            }
+            if input.is_main {
+                match header_decl {
+                    ast::Decl.Func => {
+                        let header: String = entry_without(header_decl.value, source, i)
+                        w->warn(
+                            source,
+                            l.start,
+                            "unused-parameter",
+                            "the parameter `${name}` is never read",
+                            "leave it out, `${header}`: start-up passes `main` only what it declares",
+                        )
+                        continue
+                    }
+                    _ => {}
+                }
+            }
             // The receiver's removal changes the way the call is written.
-            if i == 0 && l.param == ParamMode.Mut && receiver != null {
+            if i == 0 && receiver != null && !w.iterator_body {
                 let t: String = input.type_text(l.type)
+                let member: String = source.spelling(receiver)
                 w->warn(
                     source,
                     l.start,
                     "unused-parameter",
                     "the parameter `${name}` is never read",
-                    "declare the function on the type, `fn ${t}.${receiver}(…)`, or name it `_` if the signature is fixed from outside: `fn (_: ${t}).${receiver}(…)`",
+                    "declare the function on the type, `fn ${t}.${member}(…)`, or name it `_` if the signature is fixed from outside: `fn (_: ${t}).${member}(…)`",
                 )
                 continue
             }

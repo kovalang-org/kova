@@ -1,0 +1,250 @@
+//! Declaration shapes that cold check can hand to the body checker without
+//! substituting partial signatures for forms it does not yet check.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct FunctionAdmission {
+    callee: ?Callee = null,
+    reason: String = "",
+}
+
+fn signature_gap(reason: own String) FunctionAdmission {
+    return FunctionAdmission{ reason: own reason, .. }
+}
+
+fn check_function_signature(
+    units: []Unit,
+    src: diag::Source,
+    file: u32,
+    f: ast::Fn,
+    is_main: bool,
+    slot: u32,
+    names: mut Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) FunctionAdmission!RowError {
+    let gap: ?String = function_gap(src, f)
+    if gap != null {
+        return signature_gap(gap.clone())
+    }
+    let before: usize = diags.items.len()
+    let operator: ?ast::Operator = f.operator
+    if operator != null {
+        let scope: List<OperatorParam> = try types.operator_scope(
+            src,
+            f,
+            units,
+            names.modules,
+            names.types,
+            names.files[usize(file)],
+            mut diags,
+        )
+        if scope.len() != 0 || diags.items.len() != before {
+            return signature_gap("operator operand scope validation")
+        }
+    }
+    let written_owner: ?ast::Name = f.owner
+    let owner: ?u32
+    if written_owner != null {
+        let text: String = written_owner.text(src)
+        let i: ?u32 = try names.lookup(types.installed(), file, text)
+        if i == null || local_receiver(checked::Type.of_named(i), src, units, types) == null {
+            return signature_gap("attachment outside a local non-generic record or enum")
+        }
+        let short: String = f.name.text(src)
+        let row: TypeRow = types.row(i)
+        if (
+            f.on_value
+            && !f.iterator_
+            && f.view == null
+            && f.place == null
+            && !f.arrow
+            && operator_method_name(short)
+        ) {
+            return signature_gap("operator naming on an attached function")
+        }
+        if short == "copy" || short == "clone" || short == "cleanup" {
+            return signature_gap("copy or cleanup method validation")
+        }
+        for field in row.fields {
+            if field.name == short {
+                return signature_gap("attached function and field with the same name")
+            }
+        }
+        if f.on_value && f.arrow != f.params[0].is_mut() {
+            return signature_gap("attached receiver mode and separator validation")
+        }
+        owner = i
+    } else {
+        owner = null
+    }
+    let sig: SignatureTypes = signature_types(
+        f,
+        src,
+        file,
+        [],
+        mut names,
+        is_main,
+        mut types,
+        mut diags,
+    )
+    try types.prefix_status()
+    if diags.items.len() != before {
+        return signature_gap("signature type or parameter mode diagnostics")
+    }
+    if is_main && !entry_signature(f, src, sig, types, mut diags) {
+        return signature_gap("entry point signature validation")
+    }
+    if sig.params.len() != 0 && !f.on_value && operator == null {
+        let receiver: ?u32 = local_receiver(sig.params[0].type, src, units, types)
+        if receiver != null && (owner == null || owner == receiver) {
+            return signature_gap("function attachment validation")
+        }
+    }
+    if !is_main && operator == null && !sig.plain_signature(f.on_value, types) {
+        return signature_gap("capability parameter number or order validation")
+    }
+    if sig.has_interface_placement(types) {
+        return signature_gap("interface placement in a signature")
+    }
+    let public: bool = f.public && (owner == null || types.row(owner).public)
+    if public && sig.exposes_private_type(types) {
+        return signature_gap("private type in a public signature")
+    }
+    if f.on_value && sig.params[0].type.named_index() != owner {
+        return signature_gap("attached receiver type validation")
+    }
+    let view: ?u32 = view_parameter(f, src)
+    if f.view != null && (view == null || f.ret == null) {
+        return signature_gap("view origin validation")
+    }
+    let place: checked::ResultPlace
+    let written_place: ?ast::Place = f.place
+    if written_place != null {
+        if view == null || written_place.maybe || !sig.params[usize(view)].writable {
+            return signature_gap("writable result signature validation")
+        }
+        place = checked::ResultPlace.Whole
+    } else {
+        place = checked::ResultPlace.None
+    }
+    if f.iterator_ {
+        let ret: ?ast::Name = f.ret
+        if ret == null || ret.text(src).contains("!") {
+            return signature_gap("iterator item signature validation")
+        }
+    }
+    return FunctionAdmission{
+        callee: Callee{
+            slot: slot,
+            types: own sig,
+            short: f.name.text(src).clone(),
+            owner: owner,
+            on_value: f.on_value,
+            iterator_: f.iterator_,
+            view: view,
+            place: place,
+            access: MemberAccess{
+                src: SourceRef.File{ index: file },
+                public: public,
+                in_test_file: is_test_file(src.name),
+            },
+            ..
+        },
+        ..
+    }
+}
+
+fn function_gap(src: diag::Source, f: ast::Fn) ?String {
+    if f.type_params.len() != 0 {
+        return "generic function admission"
+    }
+    if f.exported != null || f.bodyless || f.local != null {
+        return "exported, local or bodyless function admission"
+    }
+    if f.marks.len() != 0 && !admitted_c_mark(f.marks, src) {
+        return "a function mark other than a single `#c(never_blocks)`"
+    }
+    let name: String = f.name.text(src)
+    if (
+        f.operator == null
+        && (
+            !ast::is_snake_case(name)
+            || checked::Type.from_name(name) != null
+            || ast::capability_word(name) != null
+        )
+    ) {
+        return "function name validation"
+    }
+    return null
+}
+
+// The nominal declarations admitted here are non-generic structs and enums.
+fn local_receiver(t: checked::Type, src: diag::Source, units: []Unit, types: TypeStore) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || i < types.frozen_len() || types.capability(t) != null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if row.declared_name == null || row.generic != null || row.iface != null || row.alias != null {
+        return null
+    }
+    let from: SourceRef = row.src
+    match from {
+        SourceRef.File => {
+            let other: diag::Source = units[usize(from.index)].src
+            if same_module(src, other) && (is_test_file(src.name) || !is_test_file(other.name)) {
+                return i
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+// Name validation is the body checker's job. It reads each formal as a local.
+// The declaration-level rules still require at most one capability, last.
+fn (sig: SignatureTypes).plain_signature(on_value: bool, types: TypeStore) bool {
+    for k, p in sig.params {
+        if !(k == 0 && on_value) && types.capability(p.type) != null && k + 1 != sig.params.len() {
+            return false
+        }
+    }
+    return true
+}
+
+fn signature_label(f: ast::Fn, src: diag::Source, c: Callee, types: TypeStore) String {
+    let op: ?ast::Operator = f.operator
+    if op != null {
+        return operator_label(op, c.types, types)
+    }
+    return shown_name(f, src)
+}
+
+fn operator_label(op: ast::Operator, sig: SignatureTypes, types: TypeStore) String {
+    let left: String = types.type_name(sig.params[0].type)
+    if sig.params.len() == 1 {
+        return "${op.symbol()}${left}"
+    }
+    return "${left} ${op.symbol()} ${types.type_name(sig.params[1].type)}"
+}
+
+// These names can require an operator declaration rather than a method.
+fn operator_method_name(name: String) bool {
+    return (
+        name == "plus"
+        || name == "minus"
+        || name == "times"
+        || name == "negated"
+        || name == "eq"
+        || name == "equal"
+        || name == "equals"
+        || name == "eql"
+        || name == "is_equal"
+        || name == "lt"
+        || name == "less"
+        || name == "less_than"
+    )
+}
