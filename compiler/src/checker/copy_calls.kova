@@ -86,14 +86,17 @@ fn (w: mut BodyWorkspace)->type_copy(
 }
 
 fn (w: mut BodyWorkspace)->value_copy(
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
-    ty: checked::Type,
+    line: bool,
+    receiver: checked::ExprId,
     diags: mut diag::DiagnosticList,
-) !BodyError {
+) ?checked::ExprId!BodyError {
     let e: ast::Expr = arena.expr(node)
+    let ty: checked::Type = out.expr(receiver).type
     match e.kind {
         ast::ExprKind.MethodCall => {
             if e.kind.args.len() != 0 {
@@ -101,42 +104,328 @@ fn (w: mut BodyWorkspace)->value_copy(
                 return BodyError.OutsideSlice
             }
             let word: String = e.kind.name.text(src)
-            let text: String = source_of(src, arena, e.kind.object)
-            let name: String = input.type_text(ty)
-            let edit: String
-            let finish: String
-            let message: String
-            let code: String
-            if input.types.is_plain(ty) && input.interface_of(ty) == null {
-                edit = text.clone()
-                finish = " alone, without `.${word}()`"
-                message = "`${text}` is ${diag::an(name)}, which is plain data, copied without a word, so it has no `${word}`"
-                code = "copy-word"
-            } else if ty == checked::STRING && e.kind.arrow {
-                edit = "${text}.clone()"
-                finish = ""
-                message = "`${word}` only reads the value it copies, so it is called with `.`: `->` marks a call that may change the value it is called on"
-                code = "extra-arrow"
-            } else if ty == checked::STRING && word == "copy" {
-                edit = "${text}.clone()"
-                finish = ""
-                message = "there is no `.copy()`: plain data is copied without a word, and `${text}` is a `String`, which is not plain data, as a `String` owns its bytes, so its copy is written `.clone()`"
-                code = "copy-word"
-            } else {
-                w.refused = "cloning an owner, or explaining why its type cannot be cloned"
+            let at: u32 = e.kind.name.start
+            if input.interface_of(ty) != null || input.types.is_slice(ty) {
+                w.refused = "a copy call on a slice or interface"
                 return BodyError.OutsideSlice
             }
-            diags->add_edit(
-                src,
-                e.kind.name.start,
-                own code,
-                own message,
-                "write `${edit}`${finish}",
-                List<diag::Piece>.from([
-                    diag::Piece{ start: e.start, end: e.end, text: own edit, .. },
-                ]),
-            )
+            if input.types.is_plain(ty) {
+                let text: String = source_of(src, arena, e.kind.object)
+                let name: String = input.type_text(ty)
+                copy_edit(
+                    src,
+                    e.start,
+                    e.end,
+                    at,
+                    "copy-word",
+                    "`${text}` is ${diag::an(name)}, which is plain data, copied without a word, so it has no `${word}`",
+                    text,
+                    " alone, without `.${word}()`",
+                    mut diags,
+                )
+            } else {
+                let blocker: ?u32 = try w->clone_blocker(input.types, ty)
+                if blocker != null {
+                    try w->report_clone_blocker(src, arena, input, node, ty, blocker, mut diags)
+                } else if e.kind.arrow || word == "copy" {
+                    let text: String = source_of(src, arena, e.kind.object)
+                    let edit: String = "${text}.clone()"
+                    if e.kind.arrow {
+                        copy_edit(
+                            src,
+                            e.start,
+                            e.end,
+                            at,
+                            "extra-arrow",
+                            "`${word}` only reads the value it copies, so it is called with `.`: `->` marks a call that may change the value it is called on",
+                            edit,
+                            "",
+                            mut diags,
+                        )
+                    } else if ty.base() == checked::STRING {
+                        let name: String = input.type_text(ty)
+                        copy_edit(
+                            src,
+                            e.start,
+                            e.end,
+                            at,
+                            "copy-word",
+                            "there is no `.copy()`: plain data is copied without a word, and `${text}` is ${diag::an(name)}, which is not plain data, as a `String` owns its bytes, so its copy is written `.clone()`",
+                            edit,
+                            "",
+                            mut diags,
+                        )
+                    } else {
+                        w.refused = "a copy spelling that needs a reason its type moves"
+                        return BodyError.OutsideSlice
+                    }
+                } else if e.kind.type_args != null {
+                    w.refused = "a clone with written type arguments"
+                    return BodyError.OutsideSlice
+                } else if line {
+                    w.unused_value(src, e.start, mut diags)
+                } else {
+                    return out->add_expr(
+                        checked::Expr{
+                            type: ty,
+                            kind: checked::ExprKind.Clone{ operand: receiver, loc: w.loc(src, at) },
+                            ..
+                        },
+                    )
+                }
+            }
+            if !line {
+                return w->err(mut out)
+            }
+            return null
         }
         _ => panic("a value copy is a dotted call")
+    }
+}
+
+fn copy_edit(
+    src: diag::Source,
+    start: u32,
+    end: u32,
+    at: u32,
+    code: String,
+    message: String,
+    edit: String,
+    note: String,
+    diags: mut diag::DiagnosticList,
+) {
+    diags->add_edit(
+        src,
+        at,
+        code.clone(),
+        message.clone(),
+        "write `${edit}`${note}",
+        List<diag::Piece>.from([diag::Piece{ start: start, end: end, text: edit.clone(), .. }]),
+    )
+}
+
+fn string_clone(expr: checked::Expr, ty: checked::Type) bool {
+    if ty == checked::STRING && expr.type == ty {
+        match expr.kind {
+            checked::ExprKind.Clone => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+/// Walk the fields in copy order. A type already seen has no new fields to
+/// check, even when reached recursively through an indirect field.
+fn (w: mut BodyWorkspace)->clone_blocker(types: TypeStore, root: checked::Type) ?u32!BodyError {
+    if root.base() == checked::STRING {
+        return null
+    }
+    var work: List<checked::Type> = List<checked::Type>.from([root])
+    var seen = Set<u32>.new()
+    for let next = work->pop() {
+        let ty: checked::Type = next.base()
+        if ty.is_union() {
+            work->push(ty.union_error())
+            work->push(ty.union_value())
+            continue
+        }
+        let i: ?u32 = ty.named_index()
+        if i == null || seen.contains(i) {
+            continue
+        }
+        seen->add(i)
+        let row: TypeRow = types.row(i)
+        let decl: TypeRow = types.row(row.decl(i))
+        let clone_bound: bool = (decl.std_ifaces & CLONE_BOUND) != 0
+        if row.param {
+            if !clone_bound && !row.constraint_error && row.numeric == 0 && row.lanes == null {
+                return i
+            }
+        } else if row.iface != null || types.is_slice(ty) {
+            w.refused = "a clone whose field is a slice or interface"
+            return BodyError.OutsideSlice
+        } else if row.drops {
+            if !clone_bound {
+                return i
+            }
+            for condition in decl.conditions {
+                let clone_capability = Target.Std{ tag: 5 }
+                if (
+                    condition.on != clone_capability || usize(condition.parameter) >= row.args.len()
+                ) {
+                    continue
+                }
+                let arg: checked::Type = row.args[usize(condition.parameter)]
+                if (
+                    condition.bound != clone_capability
+                    || (arg.base() != checked::STRING && types.moves(arg))
+                ) {
+                    w.refused = "a clone that needs an unproved condition on a cleanup hook"
+                    return BodyError.OutsideSlice
+                }
+            }
+        } else if types.handle(i) || types.c_owner(i) {
+            w.refused = "a clone whose type contains a C owner"
+            return BodyError.OutsideSlice
+        } else if !row.pointer && row.func == null {
+            var k: usize = row.lists()
+            for k > 0 {
+                k -= 1
+                for f in row.list(k).reversed() {
+                    work->push(f.type)
+                }
+            }
+        }
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->report_clone_blocker(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    ty: checked::Type,
+    blocker: u32,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let text: String = source_of(src, arena, kind.object)
+            let word: String = kind.name.text(src)
+            let at: u32 = kind.name.start
+            let name: String = input.type_text(ty)
+            let row: TypeRow = input.types.row(blocker)
+            if row.param {
+                try w->clone_constraint(src, input, row, at, word, text, name, mut diags)
+                return
+            }
+            let blocked: checked::Type = checked::Type.of_named(blocker)
+            let held: String = input.type_text(blocked)
+            let holds: String
+            if blocked != ty.base() {
+                holds = ", which holds ${diag::an(held)}"
+            } else {
+                holds = ""
+            }
+            if input.types.mutex_info(blocked) != null {
+                let fix: String
+                if blocked == ty.base() {
+                    fix = "pass `${text}` to each task that shares it; for a copy of the data, clone it inside `lock ${text} { … }`, where `${text}.clone()` copies the data"
+                } else {
+                    fix = "pass `${text}` to each task that shares it; for a copy of the data, clone it inside a `lock` of the mutex, where the mutex as written is the data"
+                }
+                diags->add(
+                    src,
+                    at,
+                    "no-clone",
+                    "`${text}` is ${diag::an(name)}${holds}, which has no `${word}`: a copy of a lock is never wanted",
+                    own fix,
+                )
+                return
+            }
+            if row.src.in_std() || row.conditions.len() != 0 {
+                w.refused = "a clone of a resource whose installed or conditional repair is not checked"
+                return BodyError.OutsideSlice
+            }
+            let lead: String
+            let either: String
+            if word == "copy" {
+                lead = "there is no `.copy()`, and "
+                either = " either"
+            } else {
+                lead = ""
+                either = ""
+            }
+            let reopen: String
+            if input.attached_on(row.decl(blocker), "open") != null {
+                reopen = "; for another `${held}`, open it again with `${held}.open`"
+            } else {
+                reopen = ""
+            }
+            diags->add(
+                src,
+                at,
+                "no-clone",
+                "${lead}`${text}` is ${diag::an(name)}${holds}, which has no `clone`${either}: it implements `std::Cleanup`, and a resource has no meaningful copy",
+                "pass `${text}` where it is used, or move it${reopen}",
+            )
+        }
+        _ => panic("a clone blocker without a copy call")
+    }
+}
+
+fn (w: mut BodyWorkspace)->clone_constraint(
+    src: diag::Source,
+    input: BodyInput,
+    row: TypeRow,
+    at: u32,
+    word: String,
+    text: String,
+    name: String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let param: String = row.name
+    let start: usize = usize(row.name_start)
+    var end: usize = start + param.len()
+    if (
+        start < usize(input.span.start)
+        || end > usize(input.span.end)
+        || src.text[start..<end] != param
+    ) {
+        w.refused = "a clone constraint whose parameter is declared outside this header"
+        return BodyError.OutsideSlice
+    }
+    let tail: String = src.text[end..].trim_start()
+    let constrained: bool = tail.starts_with(":")
+    let join: String
+    if constrained {
+        join = " & "
+        // The function's bounds end at the next parameter or closing bracket.
+        let rest: String = src.text[end..]
+        let stop: ?usize = rest.index_of(",")
+        let close: ?usize = rest.index_of(">")
+        if close == null {
+            w.refused = "a clone constraint in a header without a visible bound end"
+            return BodyError.OutsideSlice
+        }
+        var last: usize = close
+        if stop != null && stop < last {
+            last = stop
+        }
+        end += rest[..<last].trim_end().len()
+    } else {
+        join = ": "
+    }
+    let replacement: String = "${src.text[start..<end]}${join}std::Clone"
+    var pieces = List<diag::Piece>.from([
+        diag::Piece{ start: row.name_start, end: u32(end), text: replacement.clone(), .. },
+    ])
+    var fix: String = "write `${replacement}` on this function's header"
+    if !input.scope.imported(0) {
+        fix->append(", with `import std` at the top of the file")
+        pieces->push(src.import_piece(input.scope.last_import, "import std"))
+    }
+    if word == "copy" {
+        fix->append(", and write `.clone()` here")
+        pieces->push(diag::Piece{ start: at, end: at + 4, text: "clone", .. })
+        diags->add_edit(
+            src,
+            at,
+            "copy-word",
+            "there is no `.copy()`; `.clone()` of ${diag::an(name)} needs `${param}: std::Clone`",
+            own fix,
+            own pieces,
+        )
+    } else {
+        diags->add_edit(
+            src,
+            at,
+            "unmet-constraint",
+            "`${text}.${word}()` copies ${diag::an(name)}, which needs `${param}: std::Clone`",
+            own fix,
+            own pieces,
+        )
     }
 }
