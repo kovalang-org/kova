@@ -15,9 +15,8 @@
 //! run binds only the item, and `.chunks(n)` gives successive slice views.
 //! A scalar item is copied; an item of a record that moves is a read view.
 //!
-//! Not in this slice, and left to the body's other steps: loops over a
-//! literal, a slice of a place, and iterators other than the free scalar
-//! slice (`iterators.kova`); `for x in mut xs`; Go's `range`; `for
+//! Not in this slice: iterators other than the free scalar slice
+//! (`iterators.kova`); `for x in mut xs`; Go's `range`; `for
 //! let`; a bound that is a float or of a type parameter.
 
 import std
@@ -340,16 +339,31 @@ fn (w: mut BodyWorkspace)->for_statement(
                 }
                 _ => {}
             }
-            match arena.expr(run.source.strip_parens(arena)).kind {
-                ast::ExprKind.Name => {}
+            let tree: ast::ExprRef = run.source.strip_parens(arena)
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w.frames->push(CheckFrame.Items{ state: state, run: run, width_of: null })
+            match arena.expr(tree).kind {
+                ast::ExprKind.Name => {
+                    w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
+                }
+                ast::ExprKind.Slice => w.frames->push(CheckFrame.RunSlice{ node: tree })
+                ast::ExprKind.ArrayLit => {
+                    match run.order {
+                        RunOrder.Forward => {}
+                        _ => {
+                            w.refused = "an array literal walked with `.reversed()` or `.chunks(n)`"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    w.frames->push(
+                        CheckFrame.RunLiteral{ node: tree, wanted: null, borrowed: true },
+                    )
+                }
                 _ => {
-                    w.refused = "a loop over other than a named run, or its `.reversed()` or `.chunks(n)`"
+                    w.refused = "a loop over other than a named run, array literal or slice"
                     return BodyError.OutsideSlice
                 }
             }
-            w.frames->push(CheckFrame.Scope{ scope: scope })
-            w.frames->push(CheckFrame.Items{ state: state, run: run, width_of: null })
-            w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
         }
     }
 }
@@ -381,24 +395,7 @@ fn (w: mut BodyWorkspace)->items_ready(
         return
     }
     let x: ast::Each = state.items_header()
-    let array: ?checked::Type = input.types.array_item(out.expr(v).type)
-    if array != null && !scalar(array) {
-        w.refused = "a walk over an array of non-scalar items"
-        return BodyError.OutsideSlice
-    }
-    let list: checked::ExprId
-    if array != null {
-        // A named array is walked through a slice, not copied.
-        let slice: checked::Type = input.types->slice(array)
-        if input.types.damaged() != null {
-            return BodyError.PrefixDamage
-        }
-        list = out->add_expr(
-            checked::Expr{ type: slice, kind: checked::ExprKind.ArraySlice{ operand: v }, .. },
-        )
-    } else {
-        list = v
-    }
+    let list: checked::ExprId = try w->array_as_slice(mut out, mut input, v)
     let t: checked::Type = out.expr(list).type
     if t != checked::ERR {
         let fields: ?RunItems = input.types.run_items(t)
@@ -668,10 +665,13 @@ fn (w: mut BodyWorkspace)->item_view(
     in_place: bool,
 ) {
     var origin: checked::ExprId = list
-    let expr: checked::ExprKind = out.expr(origin).kind
-    match expr {
-        checked::ExprKind.ArraySlice => origin = expr.operand
-        _ => {}
+    for {
+        let expr: checked::ExprKind = out.expr(origin).kind
+        match expr {
+            checked::ExprKind.ArraySlice => origin = expr.operand
+            checked::ExprKind.ListSlice => origin = expr.slice.object
+            _ => break
+        }
     }
     let lies: Lies = w->within_of(out, arena, written, origin)
     w.decls[usize(item)].lies = lies

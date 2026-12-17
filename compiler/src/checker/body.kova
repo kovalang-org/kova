@@ -519,6 +519,20 @@ enum CheckFrame {
         at: u32,
         node: ast::ExprRef,
     },
+    RunLiteral {
+        node: ast::ExprRef,
+        wanted: ?checked::Type,
+        borrowed: bool,
+    },
+    RunSlice {
+        node: ast::ExprRef,
+    },
+    ArrayRun {
+        run: ArrayRun,
+    },
+    SliceRun {
+        run: SliceRun,
+    },
     Items {
         state: ForState,
         run: ItemRun,
@@ -1179,6 +1193,19 @@ fn (w: mut BodyWorkspace)->walk(
                     )
                 }
             }
+            CheckFrame.RunLiteral => {
+                value = try w->start_array_run(
+                    mut out,
+                    source,
+                    arena,
+                    mut input,
+                    frame.node,
+                    frame.wanted,
+                    frame.borrowed,
+                    mut diagnostics,
+                )
+            }
+            CheckFrame.RunSlice => try w->start_run_slice(arena, frame.node)
             CheckFrame.MatchSubject => {
                 value = try w->match_subject_value(
                     mut out,
@@ -1556,14 +1583,22 @@ fn (w: mut BodyWorkspace)->statement(
                 }
                 short = form.at
             }
+            let operand: ast::ExprRef = past_own(arena, value)
+            let tree: ast::ExprRef = operand.strip_parens(arena)
             let declared: ?checked::Type
             let written: ?ast::Name = l.type_name
             if written == null {
                 declared = null
             } else {
                 let spelled: String = written.text(source)
-                let ty: ?checked::Type = try input.local_named(spelled)
-                if ty == null || !input.local_type(ty) {
+                var ty: ?checked::Type = try input.local_named(spelled)
+                if ty == null && !l.mutable {
+                    ty = try input->local_array_type(spelled, arena, tree)
+                }
+                if (
+                    ty == null
+                    || (!input.local_type(ty) && (l.mutable || !input.types.scalar_array(ty)))
+                ) {
                     w.refused = "a local of a type other than an integer, a `bool`, a record of plain data or a raw pointer to one the table has"
                     return BodyError.OutsideSlice
                 }
@@ -1603,9 +1638,17 @@ fn (w: mut BodyWorkspace)->statement(
                     },
                 },
             )
-            w.frames->push(
-                CheckFrame.Expr{ node: past_own(arena, value), hint: declared, cond: false },
-            )
+            if is_array_lit(arena, tree) && !l.mutable && short == null {
+                w.frames->push(
+                    CheckFrame.RunLiteral{ node: tree, wanted: declared, borrowed: false },
+                )
+            } else {
+                if declared != null && input.types.scalar_array(declared) {
+                    w.refused = "a local scalar array initialized by something other than a literal"
+                    return BodyError.OutsideSlice
+                }
+                w.frames->push(CheckFrame.Expr{ node: operand, hint: declared, cond: false })
+            }
         }
         ast::Stmt.Assign => {
             let a: ast::Assign = stmt.value
@@ -2021,6 +2064,28 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Bound => {
             try w->bound(mut out, source, arena, input, frame.state, frame.turn, v, mut diagnostics)
         }
+        CheckFrame.ArrayRun => {
+            value.* = try w->array_item_ready(
+                mut out,
+                source,
+                arena,
+                mut input,
+                frame.run,
+                v,
+                mut diagnostics,
+            )
+        }
+        CheckFrame.SliceRun => {
+            value.* = try w->run_slice_operand(
+                mut out,
+                source,
+                arena,
+                mut input,
+                frame.run,
+                v,
+                mut diagnostics,
+            )
+        }
         CheckFrame.Items => {
             try w->items_ready(
                 mut out,
@@ -2081,13 +2146,19 @@ fn (w: mut BodyWorkspace)->resume(
             if declared != null {
                 ty = declared
             }
-            if ty != checked::ERR && !input.local_type(ty) {
-                w.refused = "a local of a type outside the slice"
-                return BodyError.OutsideSlice
-            }
             let written: ?ast::ExprRef = l.value
             if written == null {
                 panic("a local waiting for no value")
+            }
+            if ty != checked::ERR && !input.local_type(ty) {
+                if (
+                    l.mutable
+                    || !input.types.scalar_array(ty)
+                    || !is_array_lit(arena, past_own(arena, written))
+                ) {
+                    w.refused = "a local of a type outside the slice"
+                    return BodyError.OutsideSlice
+                }
             }
             let to: To
             if l.mutable {

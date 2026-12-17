@@ -1,0 +1,1 @@
+Compare array length and item errors, including the contextual pass after typed items and suppression of the competing length error. Compare the edit that drops `own` on a copied array, the Go-style slice edit, and the order of receiver and bound errors on the same header.
