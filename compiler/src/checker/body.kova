@@ -1556,6 +1556,16 @@ fn (w: mut BodyWorkspace)->walk(
                         end: w.loc(source, scope.block.end),
                         ..
                     }
+                    try w->unfinished(
+                        source,
+                        arena,
+                        input,
+                        usize(scope.restore),
+                        scope.block.end,
+                        WriterExit.End,
+                        null,
+                        mut diagnostics,
+                    )
                     for i in usize(scope.restore)..<w.decls.len() {
                         w.decls[i].hidden = true
                     }
@@ -1692,6 +1702,18 @@ fn (w: mut BodyWorkspace)->statement(
                         "return-value",
                         "`${input.name}` returns ${diag::an(t)}, so its `return` needs a value",
                         "write `return` and ${diag::an(t)} value",
+                    )
+                }
+                if result == null || result == checked::ERR || error_only(result) {
+                    try w->unfinished(
+                        source,
+                        arena,
+                        input,
+                        0,
+                        r.start,
+                        WriterExit.Return,
+                        null,
+                        mut diagnostics,
                     )
                 }
                 // A `return` ends the path, error or not.
@@ -2343,8 +2365,28 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.For => {
             try w->for_statement(mut out, source, arena, input, scope, stmt.value, mut diagnostics)
         }
-        ast::Stmt.Break => w->leave(source, scope, stmt.start, true, mut diagnostics)
-        ast::Stmt.Continue => w->leave(source, scope, stmt.start, false, mut diagnostics)
+        ast::Stmt.Break => {
+            try w->writers_leave_loop(
+                source,
+                arena,
+                input,
+                stmt.start,
+                WriterExit.Break,
+                mut diagnostics,
+            )
+            w->leave(source, scope, stmt.start, true, mut diagnostics)
+        }
+        ast::Stmt.Continue => {
+            try w->writers_leave_loop(
+                source,
+                arena,
+                input,
+                stmt.start,
+                WriterExit.Continue,
+                mut diagnostics,
+            )
+            w->leave(source, scope, stmt.start, false, mut diagnostics)
+        }
         ast::Stmt.Panic => {
             let p: ast::Panic = stmt.value
             if scope.left == null {
@@ -2868,6 +2910,22 @@ fn (w: mut BodyWorkspace)->resume(
                     w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
                 }
             }
+            // A `return` of an error leaves as a `try` does: its drop discards.
+            if (
+                ty != checked::ERR
+                && !(result != null && result.is_union() && ty == result.union_error())
+            ) {
+                try w->unfinished(
+                    source,
+                    arena,
+                    input,
+                    0,
+                    frame.span.start,
+                    WriterExit.Return,
+                    frame.value,
+                    mut diagnostics,
+                )
+            }
             w.moves.dead = true
         }
         CheckFrame.MatchHead => {
@@ -3362,6 +3420,16 @@ fn (w: mut BodyWorkspace)->resume(
                 }
             }
             w.presence.compound = false
+            if a.op == null && l.writable_in == null && l.mutable && l.param == null {
+                try w->writer_assigned(
+                    source,
+                    arena,
+                    input,
+                    usize(a.decl),
+                    a.target,
+                    mut diagnostics,
+                )
+            }
             if a.op == null && l.writable_in == null {
                 // The local holds the new value on this path.
                 if !w.moves.dead {
@@ -3500,6 +3568,18 @@ fn (w: mut BodyWorkspace)->resume(
             let written: ?ast::ExprRef = frame.decl.value
             if written == null {
                 panic("a `let _` without a value waited for one")
+            }
+            if try w->discarded_used_up(
+                source,
+                arena,
+                input,
+                out,
+                frame.decl,
+                frame.diagnostic,
+                v,
+                mut diagnostics,
+            ) {
+                return
             }
             let kept: ?KeptCall = keep_call(source, arena, frame.decl.start, written)
             if kept != null {
