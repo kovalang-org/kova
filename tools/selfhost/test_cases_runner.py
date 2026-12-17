@@ -22,8 +22,12 @@ class CasesRunner(unittest.TestCase):
         self.assertEqual(classify(ok, named, None), ('unported', '', 'map literal'))
         thin = Action(argv, {'exit': b'3', 'stdout': b'', 'stderr': b'unported: map literal at a:1:5\n'})
         self.assertEqual(classify(ok, thin, None), ('unported', '', 'map literal'))
-        for stderr in (b'unported: \n', b'unported: map literal\n', b'failure\nunported: map at a:1:5\n'):
-            self.assertEqual(classify(ok, Action(argv, thin.fields | {'stderr': stderr}), None)[0], 'differs')
+        for stderr in (b'', b'unported: \n', b'unported: map literal\n',
+                       b'error: earlier diagnostic\nunported: map at a:1:5\n'):
+            self.assertEqual(classify(ok, Action(argv, thin.fields | {'stderr': stderr}), None),
+                             ('differs', 'stderr', f'expected a single refusal with exit 3, got {stderr!r}'))
+        partial = Action(argv, thin.fields | {'stdout': b'error: earlier diagnostic\n'})
+        self.assertEqual(classify(ok, partial, None)[0:2], ('differs', 'stdout'))
         self.assertEqual(classify(ok, Action(argv, thin.fields | {'exit': b'1'}), None)[0], 'differs')
         self.assertEqual(classify(named, named, None)[0], 'equal')
         for other in (b'error[unported]:\n', b'printed error[unported]: map\n',

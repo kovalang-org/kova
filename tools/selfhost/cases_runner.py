@@ -65,7 +65,9 @@ def actions(path):
 
 def unported(fields):
     if fields['exit'] == b'3':
-        # The thin check command reports its refusal separately from program errors.
+        # Thin check refuses the whole attempt, with no result on stdout.
+        if fields['stdout']:
+            return ''
         line = fields['stderr'].removesuffix(b'\n')
         reason, _, site = line.removeprefix(b'unported: ').rpartition(b' at ')
         if line.startswith(b'unported: ') and b'\n' not in line and reason and site:
@@ -99,6 +101,11 @@ def classify(reference, candidate, windows):
         return 'equal', '', ''
     if reason := unported(candidate.fields):
         return 'unported', '', reason
+    if candidate.argv[1] == 'check' and candidate.fields['exit'] == b'3':
+        if output := candidate.fields['stdout']:
+            return 'differs', 'stdout', f'partial result with exit 3: {output[:480]!r}'
+        stderr = candidate.fields['stderr']
+        return 'differs', 'stderr', f'expected a single refusal with exit 3, got {stderr[:480]!r}'
     return 'differs', stream, delta
 
 
