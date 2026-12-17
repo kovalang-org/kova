@@ -66,22 +66,40 @@ fn checked_module(f: own seam::Fixture, dir: String) checked::Module {
     return decoded.module
 }
 
-fn run(args: []String, io: std::Io) !std::IoError {
-    let with_pack: bool = args.len() > 2 && args[2] == "--pack"
-    let emit: bool = args.len() > 1 && args[1] == "emit"
-    let first: usize
-    if with_pack {
-        first = 5
-    } else {
-        first = 2
+fn input_module(
+    f: own seam::Fixture,
+    dir: String,
+    source: ?std::Cut,
+    io: std::Io,
+) checked::Module!std::IoError {
+    if source != null {
+        return try scalar_module(source.before, io)
     }
-    let start: usize = first + usize(emit)
+    return checked_module(own f, dir)
+}
+
+fn run(args: []String, io: std::Io) !std::IoError {
+    let with_pack: bool = args.len() >= 5 && args[2] == "--pack"
+    let emit: bool = args.len() > 1 && args[1] == "emit"
+    let link: bool = args.len() > 1 && args[1] == "link"
+    let option: usize = 2 + 3 * usize(with_pack)
+    let with_runtime: bool = args.len() > option + 1 && args[option] == "--runtime"
+    let output_arg: usize = option + 2 * usize(with_runtime)
+    let writes: bool = emit || link
+    let start: usize = output_arg + usize(writes)
     if (
         args.len() <= start
-        || (!emit && args[1] != "receipt" && args[1] != "build")
-        || (emit && args.len() != start + 1)
+        || (!writes && args[1] != "receipt" && args[1] != "build")
+        || (writes && args.len() != start + 1)
+        || (link && !with_runtime)
     ) {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... | emit [--pack PACK STD_DIR] OUT.kfr CAPTURE_DIR; use ordered:[REFUSALS=]DIR for an ordered image with explicit refusals")
+        panic("usage: native_pipeline (receipt|build|emit|link) [--pack PACK STD_DIR] [--runtime BIN] [OUT] INPUT...; INPUT is a capture dir, or source:PATH=DIR; receipts can request ordered:INPUT or linked:INPUT")
+    }
+    let bin: ?String
+    if with_runtime {
+        bin = args[option + 1]
+    } else {
+        bin = null
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -91,8 +109,10 @@ fn run(args: []String, io: std::Io) !std::IoError {
         installed = null
     }
     var w = kova_selfhost::NativePipeline.new()
-    for arg in args[start..] {
-        let ordered: bool = emit || arg.starts_with("ordered:")
+    for request in args[start..] {
+        let linked: bool = link || (receipt && request.starts_with("linked:"))
+        let arg: String = request.trim_prefix("linked:")
+        let ordered: bool = emit || linked || arg.starts_with("ordered:")
         let transport: bool = receipt && arg.starts_with("transport:")
         let startup: bool = receipt && arg.starts_with("startup:")
         let witness: bool = receipt && arg.starts_with("witness:")
@@ -129,40 +149,60 @@ fn run(args: []String, io: std::Io) !std::IoError {
         } else {
             refuse = null
         }
-        var expected_holes: ?usize = null
-        let dir: String
-        if !emit && ordered {
-            let path: String = arg.trim_prefix("ordered:")
-            let pinned: ?std::Cut = path.cut("=")
-            if receipt && pinned != null {
-                expected_holes = usize.parse(pinned.before)
-                if expected_holes == null {
-                    panic("ordered receipt needs a refusal count before '='")
-                }
-                dir = pinned.after
-            } else {
-                dir = path
-            }
+        let input: String
+        if arg.starts_with("ordered:") {
+            input = arg["ordered:".len()..]
         } else if transport {
-            dir = arg["transport:".len()..]
+            input = arg["transport:".len()..]
         } else if startup {
-            dir = arg["startup:".len()..]
+            input = arg["startup:".len()..]
         } else if census != null {
-            dir = census.after
+            input = census.after
         } else if blockers {
-            dir = arg["blockers:".len()..]
+            input = arg["blockers:".len()..]
         } else if pack_cleanup {
-            dir = arg["pack-cleanup:".len()..]
+            input = arg["pack-cleanup:".len()..]
         } else if recipes {
-            dir = arg["recipes:".len()..]
+            input = arg["recipes:".len()..]
         } else if list_memory {
-            dir = arg["list-memory:".len()..]
+            input = arg["list-memory:".len()..]
         } else if cleanup != null {
-            dir = cleanup.after
+            input = cleanup.after
         } else if refuse != null {
-            dir = refuse.after
+            input = refuse.after
         } else {
-            dir = arg
+            input = arg
+        }
+        let ordered_input: ?std::Cut
+        if receipt && ordered && !linked && !input.starts_with("source:") {
+            ordered_input = input.cut("=")
+        } else {
+            ordered_input = null
+        }
+        let expected_holes: ?usize
+        let source: ?std::Cut
+        let dir: String
+        if input.starts_with("source:") {
+            source = input["source:".len()..].cut("=")
+            if source == null || source.before.len() == 0 || source.after.len() == 0 {
+                panic("expected source:PATH=DIR")
+            }
+            dir = source.after
+        } else {
+            source = null
+            if ordered_input == null {
+                dir = input
+            } else {
+                dir = ordered_input.after
+            }
+        }
+        if ordered_input != null {
+            expected_holes = usize.parse(ordered_input.before)
+            if expected_holes == null {
+                panic("ordered receipt needs a refusal count before '='")
+            }
+        } else {
+            expected_holes = null
         }
         let read: seam::Fixture!seam::WireError = seam::Fixture.open(
             try load("${dir}/core-0.ksc", io),
@@ -207,7 +247,16 @@ fn run(args: []String, io: std::Io) !std::IoError {
         if pack_open && installed == null && !startup {
             panic("${dir}: replay needs the reference install's written pack")
         }
-        let module: checked::Module = checked_module(own f, dir)
+        if source != null && (options.release || pack_open || options.system_link) {
+            panic("${dir}: checking from source requires an unpacked cold development program")
+        }
+        let module: checked::Module = try input_module(own f, dir, source, io)
+        let provenance: String
+        if source == null {
+            provenance = "recorded checked inputs"
+        } else {
+            provenance = "Kova checked ${module.function_rows().len()} bodies from source"
+        }
         let settings = kova_selfhost::NativeSettings{
             plan: core::PlanSettings{
                 release: options.release,
@@ -259,10 +308,21 @@ fn run(args: []String, io: std::Io) !std::IoError {
             if probe.error != null {
                 panic("${dir}: ordered image refused: ${probe.error}")
             }
-            if emit {
-                try write_kfr(args[first], probe, io)
+            if linked {
+                if bin == null {
+                    panic("linked input requires --runtime BIN")
+                }
+                let output: ?String
+                if link {
+                    output = args[output_arg]
+                } else {
+                    output = null
+                }
+                try finish_link(own probe, dir, bin, output, provenance, io)
+            } else if emit {
+                try write_kfr(args[output_arg], probe, provenance, io)
             } else if receipt {
-                try ordered_receipt(dir, probe, expected_holes, io)
+                try ordered_receipt(dir, probe, expected_holes, provenance, io)
             } else {
                 try stdout::print(
                     "${dir}: ${probe.emitted.rows.fragments().len()} fragments assembled, ${probe.holes.len()} refused; no output rows compared\n",
@@ -381,6 +441,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             settings.plan.dev_operators,
             pack_open,
             pack_cleanup,
+            provenance,
             io,
         )
         let expected: String = try load("${dir}/fragments-0.kfr", io)
@@ -421,7 +482,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             try stdout::print("${dir}: same ordered KFR with graph recording disabled\n", io)
         }
         try stdout::print(
-            "${dir}: ${n} expected, 0 equal, ${n - copied} Kova-emitted matches with recorded checked inputs, ${copied} pack copy matches, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
+            "${dir}: ${n} expected, ${n - copied} Kova-emitted matches (${provenance}), ${copied} installed pack inputs, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
             io,
         )
     }

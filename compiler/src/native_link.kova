@@ -1,0 +1,81 @@
+//! Final placement of a complete cold written image. Installed runtime
+//! inputs are selected from the freshly emitted image's interface.
+
+import std
+import kova_selfhost::host
+import kova_selfhost::link
+
+pub enum NativeLinkFault implements std::Error {
+    Incomplete {
+        holes: usize,
+    },
+    Unsupported {
+        reason: String,
+    },
+    RuntimeIndex {
+        path: String,
+    },
+    Link {
+        cause: link::LinkError,
+    },
+}
+
+/// Admission without loading any runtime inputs.
+pub fn (p: NativeProbe).link_fault() ?NativeLinkFault {
+    if p.holes.len() != 0 {
+        return NativeLinkFault.Incomplete{ holes: p.holes.len() }
+    }
+    if p.link_gap != null {
+        return NativeLinkFault.Unsupported{ reason: p.link_gap.clone() }
+    }
+    return null
+}
+
+/// Consume an ordered development image. Refuse holes before opening any
+/// runtime inputs, even if no remaining relocation targets those holes.
+/// `compiler` is the expected install digest, not a value read from its index.
+/// This Linux route uses the installed index, not a captured link, warm link
+/// cache or archive fallback.
+pub fn (p: own NativeProbe).elf(
+    bin: String,
+    backend: host::IoBackend,
+    compiler: [32]u8,
+    rows: mut link::Placement,
+    io: std::Io,
+) List<u8>!NativeLinkFault {
+    let fault: ?NativeLinkFault = p.link_fault()
+    if fault != null {
+        return fault
+    }
+    let machine: link::Machine = link::X86_64_LINUX_MUSL
+    let path: String = host::runtime_index(machine.target, host::Runtime.Dev, backend)
+    let inputs: List<String> = machine.static_inputs(host::Runtime.Dev, backend, p.checked_heap)
+    let face = link::Interface.of(machine, p.emitted)
+    let runtime: ?link::Source = link::load_index(
+        bin,
+        path,
+        inputs,
+        p.checked_heap,
+        compiler,
+        face,
+        io,
+    )
+    if runtime == null {
+        return NativeLinkFault.RuntimeIndex{ path: own path }
+    }
+    let opened: link::Link!link::LinkError = link::Link.program(
+        machine,
+        own p.emitted,
+        own runtime,
+        List<List<u8>>.new(),
+    )
+    if opened.error != null {
+        return NativeLinkFault.Link{ cause: own opened.error }
+    }
+    var program: link::Link = own opened
+    let bytes: List<u8>!link::LinkError = program->write_elf(mut rows, true)
+    if bytes.error != null {
+        return NativeLinkFault.Link{ cause: own bytes.error }
+    }
+    return bytes
+}
