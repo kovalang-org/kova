@@ -205,7 +205,12 @@ fn (w: mut BodyWorkspace)->call_place(
     if t == null || diags.items.len() != errors {
         return w->err(mut out)
     }
-    if t != param.type && !(call.bindings.len != 0 && input.types.is_open(param.type)) {
+    let erased: ?Erasure = try w->erasure(input, t, param.type)
+    if (
+        t != param.type
+        && erased == null
+        && !(call.bindings.len != 0 && input.types.is_open(param.type))
+    ) {
         let callee: String = input.call_name(src, arena, call.node, call.target)
         let arg: String = input.param_text(
             src,
@@ -217,12 +222,16 @@ fn (w: mut BodyWorkspace)->call_place(
         let want: diag::Article = diag::an(want_type)
         let got: String = input.type_text(t)
         let x: String = source_of(src, arena, inner)
+        let fix: String = (
+            try w->implement_fix(input, t, param.type)
+            ?? "pass ${want}: a place borrowed with `mut` is never converted, as the callee writes it"
+        )
         diags->add(
             src,
             at,
             "type-mismatch",
             "`${callee}` takes ${want} for ${arg}, but `${x}` is ${diag::an(got)}",
-            "pass ${want}: a place borrowed with `mut` is never converted, as the callee writes it",
+            own fix,
         )
         return w->err(mut out)
     }
@@ -241,7 +250,11 @@ fn (w: mut BodyWorkspace)->call_place(
         }
     }
     w.decls[decl].writes += 1
-    return place_address(mut out, u32(decl), out->add_steps(steps), t)
+    let ref: checked::ExprId = place_address(mut out, u32(decl), out->add_steps(steps), t)
+    if erased == null {
+        return ref
+    }
+    return erase(mut out, ref, param.type, erased, true)
 }
 
 // Check the root's permission before resolving the borrowed fields.
@@ -457,6 +470,7 @@ fn (w: mut BodyWorkspace)->prepare_receiver(
             input.record_row(first.type) == null
             && !input.types.scalar_list(first.type)
             && !input.whole_record_transport(first.type)
+            && input.types.taken_iface(first.type) == null
         )
         || (first.owned && !input.part_owner(first.type))
     ) {
@@ -1842,7 +1856,7 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         if place == null {
             continue
         }
-        let kind: checked::ExprKind = out.expr(w.args.at(base + i)).kind
+        let kind: checked::ExprKind = out.expr(erased_operand(out, w.args.at(base + i))).kind
         match kind {
             checked::ExprKind.Ref => {
                 let operand: ast::ExprRef = place.strip_parens(arena)
@@ -1904,11 +1918,7 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         }
         let id: checked::ExprId = w.args.at(base + i)
         var value: checked::Expr = out.expr(id)
-        let operand: checked::ExprId
-        match value.kind {
-            checked::ExprKind.Dyn => operand = value.kind.operand
-            _ => operand = id
-        }
+        let operand: checked::ExprId = erased_operand(out, id)
         let returned: ?PlaceCall = w.place_call_under(out, operand)
         let read: ?ReferencePlace
         if returned != null {

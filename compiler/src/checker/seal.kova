@@ -1960,9 +1960,16 @@ fn (w: mut SealWork)->prepare_call_flow(
                     }
                     _ => {}
                 }
+                // A place is borrowed as it is read: no temporary owner
+                // outlives the call. A `mut` place is borrowed whole.
                 if (
-                    arg.kind.borrowed
-                    || (!borrowed_parameter && !input.types.is_plain(operand.type))
+                    arg.kind.borrowed != formal.writable
+                    || (
+                        !borrowed_parameter
+                        && !input.types.is_plain(operand.type)
+                        && reference_place(out, arg.kind.operand) == null
+                        && !arg.kind.borrowed
+                    )
                 ) {
                     return "an interface erasure outside the sealed read-only subset"
                 }
@@ -1973,20 +1980,20 @@ fn (w: mut SealWork)->prepare_call_flow(
         if constructor {
             mode = checked::Mode.ItemRun
         } else if formal.writable {
-            if input.interface_of(formal.type) != null {
-                return "a writable interface argument"
-            }
-            match arg.kind {
+            // A place erased to its interface is stored as the place.
+            let written: checked::Expr = out.expr(erased_operand(out, id))
+            match written.kind {
                 checked::ExprKind.Ref => {}
                 _ => return "a writable call argument without a checked place"
             }
             if input.types.is_slice(arg.type) {
                 mode = checked::Mode.WriteView
             } else if (
-                input.types.is_plain(arg.type)
-                || input.copyable_buffer(arg.type)
-                || input.whole_record_transport(arg.type)
-                || (generic_formal && input.types.generic_formal(arg.type))
+                input.types.is_plain(written.type)
+                || input.copyable_buffer(written.type)
+                || input.whole_record_transport(written.type)
+                || input.types.taken_iface(written.type) != null
+                || (generic_formal && input.types.generic_formal(written.type))
             ) {
                 // A whole value is borrowed by its storage address, not copied at the turn.
                 mode = checked::Mode.WritePlace
@@ -2486,9 +2493,10 @@ fn (w: SealWork).expression_mode(
         checked::ExprKind.ArraySlice, checked::ExprKind.ListSlice, checked::ExprKind.AsSlice => {
             mode = w.item_view(leaf)
         }
-        checked::ExprKind.BorrowedItems, checked::ExprKind.Dyn, checked::ExprKind.StrBytes => {
-            mode = checked::Mode.ReadView
-        }
+        checked::ExprKind.BorrowedItems, checked::ExprKind.StrBytes => mode = checked::Mode.ReadView
+        // An erasure of a place borrowed with `mut` is a writable view of it.
+        checked::ExprKind.Dyn => mode = erased_mode(node.kind.borrowed)
+        checked::ExprKind.Upcast => mode = erased_mode(node.kind.borrowed)
         checked::ExprKind.String, checked::ExprKind.Null => mode = checked::Mode.Copy
         _ => {
             // A whole slice argument uses its original node as the item carrier.
