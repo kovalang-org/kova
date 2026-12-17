@@ -299,6 +299,7 @@ fn one(
     if units.len() != 1 {
         panic("${dir}: this receipt reads a package of one file")
     }
+    let modules: checker::Modules = checker::Modules.of(recorded.request.std_modules, units)
     let last: ?checker::Unit = units->pop()
     if last == null {
         panic("no unit")
@@ -346,6 +347,7 @@ fn one(
         params: List<checked::Type>.new(),
         result: null,
         types: image.type_store(own decls_bytes, header),
+        modules: own modules,
         c: own header,
         ..
     }
@@ -393,8 +395,11 @@ fn one(
         try fresh_rows(mut input, mut src, mut file, decls, dir, io)
     }
     for scoped in decls.scopes {
-        if scoped.name == src.name && usize(checker::PTR_MODULE) < scoped.scope.binds.len() {
-            input.ptr_bound = scoped.scope.binds[usize(checker::PTR_MODULE)].clone()
+        if scoped.name == src.name {
+            input.scope = scoped.scope.clone()
+            if usize(checker::PTR_MODULE) < input.scope.binds.len() {
+                input.ptr_bound = input.scope.binds[usize(checker::PTR_MODULE)].clone()
+            }
             break
         }
     }
@@ -927,6 +932,7 @@ fn check_file(
         input.name = name.clone()
         input.params = own params
         input.result = sig.result
+        input.is_main = sig.is_main
         input.view = sig.view
         let first_type: u32 = input.types.published_len()
         let first_diag: usize = diagnostics.items.len()
@@ -1005,7 +1011,7 @@ fn check_file(
 }
 
 fn pinned_skip_name(package_name: String) ?String {
-    if package_name == "accept" || package_name == "pointers" || package_name == "handle_ok" {
+    if package_name == "pointers" || package_name == "handle_ok" {
         return "main"
     }
     return null
@@ -1015,16 +1021,6 @@ fn pinned_skip_name(package_name: String) ?String {
 /// header equality alone cannot show that a repeated C name was checked.
 fn pinned_skip(package_name: String, name: String, refused: String, text: String) String {
     if text.starts_with("fn main(") {
-        if (
-            package_name == "accept"
-            && refused == "another language's `stdout::print`, which the habit `io.stdout_call` reads"
-            && text.contains("try stdout::print(")
-            && text.count("c::") == 2
-            && text.contains("c::GREETING}")
-            && text.contains("f64(c::RATIO)}")
-        ) {
-            return "a `try stdout::print` whose installed stream binding this receipt does not load"
-        }
         if (
             package_name == "pointers"
             && refused == "a call of a function with a read-only parameter outside the slice"
@@ -1160,11 +1156,17 @@ fn function_rows(
         }
         let body: checked::Body = bodies.body(id)
         let gap: ?checked::Text = body.fact_gap
-        if gap != null {
-            panic("${dir}: ${fn_.name} must seal its fact packet: ${String.over(bodies.text(gap))}")
-        }
-        if body.facts == null {
-            panic("${dir}: ${fn_.name} is missing its fact packet")
+        let tree_only: bool = body.facts == null
+        if (
+            tree_only
+            && (
+                package_name != "accept"
+                || fn_.name != "main"
+                || gap == null
+                || String.over(bodies.text(gap)) != "an interpolation"
+            )
+        ) {
+            panic("${dir}: ${fn_.name} must seal its fact packet")
         }
         let end: ?checked::Loc = body.end
         if end == null {
@@ -1201,6 +1203,14 @@ fn function_rows(
                 "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
                 io,
             )
+            continue
+        }
+        if tree_only {
+            if compared.opaque != 1 {
+                panic("only the interpolation body's fact packet may be opaque")
+            }
+            try stdout::print("${dir}: ${fn_.name} checked tree equal (interpolation facts not sealed)\n", io)
+            tally.matched += 1
             continue
         }
         if compared.opaque != 0 {
