@@ -124,6 +124,9 @@ pub enum Form implements std::Equality {
     CopyViewInstall,
     // An item binding that must be set to its address on each pass.
     WritableItem,
+    // A task record with a propagated error, an owner it drops, a home
+    // argument, or a deferred write with saved operands or part flags.
+    Task,
 }
 
 pub fn (f: Form).text() String {
@@ -151,6 +154,7 @@ pub fn (f: Form).text() String {
         Form.Display => return "a display recipe not lowered here"
         Form.TextLoop => return "fresh interpolation with loop text reuse enabled"
         Form.CopyViewInstall => return "an owning record installed into a detached read view"
+        Form.Task => return "a task record form not lowered here"
     }
 }
 
@@ -430,6 +434,12 @@ enum LowerFrame {
         op: Unary,
         lane: Lane,
     },
+    // A spawn waiting for operand `next - 1`.
+    Spawn {
+        turn: SpawnTurn,
+        next: u32,
+        address: bool,
+    },
     // A direct call: operand `next` is the one being lowered.
     Call {
         call: CallTurn,
@@ -594,6 +604,8 @@ pub struct BodyLowering {
     // Compound assignment indices, evaluated once before the old value.
     store_indices: List<ValueId> = List<ValueId>.new(),
     loop: ?LoopTarget = null,
+    // A task record's publication callback: its record and result.
+    publishing: ?TaskPublishing = null,
     verified: bool = false,
 }
 
@@ -761,6 +773,7 @@ fn (w: mut BodyLowering)->clear_job() {
     w.drop_site = null
     w.latest_call_site = null
     w.loop = null
+    w.publishing = null
     w.graph->reset()
 }
 
@@ -1294,6 +1307,18 @@ fn (w: mut BodyLowering)->resume(
             try w->push_call_operand(m, body, frame.call, frame.next - 1, v, plan, frame.address)
             return try w->call_turn(m, body, mut cursor, frame.call, frame.next, frame.base, plan)
         }
+        LowerFrame.Spawn => {
+            try w->spawn_operand(
+                m,
+                body,
+                mut cursor,
+                frame.turn,
+                frame.next,
+                frame.address,
+                v,
+                plan,
+            )
+        }
         LowerFrame.Discard => {}
         LowerFrame.Field => {
             return try w->field_read(
@@ -1389,6 +1414,9 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.TaskResult => {
+            return try w->task_result(m, body, mut cursor, at, fact, plan)
+        }
         checked::ExprKind.Hash => {
             let operand = checked::OccId{ index: cursor.next }
             let input: checked::ValueRow = try value_of(b, body, operand)
@@ -2025,6 +2053,9 @@ fn (w: mut BodyLowering)->statement(
         }
         checked::Stmt.AdoptRun => try w->adopt_run(m, body, plan, at, stmt.destination, stmt.run)
         checked::Stmt.Call => try w->call(m, body, mut cursor, null, stmt.call, plan, targets)
+        checked::Stmt.Spawn => {
+            try w->spawn_start(m, body, mut cursor, at, stmt.spawn_, plan, targets)
+        }
         checked::Stmt.Eval => {
             w.frames->push(LowerFrame.Discard)
             w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })

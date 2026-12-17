@@ -1,0 +1,649 @@
+// A `spawn` fills its task record in the parent's frame and hands it to
+// the group; the runtime later calls the record's outlined callbacks with
+// the record (Zig `translate.zig spawn` and `publication`, `task_emit.zig`).
+// Each argument is lowered as a call operand of the worker and stored at its
+// record offset. A deferred write runs in the `publish` callback over the
+// parent's facts, through the cells the parent saved in the record. Records
+// with a propagated error, owners the record drops, a home argument, saved
+// operands or part flags refuse as `Form.Task`.
+
+import std::mem
+import kova_selfhost::checked
+
+// The record and result a publication callback reads.
+struct TaskPublishing {
+    context: ValueId,
+    result: ValueId,
+}
+
+// A spawn between its operands.
+struct SpawnTurn {
+    // The statement's occurrence, which names the record.
+    site: checked::OccId,
+    task: u32,
+    group: ValueId,
+    context: ValueId,
+    loc: checked::Loc,
+    // The worker's call, whose boundaries describe the operands.
+    call: CallTurn,
+}
+
+fn (w: mut BodyLowering)->spawn_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    input: checked::Spawn,
+    plan: BodyPlan,
+    targets: CallTargets,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let function: ?u32 = plan.function
+    if function == null || !w.image_planned {
+        return Form.Task.unsupported()
+    }
+    let index: ?u32 = w.types.plan.task_at(function, w.lexical, at)
+    if index == null {
+        return LowerFault.BadPlan
+    }
+    try w->task_admitted(m, index, targets)
+    let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
+    let target: ?CallTarget = targets.get(task.worker)
+    if target == null {
+        return Form.Call.unsupported()
+    }
+    let group: ValueId = w->read(Lane.Ptr, try w.group_home(input.group))
+    var size: u32 = task.layout.size
+    if size == 0 {
+        size = 1
+    }
+    let context: ValueId = w.graph->storage(size, task.layout.alignment)
+    let call: checked::OccId = try cursor->take(b, body, checked::Role.Call)
+    let turn = SpawnTurn{
+        site: at,
+        task: index,
+        group: group,
+        context: context,
+        loc: input.loc,
+        call: CallTurn{
+            value: null,
+            site: call,
+            target: target,
+            direct: task.worker,
+            args: input.call.args,
+            loc: input.call.loc,
+            home: null,
+            ..
+        },
+    }
+    try w->spawn_turn(m, body, mut cursor, turn, 0, plan)
+}
+
+// The record forms this lowering emits: value transport of lanes and
+// addresses, no deferred write or propagated error, nothing to drop.
+fn (w: mut BodyLowering)->task_admitted(
+    m: checked::Module,
+    index: u32,
+    targets: CallTargets,
+) !LowerFault {
+    let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
+    let worker: u32 = task.worker
+    let target: ?CallTarget = targets.get(worker)
+    if target == null || target.transported || target.sqrt {
+        return Form.Call.unsupported()
+    }
+    if task.error_tag != 0 {
+        return Form.Task.unsupported()
+    }
+    let publication: ?PlanTaskPublication = task.publication
+    if publication != null {
+        // Saved operands and part flags are not lowered yet.
+        if task.lexical != null || publication.slots.count != 0 {
+            return Form.Task.unsupported()
+        }
+        let bindings: Run<PlanTaskBinding> = publication.bindings
+        for saved in w.types.plan.tasks.bindings[usize(bindings.start)..<bindings.end()] {
+            if saved.parts != 0 {
+                return Form.Task.unsupported()
+            }
+        }
+    }
+    let roles: [3]TaskCallback = [TaskCallback.Discard, TaskCallback.Drop, TaskCallback.Publish]
+    for role in roles[0..<2] {
+        let has: bool!PlanFault = w.types.plan.task_callback(m, index, role)
+        if has.error != null {
+            return LowerFault.BadPlan
+        }
+        if has {
+            return Form.Task.unsupported()
+        }
+    }
+    for arg in w.task_arguments(index) {
+        let pair: bool!PlanFault = w.types.plan.interface_pair(m, arg.formal)
+        if (
+            pair.error != null
+            || pair
+            || arg.stored.source != arg.formal.source
+            || arg.stored.mode != arg.formal.mode
+            || arg.discard
+        ) {
+            return Form.Task.unsupported()
+        }
+        let layout: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        match layout {
+            Layout.Lane, Layout.Address => {}
+            _ => return Form.Task.unsupported()
+        }
+    }
+}
+
+// A record's arguments, copied out of the plan.
+fn (w: BodyLowering).task_arguments(index: u32) List<PlanTaskArgument> {
+    let run: Run<PlanTaskArgument> = w.types.plan.tasks.records[usize(index)].arguments
+    var out = List<PlanTaskArgument>.new()
+    out->append(w.types.plan.tasks.arguments[usize(run.start)..<run.end()])
+    return out
+}
+
+// Lower operand `next`, or with every operand stored, hand the record over.
+fn (w: mut BodyLowering)->spawn_turn(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    turn: SpawnTurn,
+    next: u32,
+    plan: BodyPlan,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let args: []checked::ExprId = b.item_run(turn.call.args)
+    if usize(next) < args.len() {
+        let rows: []checked::Boundary = b.fact_rows().boundaries_at(body.facts, turn.call.site)
+        if usize(next) >= rows.len() || rows[usize(next)].ordinal != next {
+            return LowerFault.BadFacts
+        }
+        let row: checked::Boundary = rows[usize(next)]
+        if (
+            row.role != checked::BoundaryRole.Argument
+            || row.items != null
+            || row.select != null
+            || row.foreign != null
+            || row.write_back
+            || row.copied_at_turn
+            || row.borrow_result != null
+            || row.input.index != cursor.next
+        ) {
+            return Form.Task.unsupported()
+        }
+        let place: bool = try w->address_argument(m, body, row, turn.call, plan)
+        w.frames->push(LowerFrame.Spawn{ turn: turn, next: next + 1, address: place })
+        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
+        return
+    }
+    try cursor->finish(b, body, turn.call.site)
+    let publication: ?PlanTaskPublication = w.types.plan.tasks.records[usize(turn.task)].publication
+    if publication != null {
+        // The publication callback owns the statement's points; the parent
+        // saves the original storage of each binding it reaches.
+        let written: checked::OccId = try cursor->take(b, body, checked::Role.Statement)
+        try cursor->finish(b, body, written)
+        try w->save_bindings(m, body, turn.context, publication.bindings)
+    }
+    try w->spawn_enqueue(m, turn, plan)
+}
+
+// Each saved binding's cell, owner home and live flag, as addresses (a null
+// for none), at its record offset.
+fn (w: mut BodyLowering)->save_bindings(
+    m: checked::Module,
+    body: Lowered,
+    context: ValueId,
+    run: Run<PlanTaskBinding>,
+) !LowerFault {
+    var saved = List<PlanTaskBinding>.new()
+    saved->append(w.types.plan.tasks.bindings[usize(run.start)..<run.end()])
+    let none: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
+    for row in saved {
+        if usize(row.binding) >= w.cells.len() {
+            return LowerFault.BadFacts
+        }
+        try w->no_owner_home(m, body, row.binding)
+        let cell: Cell = w.cells[usize(row.binding)]
+        let address: ?ValueId = cell.address
+        if address == null {
+            return LowerFault.BadFacts
+        }
+        let flag: ?ValueId = cell.flag
+        let words: [3]ValueId = [address, none, flag ?? none]
+        for k, word in words {
+            w->write(w->item_address(context, row.offset + 8 * u32(k)), word)
+        }
+    }
+}
+
+// Lowering keeps no owner home apart from a binding's cell: refuse a binding
+// whose owner's layout differs from its own (Zig `ownerHome`).
+fn (w: mut BodyLowering)->no_owner_home(
+    m: checked::Module,
+    body: Lowered,
+    binding: u32,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let id = checked::BindingId{ index: binding }
+    let owner: ?checked::BindingOwner = rows.owner_at(body.facts, id)
+    if owner == null {
+        return
+    }
+    let stored: checked::ValueType = w.cells[usize(binding)].stored
+    let held: ?Layout = w.types->layout(m, stored.source, owner.mode)
+    if held == null || held != w.cells[usize(binding)].layout {
+        return Form.Ownership.unsupported()
+    }
+}
+
+// A publication's read of the finished result.
+fn (w: mut BodyLowering)->task_result(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    at: checked::OccId,
+    fact: checked::ValueRow,
+    plan: BodyPlan,
+) ?Repr!LowerFault {
+    let publishing: ?TaskPublishing = w.publishing
+    if publishing == null {
+        return LowerFault.BadFacts
+    }
+    let layout: ?Layout = w->value_layout(m, plan, fact.source, checked::Mode.Value)
+    match layout {
+        Layout.Lane => {
+            let value: ValueId = w->read(layout.lane, publishing.result)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                at,
+                plan,
+                Repr.Lane{ value: value },
+            )
+        }
+        null, _ => return Form.Task.unsupported()
+    }
+}
+
+// Operand `ordinal` arrived: install it at its record offset.
+fn (w: mut BodyLowering)->spawn_operand(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    turn: SpawnTurn,
+    next: u32,
+    address: bool,
+    v: Repr,
+    plan: BodyPlan,
+) !LowerFault {
+    let ordinal: u32 = next - 1
+    let base: usize = w.operands.len()
+    try w->push_call_operand(m, body, turn.call, ordinal, v, plan, address)
+    if w.operands.len() != base + 1 {
+        return Form.Task.unsupported()
+    }
+    let operand: ValueId = w.operands[base]
+    w.operands->keep_first(base)
+    let start: u32 = w.types.plan.tasks.records[usize(turn.task)].arguments.start
+    let offset: u32 = w.types.plan.tasks.arguments[usize(start + ordinal)].offset
+    let field: ValueId = w->item_address(turn.context, offset)
+    w->write(field, operand)
+    try w->spawn_turn(m, body, mut cursor, turn, next, plan)
+}
+
+// Prepare the record with the group and enqueue its callbacks.
+fn (w: mut BodyLowering)->spawn_enqueue(
+    m: checked::Module,
+    turn: SpawnTurn,
+    plan: BodyPlan,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let task: PlannedTask = w.types.plan.tasks.records[usize(turn.task)]
+    let size: u32 = task.layout.size
+    let alignment: u32 = task.layout.alignment
+    let error_tag: u32 = task.error_tag
+    let worker: u32 = task.worker
+    let result_type: checked::ValueType = task.result
+    var narrow = List<u32>.new()
+    for arg in w.task_arguments(turn.task) {
+        if arg.capture.action == checked::CaptureAction.Narrow {
+            narrow->push(arg.offset)
+        }
+    }
+    var callbacks: [3]bool = [false, false, false]
+    let roles: [3]TaskCallback = [TaskCallback.Drop, TaskCallback.Discard, TaskCallback.Publish]
+    for k, role in roles {
+        let has: bool!PlanFault = w.types.plan.task_callback(m, turn.task, role)
+        if has.error != null {
+            return LowerFault.BadPlan
+        }
+        callbacks[k] = has
+    }
+    let nil: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
+    var caps: ValueId = nil
+    if narrow.len() != 0 {
+        caps = w.graph->storage(8 * u32(narrow.len()), 8)
+        for k, offset in narrow {
+            let at: ValueId = w->item_address(caps, u32(k) * 8)
+            w->write(at, w.graph->emit(WORD, Op.Iconst{ bits: u64(offset) }))
+        }
+    }
+    let at: ValueId = w->pointer_site(b, plan, turn.loc)
+    let result: ?Layout = w.types->layout(m, result_type.source, result_type.mode)
+    if result == null {
+        return Form.Layout.unsupported()
+    }
+    var result_bytes: u32 = 0
+    if result != Layout.Unit {
+        result_bytes = result.extent().size
+        if result_bytes == 0 {
+            result_bytes = 1
+        }
+    }
+    let words: [9]ValueId = [
+        turn.group,
+        turn.context,
+        w.graph->emit(WORD, Op.Iconst{ bits: u64(size) }),
+        caps,
+        w.graph->emit(WORD, Op.Iconst{ bits: u64(narrow.len()) }),
+        at,
+        w.graph->emit(WORD, Op.Iconst{ bits: u64(result_bytes) }),
+        w.graph->emit(WORD, Op.Iconst{ bits: u64(error_tag) }),
+        w.graph->emit(WORD, Op.Iconst{ bits: u64(alignment) }),
+    ]
+    let handle: ?ValueId
+    if plan.trace {
+        // The traced record also names where the result's tag byte lies.
+        let offset: u32
+        if result_type.source.is_union() {
+            let extent: Extent = result.extent()
+            offset = extent.size - extent.alignment + 1
+        } else {
+            offset = 0
+        }
+        let tag: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(offset) })
+        let traced: [10]ValueId = [
+            words[0],
+            words[1],
+            words[2],
+            words[3],
+            words[4],
+            words[5],
+            words[6],
+            words[7],
+            words[8],
+            tag,
+        ]
+        handle = w->runtime_value(Lane.Ptr, runtime("task_prepare_traced"), traced)
+    } else {
+        handle = w->runtime_value(Lane.Ptr, runtime("task_prepare"), words)
+    }
+    if handle == null {
+        return LowerFault.BadPlan
+    }
+    let run: ValueId = w->task_address(turn.task, TaskCallback.Run)
+    let site: ValueId = w->task_site(m, worker, turn.loc, plan)
+    var outlines: [3]ValueId = [nil, nil, nil]
+    for k, role in roles {
+        if callbacks[k] {
+            outlines[k] = w->task_address(turn.task, role)
+        }
+    }
+    w->runtime_value(
+        null,
+        runtime("task_enqueue"),
+        [
+            turn.group,
+            handle,
+            run,
+            at,
+            site,
+            outlines[0],
+            outlines[1],
+            outlines[2],
+            w.graph->emit(WORD, Op.Iconst{ bits: 0 }),
+            w.graph->emit(WORD, Op.Iconst{ bits: 0 }),
+        ],
+    )
+}
+
+fn (w: mut BodyLowering)->task_address(task: u32, role: TaskCallback) ValueId {
+    let ordinal: u32 = w.types.plan.task_outline(task, role)
+    return w.graph->emit(Lane.Ptr, Op.OutlineAddr{ ordinal: ordinal })
+}
+
+// In development, the epoll watchdog names a task that holds an I/O thread
+// by its function and spawn site: `struct kova_io_site`.
+fn (w: mut BodyLowering)->task_site(
+    m: checked::Module,
+    worker: u32,
+    loc: checked::Loc,
+    plan: BodyPlan,
+) ValueId {
+    if !plan.trace {
+        return w.graph->emit(Lane.Ptr, Op.Pnull)
+    }
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, worker)
+    if f.error != null {
+        panic("a planned task names a missing worker")
+    }
+    let name: String = written_trace_name(m, f)
+    let file: String = String.over(m.bodies.text(loc.file))
+    let at: String = "${file}:${loc.line}:${loc.col}"
+    let zeros: [16]u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let bytes: Run<u8> = w.payloads->add_data(zeros[0..])
+    let texts: Run<StaticText> = w.payloads->add_texts([
+        StaticText{ offset: 0, bytes: w.payloads->add_data(name) },
+        StaticText{ offset: 8, bytes: w.payloads->add_data(at) },
+    ])
+    let row: StaticId = w.payloads->add_static(
+        StaticRow{ bytes: bytes, alignment: 8, texts: texts },
+    )
+    return w.graph->emit(Lane.Ptr, Op.StaticAddr{ data: row })
+}
+
+// The runtime's call of a record's role: the payload, the result (`run`
+// and `publish` only) and the spawn's site as the inherited site.
+pub fn (w: mut BodyLowering)->lower_task(
+    m: checked::Module,
+    index: u32,
+    role: TaskCallback,
+    settings: own BodyPlan,
+    targets: CallTargets,
+    image: mut Plan,
+) Signature!LowerFault {
+    w->clear_job()
+    if index >= image.task_count() {
+        return LowerFault.BadPlan
+    }
+    mem::swap(mut w.types.plan, mut image)
+    let lowered: Signature!LowerFault = w->task_body(m, index, role, own settings, targets)
+    mem::swap(mut w.types.plan, mut image)
+    if lowered.error != null {
+        w->drop_graph()
+        return lowered.error
+    }
+    return lowered
+}
+
+fn (w: mut BodyLowering)->task_body(
+    m: checked::Module,
+    index: u32,
+    role: TaskCallback,
+    settings: own BodyPlan,
+    targets: CallTargets,
+) Signature!LowerFault {
+    try w->task_admitted(m, index, targets)
+    if role == TaskCallback.Publish {
+        return try w->publication_body(m, index, own settings, targets)
+    }
+    if role != TaskCallback.Run {
+        return Form.Task.unsupported()
+    }
+    let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
+    let target: ?CallTarget = targets.get(task.worker)
+    if target == null {
+        return LowerFault.BadPlan
+    }
+    let entry: ?u32 = w.types.plan.entry_of(task.worker)
+    if entry == null {
+        return LowerFault.BadPlan
+    }
+    w.graph->start([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+    w.graph.sanitizer = sanitizer_from_tag(settings.sanitizer)
+    w.graph.checked = settings.checked
+    if settings.trace {
+        // A development trace ends at the task's own frame.
+        w.graph.trace = Trace.Stop
+    }
+    let payload: ValueId = entry_input(0)
+    let result: ValueId = entry_input(1)
+    var args = List<ValueId>.new()
+    if target.result_home != null {
+        args->push(result)
+    }
+    for arg in w.task_arguments(index) {
+        let addr: ValueId = w->item_address(payload, arg.offset)
+        let layout: ?Layout = w.types->layout(m, arg.formal.source, arg.formal.mode)
+        match layout {
+            Layout.Lane => args->push(w->read(layout.lane, addr))
+            Layout.Address => args->push(w->read(Lane.Ptr, addr))
+            null, _ => return Form.Task.unsupported()
+        }
+    }
+    // The worker inherits the spawn's site, which the runtime passes as
+    // this body's own.
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let out: ?Repr = w->emit_callable_call(entry, values, null, null, null, target.result, null)
+    if target.result != null {
+        match out {
+            Repr.Lane => w->write(result, out.value)
+            null, _ => return LowerFault.BadPlan
+        }
+    }
+    let failed: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+    let sig = Signature{ inputs: 3, result: Lane.Bool }
+    try w->finish_recipe(sig, failed)
+    return sig
+}
+
+// A role's prototype: the payload, then for `run` and `publish` the
+// result, before the inherited site; only `run` gives a value.
+pub fn (v: mut VerifyInputs)->task_shape(role: TaskCallback) u32 {
+    let words: [2]Lane = [Lane.Ptr, Lane.Ptr]
+    match role {
+        TaskCallback.Run => return v.shapes->scalar_prototype(words[0..], Lane.Bool, false)
+        TaskCallback.Publish => return v.shapes->scalar_prototype(words[0..], null, false)
+        _ => return v.shapes->scalar_prototype(words[0..<1], null, false)
+    }
+}
+
+// The checked publication statement, run at the successful join in spawn
+// order, over the parent's facts: every cell is reserved as the parent's
+// are, then each saved binding's cell and flag are the parent's own.
+fn (w: mut BodyLowering)->publication_body(
+    m: checked::Module,
+    index: u32,
+    settings: own BodyPlan,
+    targets: CallTargets,
+) Signature!LowerFault {
+    let b: checked::Bodies = m.bodies
+    let task: PlannedTask = w.types.plan.tasks.records[usize(index)]
+    let function: u32 = task.function
+    let publication: ?PlanTaskPublication = task.publication
+    if publication == null {
+        return LowerFault.BadPlan
+    }
+    let site: checked::OccId = publication.site
+    let bindings: Run<PlanTaskBinding> = publication.bindings
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let row: checked::Body = b.body(f.body)
+    let at: ?checked::FactsId = row.facts
+    if row.erred || at == null {
+        return LowerFault.BadPlan
+    }
+    let facts: checked::Facts = b.fact_rows().facts(at)
+    let template: checked::Template = b.fact_rows().template(facts.template)
+    let body = Lowered{
+        stmts: row.stmts,
+        bindings: template.binding_count,
+        formals: template.signature.formals,
+        facts: facts,
+        facts_id: at,
+        end: row.end,
+        occurrences: template.occurrences.count,
+        anons: row.anons,
+    }
+    let trace: bool = settings.trace
+    var plan: BodyPlan = own settings
+    plan.inputs = List<Lane>.new()
+    plan.inputs->append([Lane.Ptr, Lane.Ptr, Lane.Ptr])
+    plan.result = null
+    plan.result_home = null
+    plan.function = function
+    w.graph->start(plan.inputs[0..])
+    w.graph.sanitizer = sanitizer_from_tag(plan.sanitizer)
+    w.graph.checked = plan.checked
+    w.graph.compact_copies = plan.compact_copies
+    w.graph.snapshot_copies = plan.snapshot_copies
+    w.types.plan.settings.trace = trace
+    try w->reserve_binding_cells(m, body, plan)
+    let context: ValueId = entry_input(0)
+    var saved = List<PlanTaskBinding>.new()
+    saved->append(w.types.plan.tasks.bindings[usize(bindings.start)..<bindings.end()])
+    for keep in saved {
+        if usize(keep.binding) >= w.cells.len() {
+            return LowerFault.BadFacts
+        }
+        try w->no_owner_home(m, body, keep.binding)
+        let cell: ValueId = w->read(Lane.Ptr, w->item_address(context, keep.offset))
+        w.cells[usize(keep.binding)].address = cell
+        if w.cells[usize(keep.binding)].flag != null {
+            let flag: ValueId = w->read(Lane.Ptr, w->item_address(context, keep.offset + 16))
+            w.cells[usize(keep.binding)].flag = flag
+        }
+    }
+    w.publishing = TaskPublishing{ context: context, result: entry_input(1) }
+    var cursor = Cursor{ next: site.index }
+    let id: checked::OccId = try cursor->take(b, body, checked::Role.Statement)
+    if id != site {
+        return LowerFault.BadFacts
+    }
+    let stmt: checked::Stmt = b.stmt(publication.write)
+    w.drop_site = statement_drop_site(b, stmt)
+    let base: usize = w.frames.len()
+    try w->statement(m, body, mut cursor, id, stmt, plan, targets)
+    var value: ?Repr = null
+    for w.frames.len() > base {
+        let frame: LowerFrame = w.frames->pop(base)
+        if value != null {
+            let v: Repr = value
+            value = null
+            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
+            continue
+        }
+        value = try w->turn(m, body, mut cursor, frame, plan, targets)
+    }
+    if value != null {
+        panic("a lowered value outlived its publication")
+    }
+    if w.graph.current != null {
+        try w->actions(m, body, id, checked::PointRole.ExpressionEnd, plan, null)
+        w.graph->end(Term.Ret{ value: null })
+    }
+    try cursor->finish(b, body, id)
+    let sig = Signature{ inputs: 3, result: null }
+    try w->verify_recipe(sig)
+    return sig
+}

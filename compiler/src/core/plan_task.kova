@@ -1,9 +1,10 @@
 //! Task records are planned after their worker operands and deferred write,
 //! in checked occurrence order. The layout uses only sealed checked facts.
 
+import std
 import kova_selfhost::checked
 
-const TASK_SCOPE: String = "core task"
+pub const TASK_SCOPE: String = "core task"
 const TASK_CALLBACKS: [4]String = ["run", "discard", "drop", "publish"]
 
 struct PlanTasks {
@@ -54,6 +55,8 @@ struct PlanTaskBinding {
 
 struct PlanTaskPublication {
     site: checked::OccId,
+    // The checked statement it runs.
+    write: checked::StmtId,
     bindings: Run<PlanTaskBinding>,
     slots: Run<u32>,
 }
@@ -270,7 +273,18 @@ fn (p: mut Plan)->plan_task(
     let published: ?checked::OccId = sites.write
     let publication: ?PlanTaskPublication
     if published != null {
-        publication = try p->task_publication(m, s, published, captures[usize(n)..], mut layout)
+        let write: ?checked::StmtId = task.write
+        if write == null {
+            return p.bad()
+        }
+        publication = try p->task_publication(
+            m,
+            s,
+            published,
+            write,
+            captures[usize(n)..],
+            mut layout,
+        )
     } else {
         if captures.len() != usize(n) {
             return p.bad()
@@ -429,6 +443,7 @@ fn (p: mut Plan)->task_publication(
     m: checked::Module,
     s: Scanned,
     site: checked::OccId,
+    write: checked::StmtId,
     captures: []checked::Capture,
     layout: mut TaskLayout,
 ) PlanTaskPublication!PlanFault {
@@ -516,6 +531,7 @@ fn (p: mut Plan)->task_publication(
     }
     return PlanTaskPublication{
         site: site,
+        write: write,
         bindings: Run<PlanTaskBinding>{ start: first, count: u32(p.tasks.bindings.len()) - first },
         slots: slots,
     }
@@ -633,4 +649,81 @@ fn task_checkpoint(
         }
     }
     return null
+}
+
+// The callbacks the runtime calls for a record, in outline order.
+pub enum TaskCallback implements std::Equality {
+    Run,
+    Discard,
+    Drop,
+    Publish,
+}
+
+pub fn (role: TaskCallback).index() u32 {
+    match role {
+        TaskCallback.Run => return 0
+        TaskCallback.Discard => return 1
+        TaskCallback.Drop => return 2
+        TaskCallback.Publish => return 3
+    }
+}
+
+const TASK_ROLES: [4]TaskCallback = [
+    TaskCallback.Run,
+    TaskCallback.Discard,
+    TaskCallback.Drop,
+    TaskCallback.Publish,
+]
+
+pub fn (p: Plan).task_count() u32 {
+    return u32(p.tasks.records.len())
+}
+
+// The record a spawn at `site` of this body stands for.
+fn (p: Plan).task_at(function: u32, lexical: ?u32, site: checked::OccId) ?u32 {
+    for k, task in p.tasks.records {
+        if task.function == function && task.lexical == lexical && task.site == site {
+            return u32(k)
+        }
+    }
+    return null
+}
+
+// Every record binds four outlines after the iterator passes, one per role,
+// whether or not it has that callback.
+pub fn (p: Plan).task_outline(index: u32, role: TaskCallback) u32 {
+    return u32(p.outlines.len()) + 4 * index + role.index()
+}
+
+pub fn (p: Plan).task_outline_count() u32 {
+    return 4 * p.task_count()
+}
+
+pub fn (p: Plan).task_name(m: checked::Module, index: u32, role: TaskCallback) String {
+    let task: PlannedTask = p.tasks.records[usize(index)]
+    var owner_name: String = ""
+    p.append_owner_spelling(m, task.function, task.lexical, mut owner_name)
+    return "${task.site.index}.${TASK_CALLBACKS[usize(role.index())]}.${owner_name}"
+}
+
+// Whether the runtime calls `role` for record `index` (Zig `hasCallback`).
+pub fn (p: Plan).task_callback(m: checked::Module, index: u32, role: TaskCallback) bool!PlanFault {
+    let task: PlannedTask = p.tasks.records[usize(index)]
+    match role {
+        TaskCallback.Run => return true
+        TaskCallback.Discard => {
+            for arg in p.tasks.arguments[usize(task.arguments.start)..<task.arguments.end()] {
+                if arg.discard {
+                    return true
+                }
+            }
+            return false
+        }
+        TaskCallback.Drop => return try p.needs_drop(m, task.result)
+        TaskCallback.Publish => return task.publication != null
+    }
+}
+
+pub fn task_roles() [4]TaskCallback {
+    return TASK_ROLES
 }
