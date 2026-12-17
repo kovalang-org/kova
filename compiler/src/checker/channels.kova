@@ -1,0 +1,710 @@
+//! Channel call diagnostics. An accepted call needs installed generic method
+//! resolution and, for receive, paired-end flow; this path emits no calls.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+enum ChannelKind implements std::Equality {
+    Pair,
+    Sender,
+    Receiver,
+}
+
+fn (types: TypeStore).channel_kind(t: checked::Type) ?ChannelKind {
+    let i: ?u32 = t.named_index()
+    if i == null || t.is_optional() {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if !row.is_instance(i) {
+        return null
+    }
+    let decl: TypeRow = types.row(row.decl(i))
+    if !decl.src.in_std() {
+        return null
+    }
+    match decl.name {
+        "std::Channel" => return ChannelKind.Pair
+        "std::Sender" => return ChannelKind.Sender
+        "std::Receiver" => return ChannelKind.Receiver
+        _ => return null
+    }
+}
+
+fn (w: BodyWorkspace).wait_capability(src: diag::Source) String {
+    if w.find_local(src, "io") == null && w.find_local(src, "cpu") != null {
+        return "cpu"
+    }
+    return "io"
+}
+
+fn (parent: CheckFrame).channel_read() bool {
+    match parent {
+        CheckFrame.Member, CheckFrame.Receiver => return true
+        _ => return false
+    }
+}
+
+/// Only a receiver of a call may project an end of a borrowed pair here.
+/// Any other projection needs the endpoint's ordinary borrow/move rules.
+fn (w: BodyWorkspace).channel_projection(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    out: checked::Bodies,
+    pair: checked::ExprId,
+) ?MemberField {
+    let t: checked::Type = out.expr(pair).type
+    if input.types.channel_kind(t) != ChannelKind.Pair {
+        return null
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return null
+    }
+    match parent {
+        CheckFrame.Receiver => {}
+        _ => return null
+    }
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Field => {
+            let name: String = kind.name.text(src)
+            let row: ?u32 = t.named_index()
+            if row == null {
+                panic("a channel pair without a type row")
+            }
+            let field: ?usize = input.field_on(row, name)
+            if field == null || !input.types.row(row).fields[field].public {
+                return null
+            }
+            return MemberField{ index: u32(field), type: input.types.row(row).fields[field].type }
+        }
+        _ => return null
+    }
+}
+
+const UNBOUNDED: String = "there is no unbounded channel, whose queue would grow with nobody seeing it"
+const CAPACITY: String = "the most values queued before a send waits"
+const RENDEZVOUS: String = "`new(0)` makes each send wait for a receive"
+
+/// Recognize the installed type, not a user declaration named Channel.
+/// More general written receiver types go through ordinary method lookup.
+fn (w: mut BodyWorkspace)->channel_constructor(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let k: ast::ExprKind = e.kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let object: String = source_of(src, arena, k.object)
+            if (
+                !object.starts_with("std::Channel<")
+                || !object.ends_with(">")
+                || !input.imports("std")
+            ) {
+                return false
+            }
+            let item: ?checked::Type = checked::Type.from_name(object[13..<(object.len() - 1)])
+            if item == null || !scalar(item) || k.arrow || k.type_args != null {
+                w.refused = "a channel constructor outside the direct scalar type receiver slice"
+                return BodyError.OutsideSlice
+            }
+            let access: ?MemberAccess = try input.channel_constructor_access(src, k.name.text(src))
+            if access != null {
+                if k.name.text(src) == "new" && k.args.count == 0 {
+                    diags->add(
+                        src,
+                        e.start,
+                        "argument-count",
+                        "`std::Channel<T>.new` takes the channel's capacity, and is given none: ${UNBOUNDED}",
+                        "write `${object}.new(16)`, ${CAPACITY}; ${RENDEZVOUS}",
+                    )
+                    return true
+                }
+                w.refused = "a resolved channel constructor with arguments (construction is not checked)"
+                return BodyError.OutsideSlice
+            }
+            let error: ?diag::Diagnostic = channel_method_habit(
+                src,
+                arena,
+                node,
+                object,
+                ChannelKind.Pair,
+                "io",
+                true,
+            )
+            if error != null {
+                diags.items->push(own error)
+                return true
+            }
+            w.refused = "a channel type method with no constructor fix"
+            return BodyError.OutsideSlice
+        }
+        _ => return false
+    }
+}
+
+fn (input: BodyInput).channel_constructor_access(
+    src: diag::Source,
+    name: String,
+) ?MemberAccess!BodyError {
+    let i: ?u32!RowError = input.types.std_decl("std::Channel")
+    if i.error != null {
+        return BodyError.PrefixDamage
+    }
+    if i == null {
+        return null
+    }
+    let access: ?MemberAccess = try input.installed_method(i, name)
+    if access != null && input.reaches_member(src, access) {
+        return access
+    }
+    return null
+}
+
+fn channel_method_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    ty: String,
+    channel: ChannelKind,
+    cap: String,
+    on_type: bool,
+) ?diag::Diagnostic {
+    let k: ast::ExprKind = arena.expr(node).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let name: String = k.name.text(src)
+            let x: String = source_of(src, arena, k.object)
+            let missing: String = "`${ty}` has no function `${name}`"
+            let words: ?ChannelAdvice = channel.channel_advice(name, x, cap, on_type)
+            if words == null {
+                return null
+            }
+            return habit_error(
+                src,
+                k.name.start,
+                "unknown-function",
+                "${missing}${words.why}",
+                words.fix,
+            )
+        }
+        _ => return null
+    }
+}
+
+struct ChannelAdvice {
+    why: String = "",
+    fix: String,
+}
+
+fn (channel: ChannelKind).channel_advice(
+    name: String,
+    x: String,
+    cap: String,
+    on_type: bool,
+) ?ChannelAdvice {
+    if on_type {
+        if (
+            !parser::is_one_of(
+                name,
+                [
+                    "unbounded",
+                    "bounded",
+                    "with_capacity",
+                    "create",
+                    "make",
+                    "open",
+                    "pair",
+                    "init",
+                    "sync_channel",
+                    "channel",
+                ],
+            )
+        ) {
+            return null
+        }
+        let why: String
+        if name == "unbounded" {
+            why = ": ${UNBOUNDED}"
+        } else {
+            why = ""
+        }
+        return ChannelAdvice{
+            why: own why,
+            fix: "a channel is made with its capacity, ${CAPACITY}: `${x}.new(16)`; ${RENDEZVOUS}",
+        }
+    }
+    if parser::is_one_of(
+        name,
+        [
+            "try_send",
+            "send_now",
+            "offer",
+            "try_recv",
+            "try_receive",
+            "receive_now",
+            "recv_timeout",
+            "send_timeout",
+            "poll",
+            "try_next",
+            "try_take",
+        ],
+    ) {
+        let fix: String
+        match channel {
+            ChannelKind.Receiver => {
+                fix = "write `${x}.receive(${cap})`, which waits while nothing is queued and gives null once every sender is gone"
+            }
+            ChannelKind.Sender => {
+                fix = "write `${x}.send(x, ${cap})`, which waits while the channel is full and fails once every receiver is gone"
+            }
+            ChannelKind.Pair => {
+                fix = "receive with `${x}.receiver.receive(${cap})`, send with `${x}.sender.send(x, ${cap})`"
+            }
+        }
+        return ChannelAdvice{
+            why: ": every send and receive waits, on the capability it is given, and there is no call that doesn't",
+            fix: own fix,
+        }
+    }
+    if parser::is_one_of(
+        name,
+        ["len", "length", "size", "count", "is_empty", "is_full", "capacity", "cap"],
+    ) {
+        let rx: String
+        if channel == ChannelKind.Receiver {
+            rx = x.clone()
+        } else {
+            rx = "rx"
+        }
+        return ChannelAdvice{
+            why: ": a channel tells no count of what it holds, which is out of date as soon as it is read",
+            fix: "receive until it gives null, `${rx}.receive(${cap})`, or send, which waits while the channel is full",
+        }
+    }
+    match channel {
+        ChannelKind.Receiver => {
+            if parser::is_one_of(
+                name,
+                ["recv", "next", "take", "get", "pop", "read", "wait", "blocking_recv"],
+            ) {
+                return ChannelAdvice{
+                    fix: "write `${x}.receive(${cap})`, which gives null once every sender is gone and nothing is left",
+                    ..
+                }
+            }
+            if parser::is_one_of(name, ["sender", "new_sender", "make_sender", "subscribe"]) {
+                return ChannelAdvice{
+                    why: ": a sender comes only from a sender, so a channel stays closed once every sender is gone",
+                    fix: "keep a sender of the channel, and clone it, `ch.sender.clone()`, while it is still there",
+                }
+            }
+            if parser::is_one_of(name, ["send", "push", "put", "write"]) {
+                return ChannelAdvice{
+                    why: ": a receiver only receives",
+                    fix: "send on the channel's sender, `ch.sender.send(x, ${cap})`",
+                }
+            }
+            if parser::is_one_of(name, ["iter", "into_iter", "range"]) {
+                return ChannelAdvice{
+                    fix: "receive until null, in a `for let`: `for let x = ${x}.receive(${cap}) {`",
+                    ..
+                }
+            }
+        }
+        ChannelKind.Sender => {
+            if parser::is_one_of(
+                name,
+                ["push", "put", "write", "post", "emit", "blocking_send", "send_blocking"],
+            ) {
+                return ChannelAdvice{
+                    fix: "write `${x}.send(x, ${cap})`, which fails once every receiver is gone",
+                    ..
+                }
+            }
+            if parser::is_one_of(name, ["receiver", "subscribe", "new_receiver"]) {
+                return ChannelAdvice{
+                    why: ": a receiver comes only from a receiver",
+                    fix: "keep a receiver of the channel, and clone it, `ch.receiver.clone()`",
+                }
+            }
+            if parser::is_one_of(name, ["receive", "recv"]) {
+                return ChannelAdvice{
+                    why: ": a sender only sends",
+                    fix: "receive on the channel's receiver, `ch.receiver.receive(${cap})`",
+                }
+            }
+        }
+        ChannelKind.Pair => {
+            if parser::is_one_of(name, ["send", "push", "put"]) {
+                return ChannelAdvice{
+                    why: ": a channel is its two ends, and its sender sends",
+                    fix: "write `${x}.sender.send(x, ${cap})`",
+                }
+            }
+            if parser::is_one_of(name, ["receive", "recv", "next", "take"]) {
+                return ChannelAdvice{
+                    why: ": a channel is its two ends, and its receiver receives",
+                    fix: "write `${x}.receiver.receive(${cap})`",
+                }
+            }
+            if parser::is_one_of(name, ["close", "drop"]) {
+                return ChannelAdvice{
+                    why: ": a channel closes once every sender is gone",
+                    fix: "close its sender, `(own ${x}.sender).close()`, and every clone of it",
+                }
+            }
+            if parser::is_one_of(name, ["split", "ends"]) {
+                return ChannelAdvice{
+                    why: ": its ends are its fields",
+                    fix: "read `${x}.sender` and `${x}.receiver`",
+                }
+            }
+        }
+    }
+    return null
+}
+
+struct ChannelCheck {
+    node: ast::ExprRef,
+    line: bool,
+    item: ?checked::Type,
+    capability: bool,
+}
+
+fn (c: ChannelCheck).callee() String {
+    if c.item != null {
+        return "std::Sender<T>.send"
+    }
+    return "std::Receiver<T>.receive"
+}
+
+fn (c: ChannelCheck).position() usize {
+    if c.item != null && c.capability {
+        return 1
+    }
+    return 0
+}
+
+/// Receiver mode is reported before argument count and operand errors. An
+/// absent capability leaves every supplied argument unchecked.
+fn (w: mut BodyWorkspace)->channel_wait(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+    channel: ChannelKind,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let written: ast::Name = method_name(e)
+    let name: String = written.text(src)
+    let send: bool = channel == ChannelKind.Sender && name == "send"
+    if !send && !(channel == ChannelKind.Receiver && name == "receive") {
+        w.refused = "a resolved channel method `${name}` (endpoint ownership and cloning are not checked)"
+        return BodyError.OutsideSlice
+    }
+    let object: ast::ExprRef = receiver_of(arena, node)
+    if own_mark(arena, object) != null {
+        w.refused = "an `own` receiver on a channel wait"
+        return BodyError.OutsideSlice
+    }
+    let args: []ast::ExprRef = call_args(arena, node)
+    let row: ?u32 = t.named_index()
+    if row == null {
+        panic("an endpoint without a type row")
+    }
+    var check = ChannelCheck{ node: node, line: line, item: null, capability: !send }
+    if send {
+        check.item = input.types.row(row).args[0]
+    }
+    let callee: String = check.callee()
+    let count: usize
+    if send {
+        count = 2
+    } else {
+        count = 1
+    }
+    let text: String = source_of(src, arena, object)
+    if receiver_arrow(arena, node) {
+        let receiver: String
+        let generic: String
+        if send {
+            receiver = "out"
+            generic = "std::Sender<T>"
+        } else {
+            receiver = "from"
+            generic = "std::Receiver<T>"
+        }
+        var fixed: String = "${text}.${name}("
+        for i, arg in args {
+            if borrowed_mut(arena, arg) != null || own_mark(arena, arg) != null {
+                w.refused = "a marked argument competing with an arrow on a channel wait"
+                return BodyError.OutsideSlice
+            }
+            if i > 0 {
+                fixed->append(", ")
+            }
+            if send && i == 0 && try w->arrow_send_owns(src, arena, input, arg) {
+                fixed->append("own ")
+            }
+            fixed->append(source_of(src, arena, arg))
+        }
+        diags->add(
+            src,
+            written.start,
+            "extra-arrow",
+            "`${callee}` is declared on a read-only value, `fn (${receiver}: ${generic}).${name}(…)`, so it is called with `.`: `->` marks a call that may change the value it is called on",
+            "write `${fixed})`",
+        )
+    }
+    let named: ?CallStart = try w->named_channel_wait(src, arena, node, args, send, line, mut diags)
+    if named != null {
+        match named {
+            CallStart.Alone => {
+                w->push_alone(arena, named.alone, named.first)
+                return true
+            }
+            CallStart.Failed => return false
+            _ => panic("a keyword fix resolved a channel call")
+        }
+    }
+    if args.len() + 1 == count {
+        var head: String = "${text}.${name}("
+        if send {
+            head->append("${source_of(src, arena, args[0])}, ")
+        }
+        diags->add(
+            src,
+            e.start,
+            "argument-count",
+            "`${callee}` waits, and takes what it waits on as its last argument, a capability (`io` or `cpu`), and is given nothing",
+            "write `${head}${w.wait_capability(src)})`",
+        )
+        return false
+    }
+    if args.len() != count {
+        w.refused = "a channel wait with other than the right arity or just the capability missing"
+        return BodyError.OutsideSlice
+    }
+    return try w->channel_next(src, arena, input, check, mut diags)
+}
+
+/// The arrow fix also marks a moving payload passed from a place. For this
+/// diagnostic, only a bare local or a literal can settle that question.
+fn (w: mut BodyWorkspace)->arrow_send_owns(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    arg: ast::ExprRef,
+) bool!BodyError {
+    let k: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+    match k {
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(src, src.spelling(k.text))
+            return local != null && !input.types.is_plain(w.decls[local].type)
+        }
+        ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.Char => return false
+        _ => {
+            w.refused = "an arrow on a send with a payload other than a bare name or scalar literal"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// The single named receive operand can be made positional without reordering
+/// any evaluation. Other keyword fixes need the general argument-order check.
+fn (w: mut BodyWorkspace)->named_channel_wait(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    args: []ast::ExprRef,
+    send: bool,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    for arg in args {
+        let k: ast::ExprKind = arena.expr(arg).kind
+        match k {
+            ast::ExprKind.NamedArg => {
+                if send || args.len() != 1 || k.name.text(src) != "capability" {
+                    w.refused = "a named channel argument needing argument reordering or parameter lookup"
+                    return BodyError.OutsideSlice
+                }
+                let call: ast::Expr = arena.expr(node)
+                let written: ast::Expr = arena.expr(arg)
+                let start: usize = usize(call.start)
+                let before: String = src.text[start..<usize(written.start)]
+                let after: String = src.text[usize(written.end)..<usize(call.end)]
+                let text: String = "${before}${source_of(src, arena, k.value)}${after}"
+                try w->habit_edit_here(arena, node)
+                let fix: HabitFix = HabitFix.whole(src, arena, node, text)
+                var error: diag::Diagnostic = habit_error(
+                    src,
+                    call.start,
+                    "named-argument",
+                    "`std::Receiver<T>.receive` takes its arguments by position: there are no keyword arguments, as `capability = …`",
+                    fix.words,
+                )
+                error.kept = fix.kept
+                error.edit = own fix.edit
+                return try w->habit_after_args(arena, node, [k.value], line, own error, mut diags)
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn method_name(e: ast::Expr) ast::Name {
+    match e.kind {
+        ast::ExprKind.MethodCall => return e.kind.name
+        _ => panic("a channel method with no method name")
+    }
+}
+
+/// The full installed call checker still owns adaptation to `Capability`.
+/// For a number with no type of its own, the expected interface is the error.
+fn (w: mut BodyWorkspace)->channel_next(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    check: ChannelCheck,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let arg: ast::ExprRef = call_args(arena, check.node)[check.position()]
+    let item: ?checked::Type = check.item
+    let e: ast::Expr = arena.expr(arg.strip_parens(arena))
+    if !check.capability && (item == null || !scalar(item)) {
+        w.refused = "a sent value whose payload needs non-scalar ownership or coercion"
+        return BodyError.OutsideSlice
+    }
+    var hint: ?checked::Type = null
+    match e.kind {
+        ast::ExprKind.Int => {
+            if e.kind.c != null {
+                w.refused = "a C integer passed to a channel wait"
+                return BodyError.OutsideSlice
+            }
+            if check.capability {
+                diags->add(
+                    src,
+                    e.start,
+                    "type-mismatch",
+                    "expected a `std::Capability`, found a number",
+                    capability_pass_fix("std::Capability"),
+                )
+                return false
+            }
+            if (
+                item == null
+                || !item.is_int()
+                || !Exact.literal(e.kind.magnitude, e.kind.negative).fits(item)
+            ) {
+                w.refused = "a channel payload literal needing a range or shape fix"
+                return BodyError.OutsideSlice
+            }
+            hint = item
+        }
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(e.kind.text)
+            let local: ?usize = w.find_local(src, name)
+            if local != null && input.types.capability(w.decls[local].type) != null {
+                w.refused = "a channel wait with a capability (installed call and paired-end flow are not checked)"
+                return BodyError.OutsideSlice
+            }
+            if local == null && (name == "io" || name == "cpu" || name == "capability") {
+                w.refused = "a missing named capability with an argument-specific fix"
+                return BodyError.OutsideSlice
+            }
+        }
+        ast::ExprKind.Bool => {}
+        _ => {
+            w.refused = "a channel wait argument other than a bare name or scalar literal, including derived or bounded capabilities"
+            return BodyError.OutsideSlice
+        }
+    }
+    w.frames->push(CheckFrame.ChannelArg{ call: check })
+    w.frames->push(CheckFrame.Expr{ node: arg, hint: hint, cond: false })
+    return true
+}
+
+fn (w: mut BodyWorkspace)->channel_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    check: ChannelCheck,
+    v: checked::ExprId,
+    value: mut ?checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let t: checked::Type = out.expr(v).type
+    let written: ast::ExprRef = call_args(arena, check.node)[check.position()]
+    let arg: ast::Expr = arena.expr(written)
+    if t != checked::ERR && !scalar(t) {
+        w.refused = "an argument to a channel wait needing non-scalar adaptations or type fixes"
+        return BodyError.OutsideSlice
+    }
+    if check.capability {
+        if t != checked::ERR {
+            let actual: String = input.types.type_name(t)
+            diags->add(
+                src,
+                arg.start,
+                "type-mismatch",
+                "`${check.callee()}` takes a `std::Capability` for `capability`, but this is ${diag::an(actual)}",
+                capability_pass_fix("std::Capability"),
+            )
+        }
+    } else {
+        let item: ?checked::Type = check.item
+        if item == null {
+            panic("a send without a payload type")
+        }
+        if t != item && t != checked::ERR {
+            let ty: String = input.types.type_name(item)
+            let actual: String = input.types.type_name(t)
+            let fix: ?String = scalar_arg_fix(
+                src,
+                arena,
+                arena.expr(check.node),
+                written,
+                item,
+                t,
+                ty,
+            )
+            if fix == null {
+                w.refused = "a mismatched channel payload with no scalar conversion"
+                return BodyError.OutsideSlice
+            }
+            diags->add(
+                src,
+                arg.start,
+                "type-mismatch",
+                "`${check.callee()}` takes ${diag::an(ty)} for `x` in this call, where `T` is ${diag::an(ty)}, but this is ${diag::an(actual)}",
+                fix.clone(),
+            )
+        }
+        var next: ChannelCheck = check
+        next.capability = true
+        if try w->channel_next(src, arena, input, next, mut diags) {
+            return
+        }
+    }
+    if !check.line {
+        value.* = w->err(mut out)
+    }
+}
