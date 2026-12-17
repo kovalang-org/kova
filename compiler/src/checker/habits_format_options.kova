@@ -1,0 +1,382 @@
+//! Translation of foreign placeholder options. An unsupported or observably
+//! different option gets advice rather than a replacement.
+
+import std
+import std::ascii
+import std::math
+import kova_selfhost::checked
+
+enum FormatStyle implements std::Equality {
+    Percent,
+    Braces,
+    Python,
+    Zig,
+    Sprint,
+    Sprintln,
+}
+
+enum FormatTakes {
+    Any,
+    Int,
+    Unsigned,
+    Number,
+    Text,
+    Bool,
+}
+
+fn (takes: FormatTakes).fits(t: checked::Type) bool {
+    match takes {
+        FormatTakes.Any => return true
+        FormatTakes.Int => return t.is_int()
+        FormatTakes.Unsigned => return t.is_int() && !t.is_signed()
+        FormatTakes.Number => return t.is_number()
+        FormatTakes.Text => return t == checked::STRING
+        FormatTakes.Bool => return t == checked::BOOL
+    }
+}
+
+struct ForeignOptions {
+    fill: ?u8 = null,
+    align: ?u8 = null,
+    plus: bool = false,
+    alternate: bool = false,
+    zero: bool = false,
+    width: String = "",
+    places: ?String = null,
+    kind: String = "",
+    float: bool = false,
+    takes: FormatTakes = FormatTakes.Any,
+}
+
+fn (o: ForeignOptions).empty() bool {
+    return (
+        o.align == null
+        && !o.plus
+        && !o.alternate
+        && !o.zero
+        && o.width == ""
+        && o.places == null
+        && o.kind == ""
+    )
+}
+
+/// Write one placeholder. Check the source language's type-dependent semantics
+/// before emitting its options in interpolation order.
+fn write_format_hole(
+    out: mut String,
+    written: String,
+    literal: ?String,
+    t: checked::Type,
+    style: FormatStyle,
+    o: own ForeignOptions,
+) bool {
+    if o.empty() && literal != null {
+        append_format_literal(mut out, literal)
+        return true
+    }
+    if t != checked::ERR && !o.takes.fits(t) {
+        return false
+    }
+    if (
+        o.kind.ends_with("?")
+        && (o.align != null || o.plus || o.zero || o.width != "" || o.places != null)
+    ) {
+        return false
+    }
+    var opts: ForeignOptions = own o
+    if style == FormatStyle.Python {
+        if (
+            (t == checked::BOOL && !opts.empty())
+            || (opts.places != null && !opts.float && t != checked::STRING)
+            || (opts.zero && opts.align != null)
+        ) {
+            return false
+        }
+    } else if style == FormatStyle.Zig {
+        if opts.places != null {
+            if !t.is_int() && t != checked::STRING {
+                return false
+            }
+            opts.places = null
+        }
+        if (t.is_signed() && opts.width != "") || (opts.zero && !(t.is_int() && !t.is_signed())) {
+            return false
+        }
+    }
+    let cast_float: bool = t.is_int() && opts.places != null && opts.float
+    if t.is_int() && !opts.float {
+        opts.places = null
+    }
+    if t.is_signed() && opts.kind.len() > 0 && one_of_format_bytes("xXob", opts.kind[0]) {
+        return false
+    }
+    let has_options: bool = !opts.empty()
+    var align: ?u8 = opts.align
+    if opts.zero {
+        align = null
+    } else if align == null && opts.width != "" {
+        if t == checked::ERR && style != FormatStyle.Zig {
+            return false
+        }
+        align = '<'
+        if style == FormatStyle.Zig || t.is_number() {
+            align = '>'
+        }
+    }
+    out->append("\${")
+    if cast_float {
+        out->append("f64(${written})")
+    } else {
+        out->append(written)
+    }
+    if has_options {
+        out->append(":")
+        if align != null {
+            if opts.fill != null {
+                out->push(opts.fill)
+            }
+            out->push(align)
+        }
+        if opts.plus {
+            out->append("+")
+        }
+        if opts.alternate {
+            out->append("#")
+        }
+        if opts.zero {
+            out->append("0")
+        }
+        out->append(opts.width)
+        let places: ?String = opts.places
+        if places != null {
+            out->append(".${places}")
+        }
+        out->append(opts.kind)
+    }
+    out->append("}")
+    return true
+}
+
+fn one_of_format_bytes(set: String, byte: u8) bool {
+    for b in set.bytes() {
+        if b == byte {
+            return true
+        }
+    }
+    return false
+}
+
+fn format_digits(text: String, start: usize) usize {
+    var i: usize = start
+    for i < text.len() && ascii::is_digit(text[i]) {
+        i += 1
+    }
+    return i
+}
+
+/// Read a written decimal index or a toFixed precision. The reference
+/// accepts a leading sign and ignores interior digit separators.
+fn format_decimal(text: String) ?usize {
+    let sign: ?u8 = text.get(0)
+    let start: usize
+    if sign == '+' || sign == '-' {
+        start = 1
+    } else {
+        start = 0
+    }
+    let digits: String = text[start..]
+    if digits == "" || digits.starts_with("_") || digits.ends_with("_") {
+        return null
+    }
+    var n: usize = 0
+    for b in digits.bytes() {
+        if b == '_' {
+            continue
+        }
+        if !ascii::is_digit(b) {
+            return null
+        }
+        let tens: ?usize = math::checked_mul(n, 10)
+        if tens == null {
+            return null
+        }
+        let next: ?usize = math::checked_add(tens, usize(b - '0'))
+        if next == null {
+            return null
+        }
+        n = next
+    }
+    if sign == '-' && n != 0 {
+        return null
+    }
+    return n
+}
+
+fn (o: mut ForeignOptions)->read_brace_options(spec: String, style: FormatStyle) bool {
+    let zig: bool = style == FormatStyle.Zig
+    var at: usize = 0
+    if spec.len() >= 2 && one_of_format_bytes("<^>", spec[1]) && spec[0] < 128 {
+        o.fill = spec[0]
+        o.align = spec[1]
+        at = 2
+    } else if spec.len() >= 1 && one_of_format_bytes("<^>", spec[0]) {
+        o.align = spec[0]
+        at = 1
+    }
+    if !zig && (spec.get(at) == '+' || spec.get(at) == '-') {
+        o.plus = spec[at] == '+'
+        at += 1
+    }
+    if !zig && spec.get(at) == '#' {
+        o.alternate = true
+        at += 1
+    }
+    if spec.get(at) == '0' {
+        o.zero = true
+        at += 1
+    }
+    var end: usize = format_digits(spec, at)
+    if end == at {
+        for end < spec.len() && name_byte(spec[end]) {
+            end += 1
+        }
+        if spec.get(end) == '$' {
+            end += 1
+        } else {
+            end = at
+        }
+    } else if spec.get(end) == '$' {
+        return false
+    }
+    o.width = spec[at..<end].clone()
+    at = end
+    if spec.get(at) == '.' {
+        end = format_digits(spec, at + 1)
+        if end == at + 1 {
+            return false
+        }
+        o.places = spec[(at + 1)..<end].clone()
+        at = end
+    }
+    if zig {
+        return at == spec.len()
+    }
+    let kind: String = spec[at..]
+    match kind {
+        "x", "X", "o", "b" => {
+            if style == FormatStyle.Python && o.alternate && kind == "X" {
+                return false
+            }
+            o.kind = kind.clone()
+            o.takes = FormatTakes.Int
+        }
+        "e", "E" => {
+            if style == FormatStyle.Python {
+                return false
+            }
+            o.kind = kind.clone()
+            o.takes = FormatTakes.Number
+        }
+        "?", "x?", "X?" => o.kind = kind.clone()
+        "f", "F" => {
+            if o.places == null {
+                o.places = "6"
+            }
+            o.float = true
+            o.takes = FormatTakes.Number
+        }
+        "d" => o.takes = FormatTakes.Int
+        "s" => o.takes = FormatTakes.Text
+        "" => {}
+        _ => return false
+    }
+    return true
+}
+
+/// Parse after the percent sign. Every unsupported conversion in these calls
+/// takes the same advice path, so only successful scans need to return an end.
+fn read_percent_options(s: String, start: usize, o: mut ForeignOptions) ?usize {
+    var k: usize = start
+    var left: bool = false
+    for k < s.len() {
+        match s[k] {
+            '-' => left = true
+            '+' => o.plus = true
+            '0' => o.zero = true
+            '#', ' ' => return null
+            _ => break
+        }
+        k += 1
+    }
+    let width: usize = k
+    k = format_digits(s, k)
+    o.width = s[width..<k].clone()
+    if s.get(k) == '.' {
+        let places: usize = k + 1
+        k = format_digits(s, places)
+        if k == places {
+            o.places = "0"
+        } else {
+            o.places = s[places..<k].clone()
+        }
+    }
+    // C length modifiers only precede another letter, leaving Go's q and t as verbs.
+    for k + 1 < s.len() && one_of_format_bytes("hlLqjzt", s[k]) && ascii::is_letter(s[k + 1]) {
+        k += 1
+    }
+    if k == s.len() {
+        return null
+    }
+    if left {
+        o.align = '<'
+        o.zero = false
+    } else if o.width != "" && !o.zero {
+        o.align = '>'
+    }
+    let verb: u8 = s[k]
+    match verb {
+        'd', 'i', 'u' => {
+            if o.places != null {
+                return null
+            }
+            o.takes = FormatTakes.Int
+            if verb == 'u' {
+                o.takes = FormatTakes.Unsigned
+            }
+        }
+        's', 'v' => {
+            if o.plus || (verb == 'v' && o.places != null) {
+                return null
+            }
+        }
+        't' => {
+            if o.plus || o.places != null {
+                return null
+            }
+            o.takes = FormatTakes.Bool
+        }
+        'f', 'F' => {
+            if o.places == null {
+                o.places = "6"
+            }
+            o.float = true
+            o.takes = FormatTakes.Number
+        }
+        'x', 'X', 'o', 'b' => {
+            if o.places != null {
+                return null
+            }
+            o.kind = s[k..<(k + 1)].clone()
+            o.takes = FormatTakes.Int
+        }
+        'q' => {
+            if o.places != null {
+                return null
+            }
+            o.kind = "?"
+            o.takes = FormatTakes.Text
+        }
+        _ => return null
+    }
+    return k + 1
+}
