@@ -85,10 +85,14 @@ def actions(path, lane_root=None, *, checks_only=False):
 
 def unported(fields):
     if fields['exit'] == b'3':
-        # Thin check refuses the whole attempt, with no result on stdout.
-        if fields['stdout']:
+        # Thin check refuses the whole attempt, with no result on stdout. A terminal
+        # run shows both streams as one, on stdout, with CRLF line ends.
+        if 'tty' in fields:
+            line = fields['stdout'].removesuffix(b'\r\n')
+        elif fields['stdout']:
             return ''
-        line = fields['stderr'].removesuffix(b'\n')
+        else:
+            line = fields['stderr'].removesuffix(b'\n')
         reason, _, site = line.removeprefix(b'unported: ').rpartition(b' at ')
         if line.startswith(b'unported: ') and not (b'\n' in line or b'\r' in line) and reason.strip() and site.strip():
             return reason.decode(errors='replace')
@@ -166,10 +170,14 @@ def case_rows(prefix, a, b, windows):
     # A refused candidate action leaves the copy as it was, while the reference's may
     # edit it (`check --apply`). Until both sides' copies agree again, a later action
     # starts from other files: its difference says nothing about the candidate.
-    drift, candidate_files = '', None
+    # Likewise a refused action never writes the scratch file a later action reads.
+    drift, refused, candidate_files = '', '', None
     for key in dict.fromkeys((*a, *b)):
         reference, candidate = a.get(key), b.get(key)
         verdict = classify(reference, candidate, windows)
+        if refused and verdict[2] == 'missing input from a prior action':
+            verdict = 'unported', '', f'input not written by the refused `{refused}`'
+        refused = key[1] if verdict[0] == 'unported' else refused
         # A skipped candidate action ran nothing and kept the files it had.
         candidate_files = workspace(candidate) if candidate and not candidate.skip else candidate_files
         reference_files = workspace(reference)

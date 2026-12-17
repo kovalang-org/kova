@@ -26,6 +26,11 @@ class CasesRunner(unittest.TestCase):
         self.assertEqual(classify(ok, named, None), ('unported', '', 'map literal'))
         thin = Action(argv, {'exit': b'3', 'stdout': b'', 'stderr': b'unported: map literal at a:1:5\n'})
         self.assertEqual(classify(ok, thin, None), ('unported', '', 'map literal'))
+        terminal = {'exit': b'3', 'stderr': b'', 'tty': b'0 steps typed; terminal restored: true'}
+        shown = Action(argv, terminal | {'stdout': b'unported: map literal at a:1:5\r\n'})
+        self.assertEqual(classify(ok, shown, None), ('unported', '', 'map literal'))
+        for stdout in (b'', b'unported: map literal at a:1:5\n', b'hi\r\nunported: map literal at a:1:5\r\n'):
+            self.assertEqual(classify(ok, Action(argv, terminal | {'stdout': stdout}), None)[0], 'differs')
         for stderr in (b'', b'unported: \n', b'unported: map literal\n',
                        b'error: earlier diagnostic\nunported: map at a:1:5\n'):
             self.assertEqual(classify(ok, Action(argv, thin.fields | {'stderr': stderr}), None),
@@ -135,6 +140,22 @@ class CasesRunner(unittest.TestCase):
         # A candidate that ran and wrote other files differs itself; so may what follows.
         candidate[('check', '--apply', 1)] = act('check --apply', {'exit': b'0'}, old)
         self.assertEqual([row[0] for row in rows(candidate)], ['equal', 'differs', 'differs', 'equal', 'differs'])
+
+    def test_input_a_refused_action_never_wrote_is_not_a_difference(self):
+        ok = {'exit': b'0', 'stdout': b'1: a\n', 'stderr': b''}
+        refused = {'exit': b'1', 'stdout': b'', 'stderr': b'a:1:5: error[unported]: map literal\n'}
+        run = ['<kova>', 'run']
+        reference = {('run', 'write', 1): Action(run, ok), ('run', 'read', 1): Action(run, ok)}
+        missing = Action(run, {}, 'missing input from a prior action')
+
+        def rows(writer):
+            return [row[5:] for row in case_rows(('absent', 'c'), reference, {('run', 'write', 1): writer,
+                                                                              ('run', 'read', 1): missing}, None)]
+
+        self.assertEqual(rows(Action(run, refused)), [('unported', '', 'map literal'),
+                                                      ('unported', '', 'input not written by the refused `write`')])
+        # A writer that ran and wrote nothing: the missing input is the candidate's difference.
+        self.assertEqual([row[0] for row in rows(Action(run, ok))], ['equal', 'differs'])
 
     def test_no_crash_requires_completed_checks_and_well_formed_refusals(self):
         fields = {'exit': b'1', 'stdout': b'a:1:1: error[unknown-name]: no such name\n', 'stderr': b''}
