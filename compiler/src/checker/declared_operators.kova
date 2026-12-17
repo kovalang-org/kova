@@ -4,7 +4,8 @@
 //! left value, and stands for any number type: one number type scales a
 //! given left type with each operator, and a number of another type is
 //! reported. `k * v` uses the declared `v * k`, the operands evaluated as
-//! written. A declared operator is a call of its function.
+//! written. A comparison calls `==` or `<` and may negate the result;
+//! reversal changes which parameter receives each operand, not when it runs.
 //!
 //! The declarations are taken as declared: the checks a declaration has of
 //! its own are made where it is declared.
@@ -18,8 +19,6 @@ pub struct DeclaredOperator {
     pub op: ast::Operator,
     /// As messages name it: `Meters + Meters`, `-Meters`.
     pub name: String,
-    /// Where its declaration starts.
-    pub start: u32,
     pub callee: Callee,
 }
 
@@ -208,7 +207,7 @@ fn (w: BodyWorkspace).applies_itself(
     r: ?ast::ExprRef,
     diags: mut diag::DiagnosticList,
 ) bool {
-    if d.start != input.span.start {
+    if !w.in_operator || d.callee.slot != input.fact_key.ordinal {
         return false
     }
     let a: ?usize = w.parameter_number(src, arena, l)
@@ -299,6 +298,172 @@ fn (w: mut BodyWorkspace)->declared_binary(
         return w->err(mut out)
     }
     return w->operator_call(mut out, src, input, d, b.at, [left, right], found.reversed)
+}
+
+const EQUALITY_IFACE: u8 = 1 << 0
+const ORDER_IFACE: u8 = 1 << 1
+
+/// The interface that fixes a concrete record comparison's signature. The
+/// interface bits come from declaration collection, not from call reach.
+pub fn (types: TypeStore).comparison_interface(op: ?ast::Operator, t: checked::Type) ?String {
+    if op != ast::Operator.Eq && op != ast::Operator.Lt {
+        return null
+    }
+    let i: ?u32 = t.named_index()
+    if i == null || i < types.frozen_len() {
+        return null
+    }
+    let bits: u8 = types.row(i).std_ifaces
+    if op == ast::Operator.Eq && (bits & EQUALITY_IFACE) != 0 {
+        return "std::Equality"
+    }
+    if op == ast::Operator.Lt && (bits & ORDER_IFACE) != 0 {
+        return "std::Order"
+    }
+    return null
+}
+
+/// A comparison on its own parameters, even twice on the same parameter or
+/// with the sides exchanged, calls itself without making progress.
+fn (w: mut BodyWorkspace)->recursive_comparison(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    d: DeclaredOperator,
+    b: PendingBinary,
+    record: u32,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    if !w.in_operator || d.callee.slot != input.fact_key.ordinal {
+        return false
+    }
+    let l: ?usize = w.parameter_number(src, arena, b.lhs)
+    let r: ?usize = w.parameter_number(src, arena, b.rhs)
+    if l == null || l >= 2 || r == null || r >= 2 {
+        return false
+    }
+    let params: []ParamType = d.callee.types.params
+    let symbol: String = b.op.symbol()
+    for field in input.types.row(record).fields {
+        let t: checked::Type = field.type
+        if t.is_number() || (d.op == ast::Operator.Eq && t == checked::BOOL) {
+            let field_name: String = field.name
+            diags->add(
+                src,
+                b.at,
+                "recursive-operator",
+                "`${symbol}` on `${params[l].name}` and `${params[r].name}` applies `${d.name}` to its own parameters, so it can recurse without progress",
+                "compare their fields, as in `${params[0].name}.${field_name} ${symbol} ${params[1].name}.${field_name}`",
+            )
+            return true
+        }
+        if t != checked::BOOL {
+            break
+        }
+    }
+    w.refused = "a recursive comparison whose field advice is outside the scalar slice"
+    return BodyError.OutsideSlice
+}
+
+/// A written comparison reading two bindings of the same concrete record
+/// type. Computed operands need the comparison's cross-operand borrow check.
+/// The primitive and compiler-written comparison paths stay separate.
+fn (w: mut BodyWorkspace)->declared_comparison(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    b: PendingBinary,
+    left: checked::ExprId,
+    right: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let form: ?ast::Comparison = ast::Operator.comparison(b.op)
+    if form == null || input.operators.len() == 0 {
+        return null
+    }
+    let lt: checked::Type = out.expr(left).type
+    let rt: checked::Type = out.expr(right).type
+    let failed: bool = lt == checked::ERR || rt == checked::ERR
+    if lt != rt && !failed {
+        return null
+    }
+    let t: checked::Type
+    if lt == checked::ERR {
+        t = rt
+    } else {
+        t = lt
+    }
+    let record: ?u32 = input.record_row(t)
+    if (
+        record == null
+        || input.types.moves(t)
+        || input.types.comparison_interface(form.base, t) == null
+    ) {
+        return null
+    }
+    // The other operand is eligible. Preserve the operand's diagnostic without
+    // trying to select a comparison or sending the record to the scalar path.
+    if failed {
+        return w->err(mut out)
+    }
+    let found: ?usize = find(input.operators, form.base, t, t)
+    if found == null {
+        return null
+    }
+    let d: DeclaredOperator = input.operators[found]
+    let callee: Callee = d.callee
+    let params: []ParamType = callee.types.params
+    if (
+        callee.types.ret != checked::BOOL
+        || callee.view != null
+        || callee.place != checked::ResultPlace.None
+        || params[0].owned
+        || params[0].writable
+        || params[1].owned
+        || params[1].writable
+    ) {
+        w.refused = "a comparison signature outside the read-only boolean slice"
+        return BodyError.OutsideSlice
+    }
+    if w.in_constant {
+        w.refused = "a constant calling a declared comparison"
+        return BodyError.OutsideSlice
+    }
+    if w.read_of(out, left) == null || w.read_of(out, right) == null {
+        w.refused = "a declared comparison on operands other than binding reads"
+        return BodyError.OutsideSlice
+    }
+    if try w->recursive_comparison(src, arena, input, d, b, record, mut diags) {
+        return w->err(mut out)
+    }
+    // The conformance makes even a private operator visible across modules,
+    // but it cannot make a declaration from a test file visible to ordinary code.
+    if !callee.access.visible_from(src) {
+        diags->add(
+            src,
+            b.at,
+            "operator-private",
+            "`${d.name}` is not visible here",
+            "move the declaration out of the test file",
+        )
+        return w->err(mut out)
+    }
+    let call: checked::ExprId = w->operator_call(
+        mut out,
+        src,
+        input,
+        d,
+        b.at,
+        [left, right],
+        form.reversed,
+    )
+    if form.negate {
+        return out->add_expr(
+            checked::Expr{ type: checked::BOOL, kind: checked::ExprKind.Not{ operand: call }, .. },
+        )
+    }
+    return call
 }
 
 /// `-v` through the `-` the file declares for `v`'s type; null when it

@@ -1,0 +1,111 @@
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::seam
+
+/// Require the named diagnostics in the ordered tape, then change one of each.
+pub fn check_comparison_diagnostics(
+    items: mut List<diag::Diagnostic>,
+    expected: String,
+    skipped: u32,
+    last: bool,
+) {
+    if skipped != 0 || items.len() != 3 + 2 * usize(last) {
+        panic("missing comparison diagnostics")
+    }
+    for code in ["operator-private", "recursive-operator"] {
+        if code == "recursive-operator" && !last {
+            continue
+        }
+        var found: bool = false
+        for i in 0..<items.len() {
+            if items[i].name != code {
+                continue
+            }
+            let original: String = mem::replace(mut items[i].name, "changed-comparison")
+            let differs: bool = seam::diagnostic_rows(false, items) != expected
+            items[i].name = own original
+            if !differs {
+                panic("a changed comparison diagnostic matched")
+            }
+            found = true
+            break
+        }
+        if !found {
+            panic("missing `${code}` in the comparison receipt")
+        }
+    }
+}
+
+/// Detect changes to result negation, parameter order and operand order independently.
+pub fn check_comparison_tree(
+    bodies: mut checked::Bodies,
+    body: checked::BodyId,
+    decl: seam::FunctionRow,
+    recording: seam::Fixture,
+    key: u64,
+    row: usize,
+) {
+    let stmts: checked::Run<checked::Stmt> = bodies.body(body).stmts
+    var negation: bool = false
+    var reversal: bool = false
+    for i in 0..<stmts.count {
+        let stmt: checked::Stmt = bodies.stmt(checked::StmtId{ index: stmts.start + i })
+        let value: ?checked::ExprId
+        match stmt {
+            checked::Stmt.Local => value = stmt.value
+            _ => continue
+        }
+        if value == null {
+            continue
+        }
+        let original: checked::Expr = bodies.expr(value)
+        var changes: [2]?checked::Expr = [null, null]
+        match original.kind {
+            checked::ExprKind.Not => {
+                if negation {
+                    continue
+                }
+                changes[0] = bodies.expr(original.kind.operand)
+                negation = true
+            }
+            checked::ExprKind.Call => {
+                let call: checked::Call = original.kind.call
+                if reversal || !call.reversed {
+                    continue
+                }
+                var changed: checked::Expr = original
+                var reordered: checked::Call = call
+                reordered.reversed = false
+                changed.kind = checked::ExprKind.Call{ call: reordered }
+                changes[0] = changed
+
+                let args: []checked::ExprId = bodies.item_run(call.args)
+                let swapped: [2]checked::ExprId = [args[1], args[0]]
+                reordered = call
+                reordered.args = bodies->add_items(swapped)
+                changed.kind = checked::ExprKind.Call{ call: reordered }
+                changes[1] = changed
+                reversal = true
+            }
+            _ => continue
+        }
+        for changed in changes {
+            if changed == null {
+                continue
+            }
+            bodies->set_expr(value, changed)
+            let encoded: seam::Encoded = seam::encode_function(bodies, body, decl)
+            bodies->set_expr(value, original)
+            let control: seam::Comparison!seam::WireError = encoded.compare_row(
+                recording, seam::SECTION_FUNCTIONS, key, row,
+            )
+            if control.error != null || control.first == null {
+                panic("a changed comparison tree matched")
+            }
+        }
+    }
+    if !negation || !reversal {
+        panic("missing a negated or reversed comparison in the checked tree")
+    }
+}
