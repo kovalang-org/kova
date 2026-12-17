@@ -260,6 +260,46 @@ fn (w: BodyWorkspace).task_own_before_arg(
     }
 }
 
+// Whether a task of `group` can borrow `of`, what an interface argument is made
+// of, until the `}`: a local declared before the block, not a temporary or a
+// plain local of the block. Null where that turns on a place this slice doesn't
+// classify: a projection, which is kept where its object is, or a block local a
+// task keeps through its address (a loop item read in place, a writable name).
+fn (w: BodyWorkspace).kept_for_task(of: checked::Expr, local: ?usize, group: u32) ?bool {
+    match of.kind {
+        checked::ExprKind.Local => {
+            if local == null {
+                return null
+            }
+            if local <= usize(group) {
+                return true
+            }
+            let d: LocalDecl = w.decls[local]
+            if (
+                d.item != null
+                || d.writable_in != null
+                || d.lies.count != 0
+                || d.locked != null
+                || d.param != null
+            ) {
+                return null
+            }
+            return false
+        }
+        checked::ExprKind.Field,
+        checked::ExprKind.ListIndex,
+        checked::ExprKind.Payload,
+        checked::ExprKind.Taken,
+        checked::ExprKind.TakenFrom,
+        checked::ExprKind.Ref,
+        checked::ExprKind.PlaceBound,
+        checked::ExprKind.Moved,
+        checked::ExprKind.Dyn,
+        checked::ExprKind.Upcast => return null
+        _ => return false
+    }
+}
+
 // Keep whole-local borrows on the group's flow only after the statement
 // succeeds. `own` args already moved (or made a temporary) at their turn.
 fn (w: mut BodyWorkspace)->task_borrows(
@@ -312,9 +352,15 @@ fn (w: mut BodyWorkspace)->task_borrows(
         } else if !p.writable {
             match a.kind {
                 checked::ExprKind.Dyn => {
-                    let from: checked::Type = out.expr(a.kind.operand).type
+                    let of: checked::Expr = out.expr(a.kind.operand)
+                    let from: checked::Type = of.type
                     let plain: bool = input.types.is_plain(from)
-                    if plain || local == null || local > usize(task.group) {
+                    let kept: ?bool = w.kept_for_task(of, local, task.group)
+                    if !plain && kept == null {
+                        w.refused = "a task borrowing a projection, or a loop item, view, writable name or lock data of its block, as an interface"
+                        return BodyError.OutsideSlice
+                    }
+                    if plain || kept == false {
                         let copied: String
                         if plain {
                             copied = ", which the task is given a copy of"
