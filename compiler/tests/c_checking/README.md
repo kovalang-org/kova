@@ -12,7 +12,7 @@ Per check it:
   - C record layout columns and the item or pointee of locally interned member types, at the slots assigned by the checker. The layout comparison includes field and member offsets, alignment and held members, but not reachability or the layout cache;
   - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
 
-The only skipped root function rows are `accept.main` (the `try` statement) and `pointers.main` (an ordinary Kova call with a nullable pointer parameter). Each of those fixtures plus `borrow_ok` and `multi_ok` also requires exactly one std `Slice<u8>` equality row, skipped by its source-derived body key. The slice comes from stdout printing or a C byte-array argument. The receipt pins these reasons and keys before opening the checked image. It rejects missing skips, duplicates, other body failures and unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
+The only skipped root function rows are `accept.main` (the `try` statement), `pointers.main` (an ordinary Kova call with a nullable pointer parameter) and `handle_ok.main` (a handle constructor with a field initializer). `accept`, `pointers`, `borrow_ok`, `multi_ok` and `buffers_ok` each require exactly one std `Slice<u8>` equality row, skipped by its source-derived body key. The slice comes from stdout printing or a C byte-array argument. The receipt pins these reasons and keys before opening the checked image. It rejects missing skips, duplicates, other body failures and unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
 
 `programs/pointers` gives C's pointer parameters `null`, string literals and a string `#define` for a `const char *`, a `const uint8_t *` and a `const void *`, and numbers and a `bool`, as locals, literals and sums, C reads through a `const` pointer to them or a `const void *`; it calls `printf` with a format and a number, and with string literals (including a C string `#define`) and `null` among the extra arguments, and drops the pointer `name_of` returns on a line of its own. It also returns that pointer as `?Ptr<u8>`, passes it to `const char *` and `void *` (directly and from a parameter), and holds and passes a `?AnyPtr` returned from C, including as a variadic argument.
 
@@ -28,7 +28,9 @@ The only skipped root function rows are `accept.main` (the `try` statement) and 
 
 `programs/buffers_ok` compares whole read-only and writable C record operands and buffer ranges, including a computed bound. `programs/buffers_err` compares overlapping ranges, an earlier read across a later C write, and a writable list range whose items a later Kova call could move. It also compares operand errors: a missing `mut` takes precedence over a wrong item type, and a wrong writable item type takes precedence over a wrong bound. Computed ranges hold their backing place; two ranges of one array are not treated as separate places. Competing later writes are compared in operand order. Deleting any of these diagnostic rows breaks equality.
 
-Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), writes in variadic calls, indirect writable places reached by indexing or a place-returning call, C pointers borrowed by address or held in package handles, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, bare raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/handle_ok` compares three bodies passing a handle parameter's direct pointer field in place: a `const uint8_t *` read, a variadic argument, and a call passing the same field to both `const uint8_t *` and `void *` alongside a separate `mut` argument. Each writing body must count its call as a change to the `mut` parameter. `programs/handle_err` compares the read-only parameter and receiver diagnostics, a pointer type mismatch that takes precedence over the change check, and both const and variadic arguments held across a later borrow of the handle. Removing any of these diagnostic rows must break the comparison.
+
+Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), explicit `mut` borrows in variadic calls, indirect writable places reached by indexing or a place-returning call, C pointers borrowed by address, handle pointers reached through nested places or used outside a direct C argument, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -47,6 +49,8 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/multi_err "$work/multi_err"
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/buffers_ok "$work/buffers_ok"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/buffers_err "$work/buffers_err"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/handle_ok "$work/handle_ok"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid --release compiler/tests/c_checking/programs/handle_err "$work/handle_err"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
@@ -56,7 +60,8 @@ compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova
     "$work/records/one" main "$work/record_errors/one" - "$work/record_sizes/one" - \
     "$work/borrow_ok/one" write_one,write_bytes,write_pair,main "$work/borrow_err/one" - \
     "$work/multi_ok/one" scalars,arrays,main "$work/multi_err/one" - \
-    "$work/buffers_ok/one" fields,buffers,main "$work/buffers_err/one" -
+    "$work/buffers_ok/one" fields,buffers,main "$work/buffers_err/one" - \
+    "$work/handle_ok/one" inspect,change,extra "$work/handle_err/one" -
 rm -r -- "$work"
 ```
 

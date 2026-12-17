@@ -385,24 +385,42 @@ fn (w: mut BodyWorkspace)->field_read(
         input,
         e,
         out.expr(v).type,
-        false,
+        FieldUse.Read,
         mut diags,
     )
     if field == null {
         return w->err(mut out)
     }
-    return out->add_expr(
-        checked::Expr{
-            type: field.type,
-            kind: checked::ExprKind.Field{ object: v, index: field.index, arm: null },
-            ..
-        },
-    )
+    return field.project(mut out, v, null)
 }
 
 struct MemberField {
     index: u32,
     type: checked::Type,
+}
+
+fn (field: MemberField).project(
+    out: mut checked::Bodies,
+    object: checked::ExprId,
+    origin: ?checked::LocId,
+) checked::ExprId {
+    return out->add_expr(
+        checked::Expr{
+            type: field.type,
+            kind: checked::ExprKind.Field{ object: object, index: field.index, arm: null },
+            origin: origin,
+            ..
+        },
+    )
+}
+
+enum FieldUse {
+    Read,
+    Write,
+    /// A direct read from an already identified handle, passed in place.
+    ForeignPointer {
+        holder: u32,
+    },
 }
 
 /// Lookup and its diagnostics are shared by reads and by paths that write.
@@ -412,7 +430,7 @@ fn (w: mut BodyWorkspace)->member_field(
     input: BodyInput,
     e: ast::Expr,
     t: checked::Type,
-    write: bool,
+    use: FieldUse,
     diags: mut diag::DiagnosticList,
 ) ?MemberField!BodyError {
     let object: ast::ExprRef
@@ -457,7 +475,22 @@ fn (w: mut BodyWorkspace)->member_field(
         )
         return null
     }
-    let s: ?u32 = input.member_index(t)
+    let write: bool
+    let s: ?u32
+    match use {
+        FieldUse.Read => {
+            s = input.member_index(t)
+            write = false
+        }
+        FieldUse.Write => {
+            s = input.member_index(t)
+            write = true
+        }
+        FieldUse.ForeignPointer => {
+            s = use.holder
+            write = false
+        }
+    }
     if s == null {
         w.refused = "a field of a value other than a record of plain data whose fields are integers, `bool`s or such records"
         return BodyError.OutsideSlice

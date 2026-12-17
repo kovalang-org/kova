@@ -8,8 +8,9 @@
 //! variadic call also accept `null` and string literals. A bare raw
 //! pointer goes as it is, including one held in a local or returned from C.
 //!
-//! Places and buffer items stay borrowed through the call. The writes are
-//! published only after the operand turns.
+//! Places and buffer items stay borrowed through the call, after the
+//! operand turns. A handle parameter's direct pointer field passes in place;
+//! C's lack of `const` counts as a write to the handle, not its pointer slot.
 
 import kova_selfhost::ast
 import kova_selfhost::c_table
@@ -226,8 +227,184 @@ fn (w: mut BodyWorkspace)->c_argument_now(
             w.refused = "an interpolated string for a C pointer or variadic argument"
             return BodyError.OutsideSlice
         }
+        ast::ExprKind.Field => {
+            return try w->c_handle_argument(
+                mut out,
+                src,
+                arena,
+                mut input,
+                mut call,
+                ptr,
+                a,
+                mut diags,
+            )
+        }
         _ => return false
     }
+}
+
+/// A package handle with a directly accessible raw pointer. This admits
+/// only borrowed formals, not moves or cleanup of the handle itself.
+fn (input: BodyInput).c_handle_row(t: checked::Type) ?u32 {
+    let row: ?u32 = input.record_row(t)
+    if row == null {
+        return null
+    }
+    for field in input.types.row(row).fields {
+        if !field.is_indirect && input.types.raw_pointee(field.type) != null {
+            if input.types.handle(row) {
+                return row
+            }
+            return null
+        }
+    }
+    return null
+}
+
+/// Check `h.p` without evaluating `h` as a value. There is no arbitrary
+/// base expression to schedule: the field belongs to a parameter of this
+/// body, and the C operand carries the pointer, not the field's address.
+fn (w: mut BodyWorkspace)->c_handle_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: mut PendingForeign,
+    ptr: ?ForeignPointer,
+    a: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let e: ast::Expr = arena.expr(a.strip_parens(arena))
+    let field: ast::ExprKind = e.kind
+    let root: ast::ExprRef
+    match field {
+        ast::ExprKind.Field => {
+            if field.colons || field.arrow != null || field.name.text(src) == "error" {
+                return false
+            }
+            root = field.object.strip_parens(arena)
+        }
+        _ => panic("a C handle argument without a field")
+    }
+    let object: ast::Expr = arena.expr(root)
+    let decl: ?usize
+    match object.kind {
+        ast::ExprKind.Name => decl = w.find_local(src, src.spelling(object.kind.text))
+        _ => return false
+    }
+    if decl == null {
+        return false
+    }
+    let local: LocalDecl = w.decls[decl]
+    let row: ?u32 = input.c_handle_row(local.type)
+    if row == null {
+        return false
+    }
+    if (
+        !local.borrowed_param()
+        || input.view == u32(decl)
+        || w.open_groups.len() != 0
+        || w.task != null
+    ) {
+        w.refused = "a C handle field outside a direct borrow of a parameter"
+        return BodyError.OutsideSlice
+    }
+    let base: checked::ExprId = try w->read_local(
+        mut out,
+        src,
+        input,
+        decl,
+        object.start,
+        mut diags,
+    )
+    let member: ?MemberField = try w->member_field(
+        src,
+        arena,
+        input,
+        e,
+        local.type,
+        FieldUse.ForeignPointer{ holder: row },
+        mut diags,
+    )
+    if member == null {
+        call.ok = false
+        return true
+    }
+    let pointee: ?checked::Type = input.types.raw_pointee(member.type)
+    if pointee == null || input.types.row(row).fields[usize(member.index)].is_indirect {
+        w.refused = "a C handle argument other than a direct raw pointer field"
+        return BodyError.OutsideSlice
+    }
+    if ptr != null && ptr.to != null && ptr.to != pointee {
+        try w.c_wrong_raw_pointer(
+            src,
+            arena,
+            mut input,
+            mut call,
+            ptr,
+            member.type,
+            pointee,
+            mut diags,
+        )
+        return true
+    }
+    if ptr == null || !ptr.read_only {
+        if !local.mutable {
+            w.c_handle_read_only(src, arena, input, call, ptr, a, decl, mut diags)
+            call.ok = false
+            return true
+        }
+        // A write to the pointee changes the handle for `unchanged-mut`,
+        // but doesn't borrow or replace its pointer field.
+        w.decls[decl].writes += 1
+    }
+    let at: checked::LocId = out->add_loc(w.loc(src, e.start))
+    let value: checked::ExprId = member.project(mut out, base, at)
+    w.c_args->push(checked::ForeignArg.Pointer{ value: value })
+    return true
+}
+
+fn (w: BodyWorkspace).c_handle_read_only(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingForeign,
+    ptr: ?ForeignPointer,
+    a: ast::ExprRef,
+    decl: usize,
+    diags: mut diag::DiagnosticList,
+) {
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let x: String = source_of(src, arena, a.strip_parens(arena))
+    let cause: String
+    if ptr == null {
+        cause = "`c::${p.name}` takes `${x}` among its variable arguments, where nothing says C only reads what it points to"
+    } else {
+        let h: ?ForeignHeader = input.c
+        if h == null {
+            panic("a C call in a file without a header")
+        }
+        let what: String = "its ${nth_word(usize(call.next))} value"
+        cause = "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, with no `const`: C may change what `${x}` points to"
+    }
+    let local: LocalDecl = w.decls[decl]
+    let name: String = local_name(src, local)
+    let ty: String = input.type_text(local.type)
+    let receiver: ?diag::Spelling = w.receiver_method
+    let fix: String
+    if decl == 0 && receiver != null {
+        let short: String = src.spelling(receiver)
+        fix = "declare `${short}` on a `mut` value, `fn (${name}: mut ${ty})->${short}(…)`, and call it with `->`"
+    } else {
+        fix = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut`"
+    }
+    diags->add(
+        src,
+        arena.expr(a).start,
+        "c-changes",
+        "${cause}, and `${name}` is read-only here",
+        own fix,
+    )
 }
 
 /// A buffer range uses the same bound checks and checked node as a loop slice.
@@ -407,12 +584,30 @@ fn (w: mut BodyWorkspace)->raw_argument(
         try w->push_raw(v, row.kind)
         return
     }
+    try w.c_wrong_raw_pointer(src, arena, mut input, mut call, ptr, row.type, pointee, mut diags)
+}
+
+/// Type compatibility is checked before any write through a handle's pointer.
+fn (w: BodyWorkspace).c_wrong_raw_pointer(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: mut PendingForeign,
+    ptr: ForeignPointer,
+    t: checked::Type,
+    pointee: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let want: ?checked::Type = ptr.to
+    if want == null {
+        panic("a raw pointer mismatch against `void *`")
+    }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
     let x: String = expr_text(src, arena, a.strip_parens(arena))
     let what: String = "its ${nth_word(usize(call.next))} value"
     let named: String = try ptr.shown(mut input.types)
-    let given: String = input.types.type_name(row.type)
+    let given: String = input.types.type_name(t)
     let h: ?ForeignHeader = input.c
     if h == null {
         panic("a C call in a file without a header")
@@ -422,7 +617,7 @@ fn (w: mut BodyWorkspace)->raw_argument(
         let fresh: String = w.fresh_name(src, input, "typed")
         let to: String = try c_type_name(want)
         let cast: String
-        if row.type.is_optional() {
+        if t.is_optional() {
             cast = "?Ptr<${to}>"
         } else {
             cast = "Ptr<${to}>"
@@ -703,6 +898,10 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
     if w.moves.dead {
         return
     }
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without its header")
+    }
     for k, a in p.args(arena) {
         let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + k)
         let value: checked::ExprId
@@ -715,6 +914,27 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
             checked::ForeignArg.Read => {
                 if input.types.primitive(out.expr(arg.value).type) {
                     continue
+                }
+                value = arg.value
+                items = false
+            }
+            checked::ForeignArg.Pointer => {
+                // An in-place pointer read still holds its field across
+                // later operands. A non-const fixed parameter does not
+                // borrow the field; C may only change the pointee.
+                match out.expr(arg.value).kind {
+                    checked::ExprKind.Field => {}
+                    _ => continue
+                }
+                let param: ForeignParam = h.param_of(input.types, call.function, u32(k))
+                match param {
+                    ForeignParam.Pointer => {
+                        if !param.pointer.read_only {
+                            continue
+                        }
+                    }
+                    ForeignParam.Extra => {}
+                    _ => panic("a raw pointer passed to a C number parameter")
                 }
                 value = arg.value
                 items = false
@@ -755,7 +975,7 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
             // call can move the items, even when it returns only a number.
             c_items_may_move(src, arena, input, a, written, change, mut diags)
         } else {
-            w.c_items_changed(
+            w.c_read_changed(
                 src,
                 arena,
                 input,
@@ -867,7 +1087,11 @@ fn (w: BodyWorkspace).c_borrow_copy(
     if sliced && item != null {
         binding = "${copy}: List<${input.type_text(item)}> = ${x}.clone()"
     } else if plain && item != null {
-        binding = "${copy}: ${input.type_text(item)} = ${x}"
+        if input.types.raw_pointee(item) == null {
+            binding = "${copy}: ${input.type_text(item)} = ${x}"
+        } else {
+            binding = "${copy} = ${x}"
+        }
     } else {
         binding = "${copy} = ${x}.clone()"
     }
@@ -912,7 +1136,7 @@ fn c_items_may_move(
     )
 }
 
-fn (w: BodyWorkspace).c_items_changed(
+fn (w: BodyWorkspace).c_read_changed(
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
