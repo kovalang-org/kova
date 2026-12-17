@@ -65,6 +65,9 @@ pub struct BodyInput {
     /// The package's `export fn`s that take `io`, by name: C's entry of one
     /// is no `c::` name Kova code calls.
     pub io_exports: List<String> = List<String>.new(),
+    /// The interface that gives the function its signature, which a
+    /// parameter it never reads keeps.
+    pub fixed_by: ?String = null,
 }
 
 /// Whether `name` is an `export fn` of the package that takes `io`.
@@ -468,6 +471,10 @@ pub struct BodyWorkspace {
     in_constant: bool = false,
     /// Errors held until the arguments written before them are checked.
     held: List<diag::Diagnostic> = List<diag::Diagnostic>.new(),
+    /// The check's witness tables, in the order its bodies first borrow a
+    /// record as an interface; those from `tables_base` are the body's.
+    tables: List<Witness> = List<Witness>.new(),
+    tables_base: usize = 0,
     /// The names of `c.h` the body's check used, in order, and those its
     /// read made literals.
     c_used: List<ForeignUse> = List<ForeignUse>.new(),
@@ -577,6 +584,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     io: std::Io,
 ) BodyOutcome!BodyError {
     w->reset()
+    w.tables_base = w.tables.len()
     let first_diag: usize = diagnostics.items.len()
     let written: ast::Decl = file.decls[decl]
     let pending: ?ast::Ref<ast::Pending>
@@ -653,7 +661,10 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
-    if !erred {
+    // An error in a body may be what hides a use, so a body with one gets
+    // no warning: one of its own, or one reported before it on its lines,
+    // as a function's signature an interface gives.
+    if !erred && !error_on_lines(source, diagnostics.items[0..<first_diag], input.span) {
         diagnostics.items->append(mem::replace(mut w.warnings.items, List<diag::Diagnostic>.new()))
     }
     let root: checked::Block = walked
@@ -698,6 +709,28 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     return BodyOutcome.Published{ body: body }
 }
 
+/// Whether `diagnostics` holds an error in `source` on a line of `span`.
+fn error_on_lines(source: diag::Source, diagnostics: []diag::Diagnostic, span: checked::Span) bool {
+    if diagnostics.len() == 0 {
+        return false
+    }
+    let first: u32 = source.line_col(span.start).line
+    // The span ends after the closing brace.
+    let last: u32 = source.line_col(span.end - 1).line
+    for d in diagnostics {
+        if (
+            !d.warning
+            && d.name != "format"
+            && d.file == source.name
+            && d.line >= first
+            && d.line <= last
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
 /// Leave the compilation and the diagnostics as they were before the body.
 fn (w: mut BodyWorkspace)->abandon(
     out: mut checked::Bodies,
@@ -712,6 +745,7 @@ fn (w: mut BodyWorkspace)->abandon(
     w.pending->cut(0)
     w.args->cut(0)
     diagnostics.items->keep_first(first_diag)
+    w.tables->keep_first(w.tables_base)
     out->rollback(mark)
 }
 
@@ -756,8 +790,12 @@ fn (w: mut BodyWorkspace)->walk(
                 // A read-only parameter of a record views what the caller
                 // owns; one of a function type is only called.
                 let ty: checked::Type = input.params[i]
-                if !input.local_type(ty) && input.function_type(ty) == null {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type or a record of plain data or that moves"
+                if (
+                    !input.local_type(ty)
+                    && input.function_type(ty) == null
+                    && input.interface_of(ty) == null
+                ) {
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, an interface of the file or a record of plain data or that moves"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -2042,6 +2080,17 @@ fn (w: mut BodyWorkspace)->warn_unused(
             }
             continue
         }
+        let fixed_by: ?String = input.fixed_by
+        if l.param && fixed_by != null {
+            w->warn(
+                source,
+                l.start,
+                "unused-parameter",
+                "the parameter `${name}` is never read",
+                "name it `_`: `${fixed_by}` gives `${input.name}` its signature, which keeps the parameter",
+            )
+            continue
+        }
         if l.param {
             let fix: String
             if l.type == checked::ERR {
@@ -2200,7 +2249,7 @@ fn scalar_type_name(ty: checked::Type) String!BodyError {
 /// The name of `ty`, a scalar or a record of the package, as the source
 /// writes it.
 fn (input: BodyInput).type_text(ty: checked::Type) String {
-    if input.record_row(ty) != null {
+    if input.record_row(ty) != null || input.interface_of(ty) != null {
         return input.types.type_name(ty)
     }
     return number_name(ty)

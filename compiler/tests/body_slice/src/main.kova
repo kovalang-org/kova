@@ -360,6 +360,54 @@ fn one(
             _ => {}
         }
     }
+    // The functions of the file's interfaces, after its own: each attached
+    // to its interface, in the order collection recorded them, which is
+    // their tables' order.
+    let package_types: u32 = table.frozen_len()
+    for at, sig in decls.signatures {
+        let owner: ?u32 = sig.owner
+        if owner == null || owner < package_types {
+            continue
+        }
+        let kind: ?checker::SignatureKind = checker::SignatureKind.of_tag(sig.kind)
+        if kind != checker::SignatureKind.Dispatch && kind != checker::SignatureKind.Required {
+            continue
+        }
+        var types = checker::SignatureTypes{ ret: sig.result, .. }
+        for param in sig.params {
+            types.params->push(
+                checker::ParamType{
+                    name: param.name.clone(),
+                    type: param.type,
+                    writable: param.writable,
+                    owned: param.owned,
+                    start: param.start ?? 0,
+                },
+            )
+        }
+        attached->push(
+            checker::Callee{
+                slot: prefix_functions + u32(at),
+                types: own types,
+                short: sig.short.clone(),
+                owner: owner,
+                on_value: sig.on_value,
+            },
+        )
+    }
+    // Whether each record of the file gives each interface of the file it
+    // implements its functions, after declaration collection and before
+    // any constant or body, as the existing compiler's first pass ends.
+    var signatures = List<checker::PublishedSignature>.new()
+    for sig in decls.signatures {
+        signatures->push(published_signature(sig))
+    }
+    let conformed: checker::Conformance = table.conformance(signatures, src, file, mut diagnostics)
+    let declarations_erred: bool = diagnostics.items.len() != 0
+    try stdout::print(
+        "${dir} check ${check}: conformance checked, ${conformed.left_out.len()} records outside the slice [${join(conformed.left_out)}], ${diagnostics.items.len()} diagnostics\n",
+        io,
+    )
     // What every body of the file reads; each function's own inputs are set
     // before its check.
     var input = checker::BodyInput{
@@ -391,6 +439,12 @@ fn one(
         "${dir} check ${check}: constants worked out, ${refused_constants.len()} outside the slice [${join(refused_constants)}], ${diagnostics.items.len()} diagnostics\n",
         io,
     )
+    if declarations_erred && check == 0 {
+        try stdout::print(
+            "${dir} check ${check}: no body checked: the check stops at its declarations' errors\n",
+            io,
+        )
+    }
     // Every function, joined to its recorded signature by the name's offset,
     // in declaration order. The first check of a refused build stops at the
     // first body with an error.
@@ -420,7 +474,7 @@ fn one(
             _ => continue
         }
         if erred && check == 0 {
-            if constants_erred {
+            if constants_erred && !declarations_erred {
                 try stdout::print(
                     "${dir} check ${check}: no body checked: the check stops at its constants' errors\n",
                     io,
@@ -472,6 +526,12 @@ fn one(
         input.params = params.clone()
         input.result = sig.result
         input.view = sig.view
+        let at: ?usize = signature_at(decls, name_at)
+        if at != null {
+            input.fixed_by = conformed.fixed_by[at].clone()
+        } else {
+            input.fixed_by = null
+        }
         let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
             mut module.bodies,
             mut src,
@@ -618,6 +678,47 @@ fn one(
         io,
     )
     return failures
+}
+
+/// A recorded signature as conformance reads it.
+fn published_signature(sig: seam::SignatureRow) checker::PublishedSignature {
+    var params = List<checker::ParamType>.new()
+    for param in sig.params {
+        params->push(
+            checker::ParamType{
+                name: param.name.clone(),
+                type: param.type,
+                writable: param.writable,
+                owned: param.owned,
+                start: param.start ?? 0,
+            },
+        )
+    }
+    let kind: ?checker::SignatureKind = checker::SignatureKind.of_tag(sig.kind)
+    if kind == null {
+        panic("a recorded signature of no kind")
+    }
+    return checker::PublishedSignature{
+        name: sig.name.clone(),
+        short: sig.short.clone(),
+        owner: sig.owner,
+        on_value: sig.on_value,
+        operator: sig.operator,
+        kind: kind,
+        params: own params,
+        ret: sig.result,
+        view: sig.view,
+        iterator_: sig.iterator_,
+        place: sig.place,
+        misdeclared: sig.misdeclared,
+        type_params: sig.type_params,
+        owner_type_params: sig.owner_type_params,
+        twin: sig.twin,
+        pair: sig.pair,
+        written: sig.written,
+        in_file: sig.in_file && sig.file == 0,
+        name_start: sig.name_start,
+    }
 }
 
 fn join(parts: []String) String {
@@ -1044,6 +1145,7 @@ fn checked_receipt(
     }
     var recorded_unmatched: u32 = 0
     var elsewhere: u32 = 0
+    var dispatch: u32 = 0
     for i, c in claimed {
         if c {
             continue
@@ -1051,6 +1153,14 @@ fn checked_receipt(
         let row: []u8!seam::WireError = f.row(FUNCTIONS, row_key, i)
         if row.error != null {
             panic("invalid checked image row ${i}")
+        }
+        // The function of an interface of the file that calls through the
+        // table: no body, so no body key; its identity names the interface
+        // as a type of the package's root module.
+        let identity: ?String = row_identity(row)
+        if identity != null && identity.starts_with("V") && identity.contains("MA0:") {
+            dispatch += 1
+            continue
         }
         let key: String = row_key_text(row)
         if !key.starts_with("${hex::encode("root")}\t") {
@@ -1062,7 +1172,7 @@ fn checked_receipt(
         try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${key}\n", io)
     }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies with no recorded row\n",
+        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${dispatch} skipped (an interface's function that calls through the table, not written here), ${elsewhere} skipped (another package's), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies with no recorded row\n",
         io,
     )
     return differ + recorded_unmatched + mine_unmatched
@@ -1093,6 +1203,19 @@ fn row_key_text(row: []u8) String {
         }
     }
     return "?"
+}
+
+/// A recorded function row's identity: after its absent pack flags, the
+/// first counted text.
+fn row_identity(row: []u8) ?String {
+    if row.len() < 6 || row[0] != 0 || row[1] != 1 {
+        return null
+    }
+    let n = usize(u32.from_little_endian(row[2..<6]))
+    if 6 + n > row.len() {
+        return null
+    }
+    return String.over(row[6..<(6 + n)]).clone()
 }
 
 /// The recorded function row whose body key is this file and span.

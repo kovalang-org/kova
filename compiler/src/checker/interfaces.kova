@@ -1,0 +1,562 @@
+//! Interfaces: whether each record of the file gives every function of each
+//! interface of the file it implements, with that function's signature
+//! (`conformance`); and, in a body, a value of an interface, whose functions
+//! are called through the table of the value it borrows, and a record's
+//! value borrowed as an interface it implements.
+//!
+//! An interface's functions on a value are signatures attached to it with no
+//! body, the slots of its table, in the order declaration collection gave
+//! them: its own, then `std::Format`'s `format`, which every interface has
+//! and every type gives, its own or the compiler's. Conformance runs once
+//! per check, after declaration collection and before any constant or body:
+//! a record that lacks a function is reported where its line names the
+//! interface, one whose signature differs where the function is declared;
+//! each function an interface fixes this way names it (`fixed_by`), which a
+//! warning about a parameter never read says.
+//!
+//! A record's value where an interface it implements is taken is borrowed
+//! as it: its address, and the table of its functions for that interface
+//! (the witness). Tables are numbered as the existing compiler's instances
+//! number them: in the order the bodies, in function order, first borrow a
+//! record as an interface.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// What declaration collection made a signature for.
+pub enum SignatureKind implements std::Equality {
+    /// A function the file declares.
+    Declared,
+    /// An interface's function on a value, called through the table.
+    Dispatch,
+    /// A constraint's copy on a type parameter.
+    Constraint,
+    /// One an interface requires of the type itself, `fn Self.new()`.
+    Required,
+}
+
+/// The recorded tags of `SignatureKind`, in order.
+pub fn SignatureKind.of_tag(tag: u8) ?SignatureKind {
+    match tag {
+        0 => return SignatureKind.Declared
+        1 => return SignatureKind.Dispatch
+        2 => return SignatureKind.Constraint
+        3 => return SignatureKind.Required
+        _ => return null
+    }
+}
+
+/// A signature as declaration collection published it, as conformance reads
+/// it, by its position in the package's signatures.
+pub struct PublishedSignature {
+    /// As messages name it: `Circle.area`.
+    pub name: String,
+    /// After the dot, of one attached to a type.
+    pub short: String,
+    /// The type it is attached to, by its declaration's index.
+    pub owner: ?u32 = null,
+    pub on_value: bool = false,
+    /// The operator it declares.
+    pub operator: ?ast::Operator = null,
+    pub kind: SignatureKind = SignatureKind.Declared,
+    pub params: List<ParamType> = List<ParamType>.new(),
+    pub ret: ?checked::Type = null,
+    pub view: ?u32 = null,
+    pub iterator_: bool = false,
+    /// Its result is a place: none (0), whole (1) or maybe (2).
+    pub place: u8 = 0,
+    /// It took a value it isn't declared on, which collection reported.
+    pub misdeclared: bool = false,
+    pub type_params: u32 = 0,
+    pub owner_type_params: u64 = 0,
+    pub twin: bool = false,
+    pub pair: ?u32 = null,
+    /// The compiler writes it from a type's declaration.
+    pub written: bool = false,
+    /// Declared in the file checked, at `name_start`; else in `std`.
+    pub in_file: bool = true,
+    pub name_start: u32 = 0,
+}
+
+/// Its type or its result's had an error: that error is the mistake.
+fn (g: PublishedSignature).erred() bool {
+    if g.ret == checked::ERR {
+        return true
+    }
+    for p in g.params {
+        if p.type == checked::ERR {
+            return true
+        }
+    }
+    return false
+}
+
+/// Declared with the shape `want` gives: on a value or not, each parameter's
+/// mode and type (the value's own aside), the result and its view.
+fn (g: PublishedSignature).same_shape(want: PublishedSignature) bool {
+    if g.on_value != want.on_value || g.misdeclared || g.params.len() != want.params.len() {
+        return false
+    }
+    if g.iterator_ != want.iterator_ || g.place != want.place {
+        return false
+    }
+    for k, a in g.params {
+        let b: ParamType = want.params[k]
+        if a.writable != b.writable || a.owned != b.owned {
+            return false
+        }
+        if (k > 0 || !g.on_value) && a.type != b.type {
+            return false
+        }
+    }
+    let r: ?checked::Type = g.ret
+    let s: ?checked::Type = want.ret
+    if (r == null) != (s == null) {
+        return false
+    }
+    if r != null && s != null && r != s {
+        return false
+    }
+    return g.view == want.view
+}
+
+/// What conformance found, by signature position.
+pub struct Conformance {
+    /// The interface each function gives its signature for, as the file
+    /// names it.
+    pub fixed_by: List<?String> = List<?String>.new(),
+    /// The records conformance leaves to a later step of the port, each
+    /// with its reason.
+    pub left_out: List<String> = List<String>.new(),
+}
+
+/// The interfaces of `std` the compiler knows that a record names or writes
+/// a function of: `std::Equality`, `std::Order`, `std::Hash`, `std::Format`
+/// and `std::Clone`, by their bits.
+const STD_FUNCTION_IFACES: u8 = 1 | 2 | 4 | 8 | 32
+
+/// The functions of interface `k`'s table a value calls, by signature
+/// position, in table order.
+fn slots_of(sigs: []PublishedSignature, k: u32) List<u32> {
+    var out = List<u32>.new()
+    for i, g in sigs {
+        if g.owner == k && g.kind == SignatureKind.Dispatch {
+            out->push(u32(i))
+        }
+    }
+    return out
+}
+
+/// The function of type `s` named `short`, declared on it or on its value.
+fn method(sigs: []PublishedSignature, s: u32, short: String) ?u32 {
+    for i, g in sigs {
+        if g.owner == s && g.kind == SignatureKind.Declared && g.short == short {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+/// The function the file declares at `name_start`.
+fn declared_fn(file: ast::File, name_start: u32) ?ast::Fn in file {
+    for d in file.decls {
+        match d {
+            ast::Decl.Func => {
+                if d.value.name.start == name_start {
+                    return d.value
+                }
+            }
+            ast::Decl.Interface => {
+                for f in d.value.fns {
+                    if f.name.start == name_start {
+                        return f
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// The interface the file declares at `name_start`.
+fn declared_iface(file: ast::File, name_start: u32) ?ast::Interface in file {
+    for d in file.decls {
+        match d {
+            ast::Decl.Interface => {
+                if d.value.name.start == name_start {
+                    return d.value
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// Why conformance leaves record `s` out, or null when it checks it.
+fn (types: TypeStore).outside_conformance(
+    sigs: []PublishedSignature,
+    src: diag::Source,
+    file: ast::File,
+    s: u32,
+) ?String {
+    let r: TypeRow = types.row(s)
+    if (r.std_ifaces & STD_FUNCTION_IFACES) != 0 {
+        return "it names `std::Equality`, `std::Order`, `std::Hash`, `std::Format` or `std::Clone`"
+    }
+    for g in sigs {
+        if g.owner != s || g.kind != SignatureKind.Declared {
+            continue
+        }
+        if g.short == "hash" || g.short == "format" || (r.drops && g.short == "clone") {
+            return "it writes a function of an interface of `std`, `${g.short}`"
+        }
+        if g.twin || g.pair != null || g.written {
+            return "a function of it has `#also_mut` or is written by the compiler"
+        }
+    }
+    // `==` and `<` written for it are the functions of `std::Equality` and
+    // `std::Order`.
+    for g in sigs {
+        let op: ?ast::Operator = g.operator
+        if op == null || (op != ast::Operator.Eq && op != ast::Operator.Lt) {
+            continue
+        }
+        for p in g.params {
+            if p.type.named_index() == s {
+                return "it writes `==` or `<`"
+            }
+        }
+    }
+    if r.implemented.len() == 0 {
+        return null
+    }
+    if r.generic != null {
+        return "a generic record that implements an interface"
+    }
+    if r.written_conditions.len() != 0 || r.conditions.len() != 0 {
+        return "its line has a condition"
+    }
+    for k in r.implemented {
+        if k < types.frozen_len() {
+            return "it implements an interface of `std`"
+        }
+        let it: TypeRow = types.row(k)
+        let decl: ?ast::Interface = declared_iface(file, it.name_start)
+        if decl == null {
+            return "it implements an interface of another file"
+        }
+        if decl.extends_.len() != 0 {
+            return "it implements an interface that extends another"
+        }
+        for f in decl.fns {
+            if f.marks.len() != 0 || f.iterator_ || f.place != null || f.operator != null {
+                return "it implements an interface with a function that has a mark, a place or an operator, or is an iterator"
+            }
+            if f.on_self(src) {
+                return "it implements an interface that requires a function of the type itself"
+            }
+            // `Self` beyond the value is bound where it is implemented.
+            let ret: ?ast::Name = f.ret
+            if ret != null && ret.text(src).contains("Self") {
+                return "it implements an interface with a function whose result names `Self`"
+            }
+            for i in 1..<f.params.len() {
+                if f.params[i].type_name.text(src).contains("Self") {
+                    return "it implements an interface with a function whose parameter names `Self`"
+                }
+            }
+        }
+        for g in sigs {
+            if g.owner == k && g.kind != SignatureKind.Dispatch {
+                return "it implements an interface with a function on the type itself"
+            }
+        }
+    }
+    return null
+}
+
+/// A header as a fix writes it, from its parts' texts.
+struct HeaderText {
+    value: String,
+    arrow: bool,
+    name: String,
+    params: List<String> = List<String>.new(),
+    ret: ?String = null,
+    view: ?String = null,
+}
+
+fn (h: HeaderText).render() String {
+    var out = "fn (${h.value})"
+    if h.arrow {
+        out->append("->")
+    } else {
+        out->append(".")
+    }
+    out->append("${h.name}(")
+    for k, p in h.params {
+        if k > 0 {
+            out->append(", ")
+        }
+        out->append(p)
+    }
+    out->append(")")
+    let r: ?String = h.ret
+    if r != null {
+        out->append(" ${r}")
+        let v: ?String = h.view
+        if v != null {
+            out->append(" in ${v}")
+        }
+    }
+    return out
+}
+
+/// `name: mut T`, with the mode its declaration writes.
+fn param_text(p: ast::Param, name: String, type_text: String) String {
+    let mode: String
+    let m: ?ast::Mode = p.mode
+    if m == null {
+        mode = ""
+    } else if m.kind == ast::ModeKind.Mut {
+        mode = "mut "
+    } else {
+        mode = "own "
+    }
+    return "${name}: ${mode}${type_text}"
+}
+
+/// Check that every record of the file gives each interface of the file it
+/// implements every function, with its signature: `sigs` are the package's
+/// signatures in their recorded order, and record `s` of `types` the type
+/// row of index `s`. Records are checked in their table order, each
+/// interface in the order its line names them, each function in table
+/// order.
+pub fn (types: TypeStore).conformance(
+    sigs: []PublishedSignature,
+    src: diag::Source,
+    file: ast::File,
+    diags: mut diag::DiagnosticList,
+) Conformance {
+    var out = Conformance{ .. }
+    for _ in sigs {
+        out.fixed_by->push(null)
+    }
+    for s in types.frozen_len()..<types.published_len() {
+        let r: TypeRow = types.row(s)
+        // A struct or an enum the file declares.
+        if (
+            !r.is_decl(s)
+            || r.iface != null
+            || r.func != null
+            || r.pointer
+            || r.array != null
+            || r.alias != null
+            || r.c_record != null
+        ) {
+            continue
+        }
+        let why: ?String = types.outside_conformance(sigs, src, file, s)
+        if why != null {
+            out.left_out->push("`${r.name}`: ${why}")
+            continue
+        }
+        let t_name: String = r.name
+        for j, k in r.implemented {
+            let at: Path = r.implements_at[j]
+            let iface: String = types.row(k).name
+            for x in slots_of(sigs, k) {
+                let want: PublishedSignature = sigs[usize(x)]
+                // Every type has a `format`, its own or the compiler's.
+                if !want.in_file {
+                    continue
+                }
+                let slot: ?ast::Fn = declared_fn(file, want.name_start)
+                if slot == null {
+                    panic("an interface's function the file doesn't declare")
+                }
+                // The function as `t` would declare it, its types as its
+                // file writes them.
+                let value_param: ast::Param = slot.params[0]
+                var shown_value: String = value_name(t_name)
+                var expected = HeaderText{
+                    value: "",
+                    arrow: value_param.is_mut(),
+                    name: want.short.clone(),
+                    ..
+                }
+                for i in 1..<slot.params.len() {
+                    let p: ast::Param = slot.params[i]
+                    let q: ParamType = want.params[i]
+                    var shown: String = p.type_name.text(src).clone()
+                    if q.type != checked::ERR {
+                        shown = types.type_name(q.type)
+                    }
+                    expected.params->push(param_text(p, p.name.text(src).clone(), shown))
+                }
+                let ret_written: ?ast::Name = slot.ret
+                if ret_written != null {
+                    var shown: String = ret_written.text(src).clone()
+                    let ret: ?checked::Type = want.ret
+                    if ret != null && ret != checked::ERR {
+                        shown = types.type_name(ret)
+                    }
+                    expected.ret = own shown
+                }
+                let found: ?u32 = method(sigs, s, want.short)
+                if found == null {
+                    // A function whose signature had an error has that error.
+                    if !want.erred() {
+                        expected.value = param_text(value_param, shown_value, t_name)
+                        if want.view == 0 {
+                            expected.view = shown_value.clone()
+                        }
+                        diags->add(
+                            src,
+                            at.start,
+                            "missing-function",
+                            "`${t_name}` implements `${iface}`, which has a function `${want.short}`, and `${t_name}` has none",
+                            "declare it: `${expected.render()} { … }`",
+                        )
+                    }
+                    continue
+                }
+                out.fixed_by[usize(found)] = iface.clone()
+                let g: PublishedSignature = sigs[usize(found)]
+                if g.on_value {
+                    shown_value = g.params[0].name.clone()
+                }
+                expected.value = param_text(value_param, shown_value, t_name)
+                if want.view == 0 {
+                    expected.view = shown_value.clone()
+                }
+                // A call through the interface writes no type arguments, so
+                // the function has none of its own.
+                if g.same_shape(want) && u64(g.type_params) == g.owner_type_params {
+                    continue
+                }
+                if g.erred() || want.erred() {
+                    continue
+                }
+                let decl: ?ast::Fn = declared_fn(file, g.name_start)
+                if decl == null {
+                    panic("a record's function the file doesn't declare")
+                }
+                let line: u32 = src.line_col(at.start).line
+                diags->add(
+                    src,
+                    g.name_start,
+                    "mismatched-function",
+                    "`${g.name}` is declared `${ast::FnHeader.of(decl, src).render(src)}`, and `${iface}`, which `${t_name}` implements at ${src.name}:${line}, gives `${ast::FnHeader.of(slot, src).render(src)}`",
+                    "declare it `${expected.render()}`",
+                )
+            }
+        }
+    }
+    return out
+}
+
+/// The interface of the file a value of `t` is: its row's index.
+fn (input: BodyInput).interface_of(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || i < input.types.frozen_len() {
+        return null
+    }
+    let r: TypeRow = input.types.row(i)
+    if r.iface == null || !r.is_decl(i) || r.generic != null {
+        return null
+    }
+    // One that requires a function of the type itself is a later step's.
+    for callee in input.attached {
+        if callee.owner == i && !callee.on_value {
+            return null
+        }
+    }
+    return i
+}
+
+/// Whether record `s` implements interface `k` on its line.
+fn (input: BodyInput).implements_iface(s: u32, k: u32) bool {
+    return input.types.row(s).implemented.contains(k)
+}
+
+/// The functions of interface `k`, for a fix: `the functions of `Shape` are
+/// `area` and `format``.
+fn (input: BodyInput).interface_list(k: u32) String {
+    let iface: String = input.types.row(k).name
+    var names = List<String>.new()
+    for callee in input.attached {
+        if callee.owner == k {
+            names->push(callee.short.clone())
+        }
+    }
+    if names.len() == 0 {
+        return "`${iface}` has no functions"
+    }
+    return "the functions of `${iface}` are ${names_list(names)}"
+}
+
+/// How many functions interface `k` declares itself, its `format` aside.
+fn (input: BodyInput).own_functions(k: u32) usize {
+    var n: usize = 0
+    for callee in input.attached {
+        if callee.owner == k && callee.short != "format" {
+            n += 1
+        }
+    }
+    return n
+}
+
+/// The fix for a value of `t` where interface `k` is taken, which its type
+/// doesn't implement: the line that would, for a record of the file. Null
+/// where the line names more than interfaces of the file.
+fn (input: BodyInput).unmet_fix(t: checked::Type, k: u32) ?String {
+    let iface: String = input.types.row(k).name
+    let s: ?u32 = input.record_row(t)
+    if s != null {
+        let r: TypeRow = input.types.row(s)
+        if r.std_ifaces != 0 || r.is_error || r.drops || r.written_conditions.len() != 0 {
+            return null
+        }
+        var line = ""
+        if r.public {
+            line->append("pub ")
+        }
+        if r.variants != null {
+            line->append("enum ")
+        } else {
+            line->append("struct ")
+        }
+        line->append("${r.name} implements ")
+        for p in r.implements_at {
+            line->append("${p.text}, ")
+        }
+        line->append("${iface} {")
+        return "add `${iface}` to what `${r.name}` implements, `${line}`, and give it `${iface}`'s functions"
+    }
+    if t.named_index() != null {
+        return null
+    }
+    return "give a struct or an enum that implements `${iface}`"
+}
+
+/// The witness table that borrows a value of record `impl` as interface
+/// `iface`: the first body to borrow one so numbers it.
+fn (w: mut BodyWorkspace)->witness(iface: u32, impl: checked::Type) u32 {
+    for k, t in w.tables {
+        if t.iface == iface && t.impl == impl {
+            return u32(k)
+        }
+    }
+    w.tables->push(Witness{ iface: iface, impl: impl })
+    return u32(w.tables.len() - 1)
+}
+
+/// A table of a record's functions for an interface it implements.
+struct Witness {
+    iface: u32,
+    impl: checked::Type,
+}

@@ -305,7 +305,7 @@ fn copy_word(name: String) bool {
 /// Whether a parameter or a result of type `t` passes in a call this slice
 /// checks: an integer or a `bool`, or, for a parameter, a function type.
 fn (input: BodyInput).passes(t: checked::Type, param: bool) bool {
-    return scalar(t) || (param && input.function_type(t) != null)
+    return scalar(t) || (param && (input.function_type(t) != null || input.interface_of(t) != null))
 }
 
 /// Resolve the call `node`, by a name, and report what is wrong before its
@@ -847,13 +847,20 @@ fn (w: mut BodyWorkspace)->call_argument(
     var rest: PendingCall = call
     let t: checked::Type = out.expr(v).type
     let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
+    var arg: checked::ExprId = v
+    let iface: ?u32 = input.interface_of(p.type)
     if t == checked::ERR {
         rest.ok = false
+    } else if t != p.type && iface != null {
+        arg = try w->borrow_as(mut out, src, arena, input, call, v, iface, mut diags)
+        if out.expr(arg).type == checked::ERR {
+            rest.ok = false
+        }
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, t, mut diags)
     }
-    w.args->push(v)
+    w.args->push(arg)
     rest.next += 1
     if usize(rest.next) < args.len() {
         let next: ast::ExprRef = args[usize(rest.next)]
@@ -903,6 +910,66 @@ fn (w: mut BodyWorkspace)->call_argument(
         rest.want,
         mut diags,
     )
+}
+
+/// The argument `call.next`, the value `v`, where interface `k` is taken: a
+/// record of the file that implements it is borrowed as it, with the table
+/// of its functions for it; another value is reported, and the error value
+/// stands for it.
+fn (w: mut BodyWorkspace)->borrow_as(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    v: checked::ExprId,
+    k: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(v).type
+    let s: ?u32 = input.record_row(t)
+    if s != null && input.implements_iface(s, k) {
+        return out->add_expr(
+            checked::Expr{
+                type: checked::Type.of_named(k),
+                kind: checked::ExprKind.Dyn{ operand: v, table: w->witness(k, t), borrowed: false },
+                ..
+            },
+        )
+    }
+    if s == null && !scalar(t) {
+        w.refused = "a value other than a number, a `bool` or a record of the file where an interface is taken"
+        return BodyError.OutsideSlice
+    }
+    let fix: ?String = input.unmet_fix(t, k)
+    if fix == null {
+        w.refused = "a record whose line names more than interfaces of the file, where an interface it doesn't implement is taken"
+        return BodyError.OutsideSlice
+    }
+    let args: []ast::ExprRef = call_args(arena, call.node)
+    let skip: usize = call.target.skipped()
+    let n = usize(call.next)
+    let p_name: String = input.formal_name(src, arena, call.node, call.target, n + skip)
+    let param: String
+    if p_name == "_" {
+        param = "its parameter ${n + skip + 1}"
+    } else {
+        param = "`${p_name}`"
+    }
+    let actual: String
+    if s != null {
+        actual = input.types.row(s).name.clone()
+    } else {
+        actual = number_name(t)
+    }
+    diags->add(
+        src,
+        arena.expr(args[n]).start,
+        "type-mismatch",
+        "`${input.call_name(src, arena, call.node, call.target)}` takes ${diag::an(input.types.row(k).name)} for ${param}, but this is ${diag::an(actual)}",
+        own fix,
+    )
+    return w->err(mut out)
 }
 
 /// Report the argument `call.next`, of type `t`, which its parameter's type

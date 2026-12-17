@@ -1,0 +1,5 @@
+# interfaces-reject
+
+Conformance's refusals, the first check stopping at them before any body: a record that lacks a function of an interface it implements, of two interfaces on one line, each reported where the line names the interface, with the function to declare, its value named after the record; and functions whose signatures differ from the interface's, by the result and by a parameter's type, reported where they are declared, with the signature to declare, the value named as the function names it. The second check checks every body: a function whose signature had such an error has no warning, while another function of the same record does, with the interface named in its fix. Bodies call a function an interface lacks, read a field of an interface value, both on an interface with functions and on one with none but `format`; and pass a record that doesn't implement the interface, with the line that would as the fix, a `u64` and a `bool` where an interface is taken; a parameter of an interface type never read has the ordinary fix.
+
+What of interfaces the slice leaves out is in [interfaces](../interfaces/README.md).
