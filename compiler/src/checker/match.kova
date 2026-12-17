@@ -13,13 +13,12 @@
 //! distinct strings its patterns write, in order, so one check covers all
 //! three. No arms list every `String`: a `match` on one has a `_`.
 //!
-//! This slice matches integers, `String`s and enums of the package whose
-//! variants hold nothing. A `match` on an optional or a result, `match
-//! mut`, a field as a pattern (`u8.MAX`), a variant called or built as a
-//! pattern, a constant `String`, a `null` or `own` pattern, a guard and
-//! Go's header leave it.
+//! On an optional, `null` has a block of its own: `_` only covers the
+//! other values. This slice checks optional formals as match subjects;
+//! reading a formal narrowed by an arm is not yet ported.
 
 import std
+import std::ascii
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -151,6 +150,7 @@ fn (a: Added).lines() List<u32> {
 struct Domain {
     kind: DomainKind,
     name: String = "",
+    enum_index: ?u32 = null,
     names: List<String> = List<String>.new(),
     bytes: List<String> = List<String>.new(),
 }
@@ -161,10 +161,9 @@ enum DomainKind implements std::Equality {
     Strings,
 }
 
-/// The variants of `t`, an enum of the package whose variants hold
-/// nothing; null for any other type.
+/// The variants of `t`, if it is an enum this match slice checks.
 fn (input: BodyInput).variants_of(t: checked::Type) ?Domain {
-    let i: ?u32 = input.enum_row(t)
+    let i: ?u32 = input.enum_row(t, true)
     if i == null {
         return null
     }
@@ -194,6 +193,7 @@ fn (input: BodyInput).variants_at(i: u32) Domain {
     return Domain{
         kind: DomainKind.Variants,
         name: input.types.type_name(checked::Type.of_named(i)),
+        enum_index: i,
         names: own names,
         ..
     }
@@ -277,6 +277,7 @@ enum Alternative {
 struct ArmInfo {
     live: bool,
     block: bool,
+    takes_null: bool = false,
 }
 
 /// A span of values of the built `match`, and the block that takes it.
@@ -290,6 +291,7 @@ struct ArmValues {
 struct MatchState {
     node: ast::Match,
     at: u32,
+    end: u32,
     subject: checked::ExprId,
     /// The value and the patterns had no error: the `match` is built.
     built: bool,
@@ -298,11 +300,33 @@ struct MatchState {
     infos: u32,
     values: u32,
     strings: u32,
+    null_block: ?checked::BlockId = null,
     every_arm_leaves: bool = true,
     fall: ?FallOff = null,
     /// The code before the `match` couldn't be reached.
     unreached: bool,
 }
+
+/// Pattern decisions made before any arm body is checked. Only a rejected
+/// guard suspends this pass, immediately before its own arm's patterns.
+struct MatchScan {
+    state: MatchState,
+    domain: Domain,
+    all: ValueSpan,
+    type: checked::Type,
+    optional: ?checked::Type = null,
+    null_line: ?u32 = null,
+    next: usize = 0,
+    block: u32 = 0,
+    covered: Coverage = Coverage{ .. },
+    explicit: Coverage = Coverage{ .. },
+    wildcard: ?u32 = null,
+    wildcard_arm: usize = 0,
+    bad: bool = false,
+    reported: bool = false,
+}
+
+const MATCH_SCAN_BYTES: usize = 384
 
 const ARM_INFO_BYTES: usize = 2
 
@@ -318,35 +342,131 @@ fn (w: mut BodyWorkspace)->match_statement(
     scope: ScopeState,
     e: ast::ExprRef,
     m: ast::Match,
+    diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
-    if m.go != null || m.if_let != null || m.skipped {
-        w.refused = "a `match` with Go's header or one the parser recovered"
+    if m.if_let != null || m.skipped {
+        w.refused = "a recovered `if let` or a `match` with skipped patterns"
         return BodyError.OutsideSlice
     }
-    let subject: ast::ExprRef = m.subject
-    match arena.expr(subject).kind {
-        ast::ExprKind.BorrowMut => {
-            w.refused = "`match mut`"
-            return BodyError.OutsideSlice
-        }
-        _ => {}
+    let header: ast::Expr = arena.expr(m.subject)
+    let subject: ast::ExprRef
+    match header.kind {
+        ast::ExprKind.BorrowMut => subject = header.kind.value
+        _ => subject = m.subject
     }
     if parser::needs_context(subject, arena) {
         w.refused = "a `match` on a literal"
         return BodyError.OutsideSlice
     }
     for arm in arena.arms.get(m.arms) {
-        if arm.guard != null {
-            w.refused = "a `match` arm with a guard"
-            return BodyError.OutsideSlice
-        }
         for pat in arena.patterns.get(arm.patterns) {
             try w->pattern_in_slice(source, arena, pat)
+            reject_pattern_own(source, arena, pat, mut diagnostics)
         }
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.frames->push(CheckFrame.MatchHead{ node: e })
-    w.frames->push(CheckFrame.Expr{ node: subject, hint: null, cond: false })
+    w.frames->push(CheckFrame.MatchSubject{ node: subject })
+}
+
+/// Optional formals are admitted so the match can read their tags. Other
+/// reads still need the ordinary optional flow rules, including narrowing.
+fn (input: BodyInput).match_formal(t: checked::Type) bool {
+    if !t.is_optional() {
+        return false
+    }
+    let item: checked::Type = t.base()
+    return (
+        item.is_int()
+        || item == checked::STRING
+        || item == checked::BOOL
+        || input.enum_row(item, true) != null
+    )
+}
+
+fn (w: mut BodyWorkspace)->match_subject_value(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let node: ast::Expr = arena.expr(subject.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(source, source.spelling(node.kind.text))
+            if local != null && w.decls[local].type.is_optional() {
+                if w.decls[local].matched_optional {
+                    w.refused = "a match subject that may have been narrowed by an earlier `match`"
+                    return BodyError.OutsideSlice
+                }
+                w.decls[local].matched_optional = true
+                return try w->read_local(mut out, source, input, local, node.start, mut diagnostics)
+            }
+        }
+        _ => {}
+    }
+    return try w->expression(mut out, source, arena, input, subject, null, false, mut diagnostics)
+}
+
+/// The parser already places Go's `switch` declaration ahead of the match
+/// in the statement list. Once reads and writes are known, move it there in
+/// the source too, replacing `switch` with `match`.
+fn short_match_header(
+    source: diag::Source,
+    arena: ast::Arena,
+    l: LocalDecl,
+    at: u32,
+    header: ast::GoHeader,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let name: String = local_name(source, l)
+    let change: bool = l.writes > 0
+    let reason: String
+    if change {
+        reason = "a local that changes, as `${name}` does, is declared on a line of its own with `var`"
+    } else {
+        reason = "a local is declared on a line of its own with `let`, or with `var` if it changes"
+    }
+    let message: String = "there is no `:=` or `switch`, and no statement before the value of a `match`: ${reason}"
+    let v: ?ast::ExprRef = l.value
+    if v == null {
+        panic("a match header without an initializer")
+    }
+    let annotation: String
+    if l.type == checked::ERR {
+        annotation = ""
+    } else {
+        let ty: String = try scalar_type_name(l.type)
+        annotation = ": ${ty}"
+    }
+    let decl: String = "${keyword_of(change)} ${name}${annotation} = ${source_of(source, arena, v)}"
+    let indent: String = (
+        source.text[usize(line_start_of(source.text, header.at))..<usize(header.at)]
+    )
+    if !header.first || !blank(indent) {
+        diagnostics->add(
+            source,
+            at,
+            "short-decl",
+            message.clone(),
+            "write `${decl}` on a line of its own before the `switch`, and write `match` and the value alone",
+        )
+        return
+    }
+    let word_end: u32 = header.at + 6
+    diagnostics->add_edit(
+        source,
+        at,
+        "short-decl",
+        message.clone(),
+        "write `${decl}` on a line of its own before the `match`, which takes the value alone",
+        List<diag::Piece>.from([
+            diag::Piece{ start: header.at, end: word_end, text: decl.clone(), .. },
+            diag::Piece{ start: word_end, end: header.after, text: "\n${indent}match ", .. },
+        ]),
+    )
 }
 
 /// Whether the pattern `pat` is of a form this slice checks: an integer
@@ -387,7 +507,12 @@ fn (w: mut BodyWorkspace)->pattern_part(
         }
         // A one-byte string on a byte has a fix of its own, which the
         // `match` on an integer leaves the slice at.
-        ast::ExprKind.Char, ast::ExprKind.Bool, ast::ExprKind.String, ast::ExprKind.Interp => return
+        ast::ExprKind.Char,
+        ast::ExprKind.Bool,
+        ast::ExprKind.String,
+        ast::ExprKind.Interp,
+        ast::ExprKind.Null,
+        ast::ExprKind.Give => return
         ast::ExprKind.Name => {
             if !source.spelling(kind.text).contains("::") {
                 return
@@ -396,9 +521,17 @@ fn (w: mut BodyWorkspace)->pattern_part(
         // A variant, as `Color.Red` or `.Red`: a `match` on an integer
         // leaves the slice at the first, and reports the second as no
         // pattern of it.
-        ast::ExprKind.DotVariant => return
+        ast::ExprKind.DotVariant, ast::ExprKind.Call, ast::ExprKind.MethodCall => return
+        ast::ExprKind.StructLit => {
+            if kind.value.variant != null {
+                return
+            }
+        }
         ast::ExprKind.Field => {
-            if kind.arrow == null && !kind.colons {
+            if (
+                kind.arrow == null
+                && (!kind.colons || integer_field_owner(source, arena, kind.object) != null)
+            ) {
                 match arena.expr(kind.object.strip_parens(arena)).kind {
                     ast::ExprKind.Name => return
                     _ => {}
@@ -409,6 +542,89 @@ fn (w: mut BodyWorkspace)->pattern_part(
     }
     w.refused = "a pattern of a form outside the slice"
     return BodyError.OutsideSlice
+}
+
+/// A word already refused by `reject_pattern_own` does not get a second
+/// pattern-type error at the same position.
+fn owned_pattern_value(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) bool {
+    let node: ast::Expr = arena.expr(e.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Give => return source.text[usize(node.start)..].starts_with("own")
+        _ => return false
+    }
+}
+
+/// A pattern can contain `own` without the ordinary body walk seeing it.
+/// Remove the words together, but leave any comments beside them in place.
+fn reject_pattern_own(
+    source: diag::Source,
+    arena: ast::Arena,
+    pat: ast::Pattern,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    // Most patterns are literals or simple names, without a word to remove.
+    if !source.text[usize(pat.start)..<usize(pat.end)].contains("own") {
+        return
+    }
+    var scan = PatternOwns{ words: List<checked::Span>.new() }
+    ast::walk(pat.kind, arena, mut scan)
+    let text: String = source.text
+    var cuts = List<diag::Piece>.new()
+    for word in scan.words {
+        if !text[usize(word.start)..].starts_with("own") {
+            continue
+        }
+        var end: usize = usize(word.start) + 3
+        for end < usize(word.end) && (text[end] == ' ' || text[end] == '\t') {
+            end += 1
+        }
+        cuts->push(diag::Piece{ start: word.start, end: u32(end), text: "", .. })
+    }
+    if cuts.len() == 0 {
+        return
+    }
+    let at: u32 = cuts[0].start
+    let words: String
+    if cuts.len() == 1 {
+        words = "remove `own` from the pattern"
+    } else {
+        words = "remove every `own` from the pattern"
+    }
+    diagnostics->add_edit(
+        source,
+        at,
+        "own-pattern",
+        "`own` is not a pattern word: a pattern matches a value, but doesn't take it",
+        own words,
+        own cuts,
+    )
+}
+
+struct PatternOwns implements ast::Visitor {
+    words: List<checked::Span>,
+}
+
+fn (p: mut PatternOwns)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let x: ast::Expr = arena.expr(e)
+    match x.kind {
+        ast::ExprKind.Give => {
+            p.words->push(checked::Span{ start: x.start, end: arena.expr(x.kind.value).start })
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut PatternOwns)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut PatternOwns)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut PatternOwns)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
 }
 
 /// The value of the `match` `e` is checked as `subject`: check its patterns,
@@ -422,16 +638,47 @@ fn (w: mut BodyWorkspace)->match_head(
     e: ast::ExprRef,
     subject: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
 ) !BodyError {
     let node: ast::Expr = arena.expr(e)
-    let m: ast::Match
+    let original: ast::Match
     match node.kind {
-        ast::ExprKind.Match => m = node.kind.value
+        ast::ExprKind.Match => original = node.kind.value
         _ => panic("a `match` head that is no `match`")
     }
-    var state = MatchState{
+    var m: ast::Match = original
+    let header: ast::Expr = arena.expr(m.subject)
+    let old_mut: ?u32
+    match header.kind {
+        ast::ExprKind.BorrowMut => {
+            m.subject = header.kind.value
+            old_mut = header.start
+        }
+        _ => old_mut = null
+    }
+    if w.removed_match(
+        source,
+        arena,
+        input,
+        node.start,
+        m,
+        old_mut,
+        out.expr(subject).type,
+        mut diagnostics,
+    ) {
+        let choice: ast::Choice = ast::Choice.Match{ expr: e }
+        var parent: ScopeState = w->pop_scope(base)
+        parent.tail = syntactic_fall(arena, choice)
+        if parent.tail == null && parent.left == null {
+            parent.left = Leave{ at: node.start, kind: LeaveKind.Match }
+        }
+        w.frames->push(CheckFrame.Scope{ scope: parent })
+        return
+    }
+    let state = MatchState{
         node: m,
         at: node.start,
+        end: node.end,
         subject: subject,
         built: false,
         blocks: u32(w.arms.len()),
@@ -441,51 +688,50 @@ fn (w: mut BodyWorkspace)->match_head(
         unreached: w.unreached,
         ..
     }
-    state.built = try w->match_arms_of(
-        out,
-        source,
-        arena,
-        input,
-        node.start,
-        m,
-        subject,
-        mut diagnostics,
-    )
-    w.moves->branch_start(w.decls.len())
-    w->next_match_arm(mut out, source, arena, base, state, diagnostics.items.len())
-}
-
-/// Check the patterns of `m`, at `at`, on the checked `subject`: their
-/// values, that no two arms share one, and that they cover every value. Each
-/// arm's row goes on the arm stack, and its spans on the value stack once the
-/// `match` is built. Whether it is.
-fn (w: mut BodyWorkspace)->match_arms_of(
-    out: checked::Bodies,
-    source: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    at: u32,
-    m: ast::Match,
-    subject: checked::ExprId,
-    diagnostics: mut diag::DiagnosticList,
-) bool!BodyError {
-    let arms: []ast::Arm = arena.arms.get(m.arms)
-    let t: checked::Type = out.expr(subject).type
+    let subject_type: checked::Type = out.expr(subject).type
+    var t: checked::Type = subject_type
     let text: String = expr_text(source, arena, m.subject)
     if t == checked::ERR {
         w->unchecked_arms(source, arena, m, mut diagnostics)
-        return false
+        w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+        return
     }
     if t == checked::BOOL {
         diagnostics->add(
             source,
-            at,
+            node.start,
             "match-type",
             "`${text}` is a `bool`, and a choice on a `bool` is an `if`, not a `match`",
             "write `if ${text} {` … `} else {` … `}`",
         )
         w->unchecked_arms(source, arena, m, mut diagnostics)
-        return false
+        w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+        return
+    }
+    let optional: ?checked::Type
+    if t.is_optional() {
+        optional = t
+        t = t.item()
+        if t.is_optional() {
+            w.refused = "a `match` on a nested optional, whose edit unwraps one level first"
+            return BodyError.OutsideSlice
+        }
+        if !t.is_int() && t != checked::STRING && input.enum_row(t, true) == null {
+            diagnostics->add(
+                source,
+                node.start,
+                "match-type",
+                "`${text}` is ${diag::an(input.types.type_name(subject_type))}, and a `match` works on an enum, an integer or a `String`, or an optional of one",
+                "compare it with `if`, as in `if ${text} == null {` … `} else if …`",
+            )
+            w->unchecked_arms(source, arena, m, mut diagnostics)
+            w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+            return
+        }
+        // Optional match facts have a tag test and a separate null block.
+        w.unsealed = true
+    } else {
+        optional = null
     }
     let variants: ?Domain = input.variants_of(t)
     var domain = Domain{ kind: DomainKind.Number, .. }
@@ -500,6 +746,9 @@ fn (w: mut BodyWorkspace)->match_arms_of(
         }
         all = ValueSpan{ lo: Exact.of_u64(0), hi: Exact.of_u64(u64(variants.names.len() - 1)) }
         domain = variants.clone()
+        if input.enum_row(t, false) == null {
+            w.unsealed = true
+        }
     } else if t.is_int() {
         all = ValueSpan{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()) }
     } else if input.record_row(t) != null {
@@ -513,68 +762,584 @@ fn (w: mut BodyWorkspace)->match_arms_of(
         }
         diagnostics->add(
             source,
-            at,
+            node.start,
             "match-type",
             "`${text}` is ${diag::an(name)}, a struct, and a `match` works on an enum, an integer or a `String`",
             own fix,
         )
         w->unchecked_arms(source, arena, m, mut diagnostics)
-        return false
+        w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+        return
     } else {
         w.refused = "a `match` on a value of a type other than an integer or an enum of the package"
         return BodyError.OutsideSlice
     }
-    var alternatives = List<Alternative>.new()
-    var covered = Coverage{ .. }
-    var explicit = Coverage{ .. }
-    // The line of the first `_`, and its arm.
-    var wildcard: ?u32 = null
-    var wildcard_arm: usize = 0
-    // A pattern's error leaves its values unknown.
-    var bad: bool = false
-    // A pattern's error after which its values still count: the check that
-    // every value is covered gives no error of its own.
-    var reported: bool = false
-    for k, arm in arms {
+    try w->scan_match(
+        mut out,
+        source,
+        arena,
+        input,
+        base,
+        MatchScan{ state: state, domain: own domain, all: all, type: t, optional: optional, .. },
+        false,
+        mut diagnostics,
+        io,
+    )
+}
+
+/// Work for the exit summary of arms that the checker doesn't enter.
+enum SyntaxExit {
+    Block {
+        block: ast::Block,
+        next: usize,
+    },
+    Choice {
+        choice: ast::Choice,
+        next: usize,
+    },
+}
+
+/// Where a skipped choice first falls through, or null when all arms leave.
+/// Only statement syntax counts; never look up a name or check an expression.
+fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
+    var todo = List<SyntaxExit>.from([SyntaxExit.Choice{ choice: choice, next: 0 }])
+    var fall: ?FallOff = null
+    for let frame = todo->pop() {
+        match frame {
+            SyntaxExit.Choice => {
+                let c: ast::Choice = frame.choice
+                let k: usize = frame.next
+                if k == 0 && !c.complete(arena) {
+                    fall = FallOff{ at: arena.expr(choice_expr(c)).start, kind: FallKind.NoElse }
+                } else if k == 0 && c.len(arena) == 0 {
+                    fall = FallOff{ at: arena.expr(choice_expr(c)).end, kind: FallKind.BlockEnd }
+                } else if k != 0 && fall != null {
+                    match c {
+                        ast::Choice.Match => {
+                            let node: ast::ExprKind = arena.expr(c.expr).kind
+                            match node {
+                                ast::ExprKind.Match => {
+                                    fall = match_arm_fall(arena, node.value.arms, k - 1, fall)
+                                }
+                                _ => panic("a match choice without a match")
+                            }
+                        }
+                        _ => {}
+                    }
+                } else if k < c.len(arena) {
+                    todo->push(SyntaxExit.Choice{ choice: c, next: k + 1 })
+                    todo->push(SyntaxExit.Block{ block: c.block(k, arena), next: 0 })
+                }
+            }
+            SyntaxExit.Block => {
+                let block: ast::Block = frame.block
+                let stmts: []ast::Stmt = arena.stmts(block.stmts)
+                let k: usize = frame.next
+                if stmts.len() == 0 {
+                    fall = FallOff{ at: block.end, kind: FallKind.BlockEnd }
+                    continue
+                }
+                if k != 0 && (fall == null || k == stmts.len()) {
+                    continue
+                }
+                let stmt: ast::Stmt = stmts[k]
+                let inner: ?ast::Block
+                fall = FallOff{ at: block.end, kind: FallKind.BlockEnd }
+                match stmt {
+                    ast::Stmt.Ret, ast::Stmt.Break, ast::Stmt.Continue, ast::Stmt.Panic => {
+                        fall = null
+                        continue
+                    }
+                    ast::Stmt.For => {
+                        match stmt.value.header {
+                            ast::ForHeader.Endless => {
+                                if stmt.value.pull(arena) != null {
+                                    fall = FallOff{ at: stmt.value.start, kind: FallKind.LoopEnds }
+                                } else if stmt.value.has_break {
+                                    fall = FallOff{
+                                        at: stmt.value.start,
+                                        kind: FallKind.LoopBreaks,
+                                    }
+                                } else {
+                                    fall = null
+                                    continue
+                                }
+                            }
+                            _ => fall = FallOff{ at: stmt.value.start, kind: FallKind.LoopEnds }
+                        }
+                        inner = null
+                    }
+                    ast::Stmt.Expr => {
+                        let c: ?ast::Choice = choice_of(arena, stmt)
+                        if c != null {
+                            todo->push(SyntaxExit.Block{ block: block, next: k + 1 })
+                            todo->push(SyntaxExit.Choice{ choice: c, next: 0 })
+                            continue
+                        }
+                        inner = null
+                    }
+                    ast::Stmt.Unsafe => inner = stmt.value.body
+                    ast::Stmt.Taskgroup => inner = stmt.value.body
+                    ast::Stmt.Lock => inner = stmt.value.body
+                    ast::Stmt.Hold => inner = stmt.value.body
+                    _ => inner = null
+                }
+                if k + 1 < stmts.len() || inner != null {
+                    todo->push(SyntaxExit.Block{ block: block, next: k + 1 })
+                }
+                if inner != null {
+                    todo->push(SyntaxExit.Block{ block: inner, next: 0 })
+                }
+            }
+        }
+    }
+    return fall
+}
+
+/// A match arm is reported at its first pattern, not its closing brace.
+fn match_arm_fall(arena: ast::Arena, arms: ast::Run<ast::Arm>, k: usize, f: FallOff) FallOff {
+    let arm: ast::Arm = arena.arms.get(arms)[k]
+    if f.kind == FallKind.BlockEnd && f.at == arm.body.end {
+        return FallOff{ at: arena.patterns.get(arm.patterns)[0].start, kind: FallKind.ArmEnd }
+    }
+    return f
+}
+
+/// Whether the subject has a local root of the sort a match can narrow.
+fn (w: BodyWorkspace).match_place(
+    source: diag::Source,
+    arena: ast::Arena,
+    subject: ast::ExprRef,
+) ?usize {
+    var e: ast::ExprRef = subject
+    for {
+        let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+        match kind {
+            ast::ExprKind.Name => return w.find_local(source, source.spelling(kind.text))
+            ast::ExprKind.Field => {
+                if kind.arrow != null || kind.colons {
+                    return null
+                }
+                e = kind.object
+            }
+            _ => return null
+        }
+    }
+}
+
+/// Report removed match forms before coverage. A braced pattern which
+/// only binds covers the whole tag and still checks its arm; a comparison
+/// doesn't, and requires rewriting the arms together.
+fn (w: BodyWorkspace).removed_match(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    match_at: u32,
+    m: ast::Match,
+    old_mut: ?u32,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    let arms: []ast::Arm = arena.arms.get(m.arms)
+    var hint: ?u32 = old_mut
+    var tested: ?ast::FieldInit = null
+    var payload: bool = false
+    for arm in arms {
+        for pat in arena.patterns.get(arm.patterns) {
+            let shape: ?ast::ExprRef = variant_braces(arena, pat)
+            if shape == null {
+                continue
+            }
+            let lit: ast::StructLit = destructure_lit(arena, shape)
+            if hint == null {
+                hint = lit.open
+            }
+            for f in arena.field_inits.get(lit.fields) {
+                let bind: ?String = w.pattern_binding(
+                    source,
+                    arena.expr(f.value.strip_parens(arena)),
+                )
+                if bind != "_" {
+                    payload = true
+                }
+                if bind == null && tested == null {
+                    tested = f
+                }
+            }
+        }
+    }
+    if hint == null {
+        return false
+    }
+    let file: String = source.text
+    let node: ast::Expr = arena.expr(m.subject)
+    let written: String = source_of(source, arena, m.subject.strip_parens(arena))
+    let root: ?usize = w.match_place(source, arena, m.subject)
+    let name_first: bool = root == null && (old_mut != null || payload)
+    let name: String
+    let code: String
+    let message: String
+    let words: String
+    if old_mut != null {
+        code = "match-mut"
+        message = "`match mut` is not a match form: a single-variant arm reads or changes fields through the subject"
+        if name_first {
+            name = w.fresh_name(source, input, "slot")
+            words = "bind a writable `let slot: mut T = mut …` first, then write `match slot` and use `slot.field` in its variant arm"
+        } else {
+            name = written.clone()
+            words = "write `match` without `mut` and use the writable subject's fields in the variant arm"
+        }
+    } else {
+        code = "pattern-destructure"
+        message = "a match pattern names the variant alone and binds no fields"
+        if name_first {
+            name = w.fresh_name(source, input, "matched")
+            words = "name the subject in a `let` first, then match that name and use its fields in the variant arm"
+        } else {
+            name = written.clone()
+            words = "remove the pattern's braces and read the fields through the subject inside its single-variant arm"
+        }
+    }
+    if tested != null {
+        let f: ast::FieldInit = tested
+        let name_field: String = f.name.text(source)
+        let value: String = source_of(source, arena, f.value.strip_parens(arena))
+        diagnostics->add(
+            source,
+            hint,
+            code.clone(),
+            message.clone(),
+            "${words}; a comparison of a field moves into the arm as an `if`, as `if ${name}.${name_field} == ${value} {`, and the arms of one variant become one",
+        )
+        return true
+    }
+    var sure: bool = t != checked::ERR
+    var changed: bool = false
+    var pieces = List<diag::Piece>.new()
+    if name_first {
+        let indent: String = file[usize(line_start_of(file, match_at))..<usize(match_at)]
+        if !blank(indent) {
+            sure = false
+        }
+        let bind: String
+        if old_mut != null {
+            bind = "let ${name}: mut ${input.type_text(t)} = mut ${written}"
+        } else {
+            bind = "let ${name}: ${input.type_text(t)} = ${written}"
+        }
+        pieces->push(
+            diag::Piece{
+                start: match_at,
+                end: node.end,
+                text: "${bind}\n${indent}match ${name}",
+                ..
+            },
+        )
+    } else if old_mut != null {
+        if payload && (root == null || !w.decls[root].mutable) {
+            sure = false
+        }
+        pieces->push(diag::Piece{ start: old_mut, end: node.start, text: "", .. })
+    }
+    for arm in arms {
+        for pat in arena.patterns.get(arm.patterns) {
+            let shape: ?ast::ExprRef = variant_braces(arena, pat)
+            if shape == null {
+                continue
+            }
+            let lit: ast::StructLit = destructure_lit(arena, shape)
+            let variant: ?ast::Name = lit.variant
+            if variant == null {
+                panic("a braced pattern without a variant")
+            }
+            let end: u32 = arena.expr(shape).end
+            if file[usize(lit.open)..<usize(end)].contains("//") {
+                sure = false
+            }
+            pieces->push(
+                diag::Piece{
+                    start: variant.start + u32(variant.text(source).len()),
+                    end: end,
+                    text: "",
+                    ..
+                },
+            )
+            var bindings = Map<String, String>.new()
+            var fields = Set<String>.new()
+            for f in arena.field_inits.get(lit.fields) {
+                let field: String = f.name.text(source)
+                if fields.contains(field) {
+                    sure = false
+                }
+                fields->add(field.clone())
+                let bind: ?String = w.pattern_binding(
+                    source,
+                    arena.expr(f.value.strip_parens(arena)),
+                )
+                if bind != null && bind != "_" {
+                    if bindings.get(bind) != null || w.find_local(source, bind) != null {
+                        sure = false
+                    }
+                    bindings->put(bind.clone(), "${name}.${field}")
+                }
+            }
+            if bindings.len() > 0 {
+                if arm.patterns.len() != 1 {
+                    sure = false
+                } else {
+                    var refs = PatternReads{ .. }
+                    ast::walk(arm.body.stmts, arena, mut refs)
+                    sure = sure && refs.sure
+                    for span in refs.writes {
+                        let text: String = file[usize(span.start)..<usize(span.end)]
+                        if name == text || (name.starts_with(text) && name[text.len()] == '.') {
+                            changed = true
+                        }
+                    }
+                    for read in refs.reads {
+                        let fix: ?String = bindings.get(
+                            file[usize(read.name.start)..<usize(read.name.end)],
+                        )
+                        if fix == null {
+                            continue
+                        }
+                        let edit: ?checked::Span = read.edit
+                        if edit == null {
+                            sure = false
+                        } else {
+                            pieces->push(
+                                diag::Piece{
+                                    start: edit.start,
+                                    end: edit.end,
+                                    text: fix.clone(),
+                                    ..
+                                },
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        diagnostics->add(
+            source,
+            hint,
+            code.clone(),
+            message.clone(),
+            "${words}; the arm changes `${name}`, so read each field it needs after that into a `let` before the change",
+        )
+    } else if sure && pieces.len() > 0 {
+        diagnostics->add_edit(
+            source,
+            hint,
+            code.clone(),
+            message.clone(),
+            words.clone(),
+            own pieces,
+        )
+    } else {
+        diagnostics->add(source, hint, code.clone(), message.clone(), words.clone())
+    }
+    return old_mut != null
+}
+
+fn variant_braces(arena: ast::Arena, pat: ast::Pattern) ?ast::ExprRef {
+    match pat.kind {
+        ast::PatternKind.Value => {
+            let e: ast::ExprRef = pat.kind.value.strip_parens(arena)
+            let kind: ast::ExprKind = arena.expr(e).kind
+            match kind {
+                ast::ExprKind.StructLit => {
+                    if kind.value.variant != null {
+                        return e
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn destructure_lit(arena: ast::Arena, e: ast::ExprRef) ast::StructLit {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.StructLit => return kind.value
+        _ => panic("a braced pattern without braces")
+    }
+}
+
+/// Scope and writes can make a replacement unsafe. The checked arm still
+/// uses error-typed recovery bindings; these substitutions are only edits.
+struct PatternRead {
+    name: checked::Span,
+    /// A callee is not a field read we know how to replace.
+    edit: ?checked::Span = null,
+}
+
+struct PatternReads implements ast::Visitor {
+    reads: List<PatternRead> = List<PatternRead>.new(),
+    writes: List<checked::Span> = List<checked::Span>.new(),
+    sure: bool = true,
+}
+
+fn (p: mut PatternReads)->write(place: ast::ExprRef, arena: ast::Arena) {
+    let e: ast::Expr = arena.expr(place.whole_write(arena) ?? place.strip_parens(arena))
+    p.writes->push(checked::Span{ start: e.start, end: e.end })
+}
+
+fn (p: mut PatternReads)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let x: ast::Expr = arena.expr(e)
+    match x.kind {
+        ast::ExprKind.BorrowMut => p->write(x.kind.value, arena)
+        ast::ExprKind.MethodCall => {
+            if x.kind.arrow {
+                p->write(x.kind.object, arena)
+            }
+        }
+        ast::ExprKind.Call => {
+            let n: ast::Name = x.kind.callee
+            p.reads->push(
+                PatternRead{
+                    name: checked::Span{ start: n.start, end: n.start + u32(n.spelling.size()) },
+                    ..
+                },
+            )
+        }
+        ast::ExprKind.Anon => {
+            p.sure = false
+            return ast::Walked.Next
+        }
+        _ => {}
+    }
+    let named: ast::Expr = arena.expr(e.whole_write(arena) ?? e)
+    match named.kind {
+        ast::ExprKind.Name => {
+            p.reads->push(
+                PatternRead{
+                    name: checked::Span{ start: named.start, end: named.end },
+                    edit: checked::Span{ start: x.start, end: x.end },
+                },
+            )
+            return ast::Walked.Next
+        }
+        _ => return ast::Walked.Descend
+    }
+}
+
+fn (p: mut PatternReads)->assign(a: ast::Assign, arena: ast::Arena) ast::Walked {
+    p->write(a.target, arena)
+    return ast::Walked.Descend
+}
+
+fn (_: mut PatternReads)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut PatternReads)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+/// Finish the suspended arm's patterns (if any), then scan until the next
+/// guard or the end. A guard's value is ignored; it doesn't affect coverage.
+fn (w: mut BodyWorkspace)->scan_match(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    base: usize,
+    pending: own MatchScan,
+    after_guard: bool,
+    diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
+) !BodyError {
+    var scan: MatchScan = own pending
+    let m: ast::Match = scan.state.node
+    let arms: []ast::Arm = arena.arms.get(m.arms)
+    let start: usize = scan.next
+    for k in start..<arms.len() {
+        let arm: ast::Arm = arms[k]
+        let guard: ?ast::ExprRef = arm.guard
+        if guard != null && !(after_guard && k == start) {
+            let locals: usize = w.decls.len()
+            w->refused_bindings(mut out, source, arena, arm)
+            scan.next = k
+            w.match_scans->push(own scan)
+            w.frames->push(CheckFrame.MatchGuard{ locals: locals })
+            w.frames->push(CheckFrame.MatchGuardExpr{ node: guard })
+            return
+        }
         var live: bool = false
-        let first: usize = alternatives.len()
+        var block: bool = false
         let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
-        for pat in patterns {
+        var takes_null: bool = false
+        for n, pat in patterns {
             let line: u32 = source.line_col(pat.start).line
+            if is_null_pattern(arena, pat) {
+                if scan.optional == null {
+                    null_on_value(source, arena, input, m, arm, n, scan.type, mut diagnostics)
+                    scan.bad = true
+                } else {
+                    let first: ?u32 = scan.null_line
+                    if first != null {
+                        diagnostics->add(
+                            source,
+                            pat.start,
+                            "overlapping-arms",
+                            "this arm shares `null` with the arm on line ${first}: two explicit patterns of a `match` never share a value",
+                            "remove it",
+                        )
+                        scan.reported = true
+                    } else {
+                        scan.null_line = line
+                    }
+                    takes_null = true
+                }
+                live = true
+                continue
+            }
+            let before: usize = diagnostics.items.len()
             let p: PatternValue = try w->pattern(
                 source,
                 arena,
                 input,
                 pat,
-                t,
-                mut domain,
+                scan.type,
+                mut scan.domain,
                 m.subject,
                 mut diagnostics,
             )
             var state: Alternative = Alternative.Dead
             match p {
                 PatternValue.Values => {
+                    if diagnostics.items.len() != before {
+                        scan.reported = true
+                    }
                     if pat_is_range(pat) && p.span.lo == p.span.hi {
                         one_value_range(source, arena, pat, mut diagnostics)
-                        reported = true
+                        scan.reported = true
                     }
-                    let shared: Added = explicit->add(p.span, line)
+                    let shared: Added = scan.explicit->add(p.span, line)
                     if shared.shared.len() != 0 {
-                        overlap(source, pat.start, shared, domain, mut diagnostics)
-                        reported = true
+                        overlap(source, pat.start, shared, scan.domain, mut diagnostics)
+                        scan.reported = true
                     }
                 }
                 _ => {}
             }
             match p {
                 PatternValue.Bad => {
-                    bad = true
+                    scan.bad = true
                     live = true
                 }
                 _ => {
-                    let seen: ?u32 = wildcard
-                    if seen != null {
-                        if wildcard_arm == k {
+                    let wildcard: ?u32 = scan.wildcard
+                    if wildcard != null {
+                        let seen: u32 = source.line_col(wildcard).line
+                        if scan.wildcard_arm == k {
                             let what: String
                             if patterns.len() > 1 {
                                 what = "alternative"
@@ -593,9 +1358,9 @@ fn (w: mut BodyWorkspace)->match_arms_of(
                         let values: ValueSpan
                         match p {
                             PatternValue.Values => values = p.span
-                            _ => values = all
+                            _ => values = scan.all
                         }
-                        let added: Added = covered->add(values, line)
+                        let added: Added = scan.covered->add(values, line)
                         var is_values: bool = false
                         match p {
                             PatternValue.Values => is_values = true
@@ -607,12 +1372,12 @@ fn (w: mut BodyWorkspace)->match_arms_of(
                             state = Alternative.Values{ span: values }
                         } else if added.new.len() == 0 {
                             let what: String
-                            if domain.kind == DomainKind.Variants {
-                                what = "list every variant of `${domain.name}`"
-                            } else if domain.kind == DomainKind.Strings {
+                            if scan.domain.kind == DomainKind.Variants {
+                                what = "list every variant of `${scan.domain.name}`"
+                            } else if scan.domain.kind == DomainKind.Strings {
                                 what = "cover every value of `String`"
                             } else {
-                                what = "cover every value of `${number_name(t)}`"
+                                what = "cover every value of `${number_name(scan.type)}`"
                             }
                             w->warn(
                                 source,
@@ -631,77 +1396,306 @@ fn (w: mut BodyWorkspace)->match_arms_of(
             }
             match p {
                 PatternValue.Wildcard => {
-                    if wildcard == null {
-                        wildcard = line
-                        wildcard_arm = k
+                    if scan.wildcard == null {
+                        scan.wildcard = pat.start
+                        scan.wildcard_arm = k
                     }
                 }
                 _ => {}
             }
             match state {
+                Alternative.Values => {
+                    w.match_values->push(ArmValues{ span: state.span, arm: scan.block })
+                    block = true
+                    live = true
+                }
+                Alternative.Wildcard => {
+                    block = true
+                    live = true
+                }
                 Alternative.Dead => {}
-                _ => live = true
-            }
-            alternatives->push(state)
-        }
-        // An arm's block appears in the built `match` once, however many of
-        // its values can match.
-        var block: bool = false
-        for a in alternatives[first..] {
-            match a {
-                Alternative.Dead => {}
-                _ => block = true
             }
         }
-        w.match_arms->push(ArmInfo{ live: live, block: block })
+        w.match_arms->push(ArmInfo{ live: live, block: block, takes_null: takes_null })
+        if block {
+            scan.block += 1
+        }
         if !live {
-            w.dead_arms->push(arena.patterns.get(arm.patterns)[0].start)
+            w.dead_arms->push(patterns[0].start)
         }
     }
-    let seen: ?u32 = wildcard
-    if seen != null && wildcard_arm + 1 < arms.len() {
-        wildcard_last(source, arena, arms[wildcard_arm..], mut diagnostics)
+    var state: MatchState = scan.state
+    state.built = finish_match_scan(source, arena, input, scan, mut diagnostics, io)
+    if state.built {
+        for b in scan.domain.bytes {
+            w.match_strings->push(b.clone())
+        }
+    }
+    w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+}
+
+fn finish_match_scan(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scan: MatchScan,
+    diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
+) bool {
+    let arms: []ast::Arm = arena.arms.get(scan.state.node.arms)
+    if scan.wildcard != null && scan.wildcard_arm + 1 < arms.len() {
+        wildcard_last(source, arena, arms[scan.wildcard_arm..], mut diagnostics)
         return false
     }
-    if bad {
+    if scan.bad {
         return false
     }
-    if wildcard == null {
-        let gaps: List<ValueSpan> = covered.missing(all)
+    let optional: ?checked::Type = scan.optional
+    let null_missing: bool = optional != null && scan.null_line == null
+    if scan.wildcard == null {
+        let gaps: List<ValueSpan> = scan.covered.missing(scan.all)
         if gaps.len() > 0 {
-            incomplete(source, at, gaps, domain, mut diagnostics)
+            incomplete(source, scan.state.at, gaps, scan.domain, null_missing, mut diagnostics)
             return false
         }
     }
-    if reported {
+    if optional != null && null_missing {
+        missing_null(source, arena, input, scan, arms[scan.wildcard_arm], optional, mut diagnostics)
         return false
     }
-    // The spans of the built `match`, each with the index of its arm's block
-    // among the blocks that can run.
-    var block_index: u32 = 0
-    var a: usize = 0
-    for arm in arms {
-        var has_block: bool = false
-        for _ in 0..<arm.patterns.len() {
-            let alt: Alternative = alternatives[a]
-            a += 1
-            match alt {
-                Alternative.Values => {
-                    w.match_values->push(ArmValues{ span: alt.span, arm: block_index })
-                    has_block = true
-                }
-                Alternative.Wildcard => has_block = true
-                Alternative.Dead => {}
-            }
-        }
-        if has_block {
-            block_index += 1
-        }
+    if scan.reported {
+        return false
     }
-    for b in domain.bytes {
-        w.match_strings->push(b.clone())
+    if (
+        optional != null
+        && scan.wildcard_arm == 1
+        && arms.len() == 2
+        && arms[0].patterns.len() == 1
+        && arms[1].patterns.len() == 1
+        && is_null_pattern(arena, arena.patterns.get(arms[0].patterns)[0])
+    ) {
+        match_null(source, arena, scan.state, arms, mut diagnostics, io)
+        return false
     }
     return true
+}
+
+fn (w: mut BodyWorkspace)->start_match_blocks(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    state: MatchState,
+    errors: usize,
+) {
+    w.moves->branch_start(w.decls.len())
+    w->next_match_arm(mut out, source, arena, base, state, errors)
+}
+
+fn match_null(
+    source: diag::Source,
+    arena: ast::Arena,
+    state: MatchState,
+    arms: []ast::Arm,
+    diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
+) {
+    let raw: ast::Expr = arena.expr(state.node.subject)
+    let text: String = source.text
+    var subject: String = source_of(source, arena, state.node.subject)
+    match raw.kind {
+        ast::ExprKind.Binary => {
+            if raw.kind.op == ast::BinOp.Default {
+                subject = "(${subject})"
+            }
+        }
+        _ => {}
+    }
+    let yes: ast::Block = arms[0].body
+    let no: ast::Block = arms[1].body
+    let yes_end: u32 = arm_body_end(text, yes)
+    let no_end: u32 = arm_body_end(text, no)
+    let yes_notes: String = "${arm_notes(text[usize(state.at)..<usize(raw.start)])}${arm_notes(text[usize(raw.end)..<usize(yes.start)])}"
+    let no_notes: String = arm_notes(text[usize(yes_end)..<usize(no.start)])
+    let end_notes: String = arm_notes(text[usize(no_end)..<usize(state.end)])
+    let no_body: String = arm_body_text(text, no, no_end)
+    let words: String
+    let replacement: String
+    if text[usize(yes.start)..<usize(yes_end)] == "{}" {
+        words = "write `if ${subject} != null { … }`"
+        replacement = "if ${subject} != null {\n${yes_notes}${no_notes}${no_body}\n${end_notes}}"
+    } else {
+        words = "write `if ${subject} == null { … } else { … }`"
+        replacement = "if ${subject} == null {\n${yes_notes}${arm_body_text(text, yes, yes_end)}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
+    }
+    let indent: u32 = state.at - line_start_of(text, state.at)
+    let formatted: ?String = parser::replacement_stmt(replacement, indent, source.in_std, io)
+    let message: String = "a `match` with only `null` and `_` tests for null, not for any value"
+    if formatted == null {
+        diagnostics->add(source, state.at, "match-null", message.clone(), words.clone())
+        return
+    }
+    diagnostics->add_edit(
+        source,
+        state.at,
+        "match-null",
+        message.clone(),
+        words.clone(),
+        List<diag::Piece>.from([
+            diag::Piece{ start: state.at, end: state.end, text: formatted.clone(), .. },
+        ]),
+    )
+}
+
+fn arm_body_text(text: String, body: ast::Block, end: u32) String {
+    if braced_arm(text, body) {
+        return text[usize(body.start + 1)..<usize(body.end)].clone()
+    }
+    return text[usize(body.start)..<usize(end)].clone()
+}
+
+/// Keep comments in the gaps when two arms are rewritten as an `if`.
+fn arm_notes(gap: String) String {
+    var notes = ""
+    for line in gap.split("\n") {
+        let at: ?usize = line.index_of("//")
+        if at != null {
+            notes->append(line[at..])
+            notes->append("\n")
+        }
+    }
+    return notes
+}
+
+fn is_null_pattern(arena: ast::Arena, pat: ast::Pattern) bool {
+    match pat.kind {
+        ast::PatternKind.Value => {
+            match arena.expr(pat.kind.value.strip_parens(arena)).kind {
+                ast::ExprKind.Null => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+/// A `null` alternative on a non-optional value: remove it or its whole arm.
+fn null_on_value(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    m: ast::Match,
+    arm: ast::Arm,
+    n: usize,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
+    let pat: ast::Pattern = patterns[n]
+    let x: String = expr_text(source, arena, m.subject)
+    let message: String = "`null` is not a pattern of this `match`: `${x}` is ${diag::an(input.types.type_name(t))}, which is never null"
+    let span: [2]u32
+    let what: String
+    if patterns.len() > 1 {
+        what = "the alternative"
+        if n + 1 < patterns.len() {
+            span = [pat.start, patterns[n + 1].start]
+        } else {
+            span = [patterns[n - 1].end, pat.end]
+        }
+    } else if m.arms.len() > 1 {
+        what = "the arm"
+        let end: u32 = arm_body_end(source.text, arm.body)
+        span = span_lines(source.text, pat.start, end) ?? [pat.start, end]
+    } else {
+        diagnostics->add(
+            source,
+            pat.start,
+            "type-mismatch",
+            message.clone(),
+            "remove the `null` arm",
+        )
+        return
+    }
+    diagnostics->add_edit(
+        source,
+        pat.start,
+        "type-mismatch",
+        message.clone(),
+        "remove ${what}",
+        List<diag::Piece>.from([diag::Piece{ start: span[0], end: span[1], text: "", .. }]),
+    )
+}
+
+fn missing_null(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scan: MatchScan,
+    arm: ast::Arm,
+    optional: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let at: u32 = scan.state.at
+    let x: String = expr_text(source, arena, scan.state.node.subject)
+    let ty: String = input.types.type_name(optional)
+    let wildcard: ?u32 = scan.wildcard
+    if wildcard == null {
+        diagnostics->add(
+            source,
+            at,
+            "incomplete-match",
+            "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and a `match` on an optional has a `null` arm",
+            "add a `null =>` arm; write `null => {}` if null needs nothing",
+        )
+        return
+    }
+    let message: String = "this `match` doesn't cover `null`: `${x}` is ${diag::an(ty)}, and `_` takes every value but null"
+    let words: String = "add `null =>` before `_`, or write `null, _ =>` if both can run the same body"
+    let stmts: []ast::Stmt = arena.stmts(arm.body.stmts)
+    if (
+        arm.patterns.len() == 1
+        && stmts.len() == 1
+        && leaves_with_literal(arena, stmts[0])
+        && source.line_col(arm_body_end(source.text, arm.body)).col + 6 <= parser::WIDTH
+    ) {
+        diagnostics->add_edit(
+            source,
+            at,
+            "incomplete-match",
+            message.clone(),
+            words.clone(),
+            List<diag::Piece>.from([
+                diag::Piece{ start: wildcard, end: wildcard, text: "null, ", .. },
+            ]),
+        )
+    } else {
+        diagnostics->add(source, at, "incomplete-match", message.clone(), words.clone())
+    }
+}
+
+fn leaves_with_literal(arena: ast::Arena, stmt: ast::Stmt) bool {
+    match stmt {
+        ast::Stmt.Break, ast::Stmt.Continue => return true
+        ast::Stmt.Ret => {
+            let value: ?ast::ExprRef = stmt.value.value
+            if value == null {
+                return true
+            }
+            match arena.expr(value.strip_parens(arena)).kind {
+                ast::ExprKind.Int,
+                ast::ExprKind.Float,
+                ast::ExprKind.Bool,
+                ast::ExprKind.Char,
+                ast::ExprKind.Span,
+                ast::ExprKind.String => return true
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
 }
 
 fn pat_is_range(pat: ast::Pattern) bool {
@@ -732,7 +1726,7 @@ fn (w: mut BodyWorkspace)->unchecked_arms(
                 _ => {}
             }
         }
-        w.match_arms->push(ArmInfo{ live: true, block: false })
+        w.match_arms->push(ArmInfo{ live: true, block: false, .. })
     }
 }
 
@@ -748,6 +1742,14 @@ fn (w: mut BodyWorkspace)->pattern(
     subject: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) PatternValue!BodyError {
+    match pat.kind {
+        ast::PatternKind.Value => {
+            if owned_pattern_value(source, arena, pat.kind.value) {
+                return PatternValue.Bad
+            }
+        }
+        _ => {}
+    }
     if domain.kind == DomainKind.Strings {
         match pat.kind {
             ast::PatternKind.Range => {
@@ -880,9 +1882,11 @@ fn (w: mut BodyWorkspace)->pattern(
                     }
                 }
                 ast::ExprKind.Field => {
-                    // `u8.MAX` or a variant: the existing compiler reads it
-                    // as a constant of a type first.
-                    w.refused = "a field or a variant as a pattern of a `match` on an integer"
+                    let limit: ?PatternValue = pattern_limit(source, arena, e, t, mut diagnostics)
+                    if limit != null {
+                        return limit
+                    }
+                    w.refused = "a field pattern other than an integer type's limit in a `match` on an integer"
                     return BodyError.OutsideSlice
                 }
                 _ => {}
@@ -994,14 +1998,184 @@ fn (w: mut BodyWorkspace)->variant_pattern(
                 }
             }
         }
-        ast::ExprKind.Call, ast::ExprKind.MethodCall, ast::ExprKind.StructLit => {
-            w.refused = "a variant called or built as a pattern"
-            return BodyError.OutsideSlice
+        ast::ExprKind.Call => {
+            let name: String = x.kind.callee.text(source)
+            let v: ?usize = domain.find(name)
+            if v != null && w.find_local(source, name) == null {
+                let spelling: String = (
+                    source.text[usize(x.start)..<(usize(x.kind.callee.start) + name.len())]
+                )
+                return w.variant_call(
+                    source,
+                    arena,
+                    input,
+                    e,
+                    x.kind.callee.start,
+                    domain,
+                    v,
+                    "`${spelling}` is a variant of `${domain.name}`, not a function: a pattern is just the variant's full name",
+                    x.kind.args,
+                    subject,
+                    mut diagnostics,
+                )
+            }
+        }
+        ast::ExprKind.MethodCall => {
+            let object: ast::Expr = arena.expr(x.kind.object.strip_parens(arena))
+            match object.kind {
+                ast::ExprKind.Name => {
+                    let owner: String = source.spelling(object.kind.text)
+                    let v: ?usize = domain.find(x.kind.name.text(source))
+                    if v != null && owner == domain.name && w.find_local(source, owner) == null {
+                        return w.variant_call(
+                            source,
+                            arena,
+                            input,
+                            e,
+                            x.kind.name.start,
+                            domain,
+                            v,
+                            "`${domain.full(v)}` is a variant, not a function: a pattern is just the variant name",
+                            x.kind.args,
+                            subject,
+                            mut diagnostics,
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+        ast::ExprKind.StructLit => {
+            let lit: ast::StructLit = x.kind.value
+            let owner: String = lit.type_name.text(source)
+            let variant: ?ast::Name = lit.variant
+            if variant != null && owner == domain.name && w.find_local(source, owner) == null {
+                let found: ?usize = domain.find(variant.text(source))
+                if found != null {
+                    return one_variant(found)
+                }
+            }
         }
         _ => {}
     }
     not_a_variant(source, x.start, written, domain, mut diagnostics)
     return PatternValue.Bad
+}
+
+/// A tuple-like variant pattern matches its tag when its arguments only
+/// bind or discard. A comparison selects less than the tag and must not
+/// count towards coverage of the variant.
+fn (w: BodyWorkspace).variant_call(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    at: u32,
+    domain: Domain,
+    v: usize,
+    message: String,
+    args: ast::Run<ast::ExprRef>,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) PatternValue {
+    let full: String = domain.full(v)
+    var names = List<String>.new()
+    for arg in arena.operands.get(args) {
+        let x: ast::Expr = arena.expr(arg.strip_parens(arena))
+        let name: ?String = w.pattern_binding(source, x)
+        if name == null {
+            diagnostics->add(
+                source,
+                at,
+                "variant-call",
+                message.clone(),
+                "write `${full}`, and move the comparison with `${source_of(source, arena, arg.strip_parens(arena))}` into the arm as an `if` on the field it means, read through the subject; the arms of one variant become one",
+            )
+            return PatternValue.Bad
+        }
+        if name != "_" {
+            names->push(name.clone())
+        }
+    }
+    if names.len() == 0 {
+        let x: ast::Expr = arena.expr(e)
+        diagnostics->add_edit(
+            source,
+            at,
+            "variant-call",
+            message.clone(),
+            "write `${full}`",
+            List<diag::Piece>.from([
+                diag::Piece{ start: x.start, end: x.end, text: full.clone(), .. },
+            ]),
+        )
+        return one_variant(v)
+    }
+    let i: ?u32 = domain.enum_index
+    if i == null {
+        panic("a variant call without an enum")
+    }
+    let variants: ?List<Variant> = input.types.row(i).variants
+    if variants == null {
+        panic("a variant call without variants")
+    }
+    let fields: List<Field> = variants[v].fields
+    if fields.len() == 0 {
+        diagnostics->add(
+            source,
+            at,
+            "variant-call",
+            message.clone(),
+            "write `${full}`, which has no fields to read",
+        )
+        return one_variant(v)
+    }
+    let local: bool = w.match_place(source, arena, subject) != null
+    let name: String
+    if local {
+        name = source_of(source, arena, subject.strip_parens(arena))
+    } else {
+        name = w.fresh_name(source, input, "matched")
+    }
+    var reads = ""
+    for k, f in fields {
+        if k == 0 {} else if k + 1 == fields.len() {
+            reads->append(" and ")
+        } else {
+            reads->append(", ")
+        }
+        reads->append("`${name}.${f.name}`")
+    }
+    for bind in names {
+        if w.find_local(source, bind) != null {
+            reads->append(
+                "; the arm's `${bind}` is the `${bind}` declared before the match, not a field",
+            )
+        }
+    }
+    let fix: String
+    if local {
+        fix = "write `${full}`, and read its fields through `${name}` in the arm: ${reads}"
+    } else {
+        fix = "name the subject first, `let ${name} = ${source_of(source, arena, subject)}`, then write `match ${name}` and `${full}`, and read its fields through `${name}` in the arm: ${reads}"
+    }
+    diagnostics->add(source, at, "variant-call", message.clone(), own fix)
+    return one_variant(v)
+}
+
+fn (w: BodyWorkspace).pattern_binding(source: diag::Source, node: ast::Expr) ?String {
+    match node.kind {
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(node.kind.text)
+            if (
+                !name.contains("::") && !ast::is_type_shaped(name) && w.constants.find(name) == null
+            ) {
+                return name.clone()
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 /// Check `e`, a pattern of a `match` on `subject`, a `String`: a string
@@ -1252,6 +2426,89 @@ fn (w: mut BodyWorkspace)->constant_pattern(
     return Exact.of_bits(c.value)
 }
 
+/// A built-in integer limit used as a pattern or as the bound of one. Its
+/// type must match even when its number would fit the matched type.
+fn pattern_limit(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) ?PatternValue {
+    let x: ast::Expr = arena.expr(e)
+    match x.kind {
+        ast::ExprKind.Field => {
+            let ty: ?checked::Type = integer_field_owner(source, arena, x.kind.object)
+            if ty == null || x.kind.arrow != null {
+                return null
+            }
+            let name: String = x.kind.name.text(source)
+            let upper: String = ascii::upper(name)
+            if upper != "MIN" && upper != "MAX" {
+                return null
+            }
+            let written: String = source_of(source, arena, e)
+            if name != upper || x.kind.colons {
+                let fixed: String = "${number_name(ty)}.${upper}"
+                let why: String
+                if !x.kind.colons {
+                    why = "is in capitals, as every constant is"
+                } else if name == upper {
+                    why = "follows `.`"
+                } else {
+                    why = "follows `.`, and is in capitals, as every constant is"
+                }
+                diagnostics->add_edit(
+                    source,
+                    x.start,
+                    "type-constant",
+                    "`${written}` is written `${fixed}`: a constant of a type ${why}",
+                    "write `${fixed}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: x.start, end: x.end, text: fixed.clone(), .. },
+                    ]),
+                )
+            }
+            if ty != t {
+                let fix: String = "${number_name(t)}.${upper}"
+                diagnostics->add_edit(
+                    source,
+                    x.start,
+                    "type-mismatch",
+                    "`${written}` is ${diag::an(number_name(ty))}, and the value matched is ${diag::an(number_name(t))}",
+                    "write `${fix}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: x.start, end: x.end, text: fix.clone(), .. },
+                    ]),
+                )
+                return PatternValue.Bad
+            }
+            let value: Exact
+            if upper == "MIN" {
+                value = Exact.of_bound(t.min())
+            } else {
+                value = Exact.of_bound(t.max())
+            }
+            return PatternValue.Values{ span: ValueSpan{ lo: value, hi: value } }
+        }
+        _ => return null
+    }
+}
+
+fn integer_field_owner(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?checked::Type {
+    let x: ast::Expr = arena.expr(e.strip_parens(arena))
+    match x.kind {
+        ast::ExprKind.Name => {
+            let ty: ?checked::Type = checked::Type.from_name(source.spelling(x.kind.text))
+            if ty != null && ty.is_int() {
+                return ty
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
 /// Check the range `r`, the pattern `p`, with both bounds, on `subject`, of
 /// the integer type `t`: bounds that fit `t`, each a literal or a constant
 /// of type `t`, and not an empty range.
@@ -1278,6 +2535,9 @@ fn (w: mut BodyWorkspace)->range_pattern(
     }
     var bounds = List<Exact>.new()
     for bound in [rs, re] {
+        if owned_pattern_value(source, arena, bound) {
+            return PatternValue.Bad
+        }
         let k: ast::ExprRef = bound.strip_parens(arena)
         let x: ast::Expr = arena.expr(k)
         match x.kind {
@@ -1292,6 +2552,18 @@ fn (w: mut BodyWorkspace)->range_pattern(
             ast::ExprKind.Int => {
                 bounds->push(Exact.literal(x.kind.magnitude, x.kind.negative))
                 continue
+            }
+            ast::ExprKind.Field => {
+                let limit: ?PatternValue = pattern_limit(source, arena, k, t, mut diagnostics)
+                if limit != null {
+                    match limit {
+                        PatternValue.Values => {
+                            bounds->push(limit.span.lo)
+                            continue
+                        }
+                        _ => return PatternValue.Bad
+                    }
+                }
             }
             ast::ExprKind.Name => {
                 let found: ?u32 = w.constants.find(source.spelling(x.kind.text))
@@ -1681,9 +2953,21 @@ fn incomplete(
     at: u32,
     gaps: []ValueSpan,
     domain: Domain,
+    null_missing: bool,
     diagnostics: mut diag::DiagnosticList,
 ) {
     if domain.kind == DomainKind.Strings {
+        if null_missing {
+            diagnostics->add_detail(
+                source,
+                at,
+                "incomplete-match",
+                "this `match` doesn't cover `null` or every other `String`: a `match` on an optional has a `null` arm, and no list of strings holds them all, so one on a `String` has a `_`",
+                "add `null =>` and `_ =>`, or use `null, _ =>` if they share a body:",
+                "    null => { … }\n    _ => { … }\n",
+            )
+            return
+        }
         diagnostics->add_detail(
             source,
             at,
@@ -1695,6 +2979,9 @@ fn incomplete(
         return
     }
     var names = List<String>.new()
+    if null_missing {
+        names->push("null")
+    }
     for g in gaps {
         if domain.kind == DomainKind.Variants {
             for v in usize(g.lo.lo)..=usize(g.hi.lo) {
@@ -1738,12 +3025,21 @@ fn incomplete(
     } else {
         rule = "a `match` on a number covers every value of its type or has a `_`"
     }
+    let suffix: String
+    let rest: String
+    if null_missing {
+        suffix = ", and one on an optional has a `null` arm"
+        rest = "a `null` arm and a `_` arm"
+    } else {
+        suffix = ""
+        rest = "a `_` arm"
+    }
     diagnostics->add_detail(
         source,
         at,
         "incomplete-match",
-        "this `match` doesn't cover ${missing}: ${rule}",
-        "add ${each}, or a `_` arm for the rest, using `{}` for a body that does nothing:",
+        "this `match` doesn't cover ${missing}: ${rule}${suffix}",
+        "add ${each}, or ${rest} for the rest, using `{}` for a body that does nothing:",
         own detail,
     )
 }
@@ -1779,13 +3075,13 @@ fn blank(text: String) bool {
     return true
 }
 
+fn braced_arm(text: String, body: ast::Block) bool {
+    return usize(body.start) < text.len() && text[usize(body.start)] == '{'
+}
+
 /// The end of an arm's block, past its `}` when it has braces.
 fn arm_body_end(text: String, body: ast::Block) u32 {
-    if (
-        usize(body.start) < text.len()
-        && text[usize(body.start)] == '{'
-        && usize(body.end) < text.len()
-    ) {
+    if braced_arm(text, body) && usize(body.end) < text.len() {
         return body.end + 1
     }
     return body.end
@@ -1884,8 +3180,17 @@ fn (w: mut BodyWorkspace)->next_match_arm(
         w.unreached = true
     }
     w->open_scope(arm.body, Completion.MatchArm, errors)
-    // A name a pattern would bind in another language is a local with an
-    // error type, whose uses in the arm add no error.
+    w->refused_bindings(mut out, source, arena, arm)
+}
+
+// A name a pattern would bind in another language has an error type here,
+// so its uses in the arm's guard and body do not add spurious diagnostics.
+fn (w: mut BodyWorkspace)->refused_bindings(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    arm: ast::Arm,
+) {
     for pat in arena.patterns.get(arm.patterns) {
         match pat.kind {
             ast::PatternKind.Value => w->would_bind(mut out, source, arena, pat.kind.value)
@@ -1894,46 +3199,89 @@ fn (w: mut BodyWorkspace)->next_match_arm(
     }
 }
 
-/// Declare the name `e` would bind, if it is one: not `_`, no type's, no
-/// local's and no constant's.
+/// Visit just the binding positions of a pattern, not arbitrary names it
+/// reads. Constructor arguments can themselves be patterns.
 fn (w: mut BodyWorkspace)->would_bind(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
     e: ast::ExprRef,
 ) {
-    let x: ast::Expr = arena.expr(e.strip_parens(arena))
-    match x.kind {
+    let first: ast::Expr = arena.expr(e.strip_parens(arena))
+    match first.kind {
         ast::ExprKind.Name => {
-            let name: String = source.spelling(x.kind.text)
-            if (
-                name == "_"
-                || name.contains("::")
-                || ast::is_type_shaped(name)
-                || w.find_local(source, name) != null
-                || w.constants.find(name) != null
-            ) {
-                return
-            }
-            let local: checked::LocalId = out->add_local(
-                checked::Local{ name: out->intern(name), type: checked::ERR, mutable: true, .. },
-            )
-            // Its pattern has had its error, and a body with one has no warnings.
-            w.decls->push(
-                LocalDecl{
-                    name: x.kind.text,
-                    local: local,
-                    type: checked::ERR,
-                    start: x.start,
-                    line: source.line_col(x.start).line,
-                    mutable: true,
-                    unreached: true,
-                    ..
-                },
-            )
+            w->declare_refused_binding(mut out, source, first, first.kind.text)
+            return
         }
-        _ => {}
+        ast::ExprKind.Call,
+        ast::ExprKind.MethodCall,
+        ast::ExprKind.StructLit,
+        ast::ExprKind.ArrayLit,
+        ast::ExprKind.Tuple => {}
+        _ => return
     }
+    var todo = List<ast::ExprRef>.from([e])
+    for {
+        let next: ?ast::ExprRef = todo->pop()
+        if next == null {
+            return
+        }
+        let x: ast::Expr = arena.expr(next.strip_parens(arena))
+        let children: ast::Run<ast::ExprRef>
+        match x.kind {
+            ast::ExprKind.Name => {
+                w->declare_refused_binding(mut out, source, x, x.kind.text)
+                continue
+            }
+            ast::ExprKind.Call => children = x.kind.args
+            ast::ExprKind.MethodCall => children = x.kind.args
+            ast::ExprKind.ArrayLit => children = x.kind.items
+            ast::ExprKind.Tuple => children = x.kind.items
+            ast::ExprKind.StructLit => {
+                let fields: []ast::FieldInit = arena.field_inits.get(x.kind.value.fields)
+                var k: usize = fields.len()
+                for k > 0 {
+                    k -= 1
+                    todo->push(fields[k].value)
+                }
+                continue
+            }
+            _ => continue
+        }
+        let args: []ast::ExprRef = arena.operands.get(children)
+        var k: usize = args.len()
+        for k > 0 {
+            k -= 1
+            todo->push(args[k])
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->declare_refused_binding(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    x: ast::Expr,
+    spelling: diag::Spelling,
+) {
+    let bound: ?String = w.pattern_binding(source, x)
+    if bound == null || bound == "_" || w.find_local(source, bound) != null {
+        return
+    }
+    let local: checked::LocalId = out->add_local(
+        checked::Local{ name: out->intern(bound), type: checked::ERR, mutable: true, .. },
+    )
+    w.decls->push(
+        LocalDecl{
+            name: spelling,
+            local: local,
+            type: checked::ERR,
+            start: x.start,
+            line: source.line_col(x.start).line,
+            mutable: true,
+            unreached: true,
+            ..
+        },
+    )
 }
 
 /// A block of the `match` below ended as `scope`, `done`.
@@ -1957,6 +3305,9 @@ fn (w: mut BodyWorkspace)->match_arm_ended(
     let k: usize = usize(state.next) - 1
     let info: ArmInfo = w.match_arms.at(usize(state.infos) + k)
     w.unreached = state.unreached
+    if info.takes_null && state.built {
+        state.null_block = out->add_block(done)
+    }
     if info.block {
         w.arms->push(Arm{ cond: null, block: done })
     }
@@ -1966,13 +3317,8 @@ fn (w: mut BodyWorkspace)->match_arm_ended(
         }
         if state.fall == null {
             let f: ?FallOff = scope.fall()
-            if f != null && f.kind == FallKind.BlockEnd && f.at == scope.block.end {
-                // An arm is reported at its pattern: one not in braces has no `}`.
-                let arm: ast::Arm = arena.arms.get(state.node.arms)[k]
-                let at: u32 = arena.patterns.get(arm.patterns)[0].start
-                state.fall = FallOff{ at: at, kind: FallKind.ArmEnd }
-            } else {
-                state.fall = f
+            if f != null {
+                state.fall = match_arm_fall(arena, state.node.arms, k, f)
             }
         }
     }
@@ -2004,8 +3350,8 @@ fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, stat
             values: out->add_values(values),
             arms: out->add_words(arms),
             blocks: out->add_blocks(blocks),
+            null_block: state.null_block,
             strings: out->add_text_run(texts),
-            ..
         }
         w.pending->push(checked::Stmt.Match{ match_: row })
     }

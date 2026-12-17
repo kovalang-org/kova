@@ -25,21 +25,55 @@ fn (input: BodyInput).member_index(t: checked::Type) ?u32 {
     return t.named_index()
 }
 
-/// Whether a read-only parameter of type `t` is passed by its address, as
-/// lowering passes a value of over 16 bytes that is no primitive: a
-/// `String`, and of the records this slice reads members of, one that
-/// large.
+/// Whether lowering passes a read-only formal of the slice by its address.
 fn (input: BodyInput).by_address(t: checked::Type) bool {
-    // A `String` is two pointers and a byte, 24 bytes once padded.
-    if t == checked::STRING {
-        return true
-    }
     // A `List` has a pointer, a count and a capacity; a slice has only the first two.
     if !input.types.is_slice(t) && input.types.run_items(t) != null {
         return true
     }
-    let layout: ?checked::Layout = input.member_layout(t)
-    return layout != null && layout.size > 16
+    var item: checked::Type = t.base()
+    let layout: ?checked::Layout
+    if item == checked::STRING {
+        layout = string_layout()
+        // Its data pointer represents the first optional layer's null.
+        if t.is_optional() {
+            item = item.optional()
+        }
+    } else {
+        let row: ?u32 = input.enum_row(item, true)
+        if row != null {
+            let variants: ?List<Variant> = input.types.row(row).variants
+            if variants == null {
+                panic("an enum without variants")
+            }
+            var payload: checked::Layout = EMPTY
+            for v in variants {
+                if v.fields.len() != 0 {
+                    // Scalar payloads have their size as alignment.
+                    let field: checked::Layout = scalar_layout(v.fields[0].type) ?? EMPTY
+                    if field.size > payload.size {
+                        payload = field
+                    }
+                }
+            }
+            layout = tagged_layout(enum_tag_layout(variants.len()), payload)
+        } else {
+            let number: ?checked::Layout = scalar_layout(item)
+            if number != null {
+                layout = number
+            } else {
+                layout = input.member_layout(item)
+            }
+        }
+    }
+    if layout == null {
+        return false
+    }
+    var size: checked::Layout = layout
+    for _ in item.depth()..<t.depth() {
+        size = tagged_layout(BYTE, size)
+    }
+    return size.size > 16
 }
 
 /// A record on the path of a layout walk: its fields before `next` are laid

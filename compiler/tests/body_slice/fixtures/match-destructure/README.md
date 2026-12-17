@@ -1,0 +1,1 @@
+Braced variant patterns become tag patterns. Unambiguous field bindings have edits; a compared field instead needs an `if` inside the arm. A `match mut` binding through `n.*` becomes a write to the subject's narrowed field.

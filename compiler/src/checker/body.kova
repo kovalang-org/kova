@@ -132,6 +132,9 @@ struct LocalDecl {
     declared: ?LocalSpan = null,
     /// Written Go's way, `x := v`: the offset of the `:=`.
     short: ?u32 = null,
+    match_header: ?ast::GoHeader = null,
+    /// A previous match may have narrowed this optional, even after its arms.
+    matched_optional: bool = false,
     /// Its starting value as written, whose call a fix keeps.
     value: ?ast::ExprRef = null,
     /// The call the first assignment to it that runs one runs.
@@ -378,10 +381,19 @@ enum CheckFrame {
         block: ast::Block,
     },
     /// The `match` `node` waiting for its value.
+    MatchSubject {
+        node: ast::ExprRef,
+    },
     MatchHead {
         node: ast::ExprRef,
     },
     /// A `match` waiting for its next block.
+    MatchGuardExpr {
+        node: ast::ExprRef,
+    },
+    MatchGuard {
+        locals: usize,
+    },
     Match {
         state: MatchState,
     },
@@ -522,6 +534,7 @@ pub struct BodyWorkspace {
     /// The strings of the open `match` statements on a `String`, innermost
     /// last: value `i` of each is its `i`th.
     match_strings: work::Work<String>,
+    match_scans: work::Work<MatchScan>,
     /// Statements of the open blocks, innermost last; a block's are published
     /// as one run when it closes.
     pending: work::Work<checked::Stmt>,
@@ -635,6 +648,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         match_arms: work::Work<ArmInfo>.new(),
         match_values: work::Work<ArmValues>.new(),
         match_strings: work::Work<String>.new(),
+        match_scans: work::Work<MatchScan>.new(),
         pending: work::Work<checked::Stmt>.new(),
         args: work::Work<checked::ExprId>.new(),
         format_pieces: work::Work<checked::Piece>.new(),
@@ -663,6 +677,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.match_arms->reset(ARM_INFO_BYTES, CHECK_KEEP_BYTES)
     w.match_values->reset(ARM_VALUES_BYTES, CHECK_KEEP_BYTES)
     w.match_strings->reset(MATCH_STRING_BYTES, CHECK_KEEP_BYTES)
+    w.match_scans->reset(MATCH_SCAN_BYTES, CHECK_KEEP_BYTES)
     w.pending->reset(STMT_BYTES, CHECK_KEEP_BYTES)
     w.args->reset(ARG_BYTES, CHECK_KEEP_BYTES)
     w.format_pieces->reset(FORMAT_PIECE_BYTES, CHECK_KEEP_BYTES)
@@ -762,7 +777,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     if pending != null && header != null {
         w.c_literals = header.body_literals(mut source, mut file.arena, block.stmts)
     }
-    if block.incomplete || diagnostics.items.len() != first_diag {
+    if block.incomplete {
         return BodyOutcome.Unparsed
     }
     let mark: checked::BodyMark = out->mark()
@@ -784,6 +799,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         mut input,
         block,
         mut diagnostics,
+        io,
     )
     if walked.error != null || input.types.damaged() != null {
         input.types->abort(types)
@@ -893,6 +909,7 @@ fn (w: mut BodyWorkspace)->abandon(
     w.match_arms->cut(0)
     w.match_values->cut(0)
     w.match_strings->cut(0)
+    w.match_scans->cut(0)
     w.pending->cut(0)
     w.args->cut(0)
     w.format_pieces->cut(0)
@@ -908,6 +925,7 @@ fn (w: mut BodyWorkspace)->walk(
     input: mut BodyInput,
     block: ast::Block,
     diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
 ) checked::Block!BodyError {
     match decl {
         ast::Decl.Func => {
@@ -976,7 +994,12 @@ fn (w: mut BodyWorkspace)->walk(
                 if (
                     (input.twin && i == 0) || (written != null && written.kind == ast::ModeKind.Mut)
                 ) {
-                    if !scalar(ty) && !input.owner_type(ty) && !input.plain_type(ty) {
+                    if (
+                        !scalar(ty)
+                        && !input.owner_type(ty)
+                        && !input.plain_type(ty)
+                        && input.enum_row(ty, true) == null
+                    ) {
                         w.refused = "a `mut` parameter other than a scalar or record of the slice"
                         return BodyError.OutsideSlice
                     }
@@ -994,13 +1017,14 @@ fn (w: mut BodyWorkspace)->walk(
                 if (
                     !input.local_type(ty)
                     && input.function_type(ty) == null
-                    && input.enum_row(ty) == null
+                    && input.enum_row(ty, true) == null
+                    && !input.match_formal(ty)
                     && input.interface_of(ty) == null
                     && !input.loop_run(ty)
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a supported slice, array or `List`, a record of plain data or that moves, or a raw pointer of the slice"
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum with at most one scalar per variant, an interface of the file, a supported slice, array or `List`, a record of plain data or that moves, or a raw pointer of the slice"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
@@ -1028,12 +1052,37 @@ fn (w: mut BodyWorkspace)->walk(
                 v,
                 mut value,
                 mut diagnostics,
+                io,
             )
             continue
         }
         match frame {
             CheckFrame.Expr, CheckFrame.CallbackRead => {
                 value = try w->start(mut out, source, arena, input, frame, mut diagnostics)
+            }
+            CheckFrame.MatchSubject => {
+                value = try w->match_subject_value(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    frame.node,
+                    mut diagnostics,
+                )
+            }
+            CheckFrame.MatchGuardExpr => {
+                // Zig hints `bool`, but doesn't require it: the guard is already refused.
+                let node: ast::ExprRef = frame.node.strip_parens(arena)
+                w.frames->push(CheckFrame.Done{ node: node, hint: null })
+                value = try w->expr_of(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    node,
+                    checked::BOOL,
+                    mut diagnostics,
+                )
             }
             CheckFrame.Scope => {
                 let scope: ScopeState = frame.scope
@@ -1210,7 +1259,14 @@ fn (w: mut BodyWorkspace)->statement(
                     try w->method_statement(source, arena, scope, stmt.value)
                 }
                 ast::ExprKind.Match => {
-                    try w->match_statement(source, arena, scope, stmt.value, node.kind.value)
+                    try w->match_statement(
+                        source,
+                        arena,
+                        scope,
+                        stmt.value,
+                        node.kind.value,
+                        mut diagnostics,
+                    )
                 }
                 ast::ExprKind.PathCall => {
                     if is_c_path(source, arena, stmt.value) {
@@ -1308,8 +1364,11 @@ fn (w: mut BodyWorkspace)->statement(
                 short = null
             } else {
                 let form: ast::Go = arena.go.get(go)
-                if form.more.len() != 0 || form.check != null || form.header != null {
-                    w.refused = "a `:=` of more than one name, a check or a header"
+                let header: ?ast::GoHeader = form.header
+                if (
+                    form.more.len() != 0 || form.check != null || (header != null && !header.match_)
+                ) {
+                    w.refused = "a `:=` of more than one name, an error check or an `if` header"
                     return BodyError.OutsideSlice
                 }
                 // A name declared already is changed, not declared, by `:=`.
@@ -1551,6 +1610,7 @@ fn (w: mut BodyWorkspace)->resume(
     v: checked::ExprId,
     value: mut ?checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
+    io: std::Io,
 ) !BodyError {
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
@@ -1710,7 +1770,35 @@ fn (w: mut BodyWorkspace)->resume(
             w.moves.dead = true
         }
         CheckFrame.MatchHead => {
-            try w->match_head(mut out, source, arena, input, base, frame.node, v, mut diagnostics)
+            try w->match_head(
+                mut out,
+                source,
+                arena,
+                input,
+                base,
+                frame.node,
+                v,
+                mut diagnostics,
+                io,
+            )
+        }
+        CheckFrame.MatchGuard => {
+            // As at a block's end, hide these bindings without changing local IDs.
+            for i in frame.locals..<w.decls.len() {
+                w.decls[i].hidden = true
+            }
+            let scan: MatchScan = w.match_scans->pop(0)
+            try w->scan_match(
+                mut out,
+                source,
+                arena,
+                input,
+                base,
+                own scan,
+                true,
+                mut diagnostics,
+                io,
+            )
         }
         CheckFrame.Yield => {
             let ty: checked::Type = out.expr(v).type
@@ -1838,6 +1926,10 @@ fn (w: mut BodyWorkspace)->resume(
             }
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
             w.decls[k].short = pending.short
+            let go: ?ast::Ref<ast::Go> = l.go
+            if go != null {
+                w.decls[k].match_header = arena.go.get(go).header
+            }
             w.decls[k].value = l.value
             let local: checked::LocalId = w.decls[k].local
             w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
@@ -2305,6 +2397,10 @@ fn (w: mut BodyWorkspace)->declare(
         let earlier: ?usize = w.find_local(source, name)
         let function: ?u32 = input.functions.get(name)
         if earlier != null {
+            if w.decls[earlier].match_header != null {
+                w.refused = "a later local with the name of a Go `switch` header binding"
+                return BodyError.OutsideSlice
+            }
             diagnostics->add(
                 source,
                 written.start,
@@ -2502,25 +2598,30 @@ fn (w: mut BodyWorkspace)->warn_unused(
         let name: String = local_name(source, l)
         let short: ?u32 = l.short
         if short != null {
-            let changes: bool = l.writes > 0
-            let keyword: String = keyword_of(changes)
-            let message: String
-            if changes {
-                message = "there is no `:=`: a local that changes, as `${name}` does, is declared with `var`"
+            let header: ?ast::GoHeader = l.match_header
+            if header != null {
+                try short_match_header(source, arena, l, short, header, mut diagnostics)
             } else {
-                message = "there is no `:=`: a local is declared with `let`, or with `var` if it changes"
+                let changes: bool = l.writes > 0
+                let keyword: String = keyword_of(changes)
+                let message: String
+                if changes {
+                    message = "there is no `:=`: a local that changes, as `${name}` does, is declared with `var`"
+                } else {
+                    message = "there is no `:=`: a local is declared with `let`, or with `var` if it changes"
+                }
+                let t: String = try scalar_type_name(l.type)
+                let decl: String = "${keyword} ${name}: ${t} ="
+                let piece = diag::Piece{ start: l.start, end: short + 2, text: decl.clone(), .. }
+                diagnostics->add_edit(
+                    source,
+                    short,
+                    "short-decl",
+                    own message,
+                    "write `${decl}` in place of `${name} :=`",
+                    List<diag::Piece>.from([own piece]),
+                )
             }
-            let t: String = try scalar_type_name(l.type)
-            let decl: String = "${keyword} ${name}: ${t} ="
-            let piece = diag::Piece{ start: l.start, end: short + 2, text: decl.clone(), .. }
-            diagnostics->add_edit(
-                source,
-                short,
-                "short-decl",
-                own message,
-                "write `${decl}` in place of `${name} :=`",
-                List<diag::Piece>.from([own piece]),
-            )
         }
         if l.unreached {
             continue

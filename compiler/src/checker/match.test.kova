@@ -1,4 +1,9 @@
+import std
 import std::testing
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
 
 fn span(lo: u64, hi: u64) ValueSpan {
     return ValueSpan{ lo: Exact.of_u64(lo), hi: Exact.of_u64(hi) }
@@ -45,4 +50,71 @@ test "coverage reaches the extremes of 64-bit types" {
     testing::expect(left.len() == 1 && left[0] == ValueSpan{ lo: Exact.of_u64(0), hi: signed_max })
     testing::expect(signed->add(all, 2).new.len() == 1)
     testing::expect(signed.missing(all).len() == 0)
+}
+
+test "a local after a recovered guard keeps its checked ID" (io: std::Io) {
+    var source = diag::Source.init(
+        "guard.kova",
+        "fn guarded(n: u8) u8 {\n    match n {\n        binding if binding == 0 => {}\n        _ => {}\n    }\n    let saved = n\n    return saved\n}\n",
+    )
+    var diagnostics = diag::DiagnosticList{ .. }
+    var file: ast::File = try parser::parse(mut source, mut diagnostics, io)
+    let decl: ast::Decl = file.decls[0]
+    let written: checked::Span
+    match decl {
+        ast::Decl.Func => {
+            written = checked::Span{ start: decl.value.start, end: decl.value.end + 1 }
+        }
+        _ => panic("expected the guarded function")
+    }
+    var input = BodyInput{
+        span: written,
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "guarded",
+        params: List<checked::Type>.from([checked::TYPE_U8]),
+        result: checked::TYPE_U8,
+        types: TypeStore.new(null),
+        ..
+    }
+    var workspace = BodyWorkspace.new()
+    var out = checked::Bodies.new()
+    let outcome: BodyOutcome = try workspace->check_deferred(
+        mut out,
+        mut source,
+        mut file,
+        0,
+        mut input,
+        mut diagnostics,
+        io,
+    )
+    let id: checked::BodyId
+    match outcome {
+        BodyOutcome.Published => id = outcome.body
+        _ => panic("expected a checked body")
+    }
+    let body: checked::Body = out.body(id)
+    // The parameter, guard recovery binding, and arm recovery binding come first.
+    let saved: u32 = 3
+    testing::expect(out.text(out.local(body, saved).name) == "saved".bytes())
+    let stmts: []checked::Stmt = out.stmt_run(body.stmts)
+    let declaration: checked::Stmt = stmts[stmts.len() - 2]
+    match declaration {
+        checked::Stmt.Local => testing::expect(declaration.local == saved)
+        _ => panic("expected the local declaration")
+    }
+    let last: checked::Stmt = stmts[stmts.len() - 1]
+    match last {
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = last.value
+            if value == null {
+                panic("expected a returned value")
+            }
+            let read: checked::ExprKind = out.expr(value).kind
+            match read {
+                checked::ExprKind.Local => testing::expect(read.local == saved)
+                _ => panic("expected the local read")
+            }
+        }
+        _ => panic("expected the return")
+    }
 }

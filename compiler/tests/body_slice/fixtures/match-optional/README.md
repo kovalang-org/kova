@@ -1,0 +1,1 @@
+An absent subject has its own block, while ranges, variants and strings cover its values. A block shared by `null` and a value is written in both roles. The bodies don't read the narrowed subject. They compare checked rows; the optional-match facts and graphs are not in this slice.
