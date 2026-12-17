@@ -266,7 +266,7 @@ fn (w: mut BodyLowering)->push_call_operand(
     let b: checked::Bodies = m.bodies
     let row: checked::Boundary = b.fact_rows().boundaries_at(body.facts, call.site)[usize(ordinal)]
     let input: checked::ValueRow = try value_of(b, body, row.input)
-    let ty: checked::ValueType = try w.call_formal(call, row, input.source)
+    var ty: checked::ValueType = try w.call_formal(call, row, input.source)
     if row.items != null {
         let items: checked::ItemAdaptation = row.items
         let carrier: ValueId
@@ -290,8 +290,48 @@ fn (w: mut BodyLowering)->push_call_operand(
         try w->push_callback(ty.source, row.adjustment, v)
         return
     }
+    let function: ?u32 = call.direct
+    if ty.mode == checked::Mode.Copy && function != null && w.image_planned {
+        ty.mode = try w.copy_formal_mode(m, function, ordinal, ty.source)
+    }
     let operand: ValueId = try w->plain_call_operand(m, row, ty, v, plan, call.through != null)
     w.operands->push(operand)
+}
+
+/// A boundary may describe a copy into a value formal. The typed home
+/// records the formal's storage mode, not the boundary's copy mode.
+fn (w: BodyLowering).copy_formal_mode(
+    m: checked::Module,
+    function: u32,
+    ordinal: u32,
+    source: checked::Type,
+) checked::Mode!LowerFault {
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null {
+        return LowerFault.BadPlan
+    }
+    let b: checked::Bodies = m.bodies
+    let key: ?checked::FactsId = b.body(f.body).facts
+    if key == null {
+        return Form.CallOperand.unsupported()
+    }
+    let facts: checked::FactRows = b.fact_rows()
+    let packet: checked::Facts = facts.facts(key)
+    let formals: checked::Range = facts.template(packet.template).signature.formals
+    if ordinal >= formals.len {
+        return LowerFault.BadPlan
+    }
+    let formal: ?checked::ValueRow = facts.value(
+        packet,
+        binding_occurrence(formals.start + ordinal),
+    )
+    if formal == null || formal.source != source {
+        return Form.CallOperand.unsupported()
+    }
+    if formal.mode == checked::Mode.Value || formal.mode == checked::Mode.Copy {
+        return formal.mode
+    }
+    return Form.CallOperand.unsupported()
 }
 
 fn (w: mut BodyLowering)->plain_call_operand(
@@ -313,9 +353,8 @@ fn (w: mut BodyLowering)->plain_call_operand(
         && !source.is_optional()
         && !source.is_union()
     )
-    let copy_string: bool = (
-        through_value && source == checked::STRING && mode == checked::Mode.ReadView
-    )
+    // A String view gets its own descriptor, not the allocation.
+    let copy_string: bool = source == checked::STRING && mode == checked::Mode.ReadView
     if (
         !take_owner
         && row.adjustment != checked::Adjustment.Pass

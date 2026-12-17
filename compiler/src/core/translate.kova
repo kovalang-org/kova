@@ -116,8 +116,12 @@ pub enum Form implements std::Equality {
     CallOperand,
     /// A function value as a formal, which travels as two lanes.
     Callback,
-    /// A generated display whose recipe is not lowered here.
+    /// A text recipe or its operand ABI is not lowered here.
     Display,
+    /// Fresh text in a loop that can keep a scratch buffer across passes.
+    TextLoop,
+    /// A detached read view with owning fields that must be normalised.
+    CopyViewInstall,
     /// An item binding that must be set to its address on each pass.
     WritableItem,
 }
@@ -145,6 +149,8 @@ pub fn (f: Form).text() String {
         Form.CallOperand => return "a call operand with an unsupported adaptation"
         Form.Callback => return "a function value as a formal"
         Form.Display => return "a display recipe not lowered here"
+        Form.TextLoop => return "fresh interpolation with loop text reuse enabled"
+        Form.CopyViewInstall => return "an owning record installed into a detached read view"
     }
 }
 
@@ -261,6 +267,25 @@ struct CallTurn {
 }
 
 enum LowerFrame {
+    TextOutput {
+        turn: TextTurn,
+    },
+    TextPiece {
+        turn: TextTurn,
+        next: u32,
+        operand: checked::OccId,
+    },
+    ExplicitTextInput {
+        site: checked::OccId,
+        operand: checked::OccId,
+        out: checked::ExprId,
+        loc: checked::Loc,
+    },
+    ExplicitTextOutput {
+        site: checked::OccId,
+        input: TextInput,
+        loc: checked::Loc,
+    },
     PanicPiece {
         text: PanicText,
         next: u32,
@@ -519,6 +544,7 @@ pub struct BodyLowering {
     /// Finished call operands, innermost call last.
     operands: List<ValueId> = List<ValueId>.new(),
     call_homes: List<CallHome> = List<CallHome>.new(),
+    text_inputs: List<TextInput> = List<TextInput>.new(),
     /// The values of record fields evaluated so far, innermost record last.
     fields: List<Repr> = List<Repr>.new(),
     files: List<FilePath> = List<FilePath>.new(),
@@ -690,6 +716,7 @@ fn (w: mut BodyLowering)->clear_job() {
     }
     w.operands->clear()
     w.call_homes->clear()
+    reset_column(mut w.text_inputs, 128)
     w.fields->clear()
     w.path->clear()
     w.store_indices->clear()
@@ -774,7 +801,7 @@ fn (w: mut BodyLowering)->lower_body(
         if value != null {
             let v: Repr = value
             value = null
-            value = try w->resume(m, body, mut cursor, frame, v, plan)
+            value = try w->resume(m, body, mut cursor, frame, v, plan, targets)
             continue
         }
         value = try w->turn(m, body, mut cursor, frame, plan, targets)
@@ -898,9 +925,16 @@ fn (w: mut BodyLowering)->resume(
     frame: LowerFrame,
     v: Repr,
     plan: BodyPlan,
+    targets: CallTargets,
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.TextOutput,
+        LowerFrame.TextPiece,
+        LowerFrame.ExplicitTextInput,
+        LowerFrame.ExplicitTextOutput => {
+            return try w->resume_text(m, body, mut cursor, plan, targets, frame, v)
+        }
         LowerFrame.PanicPiece => {
             try w->panic_read(m, body, mut cursor, plan, frame.text, frame.next, frame.lane, v)
         }
@@ -1332,6 +1366,30 @@ fn (w: mut BodyLowering)->expression(
                 },
             )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.optional, place: false })
+            return null
+        }
+        checked::ExprKind.Interp => {
+            return try w->interpolate_start(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                at,
+                node.kind.out,
+                node.kind.pieces,
+            )
+        }
+        checked::ExprKind.Format => {
+            w.frames->push(
+                LowerFrame.ExplicitTextInput{
+                    site: at,
+                    operand: checked::OccId{ index: cursor.next },
+                    out: node.kind.out,
+                    loc: node.kind.loc,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.value, place: false })
             return null
         }
         checked::ExprKind.Call => {

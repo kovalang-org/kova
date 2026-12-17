@@ -1,0 +1,407 @@
+//! Interpolation evaluates every operand before appending any text. A scalar
+//! read therefore happens at its operand turn, but a formatter call happens
+//! at its writing turn. Nested interpolations share the body's frame stack.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+struct TextTurn {
+    site: checked::OccId,
+    pieces: checked::Run<checked::Piece>,
+    output: ?ValueId = null,
+    base: usize = 0,
+    fresh: bool = false,
+}
+
+struct TextInput {
+    ty: checked::ValueType,
+    value: Repr,
+    recipe: TextRecipe,
+    semantic_home: bool,
+}
+
+fn (w: mut BodyLowering)->interpolate_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    site: checked::OccId,
+    out: ?checked::ExprId,
+    pieces: checked::Run<checked::Piece>,
+) ?Repr!LowerFault {
+    var turn = TextTurn{ site: site, pieces: pieces, base: w.text_inputs.len(), .. }
+    if out != null {
+        try text_output(m.bodies, body, cursor)
+        w.frames->push(LowerFrame.TextOutput{ turn: turn })
+        w.frames->push(LowerFrame.Expr{ expr: out, place: false })
+        return null
+    }
+    if w.loop != null && w.types.plan.settings.loop_text {
+        return Form.TextLoop.unsupported()
+    }
+    turn.output = w->text_home("")
+    turn.fresh = true
+    return try w->interpolate_piece(m, body, mut cursor, plan, targets, turn, 0)
+}
+
+fn (w: mut BodyLowering)->resume_text(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    frame: LowerFrame,
+    value: Repr,
+) ?Repr!LowerFault {
+    let b: checked::Bodies = m.bodies
+    match frame {
+        LowerFrame.TextOutput => {
+            var turn: TextTurn = frame.turn
+            turn.output = value.address()
+            if turn.output == null {
+                return LowerFault.BadFacts
+            }
+            return try w->interpolate_piece(m, body, mut cursor, plan, targets, turn, 0)
+        }
+        LowerFrame.TextPiece => {
+            let piece: checked::Piece = b.piece_run(frame.turn.pieces)[usize(frame.next - 1)]
+            match piece {
+                checked::Piece.Value => {
+                    let input: TextInput = try w->text_input(
+                        m,
+                        body,
+                        frame.operand,
+                        value,
+                        piece.spec,
+                        true,
+                    )
+                    w.text_inputs->push(input)
+                }
+                _ => return LowerFault.BadFacts
+            }
+            return try w->interpolate_piece(
+                m,
+                body,
+                mut cursor,
+                plan,
+                targets,
+                frame.turn,
+                frame.next,
+            )
+        }
+        LowerFrame.ExplicitTextInput => {
+            let input: TextInput = try w->text_input(
+                m,
+                body,
+                frame.operand,
+                value,
+                checked::Spec{ .. },
+                false,
+            )
+            try text_output(b, body, cursor)
+            w.frames->push(
+                LowerFrame.ExplicitTextOutput{ site: frame.site, input: input, loc: frame.loc },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: frame.out, place: false })
+            return null
+        }
+        LowerFrame.ExplicitTextOutput => {
+            let out: ?ValueId = value.address()
+            if out == null {
+                return LowerFault.BadFacts
+            }
+            try w->write_text(m, targets, out, frame.input, false, frame.loc)
+            return try w->finish_expression(m, body, mut cursor, frame.site, plan, Repr.Unit)
+        }
+        _ => return LowerFault.BadFacts
+    }
+}
+
+fn text_output(b: checked::Bodies, body: Lowered, cursor: Cursor) !LowerFault {
+    let row: checked::ValueRow = try value_of(b, body, checked::OccId{ index: cursor.next })
+    if !is_output(row.source, row.mode) {
+        return Form.Display.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->interpolate_piece(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    targets: CallTargets,
+    turn: TextTurn,
+    next: u32,
+) ?Repr!LowerFault {
+    let b: checked::Bodies = m.bodies
+    let pieces: []checked::Piece = b.piece_run(turn.pieces)
+    for i in next..<turn.pieces.count {
+        let piece: checked::Piece = pieces[usize(i)]
+        match piece {
+            checked::Piece.Value => {
+                let spec: checked::Spec = piece.spec
+                if (
+                    spec.form != ast::SpecForm.Plain
+                    || piece.width != null
+                    || piece.places != null
+                    || spec.width != 0
+                    || spec.places != null
+                    || spec.plus
+                    || spec.zero
+                    || spec.alt
+                ) {
+                    return Form.Display.unsupported()
+                }
+                let operand = checked::OccId{ index: cursor.next }
+                w.frames->push(LowerFrame.TextPiece{ turn: turn, next: i + 1, operand: operand })
+                w.frames->push(LowerFrame.Expr{ expr: piece.expr, place: false })
+                return null
+            }
+            _ => {}
+        }
+    }
+    let out: ?ValueId = turn.output
+    if out == null {
+        return LowerFault.BadFacts
+    }
+    var input: usize = turn.base
+    for piece in pieces {
+        match piece {
+            checked::Piece.Bytes => w->append_text(out, b.text(piece.text))
+            checked::Piece.Value => {
+                let value: TextInput = w.text_inputs[input]
+                try w->write_text(m, targets, out, value, piece.spec.literal, piece.loc)
+                input += 1
+            }
+        }
+    }
+    w.text_inputs->keep_first(turn.base)
+    let value: Repr
+    if turn.fresh {
+        try w->actions(m, body, turn.site, checked::PointRole.ExpressionFinish, plan, null)
+        value = Repr.Object{ address: out, reusable: false, snapshot: false }
+    } else {
+        value = Repr.Unit
+    }
+    return try w->finish_expression(m, body, mut cursor, turn.site, plan, value)
+}
+
+/// Match Plan's recipe selection, including its read-at-turn rule for
+/// primitive pieces but not for the receiver of a written format method.
+fn (w: mut BodyLowering)->text_input(
+    m: checked::Module,
+    body: Lowered,
+    operand: checked::OccId,
+    input: Repr,
+    spec: checked::Spec,
+    piece: bool,
+) TextInput!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, operand)
+    let style: TextStyle = piece_style(spec)
+    let stored = checked::ValueType{ source: fact.source, .. }
+    var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    var value: Repr = input
+    if piece {
+        let base: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, stored, style, false)
+        if base.error != null {
+            return LowerFault.BadPlan
+        }
+        if base != null {
+            match base {
+                TextRecipe.Custom => {}
+                _ => {
+                    let taken: checked::ValueType!PlanFault = w.types.plan.type_at_turn(m, ty)
+                    if taken.error != null {
+                        return LowerFault.BadPlan
+                    }
+                    if taken.mode != ty.mode {
+                        let lane: ?Lane = scalar_lane(taken.source)
+                        if lane != null {
+                            value = Repr.Lane{ value: try w->lane_of(lane, input) }
+                        } else if taken.source != checked::STRING {
+                            // A later operand can require an eager aggregate snapshot.
+                            return Form.Display.unsupported()
+                        }
+                        ty = taken
+                    }
+                }
+            }
+        }
+    }
+    let recipe: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, ty, style, false)
+    if recipe.error != null {
+        return LowerFault.BadPlan
+    }
+    if recipe == null {
+        return Form.Display.unsupported()
+    }
+    return TextInput{
+        ty: ty,
+        value: value,
+        recipe: recipe,
+        semantic_home: m.bodies.fact_rows().temporary_home(body.facts, operand) != null,
+    }
+}
+
+fn (w: mut BodyLowering)->write_text(
+    m: checked::Module,
+    targets: CallTargets,
+    out: ValueId,
+    input: TextInput,
+    literal: bool,
+    loc: ?checked::Loc,
+) !LowerFault {
+    let addr: ?ValueId = input.value.address()
+    match input.recipe {
+        TextRecipe.Bytes, TextRecipe.LiteralString => {
+            if addr == null {
+                return LowerFault.BadFacts
+            }
+            match input.recipe {
+                TextRecipe.Bytes => w->append_string(out, addr)
+                _ => w->runtime_value(null, runtime("text_lit_string"), [out, addr])
+            }
+        }
+        TextRecipe.Boolean, TextRecipe.Integer, TextRecipe.Shortest => {
+            try w->append_scalar(out, try input.value.lane())
+        }
+        TextRecipe.LiteralInteger => try w->append_integer(out, try input.value.lane(), true)
+        TextRecipe.Custom => {
+            let target: ?CallTarget = targets.get(input.recipe.function)
+            if target == null || target.result != null || target.result_home != null {
+                return Form.Call.unsupported()
+            }
+            if target.transported {
+                return Form.Transport.unsupported()
+            }
+            let formal: ?checked::ValueType!PlanFault = w.types.plan.display_formal(
+                m,
+                input.recipe.function,
+                input.ty,
+            )
+            if formal.error != null {
+                return LowerFault.BadPlan
+            }
+            if formal == null {
+                return Form.Display.unsupported()
+            }
+            let self_arg: ValueId = try w->format_receiver(m, formal, input)
+            w->text_call(m.bodies, target.entry, [self_arg, out], loc)
+        }
+        TextRecipe.Optional, TextRecipe.AggregateLiteral => {
+            if !w.image_planned {
+                return Form.Display.unsupported()
+            }
+            match input.value {
+                Repr.Absent => w->append_text(out, "null")
+                _ => {
+                    let book: DisplayBook = w.types.plan.display
+                    let id: ?u32 = book.index.get(display_key(input.ty, literal))
+                    if id == null || book.entries[usize(id)].step == null {
+                        return Form.Display.unsupported()
+                    }
+                    let entry: u32 = w.types.plan.display_base() + id
+                    let layout: ?Layout = w.types->layout(m, input.ty.source, input.ty.mode)
+                    if layout == null {
+                        return Form.Layout.unsupported()
+                    }
+                    let address: ValueId
+                    match layout {
+                        Layout.Object => {
+                            if addr == null {
+                                return LowerFault.BadFacts
+                            }
+                            address = addr
+                        }
+                        _ => {
+                            let extent: Extent = layout.extent()
+                            address = w.graph->storage(extent.size, extent.alignment)
+                            try w->install(m, input.ty, layout, address, input.value)
+                        }
+                    }
+                    w->text_call(m.bodies, entry, [out, address], loc)
+                }
+            }
+        }
+        _ => return Form.Display.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->format_receiver(
+    m: checked::Module,
+    formal: checked::ValueType,
+    input: TextInput,
+) ValueId!LowerFault {
+    let covered: bool!PlanFault = w.types.plan.read_argument_covered(
+        m,
+        formal,
+        input.ty,
+        input.semantic_home,
+    )
+    if covered.error != null {
+        return LowerFault.BadPlan
+    }
+    if !covered {
+        return Form.Display.unsupported()
+    }
+    let layout: ?Layout = w.types->layout(m, formal.source, formal.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Lane => return try w->lane_of(layout.lane, input.value)
+        Layout.Address => {
+            let address: ?ValueId = input.value.address()
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            return address
+        }
+        Layout.Object => {
+            let ty: checked::ValueType = input.ty
+            let present: ?Layout = w.types->layout(m, ty.source, ty.mode)
+            let decl: ?checked::TypeDecl = declaration(m, formal.source)
+            if (
+                present != layout
+                || ty.source != formal.source
+                || decl == null
+                || decl.needs_drop
+                || decl.slice != null
+            ) {
+                return Form.Display.unsupported()
+            }
+            let value: Repr = input.value
+            match value {
+                Repr.Object => {
+                    if value.snapshot {
+                        return value.address
+                    }
+                }
+                _ => {}
+            }
+            let home: ValueId = w->reserve(formal, layout)
+            try w->install(m, formal, layout, home, value)
+            return home
+        }
+        // Owning records' copy views need the normalisation of display_copy.
+        _ => return Form.Display.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->text_call(
+    b: checked::Bodies,
+    callee: u32,
+    args: [2]ValueId,
+    loc: ?checked::Loc,
+) {
+    let site: ?SiteId
+    if loc == null {
+        site = null
+    } else {
+        site = w->site(b, loc)
+    }
+    let values: Run<ValueId> = w.payloads->add_values(args[0..])
+    let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: values, site: site, .. })
+    w.graph->effect(Op.Call{ call: call })
+}
