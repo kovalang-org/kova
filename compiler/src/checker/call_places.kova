@@ -405,7 +405,7 @@ fn (w: mut BodyWorkspace)->prepare_receiver(
         || callee.iterator_
         || w.open_groups.len() != 0
         || input.record_row(first.type) == null
-        || (first.owned && !input.owner_type(first.type))
+        || (first.owned && !input.part_owner(first.type))
     ) {
         w.refused = "a receiver mode outside the fixed local-record call slice"
         return BodyError.OutsideSlice
@@ -870,9 +870,6 @@ fn (w: BodyWorkspace).written_place(
     if decl == null {
         return null
     }
-    if held == CallHold.Take && (path.len() != 0 || !input.owner_type(w.decls[decl].type)) {
-        return null
-    }
     let start: usize = names.len()
     let origin: ReferencePlace = w.storage_place(out, u32(decl), [])
     var holder: checked::Type = w.decls[usize(origin.local)].type
@@ -895,7 +892,7 @@ fn (w: BodyWorkspace).written_place(
         let k: ast::ExprKind = arena.expr(path[path.len() - i - 1]).kind
         match k {
             ast::ExprKind.Field => {
-                let row: ?u32 = input.member_index(t)
+                let row: ?u32 = input.field_holder(t)
                 let field: ?usize
                 if row != null {
                     field = input.field_on(row, k.name.text(src))
@@ -919,6 +916,10 @@ fn (w: BodyWorkspace).written_place(
             }
             _ => panic("a non-field in a field path")
         }
+    }
+    if held == CallHold.Take && !input.part_owner(t) {
+        names->keep_first(start)
+        return null
     }
     return WrittenCallPlace{
         arg: arg,
@@ -1215,13 +1216,23 @@ fn (w: mut BodyWorkspace)->overlap_error(
                 also = "borrows `${y}` read-only ${pb}, in the same call: the call would read a value it had given away"
             }
         }
-        let ty: String = input.type_text(a.type)
+        let copied: checked::Type
+        if b.held == CallHold.Write {
+            copied = a.type
+        } else {
+            copied = b.type
+        }
+        if !input.part_owner(copied) {
+            w.refused = "a take overlapping a call operand whose copy fix is outside the slice"
+            return BodyError.OutsideSlice
+        }
+        let no_clone: String = input.owner_reason(copied).no_clone()
         diags->add(
             src,
             at,
             "same-value",
             "`${name}` takes `${x}` with `own` ${pa}, and ${also}",
-            "${diag::an(ty)} has no copy: the call is given another value, or none, there",
+            "${no_clone}: the call is given another value, or none, there",
         )
     } else if b.held == CallHold.Write {
         same_call_place(src, arena, a, b, meeting, name, a_borrow, pb, mut diags)
@@ -1317,12 +1328,14 @@ fn (w: mut BodyWorkspace)->call_take(
     } else {
         holder = callee.owner
     }
-    match out.expr(v).kind {
-        checked::ExprKind.Field => {
-            w.refused = "moving a field into an owning argument, which needs part flow"
-            return BodyError.OutsideSlice
+    if w.is_task(call.node) {
+        match out.expr(v).kind {
+            checked::ExprKind.Field => {
+                w.refused = "giving a field to a task"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
         }
-        _ => {}
     }
     let into: Sink
     let given: bool = w.is_task(call.node) && task_own(arena, written) != null
@@ -1372,8 +1385,49 @@ fn (w: mut BodyWorkspace)->call_take(
     try w->move_out(mut out, src, arena, input, take, v, mut diags)
 }
 
-/// A borrow starts after all operands run. An earlier read of a whole
-/// owner (including the receiver) cannot survive a take in a later operand.
+struct LaterTake {
+    move: Move,
+    type: checked::Type,
+    part: bool = false,
+}
+
+fn (w: BodyWorkspace).later_take(
+    decl: u32,
+    steps: []checked::PathStep,
+    start: u32,
+    end: u32,
+) ?LaterTake {
+    let local = usize(decl)
+    if local >= w.moves.flows.len() {
+        return null
+    }
+    let flow: Flow = w.moves.flows[local]
+    let whole: ?Move = flow.moved
+    if whole != null && whole.at >= start && whole.at < end {
+        return LaterTake{ move: whole, type: w.decls[local].type, .. }
+    }
+    if flow.fields.count == 0 {
+        return null
+    }
+    for step in steps {
+        match step {
+            checked::PathStep.Field, checked::PathStep.Payload => {}
+            _ => return null
+        }
+    }
+    let path: List<checked::Part> = part_members(steps)
+    for k in flow.fields.start..<flow.fields.end() {
+        let field: FieldMove = w.moves.fields.at(usize(k))
+        let m: Move = field.move
+        if m.at >= start && m.at < end && part_meets(w.moves.part_path(field.path), path, false) {
+            return LaterTake{ move: m, type: field.type, part: true }
+        }
+    }
+    return null
+}
+
+/// A borrow starts after all operands run. An earlier read cannot survive
+/// a take of its place, or any enclosing or contained part, in a later operand.
 fn (w: mut BodyWorkspace)->later_call_move(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -1391,59 +1445,61 @@ fn (w: mut BodyWorkspace)->later_call_move(
         let id: checked::ExprId = w.args.at(usize(call.base) + i)
         var v: checked::Expr = out.expr(id)
         let arg: ast::Expr = arena.expr(written)
-        let lies: ?Lies = w.view_of(out, id)
-        if lies != null {
-            for place in w.views.at(lies) {
-                match place {
-                    Within.Place => {
-                        let root: usize = usize(place.local)
-                        if root < w.moves.flows.len() {
-                            let m: ?Move = w.moves.flows[root].moved
-                            if m != null && m.at >= arg.end && m.at < end {
-                                w.refused = "a later call moves the root of an earlier argument's view"
-                                return BodyError.OutsideSlice
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let local: usize
+        let read: ?ReferencePlace
         let returned: ?PlaceCall = w.place_call_under(out, id)
         if returned != null {
-            local = usize(returned.local)
+            read = returned.backing(out)
         } else {
             match v.kind {
-                checked::ExprKind.Ref => local = usize(v.kind.local)
-                checked::ExprKind.Local => local = usize(v.kind.local)
-                _ => {
-                    let read: ?ReferencePlace = reference_place(out, id)
-                    if read == null {
-                        continue
+                checked::ExprKind.Ref => {
+                    read = ReferencePlace{
+                        local: v.kind.local,
+                        path: List<checked::PathStep>.from(out.step_run(v.kind.path)),
                     }
-                    local = usize(read.local)
                 }
+                _ => read = inline_place(out, id, true)
             }
         }
-        if w.decls[local].writable_in != null {
-            let backing: ReferencePlace = w.storage_place(out, u32(local), [])
-            let root: usize = usize(backing.local)
-            if root < w.moves.flows.len() {
-                let m: ?Move = w.moves.flows[root].moved
-                if m != null && m.at >= arg.end && m.at < end {
-                    w.refused = "a later call moves the storage of an earlier argument's writable name"
-                    return BodyError.OutsideSlice
+        if read == null {
+            continue
+        }
+        let local = usize(read.local)
+        let l: LocalDecl = w.decls[local]
+        for place in w.views.at(l.lies) {
+            match place {
+                Within.Place => {
+                    let projection: ?ProjectedView = l.projected_view
+                    let taken: ?LaterTake
+                    if projection != null && projection.field != null {
+                        taken = w.later_take(
+                            place.local,
+                            [checked::PathStep.Field{ field: projection.field }],
+                            arg.end,
+                            end,
+                        )
+                    } else {
+                        taken = w.later_take(place.local, [], arg.end, end)
+                    }
+                    if taken != null {
+                        w.refused = "a later call moves the root of an earlier argument's view"
+                        return BodyError.OutsideSlice
+                    }
                 }
+                _ => {}
             }
         }
-        if local >= w.moves.flows.len() {
+        if l.writable_in != null {
+            let backing: ReferencePlace = w.storage_place(out, read.local, read.path)
+            if w.later_take(backing.local, backing.path, arg.end, end) != null {
+                w.refused = "a later call moves the storage of an earlier argument's writable name"
+                return BodyError.OutsideSlice
+            }
+        }
+        let found: ?LaterTake = w.later_take(read.local, read.path, arg.end, end)
+        if found == null {
             continue
         }
-        let taken: ?Move = w.moves.flows[local].moved
-        if taken == null || taken.at < arg.end || taken.at >= end {
-            continue
-        }
+        let taken: Move = found.move
         let borrows: String
         match v.kind {
             checked::ExprKind.Ref => {
@@ -1462,11 +1518,15 @@ fn (w: mut BodyWorkspace)->later_call_move(
                 borrows = ""
             }
         }
-        let l: LocalDecl = w.decls[local]
-        let name: String = local_name(src, l)
-        let ty: String = input.type_text(l.type)
+        let name: String
+        if found.part {
+            name = src.text[usize(taken.at)..<usize(taken.end)]
+        } else {
+            name = local_name(src, l)
+        }
+        let no_clone: String = input.owner_reason(found.type).no_clone()
         let p: ast::ExprRef = borrowed_mut(arena, written) ?? written
-        let place: String = expr_text(src, arena, p)
+        let place: String = expr_text(src, arena, p.strip_parens(arena))
         let what: String
         if place == name {
             what = "it"
@@ -1475,8 +1535,8 @@ fn (w: mut BodyWorkspace)->later_call_move(
         }
         let how: String = into_text(src, input, taken.into)
         let last: u32 = src.line_col(taken.at).line
-        let fix: String = "${diag::an(ty)} has no copy: pass `${name}` on line ${last} instead, or move it after its last use"
-        used_after_take(src, taken, ty, mut diags)
+        let fix: String = "${no_clone}: pass `${name}` on line ${last} instead, or move it after its last use"
+        used_after_take(src, taken, no_clone, mut diags)
         diags->add(
             src,
             arg.start,

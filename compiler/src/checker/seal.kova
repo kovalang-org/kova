@@ -149,6 +149,11 @@ enum SealFrame {
         next: u32,
         group: ?checked::BindingId,
     },
+    CallEnd {
+        site: checked::OccId,
+        before: ?checked::TailId,
+        transfers: usize,
+    },
     ArgumentEnd {
         site: checked::OccId,
         input: checked::OccId,
@@ -265,6 +270,9 @@ struct Seal {
     /// How the result is handed back: a view marked `in` is borrowed.
     result: checked::Mode,
     tail: ?checked::TailId = null,
+    /// Only expression owners survive the enclosing call's operand commit.
+    expression_tails: Set<u32> = Set<u32>.new(),
+    call_transfers: List<checked::Action> = List<checked::Action>.new(),
     current: checked::OccId = checked::ROOT,
     /// The path where the innermost loop started, which a `break` or a
     /// `continue` unwinds to.
@@ -420,6 +428,44 @@ fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) 
             checked::Action{ target: target, kind: checked::ActionKind.ClearLive, .. },
         ],
     )
+    let tail: ?checked::TailId = s.tail
+    if tail == null {
+        panic("an expression owner without a cleanup path")
+    }
+    s.expression_tails->add(tail.index)
+}
+
+/// Pending arguments unwind until invocation, when the callee takes them.
+/// Keep borrowed expression owners on the path after that commit.
+fn (s: mut Seal)->invoke(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    before: ?checked::TailId,
+    transfers: usize,
+) {
+    if s.call_transfers.len() == transfers {
+        return
+    }
+    var kept = List<checked::Range>.new()
+    var cursor: ?checked::TailId = s.tail
+    for cursor != before {
+        if cursor == null {
+            panic("call operands lost their enclosing cleanup path")
+        }
+        let link: checked::Tail = out.fact_rows().open_tail(s.mark, cursor)
+        if s.expression_tails.contains(cursor.index) {
+            kept->push(link.actions)
+        }
+        cursor = link.parent
+    }
+    s.tail = before
+    for let actions = kept->pop() {
+        let tail: checked::TailId = out->fact_rows()->add_tail(s.mark, s.tail, actions)
+        s.tail = tail
+        s.expression_tails->add(tail.index)
+    }
+    s.point(mut out, site, checked::PointRole.CallInvoke, 0, s.call_transfers[transfers..], s.tail)
+    s.call_transfers->keep_first(transfers)
 }
 
 fn (s: mut Seal)->begin_storage(
@@ -846,6 +892,10 @@ fn (w: mut SealWork)->body(
                     )
                     w.frames->push(SealFrame.Expr{ expr: arg })
                 }
+            }
+            SealFrame.CallEnd => {
+                s->invoke(mut out, frame.site, frame.before, frame.transfers)
+                s->close(mut out, frame.site)
             }
             SealFrame.ArgumentEnd => {
                 s->call_argument(
@@ -1518,7 +1568,11 @@ fn (w: mut SealWork)->prepare_call_flow(
     }
     if !constructor && result != null && !scalar(result) {
         if origin == null {
-            if !input.scalar_result(result) && !kind.admits_plain_result(input.types, result) {
+            if (
+                !input.scalar_result(result)
+                && !input.part_owner(result)
+                && !kind.admits_plain_result(input.types, result)
+            ) {
                 return "a call with a non-scalar result"
             }
         } else if result.is_optional() || result.is_union() {
@@ -1529,8 +1583,8 @@ fn (w: mut SealWork)->prepare_call_flow(
     for k, id in out.item_run(args) {
         let formal: Formal = input.resolved_formal(callee, target, kind.formal_index(k))
         let arg: checked::Expr = out.expr(id)
-        if formal.owned && !constructor {
-            return "an owning call argument"
+        if formal.owned && !constructor && !input.part_owner(arg.type) {
+            return "an owning call argument outside fixed records"
         }
         var generic_formal: bool = false
         if callee != null && type_args.len() != 0 {
@@ -1578,6 +1632,8 @@ fn (w: mut SealWork)->prepare_call_flow(
                 _ => return "a writable call argument without a checked place"
             }
             mode = checked::Mode.WritePlace
+        } else if formal.owned {
+            mode = checked::Mode.Value
         } else if input.function_type(formal.type) != null {
             mode = checked::Mode.Callback
         } else if origin == u32(k) {
@@ -1663,6 +1719,20 @@ fn (s: mut Seal)->call_argument(
     match mode {
         checked::Mode.Copy => edge.adjustment = checked::Adjustment.Copy
         checked::Mode.Callback => edge.adjustment = checked::Adjustment.AdaptCallback
+        checked::Mode.Value => {
+            edge.adjustment = checked::Adjustment.Take
+            if owns_value(out, types, value) {
+                s.owner_home(mut out, input)
+                let target = checked::Target.Temporary{ site: input }
+                s->keep(
+                    mut out,
+                    checked::Action{ target: target, kind: checked::ActionKind.Drop, .. },
+                )
+                s.call_transfers->push(
+                    checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+                )
+            }
+        }
         checked::Mode.ItemRun => {
             edge.adjustment = checked::Adjustment.Take
             edge.items = s->scalar_item_argument(mut out, site, input, arg.intent.items)
@@ -1923,7 +1993,7 @@ fn (w: mut SealWork)->call(
         value = null
     }
     let id: checked::OccId = s->open(mut out, checked::Role.Call, value)
-    w.frames->push(SealFrame.ExprEnd{ id: id })
+    w.frames->push(SealFrame.CallEnd{ site: id, before: s.tail, transfers: s.call_transfers.len() })
     let through: ?checked::ExprId = call.through
     if through != null {
         w.frames->push(SealFrame.Expr{ expr: through })
