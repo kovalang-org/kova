@@ -1,0 +1,565 @@
+//! The command line of `kova build` and `kova run`, read as Zig's `driver/cli.zig` reads it:
+//! options on either side of the path follow one set of rules, and only `run` takes `--`,
+//! after which every word is the program's.
+
+import std
+import std::env
+import std::stderr
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::target
+
+// What `build` or `run` was asked for. The driver gets these, never the words.
+struct BuildOptions {
+    path: ?String = null,
+    out_dir: ?String = null,
+    // The words after `--`, the arguments `run` gives the program after its name.
+    program_args: List<String> = List<String>.new(),
+    release: bool = false,
+    sanitizer: core::Sanitizer = core::Sanitizer.None,
+    checked_heap: bool = false,
+    symbols: bool = false,
+    spills: ?String = null,
+    // What `--target` names; the host when null.
+    target: ?target::Target = null,
+}
+
+enum CommandLine {
+    Parsed {
+        options: BuildOptions,
+    },
+    // Usage was shown (0) or a usage error reported (2): the command ends with `status`.
+    Done {
+        status: u8,
+    },
+    Refused {
+        reason: String,
+    },
+}
+
+enum OptionFlag implements std::Equality {
+    Release,
+    Sanitize,
+    Fresh,
+    OutDir,
+    Target,
+    Internals,
+    CheckedHeap,
+    ReportRunFault,
+    Symbols,
+    Spills,
+}
+
+enum FlagValue implements std::Equality {
+    No,
+    Yes,
+    Optional,
+}
+
+struct FlagSpec {
+    name: String,
+    flag: OptionFlag,
+    build: bool,
+    run: bool,
+    value: FlagValue = FlagValue.No,
+}
+
+// Zig's flag table, in its order (the nearest-flag guess depends on it), less the flags
+// neither `build` nor `run` takes.
+const FLAG_ORDER: [10]OptionFlag = [
+    OptionFlag.Release,
+    OptionFlag.Sanitize,
+    OptionFlag.Fresh,
+    OptionFlag.OutDir,
+    OptionFlag.Target,
+    OptionFlag.Internals,
+    OptionFlag.CheckedHeap,
+    OptionFlag.ReportRunFault,
+    OptionFlag.Symbols,
+    OptionFlag.Spills,
+]
+
+fn (flag: OptionFlag).spec() FlagSpec {
+    match flag {
+        OptionFlag.Release => {
+            return FlagSpec{ name: "--release", flag: flag, build: true, run: true, .. }
+        }
+        OptionFlag.Sanitize => {
+            return FlagSpec{
+                name: "--sanitize",
+                flag: flag,
+                build: true,
+                run: true,
+                value: FlagValue.Optional,
+            }
+        }
+        OptionFlag.Fresh => {
+            return FlagSpec{ name: "--no-cache", flag: flag, build: true, run: true, .. }
+        }
+        OptionFlag.OutDir => {
+            return FlagSpec{
+                name: "--out-dir",
+                flag: flag,
+                build: true,
+                run: false,
+                value: FlagValue.Yes,
+            }
+        }
+        OptionFlag.Target => {
+            return FlagSpec{
+                name: "--target",
+                flag: flag,
+                build: true,
+                run: true,
+                value: FlagValue.Yes,
+            }
+        }
+        OptionFlag.Internals => {
+            return FlagSpec{
+                name: "--internals",
+                flag: flag,
+                build: true,
+                run: true,
+                value: FlagValue.Yes,
+            }
+        }
+        OptionFlag.CheckedHeap => {
+            return FlagSpec{
+                name: "--internal-checked-heap",
+                flag: flag,
+                build: true,
+                run: true,
+                ..
+            }
+        }
+        OptionFlag.ReportRunFault => {
+            return FlagSpec{
+                name: "--internal-report-run-fault",
+                flag: flag,
+                build: false,
+                run: true,
+                ..
+            }
+        }
+        OptionFlag.Symbols => {
+            return FlagSpec{ name: "--internal-symbols", flag: flag, build: true, run: false, .. }
+        }
+        OptionFlag.Spills => {
+            return FlagSpec{
+                name: "--internal-spills",
+                flag: flag,
+                build: true,
+                run: false,
+                value: FlagValue.Yes,
+            }
+        }
+    }
+}
+
+// Reads the words after `kova build` or `kova run`. `--help` or `-h` before any `--` shows
+// the command's usage on stdout instead.
+fn parse_command_line(command: String, words: []String, io: std::Io) CommandLine {
+    for word in words {
+        if word == "--" {
+            break
+        }
+        if word == "--help" || word == "-h" {
+            let usage: String
+            if command == "build" {
+                usage = BUILD_USAGE
+            } else {
+                usage = USAGE
+            }
+            let shown: !std::IoError = stdout::print(usage, io)
+            if shown.error != null {
+                return CommandLine.Refused{ reason: "usage on stdout: ${shown.error}" }
+            }
+            return CommandLine.Done{ status: 0 }
+        }
+    }
+    let run: bool = command == "run"
+    var opts = BuildOptions{ .. }
+    var seen = List<OptionFlag>.new()
+    for i, word in words {
+        if word == "--" {
+            if !run {
+                return misuse("`--` introduces program arguments for `kova run` only", io)
+            }
+            for arg in words[(i + 1)..] {
+                opts.program_args->push(arg.clone())
+            }
+            break
+        }
+        if !word.starts_with("-") {
+            if opts.path != null {
+                if run {
+                    return misuse(
+                        "unexpected argument `${word}` after the target; put program arguments after `--`",
+                        io,
+                    )
+                }
+                return misuse(
+                    "unexpected argument `${word}`; `kova ${command}` takes only one path",
+                    io,
+                )
+            }
+            if word.ends_with("/...") {
+                var whole: String = word.trim_suffix("/...").clone()
+                if whole == "" {
+                    whole = "/"
+                }
+                return misuse(
+                    "write `${whole}` without `/...`; a package includes its whole tree",
+                    io,
+                )
+            }
+            opts.path = word.clone()
+            continue
+        }
+        let name: String
+        let val: ?String
+        let equal: ?std::Cut = word.cut("=")
+        if equal != null {
+            name = equal.before.clone()
+            val = equal.after.clone()
+        } else {
+            name = word.clone()
+            val = null
+        }
+        let next: String
+        if i + 1 < words.len() && !words[i + 1].starts_with("-") {
+            next = words[i + 1].clone()
+        } else {
+            next = ""
+        }
+        let run_after_path: bool = run && opts.path != null
+        let hint: String
+        if run_after_path {
+            hint = "; put program arguments after `--`"
+        } else {
+            hint = ""
+        }
+        if name == "-run" || name == "-k" || name == "--filter" {
+            return misuse(
+                "`${name}` is not a flag; write `--name=NAME` to select a test${hint}",
+                io,
+            )
+        }
+        if name == "-o" {
+            return misuse(
+                "`-o` is not a flag; write `--out-dir=DIR` to choose the output directory${hint}",
+                io,
+            )
+        }
+        let found: ?FlagSpec = flag_named(run, name)
+        if found == null {
+            let fix: String = guess_fix(run, name, val, next)
+            if run_after_path {
+                return misuse(
+                    "unknown flag `${word}`; did you mean `${fix}`? Put program arguments after `--`",
+                    io,
+                )
+            }
+            return misuse(
+                "unknown flag `${word}` for `kova ${command}`; did you mean `${fix}`?",
+                io,
+            )
+        }
+        let spec: FlagSpec = found
+        if spec.value == FlagValue.No && val != null {
+            return misuse("`${name}` takes no value; write `${name}`", io)
+        }
+        if spec.value == FlagValue.Yes && val == null {
+            let message = "`${name}` needs a value after `=`; write `${flag_with_value(name, next)}`"
+            if next == "" {
+                stderr::print("error: ${message}\n", io)
+                return usage_error(command, io)
+            }
+            return misuse(message, io)
+        }
+        if spec.flag == OptionFlag.Sanitize && val == null && next == "thread" {
+            return misuse(
+                "write `--sanitize=thread` for ThreadSanitizer, or `--sanitize ./thread` if `thread` is a path${hint}",
+                io,
+            )
+        }
+        if spec.flag != OptionFlag.Internals && seen[0..].contains(spec.flag) {
+            if (
+                spec.flag == OptionFlag.Sanitize
+                && (opts.sanitizer == core::Sanitizer.Address) != (val == null)
+            ) {
+                return misuse(
+                    "`--sanitize` and `--sanitize=thread` don't go together: AddressSanitizer and ThreadSanitizer can't build one program; give one, then run again with the other",
+                    io,
+                )
+            }
+            return misuse("give `${name}` only once", io)
+        }
+        seen->push(spec.flag)
+        let value: String = val.clone() ?? ""
+        match spec.flag {
+            OptionFlag.Release => opts.release = true
+            OptionFlag.Sanitize => {
+                if val == null {
+                    opts.sanitizer = core::Sanitizer.Address
+                } else if value == "thread" {
+                    opts.sanitizer = core::Sanitizer.Thread
+                } else {
+                    return misuse(
+                        "`${word}` names no sanitizer: write `--sanitize` for AddressSanitizer, LeakSanitizer and UndefinedBehaviorSanitizer, or `--sanitize=thread` for ThreadSanitizer",
+                        io,
+                    )
+                }
+            }
+            OptionFlag.Fresh, OptionFlag.ReportRunFault => {}
+            OptionFlag.OutDir => {
+                if value == "" {
+                    return misuse("`--out-dir` needs a directory; write `--out-dir=DIR`", io)
+                }
+                opts.out_dir = value.clone()
+            }
+            // Zig checks the name against std's modules here; this port has no list of them.
+            OptionFlag.Internals => {
+                return CommandLine.Refused{ reason: "${command} option `${word}`" }
+            }
+            OptionFlag.CheckedHeap => opts.checked_heap = true
+            OptionFlag.Symbols => opts.symbols = true
+            OptionFlag.Spills => opts.spills = value.clone()
+            OptionFlag.Target => {
+                let t: ?target::Target = target::Target.parse(value)
+                if t == null {
+                    return misuse(
+                        "`${word}` names no target `kova ${command}` makes code for here: write `--target=OS-ARCH`, ${target_names(run)}",
+                        io,
+                    )
+                }
+                if !builds(t) {
+                    let why: String
+                    if t.codegen() {
+                        why = "on this machine"
+                    } else {
+                        why = "yet"
+                    }
+                    return misuse(
+                        "`kova ${command}` makes no code for `${value}` ${why}: write `--target=OS-ARCH`, ${target_names(run)}; `kova check ${word}` checks for it",
+                        io,
+                    )
+                }
+                opts.target = t
+            }
+        }
+    }
+    if opts.checked_heap && opts.sanitizer != core::Sanitizer.None {
+        return misuse(
+            "`--internal-checked-heap` cannot be used with `--sanitize` or `--sanitize=thread`",
+            io,
+        )
+    }
+    return CommandLine.Parsed{ options: own opts }
+}
+
+// The checks Zig's `main` makes of the options before it reads the package: a program for
+// another target runs here only through the runner the case lanes name, and a sanitized one
+// is made on a machine of its target. Null when they pass; else the command's status.
+fn (opts: BuildOptions).target_status(command: String, io: std::Io) ?u8 {
+    let build_for: ?target::Target = opts.target
+    if build_for == null || build_for == target::LINUX_X86_64 {
+        return null
+    }
+    let name: String = build_for.name()
+    if command == "run" {
+        if env::get("KOVA_INTERNAL_RUNNER", io) != null {
+            return print_refusal("run through `KOVA_INTERNAL_RUNNER`", "command line", io)
+        }
+        stderr::print(
+            "error: `kova run` runs the program on this machine, a `linux-x86_64` one, and a program for `${name}` doesn't run here: build it with `kova build --target=${name}` and run it on a `${name}` machine\n",
+            io,
+        )
+        return 2
+    }
+    return cross_sanitizer(command, build_for, opts.sanitizer, io)
+}
+
+fn misuse(message: String, io: std::Io) CommandLine {
+    stderr::print("error: ${message}\n", io)
+    return CommandLine.Done{ status: 2 }
+}
+
+// A flag missing its value and any word that could be it also shows the usage.
+fn usage_error(command: String, io: std::Io) CommandLine {
+    if command == "build" {
+        stderr::print(BUILD_USAGE, io)
+    } else {
+        stderr::print(USAGE, io)
+    }
+    return CommandLine.Done{ status: 2 }
+}
+
+fn flag_named(run: bool, name: String) ?FlagSpec {
+    for flag in FLAG_ORDER {
+        let spec: FlagSpec = flag.spec()
+        if spec.takes(run) && spec.name == name {
+            return spec
+        }
+    }
+    return null
+}
+
+fn (spec: FlagSpec).takes(run: bool) bool {
+    if run {
+        return spec.run
+    }
+    return spec.build
+}
+
+// The fix for an unknown flag: the public flag nearest it, with the value given or the next
+// word where it takes one, else `--help`.
+fn guess_fix(run: bool, name: String, val: ?String, next: String) String {
+    var nearest: ?FlagSpec = null
+    var best: usize = distance(name, "--help")
+    for flag in FLAG_ORDER {
+        let spec: FlagSpec = flag.spec()
+        if !spec.takes(run) || spec.name.starts_with("--internal") {
+            continue
+        }
+        let d: usize = distance(name, spec.name)
+        if d <= best {
+            best = d
+            nearest = own spec
+        }
+    }
+    if nearest == null {
+        return "--help"
+    }
+    let guess: FlagSpec = nearest
+    match guess.value {
+        FlagValue.No => return test_shell_word(guess.name, false)
+        FlagValue.Yes => return flag_with_value(guess.name, val.clone() ?? next.clone())
+        FlagValue.Optional => {
+            if val != null {
+                return flag_with_value(guess.name, val)
+            }
+            return test_shell_word(guess.name, false)
+        }
+    }
+}
+
+fn flag_with_value(name: String, value: String) String {
+    if value == "" {
+        return test_shell_word("${name}=VALUE", false)
+    }
+    return test_shell_word("${name}=${value}", false)
+}
+
+// Levenshtein distance between the bytes of `word` and `candidate`.
+fn distance(word: String, candidate: String) usize {
+    let want: []u8 = candidate
+    var row = List<usize>.new()
+    for j in 0..=want.len() {
+        row->push(j)
+    }
+    for i, ch in word.bytes() {
+        var diagonal: usize = row[0]
+        row[0] = i + 1
+        for j, b in want {
+            let above: usize = row[j + 1]
+            var cost: usize = diagonal
+            if ch != b {
+                cost += 1
+            }
+            var least: usize = row[j] + 1
+            if above + 1 < least {
+                least = above + 1
+            }
+            if cost < least {
+                least = cost
+            }
+            row[j + 1] = least
+            diagonal = above
+        }
+    }
+    return row[want.len()]
+}
+
+// Whether `kova` here makes code for `t`: on x86-64 Linux, the one host this port builds
+// on, every target with a code generator.
+fn builds(t: target::Target) bool {
+    return t.codegen()
+}
+
+// The targets `--target` takes, as a fix lists them: those `kova` here makes code for for
+// `build`, and this machine's own for `run`, which runs what it builds here.
+fn target_names(run: bool) String {
+    if run {
+        return "`linux-x86_64`, this machine's own"
+    }
+    var text = "one of "
+    for t in target::ALL {
+        if builds(t) {
+            if text != "one of " {
+                text->append(", ")
+            }
+            text->append("`${t.name()}`")
+        }
+    }
+    return text
+}
+
+const USAGE: String = r"""
+    usage: kova <command> [flags]
+
+      init  [--name=NAME] [dir]       make a package in place
+      add   <git-url|dep>[@version] | <path>  add or inspect a dependency
+      check [flags] [path]            check without generating code
+      test  [flags] [path]            compile and run tests
+      run   [flags] [path] [-- args…] build and run a program
+      build [flags] [path]            write build outputs under kova-out/
+      doc   [flags] [name]            read guides and API docs (see `kova doc --help`)
+      version                        print the version and commit of the compiler (also `--version`)
+
+    A path defaults to the working directory. For check, test, run and build, Kova
+    finds the nearest `kova.toml` from that path up. A `.kova` file outside `src/`
+    and `cmd/` is standalone. Select one extra program with `cmd/<name>/`.
+
+    Start with `kova doc`. To find an API by name, use `kova doc --list | grep NAME`.
+
+      --release                      optimize, reject warnings and skip automatic edits
+      --apply=code,...               apply edits for named diagnostics; exit 1 if any error is left (`check`)
+      --name=NAME                    select tests with this exact name (`test`)
+      --list                         list selected tests without building (`test`)
+      --no-cache                     bypass the body cache and, for `test`, the pass cache
+      --seed=N                       set the seed for simulated tests (`test`)
+      --sanitize[=thread]            use Clang sanitizers (`test`, `run`, `build`)
+      --out-dir=DIR                  write outputs directly into DIR (`build`)
+      --target=OS-ARCH               check or build for another platform; `kova help build`
+      --help, -h, help               show usage
+
+    Report a bug in kova at https://github.com/kovalang-org/kova/issues
+
+    """
+
+// For an x86-64 Linux host, the one this port builds on.
+const BUILD_USAGE: String = r"""
+    usage: kova build [flags] [path]
+
+    Check, then write what the package, one of its `cmd/` programs, or a standalone
+    file produces: programs, and a C library (`lib<name>.a`, `lib<name>.so`,
+    `<name>.h`) for a package whose root module exports C functions. Outputs go
+    into kova-out/<mode>/ beside `kova.toml` or the file; stdout lists their paths.
+
+      --release              optimize, reject warnings and skip automatic edits
+      --no-cache             bypass the development body cache
+      --sanitize[=thread]    use Clang sanitizers
+      --out-dir=DIR          write outputs directly into DIR, with no mode folder
+      --target=OS-ARCH       build for another platform, into kova-out/OS-ARCH/<mode>/.
+                             What each needs on this machine:
+        linux-x86_64         this machine's own: everything
+        linux-arm64          programs; with C, needs `clang` and `ld.lld` on the PATH
+        macos-arm64          programs of pure Kova; with C, build on a Mac
+                             A C library or `--sanitize` builds on a machine of its
+                             target; `kova check --target=OS-ARCH` checks for any.
+      --help, -h             show this usage
+
+    See `kova doc platforms` for building for another platform.
+
+    """

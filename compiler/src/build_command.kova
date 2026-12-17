@@ -21,67 +21,41 @@ import kova_selfhost::std_assets
 import kova_selfhost::target
 
 pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
-    var given: ?String = null
-    var out: ?String = null
-    var release = false
-    var sanitizer = core::Sanitizer.None
-    var cross: ?target::Target = null
-    for arg in args {
-        if arg == "--release" {
-            release = true
-            continue
-        }
-        if (
-            arg == "--no-cache"
-            || arg == "--target=linux-x86_64"
-            || (command == "run" && arg == "--internal-report-run-fault")
-        ) {
-            continue
-        }
-        let mode: core::Sanitizer = sanitizer_option(arg)
-        if mode != core::Sanitizer.None && sanitizer == core::Sanitizer.None {
-            sanitizer = mode
-            continue
-        }
-        if command == "build" && arg.starts_with("--target=") && cross == null {
-            cross = target::Target.parse(arg.trim_prefix("--target="))
-            if cross != null && cross.codegen() {
-                continue
-            }
-        }
-        if command == "build" && arg.starts_with("--out-dir=") && out == null {
-            let dir: String = arg.trim_prefix("--out-dir=")
-            if dir == "" {
-                return print_refusal("empty build output directory", "command line", io)
-            }
-            out = dir.clone()
-        } else if arg.starts_with("-") {
-            return print_refusal("${command} option `${arg}`", "command line", io)
-        } else if given != null {
-            return print_refusal("${command} arguments after the target", "command line", io)
-        } else {
-            given = arg.clone()
-        }
+    let line: CommandLine = parse_command_line(command, args, io)
+    let opts: BuildOptions
+    match line {
+        CommandLine.Done => return line.status
+        CommandLine.Refused => return print_refusal(line.reason, "command line", io)
+        CommandLine.Parsed => opts = own line.options
     }
-    if cross != null {
-        return cross_sanitizer(command, cross, sanitizer, io)
+    let status: ?u8 = opts.target_status(command, io)
+    if status != null {
+        return status
     }
-    let input: String = own given ?? "."
-    let result: u8!std::IoError = build_selected(
-        command,
-        input,
-        out,
-        release,
-        sanitizer,
-        started,
-        io,
-    )
+    if opts.checked_heap {
+        return print_refusal("${command} option `--internal-checked-heap`", "command line", io)
+    }
+    if opts.symbols {
+        return print_refusal("${command} option `--internal-symbols`", "command line", io)
+    }
+    if opts.spills != null {
+        return print_refusal("${command} option `--internal-spills`", "command line", io)
+    }
+    let input: String = opts.path.clone() ?? "."
+    let result: u8!std::IoError = build_selected(command, input, opts, started, io)
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
             result.error,
         )
-        stderr::print("${failure.message(command)}\n", io)
+        // As Zig's `main`, which suggests `--release` only where it wasn't given.
+        let suggest: ?String
+        if opts.release {
+            suggest = null
+        } else {
+            suggest = command.clone()
+        }
+        stderr::print(failure.message(suggest), io)
         return 1
     }
     return result
@@ -90,12 +64,12 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
 fn build_selected(
     command: String,
     input: String,
-    out: ?String,
-    release: bool,
-    sanitizer: core::Sanitizer,
+    opts: BuildOptions,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
+    let release: bool = opts.release
+    let sanitizer: core::Sanitizer = opts.sanitizer
     let machine: c_table::Target = c_build::host_target()
     if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
         return print_refusal("default build target other than x86-64 Linux", input, io)
@@ -189,11 +163,12 @@ fn build_selected(
                 attempt.pack,
                 chosen.dir,
                 chosen.name,
-                out,
+                opts.out_dir,
                 release,
                 sanitizer,
                 manifest,
                 started,
+                opts.program_args,
                 io,
             )
         }
@@ -256,6 +231,7 @@ fn build_image(
     sanitizer: core::Sanitizer,
     manifest: ?package::Manifest,
     started: Started,
+    program_args: []String,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
@@ -303,6 +279,7 @@ fn build_image(
                     product.contents,
                     true,
                     started,
+                    program_args,
                     io,
                 )
             }
@@ -347,6 +324,7 @@ fn build_image(
         product,
         m.prefix_function_rows().len() != 0,
         started,
+        program_args,
         io,
     )
 }
@@ -361,11 +339,12 @@ fn finish_executable(
     product: []u8,
     stream: bool,
     started: Started,
+    program_args: []String,
     io: std::Io,
 ) u8!std::IoError {
     let site = "${name}.kova"
     if command == "run" {
-        let ran: u8!std::IoError = run_written(name, product, started, stream, io)
+        let ran: u8!std::IoError = run_written(name, product, started, program_args, stream, io)
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
@@ -381,7 +360,7 @@ fn finish_executable(
         io,
     )
     if written.error != null {
-        stderr::print("${written.error.message(command)}\n", io)
+        stderr::print(written.error.message(command), io)
         return 1
     }
     try stdout::print(written, io)
@@ -536,6 +515,7 @@ fn run_written(
     name: String,
     bytes: []u8,
     started: Started,
+    program_args: []String,
     stream: bool,
     io: std::Io,
 ) u8!std::IoError {
@@ -543,9 +523,9 @@ fn run_written(
     let file: String = "${temp.path}/${name}"
     let result: u8!std::IoError
     if stream {
-        result = run_std_temporary(file, name, bytes, started, io)
+        result = run_std_temporary(file, name, bytes, started, program_args, io)
     } else {
-        result = run_temporary(file, name, bytes, started.program_env, io)
+        result = run_temporary(file, name, bytes, started.program_env, program_args, io)
     }
     (own temp).finish(io)
     if result.error != null {
@@ -559,11 +539,18 @@ fn run_temporary(
     name: String,
     bytes: []u8,
     program_env: []String,
+    program_args: []String,
     io: std::Io,
 ) u8!std::IoError {
     try write_temporary(file, bytes, io)
-    let result: host::RunResult!host::RunError = host::run(
-        [file.clone()],
+    // As Zig's `runExecutable`: the program sees its name, then the words after `--`.
+    var argv = List<String>.from([name.clone()])
+    for arg in program_args {
+        argv->push(arg.clone())
+    }
+    let result: host::RunResult!host::RunError = host::run_resolved_tool(
+        argv,
+        file,
         host::RunOptions{
             env: program_env.clone(),
             program: true,
