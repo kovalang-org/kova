@@ -40,3 +40,21 @@ class CheckInventory(unittest.TestCase):
             self.assertEqual((c['Suggested lane'], c['Cases blocked'], c['Sole blocker'], c['Only observed reason']),
                              ('c', '3', '1', '2'))
             self.assertEqual(generic['Sole blocker'], '0')
+
+    def test_reason_lists_match_tsv_and_keep_similar_reasons_separate(self):
+        reasons = ('C header checking', '../../C header checking!')
+        cases = {'tooling/z': set(reasons), 'native/b': {reasons[0]}, 'native/a': set()}
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'inventory.md'
+            cases_dir = Path(root) / 'lists'
+            write_reports(output, cases, {'tooling/z'}, Counter(), 3, {}, 0, cases_dir=cases_dir)
+            with output.with_suffix('.tsv').open(newline='') as table:
+                first, second = list(csv.DictReader(table, delimiter='\t'))
+            self.assertEqual([row['Reason'] for row in (first, second)], list(reasons))
+            for row in (first, second):
+                self.assertRegex(row['Slug'], r'^c-header-checking-[a-f0-9]{12}$')
+            self.assertNotEqual(first['Slug'], second['Slug'])
+            self.assertEqual({p.name: p.read_text() for p in cases_dir.iterdir()}, {
+                first['Slug'] + '.txt': 'native/b\ntooling/z\n',
+                second['Slug'] + '.txt': 'tooling/z\n',
+            })

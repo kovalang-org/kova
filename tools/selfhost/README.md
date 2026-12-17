@@ -73,6 +73,8 @@ Use `fast --only command-ratchet` to run it directly. For a manual parity compar
 
 With the same bootstrap std inputs, run `python3 -B tools/selfhost/check_inventory.py path/to/candidate/kova --output check-inventory.md`. On a shared host, prefix the command with `tools/heavy.sh cases --`. The inventory uses the runner's check actions only, without installed std sidecars. `--runner`, `--filter`, `--jobs` and `--scratch` work as in the scoreboard.
 
+Pass `--cases-dir DIR` with a new or empty directory to write one `<slug>.txt` per reason. Find the slug in the TSV's `Slug` column and pass the file directly to `cases_runner.py --cases FILE`.
+
 This pass counts distinct reasons per case, not the number of actions stopped at the first refusal. It continues at declaration and body boundaries where possible. Unreached records count discarded body tails and other work the partial check could not do. The sole-blocker column excludes cases with unreached work; even without a refusal, the inventory does not establish parity. The scoreboard remains the parity check.
 
 To inspect individual records, set `KOVA_SELFHOST_INVENTORY` to a file when running a single thin `check`. It appends tab-separated `kova-inventory` rows: `gap`, `unreached`, or `end`, then the location and reason (or exit status), both encoded in base64. Leave the variable unset for ordinary checks.

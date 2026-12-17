@@ -7,11 +7,13 @@ and KOVA_SELFHOST_STD_PREFIX. Run through tools/heavy.sh cases on a shared host.
 
 import argparse
 from base64 import b64decode
-from collections import Counter
+from collections import Counter, defaultdict
 import csv
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -135,18 +137,36 @@ def sweep(args, paths, base):
     return cases, with_unreached, unreached, checks, skipped
 
 
-def write_reports(output, cases, incomplete, unreached, checks, skipped, elapsed):
-    blocked = Counter(reason for reasons in cases.values() for reason in reasons)
+def reason_slug(reason):
+    stem = re.sub(r'[^a-z0-9]+', '-', reason.lower()).strip('-')[:52].rstrip('-')
+    # Keep the name stable across filtered inventories, even when stems collide.
+    return f'{stem or "reason"}-{sha256(reason.encode()).hexdigest()[:12]}'
+
+
+def write_reports(output, cases, incomplete, unreached, checks, skipped, elapsed, *, cases_dir=None):
+    blocked = defaultdict(list)
+    for case, reasons in sorted(cases.items()):
+        for reason in reasons:
+            blocked[reason].append(case)
     single = Counter(next(iter(reasons)) for reasons in cases.values() if len(reasons) == 1)
     sole = Counter(next(iter(reasons)) for case, reasons in cases.items() if len(reasons) == 1 and case not in incomplete)
     histogram = Counter(min(3, len(r)) for r in cases.values())
-    rows = [(reason, suggested_lane(reason), n, sole[reason], single[reason]) for reason, n in blocked.items()]
+    rows = [(reason, suggested_lane(reason), len(paths), sole[reason], single[reason])
+            for reason, paths in blocked.items()]
     rows.sort(key=lambda row: (-row[2], row[0]))
     headers = ('Reason', 'Suggested lane', 'Cases blocked', 'Sole blocker', 'Only observed reason')
+    slugs = {reason: reason_slug(reason) for reason in blocked}
+    if cases_dir is not None:
+        cases_dir.mkdir(parents=True, exist_ok=True)
+        if any(cases_dir.iterdir()):
+            raise ValueError('--cases-dir must be empty')
+        for reason, paths in blocked.items():
+            with (cases_dir / f'{slugs[reason]}.txt').open('x', encoding='utf-8') as file:
+                file.write('\n'.join(paths) + '\n')
     with output.with_suffix('.tsv').open('w', encoding='utf-8', newline='') as file:
         writer = csv.writer(file, delimiter='\t', lineterminator='\n')
-        writer.writerow(headers)
-        writer.writerows(rows)
+        writer.writerow((*headers, 'Slug'))
+        writer.writerows((*row, slugs[row[0]]) for row in rows)
 
     def table(items):
         yield '| ' + ' | '.join(headers) + ' |'
@@ -181,6 +201,7 @@ def main():
     parser.add_argument('candidate', type=Path)
     parser.add_argument('--runner', type=Path, default=oracle.ROOT / 'zig-out/bin/cases')
     parser.add_argument('--output', type=Path, required=True, help='Markdown path (TSV next to it)')
+    parser.add_argument('--cases-dir', type=Path, help='new or empty directory for per-reason case lists')
     parser.add_argument('--filter', default='', help='substring of a case path')
     parser.add_argument('--scratch', type=Path)
     parser.add_argument('--jobs', type=int, choices=(1, 2, 3), default=3)
@@ -196,7 +217,7 @@ def main():
     start = time.monotonic()
     with tempfile.TemporaryDirectory(prefix='kova-inventory-', dir=args.scratch) as work:
         data = sweep(args, paths, Path(work).resolve())
-    write_reports(args.output, *data, time.monotonic() - start)
+    write_reports(args.output, *data, time.monotonic() - start, cases_dir=args.cases_dir)
 
 
 if __name__ == '__main__':
