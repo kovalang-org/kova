@@ -1,0 +1,118 @@
+//! Interpolation instead of foreign calls that make text from values.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+const FORMAT_MESSAGE: String = "text is made of values by interpolation, each written in place as `\${x}`, its options after a colon, as `\${x:>8.2}`"
+const FORMAT_WORDS: String = "write the text as one string literal, each value in it as `\${x}`, as in `\"\${n} items\"`, with its options after a colon, `\${x:>8.2}` for a width of 8 and 2 places"
+
+fn (w: mut BodyWorkspace)->start_format_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    handler: String,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let rule: DataHabit
+    if handler == "formats.text_call" {
+        let radix: bool = s.name == "FormatInt" || s.name == "FormatUint"
+        if (radix && args.len() != 2) || (!radix && args.len() != 1) {
+            return null
+        }
+        rule = DataHabit.TextFormat
+    } else {
+        let into: usize
+        if s.name == "snprintf" {
+            into = 2
+        } else if (
+            s.name == "sprintf" && args.len() > 1 && !written_format_literal(src, arena, args[0])
+        ) {
+            into = 1
+        } else {
+            into = 0
+        }
+        if args.len() <= into {
+            return null
+        }
+        if (
+            into > 0
+            || s.name == "Sprint"
+            || s.name == "Sprintln"
+            || written_format_literal(src, arena, args[0])
+            || (
+                s.name == "format" && args.len() == 2 && written_format_literal(src, arena, args[1])
+            )
+        ) {
+            w.refused = "a format call that translates placeholders or assembles its arguments"
+            return BodyError.OutsideSlice
+        }
+        rule = DataHabit.FormatAdvice
+    }
+    return try w->start_data_habit(src, arena, input, s, args, line, rule, mut diags)
+}
+
+/// The reference treats a written one-line string as a format, even when it
+/// contains interpolation. Keep this distinct from the decoded literal value.
+fn written_format_literal(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) bool {
+    let written: String = source_of(src, arena, arg.strip_parens(arena))
+    return (
+        written.starts_with("\"")
+        && written.ends_with("\"")
+        && written.len() >= 2
+        && !written.starts_with("\"\"\"")
+    )
+}
+
+fn format_advice(src: diag::Source, s: HabitShape) diag::Diagnostic {
+    return habit_error(
+        src,
+        s.at,
+        "string-format",
+        "${s.missing()}: ${FORMAT_MESSAGE}",
+        FORMAT_WORDS,
+    )
+}
+
+fn (w: mut BodyWorkspace)->text_format_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    first: checked::Type,
+) diag::Diagnostic!BodyError {
+    var spec: String = ""
+    if args.len() == 2 {
+        if first != checked::ERR && !first.is_int() {
+            return format_advice(src, s)
+        }
+        match source_of(src, arena, args[1].strip_parens(arena)) {
+            "10" => {}
+            "16" => spec = ":x"
+            "8" => spec = ":o"
+            "2" => spec = ":b"
+            _ => return format_advice(src, s)
+        }
+        if spec != "" && first.is_signed() {
+            return format_advice(src, s)
+        }
+    }
+    let value: String = source_of(src, arena, args[0].strip_parens(arena))
+    let replacement: String = "\"\${${value}${spec}}\""
+    try w->habit_edit_here(arena, s.node)
+    try w->check_data_call_imports(input.scope, source_of(src, arena, s.node), replacement)
+    let fix: HabitFix = HabitFix.whole(src, arena, s.node, replacement)
+    var error: diag::Diagnostic = habit_error(
+        src,
+        s.at,
+        "string-format",
+        "${s.missing()}: ${FORMAT_MESSAGE}",
+        fix.words,
+    )
+    error.edit = own fix.edit
+    return error
+}
