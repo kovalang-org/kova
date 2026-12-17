@@ -175,6 +175,8 @@ struct LocalDecl {
     callback: bool = false,
     /// The local that stands for a `taskgroup` block, which no name reaches.
     group: ?GroupDecl = null,
+    /// A `lock` body binds the protected data, not the original mutex.
+    locked: ?LockData = null,
 }
 
 /// A parameter that names a value its caller still owns.
@@ -234,6 +236,11 @@ enum Completion {
     Body,
     Hold {
         span: checked::Span,
+    },
+    Lock {
+        row: ?checked::Lock,
+        at: u32,
+        widened: ?u32,
     },
     /// A block of an `if` whose condition is `cond`; the `if` is below.
     Arm {
@@ -435,6 +442,9 @@ enum CheckFrame {
         span: checked::Span,
         at: u32,
         body: ast::Block,
+    },
+    LockOperand {
+        lock_: ast::Lock,
     },
     Local {
         local: PendingLocal,
@@ -1195,6 +1205,7 @@ fn (w: mut BodyWorkspace)->walk(
                         )
                     )
                     && !input.loop_run(ty)
+                    && input.types.mutex_info(ty) == null
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
@@ -1597,6 +1608,7 @@ fn (w: mut BodyWorkspace)->statement(
                 }
             }
         }
+        ast::Stmt.Lock => try w->start_lock(source, arena, scope, stmt.value, mut diagnostics)
         ast::Stmt.Hold => {
             if w.iterator_body {
                 w.refused = "a `hold` block in an iterator"
@@ -1870,10 +1882,18 @@ fn (w: mut BodyWorkspace)->statement(
                 return BodyError.OutsideSlice
             }
             let backing: ?u32 = local.writable_in
-            if backing != null || local.param == ParamMode.Mut {
+            let locked: ?LockData = local.locked
+            let lock_writes: bool = locked != null && !locked.read_only()
+            if lock_writes && op != null && local.type != checked::ERR && !local.type.is_int() {
+                w.refused = "a compound write to non-integer lock data"
+                return BodyError.OutsideSlice
+            }
+            if backing != null || local.param == ParamMode.Mut || lock_writes {
                 if through == null || star != null {
                     let what: String
-                    if backing == null {
+                    if locked != null {
+                        what = "the data of the `lock mut` on line ${local.line}, a place the mutex keeps"
+                    } else if backing == null {
                         what = "a parameter taken `mut`, the caller's value"
                     } else {
                         let root: String = writable_subject(source, local)
@@ -1890,7 +1910,9 @@ fn (w: mut BodyWorkspace)->statement(
                         mut diagnostics,
                     )
                 }
-            } else if through != null && local.type != checked::ERR && local.mutable {
+            } else if (
+                locked == null && through != null && local.type != checked::ERR && local.mutable
+            ) {
                 whole_write_of_var(
                     source,
                     arena,
@@ -2312,6 +2334,9 @@ fn (w: mut BodyWorkspace)->resume(
             }
             w->open_scope(frame.block, Completion.Arm{ cond: v }, diagnostics.items.len())
         }
+        CheckFrame.LockOperand => {
+            try w->lock_operand(mut out, source, arena, input, frame.lock_, v, mut diagnostics)
+        }
         CheckFrame.Held => {
             let init: checked::Expr = out.expr(v)
             match init.kind {
@@ -2475,6 +2500,11 @@ fn (w: mut BodyWorkspace)->resume(
                 w->read_view(source, input, usize(a.decl), a.target, mut diagnostics)
             }
             let name: String = local_name(source, l)
+            let locked: ?LockData = l.locked
+            if locked != null && locked.read_only() {
+                lock_read(source, a.target, l, "change", mut diagnostics)
+                return
+            }
             if l.param == ParamMode.Borrow {
                 let t: String = try scalar_type_name(l.type)
                 diagnostics->add(
@@ -2697,14 +2727,26 @@ fn (w: mut BodyWorkspace)->finish(
         }
         Completion.Hold => {
             // A proof from inside the hold is not visible after its scope.
-            for i in 0..<w.moves.flows.len() {
-                let proof: ?NonNull = w.moves.flows[i].non_null
-                if proof != null && proof.at >= scope.resume.span.start {
-                    w.moves.flows[i].non_null = null
-                }
-            }
+            w->end_block_proofs(scope.resume.span.start)
             var parent: ScopeState = w->pop_scope(base)
             w.pending->push(checked::Stmt.Block{ stmts: done.stmts, end: done.end })
+            parent->nested_end(scope)
+            w.frames->push(CheckFrame.Scope{ scope: parent })
+        }
+        Completion.Lock => {
+            let widened: ?u32 = scope.resume.widened
+            if widened != null {
+                w->repair_lock(usize(widened), false)
+            }
+            w->end_block_proofs(scope.resume.at)
+            var parent: ScopeState = w->pop_scope(base)
+            let lock_: ?checked::Lock = scope.resume.row
+            if lock_ != null {
+                var row: checked::Lock = lock_
+                row.body = done.stmts
+                row.end = done.end
+                w.pending->push(checked::Stmt.Lock{ lock_: row })
+            }
             parent->nested_end(scope)
             w.frames->push(CheckFrame.Scope{ scope: parent })
         }
@@ -2802,7 +2844,16 @@ fn (w: mut BodyWorkspace)->end_if(
     w.frames->push(CheckFrame.Scope{ scope: parent })
 }
 
-/// `hold` and `taskgroup` run their blocks once in place, so an exit
+fn (w: mut BodyWorkspace)->end_block_proofs(at: u32) {
+    for i in 0..<w.moves.flows.len() {
+        let proof: ?NonNull = w.moves.flows[i].non_null
+        if proof != null && proof.at >= at {
+            w.moves.flows[i].non_null = null
+        }
+    }
+}
+
+/// `hold`, `lock` and `taskgroup` run their blocks once in place, so an exit
 /// from the block also leaves the enclosing scope.
 fn (s: mut ScopeState)->nested_end(block: ScopeState) {
     if s.left == null {
@@ -3206,6 +3257,11 @@ fn (w: mut BodyWorkspace)->warn_unused(
         if l.unreached {
             continue
         }
+        let locked: ?LockData = l.locked
+        if locked != null {
+            w->warn_lock(source, l, locked)
+            continue
+        }
         // The drop of an owned record uses its ownership even if the
         // parameter is never read. Other `own` types are outside the slice.
         if l.param == ParamMode.Own {
@@ -3466,6 +3522,7 @@ fn statement_start(arena: ast::Arena, s: ast::Stmt) u32 {
         ast::Stmt.Ret => return s.value.start
         ast::Stmt.Yield => return s.value.start
         ast::Stmt.Expr => return arena.expr(s.value).start
+        ast::Stmt.Lock => return s.value.start
         ast::Stmt.Hold => return s.value.start
         ast::Stmt.Taskgroup => return s.value.start
         ast::Stmt.For => return s.value.start

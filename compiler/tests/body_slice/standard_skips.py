@@ -23,6 +23,8 @@ TEMPLATES = {
     'append_copies': ('list', b'fn (xs: mut List<T>)->append_copies(items: []T) {'),
     'clear': ('list', b'fn (xs: mut List<T>)->clear() {'),
     'cleanup': ('list', b'fn (xs: mut List<T>)->cleanup() {'),
+    'mutex_cleanup': ('mutex', b'fn (m: mut Mutex<T>)->cleanup() {'),
+    'rwmutex_cleanup': ('read_write_mutex', b'fn (m: mut ReadWriteMutex<T>)->cleanup() {'),
     'clone': ('list', b'fn (xs: List<T: std::Clone>).clone() List<T> {'),
     'list_eq': ('list', b'fn (a: List<T: std::Equality>) == (b: List<T>) bool {'),
 }

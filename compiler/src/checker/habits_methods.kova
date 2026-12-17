@@ -74,6 +74,17 @@ fn (w: mut BodyWorkspace)->method_habit(
         ast::ExprKind.MethodCall => {
             let name: String = k.name.text(src)
             let args: []ast::ExprRef = arena.operands.get(k.args)
+            let mutex: ?MutexInfo = input.types.mutex_info(t)
+            if mutex != null {
+                if name == "clone" || name == "copy" {
+                    w.refused = "a mutex copy method"
+                    return BodyError.OutsideSlice
+                }
+                // Missing mutex methods have no signature. The reference
+                // reports the habit without checking their arguments.
+                diags.items->push(w.mutex_method(src, arena, input, node, t, mutex))
+                return CallStart.Failed
+            }
             let continuation: bool = name == "then" && args.len() == 1
             if run == null && !(continuation && input.plain_type(t)) {
                 return null
@@ -138,6 +149,83 @@ fn (w: mut BodyWorkspace)->method_habit(
         }
         _ => panic("a method habit on something not a method call")
     }
+}
+
+/// A missing method on a mutex cannot stand in for a block.
+fn (w: BodyWorkspace).mutex_method(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+    mutex: MutexInfo,
+) diag::Diagnostic {
+    let k: ast::ExprKind = arena.expr(node).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let name: String = k.name.text(src)
+            let x: String = source_of(src, arena, k.object.strip_parens(arena))
+            if name == "lock" {
+                let sep: String
+                if k.arrow {
+                    sep = "->"
+                } else {
+                    sep = "."
+                }
+                let words: ast::Words = ast::no_lock(sep, x, w.guard_binding(src, arena, node))
+                return habit_error(src, k.name.start, "lock-form", words.message, words.fix)
+            }
+            let fix: String
+            if name == "read" || name == "rlock" {
+                let suffix: String
+                if mutex.rw {
+                    suffix = " beside other tasks that read"
+                } else {
+                    suffix = ""
+                }
+                fix = "write `lock ${x} { … }`: inside the block `${x}` is the data, read${suffix}"
+            } else if name == "write" {
+                fix = "write `lock mut ${x} { … }`: inside the block `${x}` is the data, changed by one task alone"
+            } else {
+                fix = "write `lock ${x} { … }` to read, or `lock mut ${x} { … }` to change: inside the block `${x}` is the data"
+            }
+            return habit_error(
+                src,
+                k.name.start,
+                "unknown-function",
+                "`${input.type_text(t)}` has no function `${name}`: the data of a `${mutex.name()}` is reached only by the `lock` statement, which unlocks as its block ends",
+                fix,
+            )
+        }
+        _ => panic("a mutex method habit on something not a method call")
+    }
+}
+
+/// Only the immediate untyped binding claims the guard as its value.
+fn (w: BodyWorkspace).guard_binding(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) ?String {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Done => {
+                if frame.node.strip_parens(arena) == node {
+                    continue
+                }
+            }
+            CheckFrame.Local => {
+                let decl: ast::Local = frame.local.decl
+                let value: ?ast::ExprRef = decl.value
+                if decl.type_name == null && value != null && value.strip_parens(arena) == node {
+                    return decl.name.text(src).clone()
+                }
+            }
+            _ => {}
+        }
+        break
+    }
+    return null
 }
 
 /// `then` is the continuation habit, after the receiver's own rows.

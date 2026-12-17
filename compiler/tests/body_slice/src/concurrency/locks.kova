@@ -1,0 +1,89 @@
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::seam
+
+fn require_lock_rows(
+    bodies: mut checked::Bodies,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+    recorded: seam::Fixture,
+    row: usize,
+) {
+    let stmts: checked::Run<checked::Stmt> = bodies.body(id).stmts
+    var locks: u32 = 0
+    for at in stmts.start..<stmts.end() {
+        let site: checked::StmtId = checked::StmtId.of(at)
+        let stmt: checked::Stmt = bodies.stmt(site)
+        match stmt {
+            checked::Stmt.Lock => {
+                locks += 1
+                var changed: checked::Lock = stmt.lock_
+                changed.read_only = !changed.read_only
+                lock_row_diff(mut bodies, site, changed, stmt, id, decl, recorded, row)
+                changed = stmt.lock_
+                changed.state = changed.value
+                lock_row_diff(mut bodies, site, changed, stmt, id, decl, recorded, row)
+                changed = stmt.lock_
+                changed.item = changed.hold_
+                lock_row_diff(mut bodies, site, changed, stmt, id, decl, recorded, row)
+            }
+            _ => {}
+        }
+    }
+    let needed: u32
+    if decl.name == "observe" {
+        needed = 1
+    } else {
+        needed = 3
+    }
+    if locks != needed {
+        panic("the checked row must contain every lock in `${decl.name}`")
+    }
+}
+
+fn lock_row_diff(
+    bodies: mut checked::Bodies,
+    site: checked::StmtId,
+    changed: checked::Lock,
+    original: checked::Stmt,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+    recorded: seam::Fixture,
+    row: usize,
+) {
+    bodies->set_stmt(site, checked::Stmt.Lock{ lock_: changed })
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+    bodies->set_stmt(site, original)
+    let compared: seam::Comparison!seam::WireError = mine.compare_row(
+        recorded,
+        seam::SECTION_FUNCTIONS,
+        seam::section_row_kind(seam::SECTION_FUNCTIONS),
+        row,
+    )
+    if compared.error != null || compared.first == null {
+        panic("a changed lock must differ from the recorded checked row")
+    }
+}
+
+fn require_lock_diagnostics(items: mut List<diag::Diagnostic>, expected: String, skipped: u32, needed: usize) {
+    if skipped != 0 || items.len() != needed {
+        panic("missing lock diagnostics: ${items.len()} compared, ${skipped} skipped")
+    }
+    for i in 0..<items.len() {
+        let original: ?String = mem::replace(mut items[i].fix, "wrong lock fix")
+        let differs: bool = seam::diagnostic_rows(false, items) != expected
+        items[i].fix = own original
+        if !differs {
+            panic("the changed `${items[i].name}` fix must differ from the recording")
+        }
+        if items[i].edit.len() != 0 {
+            let edit: List<diag::Piece> = mem::replace(mut items[i].edit, List<diag::Piece>.new())
+            let edit_differs: bool = seam::diagnostic_rows(false, items) != expected
+            items[i].edit = own edit
+            if !edit_differs {
+                panic("the removed `${items[i].name}` edit must differ from the recording")
+            }
+        }
+    }
+}
