@@ -1037,31 +1037,6 @@ fn receiver_of(arena: ast::Arena, node: ast::ExprRef) ast::ExprRef {
     }
 }
 
-// A bare type before the dot binds no argument. A local wins over a type
-// name, and a type parameter wins over a type declared in the module.
-fn (w: BodyWorkspace).type_receiver(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    object: ast::ExprRef,
-) ?u32 {
-    let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
-    match kind {
-        ast::ExprKind.Name => {
-            let name: String = src.spelling(kind.text)
-            if !ast::is_type_shaped(name) || w.find_local(src, name) != null {
-                return null
-            }
-            let param: ?checked::Type = input.type_parameter(name)
-            if param != null {
-                return param.named_index()
-            }
-            return input.local_type_named(name)
-        }
-        _ => return null
-    }
-}
-
 // Start a dotted call. A value must be checked before its method can be
 // selected. A type supplies a signature immediately, with no receiver.
 fn (w: mut BodyWorkspace)->method_call(
@@ -1082,43 +1057,17 @@ fn (w: mut BodyWorkspace)->method_call(
             if try w->start_array_fill(src, arena, mut input, node, want, line) {
                 return null
             }
-            let applied: ?CallRef = try w->list_constructor(src, arena, mut input, node, line)
-            let owner: ?u32 = w.type_receiver(src, arena, input, object)
-            let k: ?u32
-            if owner != null {
-                k = input.attached_on(owner, e.kind.name.text(src))
-            } else {
-                k = null
-            }
-            let start: ?CallStart
-            if applied != null {
-                start = try w->call_target(
-                    mut out,
-                    src,
-                    arena,
-                    input,
-                    node,
-                    applied,
-                    want,
-                    line,
-                    mut diags,
-                )
-            } else if owner != null && (k != null || input.types.row(owner).param) {
-                start = try w->method_on_type(
-                    mut out,
-                    src,
-                    arena,
-                    input,
-                    node,
-                    owner,
-                    k,
-                    want,
-                    line,
-                    mut diags,
-                )
-            } else {
-                start = null
-            }
+            let prior: usize = w.frames.len()
+            let start: ?CallStart = try w->static_call(
+                mut out,
+                src,
+                arena,
+                mut input,
+                node,
+                want,
+                line,
+                mut diags,
+            )
             if start != null {
                 var value: ?checked::ExprId = null
                 try w->call_started(
@@ -1136,84 +1085,8 @@ fn (w: mut BodyWorkspace)->method_call(
                 )
                 return value
             }
-            let prior: usize = w.frames.len()
-            if try w->channel_constructor(src, arena, mut input, node, line, mut diags) {
-                if prior != w.frames.len() {
-                    return null
-                }
-                return w->habit_started(mut out, arena, CallStart.Failed, line)
-            }
-            let copy: ?CallStart = try w->type_copy(src, arena, input, node, line, mut diags)
-            if copy != null {
-                return w->habit_started(mut out, arena, copy, line)
-            }
-            let receiver: ?String = w.unshadowed_receiver(src, arena, input, object)
-            let at: u32 = arena.expr(object.strip_parens(arena)).start
-            if receiver != null && std_only_type(src, input, at, receiver, mut diags) {
-                return w->habit_started(mut out, arena, CallStart.Failed, line)
-            }
-            let installed: ?CallRef = try w->static_installed(src, arena, mut input, node)
-            if installed != null {
-                let turn: CallStart = try w->call_target(
-                    mut out,
-                    src,
-                    arena,
-                    input,
-                    node,
-                    installed,
-                    want,
-                    line,
-                    mut diags,
-                )
-                var value: ?checked::ExprId = null
-                try w->call_started(
-                    mut out,
-                    src,
-                    arena,
-                    base,
-                    input,
-                    node,
-                    turn,
-                    want,
-                    line,
-                    mut value,
-                    mut diags,
-                )
-                return value
-            }
-            if receiver != null {
-                let flags: ?CallStart = try w->flags_constructor_habit(
-                    src,
-                    arena,
-                    input,
-                    node,
-                    receiver,
-                    e.kind.name,
-                    line,
-                    mut diags,
-                )
-                if flags != null {
-                    return w->habit_started(mut out, arena, flags, line)
-                }
-            }
-            let habit: ?CallStart = try w->qualified_habit(src, arena, input, node, line, mut diags)
-            if habit != null {
-                return w->habit_started(mut out, arena, habit, line)
-            }
-            let written_format: ?CallStart = try w->written_format_method(
-                src,
-                arena,
-                input,
-                node,
-                line,
-                mut diags,
-            )
-            if written_format != null {
-                return w->habit_started(mut out, arena, written_format, line)
-            }
-            if try w.known_type_receiver(src, arena, input, object) {
-                w.refused = "an unresolved static call on a known type"
-                return BodyError.OutsideSlice
+            if prior != w.frames.len() {
+                return null
             }
             if own_mark(arena, object) != null && copy_word(e.kind.name.text(src)) {
                 w.refused = "a copy of an explicitly moved receiver"
@@ -1231,115 +1104,6 @@ fn (w: mut BodyWorkspace)->method_call(
                 CheckFrame.Expr{ node: past_own(arena, object), hint: null, cond: false },
             )
             return null
-        }
-        _ => panic("a dotted call turn on something not a call")
-    }
-}
-
-// Report the missing constructor after its arguments get their ordinary checks.
-fn (w: mut BodyWorkspace)->flags_constructor_habit(
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    node: ast::ExprRef,
-    receiver: String,
-    written: ast::Name,
-    line: bool,
-    diags: mut diag::DiagnosticList,
-) ?CallStart!BodyError {
-    let name: String = written.text(src)
-    if name != "new" && name != "of" && name != "from_args" {
-        return null
-    }
-    if input.type_parameter(receiver) != null {
-        return null
-    }
-    let prefix: ?Prefix = input.types.installed()
-    let owner: ?u32 = try input.habit_type_row(src, receiver)
-    if prefix == null || owner == null || owner >= prefix.type_count() {
-        return null
-    }
-    let row: TypeRow!RowError = prefix.type_row(owner)
-    if row.error != null {
-        return BodyError.PrefixDamage
-    }
-    if row.name != "flags::Parser" || row.alias != null {
-        return null
-    }
-    let args: []ast::ExprRef = call_args(arena, node)
-    let text: String
-    if args.len() == 1 {
-        text = source_of(src, arena, args[0]).clone()
-    } else {
-        text = "args"
-    }
-    let object: String = source_of(src, arena, receiver_of(arena, node))
-    let error: diag::Diagnostic = habit_error(
-        src,
-        written.start,
-        "unknown-function",
-        "`${object}` has no `${name}`: the constructor says whether the first argument is the program name",
-        "write `${object}.with_program(${text})` for main's arguments, or `${object}.without_program(${text})` for arguments without the program name",
-    )
-    return try w->habit_after_args(arena, node, args, line, own error, mut diags)
-}
-
-fn (w: mut BodyWorkspace)->method_on_type(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    node: ast::ExprRef,
-    owner: u32,
-    k: ?u32,
-    want: ?checked::Type,
-    line: bool,
-    diags: mut diag::DiagnosticList,
-) CallStart!BodyError {
-    let kind: ast::ExprKind = arena.expr(node).kind
-    match kind {
-        ast::ExprKind.MethodCall => {
-            let written: ast::Name = kind.name
-            let name: String = written.text(src)
-            if k == null {
-                if (
-                    !copy_word(name)
-                    && name != "format"
-                    && name != "hash"
-                    && !kind.arrow
-                    && kind.type_args == null
-                ) {
-                    try w->missing_constraint_member(src, input, owner, written, null, mut diags)
-                    return CallStart.Failed
-                }
-                w.refused = "a call on a type with no attached signature in the slice"
-                return BodyError.OutsideSlice
-            }
-            let callee: Callee = input.attached[usize(k)]
-            if callee.kind == SignatureKind.Required {
-                try w->required_method(src, input, owner, written, callee, null, mut diags)
-                return CallStart.Failed
-            }
-            if (
-                kind.arrow
-                || callee.type_params.len() != 0
-                || callee.on_value
-                || !input.reaches_member(src, callee.access)
-            ) {
-                w.refused = "a call on a type with type arguments, `->`, or a generic, non-static or inaccessible target"
-                return BodyError.OutsideSlice
-            }
-            return try w->call_target(
-                mut out,
-                src,
-                arena,
-                input,
-                node,
-                CallRef.Attached{ k: k, receiver: false },
-                want,
-                line,
-                mut diags,
-            )
         }
         _ => panic("a dotted call turn on something not a call")
     }
