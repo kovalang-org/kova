@@ -197,8 +197,8 @@ fn (image: Installed).open_prefix() checker::Prefix {
 /// prefix's rows, then the package's rows recorded in the declarations
 /// fixture `ksd`, made by the store's own interning where declaration
 /// collection interned them, then given their recorded columns.
-fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
-    var store = checker::TypeStore.new(image.open_prefix())
+fn type_store(prefix: own checker::Prefix, ksd: own String) checker::TypeStore {
+    var store = checker::TypeStore.new(own prefix)
     if store.damaged() != null {
         return store
     }
@@ -312,12 +312,6 @@ fn parse_receipt(dir: String, check: u32, io: std::Io) u32!std::IoError {
     return 0
 }
 
-/// The recorded inputs a lowering needs beyond the checked body.
-struct Recorded {
-    image: seam::ImageRow,
-    options: seam::OptionsRow,
-}
-
 /// What became of one function of the file.
 enum Fate {
     Published {
@@ -373,12 +367,9 @@ fn roots_main(roots: checker::MainRoots, src: diag::Source) bool {
     }
 }
 
-fn body_source(units: []seam::UnitRow, accepted: bool, io: std::Io) u32!std::IoError {
+fn body_source(units: []seam::UnitRow, io: std::Io) u32!std::IoError {
     if units.len() == 1 {
         return 0
-    }
-    if accepted {
-        panic("a checked image requires a one-file fixture")
     }
     var root: ?u32 = null
     for i, u in units {
@@ -451,7 +442,12 @@ fn one(
     var front: seam::Recorded = try read_front(dir, check, io)
     let decls_path: String = "${dir}/front-${check}.ksd"
     let decls_bytes: String = try load(decls_path, io)
-    var table: checker::TypeStore = installed.type_store(decls_bytes.clone())
+    let prefix_data: checker::Prefix = installed.open_prefix()
+    let stubs: usize!checker::RowError = prefix_data.count(std_assets::PrefixSection.Stubs)
+    if stubs.error != null {
+        panic("invalid std prefix stubs")
+    }
+    var table: checker::TypeStore = type_store(own prefix_data, decls_bytes.clone())
     let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own decls_bytes)
     if read_decls.error != null {
         panic("invalid seam fixture ${decls_path}")
@@ -472,22 +468,15 @@ fn one(
         return 1
     }
     let core_path: String = "${dir}/core-0.ksc"
-    let core_rows: ?seam::Fixture
-    if last && try exists(core_path, io) {
-        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
-            try load(core_path, io),
-            "KSC\x03",
-        )
-        if opened.error != null {
-            panic("invalid seam fixture ${core_path}")
-        }
-        core_rows = own opened
-    } else {
-        core_rows = null
+    var core_rows: ?seam::Fixture = null
+    // Legacy fixtures may supply the function base or an unported body.
+    // Independent fixtures don't consult the checked image until after reach.
+    if last && !expect.independent {
+        core_rows = try open_core(core_path, io)
     }
     // Replay one body-bearing file. In a refused package, other modules
     // can provide record declarations for member lookup.
-    let file_index: u32 = try body_source(front.units, core_rows != null, io)
+    let file_index: u32 = try body_source(front.units, io)
     let recorded: seam::UnitRow = mem::replace(
         mut front.units[usize(file_index)],
         seam::UnitRow{ src: diag::Source.init("", ""), typed: false },
@@ -505,20 +494,6 @@ fn one(
         panic("invalid declaration snapshot")
     }
     var file: ast::File = own read
-    let plan_inputs: ?Recorded
-    if core_rows != null {
-        let image: seam::ImageRow!seam::WireError = core_rows.image_row()
-        let options: seam::OptionsRow!seam::WireError = core_rows.options_row()
-        if image.error != null || options.error != null {
-            panic("invalid seam fixture ${core_path}")
-        }
-        if image.prefix_types != table.frozen_len() {
-            panic("the checked image's prefix types are not the installed prefix's")
-        }
-        plan_inputs = Recorded{ image: image, options: options }
-    } else {
-        plan_inputs = null
-    }
     // The bindings of the file's checked scope, including the name
     // its `std::ptr` calls use.
     var ptr_bound: ?String = null
@@ -562,8 +537,10 @@ fn one(
     // A function's slot follows the installed prefix's functions, in the
     // order declaration collection recorded the package's signatures.
     let prefix_functions: u32
-    if plan_inputs != null {
-        prefix_functions = plan_inputs.image.prefix_functions
+    if expect.independent {
+        prefix_functions = u32(stubs)
+    } else if core_rows != null {
+        prefix_functions = image_header(core_rows, core_path, table.frozen_len()).prefix_functions
     } else {
         prefix_functions = 0
     }
@@ -1066,7 +1043,13 @@ fn one(
         let emits: bool = front.request.emit && front.request.purpose != checker::Purpose.Errors
         let mine: String = seam::diagnostic_rows(success && emits, diagnostics.items)
         if mine == expected {
-            if fixture == "try-spawn-reject" {
+            if fixture == "taskgroup-exits-reject" {
+                require_group_exit_diagnostics(mut diagnostics.items, expected, last)
+                try stdout::print(
+                    "${dir} check ${check}: group exit diagnostic tampering refused\n",
+                    io,
+                )
+            } else if fixture == "try-spawn-reject" {
                 var errors: u32 = 0
                 for i in parse_diagnostics..<diagnostics.items.len() {
                     if !diagnostics.items[i].warning {
@@ -1093,6 +1076,24 @@ fn one(
         if success {
             failures += try typed_receipt(typed, checked_fns, recorded_text, dir, check, io)
         }
+    }
+    if expect.independent && last && !erred && parse_diagnostics == 0 {
+        if reach_refused == null {
+            if walk == null {
+                panic("independent reach requires a complete check from source")
+            }
+            walk->resolve(mut module.bodies, mut input.types, signatures, roots)
+        }
+        core_rows = try open_core(core_path, io)
+        if core_rows != null {
+            let image: seam::ImageRow = image_header(core_rows, core_path, input.types.frozen_len())
+            if image.prefix_functions != prefix_functions {
+                panic("the checked image's function base differs from the installed prefix's")
+            }
+        }
+    }
+    if core_rows != null && front.units.len() != 1 {
+        panic("a checked image requires a one-file fixture")
     }
     // An erred body is published whole, with its partial work, but has no
     // facts and is never lowered.
@@ -1148,8 +1149,9 @@ fn one(
         }
         return failures
     }
-    if plan_inputs == null {
-        panic("an accepted check has a checked image")
+    let options: seam::OptionsRow!seam::WireError = core_rows.options_row()
+    if options.error != null {
+        panic("invalid seam fixture ${core_path}")
     }
     if reach_refused != null {
         try skip_reach_rows(core_rows, dir, reach_refused, io)
@@ -1164,14 +1166,15 @@ fn one(
             signatures.len(),
             core_rows,
             src,
-            expect.independent,
             io,
         )
         for body in test_bodies {
             walk->add_test(module.bodies, body)
         }
     }
-    walk->resolve(mut module.bodies, mut input.types, signatures, roots)
+    if !expect.independent {
+        walk->resolve(mut module.bodies, mut input.types, signatures, roots)
+    }
     let layouts: checker::Layouts = input.types.layouts()
     for body in test_bodies {
         checker::lower_formal_borrows(mut module.bodies, input.types, layouts, body, 0)
@@ -1213,7 +1216,7 @@ fn one(
             core_rows,
             src,
             dir,
-            fixture == "try-spawn",
+            fixture,
             mut expect,
             io,
         )
@@ -1224,7 +1227,7 @@ fn one(
         checked_fns,
         input.types,
         src,
-        plan_inputs.options,
+        options,
         assisted,
         instance_keys,
         dir,
@@ -1292,9 +1295,29 @@ fn skip_reach_rows(f: seam::Fixture, dir: String, why: String, io: std::Io) !std
     }
 }
 
-/// A refused body is an unported input, not an empty body. Feed the walk
-/// its checked tree (e.g. a task fixture's entry with I/O calls). The walk
-/// reads its call targets and borrow types, not its reach bit or table IDs.
+fn open_core(path: String, io: std::Io) ?seam::Fixture!std::IoError {
+    if !try exists(path, io) {
+        return null
+    }
+    let opened: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSC\x03")
+    if opened.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    return opened
+}
+
+fn image_header(core_rows: seam::Fixture, path: String, prefix_types: u32) seam::ImageRow {
+    let image: seam::ImageRow!seam::WireError = core_rows.image_row()
+    if image.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    if image.prefix_types != prefix_types {
+        panic("the checked image's prefix types are not the installed prefix's")
+    }
+    return image
+}
+
+/// Only legacy fixtures can supply unported bodies to the reach walk.
 fn witness_inputs(
     bodies: checked::Bodies,
     fns: []Checked,
@@ -1302,7 +1325,6 @@ fn witness_inputs(
     count: usize,
     core_rows: seam::Fixture,
     src: diag::Source,
-    independent: bool,
     io: std::Io,
 ) checker::WitnessReplay!std::IoError {
     var out = checker::WitnessReplay.new(prefix, count)
@@ -1318,10 +1340,6 @@ fn witness_inputs(
                 out->add_body(at, bodies, fate.body, true)
             }
             Fate.Skipped => {
-                if independent {
-                    let key: String = seam::ordinary_body_key("root", src.name, f.span, f.role)
-                    panic("${key}: `${f.name}` needs a recorded body input: ${fate.why}")
-                }
                 if at == null {
                     continue
                 }
@@ -2107,7 +2125,7 @@ fn checked_receipt(
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
-    require_group_error: bool,
+    fixture: String,
     expect: mut ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
@@ -2299,7 +2317,14 @@ fn checked_receipt(
                 io,
             )
         } else {
-            if require_group_error && fn_.name == "main" {
+            if fixture == "taskgroup-exits" && fn_.name == "main" {
+                require_group_exit_controls(mut module.bodies, id, decl, f, found)
+                try stdout::print(
+                    "${dir}: ${base_key}: return, break, and continue tampering refused\n",
+                    io,
+                )
+            }
+            if (fixture == "try-spawn" || fixture == "taskgroup-exits") && fn_.name == "main" {
                 group_error_control(mut mine, f, row_key, found)
                 try stdout::print(
                     "${dir}: ${base_key}: group-error tamper refused at byte 8 (2e vs 3c)\n",
