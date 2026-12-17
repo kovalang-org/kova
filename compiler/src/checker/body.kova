@@ -675,6 +675,7 @@ enum CheckFrame {
     },
     Yield {
         node: ast::Yield,
+        errors: usize,
     },
     IteratorReturn {
         at: u32,
@@ -865,6 +866,8 @@ pub struct BodyWorkspace {
     capture_args: Map<u32, bool> = Map<u32, bool>.new(),
     // The write counts of the locals before each open iterator pass.
     pass_writes: work::Work<u32>,
+    // Loops over a map, reported at their ends, innermost last.
+    map_loops: List<MapLoop> = List<MapLoop>.new(),
 }
 
 // The types the last body's check would write, each after the name of an
@@ -951,6 +954,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.refused = ""
     w.capture_args->clear()
     w.pass_writes->cut(0)
+    w.map_loops->clear()
     w.held->clear()
     w.typed->clear()
     w.c_guards->clear()
@@ -1281,18 +1285,8 @@ fn (w: mut BodyWorkspace)->walk(
                 w.receiver_method = f.name.spelling
             }
             w.name_at = f.name.start
-            if (
-                w.iterator_body
-                && (
-                    input.result == null
-                    || !scalar(input.result)
-                    || input.view != null
-                    || f.on_value
-                    || f.owner != null
-                )
-            ) {
-                w.refused = "an iterator declaration other than a free iterator yielding scalars by value"
-                return BodyError.OutsideSlice
+            if w.iterator_body {
+                try w->iterator_declaration(input, f)
             }
             if f.place != null {
                 let origin: ?u32 = input.view
@@ -1328,8 +1322,8 @@ fn (w: mut BodyWorkspace)->walk(
             }
             for i, param in decl.value.params {
                 let ty: checked::Type = input.params[i]
-                if w.iterator_body && (!scalar(ty) || param.mode != null) {
-                    w.refused = "an iterator parameter other than a read-only scalar"
+                if w.iterator_body && param.mode != null {
+                    w.refused = "an iterator parameter taken with `mut` or `own`"
                     return BodyError.OutsideSlice
                 }
                 if input.types.written_capability(ty, source) == "std::Capability" {
@@ -1654,7 +1648,9 @@ fn (w: mut BodyWorkspace)->statement(
                 mut diagnostics,
             )
         }
-        ast::Stmt.Yield => try w->start_yield(arena, input, scope, stmt.value)
+        ast::Stmt.Yield => {
+            try w->start_yield(arena, input, scope, stmt.value, diagnostics.items.len())
+        }
         ast::Stmt.Ret => {
             let r: ast::Return = stmt.value
             if r.go_more.len() != 0 {
@@ -2904,17 +2900,17 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Yield => {
-            let ty: checked::Type = out.expr(v).type
-            if ty != checked::ERR {
-                if ty == input.result {
-                    w->append(
-                        base,
-                        checked::Stmt.Yield{ value: v, loc: w.loc(source, frame.node.start) },
-                    )
-                } else {
-                    yield_mismatch(source, arena, input, frame.node.value, ty, mut diagnostics)
-                }
-            }
+            try w->yield_ready(
+                mut out,
+                source,
+                arena,
+                input,
+                base,
+                frame.node,
+                frame.errors,
+                v,
+                mut diagnostics,
+            )
         }
         CheckFrame.IteratorReturn => {
             iterator_return(source, arena, input, frame.at, frame.node, mut diagnostics)

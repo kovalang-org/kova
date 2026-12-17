@@ -68,6 +68,15 @@ struct LoopItem {
     // The header's other name.
     other: ?diag::Spelling,
     chunk: bool = false,
+    // An owner an iterator gives each pass anew, which the pass owns as a
+    // local of its body: no view of anything.
+    owned: bool = false,
+}
+
+// A loop's name that views what its loop walks.
+fn (l: LocalDecl).viewed_item() bool {
+    let item: ?LoopItem = l.item
+    return item != null && !item.owned
 }
 
 fn (l: LocalDecl).chunk_binding() bool {
@@ -371,7 +380,7 @@ fn (w: mut BodyWorkspace)->for_statement(
                             w.refused = "a writable iterator run"
                             return BodyError.OutsideSlice
                         }
-                        try w->start_iterator(scope, state, node, callee)
+                        w->start_iterator(scope, state, node)
                         return
                     }
                 }
@@ -518,6 +527,7 @@ fn (w: mut BodyWorkspace)->items_ready(
         list = v
     }
     let t: checked::Type = out.expr(list).type
+    var map: ?MapLoop = null
     if t != checked::ERR {
         let fields: ?RunItems = input.types.run_items(t)
         if fields != null {
@@ -606,12 +616,25 @@ fn (w: mut BodyWorkspace)->items_ready(
             )
         } else {
             let fix: ?String = item_run_fix(source, input, x, text, t)
-            if fix == null {
-                w.refused = "a loop over a value with no supported item type or iterator fix"
-                return BodyError.OutsideSlice
+            if fix != null {
+                diagnostics->add(source, at, "not-iterable", input.not_iterable(text, t), own fix)
+            } else {
+                map = try w->container_loop(
+                    out,
+                    source,
+                    arena,
+                    input,
+                    state.node,
+                    x,
+                    list,
+                    t,
+                    mut diagnostics,
+                )
             }
-            diagnostics->add(source, at, "not-iterable", input.not_iterable(text, t), own fix)
         }
+    }
+    if map != null {
+        w.map_loops->push(own map)
     }
     try w->unbound_names(mut out, source, input, x, mut diagnostics)
     w->start_items(input, state, diagnostics.items.len())
@@ -869,7 +892,13 @@ fn (w: mut BodyWorkspace)->bind_items(
                 input,
                 x.item,
                 item_type,
-                LoopItem{ list: header, role: ItemRole.Item, other: other, chunk: width != null },
+                LoopItem{
+                    list: header,
+                    role: ItemRole.Item,
+                    other: other,
+                    chunk: width != null,
+                    ..
+                },
                 mut diagnostics,
             )
         }
@@ -959,9 +988,11 @@ struct LoopHold {
     writable: bool,
     // Held by an iterator's header, which reads it rather than its items.
     iterated: bool = false,
+    // The local an anonymous function argument of the header reads.
+    capture: ?u32 = null,
 }
 
-const LOOP_HOLD_BYTES: usize = 48
+const LOOP_HOLD_BYTES: usize = 56
 
 fn (w: mut BodyWorkspace)->hold_run(out: mut checked::Bodies, entry: LoopHold) {
     let written: ?u32 = entry.local
@@ -1224,6 +1255,18 @@ fn (w: BodyWorkspace).report_loop_run_change(
     } else {
         shown = local_name(source, w.decls[usize(access.decl)])
     }
+    let captured: ?u32 = held.capture
+    if captured != null {
+        let name: String = local_name(source, w.decls[usize(captured)])
+        diagnostics->add(
+            source,
+            access.at,
+            "loop-change",
+            "`${shown}` is ${access.how.text(source, input)} in the loop on line ${line}, whose anonymous function argument reads `${name}`",
+            "make the change after the loop, or have the anonymous function read a copy made before the loop",
+        )
+        return
+    }
     let reads: String
     let fix: String
     let parent: ?diag::Spelling = held.backing
@@ -1357,6 +1400,11 @@ fn (w: BodyWorkspace).loop_names(
         return false
     }
     let one: String = first.text(source)
+    // `for mut x, i in xs`: `loop-mut`'s fix swaps the names as it moves the `mut`.
+    let lead: ?u32 = x.mut_
+    if lead != null && lead < first.start && parser::index_second(one, name) {
+        return true
+    }
     let end: u32 = arena.expr(x.items).end
     if parser::is_position_name(name) {
         let message: String = "`${name}` names the item here, and reads as the index: in a loop the index comes first, and its item second"
@@ -1650,6 +1698,7 @@ fn (w: mut BodyWorkspace)->end_loop(
         _ => panic("a loop's pass outside its loop")
     }
     w->loop_end(source, input, mut diagnostics)
+    w->map_loop_end(source, state.node.start, mut diagnostics)
     let held: usize = w.loop_holds.len()
     var keep: usize = held
     for keep != 0 && w.loop_holds.at(keep - 1).at == state.node.start {

@@ -1,0 +1,399 @@
+// A loop over a `Map` or a `Set` written as over a list (Zig `loops.zig`,
+// `notIterable` and `mapLoop`). A set's loop is reported where it starts. A
+// map's names bind error values, its body is checked, and its report comes
+// at the loop's end, once the body shows whether it changes the map.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// The report of a loop over a map, worked out where it starts. `changed`
+// replaces it when the body changes the map, which the loop borrows.
+struct MapLoop {
+    loop_at: u32,
+    at: u32,
+    message: String,
+    fix: String,
+    edit: ?List<diag::Piece>,
+    changed: ?String,
+    receiver: ?u32,
+    writes: u32,
+}
+
+// Whether `t` is an instance of the std generic `name`.
+fn (input: BodyInput).std_instance(t: checked::Type, name: String) bool {
+    let k: ?u32 = t.named_index()
+    if k == null {
+        return false
+    }
+    let decl: TypeRow = input.types.row(input.types.row(k).decl(k))
+    return decl.src.in_std() && decl.name == name
+}
+
+// A loop over a set or a map: true when reported or started here.
+fn (w: mut BodyWorkspace)->container_loop(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    f: ast::For,
+    x: ast::Each,
+    list: checked::ExprId,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) ?MapLoop!BodyError {
+    let header: ast::ExprRef = x.items.strip_parens(arena)
+    let text: String = source_of(source, arena, header)
+    let at: u32 = arena.expr(x.items).start
+    let end: u32 = arena.expr(x.items).end
+    let message: String = input.not_iterable(text, t)
+    let item: String = x.item.text(source)
+    if input.std_instance(t, "Set") {
+        if x.go_range != null {
+            w.refused = "Go's `range` over a set"
+            return BodyError.OutsideSlice
+        }
+        if x.mut_ != null {
+            diagnostics->add(
+                source,
+                at,
+                "not-iterable",
+                own message,
+                "an item of a set can't change in place, as the set finds it by its hash: loop with `for ${item} in ${text}.items() {`, add each item, changed, to a new set, and after the loop replace the old one",
+            )
+            return null
+        }
+        let note: String
+        if x.position != null {
+            note = ", whose first name counts the passes"
+        } else {
+            note = ""
+        }
+        let fixed: String = "${text}.items()"
+        diagnostics->add_edit(
+            source,
+            at,
+            "not-iterable",
+            own message,
+            "loop over its items, read in place: write `${fixed}`${note}",
+            List<diag::Piece>.from([diag::Piece{ start: at, end: end, text: fixed.clone(), .. }]),
+        )
+        return null
+    }
+    if !input.std_instance(t, "Map") {
+        w.refused = "a loop over a value with no supported item type or iterator fix"
+        return BodyError.OutsideSlice
+    }
+    if x.go_range != null {
+        w.refused = "Go's `range` over a map"
+        return BodyError.OutsideSlice
+    }
+    let words: String = "loop over its entries, `for e in ${text}.entries() {`, each `e.key` and `e.value`, read in place"
+    if x.mut_ != null {
+        diagnostics->add(
+            source,
+            at,
+            "not-iterable",
+            own message,
+            "${words}; a value is changed through its key, `${text}->at(e.key)`, after the loop, since a map can't change while a loop reads it",
+        )
+        return null
+    }
+    let position: ?ast::Name = x.position
+    let key: ?String
+    if position != null && position.text(source) != "_" {
+        key = position.text(source).clone()
+    } else {
+        key = null
+    }
+    let value: ?String
+    if item != "_" {
+        value = item.clone()
+    } else {
+        value = null
+    }
+    var uses = EntryUses{
+        text: source.text.clone(),
+        key: key.clone(),
+        value: value.clone(),
+        single: position == null,
+        found: List<ast::ExprRef>.new(),
+        ..
+    }
+    ast::walk(f.body, arena, mut uses)
+    let place: ?ReferencePlace = reference_place(out, list)
+    let receiver: ?u32
+    let writes: u32
+    if place != null {
+        receiver = place.local
+        writes = w.decls[usize(place.local)].writes
+    } else {
+        receiver = null
+        writes = 0
+    }
+    var found = MapLoop{
+        loop_at: f.start,
+        at: at,
+        message: message.clone(),
+        fix: "",
+        edit: null,
+        changed: "${words}; the map is borrowed until the loop ends, so keep what the changes need in a separate list and make the changes after the loop",
+        receiver: receiver,
+        writes: writes,
+    }
+    if uses.changed {
+        found.fix = "entries are read-only: for a local change, walk `for e in ${text}.entries() {` and copy `e.key` or `e.value` into a `var` (use `.clone()` if needed); to update values in a writable map, use `for v in mut ${text}->values() {`, assigning the whole value with `v.* = …`; to replace a key, remove the old key and insert the new one after the loop"
+        return found
+    }
+    let header_end: u32 = end
+    if uses.single {
+        // One name: read as an entry, it is one; `_` counts the entries.
+        if value == null || uses.reads_entry {
+            let fixed: String = "for ${item} in ${text}.entries()"
+            found.fix = "loop over its entries, read in place: write `${fixed}`"
+            found.edit = List<diag::Piece>.from([
+                diag::Piece{ start: f.start, end: header_end, text: fixed.clone(), .. },
+            ])
+            return found
+        }
+        found.fix = "${words}; then `e.key` for `${item}` where it means the key, `e.value` where it means the value"
+        return found
+    }
+    // A second name that reads as the key, as `for v, k in m`, may be the
+    // writer's order or a swap: which part each names isn't sure.
+    if value != null && (value == "k" || value == "key") {
+        found.fix = "${words}; `${item}` reads as the key, and a loop's first name was its key: `e.key` for the one meant as the key, `e.value` for the other"
+        return found
+    }
+    let key_part: String
+    let value_part: String
+    let both: String
+    if key != null && value != null {
+        both = " and "
+    } else {
+        both = ""
+    }
+    if uses.anon {
+        if key != null {
+            key_part = "`e.key` for `${key}`"
+        } else {
+            key_part = ""
+        }
+        if value != null {
+            value_part = "`e.value` for `${value}`"
+        } else {
+            value_part = ""
+        }
+        found.fix = "${words}; then ${key_part}${both}${value_part} in the body, but not in the anonymous function that names it again"
+        return found
+    }
+    // An entry the body never reads is `_`.
+    let e: String
+    if uses.found.len() == 0 {
+        e = "_"
+    } else {
+        e = w.entry_name(source, input)
+    }
+    let fixed: String = "for ${e} in ${text}.entries()"
+    var pieces = List<diag::Piece>.from([
+        diag::Piece{ start: f.start, end: header_end, text: fixed.clone(), .. },
+    ])
+    for u in uses.found {
+        let written: ast::Expr = arena.expr(u)
+        let name: String = source_of(source, arena, u)
+        let part: String
+        if key != null && name == key {
+            part = "key"
+        } else {
+            part = "value"
+        }
+        pieces->push(
+            diag::Piece{ start: written.start, end: written.end, text: "${e}.${part}", .. },
+        )
+    }
+    let note: String
+    if uses.found.len() == 0 {
+        note = ""
+    } else {
+        let k: String
+        if key != null {
+            k = "`${e}.key` for `${key}`"
+        } else {
+            k = ""
+        }
+        let v: String
+        if value != null {
+            v = "`${e}.value` for `${value}`"
+        } else {
+            v = ""
+        }
+        note = ", then ${k}${both}${v} in the body"
+    }
+    found.fix = "loop over its entries, each `e.key` and `e.value`, read in place: write `${fixed}`${note}"
+    found.edit = own pieces
+    return found
+}
+
+// The loop over a map ends: its report, or the borrow's when its body
+// changed the map.
+fn (w: mut BodyWorkspace)->map_loop_end(
+    source: diag::Source,
+    loop_at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let n: usize = w.map_loops.len()
+    if n == 0 || w.map_loops[n - 1].loop_at != loop_at {
+        return
+    }
+    let popped: ?MapLoop = w.map_loops->pop()
+    if popped == null {
+        return
+    }
+    let ended: MapLoop = popped
+    let receiver: ?u32 = ended.receiver
+    let changed: ?String = ended.changed
+    if changed != null && receiver != null && w.decls[usize(receiver)].writes != ended.writes {
+        diagnostics->add(source, ended.at, "not-iterable", ended.message.clone(), changed.clone())
+        return
+    }
+    let edit: ?List<diag::Piece> = ended.edit
+    if edit != null {
+        diagnostics->add_edit(
+            source,
+            ended.at,
+            "not-iterable",
+            ended.message.clone(),
+            ended.fix.clone(),
+            edit.clone(),
+        )
+        return
+    }
+    diagnostics->add(source, ended.at, "not-iterable", ended.message.clone(), ended.fix.clone())
+}
+
+// A name for the entry: `e`, or the first of `entry`, `e2`, … free here.
+fn (w: BodyWorkspace).entry_name(source: diag::Source, input: BodyInput) String {
+    var k: u32 = 0
+    for {
+        let name: String
+        if k == 0 {
+            name = "e"
+        } else if k == 1 {
+            name = "entry"
+        } else {
+            name = "e${k}"
+        }
+        if w.fix_name_free(source, input, name) {
+            return name
+        }
+        k += 1
+    }
+}
+
+// Uses of a map loop's names. A read can use an entry field directly; a
+// write might mean updating a local copy or the map itself.
+struct EntryUses implements ast::Visitor {
+    // The file's text, which the names spell.
+    text: String,
+    key: ?String,
+    value: ?String,
+    single: bool,
+    found: List<ast::ExprRef>,
+    changed: bool = false,
+    reads_entry: bool = false,
+    anon: bool = false,
+}
+
+fn (u: EntryUses).spelled(name: diag::Spelling) String {
+    return u.text[usize(name.start)..<usize(name.end)].clone()
+}
+
+fn (u: EntryUses).binds(name: String) bool {
+    let key: ?String = u.key
+    let value: ?String = u.value
+    return (key != null && key == name) || (value != null && value == name)
+}
+
+fn (u: mut EntryUses)->changes(place: ast::ExprRef, arena: ast::Arena) {
+    var root: ast::ExprRef = place.strip_parens(arena)
+    let whole: ast::ExprKind = arena.expr(root).kind
+    match whole {
+        ast::ExprKind.Unary => {
+            if whole.op == ast::UnaryOp.DerefAfter {
+                root = whole.operand.strip_parens(arena)
+            }
+        }
+        _ => {}
+    }
+    for {
+        let kind: ast::ExprKind = arena.expr(root).kind
+        match kind {
+            ast::ExprKind.Field => root = kind.object.strip_parens(arena)
+            ast::ExprKind.Index => root = kind.object.strip_parens(arena)
+            ast::ExprKind.Slice => root = kind.object.strip_parens(arena)
+            ast::ExprKind.Name => {
+                if u.binds(u.spelled(kind.text)) {
+                    u.changed = true
+                }
+                return
+            }
+            _ => return
+        }
+    }
+}
+
+fn (u: mut EntryUses)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    if u.changed {
+        return ast::Walked.Next
+    }
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Name => {
+            if !u.single && u.binds(u.spelled(kind.text)) {
+                u.found->push(e)
+            }
+        }
+        ast::ExprKind.Field => {
+            if u.single {
+                let object: ast::ExprKind = arena.expr(kind.object.strip_parens(arena)).kind
+                match object {
+                    ast::ExprKind.Name => {
+                        let field: String = u.spelled(kind.name.spelling)
+                        if u.binds(u.spelled(object.text)) && (field == "key" || field == "value") {
+                            u.reads_entry = true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ast::ExprKind.BorrowMut => u->changes(kind.value, arena)
+        ast::ExprKind.MethodCall => {
+            if kind.arrow {
+                u->changes(kind.object, arena)
+            }
+        }
+        ast::ExprKind.Anon => {
+            for p in arena.anon_params.get(kind.value.params) {
+                if u.binds(u.spelled(p.name.spelling)) {
+                    u.anon = true
+                    return ast::Walked.Next
+                }
+            }
+        }
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (u: mut EntryUses)->assign(a: ast::Assign, arena: ast::Arena) ast::Walked {
+    u->changes(a.target, arena)
+    return ast::Walked.Descend
+}
+
+fn (_: mut EntryUses)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut EntryUses)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
