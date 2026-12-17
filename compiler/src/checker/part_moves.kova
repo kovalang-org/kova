@@ -1,0 +1,270 @@
+//! Availability of direct fields of an owned record. Flow snapshots share
+//! immutable runs; only a take, restore or join changes a run. The checked
+//! local separately records every field the body can take, for lowering.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct FieldMove {
+    field: u32,
+    type: checked::Type,
+    move: Move,
+}
+
+const FIELD_MOVE_BYTES: usize = 48
+
+/// The direct-field fragment: scalar fields and empty owners with their own
+/// cleanup. Restrict the holder to declared records with no other hooks.
+fn (input: BodyInput).part_record(t: checked::Type) ?u32 {
+    let i: ?u32 = input.record_row(t)
+    if i == null || !input.types.moves(t) {
+        return null
+    }
+    let r: TypeRow = input.types.row(i)
+    if r.fields.len() == 0 || (r.std_ifaces & ~ANY_THREAD) != 0 || r.implemented.len() != 0 {
+        return null
+    }
+    for f in r.fields {
+        if f.is_indirect || (!scalar(f.type) && !input.owner_type(f.type)) {
+            return null
+        }
+    }
+    return i
+}
+
+fn (m: MoveState).field_moves(run: checked::Run<FieldMove>) []FieldMove in m {
+    return m.fields.items()[usize(run.start)..<usize(run.start + run.count)]
+}
+
+fn (m: MoveState).has_field(run: checked::Run<FieldMove>, field: u32) bool {
+    for p in m.field_moves(run) {
+        if p.field == field {
+            return true
+        }
+    }
+    return false
+}
+
+/// A field is unavailable if it is missing on either incoming path. The
+/// first incoming move supplies the explanation if both paths moved it.
+fn (m: mut MoveState)->join_fields(
+    a: checked::Run<FieldMove>,
+    b: checked::Run<FieldMove>,
+) checked::Run<FieldMove> {
+    if a.count == 0 {
+        return b
+    }
+    if b.count == 0 || (a.start == b.start && a.count == b.count) {
+        return a
+    }
+    let start = u32(m.fields.len())
+    for i in b.start..<b.end() {
+        let x: FieldMove = m.fields.at(usize(i))
+        if m.has_field(a, x.field) {
+            continue
+        }
+        if m.fields.len() == usize(start) {
+            for j in a.start..<a.end() {
+                let y: FieldMove = m.fields.at(usize(j))
+                m.fields->push(y)
+            }
+        }
+        m.fields->push(x)
+    }
+    let count = u32(m.fields.len()) - start
+    if count == 0 {
+        return a
+    }
+    return checked::Run<FieldMove>{ start: start, count: count }
+}
+
+fn (w: mut BodyWorkspace)->use_fields(
+    source: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    field: ?u32,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if w.moves.dead || decl >= w.moves.flows.len() {
+        return
+    }
+    let run: checked::Run<FieldMove> = w.moves.flows[decl].fields
+    for i in 0..<run.count {
+        let p: FieldMove = w.moves.fields.at(usize(run.start + i))
+        if field == null || p.field == field {
+            w->report_field_move(source, input, decl, field != null, at, p, mut diagnostics)
+            return
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->report_field_move(
+    source: diag::Source,
+    input: BodyInput,
+    decl: usize,
+    exact: bool,
+    at: u32,
+    p: FieldMove,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let m: Move = p.move
+    let key: u64 = (u64(decl) << 32) | u64(m.at)
+    if w.moves.reported.contains(key) {
+        return
+    }
+    w.moves.reported->push(key)
+    let record: String = input.type_text(p.type)
+    used_after_take(source, m, record, mut diagnostics)
+    let local: LocalDecl = w.decls[decl]
+    let root: String = local_name(source, local)
+    let field: String = source.text[usize(m.at)..<usize(m.end)]
+    let line: u32 = source.line_col(m.at).line
+    let where: String
+    if source.line_col(at).line != line {
+        where = "on line ${line}"
+    } else {
+        where = "on this line"
+    }
+    let into: String = into_text(source, input, m.into)
+    let message: String
+    let last: String
+    if exact {
+        message = "`${field}` was moved ${into} ${where}, so it can't be used here"
+        last = "its last use"
+    } else {
+        message = "`${root}` had `${field}` moved out ${into} ${where}, so it can't be used here"
+        last = "the last use of `${root}`"
+    }
+    var fix: String = "${diag::an(record)} has no copy: move `${field}` after ${last}"
+    if local.mutable {
+        fix->append("; or give `${field}` a new value after the move, as in `${field} = …`")
+    }
+    diagnostics->add(source, at, "moved", own message, own fix)
+    diagnostics.items[diagnostics.items.len() - 1].cause = m.at
+}
+
+/// Replace the field read with the take, retaining only the binding and its
+/// field path. A subsequent store to exactly that field makes it live again.
+fn (w: mut BodyWorkspace)->take_field(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    t: Taken,
+    inner: ast::ExprRef,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    var row: checked::Expr = out.expr(v)
+    let field: u32
+    let base: checked::Expr
+    match row.kind {
+        checked::ExprKind.Field => {
+            field = row.kind.index
+            base = out.expr(row.kind.object)
+        }
+        _ => return false
+    }
+    let local: u32
+    match base.kind {
+        checked::ExprKind.Local => local = base.kind.local
+        _ => {
+            w.refused = "a move of a field not directly on a local"
+            return BodyError.OutsideSlice
+        }
+    }
+    let decl: LocalDecl = w.decls[usize(local)]
+    let record: ?u32 = input.part_record(decl.type)
+    if (
+        record == null
+        || decl.lies.count != 0
+        || decl.writable_in != null
+        || decl.borrowed_param()
+        || decl.item != null
+        || t.to == To.Argument
+    ) {
+        w.refused = "a field move other than a direct part of an owned record outside a call"
+        return BodyError.OutsideSlice
+    }
+    if w.moves.loops.len() != 0 {
+        w.refused = "a field move in a loop"
+        return BodyError.OutsideSlice
+    }
+    let x: ast::Expr = arena.expr(inner)
+    if input.types.row(record).drops {
+        w.refused = "a field taken out of a Cleanup type, whose fix needs a replacement value"
+        return BodyError.OutsideSlice
+    }
+    let access = TaskAccess{ decl: local, at: x.start, how: How.Moved{ into: t.into }, .. }
+    if !w->borrow_met(source, input, access, mut diagnostics) {
+        w->end_place_views(
+            out,
+            input.types,
+            local,
+            [checked::PathStep.Field{ field: field }],
+            x.start,
+            x.end,
+            access.how,
+        )
+    }
+    let id: checked::LocalId = decl.local
+    var binding: checked::Local = (
+        out.local_run(checked::Run<checked::Local>{ start: id.index, count: 1 })[0]
+    )
+    var paths = List<checked::Run<checked::Part>>.new()
+    var path: ?checked::Run<checked::Part> = null
+    for old in out.path_run(binding.parts) {
+        paths->push(old)
+        if out.part_run(old)[0].field == field {
+            path = old
+        }
+    }
+    if path == null {
+        path = out->add_parts([checked::Part{ field: field, .. }])
+        paths->push(path)
+        binding.parts = out->add_part_paths(paths)
+        out->set_local(id, binding)
+    }
+    row.kind = checked::ExprKind.Taken{ local: local, path: path, projection: null }
+    row.intent.take = true
+    out->set_expr(v, row)
+    w->note_fact_gap("a field move and its partial cleanup")
+    let flow: Flow = w.moves.flows[usize(local)]
+    if !w.moves.dead && flow.moved == null && !w.moves.has_field(flow.fields, field) {
+        let start = u32(w.moves.fields.len())
+        w.moves.fields->push(
+            FieldMove{
+                field: field,
+                type: row.type,
+                move: Move{ at: x.start, end: x.end, into: t.into, .. },
+            },
+        )
+        let added = checked::Run<FieldMove>{ start: start, count: 1 }
+        w.moves.flows[usize(local)].fields = w.moves->join_fields(flow.fields, added)
+        w.moves.takes += 1
+    }
+    return true
+}
+
+fn (m: mut MoveState)->restore_field(decl: usize, field: u32) {
+    if m.dead {
+        return
+    }
+    let run: checked::Run<FieldMove> = m.flows[decl].fields
+    for j in 0..<run.count {
+        if m.fields.at(usize(run.start + j)).field != field {
+            continue
+        }
+        let start = u32(m.fields.len())
+        for i in 0..<run.count {
+            let old: FieldMove = m.fields.at(usize(run.start + i))
+            if old.field != field {
+                m.fields->push(old)
+            }
+        }
+        m.flows[decl].fields = checked::Run<FieldMove>{ start: start, count: run.count - 1 }
+        return
+    }
+}

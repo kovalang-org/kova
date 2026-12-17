@@ -129,8 +129,7 @@ fn (w: mut BodyWorkspace)->field_steps(
     return t
 }
 
-/// Start an assignment to a field of a local or parameter. Its fields must
-/// be plain data in this slice; changes to parts of owners need part flow.
+/// Start a scalar field store or a replacement of a direct owning field.
 fn (w: mut BodyWorkspace)->field_assignment(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -181,8 +180,18 @@ fn (w: mut BodyWorkspace)->field_assignment(
         w.decls[decl].writes += 1
         return
     }
+    let owning: bool = (
+        a.op == null
+        && steps.len() == 1
+        && input.owner_type(t)
+        && input.part_record(local.type) != null
+    )
+    if owning && w.moves.loops.len() != 0 {
+        w.refused = "an owning field store in a loop"
+        return BodyError.OutsideSlice
+    }
     if (
-        !scalar(t)
+        (!scalar(t) && !owning)
         || (
             a.op != null
             && (!t.is_int() || (a.op != ast::BinOp.AddWrap && a.op != ast::BinOp.SubWrap))
@@ -224,9 +233,8 @@ fn (w: mut BodyWorkspace)->field_assignment(
             },
         },
     )
-    // `own` on a field's new value is judged by the same move check as a
-    // whole assignment. Its diagnostic for parts isn't in this slice.
-    if past_own(arena, a.value).index != a.value.index {
+    // An owning field takes its RHS like a whole assignment.
+    if scalar(t) && past_own(arena, a.value).index != a.value.index {
         w.refused = "an explicit `own` in a field assignment"
         return BodyError.OutsideSlice
     }
@@ -238,13 +246,13 @@ fn (w: mut BodyWorkspace)->field_assignment(
     } else {
         hint = null
     }
-    w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint, cond: false })
+    w.frames->push(CheckFrame.Expr{ node: past_own(arena, a.value), hint: hint, cond: false })
 }
 
 /// The permissions of the root, not the field's type or the root's storage
 /// indirection, say whether a projected assignment can change it.
 fn (w: mut BodyWorkspace)->field_store(
-    out: checked::Bodies,
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     base: usize,
@@ -295,6 +303,18 @@ fn (w: mut BodyWorkspace)->field_store(
         w->read_view(src, input, decl, a.target, mut diags)
     }
     let place: ast::Expr = arena.expr(a.place.strip_parens(arena))
+    let actual: checked::Type = out.expr(v).type
+    let wanted: checked::Type = projection.type
+    let replaces_owner: bool = actual == wanted && input.owner_type(wanted)
+    // Transfer the RHS before changing the destination. If both touch the
+    // same view, its next read must name the take, not the subsequent store.
+    if replaces_owner {
+        let target: diag::Spelling = diag::Spelling.span(place.start, place.end)
+        try w->move_out(mut out, src, arena, input, a.taken(arena, target), v, mut diags)
+        let field: u32 = direct_field(out, projection.path)
+        w.moves->restore_field(decl, field)
+        w->note_fact_gap("a store to an owning field")
+    }
     let access = TaskAccess{
         decl: a.decl,
         at: a.target,
@@ -313,11 +333,9 @@ fn (w: mut BodyWorkspace)->field_store(
             How.Assigned,
         )
     }
-    let actual: checked::Type = out.expr(v).type
     if actual == checked::ERR {
         return
     }
-    let wanted: checked::Type = projection.type
     if actual != wanted {
         if !scalar(actual) {
             w.refused = "a field assignment of a mismatched non-scalar value"
@@ -369,4 +387,12 @@ fn (w: mut BodyWorkspace)->field_store(
             },
         },
     )
+}
+
+fn direct_field(out: checked::Bodies, path: checked::Run<checked::PathStep>) u32 {
+    let step: checked::PathStep = out.step_run(path)[0]
+    match step {
+        checked::PathStep.Field => return step.field
+        _ => panic("an owning record projection other than a field")
+    }
 }

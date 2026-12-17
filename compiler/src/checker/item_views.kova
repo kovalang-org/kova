@@ -1,0 +1,116 @@
+//! Read-only item views of a named slice of owners. The index is an ordinary
+//! expression edge, not part of the storage identity: all items of one slice
+//! share its borrow. Indexes that can change the base need the later-use check.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).borrowed_owner_run(t: checked::Type) bool {
+    let run: ?RunItems = input.types.run_items(t)
+    return run != null && input.types.is_slice(t) && input.owner_type(run.item)
+}
+
+fn (w: mut BodyWorkspace)->index_base(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    object: checked::ExprId,
+) !BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Index => {
+            let root: ?usize = w.read_of(out, object)
+            if (
+                out.expr(object).type != checked::ERR
+                && (
+                    root == null
+                    || w.decls[root].param != ParamMode.Borrow
+                    || !input.borrowed_owner_run(out.expr(object).type)
+                )
+            ) {
+                w.refused = "an indexed base other than a read-only slice parameter of owners"
+                return BodyError.OutsideSlice
+            }
+            match arena.expr(kind.index.strip_parens(arena)).kind {
+                ast::ExprKind.Name => {}
+                _ => {
+                    if !literal_only(arena, kind.index) {
+                        w.refused = "an index other than a name or pure integer expression"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            }
+            w.frames->push(CheckFrame.IndexValue{ node: node, object: object })
+            let hint: ?checked::Type
+            if literal_only(arena, kind.index) {
+                hint = checked::USIZE
+            } else {
+                hint = null
+            }
+            w.frames->push(CheckFrame.Expr{ node: kind.index, hint: hint, cond: false })
+        }
+        _ => panic("an index turn on another form")
+    }
+}
+
+fn (w: mut BodyWorkspace)->index_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    object: checked::ExprId,
+    subscript: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId {
+    let t: checked::Type = out.expr(subscript).type
+    let base: checked::Type = out.expr(object).type
+    if t == checked::ERR || base == checked::ERR {
+        return w->err(mut out)
+    }
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Index => {
+            if t != checked::USIZE {
+                let i: String = source_of(src, arena, kind.index)
+                let holder: String = source_of(src, arena, kind.object)
+                let fix: String
+                if t.is_int() {
+                    fix = "convert it: `${holder}[usize(${i})]`"
+                } else {
+                    fix = "index with a `usize`, as in `${holder}[0]`"
+                }
+                diags->add(
+                    src,
+                    arena.expr(kind.index).start,
+                    "type-mismatch",
+                    "an index is a `usize`, and `${i}` is ${diag::an(input.type_text(t))}",
+                    own fix,
+                )
+                return w->err(mut out)
+            }
+            let run: ?RunItems = input.types.run_items(base)
+            if run == null {
+                panic("an item without its run")
+            }
+            w->note_fact_gap("an indexed item view")
+            return out->add_expr(
+                checked::Expr{
+                    type: run.item,
+                    kind: checked::ExprKind.ListIndex{
+                        object: object,
+                        at: checked::Index{
+                            index: subscript,
+                            of: checked::IndexOf.List{ items: run.items, count: run.count },
+                            loc: w.loc(src, kind.open),
+                        },
+                    },
+                    ..
+                },
+            )
+        }
+        _ => panic("an index turn on another form")
+    }
+}

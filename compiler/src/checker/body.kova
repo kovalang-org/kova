@@ -156,6 +156,7 @@ struct LocalDecl {
     assigned_call: ?ast::ExprRef = null,
     /// For a view, what it lies in.
     lies: Lies = Lies{ .. },
+    projected_view: ?ProjectedView = null,
     /// A `let` of a place, which a fix gives away with `own` before it.
     named: bool = false,
     /// The preceding link of a writable name, and its typed path.
@@ -499,6 +500,13 @@ enum CheckFrame {
     /// alone, waiting for the next one's value.
     Alone {
         alone: AloneArgs,
+    },
+    IndexBase {
+        node: ast::ExprRef,
+    },
+    IndexValue {
+        node: ast::ExprRef,
+        object: checked::ExprId,
     },
     /// A writable name waiting for its result place.
     NamedPlace {
@@ -1174,7 +1182,7 @@ fn (w: mut BodyWorkspace)->walk(
                 } else if written == null {
                     mode = ParamMode.Borrow
                 } else {
-                    if !input.owner_type(ty) {
+                    if !input.owner_type(ty) && input.part_record(ty) == null {
                         w.refused = "an `own` parameter other than a moving record of the slice"
                         return BodyError.OutsideSlice
                     }
@@ -1213,6 +1221,8 @@ fn (w: mut BodyWorkspace)->walk(
                     )
                     && !input.loop_run(ty)
                     && input.types.mutex_info(ty) == null
+                    && input.part_record(ty) == null
+                    && !(mode == ParamMode.Borrow && input.borrowed_owner_run(ty))
                     && ty != checked::STRING
                     && (cap == null || cap == "std::Capability")
                 ) {
@@ -2100,6 +2110,19 @@ fn (w: mut BodyWorkspace)->resume(
                 _ => value.* = w->alone_next(mut out, source, arena, rest, mut diagnostics)
             }
         }
+        CheckFrame.IndexBase => try w->index_base(out, arena, input, frame.node, v)
+        CheckFrame.IndexValue => {
+            value.* = w->index_value(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.node,
+                frame.object,
+                v,
+                mut diagnostics,
+            )
+        }
         CheckFrame.NamedPlace => {
             try w->name_place_result(
                 mut out,
@@ -2457,6 +2480,7 @@ fn (w: mut BodyWorkspace)->resume(
             if lies != null {
                 w.decls[k].lies = lies
                 w.decls[k].named = named
+                w.decls[k].projected_view = w.projected_view_at(out, arena, written, v)
             }
             w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
             w.decls[k].short = pending.short
@@ -2488,7 +2512,7 @@ fn (w: mut BodyWorkspace)->resume(
             let projection: ?AssignedProjection = a.projection
             if projection != null {
                 return try w->field_store(
-                    out,
+                    mut out,
                     source,
                     arena,
                     base,

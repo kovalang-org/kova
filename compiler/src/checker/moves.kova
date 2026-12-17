@@ -32,15 +32,14 @@
 //! read-only parameter of such a record borrows what the caller owns: a
 //! move out of it is an error, and moves nothing. A move out of a place or
 //! an assignment to it ends the views that lie in it (`views.kova`). Not in
-//! this slice, and left to the body's other steps: a part moved out of a
-//! local (a field or a variant's binding), anonymous functions' captures,
+//! this slice: nested parts, narrowed variants, anonymous functions' captures,
 //! owning items or parts passed to calls, a `let` given a borrowed parameter with
 //! `own` (whose fix makes the `let` a view where no later statement breaks
 //! one), a move of a parameter of a function declared on a value, exported,
 //! an iterator or an operator, `own` where nothing is taken (each such `own`
 //! leaves the slice), a `let` declared without a value, the narrowing of
 //! optionals and the guard a `bool` local's test gives a move, and the move
-//! a diagnostic names as its cause, which no recorded row shows. A `let`
+//! a diagnostic names as its cause on all diagnostic paths. A `let`
 //! given a place names it instead, and a view never moves (`views.kova`).
 
 import std
@@ -109,6 +108,7 @@ struct Flow {
     /// Set when the value is moved on some path: the first move on the first
     /// path that moved it.
     moved: ?Move = null,
+    fields: checked::Run<FieldMove> = checked::Run<FieldMove>{ .. },
     /// For a view: the changes, on the paths here, to a place it lies in,
     /// each of which ended it.
     changed: Changes = Changes{ .. },
@@ -159,7 +159,7 @@ struct Branch {
 }
 
 /// Approximate stride of a saved flow.
-const FLOW_BYTES: usize = 56
+const FLOW_BYTES: usize = 64
 
 const BRANCH_BYTES: usize = 16
 
@@ -174,8 +174,9 @@ const MOVE_KEEP_BYTES: usize = 16384
 pub struct MoveState {
     /// Each local's flow, by its declaration index.
     flows: List<Flow> = List<Flow>.new(),
-    /// Changes only on a new whole-local move; a call can skip its late use check otherwise.
+    /// Changes on a new move; a call can skip its late use check otherwise.
     takes: usize = 0,
+    fields: work::Work<FieldMove>,
     /// The point being checked can't be reached: after a `return`, or after
     /// an `if` every block of which leaves.
     dead: bool = false,
@@ -196,6 +197,7 @@ pub struct MoveState {
 
 pub fn MoveState.new() MoveState {
     return MoveState{
+        fields: work::Work<FieldMove>.new(),
         saved: work::Work<Flow>.new(),
         branches: work::Work<Branch>.new(),
         loops: work::Work<LoopRows>.new(),
@@ -213,6 +215,7 @@ fn (m: mut MoveState)->reset() {
         m.flows->clear()
     }
     m.saved->reset(FLOW_BYTES, MOVE_KEEP_BYTES)
+    m.fields->reset(FIELD_MOVE_BYTES, MOVE_KEEP_BYTES)
     m.branches->reset(BRANCH_BYTES, MOVE_KEEP_BYTES)
     m.loops->reset(LOOP_BYTES, MOVE_KEEP_BYTES)
     m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
@@ -255,6 +258,7 @@ fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
 fn (m: mut MoveState)->join_saved(into: usize, b: Flow) {
     let a: Flow = m.saved.at(into)
     var flow: Flow = a.join(b, mut m.changes)
+    flow.fields = m->join_fields(a.fields, b.fields)
     flow.task_borrows = m->join_task_borrows(a.task_borrows, b.task_borrows)
     m.saved->at(into).* = flow
 }
@@ -880,6 +884,15 @@ fn (w: mut BodyWorkspace)->move_out(
     // it gives nothing up.
     let lies: ?Lies = w.view_of(out, v)
     if lies != null {
+        let local: ?usize = w.read_of(out, v)
+        if (
+            local != null
+            && w.decls[local].projected_view != null
+            && (t.to != To.Let || mark != null)
+        ) {
+            w.refused = "consuming a named projected view, whose fix depends on the backing path"
+            return BodyError.OutsideSlice
+        }
         if t.to == To.Argument {
             w.refused = "an owning argument that is a view, whose fix can give its backing place instead"
             return BodyError.OutsideSlice
@@ -928,6 +941,13 @@ fn (w: mut BodyWorkspace)->move_out(
                 }
                 _ => {}
             }
+        }
+        ast::ExprKind.Field => {
+            taken = try w->take_field(mut out, source, arena, input, t, inner, v, mut diagnostics)
+        }
+        ast::ExprKind.Index => {
+            w.refused = "taking an item of a run, whose replacement fix depends on the holder"
+            return BodyError.OutsideSlice
         }
         _ => {}
     }

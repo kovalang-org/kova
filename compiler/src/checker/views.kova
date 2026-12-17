@@ -18,8 +18,10 @@
 //! joins their moves, each change once. Reading a view that a change on a
 //! path to the read ended is the error at the change, once per change, which
 //! names the read the view was still needed for; a read in a loop before a
-//! change later in the pass is the error for the next pass. Not here: views
-//! of items, read-only views of parts, and a `let` declared without a value.
+//! change later in the pass is the error for the next pass. A read-only
+//! name of a direct field also retains the field and its spelling, so a
+//! sibling field can change without ending it. An indexed name of an item
+//! shares its slice's storage identity.
 
 import std
 import kova_selfhost::ast
@@ -386,6 +388,38 @@ fn (w: BodyWorkspace).view_of(out: checked::Bodies, v: checked::ExprId) ?Lies {
     return w.decls[reads].lies
 }
 
+/// A named base of an expression that can be bound as a read-only view.
+fn (w: BodyWorkspace).view_root(out: checked::Bodies, v: checked::ExprId) ?usize {
+    let kind: checked::ExprKind = out.expr(v).kind
+    match kind {
+        checked::ExprKind.Field => return w.read_of(out, kind.object)
+        checked::ExprKind.ListIndex => return w.read_of(out, kind.object)
+        _ => return w.read_of(out, v)
+    }
+}
+
+struct ProjectedView {
+    field: ?u32,
+    span: checked::Span,
+}
+
+fn (w: BodyWorkspace).projected_view_at(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+) ?ProjectedView {
+    let kind: checked::ExprKind = out.expr(v).kind
+    let x: ast::Expr = arena.expr(written.strip_parens(arena))
+    let span = checked::Span{ start: x.start, end: x.end }
+    match kind {
+        checked::ExprKind.Field => return ProjectedView{ field: kind.index, span: span }
+        checked::ExprKind.ListIndex => return ProjectedView{ field: null, span: span }
+        checked::ExprKind.Local => return w.decls[usize(kind.local)].projected_view
+        _ => return null
+    }
+}
+
 /// What `v`, the value `written`, lies in: what a view lies in, the place a
 /// local or a parameter is, or else the value itself, which nothing names.
 fn (w: mut BodyWorkspace)->within_of(
@@ -398,7 +432,7 @@ fn (w: mut BodyWorkspace)->within_of(
     if lies != null {
         return lies
     }
-    let reads: ?usize = w.read_of(out, v)
+    let reads: ?usize = w.view_root(out, v)
     if reads != null {
         return w.views->add([Within.Place{ local: u32(reads) }])
     }
@@ -445,7 +479,7 @@ fn (w: mut BodyWorkspace)->name_place(
     ) {
         return null
     }
-    let reads: ?usize = w.read_of(out, v)
+    let reads: ?usize = w.view_root(out, v)
     if reads == null || w.decls[reads].writable_in != null {
         return null
     }
@@ -983,8 +1017,22 @@ fn (w: mut BodyWorkspace)->end_place_views(
                     continue
                 }
             }
-        } else if read || !w.views.at(l.lies).contains(Within.Place{ local: access.local }) {
-            continue
+        } else {
+            let view: ?ProjectedView = l.projected_view
+            if read || !w.views.at(l.lies).contains(Within.Place{ local: access.local }) {
+                continue
+            }
+            if (
+                view != null
+                && view.field != null
+                && !types.shared_fields(
+                    w.decls[usize(access.local)].type,
+                    access.path,
+                    [checked::PathStep.Field{ field: view.field }],
+                )
+            ) {
+                continue
+            }
         }
         let c = Change{
             at: at,
@@ -1058,12 +1106,7 @@ fn (w: mut BodyWorkspace)->report_held(
     w.moves.reported->push(key)
     let l: LocalDecl = w.decls[decl]
     let v: String = local_name(source, l)
-    let place: String
-    if c.end > c.at {
-        place = source.text[usize(c.at)..<usize(c.end)].clone()
-    } else {
-        place = local_name(source, w.decls[usize(c.place)])
-    }
+    let place: String = w.changed_place(source, c)
     let line: u32 = source.line_col(at).line
     let same_line: bool = !next_pass && line == source.line_col(c.at).line
     match c.how {
@@ -1099,11 +1142,18 @@ fn (w: mut BodyWorkspace)->report_held(
             fix = own below
         }
     }
+    let projection: ?ProjectedView = l.projected_view
+    let subject: String
+    if projection != null {
+        subject = source.text[usize(projection.span.start)..<usize(projection.span.end)].clone()
+    } else {
+        subject = place.clone()
+    }
     diagnostics->add(
         source,
         c.at,
         "borrowed",
-        "`${place}` is borrowed while `${v}` is in use, so it can't be ${how}: `${v}`, bound on line ${l.line}, is a view of `${place}` and ${when}",
+        "`${place}` is borrowed while `${v}` is in use, so it can't be ${how}: `${v}`, bound on line ${l.line}, is a view of `${subject}` and ${when}",
         own fix,
     )
 }
@@ -1184,6 +1234,13 @@ fn (w: BodyWorkspace).writable_held(
     )
 }
 
+fn (w: BodyWorkspace).changed_place(source: diag::Source, c: Change) String {
+    if c.end > c.at {
+        return source.text[usize(c.at)..<usize(c.end)].clone()
+    }
+    return local_name(source, w.decls[usize(c.place)])
+}
+
 /// For `l`, a `let` of a place, and `c`, a plain `=` to that place on a line
 /// of its own, the fix that keeps the old value as the new one goes in: the
 /// `let` moved down to the change as `mem::replace`. Null for any other.
@@ -1200,8 +1257,15 @@ fn (w: BodyWorkspace).replace_fix(
         How.Assigned => {}
         _ => return null
     }
-    let place: String = local_name(source, w.decls[usize(c.place)])
+    let place: String = w.changed_place(source, c)
     let text: String = source.text
+    let projection: ?ProjectedView = l.projected_view
+    if projection != null {
+        let span: checked::Span = projection.span
+        if projection.field == null || place != text[usize(span.start)..<usize(span.end)] {
+            return null
+        }
+    }
     var end: usize = usize(c.at)
     for end < text.len() && text[end] != '\n' {
         end += 1

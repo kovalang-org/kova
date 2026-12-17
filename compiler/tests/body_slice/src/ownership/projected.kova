@@ -1,0 +1,195 @@
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::seam
+import body_slice::common
+
+fn require_loop_refusal(fns: []common::Checked, name: String, reason: String) {
+    for f in fns {
+        if f.name != name {
+            continue
+        }
+        let fate: common::Fate = f.fate
+        match fate {
+            common::Fate.Skipped => {
+                if fate.why == "outside the slice: ${reason}" {
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    panic("`${name}` must refuse: ${reason}")
+}
+
+pub fn check_projected_loops(fns: []common::Checked) {
+    require_loop_refusal(fns, "take_in_loop", "a field move in a loop")
+    require_loop_refusal(fns, "replace_in_loop", "an owning field store in a loop")
+}
+
+struct ProjectionReceipt {
+    key: u64,
+    row: usize,
+}
+
+fn (r: ProjectionReceipt).must_differ(
+    record: seam::Fixture,
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+) {
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+    let compared: seam::Comparison!seam::WireError = mine.compare_row(
+        record,
+        seam::SECTION_FUNCTIONS,
+        r.key,
+        r.row,
+    )
+    if compared.error != null || compared.first == null {
+        panic("`${decl.name}`: tampering with the checked projection must differ")
+    }
+}
+
+pub fn check_projected_row(
+    fixture: String,
+    bodies: mut checked::Bodies,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+    record: seam::Fixture,
+    key: u64,
+    row: usize,
+) {
+    if fixture != "projected-ownership" {
+        return
+    }
+    let name: String = decl.name
+    if name != "restore" && name != "field_view" && name != "item_view" && name != "field_capture" {
+        return
+    }
+    let receipt = ProjectionReceipt{ key: key, row: row }
+    let body: checked::Body = bodies.body(id)
+    for i in 0..<body.stmts.count {
+        let at = checked::StmtId{ index: body.stmts.start + i }
+        let stmt: checked::Stmt = bodies.stmt(at)
+        let value: ?checked::ExprId
+        match stmt {
+            checked::Stmt.Iterate => {
+                if name != "field_capture" || stmt.iterate.captures.count == 0 {
+                    continue
+                }
+                var changed: checked::Iterate = stmt.iterate
+                changed.captures.count = 0
+                bodies->set_stmt(at, checked::Stmt.Iterate{ iterate: changed })
+                receipt.must_differ(record, bodies, id, decl)
+                bodies->set_stmt(at, stmt)
+                return
+            }
+            checked::Stmt.Ret => {
+                if name != "restore" {
+                    continue
+                }
+                value = stmt.value
+            }
+            checked::Stmt.Local => {
+                if name != "field_view" && name != "item_view" {
+                    continue
+                }
+                value = stmt.value
+            }
+            _ => continue
+        }
+        if value == null {
+            continue
+        }
+        let original: checked::Expr = bodies.expr(value)
+        let kind: checked::ExprKind = original.kind
+        var changed: checked::Expr = original
+        match kind {
+            checked::ExprKind.Taken => {
+                let local = checked::LocalId{ index: body.locals.start + kind.local }
+                let local_row: checked::Local = (
+                    bodies.local_run(
+                        checked::Run<checked::Local>{ start: local.index, count: 1 },
+                    )[0]
+                )
+                if local_row.parts.count == 0 || kind.path.count == 0 {
+                    panic("the checked take must record its path and the local's parts")
+                }
+                var no_parts: checked::Local = local_row
+                no_parts.parts.count = 0
+                bodies->set_local(local, no_parts)
+                receipt.must_differ(record, bodies, id, decl)
+                bodies->set_local(local, local_row)
+                changed.kind = checked::ExprKind.Taken{
+                    local: kind.local,
+                    path: checked::Run<checked::Part>{ .. },
+                    projection: kind.projection,
+                }
+            }
+            checked::ExprKind.Field => {
+                changed.kind = checked::ExprKind.Field{
+                    object: kind.object,
+                    index: kind.index + 1,
+                    arm: kind.arm,
+                }
+            }
+            checked::ExprKind.ListIndex => {
+                var subscript: checked::Index = kind.at
+                subscript.index = kind.object
+                changed.kind = checked::ExprKind.ListIndex{ object: kind.object, at: subscript }
+            }
+            _ => continue
+        }
+        bodies->set_expr(value, changed)
+        receipt.must_differ(record, bodies, id, decl)
+        bodies->set_expr(value, original)
+        return
+    }
+    panic("`${name}`: checked projection control compared nothing")
+}
+
+pub fn check_projected_diagnostics(
+    fixture: String,
+    items: mut List<diag::Diagnostic>,
+    expected: String,
+    last: bool,
+) {
+    if fixture != "projected-ownership-reject" {
+        return
+    }
+    let codes: [7]String = [
+        "moved",
+        "borrowed",
+        "view-lies",
+        "own-missing",
+        "type-mismatch",
+        "moved",
+        "borrowed",
+    ]
+    let count: usize = 1 + 6 * usize(last)
+    if items.len() != count {
+        panic("wrong number of projected ownership diagnostics")
+    }
+    for i in 0..<count {
+        if items[i].name != codes[i] {
+            panic("projected ownership did not compare `${codes[i]}` in order")
+        }
+        let original: ?String = mem::replace(mut items[i].fix, "changed-projection-fix")
+        let differs: bool = seam::diagnostic_rows(false, items) != expected
+        items[i].fix = own original
+        if !differs {
+            panic("the changed `${codes[i]}` fix still matches")
+        }
+        if codes[i] == "own-missing" {
+            if items[i].edit.len() == 0 {
+                panic("a missing `own` needs an edit")
+            }
+            let edit: List<diag::Piece> = mem::replace(mut items[i].edit, List<diag::Piece>.new())
+            let removed: bool = seam::diagnostic_rows(false, items) != expected
+            items[i].edit = own edit
+            if !removed {
+                panic("deleting the `own` edit still matches")
+            }
+        }
+    }
+}
