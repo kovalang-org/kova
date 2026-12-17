@@ -66,11 +66,15 @@ pub struct ViewState {
     writable: bool = false,
     // Reported naming conflicts, keyed by the affected view and naming offset.
     reported_namings: List<u64> = List<u64>.new(),
+    // By local, the fix that makes a view an owner where it is bound
+    // (`note_owner_fix`); none for a value with no copy.
+    owner_fixes: Map<usize, String> = Map<usize, String>.new(),
 }
 
 fn (v: mut ViewState)->reset() {
     v.writable = false
     v.reported_namings->clear()
+    v.owner_fixes->clear()
     if v.rows.len() > VIEW_KEEP_BYTES / WITHIN_BYTES {
         v.rows = List<Within>.new()
     } else {
@@ -501,8 +505,7 @@ fn (w: mut BodyWorkspace)->bind_run_view(
             try w->type_local(src, arena, input, l, stored, out, v)
         }
         w.decls[k].lies = w.views->add([Within.Place{ local: backing }])
-        let e: ast::Expr = arena.expr(written.strip_parens(arena))
-        w.decls[k].slice_source = LocalSpan{ start: e.start, end: e.end }
+        try w->note_owner_fix(src, arena, input, l, k, written)
     }
     w->append(base, checked::Stmt.Local{ local: w.decls[k].local.index - w.locals_base, value: v })
 }
@@ -1292,6 +1295,66 @@ fn (w: BodyWorkspace).reported_naming(view: usize, named: usize) bool {
     )
 }
 
+// Notes the fix that makes `l`, local `d`, an owner where it is bound to
+// `written`, a view (Zig's `bindView` with `copyInto`, its typed-fix pass
+// adding the type): `let v: T = x.clone()`, a slice's copy a list, plain
+// data copied without a word, and the type left out where `x` shows it.
+// A `T!E` bound whole has its copy made once its error is tested; a
+// `for let`'s shows no type. A value with no copy has no owner to make.
+// A view bound here is a call or a run, never a top-level `a ?? b`, whose
+// `.clone()` Zig puts in parentheses.
+fn (w: mut BodyWorkspace)->note_owner_fix(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    l: ast::Local,
+    d: usize,
+    written: ast::ExprRef,
+) !BodyError {
+    let ty: checked::Type = w.decls[d].type
+    if ty == checked::ERR || try w->item_no_copy(input.types, input.types.slice_item(ty) ?? ty) {
+        return
+    }
+    let v: String = local_name(source, w.decls[d])
+    let inner: ast::ExprRef = written.strip_parens(arena)
+    let e: ast::Expr = arena.expr(inner)
+    let x: String = source.text[usize(e.start)..<usize(e.end)]
+    let tried: bool = ty.is_union()
+    let value: checked::Type
+    let copied: String
+    if tried {
+        value = ty.union_value()
+        copied = v.clone()
+    } else {
+        value = ty
+        copied = x.clone()
+    }
+    let copy: String
+    if input.types.moves(ty) {
+        copy = "${copied}.clone()"
+    } else {
+        copy = own copied
+    }
+    let item: ?checked::Type = input.types.slice_item(value)
+    let written_type: String
+    if item != null {
+        written_type = "List<${input.type_text(item)}>"
+    } else {
+        written_type = input.type_text(value)
+    }
+    let fix: String
+    if tried {
+        fix = "read a copy made once the error of `${v}` is tested: `let ${v}_owned: ${written_type} = ${copy}`"
+    } else if l.pull {
+        fix = "make `${v}` an owner where it is bound: `for let ${v} = ${copy}`"
+    } else if input.shows_type(source, arena, inner, value) ?? false {
+        fix = "make `${v}` an owner where it is bound: `let ${v} = ${copy}`"
+    } else {
+        fix = "make `${v}` an owner where it is bound: `let ${v}: ${written_type} = ${copy}`"
+    }
+    w.views.owner_fixes->put(d, own fix)
+}
+
 // Report change `c` to the place view `decl` lies in, now that the view
 // is read at `at` after it: in this pass of a loop or, for `next_pass`, in
 // the next. Each change is reported once, at the change, with the read
@@ -1342,17 +1405,7 @@ fn (w: mut BodyWorkspace)->report_held(
     } else {
         when = "is read on line ${line}"
     }
-    let init: ?LocalSpan = l.slice_source
-    let item: ?checked::Type = input.types.slice_item(l.type)
-    let owner: String
-    if init != null && item != null {
-        let x: String = source.text[usize(init.start)..<usize(init.end)]
-        owner = "make `${v}` an owner where it is bound: `let ${v}: List<${input.type_text(item)}> = ${x}.clone()`"
-    } else if init != null && l.type == checked::STRING {
-        owner = "make `${v}` an owner where it is bound: `let ${v}: String = ${source.text[usize(init.start)..<usize(init.end)]}.clone()`"
-    } else {
-        owner = ""
-    }
+    let owner: String = w.views.owner_fixes.get(decl) ?? ""
     let alternative: String
     if owner == "" {
         alternative = ""
