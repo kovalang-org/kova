@@ -158,8 +158,12 @@ struct LocalDecl {
     lies: Lies = Lies{ .. },
     /// A `let` of a place, which a fix gives away with `own` before it.
     named: bool = false,
-    /// A writable `let` aliases this whole local's storage.
+    /// The preceding link of a writable name, and its typed path.
     writable_in: ?u32 = null,
+    writable_path: checked::Run<checked::PathStep> = checked::Run<checked::PathStep>{ .. },
+    /// A call may return any place in its origin argument.
+    writable_exact: bool = true,
+    writable_end: u32 = 0,
     /// Where the writable `let` names the place, and its type if written.
     writable_at: u32 = 0,
     writable_type: ?diag::Spelling = null,
@@ -479,6 +483,11 @@ enum CheckFrame {
     Alone {
         alone: AloneArgs,
     },
+    /// A writable name waiting for its result place.
+    NamedPlace {
+        local: ast::Local,
+        subject: ast::ExprRef,
+    },
     /// A field read waiting for the value it reads from.
     Member {
         node: ast::ExprRef,
@@ -489,6 +498,7 @@ enum CheckFrame {
         node: ast::ExprRef,
         want: ?checked::Type,
         line: bool,
+        borrow: bool,
     },
     /// `ptr::call` waiting for the pointer value.
     FnPointerHead {
@@ -1814,7 +1824,7 @@ fn (w: mut BodyWorkspace)->statement(
                     if backing == null {
                         what = "a parameter taken `mut`, the caller's value"
                     } else {
-                        let root: String = local_name(source, w.decls[usize(backing)])
+                        let root: String = writable_subject(source, local)
                         what = "a writable view of `${root}`, named on line ${local.line}"
                     }
                     write_through(
@@ -2006,8 +2016,20 @@ fn (w: mut BodyWorkspace)->resume(
                 _ => value.* = w->alone_next(mut out, source, arena, rest, mut diagnostics)
             }
         }
+        CheckFrame.NamedPlace => {
+            try w->name_place_result(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.local,
+                frame.subject,
+                v,
+                mut diagnostics,
+            )
+        }
         CheckFrame.Member => {
-            value.* = try w->field_read(
+            let field: checked::ExprId = try w->field_read(
                 mut out,
                 source,
                 arena,
@@ -2016,6 +2038,22 @@ fn (w: mut BodyWorkspace)->resume(
                 v,
                 mut diagnostics,
             )
+            if w.views.writable && !w.deferred_place_read() {
+                let place: ?ReferencePlace = reference_place(out, field)
+                if place != null {
+                    let e: ast::Expr = arena.expr(frame.node)
+                    w->end_place_views(
+                        out,
+                        input.types,
+                        place.local,
+                        place.path,
+                        e.start,
+                        e.end,
+                        How.Read,
+                    )
+                }
+            }
+            value.* = field
         }
         CheckFrame.Receiver => {
             try w->method_on(
@@ -2422,7 +2460,7 @@ fn (w: mut BodyWorkspace)->resume(
                 ..
             }
             if !w->borrow_met(source, input, access, mut diagnostics) {
-                w->end_views(usize(a.decl), a.target, How.Assigned)
+                w->end_views(out, input.types, a.decl, a.target, How.Assigned)
             }
             if a.op == null && l.writable_in == null {
                 // The local holds the new value on this path.
@@ -3123,7 +3161,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
             }
             let span: ?LocalSpan = l.declared
             if l.reads > 0 && span != null {
-                let place: String = local_name(source, w.decls[usize(backing)])
+                let place: String = writable_subject(source, l)
                 let written: ?ast::ExprRef = l.value
                 if written == null {
                     panic("a writable let without a value")

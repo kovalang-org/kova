@@ -179,9 +179,7 @@ fn (w: mut BodyWorkspace)->call_borrow_allowed(
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let l: LocalDecl = w.decls[decl]
-    if (
-        l.counter != null || l.item != null || l.named || l.lies.count != 0 || l.writable_in != null
-    ) {
+    if l.counter != null || l.item != null || l.named || l.lies.count != 0 {
         w.refused = "a call borrow through a named view or loop binding"
         return BodyError.OutsideSlice
     }
@@ -732,7 +730,7 @@ fn (w: mut BodyWorkspace)->alone_place(
 }
 
 struct WrittenField {
-    spelling: diag::Spelling,
+    spelling: ?diag::Spelling,
     holder: checked::Type,
     index: ?u32,
 }
@@ -748,6 +746,8 @@ struct WrittenCallPlace {
     arg: ast::ExprRef,
     operand: ast::ExprRef,
     local: usize,
+    written_local: usize,
+    written_start: usize,
     start: usize,
     count: usize,
     type: checked::Type,
@@ -755,6 +755,7 @@ struct WrittenCallPlace {
 }
 
 fn (w: BodyWorkspace).written_call_place(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -765,10 +766,11 @@ fn (w: BodyWorkspace).written_call_place(
     let operand: ast::ExprRef = (borrowed_mut(arena, arg) ?? past_own(arena, arg)).strip_parens(
         arena,
     )
-    return w.written_place(src, arena, input, arg, operand, held, mut names)
+    return w.written_place(out, src, arena, input, arg, operand, held, mut names)
 }
 
 fn (w: BodyWorkspace).written_place(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -791,6 +793,22 @@ fn (w: BodyWorkspace).written_place(
         return null
     }
     let start: usize = names.len()
+    let origin: ReferencePlace = w.storage_place(out, u32(decl), [])
+    var holder: checked::Type = w.decls[usize(origin.local)].type
+    for step in origin.path {
+        match step {
+            checked::PathStep.Field => {
+                names->push(WrittenField{ spelling: null, holder: holder, index: step.field })
+                let idx: ?u32 = holder.named_index()
+                if idx == null {
+                    panic("a writable field without a record")
+                }
+                holder = input.types.row(idx).fields[usize(step.field)].type
+            }
+            _ => panic("a writable name of a non-field path")
+        }
+    }
+    let written_start: usize = names.len()
     var t: checked::Type = w.decls[decl].type
     for i in 0..<path.len() {
         let k: ast::ExprKind = arena.expr(path[path.len() - i - 1]).kind
@@ -824,9 +842,11 @@ fn (w: BodyWorkspace).written_place(
     return WrittenCallPlace{
         arg: arg,
         operand: operand,
-        local: decl,
+        local: usize(origin.local),
+        written_local: decl,
+        written_start: written_start,
         start: start,
-        count: path.len(),
+        count: names.len() - start,
         type: t,
         held: held,
     }
@@ -836,6 +856,7 @@ enum PlaceMeeting implements std::Equality {
     Separate,
     Prefix,
     Union,
+    Inherited,
 }
 
 fn (a: WrittenCallPlace).meeting(
@@ -851,7 +872,12 @@ fn (a: WrittenCallPlace).meeting(
     for i in 0..<math::min(a.count, b.count) {
         let left: WrittenField = names[a.start + i]
         let right: WrittenField = names[b.start + i]
-        if src.spelling(left.spelling) == src.spelling(right.spelling) {
+        let a_name: ?diag::Spelling = left.spelling
+        let b_name: ?diag::Spelling = right.spelling
+        if (
+            (left.holder == right.holder && left.index != null && left.index == right.index)
+            || (a_name != null && b_name != null && src.spelling(a_name) == src.spelling(b_name))
+        ) {
             continue
         }
         if (
@@ -886,6 +912,7 @@ fn (input: BodyInput).call_hold_label(
 /// Give an ownership conflict first, then conflicting writes, in argument
 /// order. Either kind precedes permission and type errors on the operands.
 fn (w: mut BodyWorkspace)->duplicate_place_args(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -917,6 +944,7 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                 held = CallHold.Read
             }
             let place: ?WrittenCallPlace = w.written_call_place(
+                out,
                 src,
                 arena,
                 input,
@@ -925,13 +953,12 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                 mut names,
             )
             if place != null {
-                let local: LocalDecl = w.decls[place.local]
-                if (
-                    local.named
-                    || local.lies.count != 0
-                    || local.item != null
-                    || local.writable_in != null
-                ) {
+                let local: LocalDecl = w.decls[place.written_local]
+                if !local.writable_exact {
+                    w.refused = "a call operand through a named writable result"
+                    return BodyError.OutsideSlice
+                }
+                if local.named || local.lies.count != 0 || local.item != null {
                     w.refused = "a mode overlap through a named view or item binding"
                     return BodyError.OutsideSlice
                 }
@@ -940,12 +967,33 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
         }
     }
     for held in [CallHold.Take, CallHold.Write] {
-        let conflict: ?CallOverlap = call_overlap(src, input.types, paths[0..], names[0..], held)
+        let conflict: ?CallOverlap = w.call_overlap(
+            out,
+            src,
+            input.types,
+            paths[0..],
+            names[0..],
+            held,
+        )
         if conflict != null {
             let a: ?WrittenCallPlace = paths[conflict.first]
             let b: ?WrittenCallPlace = paths[conflict.second]
             if a == null || b == null {
                 panic("a conflict without two places")
+            }
+            if conflict.meeting == PlaceMeeting.Inherited {
+                w.refused = "a call overlap through an inherited writable place"
+                return BodyError.OutsideSlice
+            }
+            if (
+                a.written_local != b.written_local
+                && a.written_local != a.local
+                && b.written_local != b.local
+                && !w.through(u32(a.written_local), u32(b.written_local))
+                && !w.through(u32(b.written_local), u32(a.written_local))
+            ) {
+                w.refused = "call arguments through overlapping sibling writable names"
+                return BodyError.OutsideSlice
             }
             try w->overlap_error(
                 src,
@@ -971,8 +1019,31 @@ struct CallOverlap {
     meeting: PlaceMeeting,
 }
 
+/// Does `b` meet an ancestor's backing place without going through the name?
+fn (w: BodyWorkspace).meets_held_argument(
+    out: checked::Bodies,
+    types: TypeStore,
+    a: WrittenCallPlace,
+    b: WrittenCallPlace,
+    fields: []WrittenField,
+) bool {
+    if a.written_local == a.local || a.written_local == b.written_local {
+        return false
+    }
+    var path = List<checked::PathStep>.new()
+    for f in fields[b.written_start..<(b.start + b.count)] {
+        let field: ?u32 = f.index
+        if field == null {
+            break
+        }
+        path->push(checked::PathStep.Field{ field: field })
+    }
+    return w.held_link(out, types, u32(a.written_local), u32(b.written_local), path) != null
+}
+
 /// The first conflicting pair in argument order for the given mode.
-fn call_overlap(
+fn (w: BodyWorkspace).call_overlap(
+    out: checked::Bodies,
     src: diag::Source,
     types: TypeStore,
     paths: []?WrittenCallPlace,
@@ -998,6 +1069,12 @@ fn call_overlap(
             let meeting: PlaceMeeting = a.meeting(b, src, types, names)
             if meeting != PlaceMeeting.Separate {
                 return CallOverlap{ first: i, second: j, meeting: meeting }
+            }
+            if (
+                w.meets_held_argument(out, types, a, b, names)
+                || w.meets_held_argument(out, types, b, a, names)
+            ) {
+                return CallOverlap{ first: i, second: j, meeting: PlaceMeeting.Inherited }
             }
         }
     }
@@ -1029,7 +1106,21 @@ fn (w: mut BodyWorkspace)->overlap_error(
     let pb: String = input.call_hold_label(src, arena, call, j)
     let name: String = input.call_name(src, arena, call.node, call.target)
     let at: u32 = math::max(arena.expr(a.arg).start, arena.expr(b.arg).start)
-    let a_borrow: String = call_write_text(x, pa, i < call.target.skipped())
+    let left: LocalDecl = w.decls[a.written_local]
+    let via: bool = a.written_local != b.written_local && left.writable_in != null
+    let a_borrow: String
+    if via {
+        let join: String
+        if i < call.target.skipped() {
+            join = "`->`"
+        } else {
+            join = "`mut` ${pa}"
+        }
+        let backing: String = w.reported_holder(src, left, u32(b.written_local))
+        a_borrow = "borrows `${x}`, a place in `${backing}`, with ${join}"
+    } else {
+        a_borrow = call_write_text(x, pa, i < call.target.skipped())
+    }
     if a.held == CallHold.Take {
         let also: String
         match b.held {
@@ -1101,7 +1192,7 @@ fn same_call_place(
         )
     } else {
         let outer: ast::ExprRef
-        if a.count <= b.count {
+        if a.written_local == b.written_local && a.count <= b.count {
             outer = a.operand
         } else {
             outer = b.operand
@@ -1253,6 +1344,17 @@ fn (w: mut BodyWorkspace)->later_call_move(
                 }
             }
         }
+        if w.decls[local].writable_in != null {
+            let backing: ReferencePlace = w.storage_place(out, u32(local), [])
+            let root: usize = usize(backing.local)
+            if root < w.moves.flows.len() {
+                let m: ?Move = w.moves.flows[root].moved
+                if m != null && m.at >= arg.end && m.at < end {
+                    w.refused = "a later call moves the storage of an earlier argument's writable name"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
         if local >= w.moves.flows.len() {
             continue
         }
@@ -1352,13 +1454,27 @@ fn (w: BodyWorkspace).overlapping_borrow(
     // containing call's earlier writable argument precedes a nested write.
     var first: ?CallBorrow = null
     for b in w.call_borrows.items()[from..<through] {
-        if (
-            (!native || b.target != null)
-            && b.local == read.local
-            && b.at >= after
-            && (first == null || b.at < first.at)
-            && types.shared_fields(w.decls[usize(read.local)].type, out.step_run(b.path), read.path)
-        ) {
+        if (native && b.target == null) || b.at < after || (first != null && b.at >= first.at) {
+            continue
+        }
+        let shared: bool
+        if b.local == read.local {
+            shared = types.shared_fields(
+                w.decls[usize(read.local)].type,
+                out.step_run(b.path),
+                read.path,
+            )
+        } else if w.views.writable {
+            let a: ReferencePlace = w.storage_place(out, read.local, read.path)
+            let write: ReferencePlace = w.storage_place(out, b.local, out.step_run(b.path))
+            shared = (
+                a.local == write.local
+                && types.shared_fields(w.decls[usize(a.local)].type, a.path, write.path)
+            )
+        } else {
+            shared = false
+        }
+        if shared {
             first = b
         }
     }
@@ -1367,15 +1483,18 @@ fn (w: BodyWorkspace).overlapping_borrow(
 
 /// Publish a completed argument borrow to the view state and to enclosing calls.
 fn (w: mut BodyWorkspace)->start_call_borrow(
+    out: checked::Bodies,
+    types: TypeStore,
     local: u32,
     path: checked::Run<checked::PathStep>,
     at: u32,
+    end: u32,
     how: How,
     node: ast::ExprRef,
     operand: ast::ExprRef,
     target: ?CallRef,
 ) {
-    w->end_views(usize(local), at, how)
+    w->end_place_views(out, types, local, out.step_run(path), at, end, how)
     let arrow: bool
     match how {
         How.BorrowedArrow => arrow = true
@@ -1425,14 +1544,48 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         let kind: checked::ExprKind = out.expr(w.args.at(base + i)).kind
         match kind {
             checked::ExprKind.Ref => {
-                let at: u32 = arena.expr(place.strip_parens(arena)).start
+                let operand: ast::ExprRef = place.strip_parens(arena)
+                let e: ast::Expr = arena.expr(operand)
+                if w.decls[usize(kind.local)].writable_in != null && call.borrow_mark < nested {
+                    // An earlier argument already found this alias's address.
+                    let read: ReferencePlace = w.storage_place(
+                        out,
+                        kind.local,
+                        out.step_run(kind.path),
+                    )
+                    for change in w.call_borrows.items()[call.borrow_mark..<nested] {
+                        if change.at < e.end || change.local == kind.local {
+                            continue
+                        }
+                        let written_path: []checked::PathStep = out.step_run(change.path)
+                        let write: ReferencePlace = w.storage_place(out, change.local, written_path)
+                        if (
+                            w.held_link(out, input.types, kind.local, change.local, written_path)
+                                != null
+                            || (
+                                read.local == write.local
+                                && input.types.shared_fields(
+                                    w.decls[usize(read.local)].type,
+                                    read.path,
+                                    write.path,
+                                )
+                            )
+                        ) {
+                            w.refused = "a later argument changes the backing of an earlier writable name"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                }
                 w->start_call_borrow(
+                    out,
+                    input.types,
                     kind.local,
                     kind.path,
-                    at,
+                    e.start,
+                    e.end,
                     how,
                     call.node,
-                    place.strip_parens(arena),
+                    operand,
                     call.target,
                 )
             }

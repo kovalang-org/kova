@@ -1,15 +1,16 @@
 //! Recorded cleanup bindings for held values in graph comparisons.
 
 import std::hex
+import std::mem
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
+import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 
-/// The in-place store must carry its destination call on the checked row.
-/// Remove it from the produced tree and require comparison to detect that.
-pub fn check_place_store(
+/// Change the checked place without changing the recorded expectation.
+pub fn check_place_row(
     fixture: String,
     name: String,
     bodies: mut checked::Bodies,
@@ -19,38 +20,96 @@ pub fn check_place_store(
     key: u64,
     index: usize,
 ) {
-    if fixture != "writable-results" || (name != "main" && name != "exercise") {
+    let stores: bool = fixture == "writable-results" && (name == "main" || name == "exercise")
+    let views: bool = fixture == "record-views" && (name == "walk" || name == "named")
+    if !stores && !views {
         return
     }
     let stmts: checked::Run<checked::Stmt> = bodies.body(body).stmts
     for i in 0..<stmts.count {
         let id = checked::StmtId{ index: stmts.start + i }
         let original: checked::Stmt = bodies.stmt(id)
+        let changed: checked::Stmt
         match original {
             checked::Stmt.Assign => {
-                if original.assign.bind == null {
+                if !stores || original.assign.bind == null {
                     continue
                 }
-                var changed: checked::Assign = original.assign
-                changed.bind = null
-                bodies->set_stmt(id, checked::Stmt.Assign{ assign: changed })
-                let mine: seam::Encoded = seam::encode_function(bodies, body, decl)
-                bodies->set_stmt(id, original)
-                let compared: seam::Comparison!seam::WireError = mine.compare_row(
-                    record,
-                    seam::SECTION_FUNCTIONS,
-                    key,
-                    index,
-                )
-                if compared.error != null || compared.first == null {
-                    panic("`${name}`: checked row without the assignment's call binding must differ")
-                }
-                return
+                var assign: checked::Assign = original.assign
+                assign.bind = null
+                changed = checked::Stmt.Assign{ assign: assign }
             }
-            _ => {}
+            checked::Stmt.Local => {
+                if !views || original.value == null {
+                    continue
+                }
+                let value: checked::ExprId = original.value
+                let before: checked::Expr = bodies.expr(value)
+                match before.kind {
+                    checked::ExprKind.Ref => {
+                        if name != "walk" || before.kind.path.count == 0 {
+                            continue
+                        }
+                        var after: checked::Expr = before
+                        after.kind = checked::ExprKind.Ref{
+                            local: before.kind.local,
+                            path: checked::Run<checked::PathStep>{ .. },
+                            copied: false,
+                        }
+                        bodies->set_expr(value, after)
+                        require_changed_place(bodies, body, decl, record, key, index)
+                        bodies->set_expr(value, before)
+                        return
+                    }
+                    checked::ExprKind.Call => {
+                        if name != "named" {
+                            continue
+                        }
+                        changed = checked::Stmt.Local{ local: original.local, value: null }
+                    }
+                    _ => continue
+                }
+            }
+            _ => continue
+        }
+        bodies->set_stmt(id, changed)
+        require_changed_place(bodies, body, decl, record, key, index)
+        bodies->set_stmt(id, original)
+        return
+    }
+    panic("`${name}`: no writable place to change")
+}
+
+fn require_changed_place(
+    bodies: checked::Bodies,
+    body: checked::BodyId,
+    decl: seam::FunctionRow,
+    record: seam::Fixture,
+    key: u64,
+    index: usize,
+) {
+    let mine: seam::Encoded = seam::encode_function(bodies, body, decl)
+    let compared: seam::Comparison!seam::WireError = mine.compare_row(
+        record, seam::SECTION_FUNCTIONS, key, index,
+    )
+    if compared.error != null || compared.first == null {
+        panic("the checked row without its place must differ")
+    }
+}
+
+/// No error for this fixture may disappear, even if other errors remain.
+pub fn check_view_diagnostics(items: mut List<diag::Diagnostic>, expected: String, skipped: u32) {
+    if skipped != 0 || items.len() == 0 {
+        panic("writable-view diagnostics must compare without exclusions")
+    }
+    for i in 0..<items.len() {
+        let original: ?String = mem::replace(mut items[i].fix, "a changed view fix")
+        let differs: bool = seam::diagnostic_rows(false, items) != expected
+        items[i].fix = own original
+        if !differs {
+            panic("changing a writable-view fix must differ from the recording")
         }
     }
-    panic("`${name}`: no returned-place assignment to compare")
 }
 
 /// The package's records with no field whose drop runs a `cleanup`.

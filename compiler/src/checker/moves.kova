@@ -803,6 +803,37 @@ fn into_text(source: diag::Source, input: BodyInput, into: Sink) String {
     }
 }
 
+/// An owning value behind a writable name can only be replaced, not taken.
+fn (w: mut BodyWorkspace)->move_writable_name(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    take: Taken,
+    local: LocalDecl,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    if take.to != To.Returned {
+        w.refused = "moving or naming an owner through a writable view outside a `return`"
+        return BodyError.OutsideSlice
+    }
+    let e: ast::Expr = arena.expr(past_own(arena, take.written).strip_parens(arena))
+    let name: String = local_name(src, local)
+    let what: String = writable_subject(src, local)
+    let include: String
+    if w.mem_imported {
+        include = ""
+    } else {
+        include = ", with `import std::mem`"
+    }
+    diags->add(
+        src,
+        e.start,
+        "move-field",
+        "`${name}` is a writable view of `${what}`, the place itself, so it can't be moved ${into_text(src, input, take.into)}: something must stay behind",
+        "move it out and leave another value in its place: `return mem::replace(mut ${name}, …)`${include}",
+    )
+}
+
 /// Check the value `v`, written `t.written`, going to `t.into`: a local's
 /// value moves there, and `own` must stand before it, but where a `return`
 /// hands it back; `own` before anything else is an error.
@@ -874,7 +905,12 @@ fn (w: mut BodyWorkspace)->move_out(
             match value.kind {
                 checked::ExprKind.Local => {
                     let decl = usize(value.kind.local)
-                    if w.decls[decl].borrowed_param() {
+                    let local: LocalDecl = w.decls[decl]
+                    if local.writable_in != null {
+                        try w->move_writable_name(source, arena, input, t, local, mut diagnostics)
+                        return
+                    }
+                    if local.borrowed_param() {
                         try w->move_parameter(
                             source,
                             input,
@@ -1003,7 +1039,7 @@ fn (w: mut BodyWorkspace)->take(
     let x: ast::Expr = arena.expr(name)
     let access = TaskAccess{ decl: u32(decl), at: x.start, how: How.Moved{ into: into }, .. }
     if !w->borrow_met(source, input, access, mut diagnostics) {
-        w->end_views(decl, x.start, How.Moved{ into: into })
+        w->end_views(out, input.types, local, x.start, access.how)
     }
     row.kind = checked::ExprKind.Moved{ local: local }
     row.intent.take = true

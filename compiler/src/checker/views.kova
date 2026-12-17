@@ -12,16 +12,14 @@
 //! in `p`.
 //!
 //! A change to a place ends its views, and a read ends its writable names.
-//! A writable name of a whole scalar shares the backing local's storage;
-//! writing through it changes that storage, not the name. The view's flow
+//! A writable name shares its backing place's storage. The view's flow
 //! (`moves.kova`) keeps
 //! the change, and an `if` or a loop joins the changes of its paths as it
 //! joins their moves, each change once. Reading a view that a change on a
 //! path to the read ended is the error at the change, once per change, which
 //! names the read the view was still needed for; a read in a loop before a
 //! change later in the pass is the error for the next pass. Not here: views
-//! of parts or items, reborrowing a writable name, and a `let` declared
-//! without a value.
+//! of items, read-only views of parts, and a `let` declared without a value.
 
 import std
 import kova_selfhost::ast
@@ -113,22 +111,7 @@ fn (w: BodyWorkspace).binding_mode(input: BodyInput, decl: usize) checked::Mode 
     return checked::Mode.Value
 }
 
-/// The address of a whole local named by a writable binding or explicitly taken.
-fn (w: BodyWorkspace).local_ref(out: mut checked::Bodies, l: LocalDecl) checked::ExprId {
-    return out->add_expr(
-        checked::Expr{
-            type: l.type,
-            kind: checked::ExprKind.Ref{
-                local: l.local.index - w.locals_base,
-                path: checked::Run<checked::PathStep>{ .. },
-                copied: false,
-            },
-            ..
-        },
-    )
-}
-
-/// Bind a whole scalar `var` or `mut` parameter to a second, writable name.
+/// Bind a writable name to a whole local or one of its fields.
 fn (w: mut BodyWorkspace)->writable_let(
     out: mut checked::Bodies,
     source: diag::Source,
@@ -138,7 +121,8 @@ fn (w: mut BodyWorkspace)->writable_let(
     place: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
-    let p: ast::Expr = arena.expr(place.strip_parens(arena))
+    let subject: ast::ExprRef = place.strip_parens(arena)
+    let p: ast::Expr = arena.expr(subject)
     let name: String = l.name.text(source)
     if l.go != null || name == "_" || w.open_groups.len() != 0 {
         w.refused = "a writable local in a short declaration, named `_`, or in a `taskgroup`"
@@ -149,39 +133,81 @@ fn (w: mut BodyWorkspace)->writable_let(
         w.refused = "a writable local whose place may be absent"
         return BodyError.OutsideSlice
     }
+    var fields = List<ast::ExprRef>.new()
+    let root: ast::Expr = arena.expr(place_root(arena, subject, mut fields))
+    if call_syntax(root.kind) {
+        if fields.len() != 0 || l.mutable {
+            w.refused = "a writable result bound with a projection or `var`"
+            return BodyError.OutsideSlice
+        }
+        let initializer: ?ast::ExprRef = l.value
+        if (
+            initializer != null
+            && arena.expr(initializer.strip_parens(arena)).start == arena.expr(place).start
+        ) {
+            w.refused = "a writable result annotation without `mut` before its call"
+            return BodyError.OutsideSlice
+        }
+        w.frames->push(CheckFrame.NamedPlace{ local: l, subject: subject })
+        w.frames->push(CheckFrame.Expr{ node: subject, hint: null, cond: false })
+        return
+    }
     let decl: ?usize
-    match p.kind {
-        ast::ExprKind.Name => decl = w.find_local(source, source.spelling(p.kind.text))
+    match root.kind {
+        ast::ExprKind.Name => decl = w.find_local(source, source.spelling(root.kind.text))
         _ => decl = null
     }
     if decl == null {
-        w.refused = "a writable local of a place other than a whole local or parameter"
+        w.refused = "a writable local not rooted in a local or parameter"
         return BodyError.OutsideSlice
     }
     let backing: LocalDecl = w.decls[decl]
-    let t: checked::Type = backing.type
+    let row: ?u32 = input.record_row(backing.type)
+    let empty_owner: bool = (
+        input.owner_type(backing.type) && row != null && input.types.row(row).fields.len() == 0
+    )
     if (
-        !scalar(t) || backing.writable_in != null || backing.counter != null || backing.item != null
+        !(input.fixed_place_type(backing.type) || empty_owner)
+        || backing.counter != null
+        || backing.item != null
+        || !backing.writable_exact
     ) {
-        w.refused = "a writable local of a non-scalar, another writable local or a loop binding"
+        w.refused = "a writable name of other storage, a loop binding or a reborrow of a call result"
         return BodyError.OutsideSlice
     }
+    var steps = List<checked::PathStep>.new()
+    let resolved: ?checked::Type = try w->field_steps(
+        source,
+        arena,
+        input,
+        fields,
+        backing.type,
+        false,
+        mut steps,
+        mut diagnostics,
+    )
+    let t: checked::Type = resolved ?? checked::ERR
+    let path: checked::Run<checked::PathStep> = out->add_steps(steps)
     let written: ?ast::ExprRef = l.value
     if written == null {
         panic("a writable local without an initializer")
     }
     let init: ast::Expr = arena.expr(written)
-    let x: String = local_name(source, backing)
+    let x: String = source_of(source, arena, subject)
+    let backing_name: String = local_name(source, backing)
+    let backing_type: String = input.type_text(backing.type)
     let ty: String = input.type_text(t)
     let type_name: ?ast::Name = l.type_name
-    var valid: bool = true
-    if backing.param == ParamMode.Borrow {
+    var valid: bool = resolved != null
+    if !valid {
+        // Field lookup already gave the error.
+    } else if backing.param == ParamMode.Borrow {
         diagnostics->add(
             source,
             p.start,
             "borrow-parameter",
-            "`${x}` is a parameter taken read-only, so it can't be changed through a writable `let`",
-            "take it as `mut`, `${x}: mut ${ty}`, so its callers pass it with `mut` too; or copy it into a `var` and change that: `var ${x}_copy: ${ty} = ${x}`",
+            "`${backing_name}` is a parameter taken read-only, so it can't be changed through a writable `let`",
+            "take it as `mut`, `${backing_name}: mut ${backing_type}`, so its callers pass it with `mut` too; or copy it into a `var` and change that: `var ${backing_name}_copy: ${backing_type} = ${backing_name}`",
         )
         valid = false
     } else if !backing.mutable {
@@ -189,8 +215,8 @@ fn (w: mut BodyWorkspace)->writable_let(
             source,
             p.start,
             "borrow-let",
-            "`${x}` is declared with `let`, so it can't be changed through a writable `let`: `let` is deeply immutable",
-            "declare it with `var` on line ${backing.line}: `var ${x}: ${ty} = …`",
+            "`${backing_name}` is declared with `let`, so it can't be changed through a writable `let`: `let` is deeply immutable",
+            "declare it with `var` on line ${backing.line}: `var ${backing_name}: ${backing_type} = …`",
         )
         valid = false
     } else if type_name != null && !l.mutable {
@@ -226,44 +252,31 @@ fn (w: mut BodyWorkspace)->writable_let(
     let errors: usize = diagnostics.items.len()
     if valid {
         w->use_local(source, input, decl, p.start, mut diagnostics)
+        w->read_view(source, input, decl, p.start, mut diagnostics)
         w.decls[decl].reads += 1
         w.decls[decl].writes += 1
         let access = TaskAccess{ decl: u32(decl), at: p.start, how: How.Named, .. }
         if !w->borrow_met(source, input, access, mut diagnostics) {
-            w->end_views(decl, p.start, How.Named)
+            w->end_place_views(
+                out,
+                input.types,
+                u32(decl),
+                out.step_run(path),
+                p.start,
+                p.end,
+                How.Named,
+            )
         }
         valid = diagnostics.items.len() == errors
     }
     let value: checked::ExprId
-    let local_type: checked::Type
     if valid {
-        value = w.local_ref(mut out, backing)
-        local_type = t
+        value = place_address(mut out, u32(decl), path, t)
     } else {
         value = w->err(mut out)
-        local_type = checked::ERR
     }
-    try w->declare(mut out, source, input, l.name, local_type, true, null, mut diagnostics)
-    let k: usize = w.decls.len() - 1
-    let local: checked::LocalId = w.decls[k].local
-    w.decls[k].declared = LocalSpan{ start: l.start, end: init.end }
-    w.decls[k].value = written
-    if valid {
-        w.decls[k].writable_in = u32(decl)
-        w.decls[k].writable_at = p.start
-        if type_name != null {
-            w.decls[k].writable_type = type_name.spelling
-        }
-        w.views.writable = true
-        let run = checked::Run<checked::Local>{ start: local.index, count: 1 }
-        var row: checked::Local = out.local_run(run)[0]
-        row.by_ref = true
-        out->set_local(local, row)
-        if type_name == null && !l.mutable {
-            let end: u32 = local_name_end(source, l)
-            w.typed->push(diag::Piece{ start: end, end: end, text: ": mut ${ty}", .. })
-        }
-    }
+    let origin = WritableOrigin{ local: u32(decl), path: path, exact: true }
+    try w->bind_writable(mut out, source, arena, input, l, subject, value, origin, mut diagnostics)
     if l.mutable {
         let annotation: String
         if valid {
@@ -284,6 +297,67 @@ fn (w: mut BodyWorkspace)->writable_let(
                 diag::Piece{ start: l.start, end: init.end, text: own as_let, .. },
             ]),
         )
+    }
+}
+
+struct WritableOrigin {
+    local: u32,
+    path: checked::Run<checked::PathStep>,
+    exact: bool,
+}
+
+fn (w: mut BodyWorkspace)->bind_writable(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    l: ast::Local,
+    subject: ast::ExprRef,
+    value: checked::ExprId,
+    origin: WritableOrigin,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let p: ast::Expr = arena.expr(subject)
+    let written: ?ast::ExprRef = l.value
+    if written == null {
+        panic("a writable local without an initializer")
+    }
+    let t: checked::Type = out.expr(value).type
+    try w->declare(mut out, source, input, l.name, t, true, null, mut diagnostics)
+    let k: usize = w.decls.len() - 1
+    let local: checked::LocalId = w.decls[k].local
+    w.decls[k].declared = LocalSpan{ start: l.start, end: arena.expr(written).end }
+    w.decls[k].value = written
+    if t != checked::ERR {
+        if (
+            origin.exact
+            && (
+                origin.path.count != 0
+                || !scalar(t)
+                || w.decls[usize(origin.local)].writable_in != null
+            )
+        ) {
+            w->note_fact_gap("a writable record, projection or reborrow binding")
+        }
+        w.decls[k].writable_in = origin.local
+        w.decls[k].writable_path = origin.path
+        w.decls[k].writable_exact = origin.exact
+        w.decls[k].writable_at = p.start
+        w.decls[k].writable_end = p.end
+        let type_name: ?ast::Name = l.type_name
+        if type_name != null {
+            w.decls[k].writable_type = type_name.spelling
+        }
+        w.views.writable = true
+        let run = checked::Run<checked::Local>{ start: local.index, count: 1 }
+        var row: checked::Local = out.local_run(run)[0]
+        row.by_ref = true
+        out->set_local(local, row)
+        if type_name == null && !l.mutable {
+            let end: u32 = local_name_end(source, l)
+            let ty: String = input.type_text(t)
+            w.typed->push(diag::Piece{ start: end, end: end, text: ": mut ${ty}", .. })
+        }
     }
     w.pending->push(checked::Stmt.Local{ local: local.index - w.locals_base, value: value })
 }
@@ -368,7 +442,7 @@ fn (w: mut BodyWorkspace)->name_place(
         return null
     }
     let reads: ?usize = w.read_of(out, v)
-    if reads == null {
+    if reads == null || w.decls[reads].writable_in != null {
         return null
     }
     return w.views->add([Within.Place{ local: u32(reads) }])
@@ -670,8 +744,9 @@ fn (how: How).text(source: diag::Source, input: BodyInput) String {
 struct Change {
     /// Where the place changed is written.
     at: u32,
-    /// The local changed, by its declaration index: the place the view lies
-    /// in, which only a whole local is in this slice.
+    /// Zero for a whole name; otherwise the end of the written projection.
+    end: u32 = 0,
+    /// The local as written, before following any writable names.
     place: u32,
     how: How,
     /// Made in the block the view is bound in, with the view not read yet:
@@ -679,8 +754,8 @@ struct Change {
     replaceable: bool,
 }
 
-/// One change is a tag and five words.
-const CHANGE_BYTES: usize = 24
+/// One change is a tag and six words.
+const CHANGE_BYTES: usize = 28
 
 /// A view's changes, as rows `start..<start + count` of the body's list.
 struct Changes implements std::Equality {
@@ -779,30 +854,138 @@ fn (how: How).read() bool {
     }
 }
 
-/// An access to local `decl` on this path, written at `at`. A change ends
-/// every other view of its storage; a read ends only writable views.
-fn (w: mut BodyWorkspace)->end_views(decl: usize, at: u32, how: How) {
+/// The source subject of a writable name's initializer, without `mut`.
+fn writable_subject(source: diag::Source, local: LocalDecl) String in source {
+    return source.text[usize(local.writable_at)..<usize(local.writable_end)]
+}
+
+/// A use through a reborrow also uses the names it was made from.
+fn (w: BodyWorkspace).through(local: u32, name: u32) bool {
+    var k: u32 = local
+    for k > name {
+        let parent: ?u32 = w.decls[usize(k)].writable_in
+        if parent == null {
+            return false
+        }
+        k = parent
+    }
+    return k == name
+}
+
+/// Resolve a writable name to its storage. A call's result is somewhere in
+/// its origin argument, so fields after that link cannot disjoint it further.
+fn (w: BodyWorkspace).storage_place(
+    out: checked::Bodies,
+    local: u32,
+    path: []checked::PathStep,
+) ReferencePlace {
+    var steps = List<checked::PathStep>.new()
+    for i in 0..<path.len() {
+        steps->push(path[path.len() - i - 1])
+    }
+    var k: u32 = local
+    for {
+        let l: LocalDecl = w.decls[usize(k)]
+        let parent: ?u32 = l.writable_in
+        if parent == null {
+            break
+        }
+        if !l.writable_exact {
+            steps->clear()
+        }
+        let prefix: []checked::PathStep = out.step_run(l.writable_path)
+        for i in 0..<prefix.len() {
+            steps->push(prefix[prefix.len() - i - 1])
+        }
+        k = parent
+    }
+    steps[0..<steps.len()]->reverse()
+    return ReferencePlace{ local: k, path: own steps }
+}
+
+/// The written place can meet a backing place kept by a reborrow even
+/// where following its exact field path would make the two disjoint.
+fn (w: BodyWorkspace).held_link(
+    out: checked::Bodies,
+    types: TypeStore,
+    name: u32,
+    other: u32,
+    path: []checked::PathStep,
+) ?u32 {
+    var link: u32 = name
+    for link > other {
+        let l: LocalDecl = w.decls[usize(link)]
+        let parent: ?u32 = l.writable_in
+        if parent == null {
+            return null
+        }
+        if (
+            parent == other
+            && types.shared_fields(w.decls[usize(other)].type, out.step_run(l.writable_path), path)
+        ) {
+            return link
+        }
+        link = parent
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->end_views(
+    out: checked::Bodies,
+    types: TypeStore,
+    decl: u32,
+    at: u32,
+    how: How,
+) {
+    w->end_place_views(out, types, decl, [], at, 0, how)
+}
+
+/// A write ends overlapping views; a read ends only overlapping writable
+/// names. Access through a name does not end any name it was made from.
+fn (w: mut BodyWorkspace)->end_place_views(
+    out: checked::Bodies,
+    types: TypeStore,
+    decl: u32,
+    path: []checked::PathStep,
+    at: u32,
+    end: u32,
+    how: How,
+) {
     let read: bool = how.read()
     if w.moves.dead || (read && !w.views.writable) {
         return
     }
-    let root: u32 = w.decls[decl].writable_in ?? u32(decl)
+    let access: ReferencePlace = w.storage_place(out, decl, path)
     w.moves->declared(w.decls.len())
     for i in 0..<w.decls.len() {
         let l: LocalDecl = w.decls[i]
-        if (
-            l.hidden
-            || i == decl
-            || (read && l.writable_in == null)
-            || (l.writable_in != root && !w.views.at(l.lies).contains(Within.Place{ local: root }))
-        ) {
+        if l.hidden || i == usize(decl) {
             continue
         }
-        // A view still in scope is bound in this block where this block
-        // holds its `let`.
+        if l.writable_in != null {
+            if w.through(decl, u32(i)) {
+                continue
+            }
+            if w.held_link(out, types, u32(i), decl, path) == null {
+                let view: ReferencePlace = w.storage_place(out, u32(i), [])
+                if (
+                    view.local != access.local
+                    || !types.shared_fields(
+                        w.decls[usize(access.local)].type,
+                        access.path,
+                        view.path,
+                    )
+                ) {
+                    continue
+                }
+            }
+        } else if read || !w.views.at(l.lies).contains(Within.Place{ local: access.local }) {
+            continue
+        }
         let c = Change{
             at: at,
-            place: u32(decl),
+            end: end,
+            place: decl,
             how: how,
             replaceable: l.reads == 0 && l.start > w.block_start(),
         }
@@ -871,7 +1054,12 @@ fn (w: mut BodyWorkspace)->report_held(
     w.moves.reported->push(key)
     let l: LocalDecl = w.decls[decl]
     let v: String = local_name(source, l)
-    let place: String = local_name(source, w.decls[usize(c.place)])
+    let place: String
+    if c.end > c.at {
+        place = source.text[usize(c.at)..<usize(c.end)].clone()
+    } else {
+        place = local_name(source, w.decls[usize(c.place)])
+    }
     let line: u32 = source.line_col(at).line
     let same_line: bool = !next_pass && line == source.line_col(c.at).line
     match c.how {
@@ -916,6 +1104,25 @@ fn (w: mut BodyWorkspace)->report_held(
     )
 }
 
+/// Use the held link on the access's side of any reborrows. A named result
+/// holds the origin argument, not the call expression that found it.
+fn (w: BodyWorkspace).reported_holder(source: diag::Source, l: LocalDecl, access: u32) String {
+    var link: LocalDecl = l
+    for {
+        let parent: ?u32 = link.writable_in
+        if parent == null {
+            return writable_subject(source, l).clone()
+        }
+        if parent == access || w.decls[usize(parent)].writable_in == null {
+            if !link.writable_exact {
+                return local_name(source, w.decls[usize(parent)])
+            }
+            return writable_subject(source, link).clone()
+        }
+        link = w.decls[usize(parent)]
+    }
+}
+
 /// A use of a writable name after its backing place was read or changed.
 fn (w: BodyWorkspace).writable_held(
     source: diag::Source,
@@ -929,12 +1136,13 @@ fn (w: BodyWorkspace).writable_held(
     next_pass: bool,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    let root: String = local_name(source, w.decls[usize(l.writable_in ?? c.place)])
+    let root: String = w.reported_holder(source, l, c.place)
+    let access: LocalDecl = w.decls[usize(c.place)]
     let changed: String
-    if place == root {
+    if c.place == l.writable_in || access.writable_in == null {
         changed = "`${place}`"
     } else {
-        changed = "`${place}`, a place in `${root}`,"
+        changed = "`${place}`, a place in `${writable_subject(source, access)}`,"
     }
     let read: bool = c.how.read()
     let action: String
