@@ -117,8 +117,14 @@ fn word(a: Allocator, bytes: *Buffer, n: usize) Error!void {
     try bytes.appendSlice(a, &std.mem.toBytes(std.mem.nativeToLittle(u32, @intCast(n))));
 }
 
-pub fn wireInt(comptime T: type) type {
+fn wireInt(comptime T: type) type {
     return @Int(.unsigned, std.mem.alignForward(usize, @bitSizeOf(T), 8));
+}
+
+/// The bytes an int or float takes on the wire: its bits rounded up to whole bytes, so a
+/// `u21` takes 3, not the 4 of `@sizeOf(u24)`.
+pub fn wireBytes(comptime T: type) comptime_int {
+    return @bitSizeOf(wireInt(T)) / 8;
 }
 
 pub fn typeKey(comptime T: type) u64 {
@@ -287,7 +293,7 @@ pub const Encoder = struct {
             .int, .float => {
                 const U = wireInt(T);
                 const bits: @Int(.unsigned, @bitSizeOf(T)) = @bitCast(value);
-                var buf: [@bitSizeOf(U) / 8]u8 = undefined;
+                var buf: [wireBytes(T)]u8 = undefined;
                 std.mem.writeInt(U, &buf, bits, .little);
                 try e.scratch.appendSlice(e.a, &buf);
             },
@@ -523,7 +529,7 @@ const Cursor = struct {
             },
             .int, .float => blk: {
                 const U = wireInt(T);
-                const n = @bitSizeOf(U) / 8;
+                const n = wireBytes(T);
                 const bits = std.mem.readInt(U, (try cur.take(n))[0..n], .little);
                 const V = @Int(.unsigned, @bitSizeOf(T));
                 if (bits > std.math.maxInt(V)) return error.BadImage;

@@ -89,6 +89,8 @@ A pack is an install input like the std prefix image, so the fixtures name it an
 | `c-link-absent` | `tools/selfhost/witnesses/c_link_absent`, a library the linker can't find (`--link-refused`) | checker, core, MIR, fragments; the system link's object and the driver's refusal | pass | not run | not run |
 | `wide-header` | Calls to prototypes 1, 32,768 and 39,999 of a 40,000-prototype C header (`import c`) | checker, core (bound at their table positions), MIR, fragments; system link not yet replayed | pass | pass | pass |
 | `modules` | `tests/cases/modules/package` (three modules) | all five | pass | pass | pass |
+| `modules-warm` | Same, warm (`--warm`): its modules have public functions the program never calls | checker hit without replay; core from `KSW`, MIR, fragments, link equal to cold | pass | not run | not run |
+| `dep-path-invalid` | `tests/cases/modules/err_path_dep_import`, a local package importing another it doesn't list (`--invalid`) | checker (refusal and its path fix) | pass | not run | not run |
 | `wide` | 32,768-operator wrapping expression with branch and `List` cleanup | all five | pass | pass | pass |
 | `wide-invalid` | Same with a late unknown name (`--invalid`) | checker (refusal and edits) | pass | pass | pass |
 | `scale-100k` | Generated 100k-line package (seed 964) | all five | pass | pass | pass |

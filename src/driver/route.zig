@@ -277,7 +277,7 @@ pub fn image(a: A, io: Io, env: *std.process.Environ.Map, stderr: *Io.Writer, r:
     if (@import("../seam_wire.zig").active) |sink| if (machine) |m| {
         if (r.llvm_ir == null) record: {
             if (inputs.summaries) |summaries| if (summaries.count() != 0) {
-                @import("warm_fixture.zig").record(sink.*, r.module, planning.replay().cache.?) catch |err| {
+                @import("warm_fixture.zig").record(sink.*, r.module, planning.replay().cache.?, r.tests != null) catch |err| {
                     @import("../seam_wire.zig").failed(sink.*, "warm.failed", err);
                     break :record;
                 };

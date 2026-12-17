@@ -23,24 +23,32 @@ const Source = struct {
 };
 const Made = struct { key: types.Types.Made, index: u32 };
 
-pub fn record(sink: wire.Sink, module: C.Module, cache: *const checker_cache.Cache) !void {
+pub fn record(sink: wire.Sink, module: C.Module, cache: *const checker_cache.Cache, tests: bool) !void {
     const observed = keys.core_keys orelse return error.MissingKeys;
     var arena: std.heap.ArenaAllocator = .init(@import("../arena_backing.zig").allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const ty = cache.table.list;
     var e: wire.Encoder = .init(a, .{ .files = ty.files }, ksw.layout);
-    const rows = try a.alloc(Source, cache.summaries.count());
+    var rows: std.ArrayList(Source) = try .initCapacity(a, cache.summaries.count());
     var slots = cache.summaries.iterator();
-    for (rows) |*row| {
-        const at = slots.next().?;
-        if (at.key_ptr.test_) return error.UnsupportedFixture;
-        const identity = module.functionAt(at.key_ptr.ordinal).identity orelse return error.MissingKeys;
+    while (slots.next()) |at| {
+        // The store also summarizes bodies this build doesn't compile: a program's
+        // tests, an uncalled public function, a generic one. The core plans only
+        // reached, non-generic functions (and a test image's tests, which this
+        // fixture can't hold), and only those have keys.
+        if (at.key_ptr.test_) {
+            if (tests) return error.UnsupportedFixture;
+            continue;
+        }
+        const f = module.functionAt(at.key_ptr.ordinal);
+        if (!f.reached or f.generic) continue;
+        const identity = f.identity orelse return error.MissingKeys;
         const key = observed.bodies.get(identity.ptr) orelse return error.MissingKeys;
         const sum = at.value_ptr.*;
-        row.* = .{ .key = key.text, .body = cache.replay_sources.items[@backingInt(sum.id)], .drops = sum.drops, .recipes = sum.recipes, .calls = sum.calls };
+        rows.appendAssumeCapacity(.{ .key = key.text, .body = cache.replay_sources.items[@backingInt(sum.id)], .drops = sum.drops, .recipes = sum.recipes, .calls = sum.calls });
     }
-    std.mem.sort(Source, rows, {}, struct {
+    std.mem.sort(Source, rows.items, {}, struct {
         fn less(_: void, x: Source, y: Source) bool {
             return std.mem.lessThan(u8, x.key, y.key);
         }
@@ -56,7 +64,7 @@ pub fn record(sink: wire.Sink, module: C.Module, cache: *const checker_cache.Cac
             return x.index < y.index;
         }
     }.less);
-    try e.add(Source, rows);
+    try e.add(Source, rows.items);
     try e.add(types.TypeInfo, cache.table.types().local);
     try e.add(Made, made);
     try e.add(u32, ty.c_fns.items);

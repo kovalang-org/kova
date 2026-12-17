@@ -143,6 +143,8 @@ def rows():
         'c-link-absent': (fixed('tools/selfhost/witnesses/c_link_absent'), {'link_refused': True}),
         'wide-header': (wide_header, {}),
         'modules': (fixed('tests/cases/modules/package'), {}),
+        'modules-warm': (fixed('tests/cases/modules/package'), {'warm': True}),
+        'dep-path-invalid': (fixed('tests/cases/modules/err_path_dep_import'), {'invalid': True}),
         'wide': (lambda d: wide(d / 'wide'), {}),
         'wide-invalid': (lambda d: wide(d / 'wide-invalid', invalid=True), {'invalid': True}),
         'scale-100k': (scale, {}),

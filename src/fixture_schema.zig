@@ -186,7 +186,7 @@ fn width(comptime T: type) ?comptime_int {
     return switch (@typeInfo(T)) {
         .void => 0,
         .bool => 1,
-        .int, .float => @sizeOf(wire.wireInt(T)),
+        .int, .float => wire.wireBytes(T),
         .@"enum" => |info| width(info.tag_type),
         .optional => null,
         .array => |info| if (width(info.child)) |n| info.len * n else null,

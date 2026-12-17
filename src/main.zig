@@ -66,6 +66,7 @@ test {
     _ = @import("core/opt/pipeline.zig");
     _ = @import("core/opt_policy.zig");
     _ = @import("driver/route.zig");
+    _ = @import("driver/front_fixture.zig");
     _ = @import("mir/allocate.zig");
     _ = @import("mir/emit.zig");
     _ = @import("mir/emit_arm64.zig");

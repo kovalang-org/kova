@@ -145,8 +145,9 @@ pub fn record(sink: *wire.Sink, units: []const checker.Unit, std_modules: []cons
     const a = arena.allocator();
     var e: wire.Encoder = .init(a, .{ .files = &.{} }, ksf.layout);
     var packages: std.ArrayList(package.Package) = .empty;
-    if (options.packages.root) |root| try packages.append(a, portablePackage(root));
-    for (options.packages.dependencies.items) |dep| try packages.append(a, portablePackage(dep));
+    const local_root = localRoot(options.packages.dependencies.items);
+    if (options.packages.root) |root| try packages.append(a, portablePackage(root, local_root));
+    for (options.packages.dependencies.items) |dep| try packages.append(a, portablePackage(dep, local_root));
     var std_bound: std.ArrayList([]const u8) = .empty;
     if (options.std_prefix) |prefix| for (prefix.table.list.files) |f| {
         if (f.c != null and !hasModule(std_bound.items, f.src.module))
@@ -203,9 +204,27 @@ fn hasModule(mods: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-fn portablePackage(p: *const package.Package) package.Package {
+/// The deepest directory that holds every local dependency's directory. A fixture keeps
+/// those directories below it: a not-a-dependency fix names one local package's path from
+/// another's, and the rest of the path is where this capture's sources happened to be.
+fn localRoot(deps: []const *const package.Package) []const u8 {
+    var root: ?[]const u8 = null;
+    for (deps) |p| if (p.local != null) {
+        const r = root orelse {
+            root = p.dir;
+            continue;
+        };
+        var n = std.mem.findDiff(u8, r, p.dir) orelse r.len;
+        const whole = (n == r.len or r[n] == '/') and (n == p.dir.len or p.dir[n] == '/');
+        if (!whole) n = std.mem.lastIndexOfScalar(u8, r[0..n], '/') orelse 0;
+        root = r[0..n];
+    };
+    return root orelse "";
+}
+
+fn portablePackage(p: *const package.Package, local_root: []const u8) package.Package {
     var row = p.*;
-    row.dir = "";
+    row.dir = if (p.local != null) std.mem.trimStart(u8, p.dir[local_root.len..], "/") else "";
     row.c = .{};
     row.via = null;
     return row;
@@ -291,5 +310,36 @@ fn diagnostics(out: *Io.Writer, emitted: bool, diags: []const diag.Diagnostic) !
     for (diags, 0..) |d, i| {
         try out.print("diagnostic\t{d}\t{x}\t{d}\t{d}\t{x}\t{}\t{x}\t{x}\n", .{ i, d.file, d.line, d.col, d.name, d.warning, d.message, d.fix orelse "" });
         for (d.edit) |piece| try out.print("edit\t{d}\t{x}\t{d}\t{d}\t{x}\n", .{ i, piece.file orelse d.file, piece.start, piece.end, piece.text });
+    }
+}
+
+test "local dependencies keep their paths from each other" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const P = struct {
+        fn local(name: []const u8, dir: []const u8) package.Package {
+            return .{ .name = name, .dep = true, .public = &.{}, .deps = &.{}, .dir = dir, .local = name };
+        }
+    };
+    const Case = struct { from: []const u8, to: []const u8, fix: []const u8 };
+    for ([_]Case{
+        .{ .from = "/w/app/local/consumer", .to = "/w/app/local/provider", .fix = "../provider" },
+        .{ .from = "/w/app/local/consumer", .to = "/w/app/local/consumer/inner", .fix = "inner" },
+        .{ .from = "/w/app/local/consumer/inner", .to = "/w/app/local/consumer", .fix = ".." },
+        .{ .from = "/w/app/local/con", .to = "/w/app/local/consumer", .fix = "../consumer" },
+        .{ .from = "/w/a/b/c", .to = "/w/x", .fix = "../../../x" },
+    }) |c| {
+        var from = P.local("from", c.from);
+        var to = P.local("to", c.to);
+        const git: package.Package = .{ .name = "git", .dep = true, .public = &.{}, .deps = &.{}, .dir = "/cache/deps/git" };
+        const deps = [_]*const package.Package{ &from, &git, &to };
+        const root = localRoot(&deps);
+        const fix = try from.dependencyFix(&to, arena);
+        const portable = [_]package.Package{ portablePackage(&from, root), portablePackage(&to, root) };
+        try std.testing.expectEqualStrings(fix, try portable[0].dependencyFix(&portable[1], arena));
+        try std.testing.expect(std.mem.indexOf(u8, fix, c.fix) != null);
+        try std.testing.expect(!std.fs.path.isAbsolute(portable[0].dir) and !std.fs.path.isAbsolute(portable[1].dir));
+        try std.testing.expectEqualStrings("", portablePackage(&git, root).dir);
     }
 }
