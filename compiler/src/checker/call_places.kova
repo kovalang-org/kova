@@ -35,14 +35,21 @@ fn (w: mut BodyWorkspace)->push_call_arg(
     let param: Formal = input.formal(src, arena, call.node, call.target, k + call.target.skipped())
     let place: ?ast::ExprRef = borrowed_mut(arena, written)
     let operand: ast::ExprRef = place ?? past_own(arena, written)
-    if operand != written && (call.type_param != null || w.open_groups.len() != 0) {
+    let task: bool = w.is_task(call.node)
+    if operand != written && (call.type_param != null || (w.open_groups.len() != 0 && !task)) {
         w.refused = "an argument marked `mut` or `own` at a generic call or in a taskgroup"
         return BodyError.OutsideSlice
     }
     var pending: PendingCall = call
     pending.arg_errors = diags.items.len()
     let mark: ?ast::ExprRef = own_mark(arena, written)
-    if mark != null && !param.writable && !param.owned {
+    if task && mark != null {
+        if task_own(arena, written) == null || own_mark(arena, operand) != null {
+            w.refused = "a parenthesized or repeated `own` mark on a task argument"
+            return BodyError.OutsideSlice
+        }
+        w.task_own_before_arg(src, arena, input, call, written, param, mut diags)
+    } else if mark != null && !param.writable && !param.owned {
         let callee: String = input.call_name(src, arena, call.node, call.target)
         let x: String = owned_text(src, arena, mark)
         diags->add_edit(
@@ -143,6 +150,20 @@ fn (w: mut BodyWorkspace)->call_place(
             "pass ${want}: a place borrowed with `mut` is never converted, as the callee writes it",
         )
         return w->err(mut out)
+    }
+    if w.is_task(call.node) {
+        if fields.len() != 0 {
+            w.refused = "a task borrowing a projected place with `mut`"
+            return BodyError.OutsideSlice
+        }
+        if w->borrow_met(
+            src,
+            input,
+            TaskAccess{ decl: u32(decl), at: at, how: How.BorrowedMut, .. },
+            mut diags,
+        ) {
+            return w->err(mut out)
+        }
     }
     w.decls[decl].writes += 1
     return place_address(mut out, u32(decl), out->add_steps(steps), t)
@@ -1130,9 +1151,44 @@ fn (w: mut BodyWorkspace)->call_take(
         }
         _ => {}
     }
+    let into: Sink
+    let given: bool = w.is_task(call.node) && task_own(arena, written) != null
+    if given {
+        into = Sink.Task
+        match out.expr(v).kind {
+            checked::ExprKind.StructLit, checked::ExprKind.Call, checked::ExprKind.Interp => {
+                if (
+                    input.formal(
+                        src,
+                        arena,
+                        call.node,
+                        call.target,
+                        usize(call.next) + call.target.skipped(),
+                    ).owned
+                ) {
+                    let text: String = source_of(src, arena, past_own(arena, written))
+                    task_own_error(
+                        src,
+                        arena,
+                        call.node,
+                        written,
+                        "own-new",
+                        "`${text}` is a new value that no name holds, so nothing is given up: `own` stands before a name, a field or a binding whose value is taken",
+                        "",
+                        true,
+                        mut diags,
+                    )
+                }
+                return
+            }
+            _ => {}
+        }
+    } else {
+        into = Sink.Call{ name: name, owner: holder }
+    }
     let take = Taken{
         written: written,
-        into: Sink.Call{ name: name, owner: holder },
+        into: into,
         to: To.Argument,
         span: checked::Span{ start: node.start, end: node.end },
         errors: errors,

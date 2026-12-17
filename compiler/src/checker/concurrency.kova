@@ -11,10 +11,10 @@
 //!
 //! The error of a `try spawn` leaves through the block's `}`.
 //!
-//! Not in this slice: a `spawn` as a method's argument, a capability
-//! given to a task or read other than as a header, `own` or `mut` task
-//! arguments, borrows through views, function or interface values given to
-//! tasks, and `spawn` in an anonymous function or a `hold` of its block.
+//! Not in this slice: method spawn sites, derived capability expressions,
+//! projected writable borrows, borrows through views or iterator items,
+//! function values given to tasks, and `spawn` in an anonymous function
+//! or a `hold` of its block.
 //! Task facts are not sealed here.
 
 import std
@@ -69,18 +69,26 @@ struct TaskLine {
 struct TaskOut {
     call: checked::Call,
     fails: bool,
+    given: checked::Run<bool>,
+    caps: checked::Run<bool>,
     borrows: checked::Run<TaskBorrow>,
 }
 
-/// A local a task reads or its group writes at the `}`. The run that holds
-/// this row belongs to the group's flow, not to the borrowed local's flow.
+enum TaskBorrowMode implements std::Equality {
+    Read,
+    Mut,
+    Result,
+}
+
+/// A local the task borrows or its group writes at the `}`. The run that
+/// holds this row belongs to the group's flow, not to the local's flow.
 struct TaskBorrow {
     decl: u32,
     at: u32,
     /// The task's call and the place, as written.
     call: checked::Span,
     arg: checked::Span,
-    write: bool,
+    mode: TaskBorrowMode,
 }
 
 /// A use in a loop may meet a task spawned on another path in a previous
@@ -1032,24 +1040,41 @@ fn (w: mut BodyWorkspace)->task_result(
             w.refused = "a `spawn` of a function that takes a function value"
             return BodyError.OutsideSlice
         }
-        // The existing compiler reports a task given an interface value:
-        // `thread-bound` unless the interface extends `std::AnyThread`, and
-        // `not-built` for a record borrowed as one on the line.
-        if input.interface_of(input.formal(source, arena, node, target, k).type) != null {
-            w.refused = "a `spawn` of a function that takes an interface value"
-            return BodyError.OutsideSlice
-        }
     }
-    let borrows: ?checked::Run<TaskBorrow> = try w->task_read_borrows(
+    let ret: ?checked::Type = input.result_of(source, arena, node, target)
+    if ret != null && input.types.capability(ret) != null {
+        let cap: String = input.type_text(ret)
+        diagnostics->add(
+            source,
+            arena.expr(node).start,
+            "spawn-capability",
+            "`${source_of(source, arena, node)}` returns `${cap}`, a capability that borrows its world and may keep the task's stop chain: it can't be a task result",
+            "narrow the capability outside `spawn`, then pass it to the task by name; or narrow it in the task and return only the result of its work",
+        )
+        return w->err(mut out)
+    }
+    let borrows: ?checked::Run<TaskBorrow> = try w->task_borrows(
+        out,
         source,
         arena,
         input,
         node,
         target,
+        made,
         task,
         mut diagnostics,
     )
-    let ret: ?checked::Type = input.result_of(source, arena, node, target)
+    let thread_ok: bool = try w->task_threads(
+        out,
+        source,
+        arena,
+        input,
+        node,
+        target,
+        made,
+        ret,
+        mut diagnostics,
+    )
     let tried: bool = is_try_spawn(arena, task.written)
     var gives: checked::Type = ret ?? checked::VOID
     if gives.is_union() && !input.types.task_error_supported(gives.union_error()) {
@@ -1081,81 +1106,27 @@ fn (w: mut BodyWorkspace)->task_result(
     // The task transports the whole call result; the delayed write receives its success payload.
     var call: checked::Call = made
     call.facts_result = ret
-    if borrows == null {
+    if borrows == null || !thread_ok {
         return w->err(mut out)
     }
-    w.task_out = TaskOut{ call: call, fails: tried, borrows: borrows }
+    var given = List<bool>.new()
+    var caps = List<bool>.new()
+    for k, arg in call_args(arena, node) {
+        let p: Formal = input.formal(source, arena, node, target, k)
+        let v: checked::Expr = out.expr(out.item_run(call.args)[k])
+        given->push(task_own(arena, arg) != null && !p.owned)
+        caps->push(input.types.capability(v.type) != null)
+    }
+    w.task_out = TaskOut{
+        call: call,
+        fails: tried,
+        given: out->add_flags(given),
+        caps: out->add_flags(caps),
+        borrows: borrows,
+    }
     return out->add_expr(
         checked::Expr{ type: gives, kind: checked::ExprKind.TaskResult{ value: tried }, .. },
     )
-}
-
-/// The call checker admits read-only arguments of the supported owning
-/// records to a task. Record them only for a successful spawn statement;
-/// a malformed statement never leaves a task running on its path.
-fn (w: mut BodyWorkspace)->task_read_borrows(
-    source: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    node: ast::ExprRef,
-    target: CallRef,
-    task: TaskLine,
-    diagnostics: mut diag::DiagnosticList,
-) ?checked::Run<TaskBorrow>!BodyError {
-    var run: checked::Run<TaskBorrow> = w.moves.flows[usize(task.group)].task_borrows
-    var ok: bool = true
-    let call: ast::Expr = arena.expr(node)
-    for k, arg in call_args(arena, node) {
-        let p: Formal = input.formal(source, arena, node, target, k + target.skipped())
-        if !input.owner_type(p.type) {
-            continue
-        }
-        let inner: ast::Expr = arena.expr(arg.strip_parens(arena))
-        match inner.kind {
-            ast::ExprKind.Name => {
-                let name: String = source.spelling(inner.kind.text)
-                let local: ?usize = w.find_local(source, name)
-                if local == null {
-                    w.refused = "a task borrowing a non-local owning record"
-                    return BodyError.OutsideSlice
-                }
-                let decl: LocalDecl = w.decls[local]
-                if decl.lies.count != 0 || decl.writable_in != null || decl.item != null {
-                    w.refused = "a task borrowing through a view or a loop item"
-                    return BodyError.OutsideSlice
-                }
-                if local > usize(task.group) {
-                    diagnostics->add(
-                        source,
-                        arena.expr(arg).start,
-                        "spawn-borrow",
-                        "`${name}` is declared inside ${w.block_name(task.group)}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task",
-                        "give the task a value of its own, which it drops when it ends: `own ${name}`",
-                    )
-                    ok = false
-                    continue
-                }
-                run = w.moves->add_task_borrow(
-                    run,
-                    TaskBorrow{
-                        decl: u32(local),
-                        at: task.at,
-                        call: checked::Span{ start: call.start, end: call.end },
-                        arg: checked::Span{ start: inner.start, end: inner.end },
-                        write: false,
-                    },
-                )
-            }
-            _ => {
-                w.refused = "a task borrowing an owning record other than a local name"
-                return BodyError.OutsideSlice
-            }
-        }
-    }
-    if !ok {
-        return null
-    }
-    return run
 }
 
 /// Only fieldless enum variants need no payload transport check.
@@ -1311,16 +1282,12 @@ fn (w: BodyWorkspace).spawn_row(
     done: TaskOut,
     write: ?checked::StmtId,
 ) checked::Stmt {
-    var none = List<bool>.new()
-    for _ in 0..<done.call.args.count {
-        none->push(false)
-    }
     return checked::Stmt.Spawn{
         spawn_: checked::Spawn{
             group: w.decls[usize(task.group)].local.index - w.locals_base,
             call: done.call,
-            given: out->add_flags(none),
-            caps: out->add_flags(none),
+            given: done.given,
+            caps: done.caps,
             loc: w.loc(source, task.at),
             fails: done.fails,
             write: write,
@@ -1350,7 +1317,8 @@ fn (w: mut BodyWorkspace)->spawn_written(
     // A place among its own call's arguments: `x = spawn f(x)`.
     let place: String = source_of(source, arena, target.strip_parens(arena))
     for arg in call_args(arena, task.call) {
-        let inner: ast::Expr = arena.expr(arg.strip_parens(arena))
+        let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? past_own(arena, arg)
+        let inner: ast::Expr = arena.expr(operand.strip_parens(arena))
         match inner.kind {
             ast::ExprKind.Name => {
                 if w.find_local(source, source.spelling(inner.kind.text)) == usize(dest) {
@@ -1358,7 +1326,7 @@ fn (w: mut BodyWorkspace)->spawn_written(
                         source,
                         arena.expr(arg).start,
                         "spawn-place",
-                        "`${source_of(source, arena, arg.strip_parens(arena))}` is given to the task, and is also the place its result is written to at the `}`",
+                        "`${source_of(source, arena, operand)}` is given to the task, and is also the place its result is written to at the `}`",
                         "write the result to another place, declared above the block, and assign `${place}` from it after the `}`",
                     )
                     return
@@ -1378,7 +1346,7 @@ fn (w: mut BodyWorkspace)->spawn_written(
             at: task.at,
             call: checked::Span{ start: call.start, end: call.end },
             arg: checked::Span{ start: arg.start, end: arg.end },
-            write: true,
+            mode: TaskBorrowMode.Result,
         },
     )
     w->commit_task_borrows(task, borrows)
@@ -1420,7 +1388,7 @@ fn (w: mut BodyWorkspace)->borrow_met(
 
 fn (w: BodyWorkspace).task_access_meets(access: TaskAccess, b: TaskBorrow) bool {
     return (
-        (b.write || !access.how.read())
+        (b.mode != TaskBorrowMode.Read || !access.how.read())
         && (b.decl == access.decl || b.decl == w.decls[usize(access.decl)].writable_in)
     )
 }
@@ -1509,7 +1477,7 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
     }
     let message: String
     let fix: String
-    if b.write {
+    if b.mode == TaskBorrowMode.Result {
         message = "`${name}` can't be ${done} here: ${when}the `spawn` on line ${line} writes ${what} at the `}` of ${block}, the result of `${call}`, and nothing looks at it before then"
         if access.how.read() {
             fix = "read it after the `}`, or before the `spawn` on line ${line}"
@@ -1517,9 +1485,25 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
             fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
         }
     } else {
-        message = "`${name}` can't be ${done} here: ${when}the task `${call}`, spawned on line ${line}, borrows ${what}, and reads it until the `}` of ${block}"
+        let borrows: String
+        if b.mode == TaskBorrowMode.Mut {
+            borrows = "${what} with `mut`, and may change"
+        } else {
+            borrows = "${what}, and reads"
+        }
+        message = "`${name}` can't be ${done} here: ${when}the task `${call}`, spawned on line ${line}, borrows ${borrows} it until the `}` of ${block}"
         if done.starts_with("moved") {
             fix = "move it after the `}` of the block, where its tasks have ended"
+        } else if w.task != null && access.how.read() {
+            fix = "read it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
+        } else if access.how.read() {
+            let before: String
+            if loop_at == null {
+                before = "before the `spawn` on line ${line}"
+            } else {
+                before = "before the loop on line ${source.line_col(loop_at).line}"
+            }
+            fix = "read it after the `}` of the block, where its tasks have ended, or ${before}"
         } else if w.task != null {
             fix = "change it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
         } else if loop_at != null {

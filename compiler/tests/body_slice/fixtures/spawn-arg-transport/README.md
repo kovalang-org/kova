@@ -1,0 +1,1 @@
+The checked rows distinguish a task-owned operand lent read-only or with `mut`, an argument taken by the worker, an exclusive borrow of a scalar, and a named capability narrowed in transport. The receipt changes each set transport flag independently and removes the writable argument.

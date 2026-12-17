@@ -1,0 +1,1 @@
+The checker compares the ordered ownership, capability, mutable-borrow and thread-bound diagnostics and edits. The interface cases distinguish an explicit take, erasure of a plain value, and forwarding an interface binding.

@@ -1,0 +1,418 @@
+//! Argument modes and lifetimes at the checked call on a `spawn` line.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+/// The argument word, not a take in some expression inside the argument.
+fn task_own(arena: ast::Arena, written: ast::ExprRef) ?ast::ExprRef {
+    match arena.expr(written).kind {
+        ast::ExprKind.Give => return written
+        _ => return null
+    }
+}
+
+/// Skip the expression's own completion turn and any parentheses around
+/// it, but not a different expression enclosing this read.
+fn (w: BodyWorkspace).direct_operand_parent(arena: ast::Arena, node: ast::ExprRef) ?CheckFrame {
+    var depth: usize = w.frames.len()
+    for depth != 0 {
+        depth -= 1
+        let frame: CheckFrame = w.frames.at(depth)
+        match frame {
+            CheckFrame.Done => {
+                if frame.node.strip_parens(arena) != node {
+                    return null
+                }
+            }
+            _ => return frame
+        }
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).direct_call_arg(arena: ast::Arena, node: ast::ExprRef) ?PendingCall {
+    let frame: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if frame != null {
+        match frame {
+            CheckFrame.Call => return frame.call
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// An explicitly typed immutable alias of a named capability needs no
+/// new world, view or narrowing call.
+fn (w: BodyWorkspace).capability_alias_type(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    value: ast::ExprRef,
+    spelled: String,
+) ?checked::Type {
+    let kind: ast::ExprKind = arena.expr(value.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(source, source.spelling(kind.text))
+            if local != null && input.types.capability(w.decls[local].type) == spelled {
+                return w.decls[local].type
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).capability_read(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let frame: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if frame == null {
+        return false
+    }
+    match frame {
+        CheckFrame.Call => {
+            let call: PendingCall = frame.call
+            let p: Formal = input.formal(
+                source,
+                arena,
+                call.node,
+                call.target,
+                usize(call.next) + call.target.skipped(),
+            )
+            return input.types.capability(p.type) != null
+        }
+        CheckFrame.Local => {
+            let decl: ast::Local = frame.local.decl
+            return (
+                !decl.mutable
+                && frame.local.declared == t
+                && decl.value != null
+                && decl.value.strip_parens(arena) == node
+            )
+        }
+        _ => return false
+    }
+}
+
+/// The reference suggests rewriting the whole call; edit it only when
+/// removing the word leaves a valid capability lifetime.
+fn task_own_error(
+    source: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    written: ast::ExprRef,
+    code: own String,
+    message: own String,
+    note: String,
+    edit: bool,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let call: ast::Expr = arena.expr(node)
+    let word: ast::Expr = arena.expr(written)
+    let fix: String = task_without_own(source, call, word, arena.expr(past_own(arena, written)), "")
+    if edit {
+        diagnostics->add_edit(
+            source,
+            word.start,
+            own code,
+            own message,
+            "write `${fix}`${note}",
+            List<diag::Piece>.from([
+                diag::Piece{ start: call.start, end: call.end, text: fix.clone(), .. },
+            ]),
+        )
+    } else {
+        diagnostics->add(source, word.start, own code, own message, "write `${fix}`${note}")
+    }
+}
+
+/// Keep the full replacement, including other arguments on subsequent lines.
+fn task_without_own(
+    source: diag::Source,
+    call: ast::Expr,
+    word: ast::Expr,
+    value: ast::Expr,
+    prefix: String,
+) String {
+    let before: []u8 = source.text[usize(call.start)..<usize(word.start)]
+    let after: []u8 = source.text[usize(value.start)..<usize(call.end)]
+    return "${String.over(before)}${prefix}${String.over(after)}"
+}
+
+/// These errors take priority over checking the argument against its formal.
+fn (w: BodyWorkspace).task_own_before_arg(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    written: ast::ExprRef,
+    p: Formal,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if p.owned {
+        return
+    }
+    let at: u32 = arena.expr(written).start
+    let operand: ast::ExprRef = past_own(arena, written)
+    let x: String = source_of(source, arena, operand)
+    let cap: ?String = input.types.capability(p.type)
+    if cap == null && input.interface_of(p.type) != null {
+        let name: String = input.formal_name(
+            source,
+            arena,
+            call.node,
+            call.target,
+            usize(call.next),
+        )
+        diagnostics->add(
+            source,
+            at,
+            "not-built",
+            "`own x` for a parameter that takes an interface, `${name}: ${input.type_text(p.type)}`, is not built yet",
+            "give the task a value of the type itself: declare a function that takes it with `own` and calls this one, and spawn a call of that",
+        )
+        return
+    }
+    let kind: ast::ExprKind = arena.expr(operand.strip_parens(arena)).kind
+    let local: ?usize
+    match kind {
+        ast::ExprKind.Name => local = w.find_local(source, source.spelling(kind.text))
+        _ => local = null
+    }
+    if !p.writable {
+        let what: ?String
+        match kind {
+            ast::ExprKind.String => what = "a string literal, whose bytes outlive every task"
+            ast::ExprKind.Null => {
+                if p.type.is_optional() && !input.types.is_plain(p.type) {
+                    what = "a literal, which outlives every task"
+                } else {
+                    what = null
+                }
+            }
+            _ => what = null
+        }
+        if what != null {
+            task_own_error(
+                source,
+                arena,
+                call.node,
+                written,
+                "own-literal",
+                "`${x}` is ${what}, so a task borrows it with no word: `own x` gives a task a value that its function only borrows",
+                "",
+                true,
+                mut diagnostics,
+            )
+            return
+        }
+    }
+    if cap != null {
+        let group: ?u32 = w.inner_group()
+        let outside: bool = group != null && local != null && local <= usize(group)
+        task_own_error(
+            source,
+            arena,
+            call.node,
+            written,
+            "own-capability",
+            "`${x}` is a capability, which a task borrows as it does any argument, and a capability is never given away: it outlives whatever holds it",
+            ", with `${x}` declared outside the block",
+            outside,
+            mut diagnostics,
+        )
+    } else if local != null && w.decls[local].borrowed_param() {
+        let name: String = local_name(source, w.decls[local])
+        let prefix: String
+        if p.writable {
+            prefix = "mut "
+        } else {
+            prefix = ""
+        }
+        let fix: String = task_without_own(
+            source,
+            arena.expr(call.node),
+            arena.expr(written),
+            arena.expr(operand),
+            prefix,
+        )
+        diagnostics->add(
+            source,
+            at,
+            "move-parameter",
+            "`${name}` is a parameter, which borrows ${diag::an(input.type_text(w.decls[local].type))} the caller still owns, so it can't be moved into the task; it lies outside the block, so the task can borrow it",
+            "write `${fix}`: the task borrows `${name}` until the `}`",
+        )
+    }
+}
+
+/// Keep whole-local borrows on the group's flow only after the statement
+/// succeeds. `own` args already moved (or made a temporary) at their turn.
+fn (w: mut BodyWorkspace)->task_borrows(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    made: checked::Call,
+    task: TaskLine,
+    diagnostics: mut diag::DiagnosticList,
+) ?checked::Run<TaskBorrow>!BodyError {
+    var run: checked::Run<TaskBorrow> = w.moves.flows[usize(task.group)].task_borrows
+    var ok: bool = true
+    let call: ast::Expr = arena.expr(node)
+    let callee: String = input.call_name(source, arena, node, target)
+    for k, arg in call_args(arena, node) {
+        let p: Formal = input.formal(source, arena, node, target, k)
+        if p.owned || task_own(arena, arg) != null {
+            continue
+        }
+        let a: checked::Expr = out.expr(out.item_run(made.args)[k])
+        let cap: ?String = input.types.capability(a.type)
+        let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? arg
+        let inner: ast::Expr = arena.expr(operand.strip_parens(arena))
+        let text: String = source_of(source, arena, operand.strip_parens(arena))
+        let at: u32 = arena.expr(arg).start
+        let local: ?usize
+        match inner.kind {
+            ast::ExprKind.Name => local = w.find_local(source, source.spelling(inner.kind.text))
+            _ => local = null
+        }
+        if cap != null {
+            if local == null {
+                w.refused = "a task capability made by an unchecked expression"
+                return BodyError.OutsideSlice
+            }
+            if local > usize(task.group) {
+                diagnostics->add(
+                    source,
+                    at,
+                    "spawn-capability",
+                    "`${text}` is declared inside ${w.block_name(task.group)}, and a capability a task is given outlives the task: it is declared outside the block",
+                    "declare `${text}` above the block",
+                )
+                ok = false
+                continue
+            }
+        } else if !p.writable {
+            match a.kind {
+                checked::ExprKind.Dyn => {
+                    let from: checked::Type = out.expr(a.kind.operand).type
+                    let plain: bool = input.types.is_plain(from)
+                    if plain || local == null || local > usize(task.group) {
+                        let copied: String
+                        if plain {
+                            copied = ", which the task is given a copy of"
+                        } else {
+                            copied = ""
+                        }
+                        diagnostics->add(
+                            source,
+                            at,
+                            "not-built",
+                            "a task that borrows `${source_of(source, arena, arg)}`, ${diag::an(input.type_text(from))}, as ${diag::an(input.type_text(a.type))} is not built yet",
+                            "have `${callee}` take ${diag::an(input.type_text(from))}${copied}",
+                        )
+                        ok = false
+                        continue
+                    }
+                }
+                _ => {
+                    if input.types.is_plain(a.type) || a.intent.static_string {
+                        continue
+                    }
+                }
+            }
+        }
+        if local == null {
+            if p.writable {
+                w.refused = "a task borrowing a writable place other than a whole local"
+                return BodyError.OutsideSlice
+            }
+            match a.kind {
+                checked::ExprKind.StructLit, checked::ExprKind.Call, checked::ExprKind.Interp => {
+                    diagnostics->add(
+                        source,
+                        at,
+                        "spawn-borrow",
+                        "`${text}` is a value that nothing names, dropped at the end of this line, and the task would borrow it until the `}` of ${w.block_name(task.group)}",
+                        "give the task a value of its own, which it drops when it ends: `own ${text}`",
+                    )
+                    ok = false
+                    continue
+                }
+                _ => {
+                    w.refused = "a task borrowing an operand without a classified lifetime"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+        let decl: LocalDecl = w.decls[local]
+        if decl.lies.count != 0 || decl.writable_in != null || decl.item != null {
+            w.refused = "a task borrowing through a view or a loop item"
+            return BodyError.OutsideSlice
+        }
+        if local > usize(task.group) {
+            let block: String = w.block_name(task.group)
+            if p.writable {
+                diagnostics->add(
+                    source,
+                    at,
+                    "spawn-borrow",
+                    "`${text}` is declared inside ${block}, and the task changes it until the `}`: what a task borrows with `mut` lies in something declared outside the block, which the block reads once the task has ended",
+                    "declare `${text}` above the block, and read it after its `}`; or have `${callee}` take it with `own` and return it changed, written to a place declared above the block: `${text} = spawn …`",
+                )
+            } else {
+                diagnostics->add(
+                    source,
+                    at,
+                    "spawn-borrow",
+                    "`${text}` is declared inside ${block}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task",
+                    "give the task a value of its own, which it drops when it ends: `own ${text}`",
+                )
+            }
+            ok = false
+            continue
+        }
+        let group: ?GroupDecl = w.decls[usize(task.group)].group
+        if p.writable && group != null && usize(group.loops) < w.moves.loops.len() {
+            let line: u32 = source.line_col(w.moves.loops.at(usize(group.loops)).at).line
+            diagnostics->add(
+                source,
+                at,
+                "spawn-borrow",
+                "this `spawn` is in the loop on line ${line}, inside ${w.block_name(task.group)}, so in each pass one more task would borrow `${text}` with `mut`, and a place is changed by one task at a time",
+                "have `${callee}` take it with `own` and return it changed, and collect the results in a list declared above the block, `results->push(spawn …)`; or spawn the task once, before the loop",
+            )
+            ok = false
+            continue
+        }
+        let mode: TaskBorrowMode
+        if p.writable {
+            mode = TaskBorrowMode.Mut
+        } else {
+            mode = TaskBorrowMode.Read
+        }
+        run = w.moves->add_task_borrow(
+            run,
+            TaskBorrow{
+                decl: u32(local),
+                at: task.at,
+                call: checked::Span{ start: call.start, end: call.end },
+                arg: checked::Span{ start: inner.start, end: inner.end },
+                mode: mode,
+            },
+        )
+    }
+    if !ok {
+        return null
+    }
+    return run
+}

@@ -515,6 +515,7 @@ fn (w: mut BodyWorkspace)->call_target(
     let args: []ast::ExprRef = call_args(arena, node)
     let skip: usize = target.skipped()
     let count: usize = input.formal_count(src, arena, node, target)
+    let task: bool = w.is_task(node)
     let type_param: ?checked::Type
     var scalar_generic: bool = false
     if callee != null && callee.type_params != 0 {
@@ -583,7 +584,7 @@ fn (w: mut BodyWorkspace)->call_target(
                     || input.record_row(p.type) != null
                     || scalar(input.types.buffer_item(p.type) ?? checked::ERR)
                 )
-                || w.open_groups.len() != 0
+                || (w.open_groups.len() != 0 && !task)
             ) {
                 w.refused = "a mutable call argument outside the fixed scalar, pointer, local record or scalar buffer signature slice"
                 return BodyError.OutsideSlice
@@ -592,7 +593,7 @@ fn (w: mut BodyWorkspace)->call_target(
             if (
                 type_param != null
                 || !input.owner_type(p.type)
-                || w.open_groups.len() != 0
+                || (w.open_groups.len() != 0 && !task)
                 || (callee != null && callee.view != null)
             ) {
                 w.refused = "an owning argument outside the fixed local-record signature slice"
@@ -601,6 +602,8 @@ fn (w: mut BodyWorkspace)->call_target(
             owning_args = true
         } else if (
             !input.passes(p.type, true)
+            && input.types.capability(p.type) == null
+            && !(task && (input.plain_type(p.type) || p.type == checked::STRING))
             && !(
                 callee != null
                 && callee.view == null
@@ -652,7 +655,9 @@ fn (w: mut BodyWorkspace)->call_target(
             && (self_result || input.record_row(result) != null)
             && (!line || input.plain_type(result))
         )
-        if !task_result_type && !record_result {
+        if (
+            !task_result_type && !record_result && !(task && input.types.capability(result) != null)
+        ) {
             w.refused = "a call of a function that returns a type other than an integer, a `bool` or a raw pointer, or a task with another result type"
             return BodyError.OutsideSlice
         }
@@ -1563,6 +1568,7 @@ fn (w: mut BodyWorkspace)->call_argument(
     let iface: ?u32 = input.interface_of(p.type)
     let written: ast::ExprRef = args[k]
     let borrow: ?ast::ExprRef = borrowed_mut(arena, written)
+    let given: bool = w.is_task(call.node) && task_own(arena, written) != null
     if (
         (p.writable || borrow != null || !input.types.primitive(t))
         && w.place_call_under(out, v) != null
@@ -1592,9 +1598,9 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
         _ => {}
     }
-    if t == checked::ERR {
+    if t == checked::ERR || (given && diags.items.len() != call.arg_errors) {
         rest.ok = false
-    } else if p.writable || borrow != null {
+    } else if (p.writable && !given) || borrow != null {
         match operand.kind {
             checked::ExprKind.Ref => {}
             _ => {
@@ -1629,6 +1635,18 @@ fn (w: mut BodyWorkspace)->call_argument(
             rest.ok = false
             try w->mismatch(src, arena, input, rest, expected, t, mut diags)
         }
+    } else if given && input.types.is_plain(t) {
+        task_own_error(
+            src,
+            arena,
+            call.node,
+            written,
+            "own-plain",
+            "`${source_of(src, arena, past_own(arena, written))}` is plain data, ${diag::an(input.type_text(t))}, which a task is given a copy of with no word: `own x` gives a task a value that its function only borrows",
+            "",
+            true,
+            mut diags,
+        )
     } else if t != p.type && iface != null {
         arg = try w->borrow_as(mut out, src, arena, input, call, v, iface, mut diags)
         if out.expr(arg).type == checked::ERR {
@@ -1637,7 +1655,7 @@ fn (w: mut BodyWorkspace)->call_argument(
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, p.type, t, mut diags)
-    } else if p.owned {
+    } else if p.owned || given {
         try w->call_take(
             mut out,
             src,

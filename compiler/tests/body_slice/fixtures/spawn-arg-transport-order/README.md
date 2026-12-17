@@ -1,0 +1,1 @@
+The ordered refusals distinguish a move into the task from a borrow that lasts until the group ends. They also compare `own` before a mismatched plain value, a capability whose lifetime would still be wrong after deleting `own`, and thread-bound arguments alongside interface adaptation.
