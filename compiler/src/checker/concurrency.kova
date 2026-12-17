@@ -13,9 +13,9 @@
 //!
 //! Not in this slice: a `spawn` as a method's argument, a capability
 //! given to a task or read other than as a header, `own` or `mut` task
-//! arguments, borrows through views or across passes of a loop, function or
-//! interface values given to tasks, and `spawn` in an anonymous function or
-//! a `hold` of its block. Task facts are not sealed here.
+//! arguments, borrows through views, function or interface values given to
+//! tasks, and `spawn` in an anonymous function or a `hold` of its block.
+//! Task facts are not sealed here.
 
 import std
 import kova_selfhost::ast
@@ -83,7 +83,28 @@ struct TaskBorrow {
     write: bool,
 }
 
+/// A use in a loop may meet a task spawned on another path in a previous
+/// pass. Keep the use in check order, including ones above any spawn.
+struct TaskAccess {
+    decl: u32,
+    at: u32,
+    how: How,
+    /// An assignment of a task result runs after this group's tasks end.
+    after: ?u32 = null,
+    /// A projection, where the error names more than the local's name.
+    shown: ?checked::Span = null,
+}
+
+/// A spawn's borrow in the first loop opened inside its task group. That
+/// loop sees all the accesses, even in other nested loops or leaving arms.
+struct LoopTaskBorrow {
+    group: u32,
+    borrow: TaskBorrow,
+}
+
 const TASK_BORROW_BYTES: usize = 28
+
+const TASK_ACCESS_BYTES: usize = 48
 
 fn (m: MoveState).task_rows(run: checked::Run<TaskBorrow>) []TaskBorrow in m {
     return m.task_borrows.items()[usize(run.start)..<usize(run.end())]
@@ -143,6 +164,20 @@ fn has_task_row(rows: []TaskBorrow, row: TaskBorrow) bool {
 }
 
 fn (w: mut BodyWorkspace)->commit_task_borrows(task: TaskLine, rows: checked::Run<TaskBorrow>) {
+    let group: ?GroupDecl = w.decls[usize(task.group)].group
+    if group == null {
+        panic("a task borrowing outside its group")
+    }
+    let before: u32 = w.moves.flows[usize(task.group)].task_borrows.count
+    let depth: usize = usize(group.loops)
+    if depth < w.moves.loops.len() {
+        for i in (rows.start + before)..<rows.end() {
+            let borrow: TaskBorrow = w.moves.task_borrows.at(usize(i))
+            w.moves.loops->at(depth).task_witnesses->push(
+                LoopTaskBorrow{ group: task.group, borrow: borrow },
+            )
+        }
+    }
     if !w.moves.dead {
         w.moves.flows[usize(task.group)].task_borrows = rows
     }
@@ -706,6 +741,10 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             return BodyError.OutsideSlice
         }
         let l: LocalDecl = w.decls[local]
+        if l.writable_in != null || l.item != null {
+            w.refused = "a `spawn` that writes through a writable `let` or a loop item"
+            return BodyError.OutsideSlice
+        }
         if u32(local) > gi {
             let bname: String = w.block_name(gi)
             let fix: String
@@ -726,12 +765,8 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             return false
         }
         // `=` in a loop of the block: the last pass's write would win.
-        if u32(w.moves.loops.len()) > group.loops {
-            if a.op != null {
-                w.refused = "a `spawn` that writes `op=` from a loop of its block"
-                return BodyError.OutsideSlice
-            }
-            let line: u32 = source.line_col(w.innermost_loop()).line
+        if a.op == null && u32(w.moves.loops.len()) > group.loops {
+            let line: u32 = source.line_col(w.moves.loops.top().at).line
             let refusal: diag::Diagnostic = held_error(
                 source,
                 target.start,
@@ -742,10 +777,6 @@ fn (w: mut BodyWorkspace)->spawn_statement(
             w.frames->push(CheckFrame.Scope{ scope: scope })
             try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
             return false
-        }
-        if l.writable_in != null || l.item != null {
-            w.refused = "a `spawn` that writes through a writable `let` or a loop item"
-            return BodyError.OutsideSlice
         }
         dest = u32(local)
     }
@@ -766,23 +797,6 @@ fn (w: mut BodyWorkspace)->spawn_statement(
     w.frames->push(CheckFrame.Spawned)
     w.frames->push(CheckFrame.Expr{ node: written, hint: null, cond: false })
     return false
-}
-
-/// The offset of the innermost open loop.
-fn (w: BodyWorkspace).innermost_loop() u32 {
-    let frames: []CheckFrame = w.frames.items()
-    var i: usize = frames.len()
-    for i != 0 {
-        i -= 1
-        let f: CheckFrame = frames[i]
-        match f {
-            CheckFrame.For => return f.state.node.start
-            CheckFrame.LoopCond => return f.state.node.start
-            CheckFrame.Bound => return f.state.node.start
-            _ => {}
-        }
-    }
-    panic("no open loop")
 }
 
 /// `let x = spawn f()`, the local `l`: `x` would end at the `}`, where the
@@ -1096,14 +1110,6 @@ fn (w: mut BodyWorkspace)->task_read_borrows(
         if !input.owner_type(p.type) {
             continue
         }
-        let group: ?GroupDecl = w.decls[usize(task.group)].group
-        if group == null {
-            panic("a task borrowing outside its group")
-        }
-        if w.moves.loops.len() > usize(group.loops) {
-            w.refused = "a task borrow from a loop of its block"
-            return BodyError.OutsideSlice
-        }
         let inner: ast::Expr = arena.expr(arg.strip_parens(arena))
         match inner.kind {
             ast::ExprKind.Name => {
@@ -1378,36 +1384,78 @@ fn (w: mut BodyWorkspace)->spawn_written(
     w->commit_task_borrows(task, borrows)
 }
 
-/// Report a use at `at` of local `decl` that meets what the tasks of an
-/// open block borrow: a change, `how`, or a read. The write a `spawn` on
-/// the line makes, at its block's `}`, meets none of that block's
-/// (`skip`). True when it met one.
+/// Check the borrow on this path now, and save the use for any enclosing
+/// loop of the group. A sibling arm can roll back flow but not this log.
 fn (w: mut BodyWorkspace)->borrow_met(
     source: diag::Source,
-    decl: usize,
-    at: u32,
-    how: ?String,
-    skip: ?u32,
+    input: BodyInput,
+    access: TaskAccess,
     diagnostics: mut diag::DiagnosticList,
 ) bool {
-    if w.moves.dead {
+    if w.moves.dead || w.open_groups.len() == 0 {
         return false
+    }
+    if w.moves.loops.len() != 0 {
+        let first: ?GroupDecl = w.decls[usize(w.open_groups[0])].group
+        if first != null && usize(first.loops) < w.moves.loops.len() {
+            w.moves.task_accesses->push(access)
+        }
     }
     for k in 0..<w.open_groups.len() {
         let gi: u32 = w.open_groups[k]
-        if skip == gi {
+        if access.after == gi {
             continue
         }
         let run: checked::Run<TaskBorrow> = w.moves.flows[usize(gi)].task_borrows
         for i in run.start..<run.end() {
             let b: TaskBorrow = w.moves.task_borrows.at(usize(i))
-            if usize(b.decl) == decl && (b.write || how != null) {
-                w->report_task_borrow(source, gi, b, at, how, mut diagnostics)
+            if w.task_access_meets(access, b) {
+                w->report_task_borrow(source, input, gi, b, access, null, mut diagnostics)
                 return true
             }
         }
     }
     return false
+}
+
+fn (w: BodyWorkspace).task_access_meets(access: TaskAccess, b: TaskBorrow) bool {
+    return (
+        (b.write || !access.how.read())
+        && (b.decl == access.decl || b.decl == w.decls[usize(access.decl)].writable_in)
+    )
+}
+
+/// In a loop of a group, a change on any path can meet a borrow made in a
+/// previous pass. The group still owns the task if the loop leaves. Check
+/// in access order, with the first matching spawn as the witness.
+fn (w: mut BodyWorkspace)->loop_task_borrows(
+    source: diag::Source,
+    input: BodyInput,
+    loop: LoopRows,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if loop.task_witnesses.len() != 0 {
+        for i in loop.task_access_start..<w.moves.task_accesses.len() {
+            let access: TaskAccess = w.moves.task_accesses.at(i)
+            for witness in loop.task_witnesses {
+                if access.after != witness.group && w.task_access_meets(access, witness.borrow) {
+                    w->report_task_borrow(
+                        source,
+                        input,
+                        witness.group,
+                        witness.borrow,
+                        access,
+                        loop.at,
+                        mut diagnostics,
+                    )
+                    break
+                }
+            }
+        }
+    }
+    if w.moves.loops.len() == 0 {
+        w.moves.task_accesses->cut(0)
+    }
 }
 
 fn (w: BodyWorkspace).has_task_borrows() bool {
@@ -1421,19 +1469,27 @@ fn (w: BodyWorkspace).has_task_borrows() bool {
 
 fn (w: mut BodyWorkspace)->report_task_borrow(
     source: diag::Source,
+    input: BodyInput,
     gi: u32,
     b: TaskBorrow,
-    at: u32,
-    how: ?String,
+    access: TaskAccess,
+    loop_at: ?u32,
     diagnostics: mut diag::DiagnosticList,
 ) {
+    let at: u32 = access.at
     for r in w.borrows_reported {
         if r == at {
             return
         }
     }
     w.borrows_reported->push(at)
-    let name: String = local_name(source, w.decls[usize(b.decl)])
+    let shown: ?checked::Span = access.shown
+    let name: String
+    if shown == null {
+        name = local_name(source, w.decls[usize(access.decl)])
+    } else {
+        name = source.text[usize(shown.start)..<usize(shown.end)]
+    }
     let line: u32 = source.line_col(b.at).line
     let arg: String = source.text[usize(b.arg.start)..<usize(b.arg.end)]
     let call: String = source.text[usize(b.call.start)..<usize(b.call.end)]
@@ -1444,22 +1500,30 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
     } else {
         what = "`${arg}`"
     }
-    let done: String = how.clone() ?? "read"
+    let done: String = access.how.text(source, input)
+    let when: String
+    if loop_at == null {
+        when = ""
+    } else {
+        when = "in the next pass of the loop on line ${source.line_col(loop_at).line}, "
+    }
     let message: String
     let fix: String
     if b.write {
-        message = "`${name}` can't be ${done} here: the `spawn` on line ${line} writes ${what} at the `}` of ${block}, the result of `${call}`, and nothing looks at it before then"
-        if how == null {
+        message = "`${name}` can't be ${done} here: ${when}the `spawn` on line ${line} writes ${what} at the `}` of ${block}, the result of `${call}`, and nothing looks at it before then"
+        if access.how.read() {
             fix = "read it after the `}`, or before the `spawn` on line ${line}"
         } else {
             fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
         }
     } else {
-        message = "`${name}` can't be ${done} here: the task `${call}`, spawned on line ${line}, borrows ${what}, and reads it until the `}` of ${block}"
+        message = "`${name}` can't be ${done} here: ${when}the task `${call}`, spawned on line ${line}, borrows ${what}, and reads it until the `}` of ${block}"
         if done.starts_with("moved") {
             fix = "move it after the `}` of the block, where its tasks have ended"
         } else if w.task != null {
             fix = "change it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
+        } else if loop_at != null {
+            fix = "make the change after the `}` of the block, where its tasks have ended, or before the loop on line ${source.line_col(loop_at).line}"
         } else {
             fix = "make the change after the `}` of the block, where its tasks have ended, or before the `spawn` on line ${line}"
         }

@@ -126,6 +126,9 @@ struct LoopRows {
     base: u32,
     n: u32,
     uses: u32,
+    at: u32,
+    task_access_start: usize,
+    task_witnesses: List<LoopTaskBorrow> = List<LoopTaskBorrow>.new(),
     breaks: bool = false,
     continues: bool = false,
     /// Null for a loop only a `break` leaves; else whether that path is dead.
@@ -158,7 +161,7 @@ const FLOW_BYTES: usize = 56
 
 const BRANCH_BYTES: usize = 16
 
-const LOOP_BYTES: usize = 20
+const LOOP_BYTES: usize = 64
 
 const USE_BYTES: usize = 12
 
@@ -186,6 +189,7 @@ pub struct MoveState {
     /// Every flow's changes, a range each (`views.kova`).
     changes: ChangeRows = ChangeRows{ .. },
     task_borrows: work::Work<TaskBorrow>,
+    task_accesses: work::Work<TaskAccess>,
 }
 
 pub fn MoveState.new() MoveState {
@@ -195,6 +199,7 @@ pub fn MoveState.new() MoveState {
         loops: work::Work<LoopRows>.new(),
         uses: work::Work<PendingUse>.new(),
         task_borrows: work::Work<TaskBorrow>.new(),
+        task_accesses: work::Work<TaskAccess>.new(),
         ..
     }
 }
@@ -211,6 +216,7 @@ fn (m: mut MoveState)->reset() {
     m.uses->reset(USE_BYTES, MOVE_KEEP_BYTES)
     m.changes->reset()
     m.task_borrows->reset(TASK_BORROW_BYTES, MOVE_KEEP_BYTES)
+    m.task_accesses->reset(TASK_ACCESS_BYTES, MOVE_KEEP_BYTES)
     m.reported->clear()
     m.dead = false
     m.takes = 0
@@ -335,7 +341,7 @@ fn (m: mut MoveState)->branch_end(has_else: bool, exit: ?NonNull) {
 /// that runs each pass: each one before it that is visible, not a borrowed
 /// parameter, and of a record whose value moves or a view, now comes from
 /// the loop's head.
-fn (w: mut BodyWorkspace)->loop_start(input: BodyInput) {
+fn (w: mut BodyWorkspace)->loop_start(input: BodyInput, at: u32) {
     let n: usize = w.decls.len()
     w.moves->declared(n)
     let depth = u32(w.moves.loops.len() + 1)
@@ -343,10 +349,24 @@ fn (w: mut BodyWorkspace)->loop_start(input: BodyInput) {
     for _ in 0..<(3 * n) {
         w.moves.saved->push(Flow{ .. })
     }
-    w.moves.loops->push(LoopRows{ base: base, n: u32(n), uses: u32(w.moves.uses.len()), .. })
+    w.moves.loops->push(
+        LoopRows{
+            base: base,
+            n: u32(n),
+            uses: u32(w.moves.uses.len()),
+            at: at,
+            task_access_start: w.moves.task_accesses.len(),
+            ..
+        },
+    )
     for i in 0..<n {
         let d: LocalDecl = w.decls[i]
-        let held: bool = input.owner_type(d.type) || d.lies.count != 0 || d.writable_in != null
+        let held: bool = (
+            input.owner_type(d.type)
+            || d.lies.count != 0
+            || d.writable_in != null
+            || d.group != null
+        )
         if !d.hidden && !d.borrowed_param() && w.moves.flows[i].pending == null && held {
             w.moves.flows[i].pending = depth
         }
@@ -368,18 +388,18 @@ fn (m: mut MoveState)->loop_exit() {
 /// the others of its kind, after which nothing is reached.
 fn (m: mut MoveState)->leave_loop(out: bool) {
     if !m.dead {
-        let l: LoopRows = m.loops.top()
-        var rows: usize = usize(l.base)
+        let n: usize = usize(m.loops.top().n)
+        var rows: usize = usize(m.loops.top().base)
         let had: bool
         if out {
-            had = l.breaks
+            had = m.loops.top().breaks
             m.loops->top().breaks = true
         } else {
-            rows += usize(l.n)
-            had = l.continues
+            rows += n
+            had = m.loops.top().continues
             m.loops->top().continues = true
         }
-        for i in 0..<usize(l.n) {
+        for i in 0..<n {
             if had {
                 let flow: Flow = m.flows[i]
                 m->join_saved(rows + i, flow)
@@ -425,11 +445,12 @@ fn (m: mut MoveState)->join_rows(
 /// `break`s, its exit and the end of a pass.
 fn (w: mut BodyWorkspace)->loop_end(
     source: diag::Source,
-    head_at: u32,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let l: LoopRows = w.moves.loops->pop(0)
+    w->loop_task_borrows(source, input, l, mut diagnostics)
+    let head_at: u32 = l.at
     let n: usize = usize(l.n)
     let depth = u32(w.moves.loops.len() + 1)
     let breaks: usize = usize(l.base)
@@ -976,17 +997,8 @@ fn (w: mut BodyWorkspace)->take(
     let decl = usize(local)
     w.moves->declared(w.decls.len())
     let x: ast::Expr = arena.expr(name)
-    if (
-        w.open_groups.len() == 0
-        || !w->borrow_met(
-            source,
-            decl,
-            x.start,
-            "moved ${into_text(source, input, into)}",
-            null,
-            mut diagnostics,
-        )
-    ) {
+    let access = TaskAccess{ decl: u32(decl), at: x.start, how: How.Moved{ into: into }, .. }
+    if !w->borrow_met(source, input, access, mut diagnostics) {
         w->end_views(decl, x.start, How.Moved{ into: into })
     }
     row.kind = checked::ExprKind.Moved{ local: local }
