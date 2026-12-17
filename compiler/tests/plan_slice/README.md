@@ -1,6 +1,6 @@
 # Planning a recorded image
 
-`plan_slice receipt STD_PREFIX STD_DIR DIR...` reads, from each capture directory, the checked image (`core-0.ksc`) and the core graph receipt (`graphs.tsv` with its `graphs.rows`). It plans the image with `core::Plan` and compares every plan row of lane 0 with the recorded one, in order: the lane header, folded array constants, roots, entries, call edges, closures, outlines, discovery, display and cleanup recipes and private bindings, or the first gap of a refused plan. A row's text is compared as written up to its digest; the digest is compared through the value in its `graphs.rows` frame, which the port writes in the same neutral form.
+`plan_slice receipt STD_PREFIX STD_DIR DIR...` reads, from each capture directory, the checked image (`core-0.ksc`) and the core graph receipt (`graphs.tsv` with its `graphs.rows`). It plans the image with `core::Plan` and compares every plan row of lane 0 with the recorded one, in order: the lane header, folded array constants, roots, entries, call edges, closures, C imports, exports and callbacks, outlines, discovery, display and cleanup recipes and private bindings, or the first gap of a refused plan. A row's text is compared as written up to its digest; the digest is compared through the value in its `graphs.rows` frame, which the port writes in the same neutral form.
 
 A focused `receipt` requires every capture to compare at least one row, with no skips, differences or unmatched rows (rows present on only one side). In particular, the `too-large` capture must match its recorded first `gap`. Use `plan_slice sweep STD_PREFIX STD_DIR DIR...` for the broad corpus: it still fails on differences or unmatched rows, but allows images with no plan and images the port cannot yet plan. When planning stops, the sweep still compares the lane header, the completed constant prefix and the program root, whose absolute receipt ordinal depends on the final constant count. Other rows are untested only if they need a part of the plan the walk could not finish. Set `KOVA_SLICE_VERBOSE=1` to report each untested row's kind, ordinal and dependency, and the reason planning stopped. `controls.py` flips the lane frame of an image with an unfinished plan; the sweep must report a difference.
 
@@ -21,6 +21,8 @@ The recorded `closure` rows compare names, not prototypes. The core unit tests c
 `borrowed_calls.kova` calls the same wide-record reader directly and through a scoped callback. `--borrowed-call-abi` requires both operations in the verified caller graph. It compares their operand and result lanes against the prototypes computed by Plan and checks that both calls pass the wide record through an address lane. This checks the caller ABI at the planning boundary; it does not run the port's indirect call lowering.
 
 `reader_buffer.kova` checks the ordinary entry and binding ABI of a `std::Reader` implementation with a writable byte buffer. The success result is an optional prefix of that same slice type, with a presence flag separate from its descriptor. The signature check uses checked facts; enforcing the returned prefix at runtime belongs to lowering. `controls.py --reader` flips the `ByteReader.read` binding frame and requires a difference at that binding.
+
+The C receipts use `tools/selfhost/witnesses/c_link` for package and std imports and `tests/cases/c-abi/c_narrow_args_program` for signed and unsigned narrow lanes, variadic calls, public exports and header callbacks. Imports resolve through the checked declaration's table and item, not the call's Kova type or the receipt. Their order follows first use. `input/c_addresses` checks a record passed by address both for mutation and as a read snapshot, and a packed field borrowed with write-back. Export order follows reached local declarations; its row compares the C symbol, not the inbound prototype. Callback order follows function address discovery. By-value C records, other calling conventions, export-function adapters, indirect C calls and blocking handoffs are not planned here. `controls.py --foreign` flips an import's and a callback's signedness in separate runs and changes an export's spelling in a third; each change must fail at its row.
 
 A capture without `core-0.ksc` (a refused check) must have no plan rows. Startup's own gap, a `main` formal it has no value for, is planned but not receipted: the check refuses such a `main` first.
 
@@ -43,6 +45,8 @@ std_prefix=$PREFIX/bin/kova-runtime/std-prefix.image
 driver=compiler/tests/plan_slice/kova-out/release/plan_slice
 "$driver" receipt "$std_prefix" lib/std "$work"/{calls,startup,cleanup,recipes,display,forms,gap,reader}/one
 python3 -B compiler/tests/plan_slice/controls.py --reader "$driver" "$std_prefix" lib/std "$work/reader/one"
+"$driver" receipt "$std_prefix" lib/std "$work"/corpus/c-{link,link-release,narrow-args,narrow-args-release}/one
+python3 -B compiler/tests/plan_slice/controls.py --foreign "$driver" "$std_prefix" lib/std "$work/corpus/c-narrow-args/one"
 "$driver" sweep "$std_prefix" lib/std "$work"/corpus/*/one
 rm -r -- "$work"
 ```

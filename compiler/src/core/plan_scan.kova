@@ -61,6 +61,14 @@ enum ScanFrame {
         callee: ScanCallee,
         next: u32,
     },
+    /// A C call's operands, with separate checked operand and ABI lane cursors.
+    ForeignArgs {
+        site: checked::OccId,
+        args: checked::Run<checked::ForeignArg>,
+        shape: u32,
+        next: u32,
+        lane: u32,
+    },
     /// An operand just scanned, and the formal it binds.
     Bound {
         site: checked::OccId,
@@ -789,6 +797,9 @@ fn (p: mut Plan)->walk(
                     )
                     p.work->push(ScanFrame.Expr{ expr: args[usize(ordinal)] })
                 }
+            }
+            ScanFrame.ForeignArgs => {
+                try p->c_argument(m, s, frame.site, frame.args, frame.shape, frame.next, frame.lane)
             }
             ScanFrame.Bound => {
                 try p->argument(m, s, frame.site, frame.callee, frame.ordinal, frame.operand)
@@ -1560,8 +1571,11 @@ fn (p: mut Plan)->expression(
             p.output_input = row.input
         }
     }
-    try p->check_value(m, s, id)
     let k: checked::ExprKind = x.kind
+    match k {
+        checked::ExprKind.Prototype => return try p->c_address(m, s, id, k.name)
+        _ => try p->check_value(m, s, id)
+    }
     match k {
         checked::ExprKind.Int,
         checked::ExprKind.Float,
@@ -1592,6 +1606,13 @@ fn (p: mut Plan)->expression(
         checked::ExprKind.Func => try p->named_address(m, s, id, k.func)
         checked::ExprKind.Anon => p.work->push(ScanFrame.Closure{ site: id, index: k.anon })
         checked::ExprKind.Call => try p->call(m, s, mut c, k.call)
+        checked::ExprKind.PointerCall => return p.unported(PlanForm.ForeignIndirect)
+        checked::ExprKind.ForeignCall => {
+            let shape: u32 = try p->c_import(String.over(m.text(k.name)))
+            p.work->push(
+                ScanFrame.ForeignArgs{ site: id, args: k.args, shape: shape, next: 0, lane: 0 },
+            )
+        }
         // Success of a result: the value it holds, if any, is its operand.
         checked::ExprKind.Ok => {
             let operand: ?checked::ExprId = k.operand
@@ -1951,11 +1972,21 @@ fn written_back(rows: checked::FactRows, facts: checked::Facts, id: checked::Occ
         return false
     }
     let parent: ?checked::Occurrence = rows.occurrence(facts, occurrence.parent)
-    if parent == null || parent.role != checked::Role.Call {
+    if parent == null {
         return false
     }
     for row in rows.boundaries_at(facts, occurrence.parent) {
-        if row.role == checked::BoundaryRole.Argument && row.write_back && row.input == id {
+        if !row.write_back || row.input != id {
+            continue
+        }
+        if parent.role == checked::Role.Call && row.role == checked::BoundaryRole.Argument {
+            return true
+        }
+        if (
+            parent.role == checked::Role.Expression
+            && row.role == checked::BoundaryRole.ForeignArgument
+            && row.foreign == checked::ForeignOperand.PlaceAddress
+        ) {
             return true
         }
     }
