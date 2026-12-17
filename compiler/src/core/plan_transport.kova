@@ -421,3 +421,74 @@ fn (p: mut TransportParts)->merge(arm: TransportParts) bool {
     }
     return true
 }
+
+// The optimiser reads the physical result-home convention, even when only
+// some of the logical parameters changed lanes.
+pub fn (p: Plan).physical_result_home(entry: PlanEntry) bool {
+    let shape: ?u32 = entry.shape
+    if !entry.result_home || shape == null {
+        return false
+    }
+    let rewrite: ?PlannedTransport = p.transport.by_shape.get(shape)
+    return rewrite == null || rewrite.result == null
+}
+
+// Callback/iterator code lanes, in the convention of the optimised body.
+pub fn (p: Plan).code_lanes(
+    m: checked::Module,
+    entry: PlanEntry,
+    f: checked::Function,
+) List<ValueId> {
+    var out = List<ValueId>.new()
+    let shape: ?u32 = entry.shape
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if shape == null || at == null {
+        return out
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(at)
+    let sig: checked::Signature = rows.template(facts.template).signature
+    let rewrite: ?PlannedTransport = p.transport.by_shape.get(shape)
+    var logical: u32 = 0
+    var physical: u32 = 0
+    if entry.result_home {
+        logical = 1
+        if rewrite == null || rewrite.result == null {
+            physical = 1
+        }
+    }
+    for k in 0..<sig.formals.len {
+        let formal: ?checked::ValueRow = rows.value(
+            facts,
+            binding_occurrence(sig.formals.start + k),
+        )
+        if formal == null {
+            return out
+        }
+        if formal.mode == checked::Mode.Callback {
+            out->push(ValueId{ index: physical })
+            logical += 2
+            physical += 2
+        } else {
+            if formal.mode == checked::Mode.Value {
+                let decl: ?checked::TypeDecl = m.declaration(formal.source)
+                if decl != null && decl.func != null {
+                    out->push(ValueId{ index: physical })
+                }
+            }
+            var width: u32 = 1
+            if rewrite != null {
+                let home: ?TransportHome = p.transport.homes[usize(rewrite.params.start + logical)]
+                if home != null {
+                    width = u32(home.parts.count)
+                }
+            }
+            physical += width
+            logical += 1
+        }
+    }
+    if sig.result_role == checked::ResultRole.Yielded {
+        out->push(ValueId{ index: physical })
+    }
+    return out
+}

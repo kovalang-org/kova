@@ -8,6 +8,7 @@ import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
 import kova_selfhost::mir
+import kova_selfhost::opt
 import kova_selfhost::std_assets
 
 pub struct NativeSettings {
@@ -27,6 +28,7 @@ pub struct NativeSettings {
     pub input_views: bool = false,
     pub hoist_invariants: bool = false,
     pub optimise: ?core::Config = null,
+    pub out_of_line: ?opt::OutOfLine = null,
 }
 
 pub enum NativeFault implements std::Error {
@@ -103,6 +105,11 @@ struct ImageBuild {
     pack_link: std_assets::PackLink,
     release: bool,
     optimise: ?core::Config = null,
+    demand: ReleaseDemand,
+    release_entries: u32 = 0,
+    producers: Set<u32> = Set<u32>.new(),
+    no_splice: Set<u32> = Set<u32>.new(),
+    held: Map<String, usize> = Map<String, usize>.new(),
 }
 
 pub fn NativePipeline.new() NativePipeline {
@@ -396,6 +403,15 @@ fn (w: mut NativePipeline)->compile_private(
     } else {
         graph = w.lower.verified_graph()
     }
+    if out.optimise != null {
+        out.demand.layouts->include_slots(m, w.plan, graph.slot_rows())
+        for slot in graph.slot_rows() {
+            let decl: ?checked::TypeDecl = m.declaration(checked::Type.of_word(slot.stored))
+            if decl != null && decl.slice != null {
+                out.demand.slices->add(slot.stored)
+            }
+        }
+    }
     try w.native->compile_body(
         graph,
         payloads,
@@ -487,6 +503,7 @@ fn new_image(release: bool) ImageBuild {
         pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
         pack_link: std_assets::PackLink.new(),
         release: release,
+        demand: ReleaseDemand.new(),
         ..
     }
 }
@@ -679,7 +696,12 @@ fn (b: mut NativeBackend)->compile(
     }
     let optimise: ?core::Config = out.optimise
     if optimise != null {
-        try b->release_body(g, payloads, layouts, id, space, row, key, optimise, mut out)
+        let saved: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
+        if space == core::BindingSpace.Private && row < out.release_entries {
+            out->queue_release(own saved)
+        } else {
+            try b->release_recipe(own saved, layouts, space, optimise, mut out)
+        }
     } else {
         try b->emit_verified_core(g, payloads, id, space, row, key, mut out)
     }

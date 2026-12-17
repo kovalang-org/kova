@@ -1,4 +1,4 @@
-//! Cold development tests on x86-64 Linux.
+//! Cold tests on x86-64 Linux.
 
 import std
 import std::env
@@ -17,6 +17,7 @@ import kova_selfhost::link
 import kova_selfhost::package
 
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
+    var release = false
     var given: ?String = null
     var fresh: bool = env::get("KOVA_TEST_FRESH", io) == "1"
     for arg in args {
@@ -25,7 +26,7 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         } else if arg == "--fixes" || arg == "--target=linux-x86_64" {
             continue
         } else if arg == "--release" {
-            return print_refusal("release test images", "command line", io)
+            release = true
         } else if arg.starts_with("-") {
             return print_refusal("test option `${arg}`", "command line", io)
         } else if given != null {
@@ -35,7 +36,7 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = test_selected(exe, input, fresh, started, io)
+    let result: u8!std::IoError = test_selected(exe, input, fresh, release, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
@@ -60,6 +61,7 @@ fn test_selected(
     exe: String,
     input: String,
     fresh: bool,
+    release: bool,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
@@ -71,7 +73,7 @@ fn test_selected(
     for entry in entries {
         if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
             let cut: ?std::Cut = entry.cut("=")
-            if cut != null {
+            if cut != null && !(release && release_control(cut.before)) {
                 return print_refusal("compiler control `${cut.before}`", input, io)
             }
         }
@@ -88,8 +90,8 @@ fn test_selected(
     let trial = CheckInput{
         dir: chosen.dir.clone(),
         local: own chosen.local,
-        release: false,
-        report_format: false,
+        release: release,
+        report_format: release,
         inputs: SourceInputs.new(),
         program: true,
         tests: true,
@@ -127,7 +129,7 @@ fn test_selected(
             if absolute == null {
                 return std::IoError.NotFound
             }
-            let replay = TestReplay{ exe: exe.clone(), dir: absolute.clone() }
+            let replay = TestReplay{ exe: exe.clone(), dir: absolute.clone(), release: release }
             return try execute_test_image(m, input, replay, started.program_env, io)
         }
     }
@@ -141,11 +143,9 @@ fn execute_test_image(
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings = NativeSettings{
-        plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
-        checked_heap: false,
-        literal_switches: true,
-        ..
+    let settings: NativeSettings!core::ParseError = cold_native_settings(replay.release, true, io)
+    if settings.error != null {
+        return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", site, io)
     }
     let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
     if probe.error != null {

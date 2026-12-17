@@ -1,17 +1,38 @@
-//! Cold release optimisation for standalone native bodies. Passes that need
-//! the image-wide demand driver must prove they have no work in this lane.
+//! Optimisation between physical core verification and x86 selection. The
+//! demand driver publishes a callee's finished variant before late unroll.
 
+import std
+import std::env
 import std::mem
 import kova_selfhost::checked
 import kova_selfhost::core
+import kova_selfhost::image
 import kova_selfhost::opt
 
-fn cold_release_settings() NativeSettings {
-    let config: core::Config = core::Config.release().image(true, false)
+fn release_control(name: String) bool {
+    return name == "KOVA_INTERNAL_OPT" || name == "KOVA_INTERNAL_OUT_OF_LINE"
+}
+
+fn cold_native_settings(release: bool, checks: bool, io: std::Io) NativeSettings!core::ParseError {
+    if !release {
+        return NativeSettings{
+            plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
+            checked_heap: false,
+            literal_switches: true,
+            ..
+        }
+    }
+    var config: core::Config = core::Config.release()
+    let text: ?String = env::get("KOVA_INTERNAL_OPT", io)
+    if text != null {
+        try config->parse(text)
+    }
+    config = config.image(true, false)
+    let no_splice: ?String = env::get("KOVA_INTERNAL_OUT_OF_LINE", io)
     return NativeSettings{
         plan: core::PlanSettings{
             release: true,
-            checks: false,
+            checks: checks,
             transport: config.transport,
             loop_text: config.loop_text,
             ..
@@ -25,150 +46,429 @@ fn cold_release_settings() NativeSettings {
         input_views: config.simplify.places,
         hoist_invariants: config.passes.has(core::Pass.HoistInvariants),
         optimise: config,
+        out_of_line: opt::OutOfLine.of(own no_splice ?? ""),
         ..
     }
 }
 
-// Named slot layouts are refused before this lane runs promotion.
-struct ScalarSlots implements opt::SliceLayouts {}
-
-fn (_: ScalarSlots).slice_layout(_: core::SlotRow) bool {
-    return false
+struct ReleaseJob {
+    row: u32,
+    id: u32,
+    key: String,
+    graph: core::Graph,
+    payloads: core::Payloads,
+    // The optimiser needs only the local prototype run and own shape. The
+    // backend retains the image-wide bindings for final verification.
+    calls: core::VerifyInputs,
+    result_home: bool = false,
+    producer: bool = false,
+    no_splice: bool = false,
 }
 
-fn (b: mut NativeBackend)->release_body(
-    original: core::Graph,
-    payloads: core::Payloads,
-    layouts: core::Layouts,
-    id: u32,
-    space: core::BindingSpace,
-    row: u32,
-    key: ?[]u8,
-    config: core::Config,
-    out: mut ImageBuild,
-) !NativeFault {
-    if !opt::pipeline_frame_fits(original) {
-        try b->emit_verified_core(original, payloads, id, space, row, key, mut out)
+struct ReleaseDemand implements opt::Resolver, opt::ResultHomes, opt::SliceLayouts {
+    config: core::Config = core::Config{ .. },
+    pending: Map<u32, ReleaseJob> = Map<u32, ReleaseJob>.new(),
+    built: List<ReleaseJob> = List<ReleaseJob>.new(),
+    variants: Map<u32, opt::VariantId> = Map<u32, opt::VariantId>.new(),
+    guards: Set<u32> = Set<u32>.new(),
+    deferred: Set<u32> = Set<u32>.new(),
+    code: Map<u32, List<core::ValueId>> = Map<u32, List<core::ValueId>>.new(),
+    eligible_code: Map<u32, List<core::ValueId>> = Map<u32, List<core::ValueId>>.new(),
+    accesses: ReleaseAccess = ReleaseAccess{ .. },
+    homes: Set<u32> = Set<u32>.new(),
+    single: Set<u32> = Set<u32>.new(),
+    slices: Set<u64> = Set<u64>.new(),
+    layouts: core::SlotArrayLayouts,
+    current: u32 = STARTUP,
+    producer: bool = false,
+    depth: u32 = 0,
+    fault: ?NativeFault = null,
+}
+
+fn ReleaseDemand.new() ReleaseDemand {
+    return ReleaseDemand{ layouts: core::SlotArrayLayouts.new(), .. }
+}
+
+fn (d: ReleaseDemand).target() opt::Code {
+    return opt::Code.Entry{ id: d.current }
+}
+
+fn (d: ReleaseDemand).called_once(entry: u32) bool {
+    return d.single.contains(entry)
+}
+
+fn (d: ReleaseDemand).own_producer() bool {
+    return d.producer
+}
+
+fn (d: ReleaseDemand).code_params(entry: u32, out: mut List<core::ValueId>) {
+    out->clear()
+    let code: ?List<core::ValueId> = d.code.get(entry)
+    if code != null {
+        out->append(code[0..])
+    }
+}
+
+fn (d: ReleaseDemand).specialising() bool {
+    return d.config.passes.has(core::Pass.Specialise)
+}
+
+fn (d: mut ReleaseDemand)->specialise(key: opt::CopyKey, store: mut opt::Store) ?u32 {
+    d->build(key.callee, false, mut store)
+    let eligible: ?List<core::ValueId> = d.eligible_code.get(key.callee)
+    if d.fault == null && eligible != null && eligible[0..].contains(key.lane) {
+        d.fault = release_pass_gap(d.current, core::Pass.Specialise)
+    }
+    return null
+}
+
+fn (_: ReleaseDemand).copy_key() ?opt::CopyKey {
+    return null
+}
+
+fn (d: mut ReleaseDemand)->eligible(lanes: []core::ValueId) {
+    if lanes.len() != 0 {
+        d.eligible_code->put(d.current, lanes.clone())
+    }
+}
+
+fn (_: mut ReleaseDemand)->admission(_: opt::Admission) {}
+
+fn (d: ReleaseDemand).array(ty: core::TypeKey) ?core::ArrayLayout {
+    return d.layouts.array(ty)
+}
+
+fn (d: ReleaseDemand).slice_layout(slot: core::SlotRow) bool {
+    return slot.mode <= 3 && d.slices.contains(slot.stored)
+}
+
+fn (d: ReleaseDemand).result_home(entry: u32) bool {
+    return d.homes.contains(entry)
+}
+
+fn (d: mut ReleaseDemand)->resolve(
+    callee: opt::Code,
+    once: bool,
+    store: mut opt::Store,
+) ?opt::VariantId {
+    match callee {
+        opt::Code.Entry => {
+            d->build(callee.id, once, mut store)
+            if d.fault == null && d.guards.contains(callee.id) {
+                d.fault = NativeFault.Refused{
+                    row: d.current,
+                    reason: "release optimisation `leading-guard`",
+                }
+            }
+            return d.variants.get(callee.id)
+        }
+        _ => {
+            d.fault = release_pass_gap(d.current, core::Pass.Inline)
+            return null
+        }
+    }
+}
+
+struct ReleaseAccess implements opt::AccessLookup {
+    rows: Map<u32, opt::Access> = Map<u32, opt::Access>.new(),
+}
+
+fn (a: ReleaseAccess).access(entry: u32) opt::Access {
+    return a.rows.get(entry) ?? opt::Access{ .. }
+}
+
+fn (a: mut ReleaseAccess)->resolve_access(entry: u32) opt::Access {
+    return a.access(entry)
+}
+
+// The forward scan may demand a callee too. Keep its store with the adapter
+// for the duration of that scan; the inline resolver receives it directly.
+struct SnapshotDemand implements opt::AccessLookup {
+    demand: ReleaseDemand,
+    store: opt::Store,
+}
+
+fn (s: SnapshotDemand).access(entry: u32) opt::Access {
+    return s.demand.accesses.access(entry)
+}
+
+fn (s: mut SnapshotDemand)->resolve_access(entry: u32) opt::Access {
+    s.demand->build(entry, false, mut s.store)
+    return s.access(entry)
+}
+
+const RELEASE_DEPTH: u32 = 32
+
+fn (d: mut ReleaseDemand)->build(row: u32, once: bool, store: mut opt::Store) {
+    if (
+        d.fault != null
+        || d.depth > RELEASE_DEPTH
+        || (d.depth == RELEASE_DEPTH && d.deferred.contains(row))
+    ) {
         return
     }
-    let shape: core::Shape = b.inputs.shapes.shape(id)
-    if (
-        shape.result == core::Lane.Ptr
-        || shape.results.count != 0
-        || original.home_rows().len() != 0
-    ) {
-        return NativeFault.Refused{ row: row, reason: "release optimisation of home-backed ABI" }
+    let pending: ?ReleaseJob = d.pending->remove(row)
+    if pending == null {
+        // Already built, an active recursive edge, or not a body entry.
+        return
     }
+    var job: ReleaseJob = own pending
+    if d.depth == RELEASE_DEPTH && release_calls(job.graph) {
+        d.deferred->add(row)
+        d.pending->put(row, own job)
+        return
+    }
+    let caller: u32 = d.current
+    let producer: bool = d.producer
+    d.current = row
+    d.producer = job.producer
+    d.depth += 1
+    let done: !NativeFault = d->optimise(mut job, mut store, true, once)
+    d.depth -= 1
+    d.current = caller
+    d.producer = producer
+    if d.fault == null && done.error != null {
+        d.fault = done.error.clone()
+    }
+    d.built->push(own job)
+}
+
+fn (d: mut ReleaseDemand)->optimise(
+    job: mut ReleaseJob,
+    store: mut opt::Store,
+    demanded: bool,
+    once: bool,
+) !NativeFault {
+    let shape: core::Shape = job.calls.shapes.shape(0)
     let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
-    let results: []core::Lane = b.inputs.shapes.result_lanes(shape)
-    var g = core::Graph.new()
+    let results: []core::Lane = job.calls.shapes.result_lanes(shape)
+    let config: core::Config = d.config
+    var ix = core::Index.new()
     var next = core::Graph.new()
-    var p = core::Payloads.new()
-    original.copy_into(payloads, mut g, mut p)
-    let indexed: ?core::Fault = b.index->index(g, p, sig.inputs)
-    if indexed != null {
-        return NativeFault.Verify{ row: row, fault: indexed }
-    }
-    var promoted = false
-    for pass in core::Pass.all() {
-        if !config.passes.has(pass) {
-            continue
-        }
-        let edited: bool = try release_pass(
-            pass,
-            config,
-            sig.inputs,
-            row,
-            promoted,
-            g,
-            mut p,
-            mut b.index,
-            mut next,
-        )
-        if pass == core::Pass.Promote {
-            promoted = edited
-        }
-        if edited {
-            mem::swap(mut g, mut next)
-            let verified: !core::Fault = g.verify(p, sig, results, b.inputs, layouts, mut b.index)
-            if verified.error != null {
-                return NativeFault.Verify{ row: row, fault: verified.error }
+    var indexed = false
+    if opt::pipeline_frame_fits(job.graph) {
+        var promoted = false
+        var spliced = false
+        var snapshots = false
+        for pass in core::Pass.all() {
+            if pass == core::Pass.ForwardSnapshots {
+                snapshots = demanded && opt::has_snapshot(job.graph)
+            }
+            if !config.passes.has(pass) {
+                continue
+            }
+            if pass == core::Pass.PromoteAfterInline && !spliced {
+                continue
+            }
+            if pass == core::Pass.SimplifyAfterPromote && !promoted && !spliced {
+                continue
+            }
+            if !indexed {
+                if (
+                    pass == core::Pass.Select
+                    && !opt::select_candidate(job.graph, job.payloads, config.select_reductions)
+                ) {
+                    continue
+                }
+                try job.index(sig.inputs, mut ix)
+                indexed = true
+            }
+            let edited: bool = try d->pass(
+                pass,
+                config,
+                demanded,
+                snapshots,
+                sig,
+                shape,
+                results,
+                job.graph,
+                job.calls,
+                job.row,
+                job.result_home,
+                mut job.payloads,
+                mut ix,
+                mut store,
+                mut next,
+            )
+            if pass == core::Pass.Promote {
+                promoted = edited
+            } else if pass == core::Pass.Inline {
+                spliced = edited
+            }
+            if edited {
+                mem::swap(mut job.graph, mut next)
+                indexed = false
             }
         }
     }
-    if config.unroll && opt::unroll_candidate(g, p) {
-        return NativeFault.Refused{ row: row, reason: "release optimisation `unroll`" }
+    let unroll: bool = config.unroll && opt::unroll_candidate(job.graph, job.payloads)
+    if !indexed && (demanded || unroll) {
+        try job.index(sig.inputs, mut ix)
     }
-    try b->emit_verified_core(g, p, id, space, row, key, mut out)
+    if demanded {
+        ix->analyse(job.graph, job.payloads)
+        let summary: opt::Access = opt::summarise_access(
+            job.graph,
+            job.payloads,
+            ix,
+            sig.inputs,
+            job.result_home,
+            d.accesses,
+        )
+        d.accesses.rows->put(job.row, summary)
+        if !job.no_splice && config.passes.has(core::Pass.Inline) {
+            let kept: ?opt::VariantId = store->keep_for_call(
+                job.graph,
+                job.payloads,
+                ix,
+                sig,
+                results,
+                shape,
+                job.calls,
+                once && d.called_once(job.row),
+            )
+            if kept != null {
+                d.variants->put(job.row, kept)
+            } else if (
+                !opt::within_large(job.graph) && !job.result_home && shape.result != core::Lane.Ptr
+            ) {
+                // The leading-guard variant is a separate pass. Only a
+                // branched entry can give it an inexpensive return path.
+                let entry: core::Term = job.graph.term_at(core::ENTRY)
+                match entry {
+                    core::Term.Branch => d.guards->add(job.row)
+                    _ => {}
+                }
+            }
+        }
+    }
+    if unroll {
+        var work = opt::Unroll.new()
+        var count: u32 = 0
+        if work->run(job.graph, mut job.payloads, mut ix, sig.inputs, mut next, mut count) {
+            mem::swap(mut job.graph, mut next)
+        }
+    }
 }
 
-fn release_pass(
+fn (d: mut ReleaseDemand)->pass(
     pass: core::Pass,
     config: core::Config,
-    inputs: u32,
-    row: u32,
-    promoted: bool,
+    demanded: bool,
+    snapshots: bool,
+    sig: core::Signature,
+    shape: core::Shape,
+    results: []core::Lane,
     g: core::Graph,
+    calls: core::VerifyInputs,
+    row: u32,
+    result_home: bool,
     p: mut core::Payloads,
     ix: mut core::Index,
+    store: mut opt::Store,
     next: mut core::Graph,
 ) bool!NativeFault {
     match pass {
         core::Pass.Simplify, core::Pass.SimplifyAfterPromote => {
-            if pass == core::Pass.SimplifyAfterPromote && !promoted {
-                return false
-            }
             var work = opt::Simplify.new()
             var counts = opt::Counts{ .. }
-            return work->run(g, mut p, mut ix, inputs, config.simplify, false, mut next, mut counts)
-        }
-        core::Pass.Promote => {
-            for slot in g.slot_rows() {
-                if checked::Type.of_word(slot.stored).named_index() != null {
-                    return NativeFault.Refused{
-                        row: row,
-                        reason: "release promote: named slot layout",
-                    }
-                }
-            }
-            var work = opt::Promotion.new()
-            var counts = opt::PromoteCounts{ .. }
             return work->run(
                 g,
                 mut p,
                 mut ix,
-                inputs,
-                row != STARTUP,
-                ScalarSlots{},
+                sig.inputs,
+                config.simplify,
+                false,
                 mut next,
                 mut counts,
             )
         }
+        core::Pass.Promote, core::Pass.PromoteAfterInline => {
+            var work = opt::Promotion.new()
+            var counts = opt::PromoteCounts{ .. }
+            return work->run(g, mut p, mut ix, sig.inputs, demanded, d, mut next, mut counts)
+        }
         core::Pass.Specialise => {
-            if row == STARTUP {
+            if !demanded || d.code.len() == 0 {
                 return false
             }
-            for inst in g.inst_rows() {
-                match inst.op {
-                    core::Op.CallIndirect, core::Op.EntryAddr, core::Op.ClosureAddr => {
-                        return release_pass_gap(row, pass)
-                    }
-                    _ => {}
-                }
+            let caller = opt::Caller{
+                inputs: sig.inputs,
+                formals: shape.params.count,
+                foreign: shape.foreign,
             }
-            return false
+            var counts = opt::SpecialiseCounts{ .. }
+            return opt::specialise(
+                g,
+                mut p,
+                mut ix,
+                caller,
+                calls,
+                mut store,
+                mut d,
+                mut next,
+                mut counts,
+            )
         }
-        core::Pass.ForwardSnapshots, core::Pass.PathLeaves => {
-            if opt::has_snapshot(g) {
-                return release_pass_gap(row, pass)
+        core::Pass.ForwardSnapshots => {
+            if !snapshots {
+                return false
             }
-            return false
+            var access = SnapshotDemand{ demand: ReleaseDemand.new(), store: opt::Store.new(0) }
+            mem::swap(mut access.demand, mut d)
+            mem::swap(mut access.store, mut store)
+            let edited: bool = (
+                opt::forward_snapshots(g, mut p, mut ix, sig.inputs, mut access, mut next) != 0
+            )
+            mem::swap(mut access.store, mut store)
+            mem::swap(mut access.demand, mut d)
+            return edited
+        }
+        core::Pass.PathLeaves => {
+            if !snapshots {
+                return false
+            }
+            var counts = opt::SnapshotPathCounts{ .. }
+            return opt::path_leaves(
+                g,
+                mut p,
+                mut ix,
+                sig.inputs,
+                d.accesses,
+                d,
+                result_home,
+                config.lane_loads,
+                mut next,
+                mut counts,
+            )
         }
         core::Pass.Inline => {
-            if row != STARTUP && g.references_entries() {
-                return release_pass_gap(row, pass)
+            if !demanded {
+                return false
             }
-            return false
+            var work = opt::Inline.new()
+            var counts = opt::InlineCounts{ .. }
+            let caller = opt::Caller{
+                inputs: sig.inputs,
+                formals: shape.params.count,
+                foreign: shape.foreign,
+            }
+            let rules = opt::Rules{
+                recursive: config.recursive_large && snapshots,
+                once: config.called_once,
+            }
+            return work->run(
+                g,
+                mut p,
+                mut ix,
+                caller,
+                calls,
+                mut store,
+                mut d,
+                rules,
+                mut next,
+                mut counts,
+            )
         }
         core::Pass.Memory => {
             if opt::memory_candidate(g, config.memory_all) {
@@ -176,41 +476,346 @@ fn release_pass(
             }
             return false
         }
-        // No splices or memory forwarding were admitted above.
-        core::Pass.PromoteAfterInline => return false
         core::Pass.Switches => {
-            if opt::switches_candidate(g) {
-                return release_pass_gap(row, pass)
+            if !opt::switches_candidate(g) {
+                return false
             }
-            return false
+            var work = opt::Switches.new()
+            var count: u32 = 0
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut count)
         }
         core::Pass.Select => {
-            if opt::select_candidate(g, p, config.select_reductions) {
-                return release_pass_gap(row, pass)
-            }
-            return false
+            var work = opt::Select.new()
+            var count: u32 = 0
+            return work->run(
+                g,
+                mut p,
+                ix,
+                sig.inputs,
+                config.select_reductions,
+                config.select_branch_bools,
+                mut next,
+                mut count,
+            )
         }
         core::Pass.CombineLoads => {
-            if opt::combine_candidate(g, p) {
-                return release_pass_gap(row, pass)
+            if !opt::combine_candidate(g, p) {
+                return false
             }
-            return false
+            var work = opt::CombineLoads.new()
+            var counts = opt::CombineCounts{ .. }
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut counts)
         }
         core::Pass.HoistInvariants => {
-            if opt::hoist_candidate(g) {
-                return release_pass_gap(row, pass)
+            if !opt::hoist_candidate(g) {
+                return false
             }
-            return false
+            var work = opt::Hoist.new()
+            var counts = opt::HoistCounts{ .. }
+            return work->run(g, mut p, mut ix, sig.inputs, mut next, mut counts)
         }
         core::Pass.LookupTable => {
-            if row != STARTUP && opt::lookup_candidate(g, false) {
-                return release_pass_gap(row, pass)
+            if !demanded || !opt::lookup_candidate(g, shape.foreign) {
+                return false
             }
-            return false
+            var work = opt::LookupTable.new()
+            return work->run(g, mut p, sig, results, result_home, mut next)
         }
+    }
+}
+
+fn (job: ReleaseJob).index(inputs: u32, ix: mut core::Index) !NativeFault {
+    let fault: ?core::Fault = ix->index(job.graph, job.payloads, inputs)
+    if fault != null {
+        return NativeFault.Verify{ row: job.row, fault: fault }
     }
 }
 
 fn release_pass_gap(row: u32, pass: core::Pass) NativeFault {
     return NativeFault.Refused{ row: row, reason: "release optimisation `${pass.name()}`" }
+}
+
+fn release_job(
+    g: core::Graph,
+    payloads: core::Payloads,
+    inputs: core::VerifyInputs,
+    id: u32,
+    row: u32,
+    key: ?[]u8,
+) ReleaseJob {
+    var graph = core::Graph.new()
+    var p = core::Payloads.new()
+    g.copy_into(payloads, mut graph, mut p)
+    var calls = core::VerifyInputs.new()
+    calls.shapes->copy_shape(inputs.shapes, id)
+    for proto in inputs.prototypes {
+        let local: u32 = calls.shapes->copy_shape(inputs.shapes, proto)
+        calls.prototypes->push(local)
+    }
+    let text: String
+    if key == null {
+        text = ""
+    } else {
+        text = String.over(key).clone()
+    }
+    return ReleaseJob{
+        row: row,
+        id: id,
+        key: own text,
+        graph: own graph,
+        payloads: own p,
+        calls: own calls,
+        ..
+    }
+}
+
+fn (out: mut ImageBuild)->begin_release(
+    plan: core::Plan,
+    m: checked::Module,
+    bindings: core::Bindings,
+    out_of_line: ?opt::OutOfLine,
+) {
+    let config: ?core::Config = out.optimise
+    if config == null {
+        return
+    }
+    out.release_entries = u32(plan.entry_rows().len())
+    out.demand.config = config
+    for i, entry in plan.entry_rows() {
+        let row: u32 = u32(i)
+        if plan.physical_result_home(entry) {
+            out.demand.homes->add(row)
+        }
+        if entry.calls == 1 && !entry.referenced {
+            out.demand.single->add(row)
+        }
+        let f: checked::Function = planned_function(plan, m, entry.function)
+        if config.passes.has(core::Pass.Specialise) {
+            let code: List<core::ValueId> = plan.code_lanes(m, entry, f)
+            if code.len() != 0 {
+                out.demand.code->put(row, own code)
+            }
+        }
+        if f.iterator_ {
+            out.producers->add(row)
+        }
+        if out_of_line != null && i < bindings.count(core::BindingSpace.Private) {
+            let name: core::BindingName = bindings.name(core::BindingSpace.Private, row)
+            if out_of_line.names(bindings.text_of(name.scope), bindings.text_of(name.spelling)) {
+                out.no_splice->add(row)
+            }
+        }
+    }
+}
+
+fn (out: mut ImageBuild)->queue_release(job: own ReleaseJob) {
+    var work: ReleaseJob = own job
+    let row: u32 = work.row
+    work.result_home = out.demand.homes.contains(row)
+    work.producer = out.producers.contains(row)
+    work.no_splice = out.no_splice.contains(row)
+    out.demand.pending->put(row, own work)
+}
+
+fn (b: mut NativeBackend)->release_recipe(
+    job: own ReleaseJob,
+    layouts: core::Layouts,
+    space: core::BindingSpace,
+    config: core::Config,
+    out: mut ImageBuild,
+) !NativeFault {
+    var work: ReleaseJob = own job
+    var d = ReleaseDemand.new()
+    d.config = config
+    var store = opt::Store.new(0)
+    try d->optimise(mut work, mut store, false, false)
+    let shape: core::Shape = b.inputs.shapes.shape(work.id)
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    let verified: !core::Fault = work.graph.verify(
+        work.payloads,
+        sig,
+        b.inputs.shapes.result_lanes(shape),
+        b.inputs,
+        layouts,
+        mut b.index,
+    )
+    if verified.error != null {
+        return NativeFault.Verify{ row: work.row, fault: verified.error }
+    }
+    try b->emit_verified_core(work.graph, work.payloads, work.id, space, work.row, null, mut out)
+}
+
+fn (b: mut NativeBackend)->finish_release(plan: core::Plan, out: mut ImageBuild) !NativeFault {
+    let config: ?core::Config = out.optimise
+    if config == null {
+        return
+    }
+    let demanded: bool = (
+        config.passes.has(core::Pass.Inline) || config.passes.has(core::Pass.Specialise)
+    )
+    var store = opt::Store.new(usize(out.release_entries))
+    if demanded {
+        let order: List<u32> = release_order(plan, config.called_once)
+        for row in order {
+            out.demand->build(row, false, mut store)
+        }
+    } else {
+        for row in 0..<out.release_entries {
+            let pending: ?ReleaseJob = out.demand.pending->remove(row)
+            if pending != null {
+                var work: ReleaseJob = own pending
+                try out.demand->optimise(mut work, mut store, false, false)
+                out.demand.built->push(own work)
+            }
+        }
+    }
+    let fault: ?NativeFault = out.demand.fault
+    if fault != null {
+        return fault.clone()
+    }
+    // Reuse the normal verified writer without re-entering optimisation.
+    var written = ReleaseDemand.new()
+    mem::swap(mut written, mut out.demand)
+    out.optimise = null
+    b.inputs.rules.after_pass = true
+    for job in written.built {
+        if config.drop_spliced && written.variants.contains(job.row) {
+            let name: core::BindingName = b.bindings.name(core::BindingSpace.Private, job.row)
+            let spelling: String = String.over(b.bindings.text_of(name.spelling)).clone()
+            out.held->put(own spelling, out.out.rows.fragments().len())
+        }
+        var calls = core::Prototypes.new()
+        for id in job.calls.prototypes {
+            calls->copy_shape(job.calls.shapes, id)
+        }
+        try b->compile_body(
+            job.graph,
+            job.payloads,
+            calls,
+            written.layouts,
+            job.id,
+            core::BindingSpace.Private,
+            job.row,
+            job.key,
+            mut out,
+        )
+    }
+    out.optimise = config
+}
+
+struct ReleaseWalk {
+    row: u32,
+    next: usize,
+}
+
+// Plan-edge DFS postorder (cycles may refer back to an active body). With
+// called-once enabled, postpone single-use entries so their callers demand
+// them precisely where the pass needs them.
+fn release_order(plan: core::Plan, called_once: bool) List<u32> {
+    let entries: []core::PlanEntry = plan.entry_rows()
+    let count: usize = entries.len()
+    var starts: List<usize> = List<usize>.filled(count + 1, 0)
+    let edges: [][2]u32 = plan.edge_rows()
+    for edge in edges {
+        starts[usize(edge[0]) + 1] += 1
+    }
+    for i in 0..<count {
+        starts[i + 1] += starts[i]
+    }
+    var fill: List<usize> = starts[0..<count].clone()
+    var targets: List<u32> = List<u32>.filled(edges.len(), 0)
+    for edge in edges {
+        let caller: usize = usize(edge[0])
+        targets[fill[caller]] = edge[1]
+        fill[caller] += 1
+    }
+    var order: List<u32> = List<u32>.filled(count, 0)
+    var first: usize = 0
+    var last: usize = count
+    var seen: List<bool> = List<bool>.filled(count, false)
+    var stack = List<ReleaseWalk>.new()
+    for i in 0..<count {
+        if seen[i] {
+            continue
+        }
+        seen[i] = true
+        stack->push(ReleaseWalk{ row: u32(i), next: starts[i] })
+        for stack.len() != 0 {
+            let top: usize = stack.len() - 1
+            let row: u32 = stack[top].row
+            let edge: usize = stack[top].next
+            if edge == starts[usize(row) + 1] {
+                stack->remove_at(top)
+                let entry: core::PlanEntry = entries[usize(row)]
+                if called_once && entry.calls == 1 && !entry.referenced {
+                    last -= 1
+                    order[last] = row
+                } else {
+                    order[first] = row
+                    first += 1
+                }
+                continue
+            }
+            stack[top].next += 1
+            let next: u32 = targets[edge]
+            if !seen[usize(next)] {
+                seen[usize(next)] = true
+                stack->push(ReleaseWalk{ row: next, next: starts[usize(next)] })
+            }
+        }
+    }
+    return order
+}
+
+fn release_calls(g: core::Graph) bool {
+    for inst in g.inst_rows() {
+        match inst.op {
+            core::Op.Call, core::Op.CallIndirect => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Use the emitted imports, not the Plan's pre-splice call edges. Retain
+// roots reached by startup, the test table, or any unconditional fragment.
+fn (out: mut ImageBuild)->drop_spliced() {
+    if out.held.len() == 0 {
+        return
+    }
+    let fragments: []image::Fragment = out.out.rows.fragments()
+    var live: List<bool> = List<bool>.filled(fragments.len(), true)
+    for entry in out.held.entries() {
+        live[entry.value] = false
+    }
+    var queue = List<usize>.new()
+    for i, keep in live {
+        if keep {
+            queue->push(i)
+        }
+    }
+    var next: usize = 0
+    for next < queue.len() {
+        let f: image::Fragment = fragments[queue[next]]
+        next += 1
+        let symbols: []image::Symbol = out.out.rows.symbols(f)
+        for fixup in out.out.rows.fixups(f) {
+            let linkage: image::Linkage = symbols[usize(fixup.symbol)].linkage
+            match linkage {
+                image::Linkage.Imported => {
+                    let name: image::Name = linkage.name
+                    if String.over(out.out.bytes(name.scope)) != "kova" {
+                        continue
+                    }
+                    let held: ?usize = out.held.get(String.over(out.out.bytes(name.spelling)))
+                    if held != null && !live[held] {
+                        live[held] = true
+                        queue->push(held)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.out.rows->retain_fragments(live[0..])
 }
