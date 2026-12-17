@@ -1,0 +1,190 @@
+//! The columns of a recorded type row that steps the port doesn't run yet
+//! write, laid over a row the port made, so a receipt compares only the
+//! columns the port computes.
+
+import kova_selfhost::checker
+
+/// `mine` with `theirs`' columns that other steps write: what the type
+/// implements, its conditions and constraints, an interface's or alias's
+/// payload, a C struct, its marks, the caches other analyses keep in it
+/// (`held`, `thread`), and per field at the same place, its C columns and its
+/// default value's object (`mine` holds where the default is written; the
+/// recording numbers it as an object). Where the source first writes the type
+/// (`seen`) is the recording's when the recording has it written and `mine`
+/// doesn't: the written-type reader marks it. The rest is `mine`: its name,
+/// place and visibility, identity, fields and variants, `is_error`, and readiness.
+pub fn recorded_columns(mine: checker::TypeRow, theirs: checker::TypeRow) checker::TypeRow {
+    var out: checker::TypeRow = theirs.clone()
+    out.name = mine.name.clone()
+    out.declared_name = mine.declared_name.clone()
+    out.src = mine.src
+    out.public = mine.public
+    out.exported = mine.exported
+    out.name_start = mine.name_start
+    out.decl_start = mine.decl_start
+    out.line = mine.line
+    out.in_test_file = mine.in_test_file
+    out.fields = with_field_columns(mine.fields, theirs.fields)
+    let variants: ?List<checker::Variant> = mine.variants
+    let recorded: ?List<checker::Variant> = theirs.variants
+    if variants != null && recorded != null && variants.len() == recorded.len() {
+        var vs = List<checker::Variant>.new()
+        for k, v in variants {
+            vs->push(
+                checker::Variant{
+                    name: v.name.clone(),
+                    fields: with_field_columns(v.fields, recorded[k].fields),
+                    tuple: v.tuple,
+                },
+            )
+        }
+        out.variants = own vs
+    } else {
+        out.variants = mine.variants.clone()
+    }
+    out.is_error = mine.is_error
+    out.param = mine.param
+    out.generic = mine.generic
+    out.args = mine.args.clone()
+    out.open = mine.open
+    out.pending = mine.pending
+    out.settled = mine.settled
+    out.pointer = mine.pointer
+    out.func = mine.func.clone()
+    out.array = mine.array
+    out.made_by = mine.made_by
+    let seen: ?checker::Seen = mine.seen
+    let marked: ?checker::Seen = theirs.seen
+    if !(marked != null && marked.written && (seen == null || !seen.written)) {
+        out.seen = seen
+    }
+    return out
+}
+
+fn with_field_columns(mine: []checker::Field, theirs: []checker::Field) List<checker::Field> {
+    var out = List<checker::Field>.new()
+    for k, f in mine {
+        var field: checker::Field = f.clone()
+        if k < theirs.len() {
+            let t: checker::Field = theirs[k]
+            if f.default != null && t.default != null {
+                field.default = t.default
+            }
+            field.c_name = t.c_name.clone()
+            field.c_written = t.c_written.clone()
+            field.c = t.c
+        }
+        out->push(own field)
+    }
+    return out
+}
+
+/// Pairs a std prefix source of a row the store made with the source object
+/// the recording wrote in its place; false where an earlier row paired it
+/// with another.
+pub fn pair_type_source(
+    out: mut checker::Out,
+    back: mut Map<u32, u32>,
+    mine: checker::SourceRef,
+    theirs: checker::SourceRef,
+) bool {
+    match mine {
+        checker::SourceRef.Std => {
+            match theirs {
+                checker::SourceRef.Object => {
+                    let had: ?u32 = out.std_objects.get(mine.index)
+                    let owner: ?u32 = back.get(theirs.index)
+                    if had == null && owner == null {
+                        out.std_objects->put(mine.index, theirs.index)
+                        back->put(theirs.index, mine.index)
+                        return true
+                    }
+                    return had == theirs.index && owner == mine.index
+                }
+                _ => return false
+            }
+        }
+        _ => return mine == theirs
+    }
+}
+
+/// The fields of two rows that differ, by name.
+pub fn type_row_differences(a: checker::TypeRow, b: checker::TypeRow) String {
+    var out = List<String>.new()
+    if a.name != b.name {
+        out->push("name")
+    }
+    if a.declared_name != b.declared_name {
+        out->push("declared_name")
+    }
+    if a.public != b.public || a.exported != b.exported {
+        out->push("visibility")
+    }
+    if a.name_start != b.name_start || a.decl_start != b.decl_start || a.line != b.line {
+        out->push("place")
+    }
+    if a.fields != b.fields {
+        out->push("fields")
+    }
+    if a.variants != b.variants {
+        out->push("variants")
+    }
+    if a.generic != b.generic || a.args != b.args {
+        out->push("identity")
+    }
+    if a.open != b.open || a.pending != b.pending || a.settled != b.settled {
+        out->push(
+            "open/pending/settled ${a.open}${a.pending}${a.settled}/${b.open}${b.pending}${b.settled}",
+        )
+    }
+    if a.held != b.held {
+        out->push("held")
+    }
+    if a.thread != b.thread {
+        out->push("thread")
+    }
+    if a.iface != b.iface || a.alias != b.alias || a.c_record != b.c_record {
+        out->push("payload refs")
+    }
+    if (
+        a.constraints != b.constraints
+        || a.implemented != b.implemented
+        || a.std_ifaces != b.std_ifaces
+        || a.std_at != b.std_at
+    ) {
+        out->push("interfaces")
+    }
+    if a.func != b.func || a.array != b.array || a.pointer != b.pointer {
+        out->push("shape")
+    }
+    if a.made_by != b.made_by {
+        out->push("made_by")
+    }
+    if a.seen != b.seen {
+        out->push("seen")
+    }
+    if (
+        a.drops != b.drops
+        || a.is_error != b.is_error
+        || a.own_eq != b.own_eq
+        || a.own_hash != b.own_hash
+    ) {
+        out->push("flags")
+    }
+    if a.conditions != b.conditions || a.condition_errors != b.condition_errors {
+        out->push("conditions")
+    }
+    var text = List<u8>.new()
+    for k in 0..<out.len() {
+        if k > 0 {
+            text->push(44)
+        }
+        for c in out[k].bytes() {
+            text->push(c)
+        }
+    }
+    if out.len() == 0 {
+        return "bytes only"
+    }
+    return String.from(own text)
+}

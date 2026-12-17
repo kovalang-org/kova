@@ -17,10 +17,17 @@ import kova_selfhost::diag
 /// declaration a name names in a file, a type alias's target, and the
 /// file's imports. Files are the package's, by position.
 pub interface NameScope {
-    /// The declaration the name `text`, as file `file` writes it, names.
-    fn (n: Self).lookup(file: u32, text: String) ?u32
-    /// The type the alias declared as row `i` names; null for any other row.
-    fn (n: Self).alias(i: u32) ?checked::Type
+    /// The declaration the name `text`, as file `file` writes it, names:
+    /// the package's, or one of the installed `prefix`, not demanded yet.
+    fn (n: Self).lookup(prefix: ?Prefix, file: u32, text: String) ?u32
+    /// Resolves an alias at the use that first needs its target; null for any other row.
+    fn (n: mut Self)->expand_alias(
+        i: u32,
+        reader: diag::Source,
+        start: u32,
+        store: mut TypeStore,
+        diags: mut diag::DiagnosticList,
+    ) ?checked::Type
     /// Whether file `file` imports the module `path`, as `std`.
     fn (n: Self).imported(file: u32, path: String) bool
     /// Where the last import of file `file` starts, if it has one.
@@ -62,12 +69,12 @@ struct Written {
 pub fn (w: WrittenType).resolve(
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let r = Written{ text: w.text.clone(), start: w.start, at: w.at, file: w.file }
-    let t: checked::Type = r.resolve(0, r.text.len(), src, scope, names, mut store, mut diags)
+    let t: checked::Type = r.resolve(0, r.text.len(), src, scope, mut names, mut store, mut diags)
     if t == checked::ERR || w.at != TypeAt.Param {
         return t
     }
@@ -211,7 +218,7 @@ fn (w: Written).resolve(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -230,12 +237,12 @@ fn (w: Written).resolve(
         if bang != null {
             let value: [2]usize = unparen(w.text, a, bang)
             let err: [2]usize = unparen(w.text, bang + 1, b)
-            return w.result(a, b, value, err, src, scope, names, mut store, mut diags)
+            return w.result(a, b, value, err, src, scope, mut names, mut store, mut diags)
         }
     }
     var t: checked::Type = checked::ERR
     if starts(w.text, r, b, "fn(") {
-        t = w.func(r, b, src, scope, names, mut store, mut diags)
+        t = w.func(r, b, src, scope, mut names, mut store, mut diags)
     } else if starts(w.text, r, b, "export fn(") {
         diags->add(
             src,
@@ -252,7 +259,7 @@ fn (w: Written).resolve(
             inner[1],
             src,
             scope,
-            names,
+            mut names,
             mut store,
             mut diags,
         )
@@ -271,9 +278,9 @@ fn (w: Written).resolve(
         )
         return checked::ERR
     } else if w.text[r] == '[' {
-        t = w.array(r, b, src, scope, names, mut store, mut diags)
+        t = w.array(r, b, src, scope, mut names, mut store, mut diags)
     } else if w.text[r] == '(' {
-        t = w.resolve(r + 1, b - 1, src, scope, names, mut store, mut diags)
+        t = w.resolve(r + 1, b - 1, src, scope, mut names, mut store, mut diags)
         if d > 0 && t != checked::ERR && t.is_union() {
             return w.optional_result(a, d, t, src, store, mut diags)
         }
@@ -299,7 +306,7 @@ fn (w: Written).resolve(
             )
             return checked::ERR
         }
-        let to: checked::Type = w.resolve(r + 4, b - 1, src, scope, names, mut store, mut diags)
+        let to: checked::Type = w.resolve(r + 4, b - 1, src, scope, mut names, mut store, mut diags)
         if to == checked::ERR {
             return checked::ERR
         }
@@ -339,9 +346,9 @@ fn (w: Written).resolve(
             }
         }
         if lt != null {
-            t = w.generic(r, lt, b, src, scope, names, mut store, mut diags)
+            t = w.generic(r, lt, b, src, scope, mut names, mut store, mut diags)
         } else {
-            t = w.named(r, b, [], false, src, scope, names, mut store, mut diags)
+            t = w.named(r, b, [], false, src, scope, mut names, mut store, mut diags)
         }
     }
     if t != checked::ERR && usize(t.depth()) + d > usize(checked::MAX_DEPTH) {
@@ -368,7 +375,7 @@ fn (w: Written).named(
     has_args: bool,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -397,7 +404,7 @@ fn (w: Written).named(
     if text == "String" {
         return checked::STRING
     }
-    let candidate: ?u32 = names.lookup(w.file, text)
+    let candidate: ?u32 = names.lookup(store.installed(), w.file, text)
     let found: ?u32
     if candidate == null {
         found = null
@@ -454,9 +461,11 @@ fn (w: Written).named(
         )
         return checked::ERR
     }
-    let alias: ?checked::Type = names.alias(found)
-    if alias != null && !has_args {
-        return store->demand_type(alias)
+    if !has_args {
+        let alias: ?checked::Type = names->expand_alias(found, src, start, mut store, mut diags)
+        if alias != null {
+            return store->demand_type(alias)
+        }
     }
     return Written.with_args(found, text, start, args, src, mut store, mut diags)
 }
@@ -604,7 +613,7 @@ fn (w: Written).generic(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -660,7 +669,7 @@ fn (w: Written).generic(
             arg_end,
             src,
             scope,
-            names,
+            mut names,
             mut store,
             mut diags,
         )
@@ -697,7 +706,7 @@ fn (w: Written).generic(
             )
         }
     }
-    let t: checked::Type = w.named(a, lt, types, true, src, scope, names, mut store, mut diags)
+    let t: checked::Type = w.named(a, lt, types, true, src, scope, mut names, mut store, mut diags)
     if ok {
         return t
     }
@@ -710,7 +719,7 @@ fn (w: Written).func(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -762,7 +771,15 @@ fn (w: Written).func(
         } else {
             mode = ParamMode.Borrow
         }
-        let t: checked::Type = w.resolve(arg_start, end, src, scope, names, mut store, mut diags)
+        let t: checked::Type = w.resolve(
+            arg_start,
+            end,
+            src,
+            scope,
+            mut names,
+            mut store,
+            mut diags,
+        )
         modes->push(mode)
         args->push(t)
         if t == checked::ERR {
@@ -811,7 +828,15 @@ fn (w: Written).func(
             )
             args->push(checked::ERR)
         } else {
-            let r: checked::Type = w.resolve(ret_start, b, src, scope, names, mut store, mut diags)
+            let r: checked::Type = w.resolve(
+                ret_start,
+                b,
+                src,
+                scope,
+                mut names,
+                mut store,
+                mut diags,
+            )
             let of: ?checked::Type = store.slice_in(r)
             if r == checked::ERR {
                 ok = false
@@ -874,7 +899,7 @@ fn (w: Written).array(
     b: usize,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -888,7 +913,15 @@ fn (w: Written).array(
     let len_text: String = w.text[(a + 1)..<close]
     let at: u32 = w.inner_start(a)
     let inner: [2]usize = unparen(w.text, close + 1, b)
-    let item: checked::Type = w.resolve(inner[0], inner[1], src, scope, names, mut store, mut diags)
+    let item: checked::Type = w.resolve(
+        inner[0],
+        inner[1],
+        src,
+        scope,
+        mut names,
+        mut store,
+        mut diags,
+    )
     let n: ?u64
     if len_text.len() > 0 && len_text[0] >= '0' && len_text[0] <= '9' {
         n = parse_length(len_text)
@@ -1049,7 +1082,7 @@ fn (w: Written).result(
     err: [2]usize,
     src: diag::Source,
     scope: []Scoped,
-    names: NameScope,
+    names: mut NameScope,
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
@@ -1067,7 +1100,7 @@ fn (w: Written).result(
     }
     let v: checked::Type
     if value[1] > value[0] {
-        v = w.resolve(value[0], value[1], src, scope, names, mut store, mut diags)
+        v = w.resolve(value[0], value[1], src, scope, mut names, mut store, mut diags)
     } else {
         v = checked::VOID
     }
@@ -1081,7 +1114,7 @@ fn (w: Written).result(
         )
         return checked::ERR
     }
-    let e: checked::Type = w.resolve(err[0], err[1], src, scope, names, mut store, mut diags)
+    let e: checked::Type = w.resolve(err[0], err[1], src, scope, mut names, mut store, mut diags)
     if v == checked::ERR || e == checked::ERR {
         return checked::ERR
     }

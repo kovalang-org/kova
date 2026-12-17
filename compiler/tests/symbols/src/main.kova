@@ -87,6 +87,8 @@ struct Tally {
     expected: u32 = 0,
     matched: u32 = 0,
     carried: u32 = 0,
+    /// The carried rows by why the replay appends them.
+    carried_by: Map<String, u32> = Map<String, u32>.new(),
     unmatched: u32 = 0,
     skipped: Map<String, u32> = Map<String, u32>.new(),
     first_miss: ?String = null,
@@ -118,8 +120,14 @@ fn (t: Tally).line(what: String) String {
             skipped->push(b)
         }
     }
+    var carried = List<u8>.new()
+    for e in t.carried_by.clone().into_list() {
+        for b in ", ${e.value} ${e.key}".bytes() {
+            carried->push(b)
+        }
+    }
     let first: String = t.first_miss.clone() ?? ""
-    return "${what}: expected ${t.expected} matched ${t.matched} (carried ${t.carried}) unmatched ${t.unmatched}${String.from(own skipped)} ${first}\n"
+    return "${what}: expected ${t.expected} matched ${t.matched} (carried ${t.carried}${String.from(own carried)}) unmatched ${t.unmatched}${String.from(own skipped)} ${first}\n"
 }
 
 /// The recorded rows' bytes and their decoded form.
@@ -279,113 +287,35 @@ fn replay(s: mut checker::TypeStore, rec: Recorded, from: usize, to: usize) ?Str
     return null
 }
 
-/// A written function's header in a file: from its name to its body's
-/// `{`, or the line's end where it has none.
-struct Header {
-    file: u32,
-    start: u32,
-    end: u32,
-}
-
-fn headers(d: seam::Declarations, srcs: []diag::Source) List<Header> {
-    var out = List<Header>.new()
-    for sig in d.signatures {
-        if !sig.in_file || usize(sig.file) >= srcs.len() {
-            continue
-        }
-        let text: String = srcs[usize(sig.file)].text
-        // A function the compiler writes, as `deserialize`, is placed at
-        // its type's name: it has no header of its own.
-        if !text[usize(sig.name_start)..].starts_with(sig.name) {
-            continue
-        }
-        let bytes: []u8 = text
-        var last: u32 = sig.name_start
-        for p in sig.params {
-            if p.start != null && p.start > last {
-                last = p.start
-            }
-        }
-        if sig.result_at != null && sig.result_at > last {
-            last = sig.result_at
-        }
-        var end = usize(last)
-        for end < bytes.len() && bytes[end] != 123 && bytes[end] != 10 {
-            end += 1
-        }
-        out->push(Header{ file: sig.file, start: sig.name_start, end: u32(end) })
-    }
-    return out
-}
-
-fn in_header(hs: []Header, seen: checker::Seen) bool {
-    match seen.src {
-        checker::SourceRef.File => {
-            for h in hs {
-                if h.file == seen.src.index && seen.at >= h.start && seen.at < h.end {
-                    return true
-                }
-            }
-            return false
-        }
-        _ => return false
-    }
-}
-
-/// Where declaration collection gave the instances made so far their
-/// fields (`fill_pending`): after the fields, aliases and constants, before
-/// the functions' signatures. The rows that existed then (all but type
-/// parameters, instances and C records) were marked settled, and rows made
-/// later were not. Instances the declarations write after the last of those
-/// still wait: the point is past them, at the first row that is neither a
-/// type parameter nor an instance written outside every function header.
-/// Declaration collection, which is not ported, decides this point; the
-/// replay takes it from the rows and the signatures.
-fn (rec: Recorded).ready_point(frozen: u32, hs: []Header) usize {
-    var point: usize = 0
-    for k in 0..<rec.rows.len() {
-        let r: checker::TypeRow = rec.rows[k]
-        let i: u32 = frozen + u32(k)
-        if r.settled && !r.param && !r.is_instance(i) && r.c_record == null {
-            point = k + 1
-        }
-    }
-    for point < rec.rows.len() {
-        let r: checker::TypeRow = rec.rows[point]
-        let declared: bool = r.seen != null && r.seen.written && !in_header(hs, r.seen)
-        let made_instance: bool
-        match origin(r, frozen + u32(point)) {
-            Origin.Instance => made_instance = true
-            _ => made_instance = false
-        }
-        if !r.param && !(declared && made_instance) {
-            break
-        }
-        point += 1
-    }
-    return point
-}
-
-/// Replays rows `from` on in declaration collection's two phases: before
-/// the ready point an instance waits for its fields, which `fill_pending`
-/// then gives every waiting one; after it, an instance gets them when made.
-/// The caches other analyses keep in a row (`held`, `thread`) are theirs:
-/// the replay writes the recorded ones, as those analyses' edits.
-fn replay_phases(s: mut checker::TypeStore, rec: Recorded, from: usize, point: usize) ?String {
+/// Declaration collection, the port's, with no job open: the declared
+/// types, their type parameters and fields, and the instances it makes, each
+/// given its fields by `fill_pending`. Each row then gets the recorded
+/// columns of the steps not ported (`seam::recorded_columns`). Returns how
+/// many of the recorded rows it made.
+fn collect(
+    s: mut checker::TypeStore,
+    d: mut checker::Declared,
+    units: []checker::Unit,
+    rec: Recorded,
+) usize {
+    var diagnostics = diag::DiagnosticList{ .. }
+    d->collect_types(units, mut s, mut diagnostics)
     let frozen: u32 = s.frozen_len()
-    if from < point {
-        s.ready = false
-        let first: ?String = replay(mut s, rec, from, point)
-        if first != null {
-            return first
+    let made = usize(s.len() - frozen)
+    for k in 0..<made {
+        if k < rec.rows.len() {
+            let i: u32 = frozen + u32(k)
+            s->edit(i, seam::recorded_columns(s.row(i), rec.rows[k]))
         }
-        s->fill_pending(frozen)
     }
-    s.ready = true
-    let rest: ?String = replay(mut s, rec, from, rec.rows.len())
-    if rest != null {
-        return rest
-    }
+    return made
+}
+
+/// The caches other analyses keep in a row (`held`, `thread`) are theirs:
+/// the replay writes the recorded ones from row `from` on, as those
+/// analyses' edits.
+fn recorded_caches(s: mut checker::TypeStore, rec: Recorded, from: usize) ?String {
+    let frozen: u32 = s.frozen_len()
     for k in from..<rec.rows.len() {
         let i: u32 = frozen + u32(k)
         if i >= s.len() {
@@ -403,36 +333,23 @@ fn replay_phases(s: mut checker::TypeStore, rec: Recorded, from: usize, point: u
     return null
 }
 
-/// Pairs a std prefix source of a row the store made with the source object
-/// the recording wrote in its place; false where an earlier row paired it
-/// with another.
-fn pair(
-    out: mut checker::Out,
-    back: mut Map<u32, u32>,
-    mine: checker::SourceRef,
-    theirs: checker::SourceRef,
-) bool {
-    match mine {
-        checker::SourceRef.Std => {
-            match theirs {
-                checker::SourceRef.Object => {
-                    let had: ?u32 = out.std_objects.get(mine.index)
-                    let owner: ?u32 = back.get(theirs.index)
-                    if had == null && owner == null {
-                        out.std_objects->put(mine.index, theirs.index)
-                        back->put(theirs.index, mine.index)
-                        return true
-                    }
-                    return had == theirs.index && owner == mine.index
-                }
-                _ => return false
-            }
-        }
-        _ => return mine == theirs
+/// Replays the rows after declaration collection's, from `from` on, then
+/// writes their recorded caches.
+fn replay_rest(s: mut checker::TypeStore, rec: Recorded, from: usize) ?String {
+    let left: ?String = replay(mut s, rec, from, rec.rows.len())
+    if left != null {
+        return left
     }
+    return recorded_caches(mut s, rec, from)
 }
 
-fn compare_rows(s: checker::TypeStore, rec: Recorded, tally: mut Tally, label: String) {
+fn compare_rows(
+    s: checker::TypeStore,
+    rec: Recorded,
+    collected: usize,
+    tally: mut Tally,
+    label: String,
+) {
     var out = checker::Out{ .. }
     var back = Map<u32, u32>.new()
     let frozen: u32 = s.frozen_len()
@@ -444,9 +361,11 @@ fn compare_rows(s: checker::TypeStore, rec: Recorded, tally: mut Tally, label: S
         }
         let mine: checker::TypeRow = s.row(i)
         let theirs: checker::TypeRow = rec.rows[k]
-        var paired: bool = pair(mut out, mut back, mine.src, theirs.src)
+        var paired: bool = seam::pair_type_source(mut out, mut back, mine.src, theirs.src)
         if mine.seen != null && theirs.seen != null {
-            paired = pair(mut out, mut back, mine.seen.src, theirs.seen.src) && paired
+            paired = (
+                seam::pair_type_source(mut out, mut back, mine.seen.src, theirs.seen.src) && paired
+            )
         }
         if !paired {
             tally->miss(
@@ -457,107 +376,23 @@ fn compare_rows(s: checker::TypeStore, rec: Recorded, tally: mut Tally, label: S
         let bytes: List<u8> = out->type_row(mine)
         if bytes == rec.bytes[k] {
             tally->hit()
-            match origin(theirs, i) {
-                Origin.Carried => tally.carried += 1
-                _ => {}
+            if k >= collected {
+                let o: Origin = origin(theirs, i)
+                match o {
+                    Origin.Carried => {
+                        tally.carried += 1
+                        let n: u32 = tally.carried_by.get(o.reason) ?? 0
+                        tally.carried_by->put(o.reason.clone(), n + 1)
+                    }
+                    _ => {}
+                }
             }
         } else {
             tally->miss(
-                "${label} row ${i} `${theirs.name}` differs in ${differences(mine, theirs)}",
+                "${label} row ${i} `${theirs.name}` differs in ${seam::type_row_differences(mine, theirs)}",
             )
         }
     }
-}
-
-fn (rec: Recorded).first_made(frozen: u32) usize {
-    for k in 0..<rec.rows.len() {
-        match origin(rec.rows[k], frozen + u32(k)) {
-            Origin.Carried => {}
-            _ => return k
-        }
-    }
-    return rec.rows.len()
-}
-
-/// The fields of two rows that differ, by name.
-fn differences(a: checker::TypeRow, b: checker::TypeRow) String {
-    var out = List<String>.new()
-    if a.name != b.name {
-        out->push("name")
-    }
-    if a.declared_name != b.declared_name {
-        out->push("declared_name")
-    }
-    if a.public != b.public || a.exported != b.exported {
-        out->push("visibility")
-    }
-    if a.name_start != b.name_start || a.decl_start != b.decl_start || a.line != b.line {
-        out->push("place")
-    }
-    if a.fields != b.fields {
-        out->push("fields")
-    }
-    if a.variants != b.variants {
-        out->push("variants")
-    }
-    if a.generic != b.generic || a.args != b.args {
-        out->push("identity")
-    }
-    if a.open != b.open || a.pending != b.pending || a.settled != b.settled {
-        out->push(
-            "open/pending/settled ${a.open}${a.pending}${a.settled}/${b.open}${b.pending}${b.settled}",
-        )
-    }
-    if a.held != b.held {
-        out->push("held")
-    }
-    if a.thread != b.thread {
-        out->push("thread")
-    }
-    if a.iface != b.iface || a.alias != b.alias || a.c_record != b.c_record {
-        out->push("payload refs")
-    }
-    if (
-        a.constraints != b.constraints
-        || a.implemented != b.implemented
-        || a.std_ifaces != b.std_ifaces
-        || a.std_at != b.std_at
-    ) {
-        out->push("interfaces")
-    }
-    if a.func != b.func || a.array != b.array || a.pointer != b.pointer {
-        out->push("shape")
-    }
-    if a.made_by != b.made_by {
-        out->push("made_by")
-    }
-    if a.seen != b.seen {
-        out->push("seen")
-    }
-    if (
-        a.drops != b.drops
-        || a.is_error != b.is_error
-        || a.own_eq != b.own_eq
-        || a.own_hash != b.own_hash
-    ) {
-        out->push("flags")
-    }
-    if a.conditions != b.conditions || a.condition_errors != b.condition_errors {
-        out->push("conditions")
-    }
-    var text = List<u8>.new()
-    for k in 0..<out.len() {
-        if k > 0 {
-            text->push(44)
-        }
-        for c in out[k].bytes() {
-            text->push(c)
-        }
-    }
-    if out.len() == 0 {
-        return "bytes only"
-    }
-    return String.from(own text)
 }
 
 /// Every interning key the store holds finds its row, and every made row
@@ -593,20 +428,6 @@ fn check_keys(s: checker::TypeStore, rec: Recorded, tally: mut Tally) {
             tally->miss("key of row ${i} `${r.name}`")
         }
     }
-}
-
-/// The key declaration collection claims for a type declared in `src`:
-/// its short name after the module's prefix. A row's name is as another
-/// module writes it, after the module's last name.
-fn declared_key(src: diag::Source, r: checker::TypeRow) String {
-    if r.declared_name != null {
-        return checker::key_of(src.prefix(), r.declared_name)
-    }
-    if src.prefix().len() == 0 {
-        return r.name.clone()
-    }
-    let last: String = checker::last_name(src.module)
-    return checker::key_of(src.prefix(), r.name.trim_prefix("${last}::"))
 }
 
 /// The type name written at `at` in `text`: a path of names and `::`.
@@ -664,11 +485,10 @@ fn param_type_at(text: String, at: usize, name: String) ?usize {
 }
 
 fn check_lookup(
-    table: checker::Names,
+    scope: checker::Declared,
     s: mut checker::TypeStore,
-    modules: checker::Modules,
     src: diag::Source,
-    file: checker::FileScope,
+    file: usize,
     at: ?usize,
     recorded: checked::Type,
     tally: mut Tally,
@@ -709,18 +529,21 @@ fn check_lookup(
         tally->skip("name the signature scopes")
         return
     }
-    let index: ?u32 = table.type_index(s.installed(), modules, src, file, name)
+    let index: ?u32 = scope.lookup(s.installed(), u32(file), name)
     let found: ?u32
     if index == null {
         found = null
     } else {
         found = s->demand(index)
     }
-    if found != null && s.row(found).alias != null {
-        tally->skip("type alias, which the written-type resolver follows")
-        return
+    // A type alias reads as the target collection resolved.
+    let named_type: ?checked::Type
+    if found != null {
+        named_type = scope.alias(found) ?? checked::Type.of_named(found)
+    } else {
+        named_type = null
     }
-    if found != null && checked::Type.of_named(found) == recorded {
+    if named_type == recorded {
         tally->hit()
     } else {
         tally->miss(
@@ -819,41 +642,39 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
         files->push(row.scope.clone())
     }
 
+    var declared = checker::Declared.of(modules.clone())
+    declared.files = files.clone()
     let prefix: checker::Prefix = try open_prefix(image, std_dir, io)
-    let point: usize = rec.ready_point(prefix.type_count(), headers(d, srcs))
 
-    // Declaration collection's rows, made with no job open.
+    // Declaration collection, then the rows later steps made, with no job open.
     var direct = checker::TypeStore.new(try open_prefix(image, std_dir, io))
     var rows = Tally{ .. }
-    let direct_left: ?String = replay_phases(mut direct, rec, 0, point)
+    var direct_names: checker::Declared = declared.clone()
+    let collected: usize = collect(mut direct, mut direct_names, units, rec)
+    let direct_left: ?String = replay_rest(mut direct, rec, collected)
     if direct_left == null {
-        compare_rows(direct, rec, mut rows, "direct")
+        compare_rows(direct, rec, collected, mut rows, "direct")
     } else {
         rows->miss("direct replay: ${direct_left}")
     }
     try stdout::print(rows.line("${dir}: type rows, no job"), io)
     ok = ok && rows.unmatched == 0
 
-    // The same after the rows up to the first made one: a speculative job
-    // first, which must leave the store as it was, then one that publishes.
+    // The same after declaration collection: a speculative job first, which
+    // must leave the store as it was, then one that publishes.
     var store = checker::TypeStore.new(try open_prefix(image, std_dir, io))
-    let split: usize = rec.first_made(store.frozen_len())
+    var scope: checker::Declared = declared.clone()
+    let split: usize = collect(mut store, mut scope, units, rec)
     var control = Tally{ .. }
-    store.ready = false
-    let declared_left: ?String = replay(mut store, rec, 0, split)
-    if declared_left != null {
-        panic("${dir}: declared rows do not replay: ${declared_left}")
-    }
-    var before = checker::Out{ .. }
-    var published = List<List<u8>>.new()
+    var published = List<checker::TypeRow>.new()
     for i in store.frozen_len()..<store.len() {
-        published->push(before->type_row(store.row(i)))
+        published->push(store.row(i).clone())
     }
     let published_len: u32 = store.len()
     let trial: checker::JobMark = store->begin()
     // Its numbering is the published job's below; the control is only that
     // aborting it leaves no trace.
-    replay_phases(mut store, rec, split, point)
+    replay_rest(mut store, rec, split)
     // A key no input interns, so the trial makes rows even where the
     // package makes none.
     let fresh: u64 = 1_000_003
@@ -864,7 +685,7 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
     var unchanged: bool = store.len() == published_len
     for i in store.frozen_len()..<store.len() {
         let k = usize(i - store.frozen_len())
-        unchanged = unchanged && before->type_row(store.row(i)) == published[k]
+        unchanged = unchanged && store.row(i) == published[k]
     }
     unchanged = unchanged && store.find(checker::Made.Array{ len: fresh }) == null
     for k in split..<rec.rows.len() {
@@ -886,16 +707,13 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
             "the aborted job (${trial_len - published_len} rows, ${trial_journal} edits) left a trace",
         )
     }
-    // Declaration collection made the instances pending until every
-    // declaration's fields were read; the replay's second pass does too.
-    store.ready = false
     let job: checker::JobMark = store->begin()
     var jobbed = Tally{ .. }
-    let job_left: ?String = replay_phases(mut store, rec, split, point)
+    let job_left: ?String = replay_rest(mut store, rec, split)
     if job_left == null {
         let journal: usize = store.journal().len()
         store->publish(job)
-        compare_rows(store, rec, mut jobbed, "published")
+        compare_rows(store, rec, split, mut jobbed, "published")
         check_keys(store, rec, mut jobbed)
         try stdout::print(
             "${dir}: job over ${published_len - store.frozen_len()} published rows journaled ${journal} edits\n",
@@ -912,30 +730,11 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
     // Names: the first declaration of each type name wins; each written
     // parameter or result type that is a plain name resolves through its
     // file's scope to the recorded type.
-    var types = checker::Names.over(std_assets::PrefixSection.TypeByName)
+    // Names: declaration collection claimed each type name for its first
+    // declaration (in `scope`, with the published store); each written parameter or result type that is a plain
+    // name resolves through its file's scope to the recorded type, and a type
+    // alias to the target collection resolved.
     var names = Tally{ .. }
-    let frozen: u32 = store.frozen_len()
-    for k in 0..<rec.rows.len() {
-        let i: u32 = frozen + u32(k)
-        let r: checker::TypeRow = rec.rows[k]
-        match origin(r, i) {
-            Origin.Carried => {
-                if r.is_decl(i) && r.c_record == null {
-                    match r.src {
-                        checker::SourceRef.File => {
-                            let key: String = declared_key(srcs[usize(r.src.index)], r)
-                            let first: ?u32 = types->claim(store.installed(), key, i)
-                            if first != null {
-                                names->skip("duplicate declaration")
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
     for sig in d.signatures {
         if !sig.in_file {
             for _ in sig.params {
@@ -955,7 +754,7 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
             } else {
                 at = null
             }
-            check_lookup(types, mut store, modules, srcs[file], files[file], at, p.type, mut names)
+            check_lookup(scope, mut store, srcs[file], file, at, p.type, mut names)
         }
         if sig.result != null {
             let at: ?usize
@@ -964,16 +763,7 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
             } else {
                 at = null
             }
-            check_lookup(
-                types,
-                mut store,
-                modules,
-                srcs[file],
-                files[file],
-                at,
-                sig.result,
-                mut names,
-            )
+            check_lookup(scope, mut store, srcs[file], file, at, sig.result, mut names)
         }
     }
     try stdout::print(names.line("${dir}: written type names through file scopes"), io)

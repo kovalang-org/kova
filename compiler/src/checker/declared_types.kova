@@ -1,0 +1,388 @@
+//! Declaration collection's pass over the declared types, run with no job
+//! open, as the existing compiler runs it. Each struct, enum, interface and
+//! type alias of the package gets its row, in declaration order, and claims
+//! its name, the first declaration's; each generic struct and enum then gets
+//! a row per type parameter. Then the constants' written types, the aliases'
+//! targets and the fields are read; an instance made meanwhile waits for its
+//! fields, which `fill_pending` gives every waiting one once each declaration
+//! has its own.
+//!
+//! Other steps of the pass write other columns of these rows, and are not
+//! here: the rules on the declarations' names (their spelling, a duplicate, a
+//! built-in's name, a type parameter's shadowing) and on fields' and
+//! variants' names; implementations and constraints apart from `std::Error`;
+//! conditions; interfaces' functions; marks; and a constant's value and the
+//! rules on its type.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+pub fn (d: Declared).lookup(prefix: ?Prefix, file: u32, text: String) ?u32 {
+    let k = usize(file)
+    if k >= d.homes.len() || k >= d.files.len() {
+        return null
+    }
+    return d.types.type_in(prefix, d.modules, d.homes[k], d.files[k], text)
+}
+
+pub fn (d: Declared).alias(i: u32) ?checked::Type {
+    return d.aliases.get(i)
+}
+
+pub fn (d: Declared).imported(file: u32, path: String) bool {
+    let m: ?u32 = d.modules.find(path)
+    if m == null || usize(file) >= d.files.len() {
+        return false
+    }
+    let scope: FileScope = d.files[usize(file)]
+    return usize(m) < scope.imports.len() && scope.imported(m)
+}
+
+pub fn (d: Declared).last_import(file: u32) ?u32 {
+    if usize(file) >= d.files.len() {
+        return null
+    }
+    return d.files[usize(file)].last_import
+}
+
+/// A declared type's declaration: its unit, and its place among the unit's
+/// declarations.
+struct DeclAt {
+    unit: usize,
+    index: usize,
+}
+
+/// The declared types of `units`, in `type_heads`' order.
+fn declared_at(units: []Unit) List<DeclAt> {
+    var out = List<DeclAt>.new()
+    for k, u in units {
+        for n, decl in u.file.decls {
+            match decl {
+                ast::Decl.Struct => out->push(DeclAt{ unit: k, index: n })
+                ast::Decl.Enum => out->push(DeclAt{ unit: k, index: n })
+                ast::Decl.Interface => out->push(DeclAt{ unit: k, index: n })
+                ast::Decl.Alias => out->push(DeclAt{ unit: k, index: n })
+                _ => {}
+            }
+        }
+    }
+    return out
+}
+
+/// Writes the package's declared types into `store`, which holds no row of
+/// the package yet, as declaration collection does: their rows, their type
+/// parameters' rows, their fields, and the fields of every instance made on
+/// the way. Every instance made after it gets its fields when made.
+pub fn (d: mut Declared)->collect_types(
+    units: []Unit,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    d.homes = List<Home>.new()
+    for u in units {
+        d.homes->push(Home.of(u.src))
+    }
+    let first: u32 = store.len()
+    let at: List<DeclAt> = declared_at(units)
+    let heads: List<TypeHead> = type_heads(units)
+
+    // The names first, so any declaration can name any of them.
+    for j, h in heads {
+        let i: u32 = first + u32(j)
+        let src: diag::Source = units[h.unit].src
+        d.types->claim(store.installed(), key_of(src.prefix(), h.declared_name), i)
+        let decl: ast::Decl = units[h.unit].file.decls[at[j].index]
+        var variants: ?List<Variant> = null
+        match decl {
+            ast::Decl.Enum => {
+                var vs = List<Variant>.new()
+                for v in decl.value.variants {
+                    vs->push(
+                        Variant{
+                            name: Name{ text: v.name.text(src).clone(), start: v.name.start },
+                            tuple: v.tuple,
+                            ..
+                        },
+                    )
+                }
+                variants = own vs
+            }
+            ast::Decl.Alias => {
+                let file: u32 = u32(h.unit)
+                if !d.alias_sources.contains(file) {
+                    d.alias_sources->put(file, src.clone())
+                }
+                let target: ast::Name = decl.value.target
+                d.targets->put(
+                    i,
+                    WrittenType{
+                        text: target.text(src).clone(),
+                        start: target.start,
+                        at: TypeAt.Local,
+                        file: file,
+                    },
+                )
+            }
+            _ => {}
+        }
+        store->append(
+            TypeRow{
+                name: h.name.clone(),
+                declared_name: h.declared_name.clone(),
+                src: SourceRef.File{ index: u32(h.unit) },
+                public: h.public,
+                exported: h.exported,
+                name_start: h.name_start,
+                decl_start: h.decl_start,
+                line: h.line,
+                in_test_file: h.in_test_file,
+                variants: own variants,
+                // An alias's row is a placeholder with no representation of
+                // its own, as a type parameter's is.
+                open: h.alias,
+                ..
+            },
+        )
+    }
+
+    // A result can name an error from any file, even before its fields are read.
+    for j, a in at {
+        let paths: []ast::Path = implements_of(units[a.unit].file.decls[a.index])
+        for p in paths {
+            if (
+                p.text == "std::Error"
+                || (p.text == "Error" && d.lookup(store.installed(), u32(a.unit), p.text) == null)
+            ) {
+                let i: u32 = first + u32(j)
+                var r: TypeRow = store.row(i).clone()
+                r.is_error = true
+                store->edit(i, own r)
+                break
+            }
+        }
+    }
+
+    // A generic struct or enum is its own instance, with its type
+    // parameters as its type arguments, which its fields may name.
+    var scopes = List<List<Scoped>>.new()
+    for j, a in at {
+        let i: u32 = first + u32(j)
+        let decl: ast::Decl = units[a.unit].file.decls[a.index]
+        var scope = List<Scoped>.new()
+        match decl {
+            ast::Decl.Struct => {
+                scope = type_params(decl.value.params, units[a.unit].src, a.unit, mut store)
+            }
+            ast::Decl.Enum => {
+                scope = type_params(decl.value.params, units[a.unit].src, a.unit, mut store)
+            }
+            _ => {}
+        }
+        if scope.len() > 0 {
+            var r: TypeRow = store.row(i).clone()
+            r.generic = i
+            r.args = List<checked::Type>.new()
+            for p in scope {
+                r.args->push(p.type)
+            }
+            r.open = true
+            store->edit(i, own r)
+        }
+        scopes->push(own scope)
+    }
+
+    // The constants' written types, before the fields, whose arrays may
+    // take their length from one. Their values are the constant checker's.
+    for k, u in units {
+        for decl in u.file.decls {
+            match decl {
+                ast::Decl.Const => {
+                    let written: ?ast::Name = decl.value.type_name
+                    if written != null {
+                        let w = WrittenType{
+                            text: written.text(u.src).clone(),
+                            start: written.start,
+                            at: TypeAt.Local,
+                            file: u32(k),
+                        }
+                        w.resolve(u.src, [], mut d, mut store, mut diags)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for j, a in at {
+        let decl: ast::Decl = units[a.unit].file.decls[a.index]
+        match decl {
+            ast::Decl.Alias => {
+                d->expand_alias(
+                    first + u32(j),
+                    units[a.unit].src,
+                    decl.value.target.start,
+                    mut store,
+                    mut diags,
+                )
+            }
+            _ => {}
+        }
+    }
+
+    d.targets = Map<u32, WrittenType>.new()
+    d.alias_sources = Map<u32, diag::Source>.new()
+
+    // The fields, of a struct and of each variant of an enum.
+    for j, a in at {
+        let i: u32 = first + u32(j)
+        let decl: ast::Decl = units[a.unit].file.decls[a.index]
+        let src: diag::Source = units[a.unit].src
+        let file = u32(a.unit)
+        match decl {
+            ast::Decl.Struct => {
+                let fields: List<Field> = struct_types(
+                    decl.value,
+                    src,
+                    file,
+                    scopes[j],
+                    mut d,
+                    mut store,
+                    mut diags,
+                )
+                var r: TypeRow = store.row(i).clone()
+                r.fields = own fields
+                store->edit(i, own r)
+            }
+            ast::Decl.Enum => {
+                let variants: List<Variant> = enum_types(
+                    decl.value,
+                    src,
+                    file,
+                    scopes[j],
+                    mut d,
+                    mut store,
+                    mut diags,
+                )
+                var r: TypeRow = store.row(i).clone()
+                r.variants = own variants
+                store->edit(i, own r)
+            }
+            _ => {}
+        }
+    }
+    store->fill_pending(first)
+}
+
+/// A row per type parameter of a declaration in `src`, the package's file
+/// `unit`: each a type of its own until an instance puts a type argument in
+/// its place.
+fn type_params(
+    params: []ast::TypeParam,
+    src: diag::Source,
+    unit: usize,
+    store: mut TypeStore,
+) List<Scoped> {
+    var out = List<Scoped>.new()
+    for p in params {
+        let name: String = p.name.text(src)
+        let t: checked::Type = store->append(
+            TypeRow{
+                name: name.clone(),
+                src: SourceRef.File{ index: u32(unit) },
+                name_start: p.name.start,
+                line: src.line_col(p.name.start).line,
+                in_test_file: is_test_file(src.name),
+                is_error: declares_error_bound(p.constraints),
+                param: true,
+                open: true,
+                ..
+            },
+        )
+        out->push(Scoped{ name: name.clone(), type: t })
+    }
+    return out
+}
+
+fn declares_error_bound(paths: []ast::Path) bool {
+    for p in paths {
+        if p.text == "std::Error" {
+            return true
+        }
+    }
+    return false
+}
+
+/// Expands a bare alias name at the lookup that needs it. In particular,
+/// any earlier arguments have already been resolved and any rows they made
+/// already have their IDs. Aliases do not inherit the caller's type scope.
+pub fn (d: mut Declared)->expand_alias(
+    i: u32,
+    reader: diag::Source,
+    start: u32,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?checked::Type {
+    let cached: ?checked::Type = d.alias(i)
+    if cached != null {
+        return cached
+    }
+    let target: ?WrittenType = d.targets.get(i)
+    if target == null {
+        return null
+    }
+    let name: String = (store.row(i).declared_name ?? store.row(i).name).clone()
+    if d.expanding.contains(i) {
+        diags->add(
+            reader,
+            start,
+            "type-alias-cycle",
+            "expanding the type alias `${name}` reaches it again",
+            "give one alias a target that does not refer back to it; for recursive data, declare a struct or enum with an `indirect` field",
+        )
+        return checked::ERR
+    }
+    let w: WrittenType = target.clone()
+    let file: ?diag::Source = d.alias_sources.get(w.file)
+    if file == null {
+        panic("an alias has no source")
+    }
+    let src: diag::Source = file.clone()
+    d.expanding->push(i)
+    let before: usize = diags.items.len()
+    let t: checked::Type = w.resolve(src, [], mut d, mut store, mut diags)
+    d.expanding->pop()
+    d.aliases->put(i, t)
+    // An error at a name of the target says whose target it is.
+    for k in before..<diags.items.len() {
+        let named: bool = (
+            diags.items[k].name != "type-alias-cycle"
+            && diags.items[k].name != "private-in-pub"
+            && diags.items[k].file == src.name
+            && w.names_at(src, diags.items[k].line, diags.items[k].col)
+        )
+        if named {
+            diags.items[k].message = "the target of type alias `${name}`: ${diags.items[k].message}"
+        }
+    }
+    return t
+}
+
+/// Whether a name of `w`'s spelling starts at `line` and `col` of `src`.
+fn (w: WrittenType).names_at(src: diag::Source, line: u32, col: u32) bool {
+    let bytes: []u8 = w.text
+    for k in 0..<bytes.len() {
+        if is_path_byte(bytes[k]) && (k == 0 || !is_path_byte(bytes[k - 1])) {
+            let at: diag::LineCol = src.line_col(w.start + u32(k))
+            if at.line == line && at.col == col {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn is_path_byte(b: u8) bool {
+    return (
+        (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 58
+    )
+}
