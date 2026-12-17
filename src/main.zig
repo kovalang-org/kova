@@ -447,8 +447,8 @@ pub fn runReported(arena: Allocator, io: Io, env: *std.process.Environ.Map, out:
         };
         return 0;
     }
-    if (args.len == 4 and std.mem.eql(u8, args[1], "--internal-replay-system")) {
-        @import("driver/system_fixture.zig").replay(arena, io, args[2], args[3], err_out) catch |err| {
+    if ((args.len == 4 or args.len == 5) and std.mem.eql(u8, args[1], "--internal-replay-system")) {
+        @import("driver/system_fixture.zig").replay(arena, io, args[2], args[3], if (args.len == 5) args[4] else null, err_out) catch |err| {
             err_out.print("system link fixture: {s}\n", .{@errorName(err)}) catch {};
             return 1;
         };

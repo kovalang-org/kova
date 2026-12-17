@@ -36,6 +36,8 @@ const Object = struct {
         side: []const u8,
         /// `std`'s C of a module, by its directory under `std/`.
         std: []const u8,
+        /// `std`'s C of every module, the install's one archive (macOS).
+        std_archive,
     },
     bytes: []const u8,
 };
@@ -74,6 +76,7 @@ pub const Link = struct {
     defining: []const Defining,
     std_objs: []const []const u8,
     std_calls: []const bool,
+    std_archive: bool,
     linked: std.process.RunResult,
 };
 
@@ -106,13 +109,19 @@ fn save(sink: wire.Sink, index: usize, link: Link) !void {
         .side => |h| .{ .side = h.shown },
         else => return error.UnknownObject,
     });
-    var k: usize = 0;
-    for (link.std_calls, std_c_slots.modules) |called, module| if (called) {
-        if (k == link.std_objs.len) return error.UnknownObject;
-        try add(a, sink.io, &objects, &places, link.std_objs[k], .{ .std = module });
-        k += 1;
-    };
-    if (k != link.std_objs.len) return error.UnknownObject;
+    if (link.std_archive) {
+        // The install's one archive of every module's C.
+        if (link.std_objs.len > 1) return error.UnknownObject;
+        if (link.std_objs.len == 1) try add(a, sink.io, &objects, &places, link.std_objs[0], .std_archive);
+    } else {
+        var k: usize = 0;
+        for (link.std_calls, std_c_slots.modules) |called, module| if (called) {
+            if (k == link.std_objs.len) return error.UnknownObject;
+            try add(a, sink.io, &objects, &places, link.std_objs[k], .{ .std = module });
+            k += 1;
+        };
+        if (k != link.std_objs.len) return error.UnknownObject;
+    }
     const args = try a.alloc(Arg, link.argv.len);
     for (link.argv, args, 0..) |word, *arg, i| arg.* = for (places.items) |p| {
         if (std.mem.eql(u8, p.path, word)) break p.arg;
@@ -168,9 +177,11 @@ fn outcome(a: A, linked: std.process.RunResult, places: []const Place) !Outcome 
 }
 
 /// Writes `dir/kova-code.o` from the recorded request, then reruns the recorded link in `dir`
-/// with the recorded objects, its executable `dir/program`; fails where the driver's result
-/// differs from the recorded one.
-pub fn replay(a: A, io: Io, path: []const u8, dir: []const u8, err_out: *Io.Writer) !void {
+/// with the recorded objects, its executable `dir/program` or `dir/product/name`; fails
+/// where the driver's result differs from the recorded one. Apple's linker signs the
+/// executable under its file name, so a replay that is to match the build's names it as
+/// the build did, in a separate directory so the name cannot collide with a link input.
+pub fn replay(a: A, io: Io, path: []const u8, dir: []const u8, name: ?[]const u8, err_out: *Io.Writer) !void {
     const cwd = Io.Dir.cwd();
     const bytes = try cwd.readFileAlloc(io, path, a, .limited(1024 * 1024 * 1024));
     var d = try wire.Decoder.open(a, bytes, ksx.layout);
@@ -187,11 +198,20 @@ pub fn replay(a: A, io: Io, path: []const u8, dir: []const u8, err_out: *Io.Writ
     for (aliases) |row| try ns.aliases.put(a, row.name, row.alias);
     var object: Io.Writer.Allocating = .init(a);
     try system_cc.writeObject(a, .{ .fragments = fragments }, req.target, &ns, req.sanitizer, &object.writer);
-    try cwd.createDirPath(io, dir);
+    const output = if (name) |n| output: {
+        if (n.len == 0 or std.mem.eql(u8, n, ".") or std.mem.eql(u8, n, "..") or !std.mem.eql(u8, std.fs.path.basename(n), n))
+            return error.BadOutputName;
+        const product = try std.fs.path.join(a, &.{ dir, "product" });
+        try cwd.createDirPath(io, product);
+        break :output try std.fs.path.join(a, &.{ product, n });
+    } else output: {
+        try cwd.createDirPath(io, dir);
+        break :output try std.fs.path.join(a, &.{ dir, "program" });
+    };
     var places: std.ArrayList(Place) = .empty;
     const kova = try std.fs.path.join(a, &.{ dir, "kova-code.o" });
     try cwd.writeFile(io, .{ .sub_path = kova, .data = object.written() });
-    try places.appendSlice(a, &.{ .{ .path = try std.fs.path.join(a, &.{ dir, "program" }), .arg = .output }, .{ .path = kova, .arg = .kova } });
+    try places.appendSlice(a, &.{ .{ .path = output, .arg = .output }, .{ .path = kova, .arg = .kova } });
     for (objects, 0..) |o, i| {
         const at = try std.fmt.allocPrint(a, "{s}/object-{d}.o", .{ dir, i });
         try cwd.writeFile(io, .{ .sub_path = at, .data = o.bytes });

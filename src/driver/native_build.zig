@@ -263,7 +263,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
         if (!macos) try link.appendSlice(a, &cflags.libm);
     }
     var linked = try temp.run(a, io, .{ .argv = link.items });
-    if (@import("../seam_wire.zig").active) |sink| if (other == null and !macos)
+    if (@import("../seam_wire.zig").active) |sink| if (other == null)
         @import("system_fixture.zig").record(sink, .{
             .request = .{ .target = target, .sanitizer = sanitizer_mode, .checked_heap = checked_heap, .entry = entry },
             .fragments = laid.fragments,
@@ -278,6 +278,7 @@ fn compileWith(a: Allocator, io: Io, env: *std.process.Environ.Map, out: *Io.Wri
             .defining = defining,
             .std_objs = std_objs,
             .std_calls = &std_calls,
+            .std_archive = darwin != null,
             .linked = linked,
         });
     // The static library members the link took, by Apple's `-why_load`: Apple's linker only

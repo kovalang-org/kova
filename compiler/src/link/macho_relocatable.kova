@@ -1,0 +1,831 @@
+//! Mach-O relocatable object (`MH_OBJECT`) writer for selected arm64 code,
+//! not a linker: Apple's `ld` links it with the runtime's and `std`'s
+//! archives and `libSystem`. As the ELF writer, it takes the real C
+//! spellings at the ABI boundary from the caller (`ObjectNames`) and adds the
+//! target's symbol prefix (`_`) to each; other qualified names are
+//! object-local, display names with the same prefix.
+//!
+//! Fragments' sections of a kind are laid out one after another in one
+//! Mach-O section, each starting at a symbol of its own, and the header says
+//! `MH_SUBSECTIONS_VIA_SYMBOLS`: each fragment section is one atom of `ld`,
+//! kept or dead-stripped whole. A fixup names that symbol and the target's
+//! offset in the section as an addend (`ARM64_RELOC_ADDEND` before a branch
+//! or a page fixup, the field's bytes for a pointer or a difference), never a
+//! symbol inside a fragment section, so `ld` never splits one: a body's data
+//! holds offsets between its own pieces. An address the code takes of a
+//! function the object doesn't define goes through its GOT slot (`adrp` +
+//! `ldr`), as a `libSystem` function can't be reached otherwise; `ld`
+//! relaxes it back to `adrp` + `add` where the definition is the image's
+//! own.
+//!
+//! The file: the header and load commands, each section's bytes at its
+//! address past them, then the relocations, symbols and their names. The
+//! sections' bytes are copied once, into the file, and their fixups' fields
+//! rewritten there.
+
+import kova_selfhost::abi
+import kova_selfhost::image
+
+/// The object's sections, in file order; fragments' sections of the same
+/// kind share one.
+const OUT_TEXT: usize = 0
+const OUT_CONST: usize = 1
+/// The development PC table's rows: a row stays exactly while what it
+/// references, its code, does (`S_ATTR_LIVE_SUPPORT`, as `__eh_frame`).
+const OUT_KOVA_PC: usize = 2
+/// Read-only once `dyld` has written its pointers.
+const OUT_DATA_CONST: usize = 3
+const OUT_DATA: usize = 4
+const OUT_BSS: usize = 5
+const OUT_COUNT: usize = 6
+const OUT_SEGMENTS: [6]String = ["__TEXT", "__TEXT", "__TEXT", "__DATA_CONST", "__DATA", "__DATA"]
+const OUT_NAMES: [6]String = ["__text", "__const", "__kova_pc", "__const", "__data", "__bss"]
+const S_ATTR_LIVE_SUPPORT: u32 = 0x0800_0000
+const OUT_FLAGS: [6]u32 = [S_CODE, S_REGULAR, S_ATTR_LIVE_SUPPORT, S_REGULAR, S_REGULAR, S_ZEROFILL]
+
+const ARM64_RELOC_UNSIGNED: u8 = 0
+const ARM64_RELOC_SUBTRACTOR: u8 = 1
+const ARM64_RELOC_BRANCH26: u8 = 2
+const ARM64_RELOC_PAGE21: u8 = 3
+const ARM64_RELOC_PAGEOFF12: u8 = 4
+const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5
+const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6
+const ARM64_RELOC_ADDEND: u8 = 10
+
+/// The symbol table's groups, in its order.
+const GROUP_LOCAL: usize = 0
+const GROUP_DEFINED: usize = 1
+const GROUP_UNDEFINED: usize = 2
+const NO_SYMBOL: u32 = u32.MAX
+const NLIST_SIZE: u64 = 16
+const COMMANDS_FIXED: u64 = SEGMENT_COMMAND_SIZE + 24 + 24 + 80
+
+struct MachoSymbol {
+    /// Its name, a run of the writer's name pool.
+    name: usize,
+    name_len: usize,
+    group: usize,
+    /// Its index among its group's symbols.
+    rank: u32,
+    out: usize = 0,
+    offset: u64 = 0,
+    /// Kept by a dead-stripping link though nothing in the image references
+    /// it: an export.
+    no_dead_strip: bool = false,
+}
+
+/// A fixup's target: a symbol of the object and the offset from it.
+struct MachoTarget {
+    symbol: u32 = NO_SYMBOL,
+    offset: u64 = 0,
+}
+
+/// Where a fragment section is: its object section and offset there, and
+/// the packet's bytes it holds.
+struct MachoPlace {
+    out: usize,
+    offset: u64,
+    bytes: image::Span,
+}
+
+struct MachoReloc {
+    address: u32,
+    /// `NO_SYMBOL` for an `ARM64_RELOC_ADDEND`, whose `addend` it holds.
+    symbol: u32,
+    addend: u32 = 0,
+    pcrel: bool = false,
+    length: u8 = 2,
+    kind: u8,
+}
+
+struct MachoOut {
+    size: u64 = 0,
+    alignment_log: u8 = 0,
+    relocs: List<MachoReloc> = List<MachoReloc>.new(),
+}
+
+/// The object's sections and symbols as they are made.
+struct MachoObject {
+    outs: List<MachoOut> = List<MachoOut>.new(),
+    symbols: List<MachoSymbol> = List<MachoSymbol>.new(),
+    names: List<u8> = List<u8>.new(),
+    counts: [3]u32 = [0, 0, 0],
+}
+
+fn (o: mut MachoObject)->add(
+    group: usize,
+    name: []u8,
+    out: usize,
+    offset: u64,
+    no_dead_strip: bool,
+) u32 {
+    let id = u32(o.symbols.len())
+    o.symbols->push(
+        MachoSymbol{
+            name: o.names.len(),
+            name_len: name.len(),
+            group: group,
+            rank: o.counts[group],
+            out: out,
+            offset: offset,
+            no_dead_strip: no_dead_strip,
+        },
+    )
+    o.names->append(name)
+    o.counts[group] += 1
+    return id
+}
+
+fn (o: MachoObject).name(id: u32) []u8 in o {
+    let s: MachoSymbol = o.symbols[usize(id)]
+    return o.names[s.name..<(s.name + s.name_len)]
+}
+
+/// A symbol's index in the object's table: locals, then definitions, then
+/// the undefined.
+fn (o: MachoObject).final(id: u32) u32 {
+    let s: MachoSymbol = o.symbols[usize(id)]
+    var before: u32 = 0
+    for g in 0..<s.group {
+        before += o.counts[g]
+    }
+    return before + s.rank
+}
+
+/// `r`, after an `ARM64_RELOC_ADDEND` of `addend` where it isn't 0: a
+/// branch's or a page's field holds none of it.
+fn paired(relocs: mut List<MachoReloc>, addend: i64, r: MachoReloc) !ObjectError {
+    if addend != 0 {
+        if addend < -(i64(1) << 23) || addend >= (i64(1) << 23) {
+            return ObjectError.Unsupported
+        }
+        relocs->push(
+            MachoReloc{
+                address: r.address,
+                symbol: NO_SYMBOL,
+                addend: u32(u64.wrap(addend) & 0xff_ffff),
+                kind: ARM64_RELOC_ADDEND,
+                ..
+            },
+        )
+    }
+    relocs->push(r)
+}
+
+fn put_word(out: mut List<u8>, at: usize, x: u32) {
+    out[at..<(at + 4)] = u32.to_little_endian(x)
+}
+
+/// An arm64 `MH_OBJECT` of `p`'s fragments, its external names spelled by
+/// `names` behind Mach-O's `_`. Nothing is returned on refusal.
+pub fn write_macho_object(p: image::Packet<image::Image>, names: ObjectNames) List<u8>!ObjectError {
+    let im: image::Image = p.rows
+    let fragments: []image::Fragment = im.fragments()
+    var o = MachoObject{ .. }
+    for _ in 0..<OUT_COUNT {
+        o.outs->push(MachoOut{ .. })
+    }
+    // Per fragment section, its place and the symbol at its start; per
+    // fragment symbol, its target. One run of each per fragment.
+    var firsts = List<usize>.new()
+    var places = List<MachoPlace>.new()
+    var starts = List<u32>.new()
+    var symbol_firsts = List<usize>.new()
+    var targets = List<MachoTarget>.new()
+    let pointer: u16 = abi::ArmFixup.Abs64.tag()
+    for f in fragments {
+        firsts->push(places.len())
+        symbol_firsts->push(targets.len())
+        for _ in im.symbols(f) {
+            targets->push(MachoTarget{ .. })
+        }
+        let fixups: []image::Fixup = im.fixups(f)
+        for i, s in im.sections(f) {
+            var pointers = false
+            for fix in fixups {
+                if usize(fix.section) == i && fix.kind == pointer {
+                    pointers = true
+                    break
+                }
+            }
+            if s.storage != image::Storage.Ordinary {
+                return ObjectError.Unsupported
+            }
+            if s.pc_table && (s.permissions != image::Permissions.ReadOnly || pointers) {
+                return ObjectError.InvalidImage
+            }
+            if (
+                s.zero_fill != 0
+                && (s.bytes.len != 0 || pointers || s.permissions != image::Permissions.Writable)
+            ) {
+                return ObjectError.Unsupported
+            }
+            var out: usize = OUT_DATA
+            if s.pc_table {
+                out = OUT_KOVA_PC
+            } else {
+                match s.permissions {
+                    image::Permissions.Code => {
+                        if pointers {
+                            return ObjectError.InvalidImage
+                        }
+                        out = OUT_TEXT
+                    }
+                    image::Permissions.ReadOnly => {
+                        if pointers {
+                            out = OUT_DATA_CONST
+                        } else {
+                            out = OUT_CONST
+                        }
+                    }
+                    image::Permissions.Writable => {
+                        if s.zero_fill != 0 {
+                            out = OUT_BSS
+                        }
+                    }
+                }
+            }
+            if s.alignment_log > o.outs[out].alignment_log {
+                o.outs[out].alignment_log = s.alignment_log
+            }
+            let offset: u64 = align_forward(o.outs[out].size, u64(1) << u64(s.alignment_log))
+            places->push(MachoPlace{ out: out, offset: offset, bytes: s.bytes })
+            starts->push(NO_SYMBOL)
+            o.outs[out].size = offset + u64(s.bytes.len) + s.zero_fill
+        }
+    }
+
+    // A symbol at the start of each fragment section: the C name a
+    // definition there has, else its body's display name, else a temporary
+    // one.
+    var globals = Map<String, u32>.new()
+    for fi, f in fragments {
+        let sections: []image::Section = im.sections(f)
+        for k, s in im.symbols(f) {
+            let range: ?image::Range = s.range()
+            if range == null {
+                continue
+            }
+            if usize(range.section) >= sections.len() {
+                return ObjectError.InvalidImage
+            }
+            let sec: image::Section = sections[usize(range.section)]
+            let size: u64 = u64(sec.bytes.len) + sec.zero_fill
+            if range.offset > size || range.size > size - range.offset {
+                return ObjectError.InvalidImage
+            }
+            var exported = false
+            var qualified: ?image::Name = null
+            match s.linkage {
+                image::Linkage.Global => qualified = s.linkage.definition.name
+                image::Linkage.Exported => {
+                    qualified = s.linkage.definition.name
+                    exported = true
+                }
+                _ => {}
+            }
+            if qualified == null {
+                continue
+            }
+            let label: ?String = names.external(
+                p.bytes(qualified.scope),
+                p.bytes(qualified.spelling),
+            )
+            if label == null {
+                continue
+            }
+            // A second symbol in a fragment section would split its atom,
+            // and `ld` may strip or move the part before it: a symbol inside
+            // it, or a second C name at its start, which would leave the
+            // first an empty atom of its own.
+            let at: usize = firsts[fi] + usize(range.section)
+            if range.offset != 0 || starts[at] != NO_SYMBOL {
+                return ObjectError.Unsupported
+            }
+            let name: String = "_${label}"
+            if globals.contains(name) {
+                return ObjectError.InvalidImage
+            }
+            let place: MachoPlace = places[at]
+            let id: u32 = o->add(GROUP_DEFINED, name, place.out, place.offset, exported)
+            globals->put(own name, id)
+            targets[symbol_firsts[fi] + k] = MachoTarget{ symbol: id, .. }
+            starts[at] = id
+        }
+    }
+    for fi, f in fragments {
+        let sections: []image::Section = im.sections(f)
+        for s in im.symbols(f) {
+            var qualified: ?image::Name = null
+            match s.linkage {
+                image::Linkage.Global => qualified = s.linkage.definition.name
+                image::Linkage.Exported => qualified = s.linkage.definition.name
+                _ => {}
+            }
+            if qualified == null {
+                continue
+            }
+            let range: ?image::Range = s.range()
+            if range == null {
+                continue
+            }
+            let at: usize = firsts[fi] + usize(range.section)
+            if (
+                sections[usize(range.section)].permissions != image::Permissions.Code
+                || range.offset != 0
+                || starts[at] != NO_SYMBOL
+            ) {
+                continue
+            }
+            // A body's local symbol is the name a debugger and a crash
+            // report show. It takes the C names' prefix, as clang gives a
+            // `static` function's: a name starting with `l` or `L` is the
+            // linker's own, which `ld` leaves out of the executable.
+            var display = List<u8>.from("_")
+            display->append(p.elf_name(qualified))
+            let place: MachoPlace = places[at]
+            starts[at] = o->add(GROUP_LOCAL, display, place.out, place.offset, false)
+        }
+    }
+    var temporary: u32 = 0
+    for fi, f in fragments {
+        for i, s in im.sections(f) {
+            let at: usize = firsts[fi] + i
+            if starts[at] != NO_SYMBOL || u64(s.bytes.len) + s.zero_fill == 0 {
+                continue
+            }
+            let name: String = "ltmp${temporary}"
+            let place: MachoPlace = places[at]
+            starts[at] = o->add(GROUP_LOCAL, name, place.out, place.offset, false)
+            temporary += 1
+        }
+    }
+    for fi, f in fragments {
+        for k, s in im.symbols(f) {
+            let t: usize = symbol_firsts[fi] + k
+            let range: ?image::Range = s.range()
+            if targets[t].symbol != NO_SYMBOL || range == null {
+                continue
+            }
+            // An empty section has no symbol: a fixup naming one is refused.
+            let start: u32 = starts[firsts[fi] + usize(range.section)]
+            if start != NO_SYMBOL {
+                targets[t] = MachoTarget{ symbol: start, offset: range.offset }
+            }
+        }
+    }
+    // Each qualified name a fragment defines (by its ID in `bindings`), to
+    // its target.
+    var bindings = Names.new()
+    var bound = List<MachoTarget>.new()
+    for fi, f in fragments {
+        for k, s in im.symbols(f) {
+            var qualified: ?image::Name = null
+            match s.linkage {
+                image::Linkage.Global => qualified = s.linkage.definition.name
+                image::Linkage.Exported => qualified = s.linkage.definition.name
+                _ => {}
+            }
+            if qualified == null {
+                continue
+            }
+            let scope: []u8 = p.bytes(qualified.scope)
+            let spelling: []u8 = p.bytes(qualified.spelling)
+            let t: MachoTarget = targets[symbol_firsts[fi] + k]
+            if bindings.find(scope, spelling) != null || t.symbol == NO_SYMBOL {
+                return ObjectError.InvalidImage
+            }
+            bindings->intern(scope, spelling)
+            bound->push(t)
+        }
+    }
+    // Imports: a definition of the image, else an undefined symbol by its C
+    // name.
+    for fi, f in fragments {
+        for k, s in im.symbols(f) {
+            match s.linkage {
+                image::Linkage.Imported => {
+                    // Generated code imports functions and the hash seed's
+                    // word, never thread-local storage.
+                    if s.storage != image::Storage.Ordinary {
+                        return ObjectError.InvalidImage
+                    }
+                    let n: image::Name = s.linkage.name
+                    let t: usize = symbol_firsts[fi] + k
+                    let binding: ?u32 = bindings.find(p.bytes(n.scope), p.bytes(n.spelling))
+                    if binding != null {
+                        targets[t] = bound[usize(binding)]
+                        continue
+                    }
+                    let label: ?String = names.external(p.bytes(n.scope), p.bytes(n.spelling))
+                    if label == null {
+                        return ObjectError.InvalidImage
+                    }
+                    let name: String = "_${label}"
+                    var id: ?u32 = globals.get(name)
+                    if id == null {
+                        let made: u32 = o->add(GROUP_UNDEFINED, name, 0, 0, false)
+                        globals->put(own name, made)
+                        id = made
+                    }
+                    targets[t] = MachoTarget{ symbol: id, .. }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Each present section's address and number.
+    var present = List<usize>.new()
+    var numbers: [6]u8 = [0, 0, 0, 0, 0, 0]
+    var addresses: [6]u64 = [0, 0, 0, 0, 0, 0]
+    var vm: u64 = 0
+    for out in 0..<OUT_COUNT {
+        let s: MachoOut = o.outs[out]
+        if s.size == 0 {
+            continue
+        }
+        vm = align_forward(vm, u64(1) << u64(s.alignment_log))
+        addresses[out] = vm
+        vm += s.size
+        present->push(out)
+        numbers[out] = u8(present.len())
+    }
+    let commands: u64 = COMMANDS_FIXED + SECTION_SIZE * u64(present.len())
+    let base: u64 = align_forward(HEADER_SIZE + commands, 16)
+    var file_end: u64 = base
+    var written_end: u64 = HEADER_SIZE + commands
+    for out in present {
+        if out != OUT_BSS {
+            file_end = base + addresses[out] + o.outs[out].size
+            written_end = file_end
+        }
+    }
+    // The header and load commands, written last over their place; each
+    // section's bytes at its address past them.
+    var bytes = List<u8>.new()
+    pad_to(mut bytes, written_end)
+    for place in places {
+        if place.bytes.len != 0 {
+            let at = usize(base + addresses[place.out] + place.offset)
+            bytes[at..<(at + usize(place.bytes.len))] = p.bytes(place.bytes)
+        }
+    }
+    pad_to(mut bytes, align_forward(written_end, 8))
+
+    // Each fixup as relocations, its field rewritten to hold what they
+    // don't say.
+    for fi, f in fragments {
+        let sections: []image::Section = im.sections(f)
+        let symbols: []image::Symbol = im.symbols(f)
+        for fix in im.fixups(f) {
+            if usize(fix.section) >= sections.len() || usize(fix.symbol) >= symbols.len() {
+                return ObjectError.InvalidImage
+            }
+            let place: MachoPlace = places[firsts[fi] + usize(fix.section)]
+            let len = u64(sections[usize(fix.section)].bytes.len)
+            let target: MachoTarget = targets[symbol_firsts[fi] + usize(fix.symbol)]
+            if target.symbol == NO_SYMBOL {
+                return ObjectError.InvalidImage
+            }
+            let address: ?i32 = i32.checked(place.offset + fix.offset)
+            if address == null {
+                return ObjectError.Unsupported
+            }
+            let addend: i64 = fix.addend + i64(target.offset)
+            let external: bool = o.symbols[usize(target.symbol)].group == GROUP_UNDEFINED
+            let kind: ?abi::ArmFixup = abi::ArmFixup.from_tag(fix.kind)
+            if kind == null {
+                return ObjectError.Unsupported
+            }
+            let width: u64
+            if kind == abi::ArmFixup.Abs64 || kind == abi::ArmFixup.Prel64 {
+                width = 8
+            } else {
+                width = 4
+            }
+            if fix.offset > len || width > len - fix.offset {
+                return ObjectError.InvalidImage
+            }
+            if width == 4 && kind != abi::ArmFixup.Prel32 && place.out != OUT_TEXT {
+                return ObjectError.InvalidImage
+            }
+            let field = usize(base + addresses[place.out]) + usize(address)
+            let instruction: u32 = u32.from_little_endian(bytes[field..<(field + 4)])
+            let reloc_address = u32(address)
+            let relocs: mut List<MachoReloc> = mut o.outs[place.out].relocs
+            if kind == abi::ArmFixup.Call26 {
+                if external && addend != 0 {
+                    return ObjectError.Unsupported
+                }
+                try paired(
+                    mut relocs,
+                    addend,
+                    MachoReloc{
+                        address: reloc_address,
+                        symbol: target.symbol,
+                        pcrel: true,
+                        kind: ARM64_RELOC_BRANCH26,
+                        ..
+                    },
+                )
+                put_word(mut bytes, field, instruction & 0xfc00_0000)
+            } else if kind == abi::ArmFixup.AdrPrelPgHi21 || kind == abi::ArmFixup.AdrPrelPgHi21Nc {
+                if external && addend != 0 {
+                    return ObjectError.Unsupported
+                }
+                let page: u8
+                if external {
+                    page = ARM64_RELOC_GOT_LOAD_PAGE21
+                } else {
+                    page = ARM64_RELOC_PAGE21
+                }
+                try paired(
+                    mut relocs,
+                    addend,
+                    MachoReloc{
+                        address: reloc_address,
+                        symbol: target.symbol,
+                        pcrel: true,
+                        kind: page,
+                        ..
+                    },
+                )
+                put_word(mut bytes, field, instruction & 0x9f00_001f)
+            } else if (
+                kind == abi::ArmFixup.AddAbsLo12Nc
+                || kind == abi::ArmFixup.Ldst8AbsLo12Nc
+                || kind == abi::ArmFixup.Ldst16AbsLo12Nc
+                || kind == abi::ArmFixup.Ldst32AbsLo12Nc
+                || kind == abi::ArmFixup.Ldst64AbsLo12Nc
+                || kind == abi::ArmFixup.Ldst128AbsLo12Nc
+            ) {
+                let cleared: u32 = instruction & ~(u32(0xfff) << 10)
+                if external {
+                    // `add xd, xn, #lo12` of a function elsewhere becomes
+                    // `ldr xd, [xn, #lo12]` of its GOT slot.
+                    if (
+                        kind != abi::ArmFixup.AddAbsLo12Nc
+                        || addend != 0
+                        || (instruction & 0xffc0_0000) != 0x9100_0000
+                    ) {
+                        return ObjectError.Unsupported
+                    }
+                    relocs->push(
+                        MachoReloc{
+                            address: reloc_address,
+                            symbol: target.symbol,
+                            kind: ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+                            ..
+                        },
+                    )
+                    put_word(mut bytes, field, 0xf940_0000 | (cleared & 0x3ff))
+                } else {
+                    try paired(
+                        mut relocs,
+                        addend,
+                        MachoReloc{
+                            address: reloc_address,
+                            symbol: target.symbol,
+                            kind: ARM64_RELOC_PAGEOFF12,
+                            ..
+                        },
+                    )
+                    put_word(mut bytes, field, cleared)
+                }
+            } else if kind == abi::ArmFixup.Abs64 {
+                if place.out == OUT_TEXT {
+                    return ObjectError.InvalidImage
+                }
+                relocs->push(
+                    MachoReloc{
+                        address: reloc_address,
+                        symbol: target.symbol,
+                        length: 3,
+                        kind: ARM64_RELOC_UNSIGNED,
+                        ..
+                    },
+                )
+                bytes[field..<(field + 8)] = i64.to_little_endian(addend)
+            } else if kind == abi::ArmFixup.Prel32 || kind == abi::ArmFixup.Prel64 {
+                // The target less the field's fragment section's start, plus
+                // the field's bytes: the addend less the field's offset in
+                // that section.
+                let start: u32 = starts[firsts[fi] + usize(fix.section)]
+                if start == NO_SYMBOL {
+                    return ObjectError.InvalidImage
+                }
+                let length: u8
+                if kind == abi::ArmFixup.Prel64 {
+                    length = 3
+                } else {
+                    length = 2
+                }
+                relocs->push(
+                    MachoReloc{
+                        address: reloc_address,
+                        symbol: start,
+                        length: length,
+                        kind: ARM64_RELOC_SUBTRACTOR,
+                        ..
+                    },
+                )
+                relocs->push(
+                    MachoReloc{
+                        address: reloc_address,
+                        symbol: target.symbol,
+                        length: length,
+                        kind: ARM64_RELOC_UNSIGNED,
+                        ..
+                    },
+                )
+                let value: i64 = addend - i64(fix.offset)
+                if kind == abi::ArmFixup.Prel64 {
+                    bytes[field..<(field + 8)] = i64.to_little_endian(value)
+                } else {
+                    if value < -(i64(1) << 31) || value >= (i64(1) << 31) {
+                        return ObjectError.Unsupported
+                    }
+                    put_word(mut bytes, field, u32(u64.wrap(value) & 0xffff_ffff))
+                }
+            } else {
+                return ObjectError.Unsupported
+            }
+        }
+    }
+
+    // Relocations, symbols and their names.
+    var cursor: u64 = align_forward(file_end, 8)
+    var reloffs: [6]u64 = [0, 0, 0, 0, 0, 0]
+    for out in present {
+        reloffs[out] = cursor
+        cursor += 8 * u64(o.outs[out].relocs.len())
+    }
+    let symoff: u64 = cursor
+    let nsyms: u32 = o.counts[GROUP_LOCAL] + o.counts[GROUP_DEFINED] + o.counts[GROUP_UNDEFINED]
+    let stroff: u64 = symoff + u64(nsyms) * NLIST_SIZE
+    for out in present {
+        for r in o.outs[out].relocs {
+            let number: u64
+            let external: u64
+            if r.symbol != NO_SYMBOL {
+                number = u64(o.final(r.symbol))
+                if number > 0xff_ffff {
+                    return ObjectError.Unsupported
+                }
+                external = 1
+            } else {
+                number = u64(r.addend)
+                external = 0
+            }
+            let pcrel: u64
+            if r.pcrel {
+                pcrel = 1
+            } else {
+                pcrel = 0
+            }
+            push64(
+                mut bytes,
+                u64(r.address)
+                | (number << 32)
+                | (pcrel << 56)
+                | (u64(r.length) << 57)
+                | (external << 59)
+                | (u64(r.kind) << 60),
+            )
+        }
+    }
+    var strings = List<u8>.from([u8(0)])
+    for group in [GROUP_LOCAL, GROUP_DEFINED, GROUP_UNDEFINED] {
+        for id, s in o.symbols {
+            if s.group != group {
+                continue
+            }
+            push32(mut bytes, u64(strings.len()))
+            strings->append(o.name(u32(id)))
+            strings->push(0)
+            if group == GROUP_UNDEFINED {
+                bytes->push(N_EXT)  // N_UNDF
+                bytes->push(0)
+                push16(mut bytes, 0)
+                push64(mut bytes, 0)
+                continue
+            }
+            var kind: u8 = N_SECT
+            if group == GROUP_DEFINED {
+                kind |= N_EXT
+            }
+            let desc: u64
+            if s.no_dead_strip {
+                desc = u64(N_DESC_NO_DEAD_STRIP)
+            } else {
+                desc = 0
+            }
+            bytes->push(kind)
+            bytes->push(numbers[s.out])
+            push16(mut bytes, desc)
+            push64(mut bytes, addresses[s.out] + s.offset)
+        }
+    }
+    pad_to(mut strings, align_forward(u64(strings.len()), 8))
+    let strsize: u64 = u64(strings.len())
+    if stroff + strsize > u64(u32.MAX) {
+        return ObjectError.Unsupported
+    }
+    bytes->append(own strings)
+
+    var head = List<u8>.new()
+    for x in [
+        MH_MAGIC_64,
+        CPU_TYPE_ARM64,
+        0,
+        MH_OBJECT,
+        4,
+        u32(commands),
+        MH_SUBSECTIONS_VIA_SYMBOLS,
+        0,
+    ] {
+        push32(mut head, u64(x))
+    }
+    var ncmds: u32 = 0
+    var sections = List<u8>.new()
+    for out in present {
+        let s: MachoOut = o.outs[out]
+        fixed16(mut sections, OUT_NAMES[out])
+        fixed16(mut sections, OUT_SEGMENTS[out])
+        push64(mut sections, addresses[out])
+        push64(mut sections, s.size)
+        let offset: u64
+        if out != OUT_BSS {
+            offset = base + addresses[out]
+        } else {
+            offset = 0
+        }
+        let reloff: u64
+        if s.relocs.len() != 0 {
+            reloff = reloffs[out]
+        } else {
+            reloff = 0
+        }
+        for x in [
+            offset,
+            u64(s.alignment_log),
+            reloff,
+            u64(s.relocs.len()),
+            u64(OUT_FLAGS[out]),
+            0,
+            0,
+            0,
+        ] {
+            push32(mut sections, x)
+        }
+    }
+    // Every protection for the object's one unnamed segment, as Apple's
+    // assembler gives it.
+    segment_command(
+        mut head,
+        mut ncmds,
+        "",
+        0,
+        vm,
+        base,
+        file_end - base,
+        7,
+        0,
+        sections,
+        present.len(),
+    )
+    let os: u32 = min_os()
+    command(mut head, mut ncmds, LC_BUILD_VERSION, [1, os, os, 0], null)  // macOS
+    command(mut head, mut ncmds, LC_SYMTAB, [u32(symoff), nsyms, u32(stroff), u32(strsize)], null)
+    let locals: u32 = o.counts[GROUP_LOCAL]
+    let defined: u32 = o.counts[GROUP_DEFINED]
+    command(
+        mut head,
+        mut ncmds,
+        LC_DYSYMTAB,
+        [
+            0,
+            locals,
+            locals,
+            defined,
+            locals + defined,
+            o.counts[GROUP_UNDEFINED],
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        null,
+    )
+    bytes[0..<head.len()] = head
+    return bytes
+}

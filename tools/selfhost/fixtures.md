@@ -41,18 +41,18 @@ The selection fixture carries the first emitted graph and, when there is one, th
 
 ## System C link
 
-A program with `import c`, `[c]` sources or libraries, or exports is not linked by kova's own linker: kova writes one relocatable object of its code and the system C driver links it with the runtime, the program's C and `std`'s C. The capture covers that route on the host's Linux (glibc); cross-Linux and macOS links are not recorded.
+A program with `import c`, `[c]` sources or libraries, or exports is not linked by kova's own linker: kova writes one relocatable object of its code and the system C driver links it with the runtime, the program's C and `std`'s C. The capture covers that route on the host's Linux (glibc) and on macOS (Apple's `ld`); cross-Linux links are not recorded.
 
 | Input | Reader | Output checked |
 |---|---|---|
-| `system-I.ksx` (`KSX` v1) | `kova --internal-replay-system INPUT DIR` | Writes `DIR/kova-code.o` from the recorded object request; compare it with `system-I.o`, the object the build wrote. Then writes each recorded link input to `DIR/object-N.o`, runs the recorded argv through this host's C driver with `DIR/program` as its output, and compares the driver's exit status and streams with the recorded ones (the replay fails on a difference). Compare `DIR/program` with the build's executable. |
+| `system-I.ksx` (`KSX` v1) | `kova --internal-replay-system INPUT DIR [NAME]` | Writes `DIR/kova-code.o` from the recorded object request; compare it with `system-I.o`, the object the build wrote. Then writes each recorded link input to `DIR/object-N.o`, runs the recorded argv through this host's C driver with `DIR/product/NAME` (`DIR/program` if NAME is omitted) as its output, and compares the driver's exit status and streams with the recorded ones (the replay fails on a difference). Compare that file with the build's executable. Apple's linker signs an executable under its file name, so on macOS NAME is the build's executable's. |
 
 `KSX` uses the same framing as the front/core input; `fixture-schema.txt` gives its row types. Its sections, in order:
 
 1. Request (one row): target, sanitizer, checking heap, entry kind (program or tests).
 2. One run: the laid fragments the object writer took, as a count and fragments in image-wire format (as in `KSL`).
 3. The C namespace's renames as the object writer reads them, `{name, alias}` sorted by name: after the runtime's own names were taken out of it.
-4. Link inputs `{role, bytes}`, in argv order: the runtime object, then the program's C objects (a `[c]` source by package, `name@version` or empty for the package built, and path; a `c.h` side file by its header as messages name it), then `std`'s C, one object per module by its directory under `std/`. The bytes are the objects as linked: neither cache nor install paths are recorded, and the roles match the objects `duplicates` checks, so its symbol tables can be rebuilt from the bytes.
+4. Link inputs `{role, bytes}`, in argv order: the runtime object, then the program's C objects (a `[c]` source by package, `name@version` or empty for the package built, and path; a `c.h` side file by its header as messages name it), then `std`'s C, one object per module by its directory under `std/` (if linked from the macOS install, its one archive of every module, `std_archive`). The bytes are the objects as linked: neither cache nor install paths are recorded, and the roles match the objects `duplicates` checks, so its symbol tables can be rebuilt from the bytes.
 5. The driver's argv: a literal word, or the output, kova's object, or link input N. A word after the driver's own that names a path no role covers refuses the capture (`system.failed`).
 6. The driver's result: exit code (absent if it did not exit), stdout and stderr, each argv path in them replaced by `<output>`, `<kova>` or `<object N>`.
 
@@ -82,11 +82,11 @@ A pack is an install input like the std prefix image, so the fixtures name it an
 |---|---|---|---|---|---|
 | `scalar` | `seam_smoke.kova`, a branch and a call | checker, core, MIR, fragments, written link | pass | pass | pass |
 | `scalar-archive` | Same, install without runtime indexes (`--archive`) | same, and the archive walk | pass | pass | pass |
-| `c-narrow-args` | `tests/cases/c-abi/c_narrow_args_program` (`import c`, `[c]` source, exports) | checker, core, MIR, fragments; on Linux the system link (object and executable) | pass | pass, before `KSX` | pass, no `KSX` |
-| `c-narrow-args-release` | Same, `--release` | same | pass | not run | not run |
-| `c-link` | `tools/selfhost/witnesses/c_link` (`[c]` source, `libs = ["z"]`, `std::checksum`'s C) | same | pass | not run | not run |
-| `c-link-release` | Same, `--release` | same | pass | not run | not run |
-| `c-link-absent` | `tools/selfhost/witnesses/c_link_absent`, a library the linker can't find (`--link-refused`) | checker, core, MIR, fragments; the system link's object and the driver's refusal | pass | not run | not run |
+| `c-narrow-args` | `tests/cases/c-abi/c_narrow_args_program` (`import c`, `[c]` source, exports) | checker, core, MIR, fragments, the system link (object and executable) | pass | pass, before `KSX` | pass |
+| `c-narrow-args-release` | Same, `--release` | same | pass | not run | pass |
+| `c-link` | `tools/selfhost/witnesses/c_link` (`[c]` source, `libs = ["z"]`, `std::checksum`'s C) | same | pass | not run | pass |
+| `c-link-release` | Same, `--release` | same | pass | not run | pass |
+| `c-link-absent` | `tools/selfhost/witnesses/c_link_absent`, a library the linker can't find (`--link-refused`) | checker, core, MIR, fragments; the system link's object and the driver's refusal | pass | not run | pass |
 | `wide-header` | Calls to prototypes 1, 32,768 and 39,999 of a 40,000-prototype C header (`import c`) | checker, core (bound at their table positions), MIR, fragments; system link not yet replayed | pass | pass | pass |
 | `modules` | `tests/cases/modules/package` (three modules) | all five | pass | pass | pass |
 | `modules-warm` | Same, warm (`--warm`): its modules have public functions the program never calls | checker hit without replay; core from `KSW`, MIR, fragments, link equal to cold | pass | not run | not run |
@@ -104,7 +104,7 @@ A pack is an install input like the std prefix image, so the fixtures name it an
 
 The written link is ELF on Linux and Mach-O on macOS, where the product's signature and UUID are compared too. The `--warm` row launches hosted images on each host, but the harness only uses them as controls and records no hosted image.
 
-Not covered: the system C link on macOS, for another target, under a sanitizer or for a library, and the diagnostics kova renders around it; hosted images (`run`, and so the hosted pack form), test and library images, 16 KiB-page arm64 Linux (`--host linux-arm64-16k` runs it), and every graph of a large image at the MIR seam (two witnesses per image; the fragment seam compares all of them). The recorder's cost with it off was not measured. With it off, each stage checks one null pointer, while the MIR allocation hook (`mir_tape.observe`) and native emission (`Native.fragment`) check one per body.
+Not covered: the system C link for another target, under a sanitizer or for a library, and the diagnostics kova renders around it; hosted images (`run`, and so the hosted pack form), test and library images, 16 KiB-page arm64 Linux (`--host linux-arm64-16k` runs it), and every graph of a large image at the MIR seam (two witnesses per image; the fragment seam compares all of them). The recorder's cost with it off was not measured. With it off, each stage checks one null pointer, while the MIR allocation hook (`mir_tape.observe`) and native emission (`Native.fragment`) check one per body.
 
 ## Where the fixtures come from
 

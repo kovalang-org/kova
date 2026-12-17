@@ -1,0 +1,358 @@
+import std::hex
+import std::testing
+import kova_selfhost::abi
+import kova_selfhost::image
+
+/// `x` in lowercase hexadecimal, without leading zeros.
+fn hex_number(x: u64) String {
+    var bytes = List<u8>.new()
+    var started = false
+    for shift in [_]u64([56, 48, 40, 32, 24, 16, 8, 0]) {
+        let b = u8((x >> shift) & 0xff)
+        if b != 0 || started || shift == 0 {
+            bytes->push(b)
+            started = true
+        }
+    }
+    let text: String = hex::encode(bytes)
+    let t: []u8 = text
+    if t.len() > 1 && t[0] == '0' {
+        return String.over(t[1..]).clone()
+    }
+    return text
+}
+
+fn macho_symbol_name(b: []u8, stroff: usize, nlist: usize) String {
+    let at: usize = stroff + usize(mo32(b, nlist))
+    return String.over(b[at..<cstring_end(b, at, b.len())]).clone()
+}
+
+/// The object as `otool -rv` and `nm -m` show it: each section, its
+/// relocations and symbols.
+fn macho_dump(b: []u8) String {
+    var out: String = ""
+    out->append("flags ${hex_number(u64(mo32(b, 24)))}\n")
+    var sections = List<usize>.new()
+    var symoff: usize = 0
+    var nsyms: usize = 0
+    var stroff: usize = 0
+    var at: usize = 32
+    for _ in 0..<mo32(b, 16) {
+        let cmd: u32 = mo32(b, at)
+        if cmd == LC_SEGMENT_64 {
+            for k in 0..<usize(mo32(b, at + 64)) {
+                sections->push(at + 72 + 80 * k)
+            }
+        } else if cmd == LC_SYMTAB {
+            symoff = usize(mo32(b, at + 8))
+            nsyms = usize(mo32(b, at + 12))
+            stroff = usize(mo32(b, at + 16))
+        } else if cmd == LC_BUILD_VERSION {
+            out->append("macos ${hex_number(u64(mo32(b, at + 12)))}\n")
+        }
+        at += usize(mo32(b, at + 4))
+    }
+    for n, s in sections {
+        let sectname = String.over(b[s..<cstring_end(b, s, s + 16)])
+        let segname = String.over(b[(s + 16)..<cstring_end(b, s + 16, s + 32)])
+        let size: u64 = mo64(b, s + 40)
+        let flags: u32 = mo32(b, s + 64)
+        out->append(
+            "${segname},${sectname} addr ${hex_number(mo64(b, s + 32))} size ${hex_number(size)} align ${mo32(b, s + 52)} flags ${hex_number(u64(flags))}\n",
+        )
+        if (flags & 0xff) != S_ZEROFILL {
+            let offset = usize(mo32(b, s + 48))
+            out->append("  ${hex::encode(b[offset..<(offset + usize(size))])}\n")
+        }
+        let reloff = usize(mo32(b, s + 56))
+        for k in 0..<usize(mo32(b, s + 60)) {
+            let r: u64 = mo64(b, reloff + 8 * k)
+            let symbolnum: u64 = (r >> 32) & 0xff_ffff
+            out->append(
+                "  ${hex_number(r & 0xffff_ffff)} ${RELOC_NAMES[usize(r >> 60)]} pcrel ${(r >> 56) & 1} length ${(r >> 57) & 3} ",
+            )
+            if ((r >> 59) & 1) == 1 {
+                out->append("${macho_symbol_name(b, stroff, symoff + 16 * usize(symbolnum))}\n")
+            } else {
+                out->append("addend ${(i64(symbolnum) << 40) >> 40}\n")
+            }
+        }
+        for i in 0..<nsyms {
+            let sym: usize = symoff + 16 * i
+            if usize(b[sym + 5]) != n + 1 {
+                continue
+            }
+            var notes: String = ""
+            if (b[sym + 4] & N_EXT) != 0 {
+                notes = " external"
+            }
+            if (mo16(b, sym + 6) & N_DESC_NO_DEAD_STRIP) != 0 {
+                notes = "${notes} no_dead_strip"
+            }
+            out->append(
+                "  sym ${hex_number(mo64(b, sym + 8))} ${macho_symbol_name(b, stroff, sym)}${notes}\n",
+            )
+        }
+    }
+    for i in 0..<nsyms {
+        let sym: usize = symoff + 16 * i
+        if b[sym + 4] == N_EXT {
+            out->append("undefined ${macho_symbol_name(b, stroff, sym)}\n")
+        }
+    }
+    return out
+}
+
+fn scoped_name(p: mut image::Packet<image::Image>, scope: String, spelling: String) image::Name {
+    let made: image::Name!image::WireError = p->name(scope, spelling)
+    if made.error != null {
+        panic("a name doesn't fit the packet")
+    }
+    return made
+}
+
+fn packet_span(p: mut image::Packet<image::Image>, bytes: []u8) image::Span {
+    let added: image::Span!image::WireError = p->append_bytes(bytes)
+    if added.error != null {
+        panic("the bytes don't fit the packet")
+    }
+    return added
+}
+
+fn arm_fixup(
+    section: u32,
+    offset: u64,
+    symbol: u32,
+    kind: abi::ArmFixup,
+    addend: i64,
+) image::Fixup {
+    return image::Fixup{
+        section: section,
+        offset: offset,
+        symbol: symbol,
+        kind: kind.tag(),
+        addend: addend,
+    }
+}
+
+fn exported(name: image::Name, section: u32, size: u64) image::Symbol {
+    return image::Symbol{
+        linkage: image::Linkage.Exported{
+            definition: image::Definition{
+                name: name,
+                range: image::Range{ section: section, size: size, .. },
+            },
+        },
+        ..
+    }
+}
+
+test "an object Apple's ld links: calls, pages, GOT loads, pointers and differences" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let f: image::Name = scoped_name(mut p, "app", "f")
+    let main_name: image::Name = c_name(mut p, "main")
+    let ext: image::Name = c_name(mut p, "ext")
+    let kova_x: image::Name = scoped_name(mut p, "runtime", "kova_x")
+    // bl ext; adrp x0, text+2; add x0, x0; adrp x1, kova_x; add x1, x1;
+    // bl f; ret
+    let code: [7]u32 = [
+        0x9400_0000,
+        0x9000_0000,
+        0x9100_0000,
+        0x9000_0001,
+        0x9100_0021,
+        0x9400_0000,
+        0xd65f_03c0,
+    ]
+    let main_code: image::Span = packet_span(mut p, arm_code(code))
+    let hello: image::Span = packet_span(mut p, "xxhello\x00")
+    let pointers: image::Span = packet_span(mut p, [16]u8.filled(0))
+    let ret: image::Span = packet_span(mut p, arm_code([0xd65f_03c0]))
+    let rows: image::Span = packet_span(mut p, [16]u8.filled(0))
+    let main_sections = List<image::Section>.from([
+        image::Section{
+            permissions: image::Permissions.Code,
+            alignment_log: 4,
+            bytes: main_code,
+            ..
+        },
+        image::Section{ permissions: image::Permissions.ReadOnly, bytes: hello, .. },
+        image::Section{
+            permissions: image::Permissions.ReadOnly,
+            alignment_log: 3,
+            bytes: pointers,
+            ..
+        },
+    ])
+    let main_symbols = List<image::Symbol>.from([
+        exported(main_name, 0, 28),
+        image::Symbol{ linkage: image::Linkage.Imported{ name: ext }, .. },
+        image::Symbol{
+            linkage: image::Linkage.Local{ range: image::Range{ section: 1, offset: 2, size: 6 } },
+            ..
+        },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: kova_x }, .. },
+        image::Symbol{ linkage: image::Linkage.Imported{ name: f }, .. },
+    ])
+    let main_fixups = List<image::Fixup>.from([
+        arm_fixup(0, 0, 1, abi::ArmFixup.Call26, 0),
+        arm_fixup(0, 4, 2, abi::ArmFixup.AdrPrelPgHi21, 0),
+        arm_fixup(0, 8, 2, abi::ArmFixup.AddAbsLo12Nc, 0),
+        arm_fixup(0, 12, 3, abi::ArmFixup.AdrPrelPgHi21, 0),
+        arm_fixup(0, 16, 3, abi::ArmFixup.AddAbsLo12Nc, 0),
+        arm_fixup(0, 20, 4, abi::ArmFixup.Call26, 0),
+        arm_fixup(2, 0, 2, abi::ArmFixup.Abs64, 1),
+        arm_fixup(2, 8, 1, abi::ArmFixup.Abs64, 0),
+    ])
+    let callee_sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, alignment_log: 4, bytes: ret, .. },
+        image::Section{
+            permissions: image::Permissions.ReadOnly,
+            alignment_log: 2,
+            bytes: rows,
+            pc_table: true,
+            ..
+        },
+        image::Section{
+            permissions: image::Permissions.Writable,
+            alignment_log: 3,
+            zero_fill: 24,
+            ..
+        },
+    ])
+    let callee_symbols = List<image::Symbol>.from([
+        image::Symbol{
+            linkage: image::Linkage.Global{
+                definition: image::Definition{
+                    name: f,
+                    range: image::Range{ section: 0, size: 4, .. },
+                },
+            },
+            ..
+        },
+        image::Symbol{
+            linkage: image::Linkage.Local{ range: image::Range{ section: 0, size: 0, .. } },
+            ..
+        },
+    ])
+    let callee_fixups = List<image::Fixup>.from([
+        arm_fixup(1, 0, 1, abi::ArmFixup.Prel32, 0),
+        arm_fixup(1, 8, 0, abi::ArmFixup.Prel32, 4),
+    ])
+    let inlined = List<[32]u8>.new()
+    testing::expect(
+        p.rows->append_fragment(main_sections, main_symbols, main_fixups, inlined, false).error
+        == null,
+    )
+    testing::expect(
+        p.rows->append_fragment(
+            callee_sections,
+            callee_symbols,
+            callee_fixups,
+            inlined,
+            false,
+        ).error
+        == null,
+    )
+    let written: List<u8>!ObjectError = write_macho_object(p, ObjectNames.new())
+    if written.error != null {
+        panic("the object is refused")
+    }
+    let want: String = """
+        flags 2000
+        macos f0000
+        __TEXT,__text addr 0 size 24 align 4 flags 80000400
+          00000094000000900000009101000090210040f900000094c0035fd600000000c0035fd6
+          0 ARM64_RELOC_BRANCH26 pcrel 1 length 2 _ext
+          4 ARM64_RELOC_ADDEND pcrel 0 length 2 addend 2
+          4 ARM64_RELOC_PAGE21 pcrel 1 length 2 ltmp0
+          8 ARM64_RELOC_ADDEND pcrel 0 length 2 addend 2
+          8 ARM64_RELOC_PAGEOFF12 pcrel 0 length 2 ltmp0
+          c ARM64_RELOC_GOT_LOAD_PAGE21 pcrel 1 length 2 _kova_x
+          10 ARM64_RELOC_GOT_LOAD_PAGEOFF12 pcrel 0 length 2 _kova_x
+          14 ARM64_RELOC_BRANCH26 pcrel 1 length 2 _app.f
+          sym 20 _app.f
+          sym 0 _main external no_dead_strip
+        __TEXT,__const addr 24 size 8 align 0 flags 0
+          787868656c6c6f00
+          sym 24 ltmp0
+        __TEXT,__kova_pc addr 2c size 10 align 2 flags 8000000
+          0000000000000000fcffffff00000000
+          0 ARM64_RELOC_SUBTRACTOR pcrel 0 length 2 ltmp2
+          0 ARM64_RELOC_UNSIGNED pcrel 0 length 2 _app.f
+          8 ARM64_RELOC_SUBTRACTOR pcrel 0 length 2 ltmp2
+          8 ARM64_RELOC_UNSIGNED pcrel 0 length 2 _app.f
+          sym 2c ltmp2
+        __DATA_CONST,__const addr 40 size 10 align 3 flags 0
+          03000000000000000000000000000000
+          0 ARM64_RELOC_UNSIGNED pcrel 0 length 3 ltmp0
+          8 ARM64_RELOC_UNSIGNED pcrel 0 length 3 _ext
+          sym 40 ltmp1
+        __DATA,__bss addr 50 size 18 align 3 flags 1
+          sym 50 ltmp3
+        undefined _ext
+        undefined _kova_x
+
+        """
+    let got: String = macho_dump(written)
+    if got != want {
+        panic("the object differs:\n${got}")
+    }
+}
+
+test "a second C name in a fragment section is refused, as it would split the section's atom" {
+    // Inside the section, and at its start beside another.
+    for offset in [u64(4), 0] {
+        var p = image::Packet<image::Image>.new(image::Image.new())
+        let first: image::Name = c_name(mut p, "first")
+        let second: image::Name = c_name(mut p, "second")
+        let code: image::Span = packet_span(mut p, arm_code([0xd65f_03c0, 0xd65f_03c0]))
+        let sections = List<image::Section>.from([
+            image::Section{
+                permissions: image::Permissions.Code,
+                alignment_log: 2,
+                bytes: code,
+                ..
+            },
+        ])
+        let symbols = List<image::Symbol>.from([
+            exported(first, 0, 4),
+            image::Symbol{
+                linkage: image::Linkage.Exported{
+                    definition: image::Definition{
+                        name: second,
+                        range: image::Range{ section: 0, offset: offset, size: 4 },
+                    },
+                },
+                ..
+            },
+        ])
+        let fixups = List<image::Fixup>.new()
+        let inlined = List<[32]u8>.new()
+        testing::expect(
+            p.rows->append_fragment(sections, symbols, fixups, inlined, false).error == null,
+        )
+        let refused: List<u8>!ObjectError = write_macho_object(p, ObjectNames.new())
+        testing::expect(refused.error == ObjectError.Unsupported)
+    }
+}
+
+test "a fixup in an empty file-backed section is refused" {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    let sections = List<image::Section>.from([
+        image::Section{ permissions: image::Permissions.Code, .. },
+        image::Section{ permissions: image::Permissions.Writable, zero_fill: 8, .. },
+    ])
+    let symbols = List<image::Symbol>.from([
+        image::Symbol{
+            linkage: image::Linkage.Local{ range: image::Range{ section: 1, size: 8, .. } },
+            ..
+        },
+    ])
+    let fixups = List<image::Fixup>.from([arm_fixup(0, 0, 0, abi::ArmFixup.Call26, 0)])
+    testing::expect(
+        p.rows->append_fragment(sections, symbols, fixups, List<[32]u8>.new(), false).error == null,
+    )
+    let refused: List<u8>!ObjectError = write_macho_object(p, ObjectNames.new())
+    testing::expect(refused.error == ObjectError.InvalidImage)
+}

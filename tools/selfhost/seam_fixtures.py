@@ -226,10 +226,15 @@ def run(compiler, source, work, release, invalid, warm=False, archive=False, out
             # The object from the recorded request, then the recorded link of it with the
             # recorded objects, through this host's C driver, its result compared.
             out = receipt / fixture.stem
-            ok(command(side, '--internal-replay-system', fixture, out), fixture.name)
+            # Apple's linker signs an executable under its file name: on macOS the
+            # replay's is the build's. Only installs that record macOS system links
+            # reach this branch on macOS; existing Linux store keys stay valid.
+            name = products[0].name if products and sys.platform == 'darwin' else None
+            ok(command(side, '--internal-replay-system', fixture, out, *([name] if name else [])), fixture.name)
             equal(fixture.with_suffix('.o'), out / 'kova-code.o')
             if products:
-                equal(work / 'plain/product-0', out / 'program')
+                product = out / 'product' / name if name else out / 'program'
+                equal(work / 'plain/product-0', product)
     shutil.rmtree(side.cwd)
     shutil.rmtree(work / 'env')
     print(f'{source.name}: deterministic capture and replay match ({work})')
