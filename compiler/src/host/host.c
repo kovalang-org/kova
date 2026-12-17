@@ -681,6 +681,38 @@ __attribute__((constructor)) static void kova_host_take_mask(void) {
     kova_host_have_files = getrlimit(RLIMIT_NOFILE, &kova_host_start_files) == 0;
 }
 
+static atomic_flag kova_host_batch_active = ATOMIC_FLAG_INIT;
+
+int32_t kova_host_batch_enter(const uint8_t *path, size_t path_len) {
+    if (path_len == 0) return -ENOENT;
+    if (memchr(path, 0, path_len) != NULL) return -EINVAL;
+    char *name = strndup((const char *)path, path_len);
+    if (name == NULL) return -ENOMEM;
+    if (atomic_flag_test_and_set(&kova_host_batch_active)) {
+        free(name);
+        return -EBUSY;
+    }
+    int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    int err = 0;
+    if (fd < 0) {
+        err = errno;
+    } else if (chdir(name) != 0) {
+        err = errno;
+        close(fd);
+    }
+    free(name);
+    if (err == 0) return fd;
+    atomic_flag_clear(&kova_host_batch_active);
+    return -err;
+}
+
+int32_t kova_host_batch_restore(int32_t saved) {
+    const int err = fchdir(saved) == 0 ? 0 : errno;
+    close(saved);
+    if (err == 0) atomic_flag_clear(&kova_host_batch_active);
+    return err;
+}
+
 void kova_host_restore_open_files(void) {
     struct rlimit now;
     if (!kova_host_have_files || getrlimit(RLIMIT_NOFILE, &now) != 0) return;

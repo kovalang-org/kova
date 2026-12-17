@@ -1,0 +1,165 @@
+//! Compare the batch cwd and C-header slice with the Zig batch's command rows.
+//! Full body checking is outside this receipt; each clean row must reach its own
+//! Kova source and resolve the macro that source names.
+
+import std
+import std::fs
+import std::json
+import std::serde
+import std::stdout
+import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::store
+
+struct Row implements serde::Serialize {
+    index: usize #key("index"),
+    status: u8 = 0 #key("status"),
+    codes: List<String> = List<String>.new() #key("codes"),
+    output: String = "" #key("output"),
+}
+
+struct Batch {
+    reader: c_build::Reader,
+    index: usize = 0,
+    macro: String = "",
+}
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn run(args[1], io)
+    }
+}
+
+fn run(dir: String, io: std::Io) !std::IoError {
+    if dir == "rows" {
+        try rows(io)
+        return
+    }
+    let cmd: [2]String = [host::self_path(), "rows"]
+    let child: host::RunResult!host::RunError = host::run(
+        cmd,
+        host::RunOptions{ cwd: dir.clone(), .. },
+    )
+    if child.error != null {
+        panic("could not run the batch receipt")
+    }
+    var oracle = try fs::FileReader.open("${dir}/zig.rows", io)
+    let expected: String = try oracle->read_all(65536, io)
+    let actual: String = String.over(child.stdout)
+    if child.term != host::Term.Exited{ code: 0 } || child.stderr.len() != 0 || actual != expected {
+        panic("batch rows differ\nexpected:\n${expected}\nactual:\n${actual}\n${String.over(child.stderr)}")
+    }
+    try stdout::print(
+        "batch cwd: 3 expected, 3 matched, 0 skipped, 0 unmatched; failed-row restore verified\n",
+        io,
+    )
+}
+
+fn rows(io: std::Io) !std::IoError {
+    let home: String = try fs::cwd(io)
+    var b = Batch{
+        reader: c_build::Reader{
+            build: store::blake3("batch cwd receipt"),
+            inputs: c_build::Inputs{ cpath: "inc", .. },
+            macos_sdk: c_build::MacosSdk.new(),
+            ..
+        },
+        ..
+    }
+    let targets: [3]String = ["a", "b", "c"]
+    let macros: [3]String = ["ROW_A", "ROW_B", "ROW_C"]
+    for i, dir in targets {
+        b.macro = macros[i].clone()
+        let row: Row!host::SystemError = host::check_row_in(dir, mut b, Batch.check, io)
+        if row.error != null {
+            panic("could not enter row ${i}: ${host::errno_name(row.error.errno)}")
+        }
+        if try fs::cwd(io) != home {
+            panic("row ${i} did not restore the batch cwd")
+        }
+        let json_row: String!serde::SerializeError = json::serialize(row)
+        if json_row.error != null {
+            panic("could not serialize the row")
+        }
+        try stdout::print("${json_row}\n", io)
+    }
+}
+
+fn (b: mut Batch)->check(io: std::Io) Row {
+    let read: Row!std::IoError = b.read_row(io)
+    b.index += 1
+    if read.error != null {
+        panic("could not read the row")
+    }
+    return read
+}
+
+fn (b: Batch).read_row(io: std::Io) Row!std::IoError {
+    var pins = package::Pins.new()
+    var diags = diag::DiagnosticList{ .. }
+    let local: package::Local = try package::selected_files(
+        ".",
+        package::Programs.All,
+        mut pins,
+        mut diags,
+        io,
+    )
+    var src: kova_selfhost::Read = try kova_selfhost::read_sources(
+        ".",
+        local.files,
+        local,
+        [],
+        false,
+        io,
+    )
+    (own pins).finish(io)
+    var units: List<checker::Unit>!parser::Error = checker::read_units(
+        mut src.sources,
+        checker::Reading{ .. },
+        mut diags,
+        io,
+    )
+    if units.error != null || diags.items.len() != 0 {
+        panic("could not read batch package")
+    }
+    let headers: kova_selfhost::Headers!c_table::ReadError = kova_selfhost::read_headers(
+        b.reader,
+        c_build::host_target(),
+        ".",
+        mut units,
+        src.packages,
+        false,
+        io,
+    )
+    if headers.error != null || headers.headers.len() != 1 {
+        panic("did not read one C header")
+    }
+    var row = Row{ index: b.index, .. }
+    var diagnostics = List<diag::Diagnostic>.new()
+    for entry in headers.diagnostics {
+        row.codes->push(entry.diagnostic.name.clone())
+        diag::render_one(mut row.output, entry.diagnostic, entry.line)
+        row.output->append("\n")
+        diagnostics->push(entry.diagnostic.clone())
+    }
+    if diagnostics.len() > 0 {
+        row.status = 1
+        diag::count(mut row.output, diagnostics)
+    } else {
+        let table: ?c_table::Table = headers.headers[0].table
+        if (
+            table == null
+            || table.constants().len() != 1
+            || String.over(table.bytes(table.constants()[0].name)) != b.macro
+        ) {
+            panic("did not read the row's macro ${b.macro}")
+        }
+    }
+    return row
+}

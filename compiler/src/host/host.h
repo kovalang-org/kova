@@ -67,6 +67,12 @@ void kova_host_core_limit_filter(void);
 size_t kova_host_environ_count(void);
 size_t kova_host_environ_entry(size_t i, uint8_t *out, size_t out_len);
 
+// Serial batch check only: saves the current directory and enters `path`. Returns the saved
+// descriptor, or -errno. An overlapping or nested scope fails with EBUSY.
+int32_t kova_host_batch_enter(const uint8_t *path, size_t path_len);
+// Restores the saved directory and consumes its descriptor. On error the batch must stop.
+int32_t kova_host_batch_restore(int32_t saved);
+
 // Spawns `words[0]`, found on the PATH where it has no `/`, with the words as its argv (NUL-
 // separated, `count`), `env` its environment (`env_count` entries; -1: this process's), in
 // `cwd` (empty: this one's). `stdio[i]` for standard stream i: -1 inherit, -2 closed, -3 the
