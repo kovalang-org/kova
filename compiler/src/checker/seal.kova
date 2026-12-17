@@ -44,6 +44,11 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    ProjectionEnd {
+        site: checked::OccId,
+        input: checked::OccId,
+        step: checked::Step,
+    },
     PayloadEnd {
         id: checked::OccId,
         input: checked::OccId,
@@ -120,6 +125,7 @@ const KEEP_BYTES: usize = 16384
 
 struct SealBinding {
     mode: checked::Mode,
+    read_mode: checked::Mode,
     drops: bool,
 }
 
@@ -139,7 +145,7 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
-    if w.bindings.len() > KEEP_BYTES / 2 {
+    if w.bindings.len() > KEEP_BYTES / 3 {
         w.bindings = List<SealBinding>.new()
     }
 }
@@ -336,13 +342,23 @@ fn (w: mut SealWork)->body(
         let mode: checked::Mode = modes[usize(i)]
         let value = checked::ValueType{ source: local.type, mode: mode }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
-        let drops: bool = (
-            (i >= formals || local.own_)
-            && mode == checked::Mode.Value
-            && local.type.named_index() != null
-            && !types.is_plain(local.type)
-        )
-        s.bindings->push(SealBinding{ mode: mode, drops: drops })
+        let plain: bool = types.is_plain(local.type)
+        let drops: bool = (i >= formals || local.own_) && mode == checked::Mode.Value && !plain
+        var read_mode: checked::Mode = mode
+        match mode {
+            checked::Mode.Value,
+            checked::Mode.ItemRun,
+            checked::Mode.WritePlace,
+            checked::Mode.WritePlaceLeaf => {
+                if plain {
+                    read_mode = checked::Mode.Value
+                } else {
+                    read_mode = checked::Mode.ReadView
+                }
+            }
+            _ => {}
+        }
+        s.bindings->push(SealBinding{ mode: mode, read_mode: read_mode, drops: drops })
         if drops {
             out->fact_rows()->add_owner(checked::BindingOwner{ binding: i, mode: mode })
         }
@@ -414,6 +430,38 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Expr => w->expression(mut out, mut s, frame.expr)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.ProjectionEnd => {
+                let projection_base: checked::ProjectionBase
+                let raw: bool
+                match frame.step {
+                    checked::Step.Indirection => {
+                        projection_base = checked::ProjectionBase.Operand{ operand: frame.input }
+                        raw = true
+                    }
+                    _ => {
+                        projection_base = out.fact_rows().operand_base(s.mark, frame.input)
+                        raw = false
+                    }
+                }
+                let projection = checked::Place.Projected{
+                    projection: checked::Projection{
+                        base: projection_base,
+                        step: frame.step,
+                        result: frame.site,
+                    },
+                }
+                let place: checked::PlaceId = (
+                    out
+                    ->fact_rows()
+                    ->add_place(s.mark, s.locals.count, projection)
+                )
+                if raw {
+                    out->fact_rows()->set_raw_source(s.mark, frame.site, place)
+                } else {
+                    out->fact_rows()->set_place(s.mark, frame.site, place)
+                }
+                s->close(mut out, frame.site)
+            }
             SealFrame.PayloadEnd => {
                 let place: checked::PlaceId = (
                     out
@@ -722,6 +770,10 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
         }
         checked::Stmt.Call => w->call(mut out, mut s, row.call)
         checked::Stmt.Eval => w.frames->push(SealFrame.Expr{ expr: row.value })
+        checked::Stmt.PtrWrite => {
+            w.frames->push(SealFrame.Expr{ expr: row.value })
+            w.frames->push(SealFrame.Expr{ expr: row.ptr })
+        }
         checked::Stmt.Yield => w.frames->push(SealFrame.Expr{ expr: row.value })
         checked::Stmt.Break => {}
         checked::Stmt.Continue => {}
@@ -739,8 +791,42 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
     }
 }
 
-/// The local an assignment writes, as a place, and the store into it. Its
-/// value is plain data: it passes as it is, and its drop is nobody's.
+/// A path of fields has no evaluated index. An intermediate projection
+/// names a place only; the last one attaches to the destination occurrence.
+fn (s: Seal).field_path(
+    out: mut checked::Bodies,
+    binding: u32,
+    run: checked::Run<checked::PathStep>,
+    site: checked::OccId,
+) checked::PlaceId {
+    var base = checked::PlaceId{ index: binding }
+    for i in 0..<run.count {
+        let path: checked::PathStep = out.step_run(run)[usize(i)]
+        let step: checked::Step
+        match path {
+            checked::PathStep.Field => step = checked::Step.Field{ field: path.field }
+            _ => panic("a non-field step in a field path")
+        }
+        let result: ?checked::OccId
+        if i + 1 == run.count {
+            result = site
+        } else {
+            result = null
+        }
+        let projection = checked::Place.Projected{
+            projection: checked::Projection{
+                base: checked::ProjectionBase.Place{ place: base },
+                step: step,
+                result: result,
+            },
+        }
+        base = out->fact_rows()->add_place(s.mark, s.locals.count, projection)
+    }
+    return base
+}
+
+/// The place an assignment writes and the store into it. A projected store
+/// in this slice writes plain data, so there is nothing to drop.
 fn (s: mut Seal)->destination(
     out: mut checked::Bodies,
     types: TypeStore,
@@ -757,7 +843,8 @@ fn (s: mut Seal)->destination(
                 checked::Role.Destination,
                 checked::ValueType{ source: row.assign.type, mode: checked::Mode.WritePlace },
             )
-            out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: local })
+            let place: checked::PlaceId = s.field_path(mut out, local, row.assign.path, id)
+            out->fact_rows()->set_place(s.mark, id, place)
             s->close(mut out, id)
             let from: checked::OccId
             if row.assign.op != null {
@@ -799,7 +886,7 @@ fn (s: mut Seal)->destination(
                 // This value belongs to the caller. Drop it in place, with
                 // no local live flag to clear or set.
                 let drop = checked::Action{
-                    target: checked::Target.Projection{ place: checked::PlaceId{ index: local } },
+                    target: checked::Target.Projection{ place: place },
                     kind: checked::ActionKind.Drop,
                     guard: checked::Guard.Always,
                 }
@@ -1053,21 +1140,7 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
     var mode = checked::Mode.Value
     match node.kind {
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
-        checked::ExprKind.Local => {
-            let held: checked::Mode = s.bindings[usize(node.kind.local)].mode
-            if (
-                held == checked::Mode.ReadPlace
-                || held == checked::Mode.ReadView
-                || held == checked::Mode.Callback
-            ) {
-                mode = held
-            } else if (
-                s.bindings[usize(node.kind.local)].drops
-                || (held == checked::Mode.WritePlace && node.type.named_index() != null)
-            ) {
-                mode = checked::Mode.ReadView
-            }
-        }
+        checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
         checked::ExprKind.ArraySlice => mode = checked::Mode.ReadView
         checked::ExprKind.String => mode = checked::Mode.Copy
         _ => {}
@@ -1080,14 +1153,39 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
         checked::Role.Expression,
         checked::ValueType{ source: node.type, mode: mode },
     )
+    let first: checked::OccId = out.fact_rows().next(s.mark)
     match node.kind {
         checked::ExprKind.Local => {
             out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: node.kind.local })
             s->close(mut out, id)
         }
         checked::ExprKind.Ref => {
-            out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: node.kind.local })
+            let place: checked::PlaceId = s.field_path(mut out, node.kind.local, node.kind.path, id)
+            out->fact_rows()->set_place(s.mark, id, place)
             s->close(mut out, id)
+        }
+        checked::ExprKind.Field => {
+            w.frames->push(
+                SealFrame.ProjectionEnd{
+                    site: id,
+                    input: first,
+                    step: checked::Step.Field{ field: node.kind.index },
+                },
+            )
+            w.frames->push(SealFrame.Expr{ expr: node.kind.object })
+        }
+        checked::ExprKind.PtrRead => {
+            w.frames->push(
+                SealFrame.ProjectionEnd{ site: id, input: first, step: checked::Step.Indirection },
+            )
+            w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
+        }
+        checked::ExprKind.PtrOf => w->operand(id, node.kind.operand)
+        checked::ExprKind.AsVoid => w->operand(id, node.kind.operand)
+        checked::ExprKind.PtrAdd => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.index })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.ptr })
         }
         checked::ExprKind.Moved => {
             let binding: u32 = node.kind.local
@@ -1106,7 +1204,6 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
         checked::ExprKind.Binary => {
             let op: ast::BinOp = node.kind.op
             if op == ast::BinOp.And || op == ast::BinOp.Or {
-                let first: checked::OccId = out.fact_rows().next(s.mark)
                 w.frames->push(SealFrame.Bypass{ id: id, first: first, rhs: node.kind.rhs })
                 w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
                 return

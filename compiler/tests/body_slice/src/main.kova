@@ -154,6 +154,15 @@ struct ReceiptExpect {
     independent: bool = false,
 }
 
+/// Consume a refusal only for the exact role-qualified body and reason.
+fn (e: mut ReceiptExpect)->consume_fact_refusal(target: String, reason: String) bool {
+    if e.fact_refusals.get(target) != reason {
+        return false
+    }
+    e.fact_refusals->remove(target)
+    return true
+}
+
 /// The installed std prefix the recording was made with.
 struct Installed {
     bytes: String,
@@ -197,8 +206,8 @@ fn (image: Installed).open_prefix() checker::Prefix {
 /// prefix's rows, then the package's rows recorded in the declarations
 /// fixture `ksd`, made by the store's own interning where declaration
 /// collection interned them, then given their recorded columns.
-fn type_store(prefix: own checker::Prefix, ksd: own String) checker::TypeStore {
-    var store = checker::TypeStore.new(own prefix)
+fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
+    var store = checker::TypeStore.new(image.open_prefix())
     if store.damaged() != null {
         return store
     }
@@ -358,6 +367,18 @@ fn (f: Checked).qualified_name() String {
     return f.name.clone()
 }
 
+/// The writable half of a pair shares a declaration but not a receipt name.
+fn (f: Checked).expectation_name() String {
+    if f.role == checked::BodyRole.Writable {
+        let owner: ?String = f.owner
+        if owner == null {
+            panic("a writable twin without a receiver type")
+        }
+        return "${owner}->${f.name}"
+    }
+    return f.qualified_name()
+}
+
 fn roots_main(roots: checker::MainRoots, src: diag::Source) bool {
     match roots {
         checker::MainRoots.All => return true
@@ -397,6 +418,18 @@ fn body_source(units: []seam::UnitRow, io: std::Io) u32!std::IoError {
         panic("no root file in a body fixture")
     }
     return root
+}
+
+/// Counts in the recorded checked image validate the installed prefix;
+/// they do not assign the first package-local function or type slot.
+fn prefix_mismatch(image: seam::ImageRow, functions: u32, types: u32) ?String {
+    if image.prefix_functions != functions {
+        return "the checked image's prefix functions are not the installed prefix's"
+    }
+    if image.prefix_types != types {
+        return "the checked image's prefix types are not the installed prefix's"
+    }
+    return null
 }
 
 fn module_unit(src: diag::Source, erred: []ast::Name) checker::Unit {
@@ -442,12 +475,7 @@ fn one(
     var front: seam::Recorded = try read_front(dir, check, io)
     let decls_path: String = "${dir}/front-${check}.ksd"
     let decls_bytes: String = try load(decls_path, io)
-    let prefix_data: checker::Prefix = installed.open_prefix()
-    let stubs: usize!checker::RowError = prefix_data.count(std_assets::PrefixSection.Stubs)
-    if stubs.error != null {
-        panic("invalid std prefix stubs")
-    }
-    var table: checker::TypeStore = type_store(own prefix_data, decls_bytes.clone())
+    var table: checker::TypeStore = installed.type_store(decls_bytes.clone())
     let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own decls_bytes)
     if read_decls.error != null {
         panic("invalid seam fixture ${decls_path}")
@@ -466,13 +494,6 @@ fn one(
     if table.damaged() != null {
         stderr::print("${dir}: damaged prefix type row ${table.damaged()}\n", io)
         return 1
-    }
-    let core_path: String = "${dir}/core-0.ksc"
-    var core_rows: ?seam::Fixture = null
-    // Legacy fixtures may supply the function base or an unported body.
-    // Independent fixtures don't consult the checked image until after reach.
-    if last && !expect.independent {
-        core_rows = try open_core(core_path, io)
     }
     // Replay one body-bearing file. In a refused package, other modules
     // can provide record declarations for member lookup.
@@ -494,6 +515,7 @@ fn one(
         panic("invalid declaration snapshot")
     }
     var file: ast::File = own read
+    let prefix: ?checker::Prefix = table.installed()
     // The bindings of the file's checked scope, including the name
     // its `std::ptr` calls use.
     var ptr_bound: ?String = null
@@ -537,10 +559,12 @@ fn one(
     // A function's slot follows the installed prefix's functions, in the
     // order declaration collection recorded the package's signatures.
     let prefix_functions: u32
-    if expect.independent {
-        prefix_functions = u32(stubs)
-    } else if core_rows != null {
-        prefix_functions = image_header(core_rows, core_path, table.frozen_len()).prefix_functions
+    if prefix != null {
+        let count: usize!checker::RowError = prefix.count(std_assets::PrefixSection.Signatures)
+        if count.error != null {
+            panic("${dir}: damaged installed signatures")
+        }
+        prefix_functions = u32(count)
     } else {
         prefix_functions = 0
     }
@@ -652,7 +676,6 @@ fn one(
     for imp in file.imports {
         file_scope.last_import = imp.start
     }
-    let prefix: ?checker::Prefix = table.installed()
     var function_names = checker::Names.over(std_assets::PrefixSection.ByName)
     for i, sig in decls.signatures {
         if (
@@ -1078,23 +1101,40 @@ fn one(
             failures += try typed_receipt(typed, checked_fns, recorded_text, dir, check, io)
         }
     }
-    if expect.independent && last && !erred && parse_diagnostics == 0 {
-        if reach_refused == null {
+    let core_path: String = "${dir}/core-0.ksc"
+    let core_rows: ?seam::Fixture
+    if last && (!expect.independent || (!erred && parse_diagnostics == 0)) {
+        // Independent fixtures don't consult the checked image until after reach.
+        if expect.independent && reach_refused == null {
             if walk == null {
                 panic("independent reach requires a complete check from source")
             }
             walk->resolve(mut module.bodies, mut input.types, signatures, roots)
         }
         core_rows = try open_core(core_path, io)
-        if core_rows != null {
-            let image: seam::ImageRow = image_header(core_rows, core_path, input.types.frozen_len())
-            if image.prefix_functions != prefix_functions {
-                panic("the checked image's function base differs from the installed prefix's")
+    } else {
+        core_rows = null
+    }
+    if core_rows != null {
+        if front.units.len() != 1 {
+            panic("a checked image requires a one-file fixture")
+        }
+        let image: seam::ImageRow!seam::WireError = core_rows.image_row()
+        if image.error != null {
+            panic("invalid seam fixture ${core_path}")
+        }
+        let prefix_types: u32 = input.types.frozen_len()
+        let mismatch: ?String = prefix_mismatch(image, prefix_functions, prefix_types)
+        if mismatch != null {
+            panic("${core_path}: ${mismatch}")
+        }
+        if receipt {
+            var changed: seam::ImageRow = image
+            changed.prefix_functions ^= 1
+            if prefix_mismatch(changed, prefix_functions, prefix_types) == null {
+                panic("a checked image with a changed prefix function count must be refused")
             }
         }
-    }
-    if core_rows != null && front.units.len() != 1 {
-        panic("a checked image requires a one-file fixture")
     }
     // An erred body is published whole, with its partial work, but has no
     // facts and is never lowered.
@@ -1305,17 +1345,6 @@ fn open_core(path: String, io: std::Io) ?seam::Fixture!std::IoError {
         panic("invalid seam fixture ${path}")
     }
     return opened
-}
-
-fn image_header(core_rows: seam::Fixture, path: String, prefix_types: u32) seam::ImageRow {
-    let image: seam::ImageRow!seam::WireError = core_rows.image_row()
-    if image.error != null {
-        panic("invalid seam fixture ${path}")
-    }
-    if image.prefix_types != prefix_types {
-        panic("the checked image's prefix types are not the installed prefix's")
-    }
-    return image
 }
 
 /// Only legacy fixtures can supply unported bodies to the reach walk.
@@ -2255,16 +2284,12 @@ fn checked_receipt(
         }
         let body: checked::Body = module.bodies.body(id)
         let sealed: bool = body.facts != null
+        let gap: ?checked::Text = body.fact_gap
         if !sealed {
-            let gap: ?checked::Text = body.fact_gap
             if gap == null {
                 panic("an accepted body without facts or a refusal")
             }
             let reason: String = String.over(module.bodies.text(gap))
-            let required: ?String = expect.fact_refusals.get(fn_.qualified_name())
-            if required == reason {
-                expect.fact_refusals->remove(fn_.qualified_name())
-            }
             try stdout::print("${dir}: facts SKIPPED: ${base_key} (${reason})\n", io)
         }
         let end: ?checked::Loc = body.end
@@ -2341,7 +2366,16 @@ fn checked_receipt(
             } else {
                 facts_excluded += 1
             }
-            let target: String = fn_.qualified_name()
+            let target: String = fn_.expectation_name()
+            if !sealed && gap != null {
+                let reason: String = String.over(module.bodies.text(gap))
+                if expect.fact_refusals.get(target) == reason {
+                    if expect->consume_fact_refusal(target, "${reason} (changed)") {
+                        panic("`${target}`: a refusal with a changed reason must not match")
+                    }
+                    expect->consume_fact_refusal(target, reason)
+                }
+            }
             let needs_facts: ?bool = expect.targets.get(target)
             if expect.independent && needs_facts != null {
                 decl.reached = !decl.reached

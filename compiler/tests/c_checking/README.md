@@ -8,7 +8,7 @@ Per check it:
 - reads the package's `c.h` from the recorded `KCR` table (`c_table::decode`) into `checker::ForeignHeader`, makes each number of `c.h` the file reads a literal (`file_literals`), checks the file's constants, then each function body with the header (`BodyInput.c`). The names a body's read made literals go to the header directly; those its check used go in a job of the type table, published with the body. C record types named in signatures reuse their recorded keys.
 - compares, byte for byte:
   - the diagnostics and edits with `front-N.tsv`;
-  - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`). Fact ordinals come from the installed signature count and the declaration signature order, not the checked image. Sealed C fact packets are counted separately from sealed non-C packets (the `keep` body). Checked trees without facts compare only the packet kind and are counted separately;
+  - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`). Fact ordinals come from the installed signature count and the declaration signature order, not the checked image. Every compared body must seal its fact packet. Packets from bodies that call C are counted separately from those that do not;
   - C record layout columns and the item or pointee of locally interned member types, at the slots assigned by the checker. The layout comparison includes field and member offsets, alignment and held members, but not reachability or the layout cache;
   - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
 
@@ -41,10 +41,10 @@ CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
 compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
     "$work/accept/one" twice_plus,dropped,wider "$work/reject/one" - \
     "$work/pointers/one" greeting_length,read_through,defaulted,forwarded "$work/fresh/one" main \
-    "$work/records/one" - "$work/record_errors/one" - "$work/record_sizes/one" -
+    "$work/records/one" main "$work/record_errors/one" - "$work/record_sizes/one" -
 rm -r -- "$work"
 ```
 
 `python3 tools/test.py fast` runs it (`receipt.toml`) on the install it builds `compiler/` with.
 
-Each fixture directory is followed by the comma-separated names of C callers whose sealed fact packets must match, or `-` if none. Only `records.main` compares its fact packet by kind: the checker does not seal its plain-record binding. Its checked tree is compared and counted separately. The required packets cover foreign copies, null and raw pointers, scalar snapshots, and static-string borrows, in source argument order. Each required comparison must refuse a tampered fact template.
+Each fixture directory is followed by the comma-separated names of bodies whose sealed fact packets must match, or `-` if none. The required bodies call C except `records.main`, which accesses fields of C records. The required packets cover record field projections and, for C calls, foreign copies, null and raw pointers, scalar snapshots, and static-string borrows in source argument order. Each required comparison must refuse a tampered fact template.

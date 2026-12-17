@@ -206,13 +206,12 @@ struct Tally {
     matched: usize = 0,
     skipped: usize = 0,
     unmatched: usize = 0,
-    checked_only: usize = 0,
     sealed_c: usize = 0,
     sealed_non_c: usize = 0,
 }
 
 fn (t: Tally).line(what: String) String {
-    return "${what}: ${t.expected} expected, ${t.matched} compared, ${t.skipped} skipped, ${t.unmatched} unmatched; ${t.checked_only} checked trees only, ${t.sealed_c} sealed C fact packets compared, ${t.sealed_non_c} sealed non-C fact packets compared"
+    return "${what}: ${t.expected} expected, ${t.matched} compared, ${t.skipped} skipped, ${t.unmatched} unmatched; ${t.sealed_c} sealed C fact packets compared, ${t.sealed_non_c} sealed non-C fact packets compared"
 }
 
 fn (t: mut Tally)->add(o: Tally) {
@@ -220,7 +219,6 @@ fn (t: mut Tally)->add(o: Tally) {
     t.matched += o.matched
     t.skipped += o.skipped
     t.unmatched += o.unmatched
-    t.checked_only += o.checked_only
     t.sealed_c += o.sealed_c
     t.sealed_non_c += o.sealed_non_c
 }
@@ -871,21 +869,6 @@ fn call_mark(m: ?ast::CcallMark) ?checked::CallMark {
     }
 }
 
-/// Only this source body has checked nodes but not field/binding facts.
-fn fact_gap_pin(pkg: ?String, name: String) ?String {
-    if pkg == "records" && name == "main" {
-        return "a plain-record binding"
-    }
-    return null
-}
-
-fn packet_matches(pin: ?String, reason: ?String, opaque: u32) bool {
-    if pin == null {
-        return reason == null && opaque == 0
-    }
-    return reason != null && reason == pin && opaque == 1
-}
-
 /// Compare each accepted body's checked-image function row with the row of
 /// the image that has its body key, and account for every recorded row.
 fn function_rows(
@@ -924,32 +907,8 @@ fn function_rows(
             continue
         }
         let body: checked::Body = bodies.body(id)
-        let sealed: bool = body.facts != null
-        let pin: ?String = fact_gap_pin(package_name, fn_.name)
-        let gap: ?checked::Text = body.fact_gap
-        let reason: ?String
-        if gap == null {
-            reason = null
-        } else {
-            reason = String.over(bodies.text(gap)).clone()
-        }
-        let packets: u32
-        if sealed {
-            packets = 0
-        } else {
-            packets = 1
-        }
-        if !packet_matches(pin, reason, packets) {
-            panic("${dir}: ${fn_.name} changed its fact packet admission")
-        }
-        if !sealed {
-            let key: String = seam::ordinary_body_key(
-                "root",
-                src.name,
-                fn_.span,
-                checked::BodyRole.Function,
-            )
-            try stdout::print("${dir}: facts kind only: ${key} (${reason})\n", io)
+        if body.facts == null || body.fact_gap != null {
+            panic("${dir}: ${fn_.name} must seal its fact packet")
         }
         let end: ?checked::Loc = body.end
         if end == null {
@@ -986,30 +945,22 @@ fn function_rows(
                 "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
                 io,
             )
-        } else if sealed {
-            if compared.opaque != 0 {
-                panic("sealed C facts encoded as opaque rows")
-            }
-            if body.calls_c {
-                if targets.contains(fn_.name) {
-                    mine->require_fact_control(f, seam::SECTION_FUNCTIONS, row_key, found)
-                    targets->remove(fn_.name)
-                }
-                tally.sealed_c += 1
-            } else {
-                tally.sealed_non_c += 1
-            }
-            tally.matched += 1
-        } else {
-            if (
-                !packet_matches(pin, reason, compared.opaque)
-                || packet_matches(pin, reason, 0)
-                || packet_matches(null, reason, 1)
-            ) {
-                panic("a missing packet or missing fact pin was accepted")
-            }
-            tally.checked_only += 1
+            continue
         }
+        if compared.opaque != 0 {
+            panic("sealed facts encoded as opaque rows")
+        }
+        // The record-access witness uses C types, not C calls.
+        if targets.contains(fn_.name) && (body.calls_c || package_name == "records") {
+            mine->require_fact_control(f, seam::SECTION_FUNCTIONS, row_key, found)
+            targets->remove(fn_.name)
+        }
+        if body.calls_c {
+            tally.sealed_c += 1
+        } else {
+            tally.sealed_non_c += 1
+        }
+        tally.matched += 1
     }
     var skipped_std: bool = false
     for i, c in claimed {
@@ -1037,9 +988,6 @@ fn function_rows(
         tally.expected += 1
         tally.unmatched += 1
         try stdout::print("${dir}: missing std function row ${expected_std}\n", io)
-    }
-    if package_name == "records" && tally.checked_only != 1 {
-        panic("the pinned records.main checked tree did not compare")
     }
     try stdout::print("${dir}: ${tally.line("function rows")}\n", io)
     return tally
