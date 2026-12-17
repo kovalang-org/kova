@@ -28,6 +28,7 @@ fn (u: Unset).same_site(other: Unset) bool {
 fn (w: mut BodyWorkspace)->declare_once(
     out: mut checked::Bodies,
     source: diag::Source,
+    arena: ast::Arena,
     input: mut BodyInput,
     scope: ScopeState,
     l: ast::Local,
@@ -40,13 +41,23 @@ fn (w: mut BodyWorkspace)->declare_once(
     }
     let text: String = written.text(source)
     let ty: ?checked::Type = try input->written_local_name(source, text, written.start)
-    if (
-        ty == null
-        || !(
-            scalar(ty) || ty.is_float() || input.plain_type(ty) || input.enum_row(ty, true) != null
-        )
-    ) {
-        w.refused = "a deferred `let` without a supported plain type"
+    // The refusals a `let` with a value of this type gets, but for views
+    // and capabilities, which a deferred `let` doesn't name yet.
+    if ty == null {
+        w.refused = unresolved_local_type(text)
+        return BodyError.OutsideSlice
+    }
+    if input.types.slice_item(ty.base()) != null {
+        w.refused = "a deferred `let` of a view, which lies in what each path assigns it"
+        return BodyError.OutsideSlice
+    }
+    if input.types.capability(ty) != null {
+        w.refused = "a deferred `let` of a capability, which names the one its value does"
+        return BodyError.OutsideSlice
+    }
+    // Else it holds what a `let` with a value of the type can.
+    if !input.once_copy(ty) && !input.local_has_binding(arena, l, ty) {
+        w.refused = "a written local type without a checked binding"
         return BodyError.OutsideSlice
     }
     let i: usize = w.decls.len()
@@ -69,6 +80,11 @@ fn (w: mut BodyWorkspace)->declare_once(
     w.pending->push(checked::Stmt.Local{ local: local.index - w.locals_base, value: null })
 }
 
+// Values assigned by copy, which nothing moves or names.
+fn (input: BodyInput).once_copy(t: checked::Type) bool {
+    return scalar(t) || t.is_float() || input.plain_type(t) || input.enum_row(t, true) != null
+}
+
 fn once_type_text(source: diag::Source, l: LocalDecl) String {
     let spelling: ?diag::Spelling = l.once_type
     if spelling == null {
@@ -77,19 +93,22 @@ fn once_type_text(source: diag::Source, l: LocalDecl) String {
     return source.spelling(spelling).clone()
 }
 
+// Report a read where the binding has no value yet; true if reported.
 fn (w: mut BodyWorkspace)->once_read(
     source: diag::Source,
     i: usize,
     at: u32,
     diagnostics: mut diag::DiagnosticList,
-) {
+) bool {
     if w.moves.dead || w.decls[i].once_failed {
-        return
+        return false
     }
     let unset: ?Unset = w.moves.flows[i].unset
-    if unset != null {
-        w->report_unset(source, i, at, unset, mut diagnostics)
+    if unset == null {
+        return false
     }
+    w->report_unset(source, i, at, unset, mut diagnostics)
+    return true
 }
 
 fn (w: mut BodyWorkspace)->report_unset(
@@ -182,7 +201,14 @@ fn (w: mut BodyWorkspace)->assign_once(
     if op != null && set != null {
         let symbol: String = op.symbol()
         let rhs: String = source_of(source, arena, a.value)
-        let y: String = typed("y", l.type, ty)
+        // Zig types the fix's `let` only where its value checks: not a
+        // `String` join, which `+` doesn't make.
+        let y: String
+        if l.type == checked::STRING {
+            y = "y"
+        } else {
+            y = typed("y", l.type, ty)
+        }
         diagnostics->add(
             source,
             a.at,
@@ -231,7 +257,8 @@ fn (w: mut BodyWorkspace)->assign_once(
 }
 
 // Finish a deferred store without the replacement and view invalidation of
-// an ordinary assignment. It initializes the binding's own scalar storage.
+// an ordinary assignment: the binding held nothing on this path. Its value
+// is checked as a `let`'s, stored by value, or by a task at its block's `}`.
 fn (w: mut BodyWorkspace)->finish_once_store(
     out: mut checked::Bodies,
     source: diag::Source,
@@ -244,10 +271,6 @@ fn (w: mut BodyWorkspace)->finish_once_store(
     v: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
-    if task != null {
-        w.refused = "a task result assigned to a `let` declared without a value"
-        return BodyError.OutsideSlice
-    }
     let actual: checked::Type = out.expr(v).type
     // A value that does not fit the destination is not a take, even if
     // `own` was written. The store reports the type mismatch if reached.
@@ -256,7 +279,11 @@ fn (w: mut BodyWorkspace)->finish_once_store(
         if named == null {
             panic("an unnamed assignment")
         }
-        let taken: Taken = a.taken(arena, named)
+        var taken: Taken = a.taken(arena, named)
+        if !input.once_copy(l.type) {
+            taken.to = To.Let
+            try w->once_storage(out, arena, input, taken, v, l.type)
+        }
         try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
     }
     if a.op != null && w.moves.dead && !l.once_failed {
@@ -272,23 +299,44 @@ fn (w: mut BodyWorkspace)->finish_once_store(
     }
     if actual != l.type {
         if !scalar(actual) || !scalar(l.type) {
-            w.refused = "a non-scalar mismatch in a deferred `let` assignment"
+            w.refused = "a value of a type other than the one its place takes"
             return BodyError.OutsideSlice
         }
         scalar_store_mismatch(source, arena, input, a, l.type, actual, mut diagnostics)
         return
     }
-    w->append(
-        base,
-        checked::Stmt.Assign{
-            assign: checked::Assign{
-                local: l.local.index - w.locals_base,
-                type: l.type,
-                op: null,
-                value: v,
-                loc: w.loc(source, a.at),
-                ..
-            },
-        },
-    )
+    let assign = checked::Assign{
+        local: l.local.index - w.locals_base,
+        type: l.type,
+        op: null,
+        value: v,
+        loc: w.loc(source, a.at),
+        ..
+    }
+    if task != null {
+        w->spawn_written(mut out, source, arena, base, task, a.place, assign, mut diagnostics)
+        return
+    }
+    w->append(base, checked::Stmt.Assign{ assign: assign })
+}
+
+// The one value of a deferred `let` is held by value: an owner it is given
+// or a copy. A `let` given a view or a place names it instead, on the paths
+// that assign it, which this checker doesn't track per path.
+fn (w: mut BodyWorkspace)->once_storage(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    input: BodyInput,
+    taken: Taken,
+    v: checked::ExprId,
+    ty: checked::Type,
+) !BodyError {
+    if w.view_of(out, v) != null || w->name_place(out, arena, input, taken, v) != null {
+        w.refused = "a view or a named place given to a `let` declared without a value"
+        return BodyError.OutsideSlice
+    }
+    if !w.stores_local_value(out, arena, input, taken.written, v, ty, true, false) {
+        w.refused = "a local initializer requiring unported storage or ownership"
+        return BodyError.OutsideSlice
+    }
 }
