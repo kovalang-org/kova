@@ -4,7 +4,7 @@
 
 Lane 0's pre-opt rows and binary frames must join one-to-one before lowering or skipping. Each frame is counted once:
 
-- **equal**: graph-only equality using Plan admission and no recorded binding or recipe book;
+- **equal**: graph-only equality: the checked image comes from the reference compiler, but Plan computes the lowering inputs without recorded graph bindings or a recorded recipe book;
 - **matched with recorded inputs** and **fallback-admitted matches**: retained in the totals for comparison with older receipts; both are zero because this driver never reads recorded Plan rows;
 - **skipped**: the driver prints the body key (or generated name), frame ordinal and the specific unsupported form;
 - **differing**, **unmatched**, or **failed**: the receipt fails.

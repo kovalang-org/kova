@@ -57,7 +57,8 @@ fn (w: mut BodyLowering)->call(
         let address: ValueId = forwarded ?? w->call_home(ty, extent, site, bounded)
         home = Repr.Object{
             address: address,
-            reusable: !ty.source.is_union() && plain_object(m, plan, ty, layout),
+            reusable: (!ty.source.is_union() && plain_object(m, plan, ty, layout))
+            || (forwarded == null && !bounded && adopts_owner_home(m, plan, ty, layout)),
             snapshot: false,
         }
         w.operands->push(address)
@@ -101,9 +102,14 @@ fn (w: mut BodyLowering)->call_turn(
             row.role != checked::BoundaryRole.Argument
             || row.items != null
             || row.select != null
+            || row.foreign != null
             || row.write_back
             || row.copied_at_turn
-            || row.borrow_result != null
+            // An origin-tagged scalar optional still carries only bytes.
+            || (
+                row.borrow_result != null
+                && (c.target.result_home == null || !scalar_optional(c.target.result_home.source))
+            )
             || row.borrow_group != null
             || row.input.index != cursor.next
         ) {
@@ -188,6 +194,12 @@ fn (w: mut BodyLowering)->address_argument(
                 return false
             }
             let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+            if (
+                dest.mode == checked::Mode.WritePlace
+                && (input.mode != checked::Mode.WritePlace || plan.sanitizer != 0)
+            ) {
+                return false
+            }
             let layout: ?Layout = w->value_layout(m, plan, input.source, dest.mode)
             if layout == Layout.Address{ stored: input.source } {
                 return try w->place_read(m, body, plan, row.input)
@@ -241,6 +253,7 @@ fn (w: mut BodyLowering)->plain_call_operand(
     v: Repr,
     plan: BodyPlan,
 ) ValueId!LowerFault {
+    let ty = checked::ValueType{ source: source, mode: mode }
     let decl: ?checked::TypeDecl = declaration(m, source)
     // Taking a bare function value only copies its code lane.
     let take_code: bool = (
@@ -254,10 +267,10 @@ fn (w: mut BodyLowering)->plain_call_operand(
         && row.adjustment != checked::Adjustment.Pass
         && row.adjustment != checked::Adjustment.Copy
         && !(row.adjustment == checked::Adjustment.Borrow && mode == checked::Mode.ReadView)
+        && !(row.adjustment == checked::Adjustment.Take && !needs_drop(m, plan, value_mode(ty)))
     ) {
         return Form.CallOperand.unsupported()
     }
-    let ty = checked::ValueType{ source: source, mode: mode }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
         return Form.Layout.unsupported()
@@ -265,11 +278,11 @@ fn (w: mut BodyLowering)->plain_call_operand(
     match layout {
         Layout.Lane => return try w->lane_of(layout.lane, v)
         Layout.Address => {
-            // Forward an existing place, not a materialized argument.
+            // Some read-only projections already arrive as a place.
             if (
                 mode != checked::Mode.ReadView
-                || row.adjustment != checked::Adjustment.Borrow
                 || row.materialize_argument
+                || row.adjustment != checked::Adjustment.Borrow
             ) {
                 return Form.CallOperand.unsupported()
             }

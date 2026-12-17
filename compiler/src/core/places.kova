@@ -235,10 +235,32 @@ fn (w: mut BodyLowering)->reserve_cells(
     }
 }
 
-/// A plain record declared once, whose declaration chooses its home after
-/// its initializer: it may adopt the initializer's fresh home.
+/// A wide record owning its contents can keep a direct call's private home.
+fn adopts_owner_home(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    layout: Layout,
+) bool {
+    if (
+        !plan.owner_result_home
+        || plan.sanitizer != 0
+        || layout.extent().size <= INLINE_BYTES
+        || !needs_drop(m, plan, ty)
+    ) {
+        return false
+    }
+    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    return decl != null && decl.array == null && decl.slice == null
+}
+
+/// A record declared once may choose its cell after its initializer, so it
+/// can keep that value's home instead of installing a second copy.
 fn chooses_cell(m: checked::Module, body: Lowered, plan: BodyPlan, i: u32, cell: Cell) bool {
-    if !plain_object(m, plan, cell.stored, cell.layout) {
+    if (
+        !plain_object(m, plan, cell.stored, cell.layout)
+        && !adopts_owner_home(m, plan, cell.stored, cell.layout)
+    ) {
         return false
     }
     let rows: checked::FactRows = m.bodies.fact_rows()
@@ -1399,6 +1421,43 @@ fn (w: mut BodyLowering)->write_path(
 
 fn (w: BodyLowering).store_step(index: usize) StoreStep {
     return w.path[w.path.len() - 1 - index]
+}
+
+/// A writable reference borrows the original cell. A field path has no
+/// index expressions to evaluate.
+fn (w: mut BodyLowering)->reference(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    fact: checked::ValueRow,
+    local: u32,
+    path: checked::Run<checked::PathStep>,
+    copied: bool,
+) Repr!LowerFault {
+    if (
+        plan.sanitizer != 0
+        || copied
+        || fact.mode != checked::Mode.WritePlace
+        || fact.backing != checked::Backing.Place
+    ) {
+        return Form.CallOperand.unsupported()
+    }
+    let root: u32 = try w->write_path(m, body, fact.place, path)
+    if root != local {
+        return LowerFault.BadFacts
+    }
+    var cell: Written = try w->write_root(root)
+    for i in 0..<w.path.len() {
+        let step: StoreStep = w.store_step(i)
+        match step {
+            StoreStep.Field => cell = try w->write_field(m, plan, cell, step.index)
+            _ => return Form.CallOperand.unsupported()
+        }
+    }
+    if cell.source != fact.source {
+        return LowerFault.BadFacts
+    }
+    return Repr.Place{ address: w->follow_field(cell.cell, cell.boxed) }
 }
 
 fn (w: mut BodyLowering)->write_root(root: u32) Written!LowerFault {
