@@ -11,9 +11,28 @@ import kova_selfhost::target
 // A conservative boundary check, not name resolution: it can refuse a textual
 // mention that isn't a use. The type checker does not diagnose test-only
 // access for all admitted spellings yet.
-fn named_in_other_file(units: []Unit, file: usize, name: String, ordinary_only: bool) bool {
+// Whether an ordinary file may name a type declared in test file `file`: by
+// its bare name in the same module, or by a path through the module's last
+// segment from another module.
+fn named_in_ordinary_file(units: []Unit, file: usize, name: String) bool {
+    let home: diag::Source = units[file].src
+    let sep: ?usize = home.module.last_index_of("::")
+    let last: String
+    if sep == null {
+        last = home.module
+    } else {
+        last = home.module[(sep + 2)..]
+    }
+    let path: String = "${last}::${name}"
     for k, u in units {
-        if k != file && (!ordinary_only || !is_test_file(u.src.name)) && u.src.text.contains(name) {
+        if k == file || is_test_file(u.src.name) {
+            continue
+        }
+        if same_module(home, u.src) {
+            if declaration_word(u.src.text, name) {
+                return true
+            }
+        } else if u.src.text.contains(path) && declaration_word(u.src.text, name) {
             return true
         }
     }
@@ -61,7 +80,7 @@ fn declaration_gap(
             omitted[h.unit]->add(h.decl_start)
             continue
         }
-        if h.in_test_file && named_in_other_file(units, h.unit, name, true) {
+        if h.in_test_file && named_in_ordinary_file(units, h.unit, name) {
             let gap: CheckGap = CheckGap.of(src, h.name_start, "test-only type visibility")
             if inventory->stop(gap, "declaration contents") {
                 return gap
@@ -860,6 +879,27 @@ fn inside_checked_body(file: ast::File, at: u32) bool {
     return false
 }
 
+// Whether `name` was reported on the line of `offset`, as the parser reports
+// `indirect` before a type that never holds its own declaration.
+fn reported_at(items: []diag::Diagnostic, src: diag::Source, offset: u32, name: String) bool {
+    let line: u32 = src.line_col(offset).line
+    for d in items {
+        if d.name == name && d.file == src.name && d.line == line && !d.warning {
+            return true
+        }
+    }
+    return false
+}
+
+fn reported(items: []diag::Diagnostic, name: String) bool {
+    for d in items {
+        if d.name == name {
+            return true
+        }
+    }
+    return false
+}
+
 fn declaration_word(text: String, name: String) bool {
     var from: usize = 0
     for from < text.len() {
@@ -910,13 +950,29 @@ fn resolved_declaration_gap(
             for n, f in row.list(k) {
                 let mark: ?u32 = written[n].optional_indirect
                 if (
-                    mark == null && f.invalid_result != null && !row.exported && row.args.len() == 0
+                    (
+                        mark == null
+                        && f.invalid_result != null
+                        && !row.exported
+                        && row.args.len() == 0
+                    )
+                    || f.type == checked::ERR
                 ) {
                     continue
                 }
                 if (
                     !declaration_type_ready(f.type, src, units, store)
-                    || (mark == null && f.is_indirect && !indirect_record(f.type, store))
+                    || (
+                        mark == null
+                        && f.is_indirect
+                        && !indirect_record(f.type, store)
+                        && !reported_at(
+                            diags.items,
+                            src,
+                            written[n].type_name.start,
+                            "indirect-type",
+                        )
+                    )
                     || (
                         row.public
                         && (row.variants != null || f.public)
@@ -1008,8 +1064,10 @@ fn resolved_declaration_gap(
                 _ => {}
             }
         }
+        // A cycle the field walk reported reads as empty here, as an array
+        // lays out its type argument and not the field the walk cut.
         let cycle: ?u32 = layouts.cycle
-        if cycle != null {
+        if cycle != null && !reported(diags.items, "recursive-type") {
             let row: TypeRow = store.row(store.row(cycle).decl(cycle))
             let origin: SourceRef = row.src
             match origin {
@@ -1099,8 +1157,15 @@ fn repair_result_fields(
             }
         }
     }
+    // Other declaration diagnostics leave their field `ERR`, which later
+    // checks pass over without another error.
     for p in before..<diags.items.len() {
-        if !repaired.contains(p) {
+        let item: diag::Diagnostic = diags.items[p]
+        if (
+            !repaired.contains(p)
+            && item.name == "result-place"
+            && item.message.starts_with("a field can't hold ")
+        ) {
             return p
         }
     }
@@ -1606,6 +1671,10 @@ fn exported_struct_gap(
         )
     }
     for f in row.fields {
+        // A field whose type had its error says nothing more about C.
+        if f.type == checked::ERR {
+            continue
+        }
         let nested: ?TypeRow = store.at(f.type)
         if (
             f.is_indirect || (scalar_layout(f.type) == null && (nested == null || !nested.exported))
@@ -1833,6 +1902,11 @@ fn derived_comparison_gap(src: diag::Source, row: TypeRow, store: TypeStore) ?Ch
     }
     for k in 0..<row.lists() {
         for f in row.list(k) {
+            // A field whose type was already reported compares and hashes
+            // without another error.
+            if f.type == checked::ERR {
+                continue
+            }
             if (
                 !derived_field(f.type, EQUALITY_IFACE, true, store)
                 || ((bits & HASH_BOUND) != 0 && !derived_field(f.type, HASH_BOUND, true, store))
@@ -1920,8 +1994,12 @@ fn check_declaration_types(
         before_types,
         mut diags,
     )
-    if unresolved != null {
-        let gap: CheckGap = diagnostic_gap(diags.items[unresolved], "declaration type diagnostics")
+    var first_diag: ?usize = unresolved
+    if inventory.incomplete && diags.items.len() != before_types {
+        first_diag = first_diag ?? before_types
+    }
+    if first_diag != null {
+        let gap: CheckGap = diagnostic_gap(diags.items[first_diag], "declaration type diagnostics")
         if inventory.incomplete {
             inventory->unreached(
                 gap.site(),
@@ -1930,6 +2008,10 @@ fn check_declaration_types(
         } else if inventory->stop(gap, "declaration checks that need resolved types") {
             return gap
         }
+    }
+    let cycle_gap: ?CheckGap = report_cycles(units, first_type, mut types, mut diags)
+    if cycle_gap != null && inventory->stop(cycle_gap, "dependent declaration and body checks") {
+        return cycle_gap
     }
     let iface_gap: ?CheckGap = try publish_record_lines(
         units,

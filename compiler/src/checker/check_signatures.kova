@@ -6,6 +6,7 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::package
 import kova_selfhost::std_assets
+import kova_selfhost::target
 
 struct FunctionAdmission {
     callee: ?Callee = null,
@@ -169,17 +170,14 @@ fn check_function_signature(
                     "parameter mode recovery in a view, iterator or receiver signature",
                 )
             }
-        } else if (
-            name == "constraint-type"
-            || (is_main && name == "error-type")
-            || (
-                name == "unknown-type"
-                && recoverable_unknown_type(f, src, file, names, mut diags.items[j])
-            )
-        ) {
-            poison = true
         } else if name != "missing-import" {
-            return signature_gap("signature type diagnostic `${name}` without checked recovery")
+            // Any other error leaves its type `ERR`, as the existing compiler's
+            // reader does. The body is still checked against the poisoned
+            // signature, which gives later stages no facts.
+            if name == "unknown-type" {
+                reword_unknown_type(f, src, file, names, mut diags.items[j])
+            }
+            poison = true
         }
     }
     for k, p in sig.params {
@@ -586,15 +584,15 @@ fn import_type_advice(
     }
 }
 
-// Missing bare names, members of the std root and recognized type habits
-// for missing modules can poison an ordinary parameter or result.
-fn recoverable_unknown_type(
+// A habit's type of a missing module, as `rand::Rng`, is reported with the
+// module's hint, in an ordinary signature.
+fn reword_unknown_type(
     f: ast::Fn,
     src: diag::Source,
     file: u32,
     names: Declared,
     d: mut diag::Diagnostic,
-) bool {
+) {
     if (
         f.owner != null
         || f.operator != null
@@ -603,16 +601,18 @@ fn recoverable_unknown_type(
         || f.place != null
         || f.type_params.len() != 0
     ) {
-        return false
+        return
     }
     let at: u32 = src.line_starts[usize(d.line) - 1] + d.col - 1
     for p in f.params {
         if unknown_signature_name(src, p.type_name, at, file, names, mut d) {
-            return true
+            return
         }
     }
     let ret: ?ast::Name = f.ret
-    return ret != null && unknown_signature_name(src, ret, at, file, names, mut d)
+    if ret != null && unknown_signature_name(src, ret, at, file, names, mut d) {
+        return
+    }
 }
 
 fn unknown_signature_name(
@@ -1030,23 +1030,28 @@ fn collect_package_signatures(
                             next_fn,
                         )
                         if previous != null {
-                            let gap: CheckGap = CheckGap.of(
-                                u.src,
-                                f.name.start,
-                                "duplicate function declarations",
-                            )
-                            if inventory->stop(gap, "function body") {
-                                return gap
+                            // Calls keep naming the first; the second's body is
+                            // still checked.
+                            if !duplicate_function(units, jobs, previous, u.src, f, mut diags) {
+                                let gap: CheckGap = CheckGap.of(
+                                    u.src,
+                                    f.name.start,
+                                    "duplicate function declarations",
+                                )
+                                if inventory->stop(gap, "function body") {
+                                    return gap
+                                }
+                                continue
                             }
-                            continue
+                        } else {
+                            let known: ?usize = module_id.get(u.src.module)
+                            let m: usize = known ?? by_module.len()
+                            if known == null {
+                                module_id->put(u.src.module.clone(), m)
+                                by_module->push(List<usize>.new())
+                            }
+                            by_module[m]->push(jobs.len())
                         }
-                        let known: ?usize = module_id.get(u.src.module)
-                        let m: usize = known ?? by_module.len()
-                        if known == null {
-                            module_id->put(u.src.module.clone(), m)
-                            by_module->push(List<usize>.new())
-                        }
-                        by_module[m]->push(jobs.len())
                     }
                     jobs->push(
                         PackageJob{
@@ -1197,6 +1202,42 @@ fn signature_layout_gap(units: []Unit, jobs: []PackageJob, first: u32, types: Ty
         }
     }
     return null
+}
+
+// Reports a second free function of a name in a module, when the first is a
+// function of the package checked here.
+fn duplicate_function(
+    units: []Unit,
+    jobs: []PackageJob,
+    first: u32,
+    src: diag::Source,
+    f: ast::Fn,
+    diags: mut diag::DiagnosticList,
+) bool {
+    for job in jobs {
+        if job.slot != first {
+            continue
+        }
+        let other: diag::Source = units[job.unit].src
+        let d: ast::Decl = units[job.unit].file.decls[job.decl]
+        match d {
+            ast::Decl.Func => {
+                let line: u32 = other.line_col(d.value.name.start).line
+                let name: String = f.name.text(src)
+                diags->add(
+                    src,
+                    f.name.start,
+                    "duplicate-function",
+                    "a function named `${name}` already exists, at ${other.name}:${line}",
+                    target::duplicate_fix(other.name, src.name)
+                    ?? "rename one of them, or remove one",
+                )
+                return true
+            }
+            _ => return false
+        }
+    }
+    return false
 }
 
 fn same_function_scope(a: diag::Source, b: diag::Source) bool {

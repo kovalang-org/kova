@@ -1,0 +1,345 @@
+//! Structs and enums that hold themselves by value, directly or through
+//! other types: they would have no end. Each cycle is reported once, at the
+//! first field on it, and the type of its last field becomes `ERR`, so later
+//! checks pass over it without another error.
+
+import std
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// A field of row `s`: list 0 holds a struct's fields, list `k` the fields of
+// an enum's variant `k - 1`.
+struct CycleEdge {
+    s: u32,
+    list: usize,
+    field: usize,
+}
+
+enum CycleTurn implements std::Equality {
+    New,
+    Open,
+    Done,
+}
+
+struct CycleWalk {
+    turns: List<CycleTurn>,
+    path: List<CycleEdge> = List<CycleEdge>.new(),
+    first: u32,
+    // A cycle this check cannot name as the reader's file writes it.
+    gap: ?CheckGap = null,
+}
+
+const FINITE_EXPORT_FIX: String = "keep the `export struct` finite, with numbers, `bool` or other finite `export struct`s; if C needs the recursive value, keep it in a separate Kova type and name that type directly in `export fn` signatures: C sees an opaque pointer"
+
+fn report_cycles(
+    units: []Unit,
+    first: u32,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) ?CheckGap {
+    var w = CycleWalk{ turns: List<CycleTurn>.new(), first: first, .. }
+    for i in 0..<types.len() {
+        if i < first {
+            w.turns->push(CycleTurn.Done)
+        } else {
+            w.turns->push(CycleTurn.New)
+        }
+    }
+    for i in first..<types.len() {
+        if w.turns[usize(i)] == CycleTurn.New {
+            w->visit(i, units, mut types, mut diags)
+            if w.gap != null {
+                return w.gap
+            }
+        }
+    }
+    return null
+}
+
+fn (w: mut CycleWalk)->visit(
+    s: u32,
+    units: []Unit,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    w.turns[usize(s)] = CycleTurn.Open
+    let row: TypeRow = types.row(s).clone()
+    // An enum's own list is empty: its fields are its variants'.
+    let start: usize = usize(row.variants != null)
+    for k in start..<row.lists() {
+        for n, f in row.list(k) {
+            if w.gap != null {
+                return
+            }
+            let t: ?u32 = f.held_in_place()
+            if t == null {
+                continue
+            }
+            w.path->push(CycleEdge{ s: s, list: k, field: n })
+            match w.turns[usize(t)] {
+                CycleTurn.Open => w->cycle(t, units, mut types, mut diags)
+                CycleTurn.New => w->visit(t, units, mut types, mut diags)
+                CycleTurn.Done => {}
+            }
+            w.path->pop()
+        }
+    }
+    w.turns[usize(s)] = CycleTurn.Done
+}
+
+fn (f: Field).held_in_place() ?u32 {
+    if f.is_indirect {
+        return null
+    }
+    return f.type.base().named_index()
+}
+
+fn (e: CycleEdge).of(types: TypeStore) Field {
+    return types.row(e.s).list(e.list)[e.field].clone()
+}
+
+// The record the edge's field is in, as a message names it: `Line`, or
+// `Expr.Neg` for a variant.
+fn (e: CycleEdge).owner(types: TypeStore) String {
+    let row: TypeRow = types.row(e.s)
+    let name: String = types.type_name(checked::Type.of_named(e.s))
+    if e.list == 0 || row.variants == null {
+        return name
+    }
+    return "${name}.${row.variants[e.list - 1].name.text}"
+}
+
+// Reports the cycle that ends at the last edge of the path and starts at `t`.
+fn (w: mut CycleWalk)->cycle(
+    t: u32,
+    units: []Unit,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    var start: usize = w.path.len() - 1
+    for w.path[start].s != t {
+        start -= 1
+    }
+    let edges: List<CycleEdge> = List<CycleEdge>.from(w.path[start..])
+    // The error is reported in the file of the first type of the cycle.
+    let head: TypeRow = types.row(edges[0].s)
+    let origin: SourceRef = head.src
+    let reader: diag::Source
+    match origin {
+        SourceRef.File => reader = units[usize(origin.index)].src
+        _ => {
+            w.gap = recursion_gap(units, w.first, types)
+            return
+        }
+    }
+    // Names stay as this check spells them only within one module.
+    for e in edges {
+        let row: TypeRow = types.row(e.s)
+        let from: SourceRef = row.src
+        match from {
+            SourceRef.File => {
+                if !same_module(reader, units[usize(from.index)].src) {
+                    w.gap = recursion_gap(units, w.first, types)
+                    return
+                }
+            }
+            _ => {}
+        }
+        if row.c_record != null || e.owner(types).contains("::") {
+            w.gap = recursion_gap(units, w.first, types)
+            return
+        }
+    }
+    var how = ""
+    for k, e in edges {
+        let f: Field = e.of(types)
+        let sep: String
+        if k == 0 {
+            sep = ""
+        } else if k + 1 == edges.len() {
+            sep = ", and "
+        } else {
+            sep = ", "
+        }
+        let held: String = types.type_name(f.type)
+        if types.row(e.s).array != null {
+            how->append("${sep}`${e.owner(types)}` holds `${held}`s in place")
+        } else {
+            how->append("${sep}`${e.owner(types)}.${f.name}` is ${diag::an(held)}")
+        }
+    }
+    let name: String = head.declared_name ?? head.name
+    let message: String = "`${name}` holds itself, so it would have no end: ${how}"
+    let at: u32 = edges[0].of(types).start
+    let fix: ?String = cycle_fix(edges, reader, at, units, types)
+    if fix == null {
+        w.gap = recursion_gap(units, w.first, types)
+        return
+    }
+    diags->add(reader, at, "recursive-type", own message, fix.clone())
+    // The field that closes the cycle has had its error, and has no type from
+    // here on, so a walk of the fields ends.
+    let last: CycleEdge = edges[edges.len() - 1]
+    var row: TypeRow = types.row(last.s).clone()
+    let variants: ?List<Variant> = row.variants
+    if variants == null || last.list == 0 {
+        row.fields[last.field].type = checked::ERR
+    } else {
+        var vs: List<Variant> = variants.clone()
+        vs[last.list - 1].fields[last.field].type = checked::ERR
+        row.variants = own vs
+    }
+    types->edit(last.s, own row)
+}
+
+enum CycleRepair implements std::Equality {
+    Indirect,
+    List,
+    Tail,
+}
+
+fn cycle_rank(r: ?CycleRepair) u8 {
+    if r == null {
+        return 3
+    }
+    return r.rank()
+}
+
+fn (r: CycleRepair).rank() u8 {
+    match r {
+        CycleRepair.Indirect => return 0
+        CycleRepair.List => return 1
+        CycleRepair.Tail => return 2
+    }
+}
+
+// Keep the field types as written where it can. Otherwise a list can replace
+// an array (even an optional one), or an enum can hold an optional record
+// elsewhere. Null where the fix names what this check doesn't spell.
+fn cycle_fix(
+    edges: []CycleEdge,
+    reader: diag::Source,
+    at: u32,
+    units: []Unit,
+    types: TypeStore,
+) ?String {
+    for e in edges {
+        // C reads an export struct by value. Breaking a cycle at another edge
+        // cannot make a non-C-layout field fit into that struct either.
+        if types.row(e.s).exported {
+            return FINITE_EXPORT_FIX
+        }
+    }
+    var best: ?CycleRepair = null
+    var chosen: CycleEdge = edges[0]
+    var target: u32 = 0
+    for e in edges {
+        // Only written fields can change. Inspect the declaration, not an
+        // instance whose field type might stand for a parameter.
+        let owner: TypeRow = types.row(e.s)
+        let decl = CycleEdge{ s: owner.generic ?? e.s, list: e.list, field: e.field }
+        let declared: TypeRow = types.row(decl.s)
+        if declared.array != null || declared.c_record != null {
+            continue
+        }
+        let ty: checked::Type = decl.of(types).type
+        let i: ?u32 = ty.base().named_index()
+        if i == null {
+            continue
+        }
+        let held: TypeRow = types.row(i)
+        if held.c_record != null {
+            return null
+        }
+        let repair: CycleRepair
+        if held.array != null && held.generic != i {
+            repair = CycleRepair.List
+        } else if (
+            held.array != null
+            || held.param
+            || held.pointer
+            || held.func != null
+            || held.iface != null
+            || held.alias != null
+        ) {
+            continue
+        } else if ty.is_optional() {
+            repair = CycleRepair.Tail
+        } else {
+            repair = CycleRepair.Indirect
+        }
+        if repair.rank() < cycle_rank(best) {
+            best = repair
+            chosen = decl
+            target = i
+        }
+        if repair == CycleRepair.Indirect {
+            break
+        }
+    }
+    if best == null {
+        return "change a field on the cycle to hold its values elsewhere, for example in a `List`"
+    }
+    let owner: TypeRow = types.row(chosen.s)
+    let f: Field = chosen.of(types)
+    var here = false
+    let from: SourceRef = owner.src
+    match from {
+        SourceRef.File => here = units[usize(from.index)].src.name == reader.name && at == f.start
+        _ => {}
+    }
+    let field_owner: String = chosen.owner(types)
+    match best {
+        CycleRepair.List => {
+            let item: String = types.type_name(types.row(target).args[0])
+            let where_: String
+            if here {
+                where_ = ""
+            } else {
+                where_ = "for `${field_owner}.${f.name}`, "
+            }
+            let null_note: String
+            if f.type.is_optional() {
+                null_note = ", and an empty list stands for `null`"
+            } else {
+                null_note = ""
+            }
+            return "${where_}hold the items elsewhere with `${f.name}: List<${item}>`; a list has no fixed length${null_note}"
+        }
+        CycleRepair.Indirect => {
+            let type_name: String = types.type_name(f.type)
+            if here {
+                return "mark the field `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
+            }
+            return "mark `${field_owner}.${f.name}` `indirect`, so it holds its value elsewhere and the cycle ends: `${f.name}: indirect ${type_name}`"
+        }
+        CycleRepair.Tail => {
+            let item: String = types.type_name(f.type.base())
+            let tail: String
+            if owner.generic == chosen.s {
+                tail = "Tail<${types.args_text(owner.args)}>"
+            } else {
+                tail = "Tail"
+            }
+            return "an optional `indirect` field is not built yet; give the absence a variant of an enum, held in place, as in `${f.name}: ${tail}` with `enum ${tail} { End, More { ${f.name}: indirect ${item} } }`"
+        }
+    }
+}
+
+fn recursion_gap(units: []Unit, first: u32, types: TypeStore) CheckGap {
+    for i in first..<types.len() {
+        let row: TypeRow = types.row(i)
+        let origin: SourceRef = row.src
+        match origin {
+            SourceRef.File => {
+                return CheckGap.of(
+                    units[usize(origin.index)].src,
+                    row.name_start,
+                    "recursive type layout diagnostics",
+                )
+            }
+            _ => {}
+        }
+    }
+    return CheckGap.of(units[0].src, 0, "recursive type layout diagnostics")
+}

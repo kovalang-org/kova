@@ -982,8 +982,17 @@ fn (p: Plain).plainness() Plainness {
 // word: the held analysis's answer where a row has it, else worked out
 // from the fields, as the analysis does without keeping it.
 pub fn (s: TypeStore).is_plain(t: checked::Type) bool {
-    var walking = List<u32>.new()
-    return s.plain_at(t, mut walking) == Plainness.Plain
+    var walk = PlainWalk{ .. }
+    return s.plain_at(t, mut walk) == Plainness.Plain
+}
+
+// A plainness walk: the types on its path, and each answer it has worked
+// out. A cycle ends the walk, so every kept answer came from a walk that met
+// none, and a type held on many branches is walked once (as Zig's `heldOf`
+// keeps it), not once per path.
+struct PlainWalk {
+    path: List<u32> = List<u32>.new(),
+    known: Map<u32, Plainness> = Map<u32, Plainness>.new(),
 }
 
 // Whether a value of `t` moves: it isn't plain data, as a `String`, a type
@@ -999,14 +1008,14 @@ pub fn (s: TypeStore).moves(t: checked::Type) bool {
     return i != null && s.row(i).iface != null
 }
 
-fn (s: TypeStore).plain_at(t: checked::Type, walking: mut List<u32>) Plainness {
+fn (s: TypeStore).plain_at(t: checked::Type, walk: mut PlainWalk) Plainness {
     let b: checked::Type = t.base()
     if b.is_union() {
-        let v: Plainness = s.plain_at(b.union_value(), mut walking)
+        let v: Plainness = s.plain_at(b.union_value(), mut walk)
         if v == Plainness.Cycle || v == Plainness.Not {
             return v
         }
-        let e: Plainness = s.plain_at(b.union_error(), mut walking)
+        let e: Plainness = s.plain_at(b.union_error(), mut walk)
         if e == Plainness.Plain {
             return v
         }
@@ -1026,18 +1035,25 @@ fn (s: TypeStore).plain_at(t: checked::Type, walking: mut List<u32>) Plainness {
     }
     // The installed prefix holds no type in itself.
     if i < s.frozen_len() {
-        return s.plain_named(i, mut walking)
+        return s.plain_named(i, mut walk)
     }
-    if walking.contains(i) {
+    let known: ?Plainness = walk.known.get(i)
+    if known != null {
+        return known
+    }
+    if walk.path.contains(i) {
         return Plainness.Cycle
     }
-    walking->push(i)
-    let p: Plainness = s.plain_named(i, mut walking)
-    walking->pop()
+    walk.path->push(i)
+    let p: Plainness = s.plain_named(i, mut walk)
+    walk.path->pop()
+    if p != Plainness.Cycle {
+        walk.known->put(i, p)
+    }
     return p
 }
 
-fn (s: TypeStore).plain_named(i: u32, walking: mut List<u32>) Plainness {
+fn (s: TypeStore).plain_named(i: u32, walk: mut PlainWalk) Plainness {
     let r: TypeRow = s.row(i)
     // A type parameter may be any type, unless a numeric constraint or
     // `std::simd`'s holds it to the numbers or the vectors.
@@ -1067,7 +1083,7 @@ fn (s: TypeStore).plain_named(i: u32, walking: mut List<u32>) Plainness {
                 unknown = true
                 continue
             }
-            match s.plain_at(f.type, mut walking) {
+            match s.plain_at(f.type, mut walk) {
                 Plainness.Plain => {}
                 Plainness.Unknown => unknown = true
                 Plainness.Cycle => return Plainness.Cycle
