@@ -1,0 +1,162 @@
+//! Type argument inference at calls of generic functions, std's installed
+//! ones included. The installed signature hands the call its own type
+//! parameters (its owner's come bound with the receiver's type), and the
+//! call infers them as Zig's `checkArguments` does: from the arguments that
+//! have types of their own, in order; then, before any literal is checked,
+//! from the type the call's result is wanted as (a result type parameter
+//! that only literals give), then from float literals, which are `f64`s
+//! where nothing else gives a type.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `math::max` as written, for messages that name what a call moves into.
+fn qualified_spelling(module: ast::Name, name: ast::Name) diag::Spelling {
+    return diag::Spelling.span(module.spelling.start, name.spelling.end)
+}
+
+// An installed call binds its owner's type arguments with the receiver's
+// type (`installed_target`), so only its own are left to infer.
+fn (target: CallRef).binds_owner() bool {
+    match target {
+        CallRef.Qualified => return true
+        _ => return false
+    }
+}
+
+// An operand that takes its type from its parameter, checked after the
+// others (Zig's `literalOnly`): a number literal, `null`, or arithmetic on
+// number literals.
+fn generic_literal(arena: ast::Arena, arg: ast::ExprRef) bool {
+    let e: ast::ExprRef = arg.strip_parens(arena)
+    match arena.expr(e).kind {
+        ast::ExprKind.Int, ast::ExprKind.Float, ast::ExprKind.Null => return true
+        ast::ExprKind.Unary, ast::ExprKind.Binary => return literal_only(arena, e)
+        _ => return false
+    }
+}
+
+// Zig's `floatDefault`: number literals with a float among them, none of C.
+fn float_default(arena: ast::Arena, arg: ast::ExprRef) bool {
+    var pending = List<ast::ExprRef>.from([arg])
+    var float: bool = false
+    for {
+        let next: ?ast::ExprRef = pending->pop()
+        if next == null {
+            return float
+        }
+        let kind: ast::ExprKind = arena.expr(next).kind
+        match kind {
+            ast::ExprKind.Int => {
+                if kind.c != null {
+                    return false
+                }
+            }
+            ast::ExprKind.Float => {
+                if kind.c != null {
+                    return false
+                }
+                float = true
+            }
+            ast::ExprKind.Paren => pending->push(kind.value)
+            ast::ExprKind.Unary => pending->push(kind.operand)
+            ast::ExprKind.Binary => {
+                pending->push(kind.lhs)
+                pending->push(kind.rhs)
+            }
+            _ => return false
+        }
+    }
+}
+
+// Before the first literal is checked: a result type parameter that only
+// literals give takes the type the result is wanted as, and then each
+// float literal gives its parameter's type parameter `f64` where nothing
+// else did. A wanted type the parameter's bounds don't admit has Zig's own
+// diagnostic at the call, which is not ported.
+fn (w: mut BodyWorkspace)->literal_bindings(
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    callee: Callee,
+) !BodyError {
+    let args: []ast::ExprRef = call_args(arena, call.node)
+    let skip: usize = call.target.skipped()
+    let params: []checked::Type = callee.type_params
+    let result: ?checked::Type = callee.types.ret
+    let k: ?usize
+    if result != null && result.depth() == 0 {
+        k = scalar_parameter(result, params)
+    } else {
+        k = null
+    }
+    if k != null && w.call_bindings(call.bindings)[k] == checked::ERR {
+        var literal: bool = false
+        var others: bool = false
+        for i, arg in args {
+            let formal: checked::Type = callee.types.params[i + skip].type
+            if input.types.mentions_parameter(formal, params[k]) {
+                literal = literal || generic_literal(arena, arg)
+                others = others || !generic_literal(arena, arg)
+            }
+        }
+        let want: ?checked::Type = call.want
+        if literal && !others {
+            if want == null {
+                match arena.expr(call.node).kind {
+                    ast::ExprKind.MethodCall => {
+                        w.refused = "a method's type argument from literals with no wanted type"
+                        return BodyError.OutsideSlice
+                    }
+                    _ => {}
+                }
+            } else {
+                var v: checked::Type = want
+                if v.is_union() && v.union_value() != checked::VOID {
+                    v = v.union_value()
+                }
+                if v.is_optional() && v.item().is_number() {
+                    v = v.item()
+                }
+                if (
+                    v == checked::ERR
+                    || input.types.is_open(v)
+                    || !input.types.installed_owner_argument(params[k], v)
+                ) {
+                    w.refused = "a wanted result type outside the type parameter's proved bounds"
+                    return BodyError.OutsideSlice
+                }
+                w.type_bindings->at(usize(call.bindings.start) + k).* = v
+            }
+        }
+    }
+    for i, arg in args {
+        if !generic_literal(arena, arg) || !float_default(arena, arg.strip_parens(arena)) {
+            continue
+        }
+        let slot: ?usize = scalar_parameter(callee.types.params[i + skip].type, params)
+        if slot != null && w.call_bindings(call.bindings)[slot] == checked::ERR {
+            w.type_bindings->at(usize(call.bindings.start) + slot).* = checked::TYPE_F64
+        }
+    }
+}
+
+// A float literal, or arithmetic on literals with one among them, is
+// checked as the float type its parameter's type argument is; other
+// literal arithmetic, and a float literal for another type, are not ported.
+fn (w: mut BodyWorkspace)->float_literal_fits(
+    arena: ast::Arena,
+    lit: ast::ExprRef,
+    item: checked::Type,
+) bool {
+    match arena.expr(lit).kind {
+        ast::ExprKind.Int, ast::ExprKind.Null => return true
+        _ => {}
+    }
+    if !generic_literal(arena, lit) || (item.is_float() && float_default(arena, lit)) {
+        return true
+    }
+    w.refused = "a literal operand other than a float literal for an inferred float type"
+    return false
+}

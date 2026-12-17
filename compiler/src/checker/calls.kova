@@ -653,8 +653,8 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
         if (
-            skip != 0
-            || (scalar_generic && callee != null && callee.owner != null)
+            (skip != 0 && !target.binds_owner())
+            || (scalar_generic && callee != null && callee.owner != null && !target.binds_owner())
             || (!scalar_generic && (params.len() != 1 || input.interface_bound(params[0]) == null))
         ) {
             w.refused = "a generic call outside bare scalar or single local-interface inference"
@@ -967,7 +967,7 @@ fn (w: mut BodyWorkspace)->call_target(
             let formal: Formal = input.formal(src, arena, node, target, k)
             if (
                 missing != null
-                && (parser::needs_context(arg, arena) || deferred_scalar(arena, arg))
+                && (parser::needs_context(arg, arena) || generic_literal(arena, arg))
             ) {
                 w.refused = "a missing type argument with an operand that needs contextual typing"
                 return BodyError.OutsideSlice
@@ -975,22 +975,16 @@ fn (w: mut BodyWorkspace)->call_target(
             if (
                 parser::needs_context(arg, arena)
                 && input.types.is_open(formal.type)
-                && !(scalar_generic && deferred_scalar(arena, arg))
+                && !(scalar_generic && generic_literal(arena, arg))
             ) {
                 w.refused = "a contextual generic argument other than an integer literal or null"
                 return BodyError.OutsideSlice
             }
             if scalar_generic {
                 match arena.expr(arg.strip_parens(arena)).kind {
-                    ast::ExprKind.Float, ast::ExprKind.ArrayLit, ast::ExprKind.Anon => {
+                    ast::ExprKind.ArrayLit, ast::ExprKind.Anon => {
                         w.refused = "a generic call with a deferred operand outside the scalar slice"
                         return BodyError.OutsideSlice
-                    }
-                    ast::ExprKind.Unary, ast::ExprKind.Binary => {
-                        if literal_only(arena, arg) {
-                            w.refused = "a generic call with a deferred compound literal"
-                            return BodyError.OutsideSlice
-                        }
                     }
                     _ => {}
                 }
@@ -1630,16 +1624,6 @@ fn (w: BodyWorkspace).not_callable(
     )
 }
 
-// The hint an argument is checked against: its parameter's type, which a
-// literal takes and an operator gives its operands. A name's or a call's
-// value has its own type whatever the hint, and the call compares it.
-fn deferred_scalar(arena: ast::Arena, arg: ast::ExprRef) bool {
-    match arena.expr(arg.strip_parens(arena)).kind {
-        ast::ExprKind.Int, ast::ExprKind.Null => return true
-        _ => return false
-    }
-}
-
 // Evidence is checked first in source order, then contextual literals in
 // source order. Each argument is evaluated once, even on a failed call.
 fn seek_generic_argument(
@@ -1685,7 +1669,7 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
     if callee == null {
         panic("a generic call without a declaration")
     }
-    let want: checked::Type = input.types.bound_type(
+    var want: checked::Type = input.types.bound_type(
         formal,
         callee.type_params,
         w.call_bindings(call.bindings),
@@ -1711,7 +1695,12 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
         }
         _ => {}
     }
-    let item: checked::Type = want.base()
+    var item: checked::Type = want.base()
+    if item == checked::ERR && call.literals {
+        try w->literal_bindings(arena, input, call, callee)
+        want = input.types.bound_type(formal, callee.type_params, w.call_bindings(call.bindings))
+        item = want.base()
+    }
     if item == checked::ERR {
         if !call.literals {
             return null
@@ -1723,6 +1712,9 @@ fn (w: mut BodyWorkspace)->generic_arg_hint(
     }
     let lit: ast::ExprRef = arg.strip_parens(arena)
     let row: ast::Expr = arena.expr(lit)
+    if !w->float_literal_fits(arena, lit, item) {
+        return BodyError.OutsideSlice
+    }
     match row.kind {
         ast::ExprKind.Int => {
             if !item.is_int() || row.kind.c != null {
@@ -1767,6 +1759,7 @@ fn arg_hint(arena: ast::Arena, arg: ast::ExprRef, param: checked::Type) ?checked
     match arena.expr(arg.strip_parens(arena)).kind {
         ast::ExprKind.Int,
         ast::ExprKind.Float,
+        ast::ExprKind.Unary,
         ast::ExprKind.Binary,
         ast::ExprKind.Null,
         ast::ExprKind.String => return param
@@ -2441,7 +2434,12 @@ fn (w: mut BodyWorkspace)->call_argument(
                 },
             )
         } else if expected != t {
-            if p.writable || p.owned {
+            // A plain value is copied whatever the mode: its mismatch is the
+            // read-only one's.
+            if (
+                p.writable
+                || (p.owned && !(input.types.is_plain(t) && input.types.is_plain(expected)))
+            ) {
                 w.refused = "an owning or writable generic argument with an inferred type mismatch"
                 return BodyError.OutsideSlice
             }
@@ -2559,10 +2557,10 @@ fn (w: mut BodyWorkspace)->call_argument(
     if rest.scalar_generic && rest.missing == null {
         // Inference visits evidence before literals; the checked call keeps
         // operands in source order. Fill the run before writing any slot.
-        for w.args.len() < usize(rest.base) + args.len() {
+        for w.args.len() < usize(rest.base) + skip + args.len() {
             w.args->push(arg)
         }
-        w.args->at(usize(rest.base) + k).* = arg
+        w.args->at(usize(rest.base) + skip + k).* = arg
     } else {
         w.args->push(arg)
     }
