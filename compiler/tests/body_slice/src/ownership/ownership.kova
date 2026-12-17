@@ -27,23 +27,77 @@ pub fn check_place_row(
         || (fixture == "for-scalar-places" && (name == "owned" || name == "sliced"))
     )
     let copies: bool = fixture == "run-copy"
-    if !stores && !views && !loop && !copies {
+    let chunk: bool = fixture == "for-writable-chunks" && (name == "nested" || name == "indexed")
+    let records: bool = fixture == "for-writable-chunks" && name == "records"
+    if !stores && !views && !loop && !copies && !chunk && !records {
         return
     }
     let stmts: checked::Run<checked::Stmt> = bodies.body(body).stmts
+    var record_bindings: u32 = 0
     for i in 0..<stmts.count {
         let id = checked::StmtId{ index: stmts.start + i }
         let original: checked::Stmt = bodies.stmt(id)
         let changed: checked::Stmt
         match original {
             checked::Stmt.Each => {
-                if !loop || original.each.item == null {
+                if !(loop || records || chunk) || original.each.item == null {
                     continue
                 }
                 let item = checked::LocalId{
                     index: bodies.body(body).locals.start + original.each.item,
                 }
                 let before: checked::Local = bodies.local_row(item)
+                if chunk {
+                    if original.each.chunk == null {
+                        continue
+                    }
+                    if before.by_ref || before.read_only || !before.mutable {
+                        panic("a writable chunk must be a mutable slice descriptor, not an address")
+                    }
+                    var after: checked::Local = before
+                    after.by_ref = true
+                    bodies->set_local(item, after)
+                    require_changed_place(bodies, body, decl, record, key, index)
+                    bodies->set_local(item, before)
+                    var each: checked::Each = original.each
+                    each.chunk = null
+                    bodies->set_stmt(id, checked::Stmt.Each{ each: each })
+                    require_changed_place(bodies, body, decl, record, key, index)
+                    bodies->set_stmt(id, original)
+                    if name == "indexed" {
+                        let store = checked::StmtId{ index: each.body.start }
+                        let written: checked::Stmt = bodies.stmt(store)
+                        match written {
+                            checked::Stmt.Assign => {
+                                var assign: checked::Assign = written.assign
+                                if assign.path.count != 1 {
+                                    panic("the chunk store must have one place step")
+                                }
+                                assign.path.count = 0
+                                bodies->set_stmt(store, checked::Stmt.Assign{ assign: assign })
+                                require_changed_place(bodies, body, decl, record, key, index)
+                                bodies->set_stmt(store, written)
+                            }
+                            _ => panic("the indexed chunk must store an item")
+                        }
+                    }
+                    return
+                }
+                if records {
+                    if !before.by_ref || before.read_only == before.mutable {
+                        panic("a record item must view its storage with the pass's permission")
+                    }
+                    var after: checked::Local = before
+                    after.read_only = !before.read_only
+                    bodies->set_local(item, after)
+                    require_changed_place(bodies, body, decl, record, key, index)
+                    bodies->set_local(item, before)
+                    record_bindings += 1
+                    if record_bindings == 2 {
+                        return
+                    }
+                    continue
+                }
                 if !before.by_ref || before.read_only {
                     panic("the loop must bind an address for its writable item")
                 }
@@ -122,7 +176,10 @@ fn require_changed_place(
 ) {
     let mine: seam::Encoded = seam::encode_function(bodies, body, decl)
     let compared: seam::Comparison!seam::WireError = mine.compare_row(
-        record, seam::SECTION_FUNCTIONS, key, index,
+        record,
+        seam::SECTION_FUNCTIONS,
+        key,
+        index,
     )
     if compared.error != null || compared.first == null {
         panic("the checked row without its place must differ")
@@ -145,7 +202,7 @@ pub fn check_view_diagnostics(items: mut List<diag::Diagnostic>, expected: Strin
 }
 
 /// Refuse a removed edit and an out-of-order diagnostic on the same header.
-pub fn check_run_order(items: List<diag::Diagnostic>, expected: String) {
+pub fn check_run_order(items: List<diag::Diagnostic>, expected: String, chunks: bool) {
     for i, d in items {
         if d.name != "extra-arrow" || i + 2 >= items.len() {
             continue
@@ -154,12 +211,21 @@ pub fn check_run_order(items: List<diag::Diagnostic>, expected: String) {
             panic("the arrow, permission and name errors must be checked in order")
         }
         var altered: List<diag::Diagnostic> = items.clone()
-        if altered[i].edit.len() == 0 {
-            panic("a refused reversed arrow must have an edit")
+        let at: usize
+        if chunks {
+            at = i + 3
+            if at >= items.len() || items[at].name != "slice-assign" {
+                panic("the descriptor write must follow the header errors")
+            }
+        } else {
+            at = i
         }
-        altered[i].edit->clear()
+        if altered[at].edit.len() == 0 {
+            panic("the refused write or arrow must have an edit")
+        }
+        altered[at].edit->clear()
         if seam::diagnostic_rows(false, altered) == expected {
-            panic("removing the arrow edit must differ from the recording")
+            panic("removing an edit must differ from the recording")
         }
         altered[i] = items[i + 1].clone()
         altered[i + 1] = items[i].clone()

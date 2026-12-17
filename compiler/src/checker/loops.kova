@@ -14,7 +14,8 @@
 //! binds each item, and with a first name its index, for the pass. A reversed
 //! run binds only the item, and `.chunks(n)` gives successive slice views.
 //! A read-only scalar item is copied; an item of a record that moves is a
-//! read view. A named scalar array borrowed with `mut` gives writable items.
+//! read view. Writable walks bind an item's address or a chunk's slice
+//! descriptor; either changes only the storage it views.
 //!
 //! Not in this slice: iterators other than the free scalar slice
 //! (`iterators.kova`); projected runs; Go's `range`; `for
@@ -67,6 +68,12 @@ struct LoopItem {
     role: ItemRole,
     /// The header's other name.
     other: ?diag::Spelling,
+    chunk: bool = false,
+}
+
+fn (l: LocalDecl).chunk_binding() bool {
+    let item: ?LoopItem = l.item
+    return item != null && item.chunk
 }
 
 enum ItemRole implements std::Equality {
@@ -142,14 +149,14 @@ fn (types: TypeStore).buffer_item(t: checked::Type) ?checked::Type {
 fn (input: BodyInput).loop_run(t: checked::Type) bool {
     let array: ?checked::Type = input.types.array_item(t)
     if array != null {
-        return scalar(array)
+        return input.array_run_item(array)
     }
     let run: ?RunItems = input.types.run_items(t)
     return run != null && input.loop_item(run.item)
 }
 
 fn (input: BodyInput).loop_item(t: checked::Type) bool {
-    return scalar(t) || input.owner_type(t)
+    return input.array_run_item(t) || input.owner_type(t)
 }
 
 /// How a run is walked, as the header writes it.
@@ -437,32 +444,13 @@ fn (w: mut BodyWorkspace)->items_ready(
         return
     }
     let x: ast::Each = state.items_header()
-    let value: checked::Expr = out.expr(v)
-    if x.mut_ != null && value.type != checked::ERR {
-        match run.order {
-            RunOrder.Chunks => {
-                let place: ?ReferencePlace = reference_place(out, v)
-                if (
-                    place == null
-                    || place.path.len() != 0
-                    || run_base(arena, run.source) != run.source.strip_parens(arena)
-                    || w.decls[usize(place.local)].writable_in != null
-                    || !input.types.scalar_array(value.type)
-                ) {
-                    w.refused = "a writable chunk run other than a whole named scalar array"
-                    return BodyError.OutsideSlice
-                }
-            }
-            _ => {}
-        }
-    }
     let list: checked::ExprId = try w->array_as_slice(mut out, mut input, v)
     let t: checked::Type = out.expr(list).type
     if t != checked::ERR {
         let fields: ?RunItems = input.types.run_items(t)
         if fields != null {
-            if x.mut_ != null && !scalar(fields.item) {
-                w.refused = "a writable run of non-scalar items"
+            if x.mut_ != null && !input.array_run_item(fields.item) {
+                w.refused = "a writable run of items outside the scalar and plain-record slice"
                 return BodyError.OutsideSlice
             }
             if !input.loop_item(fields.item) {
@@ -750,7 +738,7 @@ fn (w: mut BodyWorkspace)->bind_items(
             input,
             x.item,
             item_type,
-            LoopItem{ list: header, role: ItemRole.Item, other: other },
+            LoopItem{ list: header, role: ItemRole.Item, other: other, chunk: width != null },
             mut diagnostics,
         )
         let item: ?u32 = head.item
@@ -775,7 +763,7 @@ fn (w: mut BodyWorkspace)->bind_items(
                 input,
                 position,
                 checked::USIZE,
-                LoopItem{ list: header, role: ItemRole.Index, other: x.item.spelling },
+                LoopItem{ list: header, role: ItemRole.Index, other: x.item.spelling, .. },
                 mut diagnostics,
             )
         }
@@ -819,9 +807,10 @@ fn (w: mut BodyWorkspace)->hold_run(out: mut checked::Bodies, entry: LoopHold) {
     if written == null {
         panic("a written hold without a local")
     }
-    if entry.backing != null && w.decls[usize(written)].writable_in != null {
-        // Unlike a whole writable name, a range holds just the projected
-        // storage it reads through the name. The diagnostic names its backing.
+    let binding: LocalDecl = w.decls[usize(written)]
+    if entry.backing != null && binding.writable_in != null && !binding.chunk_binding() {
+        // A range of a named writable place holds its projected storage.
+        // A chunk already denotes a run: a range of it holds that run too.
         let storage: ReferencePlace = w.storage_place(out, written, out.step_run(entry.path))
         var link: u32 = written
         for {
@@ -966,7 +955,7 @@ fn (w: mut BodyWorkspace)->bind_writable_item(
     w.decls[i].writable_path = path
     w.decls[i].writable_at = storage.start
     w.decls[i].writable_end = storage.end
-    // A pass has one item, but its index is not statically known.
+    // A pass borrows an unknown part of the run, not its descriptor.
     w.decls[i].writable_exact = false
     w.views.writable = true
     let id: checked::LocalId = w.decls[i].local
@@ -1715,4 +1704,50 @@ fn literal_mark(arena: ast::Arena, e: ast::ExprRef, minus: bool) bool {
             _ => {}
         }
     }
+}
+
+/// A chunk changes its items, never which items its descriptor views.
+fn chunk_descriptor(
+    source: diag::Source,
+    arena: ast::Arena,
+    a: ast::Assign,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    var whole: ?ast::ExprRef = a.target.whole_write(arena)
+    if whole == null {
+        whole = c_star(arena, a.target)
+    }
+    let target: ast::Expr = arena.expr(a.target)
+    let name: String = source_of(source, arena, whole ?? a.target.strip_parens(arena))
+    let message: String = "`${name}` is a slice, which views the same items for as long as it is in scope, so it can't be given another view"
+    let value: ast::Expr = arena.expr(a.value)
+    let op: ?ast::BinOp = a.op
+    if op == null && whole != null {
+        let rest: String = source.text[usize(target.end)..<usize(value.end)]
+        var end: u32 = target.end
+        var text: String = "${name}[..]"
+        if !rest.contains("\n") {
+            text->append(rest)
+            end = value.end
+        }
+        diagnostics->add_edit(
+            source,
+            at,
+            "slice-assign",
+            own message,
+            "write `${text}`, which copies the items over its own",
+            List<diag::Piece>.from([
+                diag::Piece{ start: target.start, end: end, text: own text, .. },
+            ]),
+        )
+        return
+    }
+    let fix: String
+    if op == null {
+        fix = "to copy the items of `${source_of(source, arena, a.value)}` over its own, write `${name}[..] = ${source_of(source, arena, a.value)}`; to view other items, slice where they are used, as `${name}[a..<b]`, or bind a `let` to them"
+    } else {
+        fix = "change its items, as in `${name}[i] ${op.symbol()}= …`; for another run of items, slice where it is used, as `${name}[a..<b]`, or bind a `let` to it"
+    }
+    diagnostics->add(source, at, "slice-assign", own message, own fix)
 }

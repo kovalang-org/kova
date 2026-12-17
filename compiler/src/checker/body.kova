@@ -481,6 +481,14 @@ enum CheckFrame {
     Assign {
         assign: PendingAssign,
     },
+    ChunkIndex {
+        assign: ast::Assign,
+        root: u32,
+    },
+    ChunkDescriptor {
+        assign: ast::Assign,
+        name: u32,
+    },
     PlaceStoreRhs {
         store: PlaceStore,
     },
@@ -1840,7 +1848,7 @@ fn (w: mut BodyWorkspace)->statement(
                     ty == null
                     || (
                         !input.local_type(ty)
-                        && !input.types.scalar_array(ty)
+                        && !input.array_run_type(ty)
                         && !input.types.scalar_list(ty)
                         && (
                             l.mutable
@@ -1901,8 +1909,8 @@ fn (w: mut BodyWorkspace)->statement(
                     },
                 )
             } else {
-                if declared != null && input.types.scalar_array(declared) {
-                    w.refused = "a local scalar array initialized by something other than a literal"
+                if declared != null && input.array_run_type(declared) {
+                    w.refused = "a local array initialized by something other than a literal"
                     return BodyError.OutsideSlice
                 }
                 match arena.expr(tree).kind {
@@ -1968,6 +1976,13 @@ fn (w: mut BodyWorkspace)->statement(
                         mut diagnostics,
                     )
                 }
+                ast::ExprKind.Index => {
+                    if through == null {
+                        return try w->start_chunk_store(source, arena, a, scope)
+                    }
+                    w.refused = "a whole write through an indexed item"
+                    return BodyError.OutsideSlice
+                }
                 ast::ExprKind.Field => {
                     if through != null {
                         w.refused = "a whole write through a field"
@@ -2019,13 +2034,17 @@ fn (w: mut BodyWorkspace)->statement(
                 w.refused = "a write through a `let` declared without a value"
                 return BodyError.OutsideSlice
             }
-            if local.writable_chunk(input.types) {
-                w.refused = "assigning a whole chunk instead of changing its items"
-                return BodyError.OutsideSlice
-            }
             if through != null && input.pointee(local.type) != null {
                 w.refused = "a whole write through a raw pointer, which `ptr::write` makes"
                 return BodyError.OutsideSlice
+            }
+            if local.chunk_binding() {
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                w.frames->push(CheckFrame.ChunkDescriptor{ assign: a, name: target.start })
+                w.frames->push(
+                    CheckFrame.Expr{ node: past_own(arena, a.value), hint: null, cond: false },
+                )
+                return
             }
             // A record of plain data changes only through an operator the
             // file declares; a number only by `+%=` and `-%=`.
@@ -2064,7 +2083,7 @@ fn (w: mut BodyWorkspace)->statement(
             // whole-array destinations aren't part of writable walks.
             let held_array: bool = (
                 op == null
-                && input.types.scalar_array(local.type)
+                && input.array_run_type(local.type)
                 && w.held_loop_run(u32(found)) != null
             )
             if (
@@ -2798,7 +2817,7 @@ fn (w: mut BodyWorkspace)->resume(
             }
             if ty != checked::ERR && !input.local_type(ty) {
                 let literal_array: bool = (
-                    input.types.scalar_array(ty) && is_array_lit(arena, past_own(arena, written))
+                    input.array_run_type(ty) && is_array_lit(arena, past_own(arena, written))
                 )
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 let text_seed: bool = (
@@ -2885,6 +2904,21 @@ fn (w: mut BodyWorkspace)->resume(
             w.decls[k].value = l.value
             let local: checked::LocalId = w.decls[k].local
             w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
+        }
+        CheckFrame.ChunkIndex => {
+            try w->chunk_index_ready(
+                mut out,
+                source,
+                arena,
+                input,
+                frame.assign,
+                frame.root,
+                v,
+                diagnostics.items.len(),
+            )
+        }
+        CheckFrame.ChunkDescriptor => {
+            chunk_descriptor(source, arena, frame.assign, frame.name, mut diagnostics)
         }
         CheckFrame.PlaceStoreRhs => w->push_place_store_root(frame.store, v)
         CheckFrame.PlaceStoreRoot => {

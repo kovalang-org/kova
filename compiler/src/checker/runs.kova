@@ -345,8 +345,8 @@ fn (w: mut BodyWorkspace)->start_array_run(
                 item = null
             } else {
                 item = input.types.array_item(fixed)
-                if item == null || !scalar(item) {
-                    w.refused = "an array literal whose context isn't a scalar array"
+                if item == null || !input.array_run_item(item) {
+                    w.refused = "an array literal whose context isn't a scalar or plain-record array"
                     return BodyError.OutsideSlice
                 }
             }
@@ -509,18 +509,21 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     if t == checked::ERR || run.errors != diags.items.len() {
         run.failed = true
     } else if (
-        !scalar(t) && !(run.process && t == checked::STRING && out.expr(v).intent.static_string)
+        run.process && !scalar(t) && !(t == checked::STRING && out.expr(v).intent.static_string)
     ) {
-        if run.process {
-            w.refused = "a non-scalar process array item that needs ownership checking"
-        } else {
-            w.refused = "an array literal with a non-scalar item"
-        }
+        w.refused = "a non-scalar process array item that needs ownership checking"
+        return BodyError.OutsideSlice
+    } else if !run.process && !input.array_run_item(t) {
+        w.refused = "an array literal with an item outside the scalar and plain-record slice"
         return BodyError.OutsideSlice
     } else if run.item == null {
         run.item = t
     } else if run.item != t {
         let item: checked::Type = run.item
+        if !run.process && (!scalar(item) || !scalar(t)) {
+            w.refused = "an array literal with mismatched non-scalar items"
+            return BodyError.OutsideSlice
+        }
         let written: ast::ExprRef = array_run_items(arena, run.node)[run.next - 1]
         let name: String = input.type_text(item)
         let fix: String
@@ -945,7 +948,16 @@ fn (types: TypeStore).scalar_array(t: checked::Type) bool {
     return item != null && scalar(item)
 }
 
-/// A fixed scalar array is a run through a slice of its original storage.
+fn (input: BodyInput).array_run_item(t: checked::Type) bool {
+    return scalar(t) || (input.record_row(t) != null && input.plain_type(t))
+}
+
+fn (input: BodyInput).array_run_type(t: checked::Type) bool {
+    let item: ?checked::Type = input.types.array_item(t)
+    return item != null && input.array_run_item(item)
+}
+
+/// A fixed array is a run through a slice of its original storage.
 fn (w: mut BodyWorkspace)->array_as_slice(
     out: mut checked::Bodies,
     input: mut BodyInput,
@@ -955,8 +967,8 @@ fn (w: mut BodyWorkspace)->array_as_slice(
     if array == null {
         return value
     }
-    if !scalar(array) {
-        w.refused = "a walk over an array of non-scalar items"
+    if !input.array_run_item(array) {
+        w.refused = "a walk over an array of items outside the scalar and plain-record slice"
         return BodyError.OutsideSlice
     }
     let t: checked::Type = input.types->slice(array)
@@ -992,8 +1004,8 @@ fn (w: mut BodyWorkspace)->run_as_slice(
     )
 }
 
-/// The written type of a locally made scalar array. Other arrays still
-/// need the ordinary checker's full written-type scope and storage rules.
+/// The written type of a local array. A record item has a fixed layout
+/// here only when its fields are all scalars.
 fn (input: mut BodyInput)->local_array_type(
     text: String,
     arena: ast::Arena,
@@ -1006,7 +1018,11 @@ fn (input: mut BodyInput)->local_array_type(
     if close == null || close <= 1 {
         return null
     }
-    let item: ?checked::Type = checked::Type.from_name(text[(close + 1)..])
+    let word: String = text[(close + 1)..]
+    var item: ?checked::Type = checked::Type.from_name(word)
+    if item == null {
+        item = input.record_named(word)
+    }
     let length: String = text[1..<close]
     let count: u64
     if length == "_" {
@@ -1021,12 +1037,12 @@ fn (input: mut BodyInput)->local_array_type(
             _ => return null
         }
     }
-    if item == null || !scalar(item) {
+    if item == null || !input.array_run_item(item) {
         return null
     }
-    let layout: ?checked::Layout = scalar_layout(item)
+    let layout: ?checked::Layout = input.array_run_layout(item)
     // Oversized declarations need the late, first-use type-size diagnostic.
-    if layout == null || count > (MAX_SIZE - 1) / layout.size {
+    if layout == null || (layout.size != 0 && count > (MAX_SIZE - 1) / layout.size) {
         return null
     }
     let t: checked::Type = input.types->array(count, item)
@@ -1173,4 +1189,26 @@ fn (p: Prefix).list_mutator(
         return null
     }
     return ListMutator{ arg: arg }
+}
+
+fn (input: BodyInput).array_run_layout(t: checked::Type) ?checked::Layout {
+    if scalar(t) {
+        return scalar_layout(t)
+    }
+    let row: ?u32 = input.record_row(t)
+    if row == null {
+        return null
+    }
+    var layout: checked::Layout = EMPTY
+    for f in input.types.row(row).fields {
+        if !scalar(f.type) {
+            return null
+        }
+        let size: ?checked::Layout = scalar_layout(f.type)
+        if size == null {
+            return null
+        }
+        layout = then(layout, size)
+    }
+    return padded(layout)
 }
