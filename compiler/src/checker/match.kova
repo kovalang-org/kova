@@ -364,10 +364,6 @@ fn (w: mut BodyWorkspace)->match_statement(
         ast::ExprKind.BorrowMut => subject = header.kind.value
         _ => subject = m.subject
     }
-    if parser::needs_context(subject, arena) {
-        w.refused = "a `match` on a literal"
-        return BodyError.OutsideSlice
-    }
     for arm in arena.arms.get(m.arms) {
         for pat in arena.patterns.get(arm.patterns) {
             try w->pattern_in_slice(source, arena, pat)
@@ -403,6 +399,12 @@ fn (w: mut BodyWorkspace)->match_subject_value(
     diagnostics: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let node: ast::Expr = arena.expr(subject.strip_parens(arena))
+    if parser::needs_context(subject, arena) {
+        if ast::Choice.of(subject.strip_parens(arena), arena) == null {
+            try w->untyped_match_subject(source, arena, input.types, subject, mut diagnostics)
+        }
+        return w->err(mut out)
+    }
     let result: ?usize = w.matched_result(source, arena, subject)
     if result != null && w.moves.non_null(result) != null {
         match node.kind {
@@ -589,9 +591,8 @@ fn short_match_header(
     )
 }
 
-/// Whether the pattern `pat` is of a form this slice checks: an integer
-/// literal, a character, `_`, a constant or another lowercase name, `true`
-/// or `false`, a string, or a range of those.
+/// Refuse pattern spellings with additional checks not yet ported. Other
+/// spellings go to the subject type's pattern checker, including invalid ones.
 fn (w: mut BodyWorkspace)->pattern_in_slice(
     source: diag::Source,
     arena: ast::Arena,
@@ -621,47 +622,31 @@ fn (w: mut BodyWorkspace)->pattern_part(
     let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
     match kind {
         ast::ExprKind.Int => {
-            if kind.c == null {
-                return
+            if kind.c != null {
+                w.refused = "a number from `c.h` in a `match` pattern"
+                return BodyError.OutsideSlice
             }
         }
-        // A one-byte string on a byte has a fix of its own, which the
-        // `match` on an integer leaves the slice at.
-        ast::ExprKind.Char,
-        ast::ExprKind.Bool,
-        ast::ExprKind.String,
-        ast::ExprKind.Interp,
-        ast::ExprKind.Null,
-        ast::ExprKind.Give => return
+        ast::ExprKind.Float => {
+            if kind.c != null {
+                w.refused = "a number from `c.h` in a `match` pattern"
+                return BodyError.OutsideSlice
+            }
+        }
         ast::ExprKind.Name => {
-            if !source.spelling(kind.text).contains("::") {
-                return
-            }
-        }
-        // A variant, as `Color.Red` or `.Red`: a `match` on an integer
-        // leaves the slice at the first, and reports the second as no
-        // pattern of it.
-        ast::ExprKind.DotVariant, ast::ExprKind.Call, ast::ExprKind.MethodCall => return
-        ast::ExprKind.StructLit => {
-            if kind.value.variant != null {
-                return
+            if source.spelling(kind.text).contains("::") {
+                w.refused = "a qualified name in a `match` pattern"
+                return BodyError.OutsideSlice
             }
         }
         ast::ExprKind.Field => {
-            if (
-                kind.arrow == null
-                && (!kind.colons || integer_field_owner(source, arena, kind.object) != null)
-            ) {
-                match arena.expr(kind.object.strip_parens(arena)).kind {
-                    ast::ExprKind.Name => return
-                    _ => {}
-                }
+            if kind.colons && integer_field_owner(source, arena, kind.object) == null {
+                w.refused = "a variant in a `match` pattern written with `::`"
+                return BodyError.OutsideSlice
             }
         }
         _ => {}
     }
-    w.refused = "a pattern of a form outside the slice"
-    return BodyError.OutsideSlice
 }
 
 /// A word already refused by `reject_pattern_own` does not get a second
@@ -1722,6 +1707,10 @@ fn (w: mut BodyWorkspace)->start_match_blocks(
     state: MatchState,
     errors: usize,
 ) {
+    // Coverage has already reported an empty match. It has no arm flow to join.
+    if state.node.arms.len() == 0 {
+        return
+    }
     w.moves->branch_start(w.decls.len())
     w->next_match_arm(mut out, source, arena, base, state, errors)
 }
@@ -1924,6 +1913,7 @@ fn (n: NonNull).why(source: diag::Source) String {
         NonNullKind.MatchExit => return "the `match` on line ${line} leaves when it is null"
         NonNullKind.IfExit => return "the `if` on line ${line} leaves when it is null"
         NonNullKind.LoopExit => return "the loop on line ${line} is left only where it isn't null"
+        NonNullKind.Pull => return "the `for let` on line ${line} ends where it is null"
     }
 }
 
@@ -2043,11 +2033,23 @@ fn (w: mut BodyWorkspace)->pattern(
 ) PatternValue!BodyError {
     match pat.kind {
         ast::PatternKind.Value => {
-            if owned_pattern_value(source, arena, pat.kind.value) {
+            let value: ast::ExprRef = pat.kind.value
+            if owned_pattern_value(source, arena, value) {
                 return PatternValue.Bad
             }
+            match arena.expr(value.strip_parens(arena)).kind {
+                ast::ExprKind.Bad => return PatternValue.Bad
+                _ => {}
+            }
+            pattern_arrow(source, arena, value, mut diagnostics)
         }
-        _ => {}
+        ast::PatternKind.Range => {
+            for bound in [pat.kind.value.start, pat.kind.value.end] {
+                if bound != null {
+                    pattern_arrow(source, arena, bound, mut diagnostics)
+                }
+            }
+        }
     }
     if domain.kind == DomainKind.Strings {
         match pat.kind {
@@ -2174,10 +2176,16 @@ fn (w: mut BodyWorkspace)->pattern(
                     return PatternValue.Values{ span: ValueSpan{ lo: v, hi: v } }
                 }
                 ast::ExprKind.String => {
-                    if t == checked::TYPE_U8 {
-                        // A one-byte string on a byte has a fix of its own.
-                        w.refused = "a one-byte string as a pattern of a `match` on a `u8`"
-                        return BodyError.OutsideSlice
+                    let bytes: String = source.spelling(x.kind.bytes)
+                    if t == checked::TYPE_U8 && bytes.len() == 1 && bytes[0] < 128 {
+                        diagnostics->add(
+                            source,
+                            x.start,
+                            "type-mismatch",
+                            "`${written}` is a `String`, and the value matched is a `u8`",
+                            "a byte is written in single quotes: `${pattern_byte(bytes[0])} =>`",
+                        )
+                        return PatternValue.Bad
                     }
                 }
                 ast::ExprKind.Field => {
@@ -2185,8 +2193,6 @@ fn (w: mut BodyWorkspace)->pattern(
                     if limit != null {
                         return limit
                     }
-                    w.refused = "a field pattern other than an integer type's limit in a `match` on an integer"
-                    return BodyError.OutsideSlice
                 }
                 _ => {}
             }
@@ -2251,7 +2257,10 @@ fn (w: mut BodyWorkspace)->variant_pattern(
             let owner: String
             match object.kind {
                 ast::ExprKind.Name => owner = source.spelling(object.kind.text)
-                _ => panic("a variant pattern of a field of no name")
+                _ => {
+                    not_a_variant(source, x.start, written, domain, mut diagnostics)
+                    return PatternValue.Bad
+                }
             }
             if w.find_local(source, owner) == null {
                 let name: String = x.kind.name.text(source)
@@ -2725,6 +2734,45 @@ fn (w: mut BodyWorkspace)->constant_pattern(
     return Exact.of_bits(c.value)
 }
 
+/// `->` has the same field fix in a pattern as in a value, but patterns
+/// are checked without evaluating their parts as expressions.
+fn pattern_arrow(
+    source: diag::Source,
+    arena: ast::Arena,
+    value: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let node: ast::Expr = arena.expr(value.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Field => {
+            let at: ?u32 = node.kind.arrow
+            if at == null {
+                return
+            }
+            let name: String = node.kind.name.text(source)
+            var field: String = name.clone()
+            if integer_field_owner(source, arena, node.kind.object) != null {
+                let upper: String = ascii::upper(name)
+                if upper == "MIN" || upper == "MAX" {
+                    field = own upper
+                }
+            }
+            let text: String = "${source_of(source, arena, node.kind.object)}.${field}"
+            diagnostics->add_edit(
+                source,
+                at,
+                "arrow-field",
+                "`->` calls a function that may change the value it is called on, and `${name}` is not called",
+                "read a field with `.`: `${text}`",
+                List<diag::Piece>.from([
+                    diag::Piece{ start: node.start, end: node.end, text: own text, .. },
+                ]),
+            )
+        }
+        _ => {}
+    }
+}
+
 /// A built-in integer limit used as a pattern or as the bound of one. Its
 /// type must match even when its number would fit the matched type.
 fn pattern_limit(
@@ -2738,7 +2786,7 @@ fn pattern_limit(
     match x.kind {
         ast::ExprKind.Field => {
             let ty: ?checked::Type = integer_field_owner(source, arena, x.kind.object)
-            if ty == null || x.kind.arrow != null {
+            if ty == null {
                 return null
             }
             let name: String = x.kind.name.text(source)
@@ -2747,7 +2795,7 @@ fn pattern_limit(
                 return null
             }
             let written: String = source_of(source, arena, e)
-            if name != upper || x.kind.colons {
+            if x.kind.arrow == null && (name != upper || x.kind.colons) {
                 let fixed: String = "${number_name(ty)}.${upper}"
                 let why: String
                 if !x.kind.colons {
@@ -3101,6 +3149,27 @@ fn one_value_range(
 
 /// Report the character `x` as a pattern of a `match` on `t`, a number type
 /// other than `u8`: a character literal is a `u8`.
+/// The single-quoted spelling of an ASCII byte for a pattern fix.
+fn pattern_byte(b: u8) String {
+    match b {
+        0 => return "'\\0'"
+        9 => return "'\\t'"
+        10 => return "'\\n'"
+        13 => return "'\\r'"
+        39 => return "'\\''"
+        92 => return "'\\\\'"
+        _ => {
+            if b < 32 || b == 127 {
+                return "'\\x${b:02X}'"
+            }
+            var text: String = "'"
+            text->push(b)
+            text->append("'")
+            return text
+        }
+    }
+}
+
 fn char_pattern(
     source: diag::Source,
     x: ast::Expr,
@@ -3703,4 +3772,102 @@ fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, stat
     }
     parent.tail = state.fall
     w.frames->push(CheckFrame.Scope{ scope: parent })
+}
+
+/// Find the types a fix could give the literal expression of a `match`.
+struct MatchLiterals implements ast::Visitor {
+    signed: bool = false,
+    float: bool = false,
+    from_c: bool = false,
+    fits_u32: bool = true,
+    fits_i32: bool = true,
+}
+
+fn (l: mut MatchLiterals)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Int => {
+            let value: Exact = Exact.literal(kind.magnitude, kind.negative)
+            l.signed = l.signed || kind.negative
+            l.from_c = l.from_c || kind.c != null
+            l.fits_u32 = l.fits_u32 && value.fits(checked::TYPE_U32)
+            l.fits_i32 = l.fits_i32 && value.fits(checked::TYPE_I32)
+        }
+        ast::ExprKind.Float => {
+            l.float = true
+            l.from_c = l.from_c || kind.c != null
+        }
+        ast::ExprKind.Unary => l.signed = l.signed || kind.op == ast::UnaryOp.Neg
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut MatchLiterals)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Next
+}
+
+fn (_: mut MatchLiterals)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Next
+}
+
+fn (_: mut MatchLiterals)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Next
+}
+
+fn (w: mut BodyWorkspace)->untyped_match_subject(
+    source: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    subject: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    var parts = MatchLiterals{ .. }
+    ast::walk(subject, arena, mut parts)
+    if parts.from_c {
+        w.refused = "a `match` on an untyped number from `c.h`"
+        return BodyError.OutsideSlice
+    }
+    var example: String = "f64"
+    if !parts.float {
+        var quiet = diag::DiagnosticList{ .. }
+        if parts.signed {
+            example = "i64"
+            if (
+                parts.fits_i32
+                && !w.fold->literal_steps(
+                    arena,
+                    subject,
+                    checked::TYPE_I32,
+                    types,
+                    source,
+                    mut quiet,
+                )
+            ) {
+                example = "i32"
+            }
+        } else {
+            example = "u64"
+            if (
+                parts.fits_u32
+                && !w.fold->literal_steps(
+                    arena,
+                    subject,
+                    checked::TYPE_U32,
+                    types,
+                    source,
+                    mut quiet,
+                )
+            ) {
+                example = "u32"
+            }
+        }
+    }
+    diagnostics->add(
+        source,
+        arena.expr(subject).start,
+        "untyped-literal",
+        "a number literal needs a type here",
+        "write the type, as in `match ${example}(${expr_text(source, arena, subject)}) {`",
+    )
 }

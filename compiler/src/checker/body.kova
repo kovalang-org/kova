@@ -185,6 +185,7 @@ struct LocalDecl {
     writable_type: ?diag::Spelling = null,
     /// Set for the counter of a range loop.
     counter: ?Counter = null,
+    pull: bool = false,
     /// Set for a name a loop over items binds.
     item: ?LoopItem = null,
     /// A parameter of a function type, which is only called.
@@ -216,6 +217,7 @@ enum LeaveKind implements std::Equality {
     Return,
     Break,
     Continue,
+    Panic,
     /// A `for` with no header that no `break` of its own leaves.
     Loop,
     If,
@@ -250,6 +252,7 @@ struct FallOff {
 /// What a finished block becomes in the frame below it.
 enum Completion {
     Body,
+    Unsafe,
     Hold {
         span: checked::Span,
     },
@@ -541,6 +544,12 @@ enum CheckFrame {
     TryLine {
         node: ast::ExprRef,
     },
+    UnusedValue {
+        node: ast::ExprRef,
+    },
+    PanicMessage {
+        at: u32,
+    },
     /// The value of the `c::` path `node`, on a line of its own.
     Dropped {
         node: ast::ExprRef,
@@ -719,6 +728,7 @@ pub struct BodyWorkspace {
     /// The call allowed to name an iterator, while its header is checked.
     iterator_header: ?ast::ExprRef = null,
     iterator_body: bool = false,
+    test_body: bool = false,
     /// Where a habit can insert `args` first on `main`.
     main_args_at: ?u32 = null,
     /// Where a habit fix can give the entry point its last parameter, `io`.
@@ -887,6 +897,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.fixed_signature = false
     w.iterator_header = null
     w.iterator_body = false
+    w.test_body = false
     w.main_args_at = null
     w.main_io_at = null
     w.main_result_span = null
@@ -1369,6 +1380,7 @@ fn (w: mut BodyWorkspace)->walk(
             }
         }
         ast::Decl.Test => {
+            w.test_body = true
             w.fixed_signature = true
             w.c_mark = ast::CcallMark.of(decl.value.marks, source)
             w.name_at = decl.value.name_start
@@ -1485,7 +1497,7 @@ fn (w: mut BodyWorkspace)->walk(
                 let scope: ScopeState = frame.scope
                 if scope.next == scope.block.stmts.count {
                     if diagnostics.items.len() == usize(scope.errors) {
-                        try w->branch_let(out, source, arena, input, scope, mut diagnostics)
+                        w.branch_let(out, source, arena, input, scope, mut diagnostics)
                     }
                     let result: ?checked::Type = input.result
                     match scope.resume {
@@ -1546,6 +1558,9 @@ fn (w: mut BodyWorkspace)->statement(
     stmt: ast::Stmt,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
+    if try w->pull_guard(mut out, source, rest) {
+        return
+    }
     var scope: ScopeState = rest
     let place: ?SpawnPlace = try w->spawn_site(arena, stmt)
     if place != null {
@@ -1627,8 +1642,34 @@ fn (w: mut BodyWorkspace)->statement(
                 return
             }
             if result == null {
-                w.refused = "a `return` with a value from a function that returns nothing"
-                return BodyError.OutsideSlice
+                let expr: ast::Expr = arena.expr(returned)
+                if w.test_body {
+                    diagnostics->add_edit(
+                        source,
+                        expr.start,
+                        "return-value",
+                        "a test returns nothing, so its `return` takes no value",
+                        "write `return` alone, which ends the test as a pass",
+                        List<diag::Piece>.from([
+                            diag::Piece{ start: r.start, end: expr.end, text: "return", .. },
+                        ]),
+                    )
+                } else {
+                    if w.fixed_signature {
+                        w.refused = "a value returned from a resultless function with a fixed signature"
+                        return BodyError.OutsideSlice
+                    }
+                    diagnostics->add(
+                        source,
+                        expr.start,
+                        "return-value",
+                        "`${input.name}` returns nothing, so its `return` takes no value",
+                        "write `return` alone, or give `${input.name}` a return type, as in `fn ${input.name}(…) u32 {`",
+                    )
+                }
+                w.moves.dead = true
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                return
             }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             let span = checked::Span{ start: r.start, end: arena.expr(returned).end }
@@ -1744,8 +1785,13 @@ fn (w: mut BodyWorkspace)->statement(
                     try w->next_arm(arena, state, diagnostics.items.len())
                 }
                 _ => {
-                    w.refused = "a statement of an expression other than a call, an `if` or a `match`"
-                    return BodyError.OutsideSlice
+                    w.frames->push(CheckFrame.Scope{ scope: scope })
+                    if parser::needs_context(stmt.value, arena) {
+                        w.unused_value(source, node.start, mut diagnostics)
+                    } else {
+                        w.frames->push(CheckFrame.UnusedValue{ node: stmt.value })
+                        w.frames->push(CheckFrame.Expr{ node: stmt.value, hint: null, cond: false })
+                    }
                 }
             }
         }
@@ -1773,16 +1819,16 @@ fn (w: mut BodyWorkspace)->statement(
         ast::Stmt.Local => {
             let l: ast::Local = stmt.value
             let value: ?ast::ExprRef = l.value
-            if l.pull {
-                w.refused = "a pulled local"
-                return BodyError.OutsideSlice
-            }
             if value == null {
                 return try w->declare_once(mut out, source, mut input, scope, l, mut diagnostics)
             }
             let init: ast::Expr = arena.expr(value.strip_parens(arena))
             match init.kind {
                 ast::ExprKind.BorrowMut => {
+                    if l.pull {
+                        w.refused = "a writable `for let` binding"
+                        return BodyError.OutsideSlice
+                    }
                     w.frames->push(CheckFrame.Scope{ scope: scope })
                     try w->writable_let(
                         mut out,
@@ -1803,6 +1849,10 @@ fn (w: mut BodyWorkspace)->statement(
             }
             let spawned: ?ast::ExprRef = spawn_of(arena, value)
             if spawned != null && l.go == null {
+                if l.pull {
+                    w.refused = "a `for let` binding that spawns a task"
+                    return BodyError.OutsideSlice
+                }
                 try w->spawn_local(source, arena, input, scope, l, value, spawned)
                 return
             }
@@ -1950,9 +2000,22 @@ fn (w: mut BodyWorkspace)->statement(
                         w.frames->push(CheckFrame.RunSlice{ node: tree, use: RunSliceUse.ReadRun })
                     }
                     _ => {
-                        w.frames->push(
-                            CheckFrame.Expr{ node: operand, hint: declared, cond: false },
-                        )
+                        var hint: ?checked::Type = declared
+                        if l.pull && hint == null {
+                            match init.kind {
+                                ast::ExprKind.Name => {
+                                    let local: ?usize = w.find_local(
+                                        source,
+                                        source.spelling(init.kind.text),
+                                    )
+                                    if local != null && w.decls[local].type.is_optional() {
+                                        hint = w.decls[local].type
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        w.frames->push(CheckFrame.Expr{ node: operand, hint: hint, cond: false })
                     }
                 }
             }
@@ -2217,9 +2280,38 @@ fn (w: mut BodyWorkspace)->statement(
         }
         ast::Stmt.Break => w->leave(source, scope, stmt.start, true, mut diagnostics)
         ast::Stmt.Continue => w->leave(source, scope, stmt.start, false, mut diagnostics)
-        _ => {
-            w.refused = "a statement other than a `return`, a local, an assignment, a `hold`, an expression or a loop"
+        ast::Stmt.Panic => {
+            let p: ast::Panic = stmt.value
+            if scope.left == null {
+                scope.left = Leave{ at: p.start, kind: LeaveKind.Panic }
+            }
+            let message: ?ast::ExprRef = p.interp
+            if message != null {
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+                w.frames->push(CheckFrame.PanicMessage{ at: p.start })
+                w.frames->push(CheckFrame.Expr{ node: message, hint: null, cond: false })
+            } else {
+                w.moves.dead = true
+                let reason: ?String = p.reason
+                if reason != null {
+                    w.pending->push(
+                        checked::Stmt.Panic{
+                            reason: out->intern(reason),
+                            message: null,
+                            loc: w.loc(source, p.start),
+                        },
+                    )
+                }
+                w.frames->push(CheckFrame.Scope{ scope: scope })
+            }
+        }
+        ast::Stmt.DebugPrint => {
+            w.refused = "a `debug_print` statement"
             return BodyError.OutsideSlice
+        }
+        ast::Stmt.Unsafe => {
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            w->open_scope(stmt.value.body, Completion.Unsafe, diagnostics.items.len())
         }
     }
 }
@@ -2238,6 +2330,21 @@ fn (w: mut BodyWorkspace)->resume(
     io: std::Io,
 ) !BodyError {
     match frame {
+        CheckFrame.UnusedValue => {
+            if out.expr(v).type != checked::ERR {
+                w.unused_value(source, arena.expr(frame.node).start, mut diagnostics)
+            }
+        }
+        CheckFrame.PanicMessage => {
+            w.moves.dead = true
+            if out.expr(v).type != checked::ERR {
+                let reason: checked::Text = out->intern("")
+                w->append(
+                    base,
+                    checked::Stmt.Panic{ reason: reason, message: v, loc: w.loc(source, frame.at) },
+                )
+            }
+        }
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, mut input, frame, v, mut diagnostics)
         }
@@ -2839,6 +2946,20 @@ fn (w: mut BodyWorkspace)->resume(
             if written == null {
                 panic("a local waiting for no value")
             }
+            if l.pull {
+                try w->bind_pull(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    base,
+                    l,
+                    written,
+                    v,
+                    mut diagnostics,
+                )
+                return
+            }
             if !l.mutable && input.types.capability(ty) != null && ty == out.expr(v).type {
                 match out.expr(v).kind {
                     checked::ExprKind.Local => {}
@@ -3334,9 +3455,11 @@ fn (w: mut BodyWorkspace)->finish(
             }
             return done
         }
-        Completion.Hold => {
-            // A proof from inside the hold is not visible after its scope.
-            w->end_block_proofs(scope.resume.span.start)
+        Completion.Hold, Completion.Unsafe => {
+            match scope.resume {
+                Completion.Hold => w->end_block_proofs(scope.resume.span.start)
+                _ => {}
+            }
             var parent: ScopeState = w->pop_scope(base)
             w.pending->push(checked::Stmt.Block{ stmts: done.stmts, end: done.end })
             parent->nested_end(scope)
@@ -3701,6 +3824,31 @@ fn (w: mut BodyWorkspace)->declare(
     )
 }
 
+/// An arm has no implicit result, even inside a block nested in the arm.
+fn (w: BodyWorkspace).unused_value(
+    source: diag::Source,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    var fix: String = "bind it with `let`, or check it with `testing::expect`"
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Scope => {
+                match frame.scope.resume {
+                    Completion.MatchArm => {
+                        fix = "an arm has no implicit result: assign a typed `let` declared before the match, or write `return` on this line"
+                        break
+                    }
+                    Completion.Body => break
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    diagnostics->add(source, at, "unused-value", "this value is not used", own fix)
+}
+
 /// Warn at `at`, the first statement after `left`, and mark the code from
 /// there on unreachable.
 fn (w: mut BodyWorkspace)->warn_unreachable(source: diag::Source, at: u32, left: Leave) {
@@ -3720,6 +3868,10 @@ fn (w: mut BodyWorkspace)->warn_unreachable(source: diag::Source, at: u32, left:
         LeaveKind.Continue => {
             message = "this line can't be reached: the `continue` on line ${line} leaves before it"
             what = "`continue`"
+        }
+        LeaveKind.Panic => {
+            message = "this line can't be reached: the `panic` on line ${line} stops the program before it"
+            what = "`panic`"
         }
         LeaveKind.Loop => {
             message = "this line can't be reached: no `break` leaves the loop on line ${line}"
@@ -4036,6 +4188,9 @@ fn (w: mut BodyWorkspace)->warn_unused(
             )
             continue
         }
+        if l.pull && w->unused_pull(source, arena, l, name) {
+            continue
+        }
         let item: ?LoopItem = l.item
         if item != null {
             let list: String = expr_text(source, arena, item.list)
@@ -4171,7 +4326,9 @@ fn statement_start(arena: ast::Arena, s: ast::Stmt) u32 {
         ast::Stmt.For => return s.value.start
         ast::Stmt.Break => return s.start
         ast::Stmt.Continue => return s.start
-        _ => return 0
+        ast::Stmt.Panic => return s.value.start
+        ast::Stmt.DebugPrint => return s.value.start
+        ast::Stmt.Unsafe => return s.value.start
     }
 }
 

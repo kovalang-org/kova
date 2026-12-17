@@ -18,8 +18,7 @@
 //! descriptor; either changes only the storage it views.
 //!
 //! Not in this slice: iterators other than the free scalar slice
-//! (`iterators.kova`); projected runs; Go's `range`; `for
-//! let`; a bound that is a float or of a type parameter.
+//! (`iterators.kova`); Go's `range`; a bound that is a float or of a type parameter.
 
 import std
 import kova_selfhost::ast
@@ -189,6 +188,7 @@ struct ForState {
     node: ast::For,
     /// The local count before it: what it declares is hidden at its end.
     restore: u32,
+    pull: bool = false,
     cond: ?checked::ExprId = null,
     head: ?RangeHead = null,
     /// A loop over items whose list has no error.
@@ -239,11 +239,7 @@ fn (w: mut BodyWorkspace)->for_statement(
     f: ast::For,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
-    if f.pull(arena) != null {
-        w.refused = "`for let`"
-        return BodyError.OutsideSlice
-    }
-    let state = ForState{ node: f, restore: u32(w.decls.len()), .. }
+    let state = ForState{ node: f, restore: u32(w.decls.len()), pull: f.pull(arena) != null, .. }
     let header: ast::ForHeader = f.header
     match header {
         ast::ForHeader.Endless => {
@@ -376,14 +372,7 @@ fn (w: mut BodyWorkspace)->for_statement(
             }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             w.frames->push(CheckFrame.Items{ state: state, run: run, width_of: null })
-            if list_constructor_object(source, arena, tree) != null {
-                w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
-                return
-            }
             match arena.expr(tree).kind {
-                ast::ExprKind.Name, ast::ExprKind.Field => {
-                    w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
-                }
                 ast::ExprKind.Slice => {
                     w.frames->push(
                         CheckFrame.RunSlice{
@@ -408,10 +397,7 @@ fn (w: mut BodyWorkspace)->for_statement(
                         },
                     )
                 }
-                _ => {
-                    w.refused = "a loop over other than a named run, array literal, List constructor or slice"
-                    return BodyError.OutsideSlice
-                }
+                _ => w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
             }
         }
     }
@@ -505,24 +491,35 @@ fn (w: mut BodyWorkspace)->items_ready(
                 return BodyError.OutsideSlice
             }
         }
-        if !t.is_int() && t != checked::BOOL {
-            w.refused = "a loop over a value other than a supported run, an integer or a `bool`"
+        let text: String = expr_text(source, arena, x.items.strip_parens(arena))
+        let at: u32 = arena.expr(x.items).start
+        if t == checked::STRING {
+            let utf: FixModule = input.scope.fix_module(input.modules, "std::utf8")
+            diagnostics->add(
+                source,
+                at,
+                "not-iterable",
+                "a loop over `${text}`, a `String`, doesn't say whether it is over its bytes or its code points",
+                "loop over its bytes, `for b in ${text}.bytes() {`, or its pieces, as `for line in ${text}.lines() {`, `.split(sep)` or `.words()`; for code points write `for cp in ${utf.name}::code_points(${text}) {`${utf.hint()}",
+            )
+        } else if t.is_int() || t == checked::BOOL {
+            let fix: String
+            if t.is_int() {
+                fix = "count with a range, as in `for ${x.item.text(source)} in 0..<${parser::range_bound_text(source.text, x.items, arena)} {`"
+            } else {
+                fix = "loop over a `List`, or count with a range, as in `for ${x.item.text(source)} in 0..<n {`"
+            }
+            diagnostics->add(
+                source,
+                at,
+                "not-iterable",
+                "`${text}` is ${diag::an(try scalar_type_name(t))}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`",
+                own fix,
+            )
+        } else {
+            w.refused = "a loop over a value with no supported item type or iterator fix"
             return BodyError.OutsideSlice
         }
-        let fix: String
-        if t.is_int() {
-            fix = "count with a range, as in `for ${x.item.text(source)} in 0..<${parser::range_bound_text(source.text, x.items, arena)} {`"
-        } else {
-            fix = "loop over a `List`, or count with a range, as in `for ${x.item.text(source)} in 0..<n {`"
-        }
-        let text: String = expr_text(source, arena, x.items.strip_parens(arena))
-        diagnostics->add(
-            source,
-            arena.expr(x.items).start,
-            "not-iterable",
-            "`${text}` is ${diag::an(try scalar_type_name(t))}, and a `for` loops over the items of an array, a `List` or a slice, counts over a range, or names an iterator after `in`",
-            own fix,
-        )
     }
     try w->unbound_names(mut out, source, input, x, mut diagnostics)
     w->start_items(input, state, diagnostics.items.len())
@@ -601,7 +598,12 @@ fn (w: mut BodyWorkspace)->bind_items(
     var at: u32 = arena.expr(run.source).start
     var item_type: checked::Type = found.fields.item
     let base: ast::ExprRef = run_base(arena, run.source)
-    let place: ?ReferencePlace = reference_place(out, run_storage(out, found.list))
+    let storage: checked::ExprId = run_storage(out, found.list)
+    let place: ?ReferencePlace = reference_place(out, storage)
+    if place == null && w.view_of(out, storage) != null {
+        w.refused = "a computed run that views storage the loop cannot hold"
+        return BodyError.OutsideSlice
+    }
     let writable: bool = x.mut_ != null
     var borrowed: bool = true
     match run.order {
@@ -773,7 +775,7 @@ fn (w: mut BodyWorkspace)->bind_items(
         ready.each = head
     }
     w->start_items(input, ready, diagnostics.items.len())
-    if place == null && w.place_call_under(out, run_storage(out, found.list)) != null {
+    if place == null && w.place_call_under(out, storage) != null {
         // A C write still needs a tracked backing place for this run.
         let written: ast::Expr = arena.expr(header)
         w.loop_holds->push(
@@ -1477,7 +1479,7 @@ fn (w: mut BodyWorkspace)->end_loop(
         }
         ast::ForHeader.Endless => {
             r = null
-            endless = true
+            endless = !state.pull
         }
         _ => {
             r = null
@@ -1750,4 +1752,206 @@ fn chunk_descriptor(
         fix = "change its items, as in `${name}[i] ${op.symbol()}= …`; for another run of items, slice where it is used, as `${name}[a..<b]`, or bind a `let` to it"
     }
     diagnostics->add(source, at, "slice-assign", own message, own fix)
+}
+
+/// A `for let` binds a new value rather than naming another place. The
+/// synthetic test of its tag is next, before the written statements.
+fn (w: mut BodyWorkspace)->bind_pull(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    base: usize,
+    local: ast::Local,
+    value: ast::ExprRef,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let ty: checked::Type = try w->pull_type(
+        source,
+        arena,
+        input,
+        local,
+        value,
+        out.expr(v).type,
+        mut diagnostics,
+    )
+    try w->declare(mut out, source, input, local.name, ty, false, null, mut diagnostics)
+    let k: usize = w.decls.len() - 1
+    w.decls[k].pull = true
+    if ty != checked::ERR {
+        w.decls[k].declared = LocalSpan{ start: local.start, end: arena.expr(value).end }
+        w.decls[k].value = value
+        w->append(
+            base,
+            checked::Stmt.Local{ local: w.decls[k].local.index - w.locals_base, value: v },
+        )
+    }
+}
+
+/// The second statement of a pull loop is the parser's `if x == null { break }`.
+/// Only the null path leaves; the written statements read the payload.
+fn (w: mut BodyWorkspace)->pull_guard(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    rest: ScopeState,
+) bool!BodyError {
+    if rest.next != 2 {
+        return false
+    }
+    match rest.resume {
+        Completion.Pass => {}
+        _ => return false
+    }
+    let frame: CheckFrame = w.frames.top()
+    match frame {
+        CheckFrame.For => {
+            let state: ForState = frame.state
+            if !state.pull {
+                return false
+            }
+            w.moves->loop_exit()
+            let k: usize = usize(rest.restore)
+            if k >= w.decls.len() || !w.decls[k].pull {
+                w.refused = "a recovered `for let` without a binding"
+                return BodyError.OutsideSlice
+            }
+            let d: LocalDecl = w.decls[k]
+            if d.type != checked::ERR {
+                let at: checked::Loc = w.loc(source, d.start)
+                let lhs: checked::ExprId = out->add_expr(
+                    checked::Expr{
+                        type: d.type,
+                        kind: checked::ExprKind.Local{ local: d.local.index - w.locals_base },
+                        ..
+                    },
+                )
+                let rhs: checked::ExprId = out->add_expr(
+                    checked::Expr{ type: d.type, kind: checked::ExprKind.Null, .. },
+                )
+                let cond: checked::ExprId = out->add_expr(
+                    checked::Expr{
+                        type: checked::BOOL,
+                        kind: checked::ExprKind.Binary{
+                            op: ast::BinOp.Eq,
+                            lhs: lhs,
+                            rhs: rhs,
+                            loc: at,
+                        },
+                        ..
+                    },
+                )
+                let stmts: checked::Run<checked::Stmt> = out->add_stmts([
+                    checked::Stmt.Break{ loc: at },
+                ])
+                let block = checked::Block{ stmts: stmts, end: at, .. }
+                w.pending->push(
+                    checked::Stmt.If{
+                        conds: out->add_items([cond]),
+                        blocks: out->add_blocks([block]),
+                    },
+                )
+                w.moves->declared(w.decls.len())
+                w.moves.flows[k].non_null = NonNull{ at: state.node.start, kind: NonNullKind.Pull }
+            }
+            w.frames->push(CheckFrame.Scope{ scope: rest })
+            return true
+        }
+        _ => return false
+    }
+}
+
+/// The synthetic condition after a `for let` binding tests an optional.
+fn (w: mut BodyWorkspace)->pull_type(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    local: ast::Local,
+    value: ast::ExprRef,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) checked::Type!BodyError {
+    if t == checked::ERR {
+        return t
+    }
+    if t.is_optional() && !t.is_union() {
+        if scalar_optional(t) {
+            return t
+        }
+        w.refused = "a `for let` binding of a non-scalar optional"
+        return BodyError.OutsideSlice
+    }
+    if t.is_union() {
+        w.refused = "a `for let` binding of a result before testing its error"
+        return BodyError.OutsideSlice
+    }
+    let expr: ast::Expr = arena.expr(value)
+    let x: String = local.name.text(source)
+    let text: String = expr_text(source, arena, value)
+    let message: String = "`${text}` is ${diag::an(input.type_text(t))}, which is never null, and `for let` loops until its value is null"
+    let head: ?u32 = written_pull(source, local.start)
+    if t == checked::BOOL && head != null {
+        let replace: String = "for ${text}"
+        diagnostics->add_edit(
+            source,
+            expr.start,
+            "pull-value",
+            own message,
+            "to loop while it holds, write `${replace}`",
+            List<diag::Piece>.from([
+                diag::Piece{ start: head, end: expr.end, text: own replace, .. },
+            ]),
+        )
+    } else {
+        diagnostics->add(
+            source,
+            expr.start,
+            "pull-value",
+            own message,
+            "to loop while a condition holds, write `for cond {`; to work a value out each pass, `for {` with `let ${x} = ${text}` in its body, and `break` where the loop ends",
+        )
+    }
+    return checked::ERR
+}
+
+/// The `for` immediately before a written `let`, not a recovered `while let`.
+fn written_pull(source: diag::Source, at: u32) ?u32 {
+    let head: String = trim_spaces_end(source.text[..<usize(at)])
+    if head.ends_with("for") {
+        return u32(head.len()) - 3
+    }
+    return null
+}
+
+fn (w: mut BodyWorkspace)->unused_pull(
+    source: diag::Source,
+    arena: ast::Arena,
+    l: LocalDecl,
+    name: String,
+) bool {
+    let written: ?ast::ExprRef = l.value
+    let span: ?LocalSpan = l.declared
+    if written == null || span == null {
+        return false
+    }
+    match arena.expr(written.strip_parens(arena)).kind {
+        ast::ExprKind.Try => return true
+        _ => {}
+    }
+    let head: ?u32 = written_pull(source, span.start)
+    if head == null {
+        return false
+    }
+    let text: String = "for ${source_of(source, arena, written)} != null"
+    w->warn(
+        source,
+        l.start,
+        "unused-item",
+        "`${name}`, the value of this `for let`, is never read: the loop only tests it for null",
+        "loop on the test alone: write `${text}`",
+    )
+    w.warnings.items[w.warnings.items.len() - 1].edit = List<diag::Piece>.from([
+        diag::Piece{ start: head, end: span.end, text: own text, .. },
+    ])
+    return true
 }
