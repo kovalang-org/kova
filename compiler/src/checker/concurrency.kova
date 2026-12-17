@@ -11,10 +11,11 @@
 //!
 //! The error of a `try spawn` leaves through the block's `}`.
 //!
+//! What a task may borrow, and for how long, is `task_borrows.kova`.
+//!
 //! Not in this slice: method spawn sites, derived capability expressions,
-//! projected writable borrows, borrows through views or iterator items,
-//! function values given to tasks, and `spawn` in an anonymous function
-//! or a `hold` of its block.
+//! projected writable borrows, borrows of fields, function values given to
+//! tasks, and `spawn` in an anonymous function or a `hold` of its block.
 //! Task facts are not sealed here.
 
 import std
@@ -93,6 +94,12 @@ struct TaskBorrow {
     call: checked::Span,
     arg: checked::Span,
     mode: TaskBorrowMode,
+    // A loop item's borrow lasts its pass: the depth of the loop that binds
+    // it, whose inner loops alone meet it in a later pass.
+    pass: ?u32 = null,
+    // A borrow of the list a loop item lies in, made through that item, which
+    // a change through the item itself doesn't meet.
+    through: ?u32 = null,
 }
 
 // A use in a loop may meet a task spawned on another path in a previous
@@ -114,7 +121,7 @@ struct LoopTaskBorrow {
     borrow: TaskBorrow,
 }
 
-const TASK_BORROW_BYTES: usize = 28
+const TASK_BORROW_BYTES: usize = 44
 
 const TASK_ACCESS_BYTES: usize = 48
 
@@ -181,10 +188,14 @@ fn (w: mut BodyWorkspace)->commit_task_borrows(task: TaskLine, rows: checked::Ru
         panic("a task borrowing outside its group")
     }
     let before: u32 = w.moves.flows[usize(task.group)].task_borrows.count
-    let depth: usize = usize(group.loops)
-    if depth < w.moves.loops.len() {
-        for i in (rows.start + before)..<rows.end() {
-            let borrow: TaskBorrow = w.moves.task_borrows.at(usize(i))
+    for i in (rows.start + before)..<rows.end() {
+        let borrow: TaskBorrow = w.moves.task_borrows.at(usize(i))
+        let pass: ?u32 = borrow.pass
+        var depth: usize = usize(group.loops)
+        if pass != null {
+            depth = usize(pass) + 1
+        }
+        if depth < w.moves.loops.len() {
             w.moves.loops->at(depth).task_witnesses->push(
                 LoopTaskBorrow{ group: task.group, borrow: borrow },
             )
@@ -1450,6 +1461,7 @@ fn (w: mut BodyWorkspace)->spawn_publishes(
             call: checked::Span{ start: call.start, end: call.end },
             arg: checked::Span{ start: arg.start, end: arg.end },
             mode: TaskBorrowMode.Result,
+            ..
         },
     )
     w->commit_task_borrows(task, borrows)
@@ -1499,6 +1511,7 @@ fn (w: BodyWorkspace).task_access_meets(access: TaskAccess, b: TaskBorrow) bool 
     return (
         (b.mode != TaskBorrowMode.Read || !access.how.read())
         && (b.decl == access.decl || b.decl == w.decls[usize(access.decl)].writable_in)
+        && (b.through == null || b.through != access.decl)
     )
 }
 
@@ -1571,12 +1584,7 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
     let arg: String = source.text[usize(b.arg.start)..<usize(b.arg.end)]
     let call: String = source.text[usize(b.call.start)..<usize(b.call.end)]
     let block: String = w.block_name(gi)
-    let what: String
-    if arg == name {
-        what = "it"
-    } else {
-        what = "`${arg}`"
-    }
+    let what: String = w.task_borrow_what(source, b, arg, name)
     let done: String = access.how.text(source, input)
     let when: String
     if loop_at == null {
@@ -1597,26 +1605,25 @@ fn (w: mut BodyWorkspace)->report_task_borrow(
         let borrows: String
         if b.mode == TaskBorrowMode.Mut {
             borrows = "${what} with `mut`, and may change"
+        } else if what.ends_with(",") {
+            borrows = "${what} and reads"
         } else {
             borrows = "${what}, and reads"
         }
         message = "`${name}` can't be ${done} here: ${when}the task `${call}`, spawned on line ${line}, borrows ${borrows} it until the `}` of ${block}"
-        if done.starts_with("moved") {
+        let item_loop: ?u32 = w.changed_through_item(access, b)
+        if item_loop != null {
+            fix = "make the change after the `}` of the block, where its tasks have ended; or spawn `${call}` after the loop on line ${source.line_col(item_loop).line}, once every item is changed"
+        } else if done.starts_with("moved") {
             fix = "move it after the `}` of the block, where its tasks have ended"
         } else if w.task != null && access.how.read() {
             fix = "read it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
         } else if access.how.read() {
-            let before: String
-            if loop_at == null {
-                before = "before the `spawn` on line ${line}"
-            } else {
-                before = "before the loop on line ${source.line_col(loop_at).line}"
-            }
-            fix = "read it after the `}` of the block, where its tasks have ended, or ${before}"
+            fix = "read it after the `}` of the block, where its tasks have ended, or ${w.task_borrow_before(source, b, loop_at)}"
         } else if w.task != null {
             fix = "change it in a task of a `taskgroup` block after the `}` of this one, where its tasks have ended"
-        } else if loop_at != null {
-            fix = "make the change after the `}` of the block, where its tasks have ended, or before the loop on line ${source.line_col(loop_at).line}"
+        } else if loop_at != null || b.through != null {
+            fix = "make the change after the `}` of the block, where its tasks have ended, or ${w.task_borrow_before(source, b, loop_at)}"
         } else {
             fix = "make the change after the `}` of the block, where its tasks have ended, or before the `spawn` on line ${line}"
         }

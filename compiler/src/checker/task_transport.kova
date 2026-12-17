@@ -260,48 +260,10 @@ fn (w: BodyWorkspace).task_own_before_arg(
     }
 }
 
-// Whether a task of `group` can borrow `of`, what an interface argument is made
-// of, until the `}`: a local declared before the block, not a temporary or a
-// plain local of the block. Null where that turns on a place this slice doesn't
-// classify: a projection, which is kept where its object is, or a block local a
-// task keeps through its address (a loop item read in place, a writable name).
-fn (w: BodyWorkspace).kept_for_task(of: checked::Expr, local: ?usize, group: u32) ?bool {
-    match of.kind {
-        checked::ExprKind.Local => {
-            if local == null {
-                return null
-            }
-            if local <= usize(group) {
-                return true
-            }
-            let d: LocalDecl = w.decls[local]
-            if (
-                d.item != null
-                || d.writable_in != null
-                || d.lies.count != 0
-                || d.locked != null
-                || d.param != null
-            ) {
-                return null
-            }
-            return false
-        }
-        checked::ExprKind.Field,
-        checked::ExprKind.ListIndex,
-        checked::ExprKind.Payload,
-        checked::ExprKind.Taken,
-        checked::ExprKind.TakenFrom,
-        checked::ExprKind.Ref,
-        checked::ExprKind.PlaceBound,
-        checked::ExprKind.Moved,
-        checked::ExprKind.Dyn,
-        checked::ExprKind.Upcast => return null
-        _ => return false
-    }
-}
-
-// Keep whole-local borrows on the group's flow only after the statement
-// succeeds. `own` args already moved (or made a temporary) at their turn.
+// Keep borrows on the group's flow only after the statement succeeds.
+// `own` args already moved (or made a temporary) at their turn. Zig's
+// `spawnCall`: a writable place, then a capability, an interface value, and
+// what any other borrowed value lies in (`task_borrows.kova`).
 fn (w: mut BodyWorkspace)->task_borrows(
     out: checked::Bodies,
     source: diag::Source,
@@ -313,16 +275,21 @@ fn (w: mut BodyWorkspace)->task_borrows(
     task: TaskLine,
     diagnostics: mut diag::DiagnosticList,
 ) ?checked::Run<TaskBorrow>!BodyError {
-    var run: checked::Run<TaskBorrow> = w.moves.flows[usize(task.group)].task_borrows
-    var ok: bool = true
+    var run: ?checked::Run<TaskBorrow> = w.moves.flows[usize(task.group)].task_borrows
     let call: ast::Expr = arena.expr(node)
-    let callee: String = input.call_name(source, arena, node, target)
+    let line = TaskSite{
+        group: task.group,
+        at: task.at,
+        call: checked::Span{ start: call.start, end: call.end },
+        callee: input.call_name(source, arena, node, target),
+    }
     for k, arg in call_args(arena, node) {
         let p: Formal = input.formal(source, arena, node, target, k)
         if p.owned || task_own(arena, arg) != null {
             continue
         }
-        let a: checked::Expr = out.expr(out.item_run(made.args)[k])
+        let id: checked::ExprId = out.item_run(made.args)[k]
+        let a: checked::Expr = out.expr(id)
         let cap: ?String = input.types.capability(a.type)
         let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? arg
         let inner: ast::Expr = arena.expr(operand.strip_parens(arena))
@@ -333,6 +300,31 @@ fn (w: mut BodyWorkspace)->task_borrows(
             ast::ExprKind.Name => local = w.find_local(source, source.spelling(inner.kind.text))
             _ => local = null
         }
+        let into: checked::Run<TaskBorrow> = run ?? w.moves.flows[usize(task.group)].task_borrows
+        if p.writable {
+            if local == null {
+                w.refused = "a task borrowing a writable place other than a whole local"
+                return BodyError.OutsideSlice
+            }
+            let kept: ?checked::Run<TaskBorrow> = try w->task_borrow_mut(
+                out,
+                source,
+                arena,
+                line,
+                into,
+                u32(local),
+                checked::Span{ start: inner.start, end: inner.end },
+                at,
+                mut diagnostics,
+            )
+            if kept == null || run == null {
+                run = null
+            } else {
+                run = kept
+            }
+            continue
+        }
+        var value: checked::ExprId = id
         if cap != null {
             if local == null {
                 w.refused = "a task capability made by an unchecked expression"
@@ -346,16 +338,16 @@ fn (w: mut BodyWorkspace)->task_borrows(
                     "`${text}` is declared inside ${w.block_name(task.group)}, and a capability a task is given outlives the task: it is declared outside the block",
                     "declare `${text}` above the block",
                 )
-                ok = false
+                run = null
                 continue
             }
-        } else if !p.writable {
+        } else {
             match a.kind {
                 checked::ExprKind.Dyn => {
                     let of: checked::Expr = out.expr(a.kind.operand)
                     let from: checked::Type = of.type
                     let plain: bool = input.types.is_plain(from)
-                    let kept: ?bool = w.kept_for_task(of, local, task.group)
+                    let kept: ?bool = w.kept_for_task(out, of, task.group)
                     if !plain && kept == null {
                         w.refused = "a task borrowing a projection, or a loop item, view, writable name or lock data of its block, as an interface"
                         return BodyError.OutsideSlice
@@ -372,11 +364,12 @@ fn (w: mut BodyWorkspace)->task_borrows(
                             at,
                             "not-built",
                             "a task that borrows `${source_of(source, arena, arg)}`, ${diag::an(input.type_text(from))}, as ${diag::an(input.type_text(a.type))} is not built yet",
-                            "have `${callee}` take ${diag::an(input.type_text(from))}${copied}",
+                            "have `${line.callee}` take ${diag::an(input.type_text(from))}${copied}",
                         )
-                        ok = false
+                        run = null
                         continue
                     }
+                    value = a.kind.operand
                 }
                 _ => {
                     if input.types.is_plain(a.type) || a.intent.static_string {
@@ -385,88 +378,21 @@ fn (w: mut BodyWorkspace)->task_borrows(
                 }
             }
         }
-        if local == null {
-            if p.writable {
-                w.refused = "a task borrowing a writable place other than a whole local"
-                return BodyError.OutsideSlice
-            }
-            match a.kind {
-                checked::ExprKind.StructLit, checked::ExprKind.Call, checked::ExprKind.Interp => {
-                    diagnostics->add(
-                        source,
-                        at,
-                        "spawn-borrow",
-                        "`${text}` is a value that nothing names, dropped at the end of this line, and the task would borrow it until the `}` of ${w.block_name(task.group)}",
-                        "give the task a value of its own, which it drops when it ends: `own ${text}`",
-                    )
-                    ok = false
-                    continue
-                }
-                _ => {
-                    w.refused = "a task borrowing an operand without a classified lifetime"
-                    return BodyError.OutsideSlice
-                }
-            }
-        }
-        let decl: LocalDecl = w.decls[local]
-        if decl.lies.count != 0 || decl.writable_in != null || decl.item != null {
-            w.refused = "a task borrowing through a view or a loop item"
-            return BodyError.OutsideSlice
-        }
-        if local > usize(task.group) {
-            let block: String = w.block_name(task.group)
-            if p.writable {
-                diagnostics->add(
-                    source,
-                    at,
-                    "spawn-borrow",
-                    "`${text}` is declared inside ${block}, and the task changes it until the `}`: what a task borrows with `mut` lies in something declared outside the block, which the block reads once the task has ended",
-                    "declare `${text}` above the block, and read it after its `}`; or have `${callee}` take it with `own` and return it changed, written to a place declared above the block: `${text} = spawn …`",
-                )
-            } else {
-                diagnostics->add(
-                    source,
-                    at,
-                    "spawn-borrow",
-                    "`${text}` is declared inside ${block}, and the task borrows it until the `}`: what a task borrows lies in something declared outside the block, which outlives the task",
-                    "give the task a value of its own, which it drops when it ends: `own ${text}`",
-                )
-            }
-            ok = false
-            continue
-        }
-        let group: ?GroupDecl = w.decls[usize(task.group)].group
-        if p.writable && group != null && usize(group.loops) < w.moves.loops.len() {
-            let line: u32 = source.line_col(w.moves.loops.at(usize(group.loops)).at).line
-            diagnostics->add(
-                source,
-                at,
-                "spawn-borrow",
-                "this `spawn` is in the loop on line ${line}, inside ${w.block_name(task.group)}, so in each pass one more task would borrow `${text}` with `mut`, and a place is changed by one task at a time",
-                "have `${callee}` take it with `own` and return it changed, and collect the results in a list declared above the block, `results->push(spawn …)`; or spawn the task once, before the loop",
-            )
-            ok = false
-            continue
-        }
-        let mode: TaskBorrowMode
-        if p.writable {
-            mode = TaskBorrowMode.Mut
-        } else {
-            mode = TaskBorrowMode.Read
-        }
-        run = w.moves->add_task_borrow(
-            run,
-            TaskBorrow{
-                decl: u32(local),
-                at: task.at,
-                call: checked::Span{ start: call.start, end: call.end },
-                arg: checked::Span{ start: inner.start, end: inner.end },
-                mode: mode,
-            },
+        let kept: ?checked::Run<TaskBorrow> = try w->borrowed_by_task(
+            out,
+            source,
+            arena,
+            input,
+            line,
+            into,
+            TaskArg{ written: operand, value: value, param: p.type },
+            mut diagnostics,
         )
-    }
-    if !ok {
-        return null
+        if kept == null || run == null {
+            run = null
+        } else {
+            run = kept
+        }
     }
     return run
 }
