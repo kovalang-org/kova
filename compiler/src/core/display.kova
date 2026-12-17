@@ -9,33 +9,90 @@ pub fn display_signature() Signature {
     return Signature{ inputs: u32(DISPLAY_INPUTS.len()), .. }
 }
 
-/// Lower an acyclic display entry of a completed Plan.
+/// Lower a display entry of a completed Plan, or its visit on the walk.
 pub fn (w: mut BodyLowering)->lower_display(
     m: checked::Module,
     plan: Plan,
     entry: DisplayEntry,
     targets: CallTargets,
     sanitizer: u8,
-) !LowerFault {
+    visiting: bool,
+) Signature!LowerFault {
     w->clear_job()
     if sanitizer != 0 {
         return Form.Sanitizer.unsupported()
     }
+    let visit: ?u32 = entry.visit
+    if visiting {
+        if visit == null {
+            return LowerFault.BadPlan
+        }
+        w.graph->start(VISIT_INPUTS[0..])
+        let turn: VisitTurn = w.graph->start_visit(plan.visit_base() + visit)
+        var path = WalkVisit{ turn: turn, .. }
+        try w->display_body(m, plan, entry, targets, entry_input(1), entry_input(2), mut path)
+        w.graph->finish_visit(path, turn)
+        let sig = Signature{ inputs: u32(VISIT_INPUTS.len()), .. }
+        try w->verify_recipe(sig)
+        return sig
+    }
+    w.graph->start(DISPLAY_INPUTS[0..])
+    if visit == null {
+        var path = WalkVisit{ .. }
+        try w->display_body(m, plan, entry, targets, entry_input(0), entry_input(1), mut path)
+    } else {
+        // Display is the first runner when present.
+        w->walk_stub(plan.walk_base(), plan.visit_base() + visit)
+    }
+    let sig: Signature = display_signature()
+    try w->finish_recipe(sig, null)
+    return sig
+}
+
+/// The one runner used by every recursive display. Build the indirect
+/// call's ABI from the visit signature, not from an expected graph.
+pub fn (w: mut BodyLowering)->lower_display_runner(
+    plan: Plan,
+    sanitizer: u8,
+    calls: mut Prototypes,
+) Signature!LowerFault {
+    w->clear_job()
+    if sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    if !plan.runners[RecipeRunner.Display.index()] {
+        return LowerFault.BadPlan
+    }
+    let prototype: u32 = calls->scalar_prototype(VISIT_INPUTS[0..<4], null, false)
+    w.graph->start(WALK_INPUTS[0..])
+    w->walk_runner(prototype)
+    let sig = Signature{ inputs: u32(WALK_INPUTS.len()), .. }
+    try w->finish_recipe(sig, null)
+    return sig
+}
+
+fn (w: mut BodyLowering)->display_body(
+    m: checked::Module,
+    plan: Plan,
+    entry: DisplayEntry,
+    targets: CallTargets,
+    out: ValueId,
+    input: ValueId,
+    path: mut WalkVisit,
+) !LowerFault {
     let step: ?DisplayStep = entry.step
     if step == null {
         return Form.Display.unsupported()
     }
     let children: []u32 = plan.display.child_run(entry.children)
-    let base: u32 = plan.display_base()
-    w.graph->start(DISPLAY_INPUTS[0..])
-    let out: ValueId = entry_input(0)
-    let input: ValueId = entry_input(1)
     match step {
         DisplayStep.Scalar => try w->display_scalar(out, input, entry.ty.source, step.recipe)
         DisplayStep.Name => w->append_text(out, step.text)
-        DisplayStep.Address => w->display_call(base + children[0], out, w->read(Lane.Ptr, input))
+        DisplayStep.Address => {
+            w->display_child(plan, children[0], out, w->read(Lane.Ptr, input), mut path)
+        }
         DisplayStep.Optional, DisplayStep.Result => {
-            try w->display_sum(m, plan, entry.ty, out, input, base, children)
+            try w->display_sum(m, plan, entry.ty, out, input, children, mut path)
         }
         DisplayStep.Record => {
             let decl: ?checked::TypeDecl = declaration(m, entry.ty.source)
@@ -47,15 +104,17 @@ pub fn (w: mut BodyLowering)->lower_display(
                 plan,
                 out,
                 input,
-                base,
                 String.over(m.text(decl.name)),
                 decl.fields,
                 children,
                 true,
+                mut path,
             )
         }
-        DisplayStep.Variants => try w->display_enum(m, plan, entry.ty, out, input, base, children)
-        DisplayStep.Run => try w->display_run(step.layout, out, input, base, children)
+        DisplayStep.Variants => {
+            try w->display_enum(m, plan, entry.ty, out, input, children, mut path)
+        }
+        DisplayStep.Run => try w->display_run(plan, step.layout, out, input, children, path.turn)
         DisplayStep.Custom => {
             let target: ?CallTarget = targets.get(step.function)
             if target == null || target.result != null || target.result_home != null {
@@ -70,13 +129,32 @@ pub fn (w: mut BodyLowering)->lower_display(
         }
         _ => return Form.Display.unsupported()
     }
-    try w->finish_recipe(display_signature(), null)
 }
 
 fn (w: mut BodyLowering)->display_call(callee: u32, first: ValueId, second: ValueId) {
     let args: Run<ValueId> = w.payloads->add_values([first, second])
     let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: args, .. })
     w.graph->effect(Op.Call{ call: call })
+}
+
+/// While walking, only children with visits suspend this recipe. Every
+/// other child keeps its normal direct call, including acyclic leaves.
+fn (w: mut BodyLowering)->display_child(
+    plan: Plan,
+    child: u32,
+    out: ValueId,
+    input: ValueId,
+    path: mut WalkVisit,
+) {
+    let turn: ?VisitTurn = path.turn
+    if turn != null {
+        let visit: ?u32 = plan.display.entries[usize(child)].visit
+        if visit != null {
+            w.graph->visit_descend(mut path, turn, plan.visit_base() + visit, out, input)
+            return
+        }
+    }
+    w->display_call(plan.display_base() + child, out, input)
 }
 
 /// The first matching arm writes its qualified name, then its payload.
@@ -87,8 +165,8 @@ fn (w: mut BodyLowering)->display_enum(
     ty: checked::ValueType,
     out: ValueId,
     input: ValueId,
-    base: u32,
     children: []u32,
+    path: mut WalkVisit,
 ) !LowerFault {
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
     if decl == null {
@@ -120,11 +198,11 @@ fn (w: mut BodyLowering)->display_enum(
             plan,
             out,
             input,
-            base,
             label,
             variant.fields,
             children[child..<end],
             false,
+            mut path,
         )
         child = end
         w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
@@ -141,11 +219,11 @@ fn (w: mut BodyLowering)->display_arm(
     plan: Plan,
     out: ValueId,
     input: ValueId,
-    base: u32,
     name: String,
     fields: checked::Run<checked::Field>,
     children: []u32,
     record: bool,
+    path: mut WalkVisit,
 ) !LowerFault {
     w->append_text(out, name)
     if fields.count == 0 {
@@ -175,7 +253,7 @@ fn (w: mut BodyLowering)->display_arm(
         if field.indirect_ {
             at = w->read(Lane.Ptr, at)
         }
-        w->display_call(base + children[i], out, at)
+        w->display_child(plan, children[i], out, at, mut path)
     }
     w->append_text(out, " }")
 }
@@ -188,8 +266,8 @@ fn (w: mut BodyLowering)->display_sum(
     ty: checked::ValueType,
     out: ValueId,
     input: ValueId,
-    base: u32,
     children: []u32,
+    path: mut WalkVisit,
 ) !LowerFault {
     let present: BlockId = w.graph->block([])
     let other: BlockId = w.graph->block([])
@@ -203,14 +281,14 @@ fn (w: mut BodyLowering)->display_sum(
     w.graph->begin(present)
     if result {
         w->append_text(out, "error ")
-        w->display_call(base + children[1], out, input)
+        w->display_child(plan, children[1], out, input, mut path)
     } else {
-        w->display_call(base + children[0], out, input)
+        w->display_child(plan, children[0], out, input, mut path)
     }
     w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
     w.graph->begin(other)
     if result {
-        w->display_call(base + children[0], out, input)
+        w->display_child(plan, children[0], out, input, mut path)
     } else {
         w->append_text(out, "null")
     }
@@ -241,22 +319,68 @@ fn (g: mut Graph)->display_present(
 /// The descriptor (or inline array's constant count) is read once. The
 /// loop carries only the index and writes a separator before nonfirst items.
 fn (w: mut BodyLowering)->display_run(
+    plan: Plan,
     run: RunLayout,
     out: ValueId,
     input: ValueId,
-    base: u32,
     children: []u32,
+    turn: ?VisitTurn,
 ) !LowerFault {
     let items: ValueId = w->run_items(run, input)
     let count: ValueId = w->run_count(run, input)
-    w->append_text(out, "[")
-    if children.len() != 0 {
-        let stride: ?u32 = run.stride
-        if stride == null {
-            return LowerFault.BadPlan
-        }
-        w->display_items(out, items, count, stride, base + children[0])
+    if children.len() == 0 {
+        w->append_text(out, "[")
+        w->append_text(out, "]")
+        return
     }
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return LowerFault.BadPlan
+    }
+    let visit: ?u32 = plan.display.entries[usize(children[0])].visit
+    if turn != null && visit != null {
+        w->display_walk_items(out, items, count, stride, turn, plan.visit_base() + visit)
+    } else {
+        w->append_text(out, "[")
+        w->display_items(out, items, count, stride, plan.display_base() + children[0])
+        w->append_text(out, "]")
+    }
+}
+
+/// A visit projects the live run again when resumed. Its cursor is the
+/// next item, so nested runs keep their own positions on the walk stack.
+fn (w: mut BodyLowering)->display_walk_items(
+    out: ValueId,
+    items: ValueId,
+    count: ValueId,
+    stride: u32,
+    turn: VisitTurn,
+    visit: u32,
+) {
+    let i: ValueId = entry_input(3)
+    let first: ValueId = w.graph->compare(Comparison.Eq, i, w.graph->integer(0))
+    let open: BlockId = w.graph->block([])
+    let check: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: first, yes: open, no: check })
+    w.graph->begin(open)
+    w->append_text(out, "[")
+    w.graph->close(check)
+    let more: ValueId = w.graph->compare(Comparison.Lt, i, count)
+    let next: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: more, yes: next, no: done })
+    w.graph->begin(next)
+    let comma: BlockId = w.graph->block([])
+    let item: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: first, yes: item, no: comma })
+    w.graph->begin(comma)
+    w->append_text(out, ", ")
+    w.graph->close(item)
+    let one: ValueId = w.graph->integer(1)
+    let address: ValueId = w->offset_item(items, i, stride)
+    let cursor: ValueId = w.graph->arith(Arithmetic.Add, i, one)
+    w.graph->visit_push(turn, visit, out, address, WalkCursor.Item{ index: cursor })
+    w.graph->begin(done)
     w->append_text(out, "]")
 }
 

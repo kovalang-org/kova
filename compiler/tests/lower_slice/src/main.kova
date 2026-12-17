@@ -377,7 +377,14 @@ fn one(
             )
             continue
         }
-        if key == null && frame.scope == core::DISPLAY_SCOPE {
+        if (
+            key == null
+            && (
+                frame.scope == core::DISPLAY_SCOPE
+                || (frame.scope == core::WALK_SCOPE && frame.name == "display")
+                || (frame.scope == core::VISIT_SCOPE && frame.name.starts_with("display."))
+            )
+        ) {
             try one_display(
                 mut lower,
                 mut physical,
@@ -542,48 +549,72 @@ fn one_display(
     what: String,
     io: std::Io,
 ) !std::IoError {
-    for entry in plan.display.entry_rows() {
-        if entry.name != frame.name {
-            continue
-        }
-        let lowered: !core::LowerFault = lower->lower_display(
-            m,
-            plan,
-            entry,
-            targets,
-            options.sanitizer,
-        )
-        if lowered.error != null {
-            match lowered.error {
-                core::LowerFault.Unsupported => {
-                    try tally->skip(what, "display with ${lowered.error.form.text()}", io)
-                }
-                _ => {
-                    tally.failed += 1
-                    try stdout::print("${what} FAILED: ${lowered.error}\n", io)
-                }
+    var calls = core::Prototypes.new()
+    let lowered: ?core::Signature!core::LowerFault = lower_display_frame(
+        mut lower, m, plan, targets, options.sanitizer, frame, mut calls,
+    )
+    if lowered.error != null {
+        match lowered.error {
+            core::LowerFault.Unsupported => {
+                try tally->skip(what, "display with ${lowered.error.form.text()}", io)
             }
-            return
-        }
-        if receipt {
-            if try compare_body(
-                mut lower,
-                mut physical,
-                plan,
-                null,
-                core::display_signature(),
-                rows,
-                frame.ordinal,
-                mut tally,
-                what,
-                io,
-            ) {
-                matched(mut required, "${frame.scope}/${frame.name}")
+            _ => {
+                tally.failed += 1
+                try stdout::print("${what} FAILED: ${lowered.error}\n", io)
             }
         }
         return
     }
-    try tally->skip(what, "display recipes not reached by planning", io)
+    if lowered == null {
+        try tally->skip(what, "display recipes not reached by planning", io)
+        return
+    }
+    if !receipt {
+        return
+    }
+    let equal: bool
+    if frame.scope == core::WALK_SCOPE {
+        // The runner's indirect call passes only pointer/word lanes and
+        // has no transportable entry or call. Its prototype is graph input.
+        let compared: core::FrameComparison = core::compare_lowered_graph(
+            rows, 0, frame.ordinal, lower.verified_graph(), lowered,
+            lower.payload_rows(), lower.verified_index(), calls, false,
+        )
+        equal = try tally->compared(compared, what, io)
+    } else {
+        equal = try compare_body(
+            mut lower, mut physical, plan, null, lowered, rows, frame.ordinal, mut tally, what, io,
+        )
+    }
+    if equal {
+        matched(mut required, "${frame.scope}/${frame.name}")
+    }
+}
+
+fn lower_display_frame(
+    lower: mut core::BodyLowering,
+    m: checked::Module,
+    plan: core::Plan,
+    targets: core::CallTargets,
+    sanitizer: u8,
+    frame: Frame,
+    calls: mut core::Prototypes,
+) ?core::Signature!core::LowerFault {
+    if frame.scope == core::WALK_SCOPE {
+        return try lower->lower_display_runner(plan, sanitizer, mut calls)
+    }
+    let visiting: bool = frame.scope == core::VISIT_SCOPE
+    for entry in plan.display.entry_rows() {
+        if visiting {
+            if entry.visit == null || frame.name != "display.${entry.name}" {
+                continue
+            }
+        } else if entry.name != frame.name {
+            continue
+        }
+        return try lower->lower_display(m, plan, entry, targets, sanitizer, visiting)
+    }
+    return null
 }
 
 /// Count a compared frame, naming it as `what` where it isn't equal.

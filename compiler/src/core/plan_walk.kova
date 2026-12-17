@@ -11,6 +11,7 @@ struct RecipeNode {
     low: u32 = 0,
     active: bool = false,
     recursive: bool = false,
+    valid: bool = true,
 }
 
 struct RecipeEdge {
@@ -26,11 +27,17 @@ struct RecipeTurn {
 struct RecipeWalk {
     nodes: List<RecipeNode> = List<RecipeNode>.new(),
     edges: List<RecipeEdge> = List<RecipeEdge>.new(),
+    work: List<RecipeTurn> = List<RecipeTurn>.new(),
+    component: List<u32> = List<u32>.new(),
+    clock: u32 = 0,
 }
 
 fn (w: mut RecipeWalk)->clear() {
     w.nodes->clear()
     w.edges->clear()
+    w.work->clear()
+    w.component->clear()
+    w.clock = 0
 }
 
 fn (w: mut RecipeWalk)->reserve() u32 {
@@ -52,69 +59,88 @@ fn (w: mut RecipeWalk)->link(parent: ?u32, child: u32) {
     w.nodes[usize(parent)].first = edge
 }
 
-/// Find strongly connected components with a depth-first worklist. Each
-/// discovered node stays active until the earliest node in its component
-/// closes. The edge order here does not determine the emitted visit order.
+/// Classify all reserved recipes after planning their dependencies.
 fn (w: mut RecipeWalk)->classify() {
-    var work = List<RecipeTurn>.new()
-    var component = List<u32>.new()
-    var order: u32 = 0
     for at in 0..<w.nodes.len() {
-        if w.nodes[at].order != 0 {
-            continue
-        }
-        order += 1
-        w->enter(u32(at), order, mut work, mut component)
-        for work.len() != 0 {
-            let top: usize = work.len() - 1
-            let turn: RecipeTurn = work[top]
-            let node: usize = usize(turn.node)
-            let next: ?u32 = turn.next
-            if next != null {
-                let edge: RecipeEdge = w.edges[usize(next)]
-                work[top].next = edge.next
-                let child: RecipeNode = w.nodes[usize(edge.child)]
-                if child.order == 0 {
-                    order += 1
-                    w->enter(edge.child, order, mut work, mut component)
-                } else if child.active {
-                    w.nodes[node].low = math::min(w.nodes[node].low, child.order)
-                }
-                continue
-            }
-            let low: u32 = w.nodes[node].low
-            if low == w.nodes[node].order {
-                let recursive: bool = component[component.len() - 1] != turn.node
-                for let popped = component->pop() {
-                    w.nodes[usize(popped)].active = false
-                    if recursive {
-                        w.nodes[usize(popped)].recursive = true
-                    }
-                    if popped == turn.node {
-                        break
-                    }
-                }
-            }
-            work->keep_first(top)
-            if top != 0 {
-                let parent: usize = usize(work[top - 1].node)
-                w.nodes[parent].low = math::min(w.nodes[parent].low, low)
-            }
-        }
+        w->settle(u32(at))
     }
 }
 
-fn (w: mut RecipeWalk)->enter(
-    node: u32,
-    order: u32,
-    work: mut List<RecipeTurn>,
-    component: mut List<u32>,
-) {
-    w.nodes[usize(node)].order = order
-    w.nodes[usize(node)].low = order
+/// Settle a closed set of dependencies from one use site. Completed
+/// components never gain children, so subsequent uses reuse their answers.
+fn (w: mut RecipeWalk)->settle(id: u32) bool {
+    if w.nodes[usize(id)].order != 0 {
+        return w.nodes[usize(id)].valid
+    }
+    w->enter(id)
+    for w.work.len() != 0 {
+        let top: usize = w.work.len() - 1
+        let turn: RecipeTurn = w.work[top]
+        let node: usize = usize(turn.node)
+        let next: ?u32 = turn.next
+        if next != null {
+            let edge: RecipeEdge = w.edges[usize(next)]
+            w.work[top].next = edge.next
+            let child: RecipeNode = w.nodes[usize(edge.child)]
+            if child.order == 0 {
+                w->enter(edge.child)
+            } else if child.active {
+                w.nodes[node].low = math::min(w.nodes[node].low, child.order)
+            }
+            continue
+        }
+        let low: u32 = w.nodes[node].low
+        if low == w.nodes[node].order {
+            w->close_component(turn.node)
+        }
+        w.work->keep_first(top)
+        if top != 0 {
+            let parent: usize = usize(w.work[top - 1].node)
+            w.nodes[parent].low = math::min(w.nodes[parent].low, low)
+        }
+    }
+    return w.nodes[usize(id)].valid
+}
+
+fn (w: mut RecipeWalk)->enter(node: u32) {
+    w.clock += 1
+    w.nodes[usize(node)].order = w.clock
+    w.nodes[usize(node)].low = w.clock
     w.nodes[usize(node)].active = true
-    work->push(RecipeTurn{ node: node, next: w.nodes[usize(node)].first })
-    component->push(node)
+    w.work->push(RecipeTurn{ node: node, next: w.nodes[usize(node)].first })
+    w.component->push(node)
+}
+
+fn (w: mut RecipeWalk)->close_component(root: u32) {
+    let end: usize = w.component.len()
+    var start: usize = end - 1
+    var valid: bool = true
+    for {
+        let member: u32 = w.component[start]
+        let node: RecipeNode = w.nodes[usize(member)]
+        valid = valid && node.valid
+        var next: ?u32 = node.first
+        for next != null {
+            let edge: RecipeEdge = w.edges[usize(next)]
+            let child: RecipeNode = w.nodes[usize(edge.child)]
+            if !child.active && !child.valid {
+                valid = false
+            }
+            next = edge.next
+        }
+        if member == root {
+            break
+        }
+        start -= 1
+    }
+    for member in w.component[start..<end] {
+        w.nodes[usize(member)].active = false
+        w.nodes[usize(member)].valid = valid
+        if end - start > 1 {
+            w.nodes[usize(member)].recursive = true
+        }
+    }
+    w.component->keep_first(start)
 }
 
 fn (w: RecipeWalk).recursive(id: u32) bool {
@@ -122,15 +148,25 @@ fn (w: RecipeWalk).recursive(id: u32) bool {
 }
 
 enum RecipeRunner implements std::Equality {
+    Display,
     Equal,
     Clone,
     Hash,
 }
 
-const RUNNER_ORDER: [3]RecipeRunner = [RecipeRunner.Equal, RecipeRunner.Clone, RecipeRunner.Hash]
+const RUNNER_ORDER: [4]RecipeRunner = [
+    RecipeRunner.Display,
+    RecipeRunner.Equal,
+    RecipeRunner.Clone,
+    RecipeRunner.Hash,
+]
+
+pub const WALK_SCOPE: String = "core walk"
+pub const VISIT_SCOPE: String = "core visit"
 
 fn (r: RecipeRunner).text() String {
     match r {
+        RecipeRunner.Display => return "display"
         RecipeRunner.Equal => return "equal"
         RecipeRunner.Clone => return "clone"
         RecipeRunner.Hash => return "hash"
@@ -139,9 +175,10 @@ fn (r: RecipeRunner).text() String {
 
 fn (r: RecipeRunner).index() usize {
     match r {
-        RecipeRunner.Equal => return 0
-        RecipeRunner.Clone => return 1
-        RecipeRunner.Hash => return 2
+        RecipeRunner.Display => return 0
+        RecipeRunner.Equal => return 1
+        RecipeRunner.Clone => return 2
+        RecipeRunner.Hash => return 3
     }
 }
 
@@ -183,4 +220,32 @@ fn (p: mut Plan)->plan_visits() {
             )
         }
     }
+    for i in 0..<p.display.entries.len() {
+        if p.display.walk.recursive(u32(i)) {
+            p.runners[RecipeRunner.Display.index()] = true
+            p.display.entries[i].visit = u32(p.visits.len())
+            p.visits->push(
+                RecipeVisit{
+                    runner: RecipeRunner.Display,
+                    recipe: u32(i),
+                    name: "display.${p.display.entries[i].name}",
+                },
+            )
+        }
+    }
+}
+
+/// A walk's runner follows the display recipes. Visits follow all runners.
+fn (p: Plan).walk_base() u32 {
+    return p.display_base() + u32(p.display.entries.len())
+}
+
+fn (p: Plan).visit_base() u32 {
+    var base: u32 = p.walk_base()
+    for present in p.runners {
+        if present {
+            base += 1
+        }
+    }
+    return base
 }

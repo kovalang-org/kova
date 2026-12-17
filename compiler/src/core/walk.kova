@@ -1,0 +1,211 @@
+//! Stack-based evaluation of generated value recipes. Each frame carries a
+//! visit's code, two operands and a cursor. A visit pushes at most two
+//! frames, so one capacity check before popping covers every push.
+
+const WALK_INPUTS: [4]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, Lane.Ptr]
+const VISIT_INPUTS: [5]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr]
+const WALK_FRAME: u32 = 32
+const WALK_INLINE: u32 = 16
+const WALK_COUNT: u32 = 8
+const WALK_CAPACITY: u32 = 16
+const WALK_STATE: u32 = 24
+
+fn (w: mut BodyLowering)->walk_stub(runner: u32, visit: u32) {
+    let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: visit })
+    let call: CallId = w.payloads->add_call(
+        CallRow{
+            callee: runner,
+            args: w.payloads->add_values([code, entry_input(0), entry_input(1)]),
+            ..
+        },
+    )
+    w.graph->effect(Op.Call{ call: call })
+}
+
+fn (w: mut BodyLowering)->walk_runner(prototype: u32) {
+    let stack: ValueId = w.graph->storage(32, 8)
+    let local: ValueId = w.graph->storage(WALK_INLINE * WALK_FRAME, 8)
+    let head: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->walk_write_word(stack, WALK_STATE, 0)
+    w.graph->walk_write(stack, 0, local)
+    w.graph->walk_write_word(stack, WALK_COUNT, 0)
+    w.graph->walk_write_word(stack, WALK_CAPACITY, u64(WALK_INLINE))
+    w.graph->walk_push(stack, [entry_input(0), entry_input(1), entry_input(2), w.graph->integer(0)])
+    w.graph->close(head)
+    let n: ValueId = w.graph->load(WORD, stack, WALK_COUNT)
+    let pop: BlockId = w.graph->block([])
+    let empty: ValueId = w.graph->compare(Comparison.Eq, n, w.graph->integer(0))
+    w.graph->end(Term.Branch{ cond: empty, yes: done, no: pop })
+    w.graph->begin(pop)
+    let cap: ValueId = w.graph->load(WORD, stack, WALK_CAPACITY)
+    let grow: BlockId = w.graph->block([])
+    let ready: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: w.graph->compare(Comparison.Eq, n, cap), yes: grow, no: ready })
+    w.graph->begin(grow)
+    w->walk_grow(stack, local, cap, ready)
+    w.graph->begin(ready)
+    let tail: ValueId = w.graph->arith(Arithmetic.Sub, n, w.graph->integer(1))
+    w.graph->walk_write(stack, WALK_COUNT, tail)
+    let frame: ValueId = w.graph->walk_frame(stack, tail)
+    let code: ValueId = w.graph->read(Lane.Ptr, frame)
+    let args: Run<ValueId> = w.payloads->add_values([
+        stack,
+        w.graph->load(Lane.Ptr, frame, 8),
+        w.graph->load(Lane.Ptr, frame, 16),
+        w.graph->load(WORD, frame, 24),
+    ])
+    let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: prototype, .. })
+    w.graph->effect(Op.CallIndirect{ code: code, call: call })
+    w.graph->end(Term.Jump{ to: head, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+    let buffer: ValueId = w.graph->read(Lane.Ptr, stack)
+    let heap: BlockId = w.graph->block([])
+    let after: BlockId = w.graph->block([])
+    let still_inline: ValueId = w.graph->compare(Comparison.Eq, buffer, local)
+    w.graph->end(Term.Branch{ cond: still_inline, yes: after, no: heap })
+    w.graph->begin(heap)
+    w.graph->free(mut w.payloads, buffer)
+    w.graph->close(after)
+}
+
+/// The inline storage isn't a realloc operand; copy it only on the first
+/// spill. Every later growth resizes the existing heap buffer.
+fn (w: mut BodyLowering)->walk_grow(stack: ValueId, local: ValueId, cap: ValueId, ready: BlockId) {
+    let current: ValueId = w.graph->read(Lane.Ptr, stack)
+    let next: ValueId = w.graph->arith(Arithmetic.Mul, cap, w.graph->integer(2))
+    w.graph->walk_write(stack, WALK_CAPACITY, next)
+    let first: BlockId = w.graph->block([])
+    let resize: BlockId = w.graph->block([])
+    let inline_: ValueId = w.graph->compare(Comparison.Eq, current, local)
+    w.graph->end(Term.Branch{ cond: inline_, yes: first, no: resize })
+    w.graph->begin(first)
+    let memory: ValueId = w->walk_resize(w.graph->null_address(), next)
+    let bytes: ValueId = w.graph->integer(u64(WALK_INLINE * WALK_FRAME))
+    w->runtime_value(null, RUNTIME_MEMMOVE, [memory, current, bytes])
+    w.graph->walk_write(stack, 0, memory)
+    w.graph->end(Term.Jump{ to: ready, args: Run<ValueId>{ .. } })
+    w.graph->begin(resize)
+    w.graph->walk_write(stack, 0, w->walk_resize(current, next))
+    w.graph->end(Term.Jump{ to: ready, args: Run<ValueId>{ .. } })
+}
+
+fn (w: mut BodyLowering)->walk_resize(heap: ValueId, n: ValueId) ValueId {
+    let stride: ValueId = w.graph->integer(u64(WALK_FRAME))
+    let moved: ?ValueId = w->runtime_value(
+        Lane.Ptr,
+        runtime("walk_stack_resize"),
+        [heap, n, stride, entry_input(3)],
+    )
+    if moved == null {
+        panic("a stack resize returned no pointer")
+    }
+    return moved
+}
+
+fn (g: mut Graph)->walk_write(base: ValueId, at: u32, value: ValueId) {
+    g->effect(Op.Store{ pointer: g->byte_address(base, at), value: value })
+}
+
+fn (g: mut Graph)->walk_write_word(stack: ValueId, at: u32, n: u64) {
+    let pointer: ValueId = g->byte_address(stack, at)
+    g->effect(Op.Store{ pointer: pointer, value: g->integer(n) })
+}
+
+fn (g: mut Graph)->walk_frame(stack: ValueId, index: ValueId) ValueId {
+    return g->offset(g->read(Lane.Ptr, stack), index, WALK_FRAME)
+}
+
+fn (g: mut Graph)->walk_push(stack: ValueId, words: [4]ValueId) {
+    let n: ValueId = g->load(WORD, stack, WALK_COUNT)
+    let frame: ValueId = g->walk_frame(stack, n)
+    for i, word in words {
+        g->walk_write(frame, u32(i) * 8, word)
+    }
+    let at: ValueId = g->byte_address(stack, WALK_COUNT)
+    let next: ValueId = g->arith(Arithmetic.Add, n, g->integer(1))
+    g->effect(Op.Store{ pointer: at, value: next })
+}
+
+struct VisitTurn {
+    entry: u32,
+    start: BlockId,
+    dispatch: BlockId,
+    done: BlockId,
+}
+
+struct WalkVisit {
+    turn: ?VisitTurn = null,
+    resumes: List<BlockId> = List<BlockId>.new(),
+}
+
+fn (g: mut Graph)->start_visit(entry: u32) VisitTurn {
+    // All visits compute the shared state address; display leaves it unused.
+    g->byte_address(entry_input(0), WALK_STATE)
+    let turn = VisitTurn{
+        entry: entry,
+        start: g->block([]),
+        dispatch: g->block([]),
+        done: g->block([]),
+    }
+    g->end(Term.Jump{ to: turn.dispatch, args: Run<ValueId>{ .. } })
+    g->begin(turn.start)
+    return turn
+}
+
+enum WalkCursor {
+    Point {
+        number: u64,
+    },
+    Item {
+        index: ValueId,
+    },
+}
+
+/// Leave this visit below the child, which the runner pops first. A
+/// structural visit resumes at a fixed point; a run supplies its next item.
+fn (g: mut Graph)->visit_push(
+    turn: VisitTurn,
+    visit: u32,
+    first: ValueId,
+    second: ValueId,
+    next: WalkCursor,
+) {
+    let stack: ValueId = entry_input(0)
+    let self: ValueId = g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: turn.entry })
+    let cursor: ValueId
+    match next {
+        WalkCursor.Point => cursor = g->integer(next.number)
+        WalkCursor.Item => cursor = next.index
+    }
+    g->walk_push(stack, [self, entry_input(1), entry_input(2), cursor])
+    let child: ValueId = g->emit(Lane.Ptr, Op.EntryAddr{ ordinal: visit })
+    g->walk_push(stack, [child, first, second, g->integer(0)])
+    g->end(Term.Jump{ to: turn.done, args: Run<ValueId>{ .. } })
+}
+
+fn (g: mut Graph)->visit_descend(
+    v: mut WalkVisit,
+    turn: VisitTurn,
+    visit: u32,
+    first: ValueId,
+    second: ValueId,
+) {
+    let after: BlockId = g->block([])
+    v.resumes->push(after)
+    g->visit_push(turn, visit, first, second, WalkCursor.Point{ number: u64(v.resumes.len()) })
+    g->begin(after)
+}
+
+fn (g: mut Graph)->finish_visit(v: WalkVisit, turn: VisitTurn) {
+    g->close(turn.done)
+    g->end(Term.Ret{ value: null })
+    g->begin(turn.dispatch)
+    for i, after in v.resumes {
+        let no: BlockId = g->block([])
+        let here: ValueId = g->compare(Comparison.Eq, entry_input(3), g->integer(u64(i) + 1))
+        g->end(Term.Branch{ cond: here, yes: after, no: no })
+        g->begin(no)
+    }
+    g->end(Term.Jump{ to: turn.start, args: Run<ValueId>{ .. } })
+}

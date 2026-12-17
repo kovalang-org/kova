@@ -3,8 +3,7 @@
 //! need them, each followed at once by the entries its step reaches. A step
 //! writes a scalar by its text recipe, fixed text, a wrapper's or a
 //! record's parts through their own entries, or calls the type's written
-//! `format`. A recipe that reaches itself (a recursive type) and a vector's
-//! are `PlanForm.Display`.
+//! `format`. Recipes in a cycle also get a visit entry for the shared walk.
 
 import std
 import kova_selfhost::checked
@@ -69,6 +68,8 @@ pub struct DisplayEntry {
     step: ?DisplayStep,
     /// The entries of its parts, a run of `DisplayBook.children`.
     children: Run<u32>,
+    /// The index in Plan's visit lane, when this recipe reaches itself.
+    pub visit: ?u32 = null,
 }
 
 /// An entry whose children are still being interned; its pending keys
@@ -86,9 +87,7 @@ pub struct DisplayBook {
     children: List<u32> = List<u32>.new(),
     pending: List<Shown> = List<Shown>.new(),
     open: List<DisplayFrame> = List<DisplayFrame>.new(),
-    /// A search's visit state per entry: 0 not seen, 1 on its path, 2 done.
-    states: List<u8> = List<u8>.new(),
-    path: List<DisplayFrame> = List<DisplayFrame>.new(),
+    walk: RecipeWalk = RecipeWalk{ .. },
     /// Types whose formatter discovery already enumerated.
     discovered: Map<DisplayKey, bool> = Map<DisplayKey, bool>.new(),
 }
@@ -99,8 +98,7 @@ pub fn (b: mut DisplayBook)->clear() {
     b.children->clear()
     b.pending->clear()
     b.open->clear()
-    b.states->clear()
-    b.path->clear()
+    b.walk->clear()
     b.discovered->clear()
 }
 
@@ -108,7 +106,7 @@ pub fn (b: DisplayBook).entry_rows() []DisplayEntry in b {
     return b.entries[0..]
 }
 
-fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
+pub fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
     return b.children[usize(r.start)..<r.end()]
 }
 
@@ -136,7 +134,7 @@ fn (p: mut Plan)->require_display(
     literal: bool,
 ) bool!PlanFault {
     let id: u32 = try p->intern_display(m, Shown{ ty: ty, literal: literal })
-    return try p->settle_display(id)
+    return p.display.walk->settle(id)
 }
 
 /// The entry of `shown`, interning it and, depth first, every entry it
@@ -164,6 +162,7 @@ fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault
             child = try p->open_display(m, part)
         }
         p.display.children[usize(run.start + frame.next)] = child
+        p.display.walk->link(frame.id, child)
     }
     return first
 }
@@ -171,7 +170,7 @@ fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault
 /// Book `shown`'s entry and plan its step; its parts wait on `pending`.
 /// The entry is booked first: a step may request an entry.
 fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
-    let id = u32(p.display.entries.len())
+    let id: u32 = p.display.walk->reserve()
     p.display.index->put(display_key(shown.ty, shown.literal), id)
     var name: String = "${display_style(shown.literal)}.${mode_name(shown.ty.mode)}."
     p.spell_type(m, mut name, shown.ty.source)
@@ -182,6 +181,7 @@ fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
             literal: shown.literal,
             step: null,
             children: Run<u32>{ .. },
+            ..
         },
     )
     let pending = u32(p.display.pending.len())
@@ -191,48 +191,11 @@ fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
     for _ in 0..<count {
         p.display.children->push(0)
     }
+    p.display.walk.nodes[usize(id)].valid = step != null
     p.display.entries[usize(id)].step = own step
     p.display.entries[usize(id)].children = Run<u32>{ start: start, count: count }
     p.display.open->push(DisplayFrame{ id: id, next: 0, pending: pending })
     return id
-}
-
-/// Whether every entry `id` reaches has a plan. A recipe that reaches
-/// itself is not planned here.
-fn (p: mut Plan)->settle_display(id: u32) bool!PlanFault {
-    let b: mut DisplayBook = mut p.display
-    b.states->clear()
-    for _ in 0..<b.entries.len() {
-        b.states->push(0)
-    }
-    b.path->clear()
-    b.path->push(DisplayFrame{ id: id, next: 0, pending: 0 })
-    b.states[usize(id)] = 1
-    var planned: bool = true
-    for b.path.len() != 0 {
-        let top: usize = b.path.len() - 1
-        let frame: DisplayFrame = b.path[top]
-        let entry: DisplayEntry = b.entries[usize(frame.id)]
-        if entry.step == null {
-            planned = false
-        }
-        if frame.next == entry.children.count {
-            b.states[usize(frame.id)] = 2
-            b.path->keep_first(top)
-            continue
-        }
-        b.path[top].next = frame.next + 1
-        let child: u32 = b.children[usize(entry.children.start + frame.next)]
-        let state: u8 = b.states[usize(child)]
-        if state == 1 {
-            return p.unported(PlanForm.Display)
-        }
-        if state == 0 {
-            b.states[usize(child)] = 1
-            b.path->push(DisplayFrame{ id: child, next: 0, pending: 0 })
-        }
-    }
-    return planned
 }
 
 /// The step of `shown`'s entry, its parts pushed on `pending`; null where
