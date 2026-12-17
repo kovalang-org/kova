@@ -1,24 +1,39 @@
-//! Independent cold body probes for the fragment census. A refused body
-//! does not stop its siblings or prevent another body importing its name.
+//! Cold written emission with named holes. The normal build still refuses an
+//! incomplete image. This route keeps compiling so the emitted run, and the
+//! slots it could not fill, can be compared without supplying reference bytes.
 
 import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
+import kova_selfhost::std_assets
 
 pub struct NativeProbe {
     pub emitted: image::Packet<image::Image>,
-    /// First refusal by qualified definition (scope, tab, spelling).
-    pub refused: Map<String, NativeFault>,
-    pub generated: Map<String, String>,
+    pub holes: List<NativeHole>,
 }
 
-/// Probe a development image without a pack. This is not image assembly:
-/// imports don't need to resolve for a fragment to be compared by itself.
+pub struct NativeHole {
+    /// Index of the next emitted fragment. Holes at the same index are in order.
+    pub before: usize,
+    pub key: String,
+    pub fault: NativeFault,
+}
+
 pub fn (w: mut NativePipeline)->probe_fragments(
     m: checked::Module,
     settings: NativeSettings,
+    pack: ?std_assets::Pack,
     cleanup: ?String,
 ) NativeProbe!NativeFault {
+    if (
+        settings.plan.release
+        || settings.plan.system_link
+        || settings.plan.sanitizer != 0
+        || settings.plan.transport
+        || (pack != null && settings.checked_heap)
+    ) {
+        return NativeFault.Refused{ row: STARTUP, reason: "not a cold development probe" }
+    }
     try w->plan_image(m, settings.plan)
     var gaps = Map<u32, core::PlanGap>.new()
     for gap in w.plan.gap_rows() {
@@ -30,8 +45,8 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             gaps->put(slot, gap)
         }
     }
+    w.transported->clear()
     w.native->begin_image(false)
-    let count: u32 = u32(w.plan.entry_rows().len())
     w.native->bind_cleanups(w.plan)
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
@@ -39,35 +54,98 @@ pub fn (w: mut NativePipeline)->probe_fragments(
     w.native->bind_closures(w.plan)
     w.native->bind_body_runtime()
     var out: ImageBuild = new_image(false)
-    var refused = Map<String, NativeFault>.new()
-    for i in 0..<w.plan.closure_count() {
-        let compiled: !NativeFault = w->compile_closure(m, settings, targets, i, mut out)
-        if compiled.error != null {
-            let name: []u8 = w.plan.closure_name(i)
-            refused->put("${core::CLOSURE_SCOPE}\t${String.over(name)}", compiled.error.clone())
+    var holes = List<NativeHole>.new()
+    if !w.native.inputs.entries.contains(0) {
+        holes->push(
+            NativeHole{
+                before: 0,
+                key: "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}",
+                fault: NativeFault.Refused{
+                    row: STARTUP,
+                    reason: "root has no prototype or identity",
+                },
+            },
+        )
+    } else {
+        let startup: !NativeFault = w.native->emit_startup(w.plan, m, settings, false, mut out)
+        if startup.error != null {
+            holes->push(
+                NativeHole{
+                    before: 0,
+                    key: "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}",
+                    fault: startup.error.clone(),
+                },
+            )
+        }
+    }
+    let count: u32 = u32(w.plan.entry_rows().len())
+    for row in 0..<count {
+        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        if job.dev_operator {
+            let f: checked::Function = planned_function(w.plan, m, job.function)
+            note_hole(
+                mut holes,
+                out,
+                private_key(m, f),
+                NativeFault.Refused{
+                    row: row,
+                    reason: "development operator optimisation disabled",
+                },
+            )
+        }
+    }
+    let closures: List<core::ColdClosureSlot> = w.plan.cold_closure_slots()
+    for slot in closures {
+        if pack != null && out->request_probe_pack(pack, core::CLOSURE_SCOPE, slot.name) {
+            continue
+        }
+        let fault: ?NativeFault
+        if slot.ordinal == null {
+            fault = NativeFault.Refused{ row: STARTUP, reason: core::cold_closure_reason() }
+        } else {
+            let compiled: !NativeFault = w->compile_closure(
+                m,
+                settings,
+                targets,
+                slot.ordinal,
+                mut out,
+            )
+            fault = compiled.error.clone()
+        }
+        if fault != null {
+            note_hole(mut holes, out, "${core::CLOSURE_SCOPE}\t${slot.name}", fault.clone())
         }
     }
     let displays: u32 = u32(w.plan.display.entry_rows().len())
     for i in 0..<displays {
+        let name: String = w.plan.display.entry_rows()[usize(i)].name.clone()
+        if pack != null && out->request_probe_pack(pack, core::DISPLAY_SCOPE, name) {
+            continue
+        }
         let compiled: !NativeFault = w->compile_display(m, settings, targets, i, mut out)
         if compiled.error != null {
-            let name: String = w.plan.display.entry_rows()[usize(i)].name
-            refused->put("${core::DISPLAY_SCOPE}\t${name}", compiled.error.clone())
+            note_hole(mut holes, out, "${core::DISPLAY_SCOPE}\t${name}", compiled.error.clone())
         }
     }
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
+        if job.dev_operator {
+            continue
+        }
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let name: ?checked::Text = f.identity
-        if name == null {
-            continue
+        if pack != null && row != 0 && name != null {
+            let spelling: []u8 = m.text(name)
+            if out->request_probe_pack(pack, "kova", spelling) {
+                continue
+            }
         }
         let gap: ?core::PlanGap = gaps.get(job.function)
         let admitted: !NativeFault = private_admission(
             f,
             job,
             row,
-            false,
+            pack != null,
             targets.get(job.function),
         )
         let failure: ?NativeFault
@@ -88,14 +166,37 @@ pub fn (w: mut NativePipeline)->probe_fragments(
             failure = compiled.error.clone()
         }
         if failure != null {
-            refused->put("kova\t${String.over(m.text(name))}", own failure)
+            if f.identity == null {
+                return failure.clone()
+            }
+            note_hole(mut holes, out, private_key(m, f), failure.clone())
         }
     }
-    try w.native->emit_cleanups(w.plan, m, targets, cleanup, null, mut out)
-    out.pool.fragments(mut out.out)
-    return NativeProbe{
-        emitted: own out.out,
-        refused: own refused,
-        generated: w.plan.cold_generated_gaps(),
+    try w.native->emit_cleanups(w.plan, m, targets, cleanup, pack, mut out)
+    try out->finish(pack)
+    return NativeProbe{ emitted: own out.out, holes: own holes }
+}
+
+// The probe also has the qualified name of slots without ABI bindings.
+fn (out: mut ImageBuild)->request_probe_pack(pack: std_assets::Pack, scope: []u8, name: []u8) bool {
+    return out.pack_link->request(pack, scope, name, image::spelling_hash(name))
+}
+
+fn private_key(m: checked::Module, f: checked::Function) String {
+    let name: ?checked::Text = f.identity
+    if name == null {
+        panic("a planned body has no identity for a named hole")
     }
+    return "kova\t${String.over(m.text(name))}"
+}
+
+fn note_hole(
+    holes: mut List<NativeHole>,
+    out: ImageBuild,
+    key: own String,
+    fault: own NativeFault,
+) {
+    holes->push(
+        NativeHole{ before: out.out.rows.fragments().len(), key: own key, fault: own fault },
+    )
 }

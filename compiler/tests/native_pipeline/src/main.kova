@@ -68,14 +68,20 @@ fn checked_module(f: own seam::Fixture, dir: String) checked::Module {
 
 fn run(args: []String, io: std::Io) !std::IoError {
     let with_pack: bool = args.len() > 2 && args[2] == "--pack"
-    let start: usize
+    let emit: bool = args.len() > 1 && args[1] == "emit"
+    let first: usize
     if with_pack {
-        start = 5
+        first = 5
     } else {
-        start = 2
+        first = 2
     }
-    if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, blockers:[STEP=]DIR, witness:[SCOPE/]NAME[,..]=DIR, recipes:DIR, list-memory:DIR, cleanup:STEP=DIR, pack-cleanup:DIR, transport:DIR or refuse:REASON:DIR)")
+    let start: usize = first + usize(emit)
+    if (
+        args.len() <= start
+        || (!emit && args[1] != "receipt" && args[1] != "build")
+        || (emit && args.len() != start + 1)
+    ) {
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... | emit [--pack PACK STD_DIR] OUT.kfr CAPTURE_DIR; use ordered:[REFUSALS=]DIR for an ordered image with explicit refusals")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -86,6 +92,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
     }
     var w = kova_selfhost::NativePipeline.new()
     for arg in args[start..] {
+        let ordered: bool = emit || arg.starts_with("ordered:")
         let transport: bool = receipt && arg.starts_with("transport:")
         let startup: bool = receipt && arg.starts_with("startup:")
         let witness: bool = receipt && arg.starts_with("witness:")
@@ -122,8 +129,21 @@ fn run(args: []String, io: std::Io) !std::IoError {
         } else {
             refuse = null
         }
+        var expected_holes: ?usize = null
         let dir: String
-        if transport {
+        if !emit && ordered {
+            let path: String = arg.trim_prefix("ordered:")
+            let pinned: ?std::Cut = path.cut("=")
+            if receipt && pinned != null {
+                expected_holes = usize.parse(pinned.before)
+                if expected_holes == null {
+                    panic("ordered receipt needs a refusal count before '='")
+                }
+                dir = pinned.after
+            } else {
+                dir = path
+            }
+        } else if transport {
             dir = arg["transport:".len()..]
         } else if startup {
             dir = arg["startup:".len()..]
@@ -161,7 +181,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             if !options.release || !transport_enabled {
                 panic("${dir}: transport receipt requires a release request with lane transport")
             }
-        } else if receipt && (options.release || options.passes != 0) {
+        } else if (receipt || ordered) && (options.release || options.passes != 0) {
             panic("${dir}: image receipt requires development with no graph passes")
         }
         if (
@@ -204,6 +224,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             record_graphs: receipt
             && !transport
             && !startup
+            && !ordered
             && !blockers
             && !recipes
             && !list_memory
@@ -221,6 +242,34 @@ fn run(args: []String, io: std::Io) !std::IoError {
             owner_result_home: (options.settings & (1 << seam::OWNER_RESULT_HOME)) != 0,
             input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
             hoist_invariants: (options.passes & 0x1000) != 0,
+        }
+        if ordered {
+            let pack: ?std_assets::Pack
+            if pack_open {
+                pack = installed
+            } else {
+                pack = null
+            }
+            let probe: kova_selfhost::NativeProbe!kova_selfhost::NativeFault = w->probe_fragments(
+                module,
+                settings,
+                pack,
+                null,
+            )
+            if probe.error != null {
+                panic("${dir}: ordered image refused: ${probe.error}")
+            }
+            if emit {
+                try write_kfr(args[first], probe, io)
+            } else if receipt {
+                try ordered_receipt(dir, probe, expected_holes, io)
+            } else {
+                try stdout::print(
+                    "${dir}: ${probe.emitted.rows.fragments().len()} fragments assembled, ${probe.holes.len()} refused; no output rows compared\n",
+                    io,
+                )
+            }
+            continue
         }
         if blockers || recipes || list_memory {
             if pack_open || options.system_link || options.sanitizer != 0 || transport_enabled {
@@ -335,9 +384,9 @@ fn run(args: []String, io: std::Io) !std::IoError {
             io,
         )
         let expected: String = try load("${dir}/fragments-0.kfr", io)
-        let first: ?usize = difference(got, expected)
-        if first != null || n == 0 {
-            panic("${dir}: image differs at fragment ${first}; produced ${n} fragments")
+        let divergence: ?usize = difference(got, expected)
+        if divergence != null || n == 0 {
+            panic("${dir}: image differs at fragment ${divergence}; produced ${n} fragments")
         }
         if n < 2 {
             panic("${dir}: the order witness must compare at least two fragments")

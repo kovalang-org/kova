@@ -23,13 +23,6 @@ enum CensusMode implements std::Equality {
     ListMemory,
 }
 
-struct CensusProbe {
-    startup: ?List<u8> = null,
-    startup_fault: ?String = null,
-    bodies: ?kova_selfhost::NativeProbe = null,
-    bodies_fault: ?String = null,
-}
-
 struct Census {
     matches: u32 = 0,
     differs: u32 = 0,
@@ -77,39 +70,21 @@ fn blocker_census(
             required = LIST_MEMORY_WITNESSES[0..]
         }
     }
-    let startup: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(
-        module,
-        settings,
-    )
     let bodies: kova_selfhost::NativeProbe!kova_selfhost::NativeFault = w->probe_fragments(
         module,
         settings,
+        null,
         cleanup,
     )
-    var probe = CensusProbe{ .. }
-    if startup.error == null {
-        probe.startup = encoded(startup, 0)
-    } else {
-        probe.startup_fault = refusal_text(startup.error)
+    if bodies.error != null {
+        panic("${dir}: fragment probe refused: ${bodies.error}")
     }
-    if bodies.error == null {
-        if mode == CensusMode.Recipes {
-            check_recipe_refusal(bodies, dir)
-        }
-        probe.bodies = own bodies
-    } else {
-        if mode == CensusMode.Recipes {
-            panic("${dir}: recipe probe failed: ${bodies.error}")
-        }
-        match bodies.error {
-            kova_selfhost::NativeFault.Plan, kova_selfhost::NativeFault.Gap => {
-                probe.bodies_fault = refusal_text(bodies.error)
-            }
-            _ => panic("${dir}: cleanup probe failed: ${bodies.error}")
-        }
+    let probe: kova_selfhost::NativeProbe = own bodies
+    if mode == CensusMode.Recipes {
+        check_recipe_refusal(probe, dir)
     }
     let file: String = try load("${dir}/fragments-0.kfr", io)
-    let tally: Census = try probe.compare(file, required, dir, true, io)
+    let tally: Census = try compare_census(probe, file, required, dir, true, io)
     let n: u32 = tally.matches + tally.differs + tally.blocked + tally.unknown
     try stdout::print(
         "${dir}: ${n} fragments; ${tally.matches} byte matches with recorded checked inputs, ${tally.differs} differing, ${tally.blocked} blocked, ${tally.unknown} unattributed\n",
@@ -128,12 +103,15 @@ fn blocker_census(
         if tally.controls.len() != required.len() {
             panic("${dir}: missing witness controls")
         }
-        try probe.check_controls(file, required, tally, dir, io)
+        try check_census_controls(probe, file, required, tally, dir, io)
     }
 }
 
 fn check_recipe_refusal(bodies: kova_selfhost::NativeProbe, dir: String) {
-    let refused: ?kova_selfhost::NativeFault = bodies.refused.get("kova\tRS7:std::osN8:sim_turn")
+    let refused: ?kova_selfhost::NativeFault = hole_fault(
+        bodies,
+        "kova\tRS7:std::osN8:sim_turn",
+    ).clone()
     match refused {
         kova_selfhost::NativeFault.Verify => {
             if refused.fault.kind != core::FaultKind.UnboundRuntimeCall {
@@ -144,7 +122,8 @@ fn check_recipe_refusal(bodies: kova_selfhost::NativeProbe, dir: String) {
     }
 }
 
-fn (probe: CensusProbe).compare(
+fn compare_census(
+    probe: kova_selfhost::NativeProbe,
     file: []u8,
     required: []String,
     dir: String,
@@ -152,15 +131,12 @@ fn (probe: CensusProbe).compare(
     io: std::Io,
 ) Census!std::IoError {
     var emitted = Map<String, u32>.new()
-    let bodies: ?kova_selfhost::NativeProbe = probe.bodies
-    if bodies != null {
-        for i, fragment in bodies.emitted.rows.fragments() {
-            let key: String = definition(bodies.emitted.rows, fragment, bodies.emitted.pool())
-            if emitted.contains(key) {
-                panic("duplicate emitted definition ${key}")
-            }
-            emitted->put(own key, u32(i))
+    for i, fragment in probe.emitted.rows.fragments() {
+        let key: String = definition(probe.emitted.rows, fragment, probe.emitted.pool())
+        if emitted.contains(key) {
+            panic("duplicate emitted definition ${key}")
         }
+        emitted->put(own key, u32(i))
     }
     if file.len() < 8 || file[0..<4] != KFR_MAGIC.bytes() {
         panic("${dir}: invalid fragment header")
@@ -189,18 +165,17 @@ fn (probe: CensusProbe).compare(
         let row: ?u32 = emitted->remove(key)
         let actual: ?List<u8>
         let why: ?String
-        if key == startup_key {
-            actual = probe.startup.clone()
-            why = probe.startup_fault.clone()
-        } else if bodies == null {
-            actual = null
-            why = probe.bodies_fault.clone()
-        } else if row != null {
-            actual = encoded(bodies.emitted, usize(row))
+        if row != null {
+            actual = encoded(probe.emitted, usize(row))
             why = null
         } else {
             actual = null
-            why = blocked_reason(bodies, key)
+            let fault: ?kova_selfhost::NativeFault = hole_fault(probe, key).clone()
+            if fault == null {
+                why = null
+            } else {
+                why = refusal_text(fault)
+            }
         }
         if actual != null {
             if actual == file[at..<end] {
@@ -253,7 +228,8 @@ fn code_offset(rows: image::Image, fragment: image::Fragment) usize {
     panic("a census witness has no code to tamper with")
 }
 
-fn (probe: CensusProbe).check_controls(
+fn check_census_controls(
+    probe: kova_selfhost::NativeProbe,
     file: []u8,
     required: []String,
     intact: Census,
@@ -264,7 +240,7 @@ fn (probe: CensusProbe).check_controls(
     for control in intact.controls {
         var tampered: List<u8> = file.clone()
         tampered[control.code] ^= 1
-        let changed: Census = try probe.compare(tampered, required, dir, false, io)
+        let changed: Census = try compare_census(probe, tampered, required, dir, false, io)
         if (
             changed.differs != 1
             || changed.missing.len() != 1
@@ -279,7 +255,7 @@ fn (probe: CensusProbe).check_controls(
         deleted->append(u32.to_little_endian(n - 1))
         deleted->append(file[8..<control.first])
         deleted->append(file[control.end..])
-        let absent: Census = try probe.compare(deleted, required, dir, false, io)
+        let absent: Census = try compare_census(probe, deleted, required, dir, false, io)
         if (
             absent.differs != 0
             || absent.missing.len() != 1
@@ -297,12 +273,13 @@ fn (probe: CensusProbe).check_controls(
     )
 }
 
-fn blocked_reason(probe: kova_selfhost::NativeProbe, key: String) ?String {
-    let fault: ?kova_selfhost::NativeFault = probe.refused.get(key)
-    if fault != null {
-        return refusal_text(fault)
+fn hole_fault(probe: kova_selfhost::NativeProbe, key: String) ?kova_selfhost::NativeFault in probe {
+    for hole in probe.holes {
+        if hole.key == key {
+            return hole.fault
+        }
     }
-    return probe.generated.get(key).clone()
+    return null
 }
 
 fn definition(rows: image::Image, fragment: image::Fragment, data: []u8) String {
