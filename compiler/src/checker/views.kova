@@ -410,13 +410,18 @@ fn (w: BodyWorkspace).view_root(out: checked::Bodies, v: checked::ExprId) ?usize
     }
 }
 
+// The part of its backing local a view of a place shows, as the fields
+// from the local to it (`named_views.kova`), and the place as written.
+// An empty path is the whole local.
 struct ProjectedView {
-    field: ?u32,
+    path: checked::Run<checked::PathStep>,
     span: checked::Span,
+    // The path reads a variant's field, which a narrowing proves.
+    narrowed: bool = false,
 }
 
 fn (w: BodyWorkspace).projected_view_at(
-    out: checked::Bodies,
+    out: mut checked::Bodies,
     arena: ast::Arena,
     written: ast::ExprRef,
     v: checked::ExprId,
@@ -425,9 +430,24 @@ fn (w: BodyWorkspace).projected_view_at(
     let x: ast::Expr = arena.expr(written.strip_parens(arena))
     let span = checked::Span{ start: x.start, end: x.end }
     match kind {
-        checked::ExprKind.Field => return ProjectedView{ field: kind.index, span: span }
-        checked::ExprKind.ListIndex, checked::ExprKind.Payload, checked::ExprKind.ErrorOf => {
-            return ProjectedView{ field: null, span: span }
+        checked::ExprKind.Field,
+        checked::ExprKind.ListIndex,
+        checked::ExprKind.Payload,
+        checked::ExprKind.ErrorOf => {
+            var steps = List<checked::PathStep>.new()
+            let root: ?usize = place_steps(out, v, mut steps)
+            // A place in a view shows what the view shows.
+            if root != null && w.decls[root].lies.count != 0 {
+                return w.decls[root].projected_view
+            }
+            var narrowed: bool = false
+            for step in steps {
+                match step {
+                    checked::PathStep.VariantField => narrowed = true
+                    _ => {}
+                }
+            }
+            return ProjectedView{ path: out->add_steps(steps), span: span, narrowed: narrowed }
         }
         checked::ExprKind.Local => return w.decls[usize(kind.local)].projected_view
         _ => return null
@@ -562,6 +582,7 @@ fn (w: mut BodyWorkspace)->name_place(
     t: Taken,
     v: checked::ExprId,
 ) ?Lies {
+    let field: ?usize = w.field_view_root(out, input, v)
     if (
         t.to != To.Let
         || own_mark(arena, t.written) != null
@@ -569,14 +590,22 @@ fn (w: mut BodyWorkspace)->name_place(
             input.names_owner(out.expr(v).type)
             || input.names_sum_payload(out, v)
             || w.names_run_text(out, input, v)
+            || field != null
         )
         || w.view_of(out, v) != null
     ) {
         return null
     }
-    let reads: ?usize = w.owner_place_root(out, v)
+    var reads: ?usize = w.owner_place_root(out, v)
+    if reads == null {
+        reads = field
+    }
     if reads == null || w.decls[reads].writable_in != null {
         return null
+    }
+    // A place in a view lies where the view does.
+    if w.decls[reads].lies.count != 0 {
+        return w.decls[reads].lies
     }
     return w.views->add([Within.Place{ local: u32(reads) }])
 }
@@ -1243,11 +1272,10 @@ fn (w: mut BodyWorkspace)->end_place_views(
             }
             if (
                 view != null
-                && view.field != null
                 && !types.shared_fields(
                     w.decls[usize(access.local)].type,
                     access.path,
-                    [checked::PathStep.Field{ field: view.field }],
+                    out.step_run(view.path),
                 )
             ) {
                 continue
@@ -1405,7 +1433,7 @@ fn (w: mut BodyWorkspace)->report_held(
     } else {
         when = "is read on line ${line}"
     }
-    let owner: String = w.views.owner_fixes.get(decl) ?? ""
+    let owner: String = w.owner_fix_after(source, decl, c)
     let alternative: String
     if owner == "" {
         alternative = ""
@@ -1550,7 +1578,7 @@ fn (w: BodyWorkspace).replace_fix(
     let projection: ?ProjectedView = l.projected_view
     if projection != null {
         let span: checked::Span = projection.span
-        if projection.field == null || place != text[usize(span.start)..<usize(span.end)] {
+        if projection.path.count == 0 || place != text[usize(span.start)..<usize(span.end)] {
             return null
         }
     }

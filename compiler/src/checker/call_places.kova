@@ -809,6 +809,16 @@ fn (types: TypeStore).shared_fields(
     for k in 0..<n {
         let left: checked::PathStep = a[k]
         let right: checked::PathStep = b[k]
+        // A variant's field is changed only through its whole enum, which
+        // holds every field of every variant.
+        match left {
+            checked::PathStep.VariantField => return true
+            _ => {}
+        }
+        match right {
+            checked::PathStep.VariantField => return true
+            _ => {}
+        }
         let x: ?u32 = left_holder.named_index()
         let y: ?u32 = right_holder.named_index()
         if x == null || y == null {
@@ -901,6 +911,9 @@ struct WrittenCallPlace {
     type: checked::Type,
     held: CallHold,
     view_of: ?ast::ExprRef = null,
+    // A named view given here, placed where it lies: what it is a view of,
+    // as written (`named_views.kova`).
+    view_span: ?checked::Span = null,
     // A terminal index adds a written step, but cannot separate array items.
     indexed: bool = false,
 }
@@ -995,7 +1008,10 @@ fn (w: BodyWorkspace).written_place(
         let k: ast::ExprKind = arena.expr(path[path.len() - i - 1]).kind
         match k {
             ast::ExprKind.Field => {
-                let row: ?u32 = input.field_holder(t)
+                var row: ?u32 = input.field_holder(t)
+                if row == null {
+                    row = input.record_row(t)
+                }
                 let field: ?usize
                 if row != null {
                     field = input.field_on(row, k.name.text(src))
@@ -1129,7 +1145,7 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
             } else {
                 held = CallHold.Read
             }
-            let place: ?WrittenCallPlace = w.written_call_place(
+            var place: ?WrittenCallPlace = w.written_call_place(
                 out,
                 src,
                 arena,
@@ -1139,7 +1155,17 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                 p.type,
                 mut names,
             )
-            if place != null && place.view_of == null {
+            if place != null && place.view_of == null && held == CallHold.Read {
+                let lies: ?WrittenCallPlace = w.named_view_place(out, input, place, mut names)
+                if lies != null {
+                    place = lies
+                    // A view given as an interface is copied as that.
+                    if input.types.iface_in(p.type) != null {
+                        place.type = p.type
+                    }
+                }
+            }
+            if place != null && place.view_of == null && place.view_span == null {
                 let local: LocalDecl = w.decls[place.written_local]
                 // A scalar item has no fields to distinguish inside its run.
                 // A chunk's competing borrows still need its held item path.
@@ -1367,6 +1393,20 @@ fn (w: mut BodyWorkspace)->overlap_error(
             fix = "pass a copy ${pb}, which only reads it: `${fixed}`"
         } else if input.owner_type(b.type) {
             fix = "${diag::an(ty)} has no copy: the call is given another value, or none, there"
+        } else if b.view_span != null && input.types.iface_in(b.type) != null {
+            fix = "${diag::an(ty)} has no copy: the call is given another value, or none, there"
+        } else if b.view_span != null && input.types.moves(b.type) && !input.part_owner(b.type) {
+            let fixed: String = in_call(
+                src,
+                arena.expr(call.node),
+                arena.expr(b.arg),
+                "${y}.clone()",
+            )
+            if j < call.target.skipped() {
+                fix = "call it on a copy, which it only reads: `${fixed}`"
+            } else {
+                fix = "pass a copy ${pb}, which only reads it: `${fixed}`"
+            }
         } else if (
             (input.plain_type(b.type) || input.pointee(b.type) != null)
             && j >= call.target.skipped()
@@ -1379,8 +1419,11 @@ fn (w: mut BodyWorkspace)->overlap_error(
             return BodyError.OutsideSlice
         }
         let view: ?ast::ExprRef = b.view_of
+        let named: ?checked::Span = b.view_span
         let read: String
-        if view == null {
+        if named != null {
+            read = "`${y}`, a view of `${src.text[usize(named.start)..<usize(named.end)]}`,"
+        } else if view == null {
             read = "`${y}`"
         } else {
             let base: String = source_of(src, arena, view)
@@ -1634,10 +1677,10 @@ fn (w: mut BodyWorkspace)->later_call_move(
                 Within.Place => {
                     let projection: ?ProjectedView = l.projected_view
                     let taken: ?LaterTake
-                    if projection != null && projection.field != null {
+                    if projection != null {
                         taken = w.later_take(
                             place.local,
-                            [checked::PathStep.Field{ field: projection.field }],
+                            out.step_run(projection.path),
                             arg.end,
                             end,
                         )
