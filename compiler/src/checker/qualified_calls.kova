@@ -107,7 +107,7 @@ fn (s: mut TypeStore)->installed_signature(
             reason: "an installed C wrapper with a blocking or thread-bound call contract",
         }
     }
-    if view_error || (view != null && place != 1) || (place != 0 && place != 1) {
+    if view_error || (place != 0 && place != 1) {
         return InstalledSignature.Unsupported{
             reason: "an installed result with an unported read-only or optional place origin",
         }
@@ -134,6 +134,7 @@ fn (s: mut TypeStore)->installed_signature(
     if binding != null {
         for k, p in params {
             s->demand_type(p)
+            s->demand_type(args[k])
             try s.prefix_status()
             if !s.installed_owner_argument(p, args[k]) {
                 return InstalledSignature.Unsupported{
@@ -169,6 +170,12 @@ fn (s: mut TypeStore)->installed_signature(
         s->demand_type(ret)
     }
     try s.prefix_status()
+    // Borrowed text still needs a non-escaping use at the call site.
+    if view != null && place == 0 && ret != checked::STRING {
+        return InstalledSignature.Unsupported{
+            reason: "an installed result with an unported read-only or optional place origin",
+        }
+    }
     let result_place: checked::ResultPlace
     if place == 1 {
         result_place = checked::ResultPlace.Whole
@@ -188,6 +195,82 @@ fn (s: mut TypeStore)->installed_signature(
             access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
             ..
         },
+    }
+}
+
+// Follow the installed slot to distinguish the scalar List constructor
+// from a user-defined function with the same name.
+fn (s: TypeStore).list_fill_slot(result: checked::Type) ?u32 {
+    let prefix: ?Prefix = s.installed()
+    if prefix == null || !s.scalar_list(result) {
+        return null
+    }
+    let row: ?TypeRow = s.at(result)
+    if row == null || row.generic == null {
+        return null
+    }
+    let slot: ?u32!RowError = prefix.attached_slot(row.generic, "filled")
+    if slot.error != null {
+        return null
+    }
+    return slot
+}
+
+fn (s: TypeStore).installed_list_fill(callee: ?Callee, result: checked::Type) bool {
+    return (
+        callee != null
+        && callee.short == "filled"
+        && !callee.on_value
+        && callee.view == null
+        && callee.types.ret == result
+        && s.list_fill_slot(result) == callee.slot
+    )
+}
+
+fn (w: BodyWorkspace).installed_result_read(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    callee: ?Callee,
+    target: CallRef,
+    result: checked::Type,
+    line: bool,
+) bool {
+    match target {
+        CallRef.Qualified => {}
+        _ => return false
+    }
+    if line || w.is_task(node) || w.task_probe == node {
+        return false
+    }
+    if input.types.installed_list_fill(callee, result) {
+        return true
+    }
+    if (
+        callee == null
+        || !callee.access.src.in_std()
+        || callee.view == null
+        || result != checked::STRING
+    ) {
+        return false
+    }
+    // `String.len()` reads the view immediately, without storing it or
+    // evaluating a second operand while it is borrowed.
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Receiver => return callee_text(src, arena, parent.node) == "len"
+        _ => return false
+    }
+}
+
+fn (w: SealWork).borrowed_call_result(expr: checked::Expr) bool {
+    match expr.kind {
+        checked::ExprKind.Call => return w.call_result_mode(expr.kind.call) != checked::Mode.Value
+        _ => return false
     }
 }
 
@@ -487,9 +570,15 @@ fn (w: mut BodyWorkspace)->static_installed(
     return BodyError.OutsideSlice
 }
 
-// Check only constraints whose evidence is intrinsic to a built-in type.
+// Accept only constraints with positive evidence; failure still needs the
+// binding diagnostic at the call or written type that supplied the argument.
 fn (s: TypeStore).installed_owner_argument(param: checked::Type, arg: checked::Type) bool {
-    if s.iface_in(arg) != null || s.slice_in(arg) != null || s.capability_in(arg) != null {
+    if (
+        arg == checked::ERR
+        || s.iface_in(arg) != null
+        || s.slice_in(arg) != null
+        || s.capability_in(arg) != null
+    ) {
         return false
     }
     if s.unconstrained_param(param) {
@@ -500,21 +589,29 @@ fn (s: TypeStore).installed_owner_argument(param: checked::Type, arg: checked::T
         bound == null
         || !bound.param
         || bound.constraint_error
-        || bound.is_error
+        || (bound.is_error && !s.is_error(arg))
         || bound.lanes != null
         || bound.constraints.len() != 0
     ) {
         return false
     }
-    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, 0) {
+    let numeric: u8 = s.numeric_bounds(arg)
+    if bound.numeric != 0 && !numeric_meets(bound.numeric, arg, numeric) {
         return false
     }
     var granted: u8 = 0
-    if arg.is_number() {
+    if arg.is_number() || numeric != 0 || arg == checked::STRING {
         granted |= EQUALITY_IFACE | ORDER_IFACE
     }
-    if scalar(arg) || arg == checked::STRING {
+    if scalar(arg) || arg == checked::STRING || (numeric & INTEGER_BOUND) != 0 {
         granted |= EQUALITY_IFACE | HASH_BOUND
+    }
+    let actual: ?TypeRow = s.at(arg)
+    if actual != null && actual.param {
+        granted |= actual.std_ifaces
+    }
+    if (bound.std_ifaces & CLONE_BOUND) != 0 && (arg.base() == checked::STRING || s.is_plain(arg)) {
+        granted |= CLONE_BOUND
     }
     return (bound.std_ifaces & ~granted) == 0
 }
