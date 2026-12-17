@@ -253,14 +253,56 @@ fn (w: mut BodyWorkspace)->static_call(
             }
         }
         if builtin != null {
+            let pushed: usize = w.frames.len()
+            var known: ?CallStart = try w->start_parse(
+                src,
+                arena,
+                mut input,
+                node,
+                builtin,
+                name,
+                line,
+                mut diags,
+            )
+            if known == null && pushed == w.frames.len() {
+                known = try w->start_byte_order(
+                    src,
+                    arena,
+                    mut input,
+                    node,
+                    builtin,
+                    name,
+                    line,
+                    mut diags,
+                )
+            }
+            if known != null {
+                return known
+            }
+            if pushed != w.frames.len() {
+                return null
+            }
             if !line && w->start_scalar_static(arena, node, builtin, name) {
                 return null
             }
         }
-        if (
-            written == "String" && try w->start_string_from(src, arena, mut input, node, name, line)
-        ) {
-            return null
+        if written == "String" {
+            let pushed: usize = w.frames.len()
+            let from: ?CallStart = try w->start_string_from(
+                src,
+                arena,
+                mut input,
+                node,
+                name,
+                line,
+                mut diags,
+            )
+            if from != null {
+                return from
+            }
+            if pushed != w.frames.len() {
+                return null
+            }
         }
         if (
             written == "String"
@@ -294,6 +336,103 @@ fn (w: mut BodyWorkspace)->static_call(
         }
     }
     return null
+}
+
+// `T.V` on an enum type, which the field path left: a fieldless variant is
+// its value, whatever the other variants hold, as long as a value of the
+// enum can be carried here; a variant with fields is written as a literal.
+fn (w: mut BodyWorkspace)->static_variant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    object: ast::ExprRef,
+    receiver: String,
+    written: ast::Name,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    if !ast::is_type_shaped(last_name(receiver)) || input.type_parameter(receiver) != null {
+        return null
+    }
+    let owner: ?u32 = try input.habit_type_row(src, receiver)
+    if owner == null {
+        return null
+    }
+    let name: String = written.text(src)
+    let row: TypeRow
+    let installed: bool = owner < input.types.frozen_len()
+    if installed {
+        let prefix: ?Prefix = input.types.installed()
+        if prefix == null {
+            return null
+        }
+        let read: TypeRow!RowError = prefix.type_row(owner)
+        if read.error != null {
+            return BodyError.PrefixDamage
+        }
+        row = read.clone()
+    } else {
+        row = input.types.row(owner)
+    }
+    let variants: ?List<Variant> = row.variants
+    if (
+        variants == null
+        || !row.is_decl(owner)
+        || row.generic != null
+        || row.alias != null
+        || (!row.public && !input.sees_module(src, row.src))
+        || (row.in_test_file && !input.scope.is_test_file)
+    ) {
+        return null
+    }
+    let tag: ?u32 = row.record_variant(name)
+    if tag == null {
+        return null
+    }
+    if variants[usize(tag)].fields.len() != 0 {
+        if installed || receiver.contains("::") || !input.sees_module(src, row.src) {
+            return null
+        }
+        let full: String = "${receiver}.${name}"
+        var literal: String = "${full}{"
+        for k, field in variants[usize(tag)].fields {
+            if k == 0 {
+                literal->append(" ")
+            } else {
+                literal->append(", ")
+            }
+            literal->append("${field.name}: …")
+        }
+        literal->append(" }")
+        diags->add(
+            src,
+            arena.expr(object.strip_parens(arena)).start,
+            "variant-fields",
+            "`${full}` has fields, so a value of it is a literal that gives each one",
+            "write `${literal}`",
+        )
+        return w->err(mut out)
+    }
+    if installed && input.types->demand(owner) == null {
+        return BodyError.PrefixDamage
+    }
+    let ty: checked::Type = checked::Type.of_named(owner)
+    if !input.value_transport(ty) {
+        w.refused = "a fieldless variant of an enum without by-value storage in this context"
+        return BodyError.OutsideSlice
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: ty,
+            kind: checked::ExprKind.Variant{
+                index: tag,
+                fields: checked::ExprRun{ .. },
+                loc: null,
+                borrowed: false,
+            },
+            ..
+        },
+    )
 }
 
 fn (w: mut BodyWorkspace)->static_instance(
@@ -596,15 +735,7 @@ fn (w: mut BodyWorkspace)->static_builtin(
     if prefix == null || spelling == null {
         return null
     }
-    if name == "parse" || name == "parse_hex" || name == "parse_octal" {
-        if (
-            receiver_arrow(arena, node)
-            || written_call_types(arena, node) != null
-            || !w.plain_parse(src, arena, node, ty, name)
-        ) {
-            return null
-        }
-    } else if name == "checked" {
+    if name == "checked" {
         let args: []ast::ExprRef = call_args(arena, node)
         if (
             ty != checked::TYPE_F32
@@ -644,38 +775,6 @@ fn (w: mut BodyWorkspace)->static_builtin(
         return null
     }
     return try w->installed_target(src, mut input, slot, null, null, false)
-}
-
-fn (w: BodyWorkspace).plain_parse(
-    src: diag::Source,
-    arena: ast::Arena,
-    node: ast::ExprRef,
-    ty: checked::Type,
-    name: String,
-) bool {
-    if name == "parse" {
-        if !ty.is_int() && ty != checked::TYPE_F32 {
-            return false
-        }
-    } else if !ty.is_int() || ty.is_signed() {
-        return false
-    }
-    let args: []ast::ExprRef = call_args(arena, node)
-    if args.len() != 1 {
-        return false
-    }
-    let arg: ast::ExprKind = arena.expr(args[0].strip_parens(arena)).kind
-    match arg {
-        ast::ExprKind.String => {
-            let text: String = src.spelling(arg.bytes)
-            return name != "parse" || !(text.starts_with("0x") || text.starts_with("0X"))
-        }
-        ast::ExprKind.Name => {
-            let local: ?usize = w.find_local(src, src.spelling(arg.text))
-            return local != null && w.decls[local].type == checked::STRING
-        }
-        _ => return false
-    }
 }
 
 // A habit's turn names its own first operand, which need not be the call's
@@ -796,6 +895,17 @@ enum StaticOperand {
     StringFrom {
         list: checked::Type,
     },
+    Parse {
+        to: checked::Type,
+        target: ?CallRef,
+    },
+    ByteOrder {
+        to: checked::Type,
+        word: checked::Type,
+        from: bool,
+        bytes: checked::Type,
+        target: CallRef,
+    },
 }
 
 fn (w: mut BodyWorkspace)->start_scalar_static(
@@ -859,6 +969,8 @@ fn (w: mut BodyWorkspace)->start_scalar_static(
     return true
 }
 
+// `String.from(list)` takes over a `List<u8>`: a named one is moved in with
+// `own`, and a new one, as a call makes, is taken over as it is.
 fn (w: mut BodyWorkspace)->start_string_from(
     src: diag::Source,
     arena: ast::Arena,
@@ -866,18 +978,31 @@ fn (w: mut BodyWorkspace)->start_string_from(
     node: ast::ExprRef,
     name: String,
     line: bool,
-) bool!BodyError {
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
     let args: []ast::ExprRef = call_args(arena, node)
     if (
         name != "from"
-        || args.len() != 1
         || line
         || receiver_arrow(arena, node)
         || written_call_types(arena, node) != null
     ) {
-        return false
+        return null
+    }
+    if args.len() != 1 {
+        let d: diag::Diagnostic = habit_error(
+            src,
+            arena.expr(node).start,
+            "argument-count",
+            "`String.from` takes 1 value, the list of bytes, but is given ${args.len()}",
+            "write `String.from(own list)` to take over a `List<u8>`",
+        )
+        return try w->habit_after_args(arena, node, args, line, own d, mut diags)
     }
     let given: ast::ExprRef = args[0]
+    if borrowed_mut(arena, given) != null {
+        return null
+    }
     let arg: ast::ExprRef = past_own(arena, given).strip_parens(arena)
     let kind: ast::ExprKind = arena.expr(arg).kind
     match kind {
@@ -888,27 +1013,35 @@ fn (w: mut BodyWorkspace)->start_string_from(
                 || own_mark(arena, given) == null
                 || !input.types.scalar_list(w.decls[local].type)
             ) {
-                return false
+                return null
             }
-            let list: ?checked::Type = try input.types->local_list_type("List<u8>")
-            if list == null || w.decls[local].type != list {
-                return false
-            }
-            w.frames->push(
-                CheckFrame.StaticOperand{ node: node, op: StaticOperand.StringFrom{ list: list } },
-            )
-            w.frames->push(CheckFrame.Expr{ node: arg, hint: list, cond: false })
-            return true
         }
-        _ => return false
+        // A copy into a list for `String.from` has its own warning.
+        ast::ExprKind.MethodCall => {
+            let call: String = kind.name.text(src)
+            if call == "clone" || call == "from" {
+                return null
+            }
+        }
+        ast::ExprKind.Call => {}
+        _ => return null
     }
+    let list: ?checked::Type = try input.types->local_list_type("List<u8>")
+    if list == null {
+        return null
+    }
+    w.frames->push(
+        CheckFrame.StaticOperand{ node: node, op: StaticOperand.StringFrom{ list: list } },
+    )
+    w.frames->push(CheckFrame.Expr{ node: arg, hint: list, cond: false })
+    return null
 }
 
 fn (w: mut BodyWorkspace)->finish_static_operand(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     op: StaticOperand,
     value: checked::ExprId,
@@ -969,6 +1102,31 @@ fn (w: mut BodyWorkspace)->finish_static_operand(
             }
             result = checked::STRING
             kind = checked::ExprKind.ListStr{ operand: value }
+        }
+        StaticOperand.Parse => {
+            return try w->finish_parse(
+                mut out,
+                src,
+                arena,
+                input,
+                node,
+                op.to,
+                op.target,
+                value,
+                mut diags,
+            )
+        }
+        StaticOperand.ByteOrder => {
+            return try w->finish_byte_order(
+                mut out,
+                src,
+                arena,
+                mut input,
+                node,
+                op,
+                value,
+                mut diags,
+            )
         }
     }
     let at: checked::LocId = out->add_loc(w.loc(src, expr.start))
