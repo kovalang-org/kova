@@ -1,6 +1,8 @@
 //! Reader for the ELF64 little-endian x86-64 and arm64 relocatable files in the pinned
 //! bundles. File-format numbers and tables stop here; the binder sees Objects.
 const std = @import("std");
+const elf = std.elf;
+const shn_xindex = 0xffff;
 const image = @import("../image/image.zig");
 const input = @import("static_input.zig");
 const Kind = @import("x86_64/relocate.zig").Kind;
@@ -88,7 +90,9 @@ pub const Sym = struct {
     name: u32,
     bind: u4,
     type: u4,
+    // Keep the wire tag: a resolved section index can equal SHN_ABS or SHN_COMMON.
     shndx: u16,
+    section: u32,
     value: u64,
     size: u64,
 };
@@ -135,21 +139,42 @@ pub fn parse(a: Allocator, file: []const u8) Error!Parsed {
             .entsize = int(u64, b, 56),
         };
     }
-    const shstrndx = if (int(u16, header, 62) == 0xffff and headers.len != 0) headers[0].link else int(u16, header, 62);
+    const shstrndx = if (int(u16, header, 62) == shn_xindex and headers.len != 0) headers[0].link else int(u16, header, 62);
     var symtab: ?usize = null;
     for (headers[@min(1, headers.len)..], 1..) |h, i| if (h.kind == 2) { // SYMTAB
         // One per object, as the ELF specification allows.
         if (symtab != null) return error.UnsupportedObject;
         symtab = i;
     };
-    const st = headers[symtab orelse return .{ .header = header, .headers = headers, .shstrndx = shstrndx, .symtab = null, .symbols = &.{}, .strings = &.{} }];
+    const sym_index = symtab orelse return .{ .header = header, .headers = headers, .shstrndx = shstrndx, .symtab = null, .symbols = &.{}, .strings = &.{} };
+    const st = headers[sym_index];
     if (st.link >= headers.len or headers[st.link].kind != 3 or st.entsize != 24 or st.size % 24 != 0) return error.InvalidObject;
     const strings = try block(file, headers[st.link].offset, headers[st.link].size);
     const raw_symbols = try block(file, st.offset, st.size);
-    const symbols = try a.alloc(Sym, raw_symbols.len / 24);
+    const n = raw_symbols.len / 24;
+    var extended: ?[]const u8 = null;
+    for (headers[1..]) |h| {
+        if (h.kind != elf.SHT_SYMTAB_SHNDX or h.link != sym_index) continue;
+        if (extended != null or h.entsize != 4 or h.size != n * 4 or h.info != 0) return error.InvalidObject;
+        extended = try block(file, h.offset, h.size);
+    }
+    const symbols = try a.alloc(Sym, n);
     for (symbols, 0..) |*sym, i| {
         const b = raw_symbols[i * 24 ..][0..24];
-        sym.* = .{ .name = int(u32, b, 0), .bind = @intCast(b[4] >> 4), .type = @truncate(b[4]), .shndx = int(u16, b, 6), .value = int(u64, b, 8), .size = int(u64, b, 16) };
+        const shndx = int(u16, b, 6);
+        const index = if (extended) |words| int(u32, words, i * 4) else 0;
+        if (shndx == shn_xindex) {
+            if (index < elf.SHN_LORESERVE or index >= count) return error.InvalidObject;
+        } else if (index != 0) return error.InvalidObject;
+        sym.* = .{
+            .name = int(u32, b, 0),
+            .bind = @intCast(b[4] >> 4),
+            .type = @truncate(b[4]),
+            .shndx = shndx,
+            .section = if (shndx < elf.SHN_LORESERVE) shndx else index,
+            .value = int(u64, b, 8),
+            .size = int(u64, b, 16),
+        };
     }
     return .{ .header = header, .headers = headers, .shstrndx = shstrndx, .symtab = symtab, .symbols = symbols, .strings = strings };
 }
@@ -162,8 +187,7 @@ pub fn read(a: Allocator, file: []const u8) Error!input.Object {
     const headers = parsed.headers;
     const count = headers.len;
     const shstr = parsed.shstrndx;
-    // Past `SHN_LORESERVE` a symbol's section is in `SHT_SYMTAB_SHNDX`, which isn't read.
-    if (count == 0 or count >= 0xff00 or shstr == 0 or shstr >= count) return error.UnsupportedObject;
+    if (count == 0 or shstr == 0 or shstr >= count) return error.UnsupportedObject;
     if (headers[shstr].kind != 3) return error.InvalidObject;
     const shnames = try block(file, headers[shstr].offset, headers[shstr].size);
     const sections_by_index = try a.alloc(?usize, count);
@@ -227,8 +251,8 @@ pub fn read(a: Allocator, file: []const u8) Error!input.Object {
             },
             0xfff1 => prop.value = .{ .absolute = value }, // ABS
             else => {
-                if (sh >= count) return error.InvalidObject;
-                if (sections_by_index[sh]) |index| {
+                if (s.section == 0 or s.section >= count) return error.InvalidObject;
+                if (sections_by_index[s.section]) |index| {
                     const r: image.Range = .{ .section = index, .offset = value, .size = size };
                     sym.storage = sections.items[index].storage; // includes local section symbols for TLS
                     sym.linkage = if (bind == 0) .{ .local = r } else .{ .global = .{ .name = name, .range = r } };

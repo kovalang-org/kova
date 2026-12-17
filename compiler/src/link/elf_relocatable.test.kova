@@ -181,6 +181,78 @@ test "arm64 code takes the address of a C import from its GOT slot, one the obje
     testing::expect(refused.error == ObjectError.Unsupported)
 }
 
+test "ET_REL extends the count, names and symbol section indexes independently" {
+    let reserve = usize(SHN_LORESERVE)
+    for n in [reserve - 5, reserve - 4, reserve - 3, usize(0x10000)] {
+        var p = image::Packet<image::Image>.new(image::Image.new())
+        let sections = List<image::Section>.filled(
+            n,
+            image::Section{ permissions: image::Permissions.Code, .. },
+        )
+        var symbols = List<image::Symbol>.new()
+        let high: bool = n >= reserve
+        let wanted: [5]u32 = [SHN_LORESERVE - 1, SHN_LORESERVE, 0xfff1, 0xfff2, u32(n)]
+        if high {
+            for index in wanted {
+                symbols->push(
+                    image::Symbol{
+                        linkage: image::Linkage.Local{
+                            range: image::Range{ section: index - 1, size: 0, .. },
+                        },
+                        ..
+                    },
+                )
+            }
+            let other: image::Name = c_name(mut p, "other")
+            symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: other }, .. })
+        }
+        try p.rows->append_fragment(sections, symbols, [], [], false)
+        var bytes: List<u8> = try write_elf_object(p, target::Arch.X8664, ObjectNames.new())
+        let shoff = usize(object_wide(bytes, 40))
+        var count: usize = n + 5
+        if high {
+            count += 1
+        }
+        if count >= reserve {
+            testing::expect(le16(bytes, 60) == 0)
+            testing::expect(object_wide(bytes, shoff + 32) == u64(count))
+        } else {
+            testing::expect(le16(bytes, 60) == u16(count))
+            testing::expect(object_wide(bytes, shoff + 32) == 0)
+        }
+        if count - 1 >= reserve {
+            testing::expect(le16(bytes, 62) == SHN_XINDEX)
+            testing::expect(object_word(bytes, shoff + 40) == u32(count - 1))
+        } else {
+            testing::expect(le16(bytes, 62) == u16(count - 1))
+            testing::expect(object_word(bytes, shoff + 40) == 0)
+        }
+        if !high {
+            continue
+        }
+        let x: usize = shoff + 64 * (n + 3)
+        testing::expect(object_word(bytes, x + 4) == SHT_SYMTAB_SHNDX)
+        testing::expect(object_word(bytes, x + 40) == u32(n + 1))
+        testing::expect(object_wide(bytes, x + 56) == 4)
+        let rows: ElfRows = try elf_rows(bytes, 0, image::Span{ .. })
+        for i, section in wanted {
+            let linkage: image::Linkage = rows.symbols[i + 1].linkage
+            match linkage {
+                image::Linkage.Local => testing::expect(linkage.range.section == section - 1)
+                _ => panic("a section definition was read as a special symbol")
+            }
+        }
+        let words = usize(object_wide(bytes, x + 24))
+        for bad in [u32(0), u32(count)] {
+            bytes[(words + 8)..<(words + 12)] = u32.to_little_endian(bad)
+            testing::expect(parse(bytes).error == LinkError.InvalidObject)
+        }
+        bytes[(words + 8)..<(words + 12)] = u32.to_little_endian(SHN_LORESERVE)
+        bytes[words..<(words + 4)] = u32.to_little_endian(SHN_LORESERVE)
+        testing::expect(parse(bytes).error == LinkError.InvalidObject)
+    }
+}
+
 fn nameless_fragment(global: ?image::Linkage) image::Packet<image::Image> {
     var p = image::Packet<image::Image>.new(image::Image.new())
     let bytes: image::Span!image::WireError = p->append_bytes([u8(0xc3)])  // ret

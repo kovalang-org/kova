@@ -10,11 +10,11 @@
 //! `add` of one; a shared library's link refuses it of the library's own
 //! export too (one its `c.h` declares), which a program may interpose.
 //!
-//! Sections follow the fragments' order, then the symbol and string tables,
-//! one relocation section per section with fixups, the empty
-//! `.note.GNU-stack` and the section names. Symbols are the null symbol, the
-//! object-local definitions, the external ones, then each import, in fragment
-//! and symbol order.
+// Sections follow the fragments' order, then the symbol and string tables,
+// extended symbol section indexes if needed, one relocation section per
+// section with fixups, the empty `.note.GNU-stack` and the section names.
+// Symbols are the null symbol, the object-local definitions, the external
+// ones, then each import, in fragment and symbol order.
 
 import std
 import std::mem
@@ -120,7 +120,7 @@ fn (s: ObjectSection).len() usize {
 struct ObjectSymbol {
     name: u32 = 0,
     info: u8 = 0,
-    section: u16 = 0,
+    section: u32 = 0,
     value: u64 = 0,
     size: u64 = 0,
 }
@@ -185,7 +185,10 @@ fn (w: mut ObjectWriter)->add_section(
     len: usize,
     alignment: u64,
 ) u32!ObjectError {
-    let index = u32(w.sections.len())
+    let index: ?u32 = u32.checked(w.sections.len())
+    if index == null {
+        return ObjectError.Unsupported
+    }
     try w->add_named(name, kind, bytes, len, alignment)
     return index
 }
@@ -402,7 +405,7 @@ pub fn write_elf_object(
             )
         }
     }
-    if w.sections.len() >= SHN_LORESERVE {
+    if w.sections.len() > usize(u32.MAX) {
         return ObjectError.Unsupported
     }
     // Each qualified name a fragment defines (by its ID in `bindings`), and
@@ -489,7 +492,7 @@ pub fn write_elf_object(
                     ObjectSymbol{
                         name: name_at,
                         info: info,
-                        section: u16(section),
+                        section: u32(section),
                         value: range.offset,
                         size: range.size,
                     },
@@ -534,11 +537,17 @@ pub fn write_elf_object(
         }
     }
     var table = List<u8>.new()
+    var needs_extended = false
     for sym in w.symbols {
         table->append(u32.to_little_endian(sym.name))
         table->push(sym.info)
         table->push(0)
-        table->append(u16.to_little_endian(sym.section))
+        if sym.section >= SHN_LORESERVE {
+            table->append(u16.to_little_endian(SHN_XINDEX))
+            needs_extended = true
+        } else {
+            table->append(u16.to_little_endian(u16(sym.section)))
+        }
         table->append(u64.to_little_endian(sym.value))
         table->append(u64.to_little_endian(sym.size))
     }
@@ -550,6 +559,28 @@ pub fn write_elf_object(
     w.sections[usize(symtab)].link = strtab
     w.sections[usize(symtab)].info = first_global
     w.sections[usize(symtab)].entry_size = SYMBOL_SIZE
+    if needs_extended {
+        // The companion table has a zero word for each unescaped symbol.
+        var words = List<u8>.new()
+        words->reserve(w.symbols.len() * 4)
+        for sym in w.symbols {
+            if sym.section >= SHN_LORESERVE {
+                words->append(u32.to_little_endian(sym.section))
+            } else {
+                words->append([0, 0, 0, 0])
+            }
+        }
+        let word_bytes: ObjectBytes = w->pooled(words)
+        let index: u32 = try w->add_section(
+            ".symtab_shndx",
+            SHT_SYMTAB_SHNDX,
+            word_bytes,
+            words.len(),
+            4,
+        )
+        w.sections[usize(index)].link = symtab
+        w.sections[usize(index)].entry_size = 4
+    }
     var relas = List<ObjectRela>.new()
     var counts = List<usize>.new()
     for fi, f in fragments {
@@ -632,8 +663,18 @@ pub fn write_elf_object(
     let names_bytes: ObjectBytes = w->pooled(section_names)
     w.sections[usize(names_index)].bytes = names_bytes
     w.sections[usize(names_index)].size = u64(section_names.len())
-    if w.sections.len() >= SHN_LORESERVE {
-        return ObjectError.Unsupported
+    // The section count and the names' section index escape independently.
+    var count_field: u16 = 0
+    if w.sections.len() >= usize(SHN_LORESERVE) {
+        w.sections[0].size = u64(w.sections.len())
+    } else {
+        count_field = u16(w.sections.len())
+    }
+    var names_field: u16 = SHN_XINDEX
+    if names_index >= SHN_LORESERVE {
+        w.sections[0].link = names_index
+    } else {
+        names_field = u16(names_index)
     }
     var cursor: u64 = EHDR_SIZE
     for i in 1..<w.sections.len() {
@@ -660,8 +701,8 @@ pub fn write_elf_object(
     out->append(u16.to_little_endian(0))
     out->append(u16.to_little_endian(0))
     out->append(u16.to_little_endian(u16(SHDR_SIZE)))
-    out->append(u16.to_little_endian(u16(w.sections.len())))
-    out->append(u16.to_little_endian(u16(names_index)))
+    out->append(u16.to_little_endian(count_field))
+    out->append(u16.to_little_endian(names_field))
     for i in 1..<w.sections.len() {
         let s: ObjectSection = w.sections[i]
         pad_to(mut out, s.offset)

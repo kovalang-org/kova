@@ -32,6 +32,7 @@ const Section = struct {
     own: []u8 = &.{},
 };
 const Sections = std.ArrayList(Section);
+const shn_xindex = 0xffff;
 
 fn str(a: Allocator, table: *std.ArrayList(u8), s: []const u8) Error!u32 {
     const index = std.math.cast(u32, table.items.len) orelse return error.Unsupported;
@@ -93,7 +94,8 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
             }, .bytes = s.bytes });
         }
     }
-    if (sections.items.len >= elf.SHN_LORESERVE) return error.Unsupported;
+    if (sections.items.len > std.math.maxInt(u32)) return error.Unsupported;
+    var extended: std.ArrayList(u32) = .empty;
     var globals: std.StringHashMapUnmanaged(u32) = .empty;
     var display: std.Io.Writer.Allocating = .init(a);
     defer display.deinit();
@@ -132,11 +134,17 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
                 @import("../image/elf_names.zig").write(&display.writer, n) catch return error.OutOfMemory;
                 break :local display.written();
             };
+            const shndx: u16 = if (section < elf.SHN_LORESERVE) @intCast(section) else extended_index: {
+                // The companion table has a zero word for each unescaped symbol.
+                @memset(try extended.addManyAsSlice(a, syms.items.len - extended.items.len), 0);
+                try extended.append(a, @intCast(section));
+                break :extended_index shn_xindex;
+            };
             try syms.append(a, .{
                 .st_name = if (spelling) |l| try str(a, &strings, l) else 0,
                 .st_value = range.offset,
                 .st_size = range.size,
-                .st_shndx = @intCast(section),
+                .st_shndx = shndx,
                 .st_other = 0,
                 .st_info = (if (external) @as(u8, elf.STB_GLOBAL) << 4 else 0) | (if (s.storage == .thread_local) @as(u8, elf.STT_TLS) else if (code) elf.STT_FUNC else elf.STT_OBJECT),
             });
@@ -172,6 +180,12 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
     sections.items[symtab].header.sh_link = strtab;
     sections.items[symtab].header.sh_info = first_global;
     sections.items[symtab].header.sh_entsize = @sizeOf(elf.Elf64_Sym);
+    if (extended.items.len != 0) {
+        @memset(try extended.addManyAsSlice(a, syms.items.len - extended.items.len), 0);
+        const index = try appendSection(a, &sections, &shstr, ".symtab_shndx", elf.SHT_SYMTAB_SHNDX, std.mem.sliceAsBytes(extended.items), 4);
+        sections.items[index].header.sh_link = symtab;
+        sections.items[index].header.sh_entsize = @sizeOf(u32);
+    }
     for (fragments, indexes, starts) |f, ids, first| {
         const rels = try a.alloc(std.ArrayList(elf.Elf64_Rela), f.sections.len);
         @memset(rels, .empty);
@@ -200,7 +214,11 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
     const shindex = try appendSection(a, &sections, &shstr, ".shstrtab", elf.SHT_STRTAB, &.{}, 1);
     sections.items[shindex].bytes = shstr.items;
     sections.items[shindex].header.sh_size = shstr.items.len;
-    if (sections.items.len >= elf.SHN_LORESERVE) return error.Unsupported;
+    // The section count and the names' section index escape independently.
+    const extended_count = sections.items.len >= elf.SHN_LORESERVE;
+    const extended_names = shindex >= elf.SHN_LORESERVE;
+    if (extended_count) sections.items[0].header.sh_size = sections.items.len;
+    if (extended_names) sections.items[0].header.sh_link = shindex;
 
     var cursor: usize = @sizeOf(elf.Elf64_Ehdr);
     for (sections.items[1..]) |*s| {
@@ -225,8 +243,8 @@ pub fn write(a: Allocator, fragments: []const image.Fragment, names: Names, w: *
         .e_phentsize = 0,
         .e_phnum = 0,
         .e_shentsize = @sizeOf(elf.Elf64_Shdr),
-        .e_shnum = @intCast(sections.items.len),
-        .e_shstrndx = @intCast(shindex),
+        .e_shnum = if (extended_count) 0 else @intCast(sections.items.len),
+        .e_shstrndx = if (extended_names) shn_xindex else @intCast(shindex),
     };
     // The only selected object target and supported host are little endian.
     try w.writeAll(std.mem.asBytes(&header));
@@ -318,7 +336,7 @@ fn gotLoad(a: Allocator, section: *Section, fix: image.Fixup, ty: u32) Error!u32
 }
 
 fn appendSection(a: Allocator, sections: *Sections, shstr: *std.ArrayList(u8), name: []const u8, kind: u32, bytes: []const u8, alignment: u64) Error!u32 {
-    const i: u32 = @intCast(sections.items.len);
+    const i = std.math.cast(u32, sections.items.len) orelse return error.Unsupported;
     var section: Section = .{ .bytes = bytes };
     section.header.sh_name = try str(a, shstr, name);
     section.header.sh_type = kind;
@@ -393,6 +411,62 @@ test "arm64 code takes the address of a C import from its GOT slot, one the obje
     };
     var refused: std.Io.Writer.Allocating = .init(a);
     try std.testing.expectError(error.Unsupported, write(a, &.{load}, .{ .arch = .arm64, .context = undefined, .external = external }, &refused.writer));
+}
+
+test "ET_REL extends the count, names and symbol section indexes independently" {
+    const t = std.testing;
+    const reader = @import("elf_object.zig");
+    const external = struct {
+        fn of(_: *const anyopaque, _: Allocator, n: image.Name) image.Error!?[:0]const u8 {
+            return n.spelling;
+        }
+    }.of;
+    const reserve = elf.SHN_LORESERVE;
+    for ([_]usize{ reserve - 5, reserve - 4, reserve - 3, 0x10000 }) |n| {
+        var arena: std.heap.ArenaAllocator = .init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const sections = try a.alloc(image.Section, n);
+        @memset(sections, .{ .permissions = .code, .bytes = &.{} });
+        const symbols: []const image.Symbol = if (n >= reserve) &.{
+            .{ .linkage = .{ .local = .{ .section = reserve - 2 } } },
+            .{ .linkage = .{ .local = .{ .section = reserve - 1 } } },
+            .{ .linkage = .{ .local = .{ .section = elf.SHN_ABS - 1 } } },
+            .{ .linkage = .{ .local = .{ .section = elf.SHN_COMMON - 1 } } },
+            .{ .linkage = .{ .local = .{ .section = n - 1 } } },
+            .{ .linkage = .{ .imported = .init("C", "other") } },
+        } else &.{};
+        var object: std.Io.Writer.Allocating = .init(a);
+        try write(a, &.{.{ .sections = sections, .symbols = symbols }}, .{ .context = undefined, .external = external }, &object.writer);
+        const bytes = object.written();
+        const p = try reader.parse(a, bytes);
+        const count = n + @as(usize, if (symbols.len != 0) 6 else 5);
+        try t.expectEqual(count, p.headers.len);
+        try t.expectEqual(count - 1, p.shstrndx);
+        try t.expectEqual(@as(u16, if (count >= reserve) 0 else @intCast(count)), std.mem.readInt(u16, p.header[60..62], .little));
+        try t.expectEqual(@as(u16, if (count - 1 >= reserve) shn_xindex else @intCast(count - 1)), std.mem.readInt(u16, p.header[62..64], .little));
+        try t.expectEqual(if (count >= reserve) count else 0, p.headers[0].size);
+        try t.expectEqual(if (count - 1 >= reserve) count - 1 else 0, p.headers[0].link);
+        if (symbols.len == 0) continue;
+        const x = p.headers[n + 3];
+        try t.expectEqual(elf.SHT_SYMTAB_SHNDX, x.kind);
+        try t.expectEqual(p.symtab.?, x.link);
+        try t.expectEqual(4, x.alignment);
+        try t.expectEqual(4, x.entsize);
+        try t.expectEqual(28, x.size);
+        const o = try reader.read(a, bytes);
+        for (o.fragment.symbols[1..][0..5], symbols[0..5]) |read, written| {
+            try t.expectEqual(written.linkage.local.section, read.linkage.local.section);
+        }
+        const row = bytes[x.offset + 8 ..][0..4];
+        for ([_]u32{ 0, @intCast(count) }) |bad| {
+            std.mem.writeInt(u32, row, bad, .little);
+            try t.expectError(error.InvalidObject, reader.parse(a, bytes));
+        }
+        std.mem.writeInt(u32, row, reserve, .little);
+        std.mem.writeInt(u32, bytes[x.offset..][0..4], reserve, .little);
+        try t.expectError(error.InvalidObject, reader.parse(a, bytes));
+    }
 }
 
 test "a global without a name is refused, a local without one is written" {

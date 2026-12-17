@@ -25,7 +25,9 @@ struct Sym {
     name: u32,
     bind: u8,
     kind: u8,
+    // Keep the wire tag: a resolved section index can equal SHN_ABS or SHN_COMMON.
     shndx: u16,
+    section: u32,
     value: u64,
     size: u64,
 }
@@ -127,7 +129,7 @@ fn parse(file: []u8) Parsed!LinkError {
         )
     }
     var shstrndx = usize(le16(h, 62))
-    if le16(h, 62) == 0xffff && headers.len() != 0 {
+    if le16(h, 62) == SHN_XINDEX && headers.len() != 0 {
         shstrndx = usize(headers[0].link)
     }
     var symtab: ?usize = null
@@ -166,15 +168,41 @@ fn parse(file: []u8) Parsed!LinkError {
     parsed.strings_len = usize(strtab.size)
     let raw_symbols: usize = try block(file, st.offset, st.size)
     let n = usize(st.size / 24)
+    var extended: ?usize = null
+    for ext in parsed.headers {
+        if ext.kind != SHT_SYMTAB_SHNDX || usize(ext.link) != symtab {
+            continue
+        }
+        if extended != null || ext.entsize != 4 || ext.size != u64(n) * 4 || ext.info != 0 {
+            return LinkError.InvalidObject
+        }
+        extended = try block(file, ext.offset, ext.size)
+    }
     parsed.symbols->reserve(n)
     for i in 0..<n {
         let at: usize = raw_symbols + i * 24
+        let shndx: u16 = le16(file, at + 6)
+        var index: u32 = 0
+        if extended != null {
+            index = le32(file, extended + i * 4)
+        }
+        if shndx == SHN_XINDEX {
+            if index < SHN_LORESERVE || u64(index) >= count {
+                return LinkError.InvalidObject
+            }
+        } else if index != 0 {
+            return LinkError.InvalidObject
+        }
+        if u32(shndx) < SHN_LORESERVE {
+            index = u32(shndx)
+        }
         parsed.symbols->push(
             Sym{
                 name: le32(file, at),
                 bind: file[at + 4] >> 4,
                 kind: file[at + 4] & 15,
-                shndx: le16(file, at + 6),
+                shndx: shndx,
+                section: index,
                 value: le64(file, at + 8),
                 size: le64(file, at + 16),
             },
@@ -363,9 +391,7 @@ fn elf_rows(file: []u8, base: usize, c_scope: image::Span) ElfRows!LinkError {
     let headers: []Shdr = parsed.headers
     let count: usize = headers.len()
     let shstr: usize = parsed.shstrndx
-    // Past `SHN_LORESERVE` a symbol's section is in `SHT_SYMTAB_SHNDX`, which
-    // isn't read.
-    if count == 0 || count >= 0xff00 || shstr == 0 || shstr >= count {
+    if count == 0 || shstr == 0 || shstr >= count {
         return LinkError.UnsupportedObject
     }
     if headers[shstr].kind != 3 {
@@ -529,10 +555,10 @@ fn (out: mut ElfRows)->symbols_of(
             }
             0xfff1 => meta.value = SymbolValue.Absolute{ value: s.value }  // ABS
             _ => {
-                if usize(s.shndx) >= count {
+                if s.section == 0 || usize(s.section) >= count {
                     return LinkError.InvalidObject
                 }
-                let index: u32 = by_index[usize(s.shndx)]
+                let index: u32 = by_index[usize(s.section)]
                 if index != u32.MAX {
                     let r = image::Range{ section: index, offset: s.value, size: s.size }
                     // Includes local section symbols for TLS.
