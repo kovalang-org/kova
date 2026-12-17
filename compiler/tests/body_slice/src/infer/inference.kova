@@ -10,12 +10,65 @@ import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 
-fn scalar_arguments(t: checked::Type) String {
+pub fn scalar_arguments(t: checked::Type) String {
     let name: ?String = checker::builtin_name(t)
     if name == null || !(t.is_int() || t == checked::BOOL) {
         panic("not a scalar instance argument")
     }
     return "1:B${name.len()}:${name}"
+}
+
+/// The accepted witness returns a concrete call. Change only its resolved
+/// slot and require the full KSC comparison (not the demand tape) to fail.
+pub fn require_caller_control(
+    bodies: mut checked::Bodies,
+    id: checked::BodyId,
+    decl: seam::FunctionRow,
+    fixture: seam::Fixture,
+    row: usize,
+) {
+    let stmts: checked::Run<checked::Stmt> = bodies.body(id).stmts
+    let ret: checked::Stmt = bodies.stmt(checked::StmtId{ index: stmts.start + stmts.count - 1 })
+    match ret {
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = ret.value
+            if value != null {
+                let original: checked::Expr = bodies.expr(value)
+                var changed: checked::Expr = original
+                match changed.kind {
+                    checked::ExprKind.Call => {
+                        changed.kind.call.func += 1
+                        bodies->set_expr(value, changed)
+                        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+                        bodies->set_expr(value, original)
+                        let section: usize = seam::SECTION_FUNCTIONS
+                        let comparison: seam::Comparison!seam::WireError = mine.compare_row(
+                            fixture,
+                            section,
+                            seam::section_row_kind(section),
+                            row,
+                        )
+                        if comparison.error != null || comparison.first == null {
+                            panic("a changed caller slot survived the full KSC comparison")
+                        }
+                        return
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    panic("the inference witness must return a resolved call")
+}
+
+pub fn require_competing_diagnostics(items: []diag::Diagnostic, expected: String) {
+    if items.len() != 2 || items[0].name != "type-mismatch" || items[1].name != "literal-range" {
+        panic("the inference witness must compare the typed operand error before the earlier literal")
+    }
+    if seam::diagnostic_rows(false, items[0..<1]) == expected {
+        panic("the competing diagnostics comparison accepted a missing row")
+    }
 }
 
 pub fn scalar_instance_order(
@@ -56,8 +109,24 @@ pub fn scalar_instance_order(
     if signature == null {
         panic("scalar instance fixture has no checked entry")
     }
+    let fate: common::Fate = entry.fate
+    let body: checked::BodyId
+    match fate {
+        common::Fate.Published => body = fate.body
+        _ => panic("scalar instance fixture has no published entry")
+    }
+    // The retained tape must resolve to the slots actually stored in the
+    // caller, not just agree with the expected tape after mapping its keys.
+    var reader = checker::WitnessReplay.new(0, 1)
+    reader->add_body(0, bodies, body, false)
+    let resolved: List<checker::WitnessCall> = reader.call_sites(0)
+    let demands: List<checker::WitnessCall> = walk.call_sites(signature)
+    if resolved.len() != demands.len() {
+        try stdout::print("${dir}: resolved call count differs from the local demand tape\n", io)
+        return 1
+    }
     var mine_calls = List<String>.new()
-    for call in walk.call_sites(signature) {
+    for k, call in demands {
         let loc: ?checked::LocId = call.loc
         if loc == null {
             panic("a call tape site without a location")
@@ -77,8 +146,13 @@ pub fn scalar_instance_order(
             let callee: common::Checked = instance_template(fns, usize(slot - prefix))
             target = seam::ordinary_body_key("root", src.name, callee.span, callee.role)
         }
+        let actual: checker::WitnessCall = resolved[k]
+        if actual.slot != slot || actual.loc != loc || actual.argument != null {
+            try stdout::print("${dir}: resolved call ${k} differs from the local demand tape\n", io)
+            return 1
+        }
         let at: checked::Loc = bodies.loc(loc)
-        mine_calls->push("${at.line}:${at.col}\t${slot}\t${target}")
+        mine_calls->push("${at.line}:${at.col}\t${actual.slot}\t${actual.operands}\t${target}")
     }
     let recorded: seam::CheckedImage!seam::WireError = image.read_checked()
     if recorded.error != null {
@@ -105,7 +179,6 @@ pub fn scalar_instance_order(
     if row == null {
         panic("scalar instance fixture has no recorded entry")
     }
-    var reader = checker::WitnessReplay.new(0, 1)
     let image_bodies: checked::Bodies = recorded.module.bodies
     reader->add_body(0, image_bodies, recorded.module.function_rows()[row].body, false)
     var want_calls = List<String>.new()
@@ -119,7 +192,7 @@ pub fn scalar_instance_order(
         }
         let at: checked::Loc = image_bodies.loc(loc)
         want_calls->push(
-            "${at.line}:${at.col}\t${call.slot}\t${String.over(recorded.module.text(target.text))}",
+            "${at.line}:${at.col}\t${call.slot}\t${call.operands}\t${String.over(recorded.module.text(target.text))}",
         )
     }
     if mine_calls.len() != 4 {
@@ -136,7 +209,7 @@ pub fn scalar_instance_order(
     return failures
 }
 
-fn compare_scalar_leaf(
+pub fn compare_scalar_leaf(
     bodies: checked::Bodies,
     id: checked::BodyId,
     template: common::Checked,
@@ -212,7 +285,7 @@ fn compare_scalar_leaf(
     return true
 }
 
-fn instance_template(fns: []common::Checked, signature: usize) common::Checked in fns {
+pub fn instance_template(fns: []common::Checked, signature: usize) common::Checked in fns {
     for f in fns {
         if f.signature == signature {
             return f

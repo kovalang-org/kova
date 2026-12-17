@@ -1215,8 +1215,10 @@ fn (w: mut SealWork)->call_flow(
     callee: ?Callee,
     target: CallRef,
     args: checked::ExprRun,
+    type_arg: ?checked::Type,
 ) ?String {
     let result: ?checked::Type = input.resolved_result(callee, target)
+    var param: ?checked::Type = null
     let origin: ?u32
     let place: checked::ResultPlace
     if callee == null {
@@ -1227,7 +1229,15 @@ fn (w: mut SealWork)->call_flow(
             return "a call through a type parameter's constraint"
         }
         if callee.type_params != 0 {
-            return "a generic call"
+            param = callee.single_type_param
+            if (
+                param == null
+                || type_arg == null
+                || !scalar(type_arg)
+                || !input.types.unconstrained_param(param)
+            ) {
+                return "a generic call outside the cold scalar instance slice"
+            }
         }
         origin = callee.view
         place = callee.place
@@ -1250,7 +1260,14 @@ fn (w: mut SealWork)->call_flow(
         if formal.owned {
             return "an owning call argument"
         }
-        if formal.type.is_optional() || formal.type.is_union() {
+        let generic_formal: bool = param != null && formal.type.base() == param
+        if (
+            generic_formal
+            && (type_arg == null || arg.type != scalar_formal(formal.type, param, type_arg))
+        ) {
+            return "a generic argument outside the sealed scalar or optional shape"
+        }
+        if !generic_formal && (formal.type.is_optional() || formal.type.is_union()) {
             return "a call with a non-copy argument"
         }
         match arg.kind {
@@ -1279,6 +1296,8 @@ fn (w: mut SealWork)->call_flow(
             mode = checked::Mode.Callback
         } else if origin == u32(k) {
             mode = checked::Mode.ReadPlace
+            // A generic argument keeps the template's read view even after the
+            // concrete scalar type has been inferred.
         } else if input.types.primitive(formal.type) {
             mode = checked::Mode.Copy
         } else {
@@ -1640,7 +1659,7 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.ListSlice, checked::ExprKind.BorrowedItems, checked::ExprKind.Dyn => {
             mode = checked::Mode.ReadView
         }
-        checked::ExprKind.String => mode = checked::Mode.Copy
+        checked::ExprKind.String, checked::ExprKind.Null => mode = checked::Mode.Copy
         _ => {}
     }
     let returned: bool = node.intent.output == checked::OutputIntent.Borrow

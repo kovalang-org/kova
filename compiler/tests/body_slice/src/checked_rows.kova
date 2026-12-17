@@ -9,6 +9,7 @@ import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 import body_slice::calls
+import body_slice::infer
 import body_slice::seal
 import body_slice::concurrency
 import body_slice::control
@@ -30,20 +31,22 @@ fn checked_receipt(
     expect: mut common::ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
-    // Classify unsupported local output before opening the expected rows.
-    // Existing body refusals are already in each function's fate.
-    var symbolic_skips = List<?String>.new()
+    // Templates and body refusals were classified during checking. Record
+    // late caller gaps before joining the local bodies to expected rows.
+    var caller_gaps = List<?checked::Text>.new()
     for fn_ in fns {
         let sig: ?usize = fn_.signature
-        if sig != null && signatures[sig].type_params != 0 {
-            symbolic_skips->push("generic template's full row is not encoded")
-        } else if sig != null && witnesses.has_instance_calls(sig) {
-            symbolic_skips->push(
-                "only the concrete call targets are compared; the full row needs instance slots",
-            )
-        } else {
-            symbolic_skips->push(null)
+        let fate: common::Fate = fn_.fate
+        var why: ?checked::Text = null
+        match fate {
+            common::Fate.Published => {
+                if sig != null && witnesses.has_instance_calls(sig) {
+                    why = module.bodies.body(fate.body).fact_gap
+                }
+            }
+            _ => {}
         }
+        caller_gaps->push(why)
     }
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
@@ -78,7 +81,8 @@ fn checked_receipt(
         }
         let sig: ?usize = fn_.signature
         let base_key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
-        let template: bool = sig != null && signatures[sig].type_params != 0
+        let template: bool = fn_.template
+        let caller_gap: ?checked::Text = caller_gaps[fn_index]
         let fate: common::Fate = fn_.fate
         let keyed: ?usize
         if template {
@@ -104,13 +108,12 @@ fn checked_receipt(
             }
             found = common::unkeyed_function_row(recorded.module, fn_, src)
         }
-        let symbolic_skip: ?String = symbolic_skips[fn_index]
         if found != null {
             if claimed[found] {
                 panic("duplicate function row for ${base_key}")
             }
             claimed[found] = true
-            if symbolic_skip != null && common::function_reached(f, found) != fn_.reached {
+            if (template || caller_gap != null) && common::function_reached(f, found) != fn_.reached {
                 differ += 1
                 try stdout::print("${dir}: ${label} function reach DIFFERS\n", io)
                 continue
@@ -139,7 +142,8 @@ fn checked_receipt(
             )
             continue
         }
-        if symbolic_skip != null {
+        let body: checked::Body = module.bodies.body(id)
+        if template || caller_gap != null {
             if !template {
                 if sig == null || recorded == null {
                     panic("symbolic calls without a concrete image to compare")
@@ -165,10 +169,15 @@ fn checked_receipt(
             } else {
                 skipped_key = base_key.clone()
             }
-            try stdout::print("${dir}: ${skipped_key} checked row skipped: ${symbolic_skip}\n", io)
+            let why: String
+            if caller_gap != null {
+                why = String.over(module.bodies.text(caller_gap)).clone()
+            } else {
+                why = "generic template's full row is not encoded"
+            }
+            try stdout::print("${dir}: ${skipped_key} checked row skipped: ${why}\n", io)
             continue
         }
-        let body: checked::Body = module.bodies.body(id)
         let facts: ?checked::FactsId = body.facts
         let sealed: bool = facts != null
         let gap: ?checked::Text = body.fact_gap
@@ -282,6 +291,9 @@ fn checked_receipt(
                     dir,
                     io,
                 )
+                if fixture == "inferred-scalars" && target == "main" {
+                    infer::require_caller_control(mut module.bodies, id, decl, f, found)
+                }
             }
             if needs_facts != null && (!needs_facts || sealed) {
                 expect.targets->remove(target)
@@ -473,7 +485,14 @@ fn checked_receipt(
         "${dir}: function rows: ${count} recorded, ${independent} fully equal, ${carried} matched with recorded body inputs, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
         io,
     )
-    return differ + recorded_unmatched + mine_unmatched
+    let failures: u32 = differ + recorded_unmatched + mine_unmatched
+    if fixture == "inferred-scalars" && failures == 0 {
+        if count != 5 || independent != 4 || fact_equal != 4 || skipped != 1 || elsewhere != 0 {
+            try stdout::print("${dir}: expected four full rows and only the template skipped\n", io)
+            return 1
+        }
+    }
+    return failures
 }
 
 /// Declaration collection names non-executable placeholders by slot.

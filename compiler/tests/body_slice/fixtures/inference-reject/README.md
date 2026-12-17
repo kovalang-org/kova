@@ -1,0 +1,1 @@
+One call has two errors: a typed `bool` conflicts with the inferred `u8` and the earlier integer does not fit that type. The typed operand's diagnostic and fix must come first. Deleting the literal diagnostic must fail the comparison.

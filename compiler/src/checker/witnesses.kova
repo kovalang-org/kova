@@ -17,10 +17,20 @@ pub struct WitnessCall {
     pub operands: u32,
 }
 
+enum DirectSite {
+    Expression {
+        id: checked::ExprId,
+    },
+    Statement {
+        id: checked::StmtId,
+    },
+}
+
 /// Only the edges that affect the local witness walk.
 enum WitnessDemand {
     Call {
         call: WitnessCall,
+        site: ?DirectSite,
     },
     Held {
         type: checked::Type,
@@ -76,7 +86,7 @@ pub struct WitnessReplay {
     prefix: u32,
     rows: List<VisitRow> = List<VisitRow>.new(),
     demands: List<WitnessDemand> = List<WitnessDemand>.new(),
-    tests: List<checked::Range> = List<checked::Range>.new(),
+    tests: List<VisitRow> = List<VisitRow>.new(),
     later: List<usize> = List<usize>.new(),
     tables: List<Witness> = List<Witness>.new(),
     published: List<usize> = List<usize>.new(),
@@ -161,7 +171,7 @@ pub fn (w: WitnessReplay).warn_unused_functions(
         w.note_uses(row.demands, self, mut uses)
     }
     for run in w.tests {
-        w.note_uses(run, null, mut uses)
+        w.note_uses(run.demands, null, mut uses)
     }
     for i, sig in sigs {
         let used: FunctionUse = uses[i]
@@ -233,7 +243,7 @@ pub fn (w: mut WitnessReplay)->close_calls(roots: []usize) {
         w->reach(k)
     }
     for i in 0..<w.tests.len() {
-        let run: checked::Range = w.tests[i]
+        let run: checked::Range = w.tests[i].demands
         w->reach_calls(run)
     }
     for {
@@ -270,7 +280,7 @@ pub fn (w: mut WitnessReplay)->resolve(
         }
     }
     for i in 0..<w.tests.len() {
-        let run: checked::Range = w.tests[i]
+        let run: checked::Range = w.tests[i].demands
         w->visit_demands(mut out, sigs, run, true)
         w->visit_instances(mut out, mut types, sigs)
     }
@@ -291,6 +301,94 @@ pub fn (w: mut WitnessReplay)->resolve(
     for i in 0..<sigs.len() {
         w->visit(mut out, sigs, i)
         w->visit_instances(mut out, mut types, sigs)
+    }
+    // Keep the demand tape's template slots for publication and replay.
+    // Rewrite the checked tree only after every target can publish.
+    for i, row in w.rows {
+        if sigs[i].type_params == 0 {
+            w.resolve_direct_sites(mut out, row)
+        }
+    }
+    for row in w.tests {
+        w.resolve_direct_sites(mut out, row)
+    }
+}
+
+fn (w: WitnessReplay).resolve_direct_sites(out: mut checked::Bodies, row: VisitRow) {
+    let body: ?checked::BodyId = row.body
+    if body == null || out.body(body).facts == null {
+        return
+    }
+    let run: checked::Range = row.demands
+    // A sealed packet cannot mix unresolved and concrete calls.
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => {
+                let arg: ?checked::Type = d.call.argument
+                if arg != null {
+                    let target: ?usize = w.instance_index(d.call.slot, arg)
+                    if (
+                        !row.reached
+                        || target == null
+                        || d.site == null
+                        || w.instances[target].body == null
+                    ) {
+                        out->refuse_facts(
+                            body,
+                            "a generic call target without a sealed concrete body",
+                        )
+                        return
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => {
+                let arg: ?checked::Type = d.call.argument
+                let site: ?DirectSite = d.site
+                if arg != null && site != null {
+                    let target: ?usize = w.instance_index(d.call.slot, arg)
+                    if target == null {
+                        panic("a validated concrete call has no slot")
+                    }
+                    resolve_direct_site(mut out, site, w.instance_slot(target))
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_direct_site(out: mut checked::Bodies, site: DirectSite, slot: u32) {
+    let no_types = checked::Run<checked::Type>{ .. }
+    match site {
+        DirectSite.Expression => {
+            var expr: checked::Expr = out.expr(site.id)
+            match expr.kind {
+                checked::ExprKind.Call => {
+                    expr.kind.call.func = slot
+                    expr.kind.call.type_args = no_types
+                }
+                _ => panic("a direct call site without a checked call")
+            }
+            out->set_expr(site.id, expr)
+        }
+        DirectSite.Statement => {
+            var stmt: checked::Stmt = out.stmt(site.id)
+            match stmt {
+                checked::Stmt.Call => {
+                    stmt.call.func = slot
+                    stmt.call.type_args = no_types
+                }
+                _ => panic("a direct call statement without a checked call")
+            }
+            out->set_stmt(site.id, stmt)
+        }
     }
 }
 
@@ -773,7 +871,7 @@ pub fn (w: mut WitnessReplay)->add_body(
 
 pub fn (w: mut WitnessReplay)->add_test(bodies: checked::Bodies, id: checked::BodyId) {
     let run: checked::Range = w->collect_demands(bodies, id, true)
-    w.tests->push(run)
+    w.tests->push(VisitRow{ body: id, demands: run, reached: true, .. })
 }
 
 fn (w: mut WitnessReplay)->collect_demands(
@@ -797,8 +895,8 @@ fn (w: mut WitnessReplay)->collect_demands(
                     )
                 }
             }
-            WitnessFrame.Statement => w->stmt_edges(bodies, bodies.stmt(frame.id))
-            WitnessFrame.Expression => w->expr_edges(bodies, frame.id)
+            WitnessFrame.Statement => w->stmt_edges(bodies, frame.id, local)
+            WitnessFrame.Expression => w->expr_edges(bodies, frame.id, local)
             WitnessFrame.SelectTable => {
                 let site: ?checked::ExprId
                 if local {
@@ -871,6 +969,7 @@ fn (w: mut WitnessReplay)->target_edge(
     args: checked::Run<checked::Type>,
     loc: ?checked::LocId,
     operands: u32,
+    site: ?DirectSite,
 ) {
     let argument: ?checked::Type
     if args.count == 1 {
@@ -881,13 +980,14 @@ fn (w: mut WitnessReplay)->target_edge(
     w.demands->push(
         WitnessDemand.Call{
             call: WitnessCall{ slot: slot, argument: argument, loc: loc, operands: operands },
+            site: site,
         },
     )
 }
 
-fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call) {
+fn (w: mut WitnessReplay)->call_edges(b: checked::Bodies, call: checked::Call, site: ?DirectSite) {
     if call.through == null {
-        w->target_edge(b, call.func, call.type_args, call.loc, call.args.count)
+        w->target_edge(b, call.func, call.type_args, call.loc, call.args.count, site)
     }
     w->expr_edge(call.through)
     w->items_edges(b.item_run(call.args))
@@ -905,18 +1005,27 @@ fn (w: mut WitnessReplay)->path_edges(path: []checked::PathStep) {
     }
 }
 
-fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
+fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, local: bool) {
+    let s: checked::Stmt = b.stmt(id)
     match s {
         checked::Stmt.Local => w->expr_edge(s.value)
         checked::Stmt.Ret => w->expr_edge(s.value)
         checked::Stmt.Yield => w->expr_edge(s.value)
         checked::Stmt.Eval => w->expr_edge(s.value)
-        checked::Stmt.Call => w->call_edges(b, s.call)
+        checked::Stmt.Call => {
+            let site: ?DirectSite
+            if local && s.call.type_args.count != 0 {
+                site = DirectSite.Statement{ id: id }
+            } else {
+                site = null
+            }
+            w->call_edges(b, s.call, site)
+        }
         checked::Stmt.Assign => {
             let a: checked::Assign = s.assign
             let func: ?u32 = a.func
             if func != null {
-                w->target_edge(b, func, a.type_args, null, 0)
+                w->target_edge(b, func, a.type_args, null, 0, null)
             }
             let rhs_first: bool = a.op == null || a.bind != null
             if !rhs_first {
@@ -957,7 +1066,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
         }
         checked::Stmt.Iterate => {
             w->stmts_edge(s.iterate.body)
-            w->call_edges(b, s.iterate.call)
+            w->call_edges(b, s.iterate.call, null)
         }
         checked::Stmt.Panic => w->expr_edge(s.message)
         checked::Stmt.DebugPrint => w->expr_edge(s.line)
@@ -973,7 +1082,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
             if write != null {
                 w.frames->push(WitnessFrame.Statement{ id: write })
             }
-            w->call_edges(b, s.spawn_.call)
+            w->call_edges(b, s.spawn_.call, null)
         }
         checked::Stmt.Lock => {
             w->stmts_edge(s.lock_.body)
@@ -1000,7 +1109,7 @@ fn (w: mut WitnessReplay)->held_edge(t: checked::Type) {
     }
 }
 
-fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
+fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, local: bool) {
     let e: checked::Expr = b.expr(id)
     w->held_edge(e.type)
     let k: checked::ExprKind = e.kind
@@ -1015,8 +1124,16 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
             )
             w->expr_edge(k.operand)
         }
-        checked::ExprKind.Call => w->call_edges(b, k.call)
-        checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null, 0)
+        checked::ExprKind.Call => {
+            let site: ?DirectSite
+            if local && k.call.type_args.count != 0 {
+                site = DirectSite.Expression{ id: id }
+            } else {
+                site = null
+            }
+            w->call_edges(b, k.call, site)
+        }
+        checked::ExprKind.Func => w->target_edge(b, k.func, k.type_args, null, 0, null)
         checked::ExprKind.Binary => w->items_edges([k.lhs, k.rhs])
         checked::ExprKind.Select => w->items_edges([k.mask, k.a, k.b])
         checked::ExprKind.PlaceBound => w->items_edges([k.call, k.then])
