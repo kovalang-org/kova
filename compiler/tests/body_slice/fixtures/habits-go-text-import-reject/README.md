@@ -1,0 +1,1 @@
+The search edit drops the last use of a module imported as `strings`. The removal takes the newline before the import rather than its own, preserving the separator below the other import. The qualified name in the comment does not use the import.
