@@ -495,7 +495,7 @@ fn (w: mut BodyWorkspace)->c_value(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
@@ -517,7 +517,7 @@ fn (w: mut BodyWorkspace)->c_value(
             w.refused = "a C function's address"
             return BodyError.OutsideSlice
         }
-        return try w->foreign_call_of(mut out, src, arena, input, node, f, false, mut diags)
+        return try w->foreign_call_of(mut out, src, arena, mut input, node, f, false, mut diags)
     }
     let k: ?u32 = h.constants.get(p.name)
     if k != null {
@@ -618,7 +618,7 @@ fn (w: mut BodyWorkspace)->c_statement(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     scope: ScopeState,
     node: ast::ExprRef,
     diags: mut diag::DiagnosticList,
@@ -642,7 +642,7 @@ fn (w: mut BodyWorkspace)->c_statement(
             mut out,
             src,
             arena,
-            input,
+            mut input,
             node,
             f,
             true,
@@ -655,7 +655,7 @@ fn (w: mut BodyWorkspace)->c_statement(
     }
     // Anything else is a value, which nothing reads.
     w.frames->push(CheckFrame.Dropped{ node: node })
-    let v: ?checked::ExprId = try w->c_value(mut out, src, arena, input, node, mut diags)
+    let v: ?checked::ExprId = try w->c_value(mut out, src, arena, mut input, node, mut diags)
     if v != null {
         let top: CheckFrame = w.frames->pop(0)
         match top {
@@ -706,7 +706,7 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     f: u32,
     line: bool,
@@ -749,6 +749,7 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         p.name,
         fun,
         line,
+        mut input.types,
         mut diags,
         w.c_fix_note(),
         mut w.refused,
@@ -793,7 +794,7 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         line: line,
     }
     var value: ?checked::ExprId = null
-    try w->c_arguments(mut out, src, arena, input, call, mut value, mut diags)
+    try w->c_arguments(mut out, src, arena, mut input, call, mut value, mut diags)
     return value
 }
 
@@ -805,7 +806,7 @@ fn (w: mut BodyWorkspace)->c_arguments(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     call: PendingForeign,
     value: mut ?checked::ExprId,
     diags: mut diag::DiagnosticList,
@@ -813,9 +814,9 @@ fn (w: mut BodyWorkspace)->c_arguments(
     var rest: PendingForeign = call
     let n: usize = c_path(src, arena, call.node).args(arena).len()
     for usize(rest.next) < n {
-        if !try w->c_argument_now(mut out, src, arena, input, mut rest, mut diags) {
+        if !try w->c_argument_now(mut out, src, arena, mut input, mut rest, mut diags) {
             w.frames->push(CheckFrame.Foreign{ call: rest })
-            try w->c_argument_turn(src, arena, input, rest)
+            try w->c_argument_turn(src, arena, mut input, rest)
             return
         }
         rest.next += 1
@@ -840,7 +841,7 @@ fn (w: mut BodyWorkspace)->c_arguments(
 fn (w: mut BodyWorkspace)->c_argument_turn(
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     call: PendingForeign,
 ) !BodyError {
     let h: ?ForeignHeader = input.c
@@ -854,7 +855,7 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
     match param {
         ForeignParam.Number => t = param.type
         ForeignParam.Pointer => {
-            try w->pointer_turn(src, arena, param.pointer, a)
+            try w->pointer_turn(src, arena, mut input, param.pointer, a)
             return
         }
         ForeignParam.Extra => {}
@@ -864,10 +865,6 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
         let inner: ast::ExprRef = a.strip_parens(arena)
         let kind: ast::ExprKind = arena.expr(inner).kind
         match kind {
-            ast::ExprKind.Null => {
-                w.refused = "a variadic C argument that is `null`"
-                return BodyError.OutsideSlice
-            }
             ast::ExprKind.Name => {
                 // A name no local has may be a function, passed as C's
                 // function pointer, which this port doesn't check yet.
@@ -894,7 +891,7 @@ fn (w: mut BodyWorkspace)->c_argument(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     call: PendingForeign,
     v: checked::ExprId,
     value: mut ?checked::ExprId,
@@ -904,51 +901,67 @@ fn (w: mut BodyWorkspace)->c_argument(
     if h == null {
         panic("a C call in a file without a header")
     }
-    let p: ForeignPath = c_path(src, arena, call.node)
     var rest: PendingForeign = call
-    let t: checked::Type = out.expr(v).type
-    var param: ?checked::Type = null
-    let kind: ForeignParam = h.param_of(call.function, call.next)
-    match kind {
-        ForeignParam.Number => param = kind.type
-        ForeignParam.Pointer => {
-            try w->pointer_argument(out, src, arena, mut rest, kind.pointer, v, mut diags)
-            rest.next += 1
-            try w->c_arguments(mut out, src, arena, input, rest, mut value, mut diags)
-            return
-        }
-        ForeignParam.Extra => {}
-    }
-    if t == checked::ERR {
+    let row: checked::Expr = out.expr(v)
+    if row.type == checked::ERR {
         rest.ok = false
-    } else if param == null {
-        // C promotes a small integer to an `int`, and an `f32` to a `double`.
-        if !t.is_number() {
-            w.refused = "a variadic C argument that is no number"
-            return BodyError.OutsideSlice
+    } else {
+        let kind: ForeignParam = h.param_of(call.function, call.next)
+        match kind {
+            ForeignParam.Number => {
+                try w->c_number_argument(src, arena, mut rest, kind.type, v, row.type, mut diags)
+            }
+            ForeignParam.Pointer => {
+                try w->pointer_argument(
+                    src,
+                    arena,
+                    mut input,
+                    mut rest,
+                    kind.pointer,
+                    v,
+                    row,
+                    mut diags,
+                )
+            }
+            ForeignParam.Extra => try w->c_extra_argument(input.types, v, row)
         }
-    } else if t != param {
-        rest.ok = false
-        let a: ast::ExprRef = p.args(arena)[usize(call.next)]
-        let wanted: String = try c_type_name(param)
-        let actual: String = try c_type_name(t)
-        let fix: String
-        if converts(t, param) {
-            fix = "convert it, as in `${converted(src, arena, wanted, a)}`"
-        } else {
-            fix = "pass ${diag::an(wanted)}"
-        }
-        diags->add(
-            src,
-            arena.expr(a).start,
-            "type-mismatch",
-            "`c::${p.name}` takes ${diag::an(wanted)} for its ${nth_word(usize(call.next))} value, but this is ${diag::an(actual)}",
-            own fix,
-        )
     }
-    w.c_args->push(checked::ForeignArg.Value{ value: v })
     rest.next += 1
-    try w->c_arguments(mut out, src, arena, input, rest, mut value, mut diags)
+    try w->c_arguments(mut out, src, arena, mut input, rest, mut value, mut diags)
+}
+
+/// A number C takes by value must be of the parameter's type.
+fn (w: mut BodyWorkspace)->c_number_argument(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: mut PendingForeign,
+    param: checked::Type,
+    v: checked::ExprId,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    if t == param {
+        w.c_args->push(checked::ForeignArg.Value{ value: v })
+        return
+    }
+    call.ok = false
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let wanted: String = try c_type_name(param)
+    let actual: String = try c_type_name(t)
+    let fix: String
+    if converts(t, param) {
+        fix = "convert it, as in `${converted(src, arena, wanted, a)}`"
+    } else {
+        fix = "pass ${diag::an(wanted)}"
+    }
+    diags->add(
+        src,
+        arena.expr(a).start,
+        "type-mismatch",
+        "`c::${p.name}` takes ${diag::an(wanted)} for its ${nth_word(usize(call.next))} value, but this is ${diag::an(actual)}",
+        own fix,
+    )
 }
 
 /// The finished call: its arguments, as C receives them, from the stack;
@@ -1168,15 +1181,14 @@ fn converted(src: diag::Source, arena: ast::Arena, to: String, x: ast::ExprRef) 
 /// parameters each take a number here, or a pointer to one or to `void`;
 /// else null after the error that says why. A pointer result is dropped on
 /// a line of its own, `line`, and `void` there. A struct, a function pointer
-/// or a pointer to either or to a pointer, and a pointer result used as a
-/// value, which this port doesn't check yet, leave the body outside the
-/// slice.
+/// or a pointer to either or to a pointer leaves the body outside the slice.
 fn (h: ForeignHeader).callable(
     src: diag::Source,
     at: u32,
     name: String,
     fun: c_table::Function,
     line: bool,
+    types: mut TypeStore,
     diags: mut diag::DiagnosticList,
     note: String,
     refused: mut String,
@@ -1254,8 +1266,12 @@ fn (h: ForeignHeader).callable(
             if line {
                 return checked::VOID
             }
-            refused.* = "a C pointer result used as a value"
-            return BodyError.OutsideSlice
+            let to: ?checked::Type = h.type_of(ret_type.to)
+            if to == null {
+                refused.* = "a C pointer result that does not point to a number, a `bool` or `void`"
+                return BodyError.OutsideSlice
+            }
+            return try types->c_pointer(to)
         }
         c_table::Ctype.Record => {
             refused.* = "a C result that is a struct"

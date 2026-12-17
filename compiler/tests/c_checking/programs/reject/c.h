@@ -23,3 +23,4 @@ static inline bool flag_of(const bool *b) { return b && *b; }
 static inline int32_t peek(const void *p) { return p ? 1 : 0; }
 static inline void fill(char *buf) { buf[0] = 0; }
 long double halfp(const long double *x);
+int32_t log_line(const char *format, ...);

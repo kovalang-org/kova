@@ -7,6 +7,7 @@
 import std
 import std::fs
 import std::hex
+import std::mem
 import std::path
 import std::stdout
 import kova_selfhost::ast
@@ -101,7 +102,7 @@ fn (image: Installed).open_prefix() checker::Prefix {
 /// collection interned them, then given their recorded columns.
 fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
     var store = checker::TypeStore.new(image.open_prefix())
-    if store.damaged() != null {
+    if store.prefix_status().error != null {
         return store
     }
     let opened: seam::Fixture!seam::WireError = seam::Fixture.open(own ksd, "KSD\x03")
@@ -131,7 +132,7 @@ fn (image: Installed).type_store(ksd: own String) checker::TypeStore {
         let r: checker::TypeRow = own decoded
         let i: u32 = first + u32(k)
         if store.len() <= i && store->replay(r, i) != i {
-            if store.damaged() != null {
+            if store.prefix_status().error != null {
                 return store
             }
             panic("the store makes row ${i}, `${r.name}`, elsewhere")
@@ -160,10 +161,11 @@ struct Tally {
     matched: usize = 0,
     skipped: usize = 0,
     unmatched: usize = 0,
+    omitted_packets: usize = 0,
 }
 
 fn (t: Tally).line(what: String) String {
-    return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+    return "${what}: ${t.expected} expected, ${t.matched} compared, ${t.skipped} skipped, ${t.unmatched} unmatched; ${t.omitted_packets} fact packets omitted (kind only)"
 }
 
 fn (t: mut Tally)->add(o: Tally) {
@@ -171,6 +173,7 @@ fn (t: mut Tally)->add(o: Tally) {
     t.matched += o.matched
     t.skipped += o.skipped
     t.unmatched += o.unmatched
+    t.omitted_packets += o.omitted_packets
 }
 
 fn where(object: ?u32) String {
@@ -190,8 +193,6 @@ struct Checked {
     mark: ?checked::CallMark,
     /// Its published body; null when it was not checked.
     body: ?checked::BodyId,
-    /// Why it was not checked.
-    why: String = "",
 }
 
 /// Check `check` recorded in `dir`, and return its tallies.
@@ -316,11 +317,8 @@ fn one(
             input.types->demand_type(sig.result)
         }
     }
-    if input.types.damaged() != null {
-        tally.expected += 1
-        tally.unmatched += 1
-        try stdout::print("${dir}: damaged prefix type row ${input.types.damaged()}\n", io)
-        return tally
+    if input.types.prefix_status().error != null {
+        panic("${dir}: damaged installed prefix")
     }
     var src: diag::Source = own unit.src
     var file: ast::File = own unit.file
@@ -338,6 +336,14 @@ fn one(
     } else {
         core = null
     }
+    let owner: ?package::Package = recorded.request.packages.get(src.package)
+    if owner == null {
+        panic("${dir}: no root package")
+    }
+    let package_name: String = owner.name
+    if package_name == "fresh" {
+        try fresh_rows(mut input, mut src, mut file, decls, number, dir, io)
+    }
     let fns: List<Checked> = try check_file(
         mut bodies,
         mut workspace,
@@ -345,7 +351,8 @@ fn one(
         mut src,
         mut file,
         decls,
-        core,
+        package_name,
+        core != null,
         number,
         check,
         mut diagnostics,
@@ -391,6 +398,9 @@ fn one(
             k += 1
         }
     }
+    if (core == null) != erred {
+        panic("${dir} check ${check}: checked image presence disagrees with acceptance")
+    }
     if core == null {
         try stdout::print(
             "${dir} check ${check}: no checked image: a refused check writes none\n",
@@ -403,13 +413,6 @@ fn one(
     )
     if checked_image.error != null {
         panic("invalid seam fixture ${core_path}")
-    }
-    let owner: ?package::Package = recorded.request.packages.get(src.package)
-    let package_name: ?String
-    if owner != null {
-        package_name = owner.name.clone()
-    } else {
-        package_name = null
     }
     tally->add(try function_rows(bodies, fns, core, src, package_name, dir, io))
     let h: ?checker::ForeignHeader = input.c
@@ -473,13 +476,25 @@ fn check_file(
     src: mut diag::Source,
     file: mut ast::File,
     decls: seam::Declarations,
-    core: ?seam::Fixture,
+    package_name: String,
+    accepted: bool,
     number: u32,
     check: u32,
     diagnostics: mut diag::DiagnosticList,
     dir: String,
     io: std::Io,
 ) List<Checked>!std::IoError {
+    let prefix: ?checker::Prefix = input.types.installed()
+    let first_sig: usize
+    if prefix != null {
+        let count: usize!checker::RowError = prefix.count(std_assets::PrefixSection.Signatures)
+        if count.error != null {
+            panic("${dir}: damaged installed signatures")
+        }
+        first_sig = count
+    } else {
+        first_sig = 0
+    }
     var functions = Map<String, u32>.new()
     var callees = Map<String, checker::Callee>.new()
     var takes_io = List<String>.new()
@@ -505,6 +520,9 @@ fn check_file(
                     let at: ?usize = signature_at(decls, d.value.name.start)
                     if at != null {
                         let sig: seam::SignatureRow = decls.signatures[at]
+                        if sig.short != fn_name || sig.params.len() != d.value.params.len() {
+                            panic("${dir}: wrong signature for ${fn_name}")
+                        }
                         var types = checker::SignatureTypes{ ret: sig.result, .. }
                         for k, param in sig.params {
                             types.params->push(
@@ -517,11 +535,9 @@ fn check_file(
                                 },
                             )
                         }
-                        // Slots of calls are not compared: these bodies call
-                        // only C.
                         callees->put(
                             fn_name.clone(),
-                            checker::Callee{ slot: 0, types: own types, .. },
+                            checker::Callee{ slot: u32(first_sig + at), types: own types, .. },
                         )
                     }
                 }
@@ -536,7 +552,7 @@ fn check_file(
         mut bodies,
         src,
         file,
-        input,
+        mut input,
         mut diagnostics,
     )
     if refused_constants.len() != 0 {
@@ -544,6 +560,7 @@ fn check_file(
     }
     var erred: bool = diagnostics.items.len() != 0
     var fns = List<Checked>.new()
+    var skipped: bool = false
     for i in 0..<file.decls.len() {
         let d: ast::Decl = file.decls[i]
         let name_at: u32
@@ -562,28 +579,17 @@ fn check_file(
         if erred && check == 0 {
             break
         }
-        let sig: ?seam::SignatureRow = signature(decls, name_at)
-        if sig == null {
-            fns->push(
-                Checked{
-                    name: own name,
-                    name_at: name_at,
-                    span: span,
-                    formals: 0,
-                    result: null,
-                    mark: mark,
-                    body: null,
-                    why: "no recorded signature",
-                },
-            )
-            continue
+        let sig_at: ?usize = signature_at(decls, name_at)
+        if sig_at == null {
+            panic("${dir}: no recorded signature for ${name}")
         }
+        let sig: seam::SignatureRow = decls.signatures[sig_at]
         var params = List<checked::Type>.new()
         for param in sig.params {
             params->push(param.type)
         }
         input.span = span
-        input.fact_key = checked::FactKey{ ordinal: slot(core, src.name, span), .. }
+        input.fact_key = checked::FactKey{ ordinal: u32(first_sig + sig_at), .. }
         input.name = name.clone()
         input.params = own params
         input.result = sig.result
@@ -600,11 +606,18 @@ fn check_file(
         // A body's read made its numbers literals whatever its check.
         let literals: []String = workspace.c_literal_names()
         var body: ?checked::BodyId = null
-        var why = ""
         if outcome.error != null {
-            why = "outside the slice: ${workspace.refused}"
-            // A `c::` name its check would use is missing from the
-            // header's row, which then differs.
+            match outcome.error {
+                checker::BodyError.OutsideSlice => {}
+                _ => panic("${dir} check ${check}: ${name} cannot be checked: ${outcome.error}")
+            }
+            if !accepted || skipped || name != "main" {
+                panic("${dir} check ${check}: unexpected skip of ${name}: ${workspace.refused}")
+            }
+            let text: String = src.spelling(diag::Spelling.span(span.start, span.end))
+            let why: String = pinned_skip(package_name, workspace.refused, text)
+            skipped = true
+            try stdout::print("${dir}: ${package_name}.${name} skipped: ${why}\n", io)
             input.types->publish_c_uses(number, literals, [])
         } else {
             match outcome {
@@ -629,16 +642,108 @@ fn check_file(
                 result: sig.result,
                 mark: mark,
                 body: body,
-                why: own why,
             },
         )
     }
-    for f in fns {
-        if f.body == null {
-            try stdout::print("${dir} check ${check}: ${f.name} not checked: ${f.why}\n", io)
-        }
+    if accepted && (package_name == "accept" || package_name == "pointers") && !skipped {
+        panic("${dir}: the pinned skip is missing")
     }
     return fns
+}
+
+/// A repeated C name would not change a header row. Check the skipped
+/// declarations for any C path other than the two already rewritten literals.
+fn pinned_skip(package_name: String, refused: String, text: String) String {
+    if text.starts_with("fn main(") {
+        if (
+            package_name == "accept"
+            && refused == "a statement of an expression other than a call, an `if` or a `match`"
+            && text.contains("try stdout::print(")
+            && text.count("c::") == 2
+            && text.contains("c::GREETING}")
+            && text.contains("f64(c::RATIO)}")
+        ) {
+            return "the `try` statement"
+        }
+        if (
+            package_name == "pointers"
+            && refused
+                == "a call of a function that takes a parameter `mut`, `own` or of a type other than an integer, a `bool`, a raw pointer or a function type"
+            && text.contains("forwarded(c_name())")
+            && !text.contains("c::")
+        ) {
+            return "an ordinary Kova call with a nullable pointer parameter"
+        }
+    }
+    panic("unexpected skip in ${package_name}.main: ${refused}")
+}
+
+/// Run the scalar-signature witness again without the installed prefix,
+/// which can already have these pointer types. Seed only a source location
+/// for the built-in type declarations, not a pointer declaration or instance.
+fn fresh_rows(
+    input: mut checker::BodyInput,
+    src: mut diag::Source,
+    file: mut ast::File,
+    decls: seam::Declarations,
+    number: u32,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    var types = checker::TypeStore.new(null)
+    types->append(checker::TypeRow{ name: "origin", src: checker::SourceRef.File{ index: 0 }, .. })
+    types.ready = true
+    let before: u32 = types.published_len()
+    if (
+        before != 1
+        || pointer_row(types, checked::TYPE_I16) != null
+        || pointer_row(types, checked::TYPE_U16) != null
+    ) {
+        panic("${dir}: pointer rows must not exist before checking bodies")
+    }
+    let installed: checker::TypeStore = mem::replace(mut input.types, own types)
+    var bodies = checked::Bodies.new()
+    var workspace = checker::BodyWorkspace.new()
+    var diagnostics = diag::DiagnosticList{ .. }
+    try check_file(
+        mut bodies,
+        mut workspace,
+        mut input,
+        mut src,
+        mut file,
+        decls,
+        "fresh",
+        false,
+        number,
+        0,
+        mut diagnostics,
+        dir,
+        io,
+    )
+    if (
+        diagnostics.items.len() != 0
+        || pointer_row(input.types, checked::TYPE_I16) != before + 2
+        || pointer_row(input.types, checked::TYPE_U16) != before + 3
+        || input.types.published_len() != before + 4
+    ) {
+        panic("${dir}: expected the outer hint then the inner result in the published type rows")
+    }
+    input.types = own installed
+    try stdout::print(
+        "${dir}: pointer rows absent before checking without the prefix, published in hint/result order\n",
+        io,
+    )
+}
+
+fn pointer_row(types: checker::TypeStore, to: checked::Type) ?u32 {
+    let hit: ?checked::Type!checker::RowError = types.pointer_to(to)
+    if hit.error != null {
+        panic("damaged pointer type bucket")
+    }
+    if hit == null {
+        return null
+    }
+    return hit.named_index()
 }
 
 fn call_mark(m: ?ast::CcallMark) ?checked::CallMark {
@@ -675,21 +780,16 @@ fn function_rows(
     }
     for fn_ in fns {
         let found: ?usize = function_row(f, src.name, fn_.span)
-        if found != null {
-            claimed[found] = true
-        }
-        let id: ?checked::BodyId = fn_.body
-        if id == null {
-            if found != null {
-                tally.expected += 1
-                tally.skipped += 1
-            }
+        tally.expected += 1
+        if found == null || claimed[found] {
+            tally.unmatched += 1
+            try stdout::print("${dir}: ${fn_.name} UNMATCHED: no unique recorded row\n", io)
             continue
         }
-        tally.expected += 1
-        if found == null {
-            tally.unmatched += 1
-            try stdout::print("${dir}: ${fn_.name} checked row UNMATCHED: no recorded row\n", io)
+        claimed[found] = true
+        let id: ?checked::BodyId = fn_.body
+        if id == null {
+            tally.skipped += 1
             continue
         }
         let end: ?checked::Loc = bodies.body(id).end
@@ -729,6 +829,7 @@ fn function_rows(
             )
         } else {
             tally.matched += 1
+            tally.omitted_packets += usize(compared.opaque)
         }
     }
     var elsewhere: usize = 0
@@ -884,14 +985,6 @@ fn function_row(f: seam::Fixture, file_name: String, span: checked::Span) ?usize
     return null
 }
 
-fn signature(decls: seam::Declarations, name_at: u32) ?seam::SignatureRow {
-    let at: ?usize = signature_at(decls, name_at)
-    if at == null {
-        return null
-    }
-    return decls.signatures[at].clone()
-}
-
 /// The position of the recorded signature declared at `name_at`.
 fn signature_at(decls: seam::Declarations, name_at: u32) ?usize {
     for i, sig in decls.signatures {
@@ -900,19 +993,4 @@ fn signature_at(decls: seam::Declarations, name_at: u32) ?usize {
         }
     }
     return null
-}
-
-/// A function's slot in the image: its recorded row's position after the
-/// installed prefix's functions. Zero for a check with no image, whose bodies
-/// publish no facts.
-fn slot(core: ?seam::Fixture, file_name: String, span: checked::Span) u32 {
-    if core == null {
-        return 0
-    }
-    let found: ?usize = function_row(core, file_name, span)
-    let image: seam::ImageRow!seam::WireError = core.image_row()
-    if found == null || image.error != null {
-        return 0
-    }
-    return image.prefix_functions + u32(found)
 }

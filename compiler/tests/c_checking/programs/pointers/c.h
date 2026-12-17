@@ -12,3 +12,4 @@ static inline int32_t first_or(const int32_t *p, int32_t d) { return p ? *p : d;
 static inline bool flag_of(const bool *b) { return b && *b; }
 static inline int32_t peek(const void *p) { return p ? 1 : 0; }
 static inline const char *name_of(int32_t k) { return k ? "one" : "zero"; }
+static inline void *echo_address(void *p) { return p; }

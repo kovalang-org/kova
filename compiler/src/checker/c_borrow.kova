@@ -4,11 +4,13 @@
 //! `const T *` to it or a `const void *`. A literal number for a pointer to
 //! anything else, a string for a pointer to another number or one C writes
 //! through, and a byte for C's plain `char`, which takes a C string, have the
-//! errors that say what the parameter takes.
+//! errors that say what the parameter takes. The extra arguments of a
+//! variadic call also accept `null` and string literals. A bare raw
+//! pointer goes as it is, including one held in a local or returned from C.
 //!
 //! What this port doesn't check yet leaves the body outside the slice: a
-//! place given with `mut`, a value of another type, which C writes through,
-//! or that is a `String`, a list or a raw pointer.
+//! place given with `mut`, a value other than a bare pointer that C writes
+//! through, a pointer held in a handle, and nonliteral strings and lists.
 
 import kova_selfhost::ast
 import kova_selfhost::c_table
@@ -33,7 +35,7 @@ struct ForeignPointer {
     read_only: bool,
     to: ?checked::Type,
     /// The parameter's C type, as C writes it: `const char *`.
-    c_type: String,
+    c_type: c_table::Span,
     /// To C's plain `char`: a C string, or a buffer of them, never one `u8`.
     chars: bool,
 }
@@ -59,7 +61,7 @@ fn (h: ForeignHeader).param_of(f: u32, k: u32) ForeignParam {
                 pointer: ForeignPointer{
                     read_only: ct.const_,
                     to: h.pointee(ct.to),
-                    c_type: h.text(fun.c_params[usize(k)]),
+                    c_type: fun.c_params[usize(k)],
                     chars: chars,
                 },
             }
@@ -87,23 +89,33 @@ fn (h: ForeignHeader).pointee(id: c_table::TypeId) ?checked::Type {
     return t
 }
 
+/// The nullable raw pointer a C result gives or a parameter hints.
+fn (types: mut TypeStore)->c_pointer(to: checked::Type) checked::Type!BodyError {
+    let pointer: checked::Type = types->pointer(to)
+    if types.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    return pointer.optional()
+}
+
 /// `ptr` as C's pointer is named here: `?Ptr<i32>`, `?AnyPtr` to `void`.
-fn (ptr: ForeignPointer).shown() String!BodyError {
+fn (ptr: ForeignPointer).shown(types: mut TypeStore) String!BodyError {
     let to: ?checked::Type = ptr.to
     if to == null {
         return "?AnyPtr"
     }
-    return "?Ptr<${try c_type_name(to)}>"
+    let pointer: checked::Type = try types->c_pointer(to)
+    return types.type_name(pointer)
 }
 
-/// Take argument `call.next` now where its parameter is a pointer and it is
-/// `null`, or a literal whose check is the parameter's: a number for a
-/// pointer to no number, or a string. False leaves the argument to its turn.
+/// Take `null` and string literals for a pointer parameter or `...`, and
+/// report a number literal for a pointer to no number. False leaves the
+/// argument to its turn.
 fn (w: mut BodyWorkspace)->c_argument_now(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     call: mut PendingForeign,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
@@ -112,10 +124,11 @@ fn (w: mut BodyWorkspace)->c_argument_now(
         panic("a C call in a file without a header")
     }
     let kind: ForeignParam = h.param_of(call.function, call.next)
-    let ptr: ForeignPointer
+    let ptr: ?ForeignPointer
     match kind {
         ForeignParam.Pointer => ptr = kind.pointer
-        _ => return false
+        ForeignParam.Extra => ptr = null
+        ForeignParam.Number => return false
     }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
@@ -128,16 +141,19 @@ fn (w: mut BodyWorkspace)->c_argument_now(
             return true
         }
         ast::ExprKind.Int, ast::ExprKind.Float => {
+            if ptr == null {
+                return false
+            }
             let to: ?checked::Type = ptr.to
             if to != null && to.is_number() {
                 return false
             }
-            let pointer: String = try ptr.shown()
+            let pointer: String = try ptr.shown(mut input.types)
             diags->add(
                 src,
                 arena.expr(a).start,
                 "type-mismatch",
-                "`c::${p.name}` takes `${ptr.c_type}` for ${what}, a pointer, `${pointer}`, and `${expr_text(src, arena, inner)}` is a number",
+                "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, a pointer, `${pointer}`, and `${expr_text(src, arena, inner)}` is a number",
                 "pass a `${pointer}`, or `null` for none",
             )
             call.ok = false
@@ -146,28 +162,30 @@ fn (w: mut BodyWorkspace)->c_argument_now(
         ast::ExprKind.String => {
             let bytes: String = src.spelling(literal.bytes)
             let shown: String = expr_text(src, arena, inner)
-            let to: ?checked::Type = ptr.to
-            if !ptr.read_only {
+            if ptr != null && !ptr.read_only {
                 diags->add(
                     src,
                     arena.expr(a).start,
                     "string-bytes",
-                    "`c::${p.name}` takes `${ptr.c_type}` for ${what}, which C may write through, and the bytes of a `String` can't change",
+                    "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, which C may write through, and the bytes of a `String` can't change",
                     "pass a buffer C can write: a `List<u8>` or an array, as `var buf = [64]u8.filled(0)`, with `mut buf`; `String.over(buf[0..<n]).clone()` makes a string of the `n` bytes C wrote; or copy the bytes, `var bytes = List<u8>.from(${shown})`, and pass `mut bytes`",
                 )
                 call.ok = false
                 return true
             }
-            if to != null && to != checked::TYPE_U8 && to != checked::TYPE_I8 {
-                diags->add(
-                    src,
-                    arena.expr(a).start,
-                    "type-mismatch",
-                    "`c::${p.name}` takes `${ptr.c_type}` for ${what}, and `${shown}` is a `String`, whose bytes are `u8`s",
-                    "pass ${diag::an(try c_type_name(to))}, or a list, an array or a slice of them",
-                )
-                call.ok = false
-                return true
+            if ptr != null {
+                let to: ?checked::Type = ptr.to
+                if to != null && to != checked::TYPE_U8 && to != checked::TYPE_I8 {
+                    diags->add(
+                        src,
+                        arena.expr(a).start,
+                        "type-mismatch",
+                        "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, and `${shown}` is a `String`, whose bytes are `u8`s",
+                        "pass ${diag::an(try c_type_name(to))}, or a list, an array or a slice of them",
+                    )
+                    call.ok = false
+                    return true
+                }
             }
             if bytes.contains("\x00") {
                 diags->add(
@@ -193,7 +211,7 @@ fn (w: mut BodyWorkspace)->c_argument_now(
             return true
         }
         ast::ExprKind.Interp => {
-            w.refused = "an interpolated string for a C pointer"
+            w.refused = "an interpolated string for a C pointer or variadic argument"
             return BodyError.OutsideSlice
         }
         _ => return false
@@ -204,15 +222,31 @@ fn (w: mut BodyWorkspace)->c_argument_now(
 fn (w: mut BodyWorkspace)->pointer_turn(
     src: diag::Source,
     arena: ast::Arena,
+    input: mut BodyInput,
     ptr: ForeignPointer,
     a: ast::ExprRef,
 ) !BodyError {
     let to: ?checked::Type = ptr.to
+    let inner: ast::ExprRef = a.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.PathCall => {
+            let module: String = kind.module.text(src)
+            if module == "c" || (module == "ptr" && kind.name.text(src) == "cast") {
+                // Intern the context before the inner call interns its result.
+                // The argument check, not the expression's type equality check,
+                // decides whether that result can pass to this parameter.
+                let target: checked::Type = to ?? checked::VOID
+                try input.types->c_pointer(target)
+                w.frames->push(CheckFrame.Expr{ node: a, hint: null, cond: false })
+                return
+            }
+        }
+        _ => {}
+    }
     if to == null {
         // C reads a value of a type whose layout is ours through a
         // `void *` only as a callback's context, which a place names.
-        let inner: ast::ExprRef = a.strip_parens(arena)
-        let kind: ast::ExprKind = arena.expr(inner).kind
         match kind {
             ast::ExprKind.Name => {
                 let found: ?usize = w.find_local(src, src.spelling(kind.text))
@@ -221,8 +255,8 @@ fn (w: mut BodyWorkspace)->pointer_turn(
                     return BodyError.OutsideSlice
                 }
                 let t: checked::Type = w.decls[found].type
-                if !t.is_number() && t != checked::BOOL {
-                    w.refused = "a local other than a number or a `bool` for a C `void *`"
+                if !t.is_number() && t != checked::BOOL && input.types.raw_pointee(t) == null {
+                    w.refused = "a local other than a number, a `bool` or a raw pointer for a C `void *`"
                     return BodyError.OutsideSlice
                 }
             }
@@ -241,18 +275,19 @@ fn (w: mut BodyWorkspace)->pointer_turn(
 /// Take the value `v` of the C call's argument `call.next`, for pointer
 /// `ptr`: C reads it through the pointer.
 fn (w: mut BodyWorkspace)->pointer_argument(
-    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: mut BodyInput,
     call: mut PendingForeign,
     ptr: ForeignPointer,
     v: checked::ExprId,
+    row: checked::Expr,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
-    let t: checked::Type = out.expr(v).type
-    w.c_args->push(checked::ForeignArg.Read{ value: v })
-    if t == checked::ERR {
-        call.ok = false
+    let t: checked::Type = row.type
+    let pointee: ?checked::Type = input.types.raw_pointee(t)
+    if pointee != null {
+        try w->raw_argument(src, arena, mut input, mut call, ptr, v, row, pointee, mut diags)
         return
     }
     if !ptr.read_only {
@@ -266,11 +301,15 @@ fn (w: mut BodyWorkspace)->pointer_argument(
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
     if ptr.chars {
+        let h: ?ForeignHeader = input.c
+        if h == null {
+            panic("a C call in a file without a header")
+        }
         diags->add(
             src,
             arena.expr(a).start,
             "type-mismatch",
-            "`c::${p.name}` takes `${ptr.c_type}` for its ${nth_word(usize(call.next))} value, a C string or a buffer of bytes, and `${expr_text(src, arena, a.strip_parens(arena))}` is ${diag::an(try c_type_name(t))}",
+            "`c::${p.name}` takes `${h.text(ptr.c_type)}` for its ${nth_word(usize(call.next))} value, a C string or a buffer of bytes, and `${expr_text(src, arena, a.strip_parens(arena))}` is ${diag::an(try c_type_name(t))}",
             "pass a C string (literal, string constant or `ptr::CString`), or a list, an array or a slice of `u8`s",
         )
         call.ok = false
@@ -281,6 +320,90 @@ fn (w: mut BodyWorkspace)->pointer_argument(
         w.refused = "a number of another type than a C pointer's"
         return BodyError.OutsideSlice
     }
+    w.c_args->push(checked::ForeignArg.Read{ value: v })
+}
+
+/// The kinds whose raw pointer does not come from a handle. Borrowing a
+/// handle's pointer in place and accounting for writes through it is a
+/// different check, even when C takes the pointer's type.
+fn (w: mut BodyWorkspace)->push_raw(v: checked::ExprId, kind: checked::ExprKind) !BodyError {
+    match kind {
+        checked::ExprKind.Local, checked::ExprKind.ForeignCall, checked::ExprKind.PtrOf => {
+            w.c_args->push(checked::ForeignArg.Pointer{ value: v })
+        }
+        _ => {
+            w.refused = "a raw C argument not known to be a bare pointer"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// A pointer value passes as is to `void *` or to a pointer to its own type.
+fn (w: mut BodyWorkspace)->raw_argument(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: mut PendingForeign,
+    ptr: ForeignPointer,
+    v: checked::ExprId,
+    row: checked::Expr,
+    pointee: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let want: ?checked::Type = ptr.to
+    if want == null || want == pointee {
+        try w->push_raw(v, row.kind)
+        return
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let x: String = expr_text(src, arena, a.strip_parens(arena))
+    let what: String = "its ${nth_word(usize(call.next))} value"
+    let named: String = try ptr.shown(mut input.types)
+    let given: String = input.types.type_name(row.type)
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C call in a file without a header")
+    }
+    let message: String = "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, a `${named}`, and `${x}` is ${diag::an(given)}"
+    if pointee == checked::VOID {
+        let fresh: String = w.fresh_name(src, input, "typed")
+        let to: String = try c_type_name(want)
+        let cast: String
+        if row.type.is_optional() {
+            cast = "?Ptr<${to}>"
+        } else {
+            cast = "Ptr<${to}>"
+        }
+        diags->add(
+            src,
+            arena.expr(a).start,
+            "type-mismatch",
+            "${message}, which points to something the program can't name, and is never taken for a pointer to something else",
+            "bind the cast on its own line, `let ${fresh}: ${cast} = ptr::cast(${expr_text(src, arena, a)})`, and use that pointer",
+        )
+    } else {
+        diags->add(src, arena.expr(a).start, "type-mismatch", own message, "pass a `${named}`")
+    }
+    call.ok = false
+}
+
+/// C promotes small integer and float values in `...`; pointers pass as is.
+fn (w: mut BodyWorkspace)->c_extra_argument(
+    types: TypeStore,
+    v: checked::ExprId,
+    row: checked::Expr,
+) !BodyError {
+    if row.type.is_number() {
+        w.c_args->push(checked::ForeignArg.Value{ value: v })
+        return
+    }
+    if types.raw_pointee(row.type) != null {
+        try w->push_raw(v, row.kind)
+        return
+    }
+    w.refused = "a variadic C argument other than a number or a bare pointer"
+    return BodyError.OutsideSlice
 }
 
 /// A C argument's size, for the argument stack's retention budget.

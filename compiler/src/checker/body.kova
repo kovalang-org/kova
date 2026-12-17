@@ -123,7 +123,7 @@ struct LocalDecl {
     line: u32,
     mutable: bool = false,
     param: ?ParamMode = null,
-    /// Its block has ended.
+    /// Its block has ended, or it is an unnamed parameter.
     hidden: bool = false,
     /// Declared in code that can't be reached, which has its own warning.
     unreached: bool = false,
@@ -806,10 +806,11 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         mut diagnostics,
         io,
     )
-    if walked.error != null || input.types.damaged() != null {
+    let prefix_damaged: bool = input.types.prefix_status().error != null
+    if walked.error != null || prefix_damaged {
         input.types->abort(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
-        if input.types.damaged() != null {
+        if prefix_damaged {
             return BodyError.PrefixDamage
         }
         return walked.error ?? BodyError.PrefixDamage
@@ -1063,14 +1064,14 @@ fn (w: mut BodyWorkspace)->walk(
         }
         match frame {
             CheckFrame.Expr, CheckFrame.CallbackRead => {
-                value = try w->start(mut out, source, arena, input, frame, mut diagnostics)
+                value = try w->start(mut out, source, arena, mut input, frame, mut diagnostics)
             }
             CheckFrame.MatchSubject => {
                 value = try w->match_subject_value(
                     mut out,
                     source,
                     arena,
-                    input,
+                    mut input,
                     frame.node,
                     mut diagnostics,
                 )
@@ -1083,7 +1084,7 @@ fn (w: mut BodyWorkspace)->walk(
                     mut out,
                     source,
                     arena,
-                    input,
+                    mut input,
                     node,
                     checked::BOOL,
                     mut diagnostics,
@@ -1127,7 +1128,7 @@ fn (w: mut BodyWorkspace)->walk(
                 if left != null && !w.unreached {
                     w->warn_unreachable(source, statement_start(arena, stmt), left)
                 }
-                try w->statement(mut out, source, arena, input, rest, stmt, mut diagnostics)
+                try w->statement(mut out, source, arena, mut input, rest, stmt, mut diagnostics)
             }
             _ => panic("a frame waiting for a value ran without one")
         }
@@ -1139,7 +1140,7 @@ fn (w: mut BodyWorkspace)->statement(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     rest: ScopeState,
     stmt: ast::Stmt,
     diagnostics: mut diag::DiagnosticList,
@@ -1279,7 +1280,7 @@ fn (w: mut BodyWorkspace)->statement(
                             mut out,
                             source,
                             arena,
-                            input,
+                            mut input,
                             scope,
                             stmt.value,
                             mut diagnostics,
@@ -1651,7 +1652,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut out,
                 source,
                 arena,
-                input,
+                mut input,
                 frame.call,
                 v,
                 mut value,
@@ -2357,27 +2358,16 @@ fn (w: BodyWorkspace).find_local(source: diag::Source, name: String) ?usize {
     return null
 }
 
-/// Declare a parameter or a local after the rules for its name. It is
-/// declared even when it breaks one, so its uses give no more errors.
-fn (w: mut BodyWorkspace)->declare(
-    out: mut checked::Bodies,
+/// Check a binding's name before inserting it, so lookup sees only earlier declarations.
+fn (w: mut BodyWorkspace)->check_local_name(
     source: diag::Source,
     input: BodyInput,
     written: ast::Name,
     ty: checked::Type,
-    variable: bool,
     param: ?ParamMode,
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     let name: String = written.text(source)
-    if name == "_" {
-        w.refused = "a parameter named `_`"
-        return BodyError.OutsideSlice
-    }
-    // The facts of a plain record's value are sealed by a later step of the port.
-    if input.plain_type(ty) {
-        w.unsealed = true
-    }
     let what: String
     if param != null {
         what = "parameter"
@@ -2454,17 +2444,44 @@ fn (w: mut BodyWorkspace)->declare(
             )
         }
     }
+}
+
+/// Declare a parameter or a local even if its name breaks a rule, so its uses
+/// give no more errors. An unnamed parameter keeps its slot but binds nothing.
+fn (w: mut BodyWorkspace)->declare(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    written: ast::Name,
+    ty: checked::Type,
+    variable: bool,
+    param: ?ParamMode,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let name: String = written.text(source)
+    let unnamed: bool = name == "_"
+    if unnamed && param == null {
+        w.refused = "a local named `_`"
+        return BodyError.OutsideSlice
+    }
+    if !unnamed {
+        try w->check_local_name(source, input, written, ty, param, mut diagnostics)
+    }
+    // The facts of a plain record's value are sealed by a later step of the port.
+    if input.plain_type(ty) {
+        w.unsealed = true
+    }
     // A parameter of a function type may be given an anonymous function, so
     // it is only called.
     let callback: bool = param == ParamMode.Borrow && input.function_type(ty) != null
     let writable: bool = param == ParamMode.Mut
     let owned: bool = param == ParamMode.Own
-    let mutable: bool = variable || writable || owned
-    // The parameter `in` names is the caller's value, reached by its
-    // address, so a view of it lies where that value does. Lowering passes
-    // a large read-only parameter by its address too, and reads it there.
+    let mutable: bool = !unnamed && (variable || writable || owned)
+    // The parameter `in` names is the caller's value, reached by its address.
+    // The checker reads large, named read-only parameters by address too.
     let by_address: bool = (
-        param == ParamMode.Borrow && (input.view == u32(w.decls.len()) || input.by_address(ty))
+        param == ParamMode.Borrow
+        && (input.view == u32(w.decls.len()) || (!unnamed && input.by_address(ty)))
     )
     let local: checked::LocalId = out->add_local(
         checked::Local{
@@ -2487,6 +2504,7 @@ fn (w: mut BodyWorkspace)->declare(
             line: source.line_col(written.start).line,
             mutable: mutable,
             param: param,
+            hidden: unnamed,
             unreached: w.unreached,
             callback: callback,
             ..
@@ -2632,6 +2650,9 @@ fn (w: mut BodyWorkspace)->warn_unused(
             continue
         }
         let name: String = local_name(source, l)
+        if l.param != null && name == "_" {
+            continue
+        }
         let short: ?u32 = l.short
         if short != null {
             let header: ?ast::GoHeader = l.match_header
