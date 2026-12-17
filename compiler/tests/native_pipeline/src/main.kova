@@ -1,5 +1,5 @@
-//! Start at the checked-image seam, then compare the whole ordered image.
-//! No expected graph, selection result, allocation or fragment feeds codegen.
+//! Start at the checked-image seam. Compare the whole development image or
+//! the release transport graph boundary. Expected outputs never feed codegen.
 
 import std
 import std::fs
@@ -22,11 +22,18 @@ fn load(path: String, io: std::Io) String!std::IoError {
 
 fn run(args: []String, io: std::Io) !std::IoError {
     if args.len() < 3 || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline receipt|build CAPTURE_DIR...")
+        panic("usage: native_pipeline receipt (CAPTURE_DIR|transport:CAPTURE_DIR)..., or build CAPTURE_DIR...")
     }
     let receipt: bool = args[1] == "receipt"
     var w = kova_selfhost::NativePipeline.new()
-    for dir in args[2..] {
+    for arg in args[2..] {
+        let transport: bool = receipt && arg.starts_with("transport:")
+        let dir: String
+        if transport {
+            dir = arg["transport:".len()..]
+        } else {
+            dir = arg
+        }
         let read: seam::Fixture!seam::WireError = seam::Fixture.open(
             try load("${dir}/core-0.ksc", io),
             seam::KSC_MAGIC,
@@ -39,8 +46,13 @@ fn run(args: []String, io: std::Io) !std::IoError {
         if options.error != null {
             panic("${dir}: invalid build request")
         }
-        if receipt && (options.release || options.passes != 0) {
-            panic("${dir}: receipt requires development with no graph passes; use build for an unoptimised experiment")
+        let transport_enabled: bool = (options.settings & (u32(1) << seam::TRANSPORT)) != 0
+        if transport {
+            if !options.release || !transport_enabled {
+                panic("${dir}: transport receipt requires a release request with lane transport")
+            }
+        } else if receipt && (options.release || options.passes != 0) {
+            panic("${dir}: image receipt requires development with no graph passes")
         }
         if (
             options.arch != 0
@@ -63,13 +75,22 @@ fn run(args: []String, io: std::Io) !std::IoError {
                 checks: options.checks,
                 sanitizer: options.sanitizer,
                 dev_operators: (options.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
-                transport: (options.settings & (u32(1) << seam::TRANSPORT)) != 0,
+                transport: transport_enabled,
                 system_link: options.system_link,
                 ..
             },
             checked_heap: options.checked_heap,
             literal_switches: (options.settings & 2) != 0,
-            record_graphs: receipt,
+            record_graphs: receipt && !transport,
+            record_transport: transport,
+            // Lowering policy: forward-snapshots, path-leaves or memory;
+            // memory for unsanitized release; simplify.places; hoist-invariants.
+            snapshot_copies: (options.passes & 0x68) != 0,
+            split_record_init: options.release
+            && (options.passes & 0x40) != 0
+            && options.sanitizer == 0,
+            input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
+            hoist_invariants: (options.passes & 0x1000) != 0,
         }
         let built: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written(
             checked.module,
@@ -77,6 +98,10 @@ fn run(args: []String, io: std::Io) !std::IoError {
         )
         if built.error != null {
             panic("${dir}: ${built.error}")
+        }
+        if transport {
+            try transport_receipt(dir, w.transport_rows(), io)
+            continue
         }
         let got: image::Packet<image::Image> = own built
         let n: usize = got.rows.fragments().len()

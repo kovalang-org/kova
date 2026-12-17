@@ -14,6 +14,12 @@ pub struct NativeSettings {
     pub checked_heap: bool,
     pub literal_switches: bool,
     pub record_graphs: bool = false,
+    pub record_transport: bool = false,
+    // Lowering choices of the request. These do not enable a graph pass.
+    pub snapshot_copies: bool = false,
+    pub split_record_init: bool = false,
+    pub input_views: bool = false,
+    pub hoist_invariants: bool = false,
 }
 
 pub enum NativeFault implements std::Error {
@@ -43,7 +49,15 @@ pub enum NativeFault implements std::Error {
 
 const STARTUP: u32 = u32.MAX
 
+pub struct NativeTransport {
+    pub key: String,
+    pub translated: List<u8>,
+    pub physical: List<u8>,
+}
+
 pub struct NativePipeline {
+    physical: core::Graph,
+    transported: List<NativeTransport>,
     plan: core::Plan,
     lower: core::BodyLowering,
     native: NativeBackend,
@@ -74,6 +88,8 @@ struct ImageBuild {
 
 pub fn NativePipeline.new() NativePipeline {
     return NativePipeline{
+        physical: core::Graph.new(),
+        transported: List<NativeTransport>.new(),
         plan: core::Plan.new(),
         lower: core::BodyLowering.new(),
         native: NativeBackend{
@@ -96,9 +112,13 @@ pub fn (w: NativePipeline).graph_rows() []NativeGraph in w {
     return w.native.graphs
 }
 
+pub fn (w: NativePipeline).transport_rows() []NativeTransport in w {
+    return w.transported
+}
+
 /// Freshly emit a written x86-64 program. There is no replay, cache or
 /// optimiser on this route. Release still uses the release selector and
-/// allocator; it does not run any graph pass.
+/// allocator; it does not run any optimiser pass.
 pub fn (w: mut NativePipeline)->written(
     m: checked::Module,
     settings: NativeSettings,
@@ -120,6 +140,7 @@ pub fn (w: mut NativePipeline)->written(
     }
     var targets = core::CallTargets.new()
     w.native.graphs->clear()
+    w.transported->clear()
     w.native.record_graphs = settings.record_graphs
     w.native.inputs->reset()
     w.native.bindings->clear()
@@ -140,9 +161,6 @@ pub fn (w: mut NativePipeline)->written(
                 reason: "development operator optimisation disabled",
             }
         }
-        if w.plan.transports(shape) {
-            return NativeFault.Refused{ row: row, reason: "lane transport rewrite not wired" }
-        }
         if job.result_home || f.place != checked::ResultPlace.None {
             return NativeFault.Refused{ row: row, reason: "non-scalar result ABI" }
         }
@@ -152,9 +170,12 @@ pub fn (w: mut NativePipeline)->written(
         if f.runtime != null {
             return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
         }
-        let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, shape)
+        let physical: u32 = w.plan.physical_shape(shape)
+        let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, physical)
         w.native.inputs.entries->put(row, id)
         w.native.bindings->add(core::BindingSpace.Private, "kova", m.text(name))
+        // Translate calls with their logical ABI. The transport rewrite
+        // changes both the callers' operands and the bound entries later.
         let result: ?core::Lane = w.plan.shapes.shape(shape).result
         targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
     }
@@ -179,18 +200,24 @@ pub fn (w: mut NativePipeline)->written(
         let row = u32(k)
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let id: u32 = w.native.inputs.entries.get(row) ?? 0
-        let shape: core::Shape = w.native.inputs.shapes.shape(id)
+        let logical: ?u32 = job.shape
+        if logical == null {
+            panic("an admitted body lost its prototype")
+        }
+        let shape: core::Shape = w.plan.shapes.shape(logical)
         let plan = core::BodyPlan{
-            inputs: w.native.inputs.shapes.entry_inputs(shape),
+            inputs: w.plan.shapes.entry_inputs(shape),
             result: shape.result,
             empty_owners: List<core::EmptyOwnerLayout>.new(),
             checked: settings.plan.checks,
             compact_copies: !settings.plan.release,
-            snapshot_copies: false,
-            split_record_init: false,
+            snapshot_copies: settings.snapshot_copies,
+            split_record_init: settings.split_record_init,
             trace: settings.plan.trace,
             trace_name: core::trace_name(m, f),
             literal_switches: settings.literal_switches,
+            input_views: settings.input_views,
+            hoist_invariants: settings.hoist_invariants,
             ..
         }
         let lowered: !core::LowerFault = w.lower->lower(m, f.body, plan, targets)
@@ -207,14 +234,34 @@ pub fn (w: mut NativePipeline)->written(
         } else {
             text = m.text(key.text)
         }
-        try w.native->compile(
-            w.lower.verified_graph(),
-            w.lower.payload_rows(),
-            id,
-            row,
-            text,
-            mut result,
-        )
+        let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
+        let payloads: core::Payloads = w.lower.payload_rows()
+        w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
+        if rewritten {
+            try w.native->compile(w.physical, payloads, id, row, text, mut result)
+            if settings.record_transport {
+                let translated: List<u8> = (
+                    w.lower
+                    .verified_graph()
+                    .transport_graph_part(payloads, w.plan, logical)
+                )
+                let physical: List<u8> = w.physical.transport_graph_part(
+                    payloads,
+                    w.plan,
+                    w.plan.physical_shape(logical),
+                )
+                w.transported->push(
+                    NativeTransport{
+                        key: String.over(text).clone(),
+                        translated: own translated,
+                        physical: own physical,
+                    },
+                )
+            }
+            w.physical->reset()
+        } else {
+            try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut result)
+        }
     }
     result.pool.fragments(mut result.out)
     return result.out
@@ -261,7 +308,7 @@ fn (b: mut NativeBackend)->compile(
     let verified: !core::Fault = g.verify(
         payloads,
         sig,
-        [],
+        b.inputs.shapes.result_lanes(shape),
         b.inputs,
         core::NoLayouts{},
         mut b.index,
