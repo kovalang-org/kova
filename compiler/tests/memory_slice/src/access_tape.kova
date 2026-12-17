@@ -1,0 +1,172 @@
+//! Reconstruct the release resolver's access table from finished bodies.
+//! A `variant` row publishes a summary even if the variant was not kept.
+//! During the forward pass's discovery scan each `resolved` row advances
+//! visibility past just that demand's nested builds.
+
+import std
+import std::mem
+import kova_selfhost::core
+import kova_selfhost::opt
+
+struct PublishedAccess {
+    at: u32,
+    access: opt::Access,
+}
+
+struct Resolution {
+    entry: ?u32,
+    begin: u32,
+    end: u32 = 0,
+}
+
+struct RecordedAccess implements opt::AccessLookup {
+    homes: Map<u32, bool> = Map<u32, bool>.new(),
+    built: Map<u32, PublishedAccess> = Map<u32, PublishedAccess>.new(),
+    turn: u32 = 0,
+    replies: List<Resolution> = List<Resolution>.new(),
+    next: usize = 0,
+    different: bool = false,
+}
+
+fn (r: RecordedAccess).access(entry: u32) opt::Access {
+    let known: ?PublishedAccess = r.built.get(entry)
+    if known != null && known.at < r.turn {
+        return known.access
+    }
+    return opt::Access{ .. }
+}
+
+fn (r: mut RecordedAccess)->resolve_access(entry: u32) opt::Access {
+    if r.next >= r.replies.len() || r.replies[r.next].entry != entry {
+        r.different = true
+        return opt::Access{ .. }
+    }
+    r.turn = r.replies[r.next].end
+    r.next += 1
+    return r.access(entry)
+}
+
+struct AccessTape {
+    open: List<Resolution> = List<Resolution>.new(),
+    /// Completed requests at each depth since its last pass row. Start
+    /// with one for demands from a body built without a resolver request.
+    pending: List<List<Resolution>> = List<List<Resolution>>.new(),
+}
+
+fn (a: mut AccessTape)->observe(
+    fields: []String,
+    tape: core::StageTape,
+    replay: mut core::StageReplay,
+    r: mut RecordedAccess,
+) {
+    if fields.len() < 4 {
+        return
+    }
+    let kind: String = fields[0]
+    if kind == "lane" {
+        if a.open.len() != 0 {
+            panic("a lane ended with an open resolver request")
+        }
+        r.homes->clear()
+        r.built->clear()
+        a.pending->clear()
+        return
+    }
+    if kind != "entry" && kind != "variant" && kind != "resolve" && kind != "resolved" {
+        return
+    }
+    let lane: u32 = receipt_number(fields[1])
+    let ordinal: u32 = receipt_number(fields[2])
+    let value: String = fields[3]
+    if kind == "entry" {
+        let entry: u32 = receipt_number(value)
+        r.homes->put(entry, tape.entry_home(lane, ordinal))
+    } else if kind == "resolve" {
+        let caller: std::Cut = receipt_cut(value)
+        let callee: std::Cut = receipt_cut(caller.after)
+        let entry: ?u32
+        if callee.before.starts_with("entry:") {
+            entry = receipt_number(callee.before.trim_prefix("entry:"))
+        } else {
+            entry = null
+        }
+        a.open->push(Resolution{ entry: entry, begin: ordinal, .. })
+    } else if kind == "resolved" {
+        var resolved: ?Resolution = a.open->pop()
+        if resolved == null {
+            panic("answer without a resolver request")
+        }
+        let depth: usize = a.open.len()
+        for a.pending.len() <= depth {
+            a.pending->push(List<Resolution>.new())
+        }
+        resolved.end = ordinal
+        a.pending[depth]->push(resolved)
+    } else {
+        // The variant's final costs start with its resolver target; an
+        // entry (unlike an outline, closure or copy) gets a summary slot.
+        let costs: ?std::Cut = value.cut_last(",(entry:")
+        if costs == null {
+            return
+        }
+        let target: std::Cut = receipt_cut(costs.after)
+        let entry: u32 = receipt_number(target.before)
+        let home: ?bool = r.homes.get(entry)
+        if home == null {
+            return
+        }
+        let loaded: core::StageOutcome = tape.load_latest(mut replay, lane)
+        if loaded.fault != null {
+            panic("lane ${lane} ordinal ${ordinal}: access summary graph: ${replay.describe(loaded)}")
+        }
+        replay->analyse_loaded()
+        r.turn = ordinal
+        let summary: opt::Access = opt::summarise_access(
+            replay.graph(),
+            replay.payloads(),
+            replay.index(),
+            replay.signature().inputs,
+            home,
+            r,
+        )
+        if r.built.get(entry) != null {
+            panic("lane ${lane} ordinal ${ordinal}: access summary already published for entry ${entry}")
+        }
+        r.built->put(entry, PublishedAccess{ at: ordinal, access: summary })
+    }
+}
+
+fn (a: mut AccessTape)->stage(s: core::TapeStage, r: mut RecordedAccess) {
+    r.turn = s.ordinal
+    r.next = 0
+    r.different = false
+    r.replies->clear()
+    let depth: usize = a.open.len()
+    if depth >= a.pending.len() {
+        return
+    }
+    if s.stage == "forward-snapshots" {
+        mem::swap(mut r.replies, mut a.pending[depth])
+        if r.replies.len() != 0 {
+            r.turn = r.replies[0].begin
+        }
+    } else {
+        a.pending[depth]->clear()
+    }
+}
+
+fn receipt_number(word: String) u32 {
+    let number: ?u32 = u32.parse(word)
+    if number == null {
+        panic("not a receipt number: ${word}")
+    }
+    return number
+}
+
+fn receipt_cut(row: String) std::Cut in row {
+    let parts: ?std::Cut = row.cut(",")
+    if parts == null {
+        panic("not a resolver tuple: ${row}")
+    }
+    return parts
+}

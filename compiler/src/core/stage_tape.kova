@@ -56,6 +56,7 @@ pub struct StageTape {
     /// The latest body number of each body and variant's key.
     keys: Map<String, u32>,
     bodies: List<TapeBody>,
+    latest: ?u32,
     /// Plan's entries by the key of their body.
     entries: Map<String, u32>,
 }
@@ -108,6 +109,7 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
         configs: Map<u32, Config>.new(),
         keys: Map<String, u32>.new(),
         bodies: List<TapeBody>.new(),
+        latest: null,
         entries: Map<String, u32>.new(),
     }
 }
@@ -139,6 +141,9 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
             return null
         }
         let fields: List<String> = own read
+        if fields.len() != 0 && fields[0] == "lane" {
+            t.latest = null
+        }
         if fields.len() == 4 && fields[0] == "copy-created" {
             note_copy(fields[3], mut replay)
             return TapeRow.Other{ fields: own fields }
@@ -166,7 +171,9 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
             if part != null {
                 replay->note_pre_opt(t.rows[part.start..<part.end])
             }
-            t.keys->put(own key, u32(t.bodies.len()))
+            let body = u32(t.bodies.len())
+            t.latest = body
+            t.keys->put(own key, body)
             t.bodies->push(TapeBody{ pre: ordinal, last: ordinal })
             continue
         }
@@ -174,6 +181,7 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         if body == null {
             continue
         }
+        t.latest = body
         let known: TapeBody = t.bodies[usize(body)]
         let out = TapeStage{
             lane: lane,
@@ -314,11 +322,51 @@ pub fn (t: StageTape).replay_calls(
 /// after the last one the tape returned would see it, for its readers
 /// (`StageReplay.graph`). The outcome holds the graph's fault, if any.
 pub fn (t: StageTape).load(replay: mut StageReplay, s: TapeStage) StageOutcome {
-    let known: TapeBody = t.bodies[usize(s.body)]
-    let pre: FramePart = t.part(s.lane, known.pre)
-    let input: FramePart = t.part(s.lane, known.last)
+    return t.load_body(mut replay, s.lane, s.body)
+}
+
+/// At a `variant` row, load the body the resolver just optimised (even
+/// if no passes were enabled). A leading guard is not the body's graph.
+pub fn (t: StageTape).load_latest(replay: mut StageReplay, lane: u32) StageOutcome {
+    let body: ?u32 = t.latest
+    if body == null {
+        panic("${t.label}: a variant without its body's pre-opt frame")
+    }
+    return t.load_body(mut replay, lane, body)
+}
+
+fn (t: StageTape).load_body(replay: mut StageReplay, lane: u32, body: u32) StageOutcome {
+    let known: TapeBody = t.bodies[usize(body)]
+    let pre: FramePart = t.part(lane, known.pre)
+    let input: FramePart = t.part(lane, known.last)
     replay->begin_body(t.rows[pre.start..<pre.end])
     return replay->load(t.rows[input.start..<input.end], input.kind == 0)
+}
+
+/// Read an `entry` row's result-home flag together with its shape. When
+/// transport passes the result back as lanes, there is no hidden pointer.
+pub fn (t: StageTape).entry_home(lane: u32, ordinal: u32) bool {
+    let part: FramePart = t.part(lane, ordinal)
+    let bytes: []u8 = t.rows[part.start..<part.end]
+    var tail = Reader{ at: bytes.len() - 16 }
+    if !tail->flag(bytes) {
+        return false
+    }
+    var head = Reader{ .. }
+    if !head->flag(bytes) {
+        return true
+    }
+    head->word(bytes)  // length of the shape's fields
+    let params: u32 = head->word(bytes)
+    for _ in 0..<params {
+        head->lane(bytes)
+    }
+    head->maybe_lane(bytes)
+    let results: u32 = head->word(bytes)
+    for _ in 0..<results {
+        head->lane(bytes)
+    }
+    return !(head->flag(bytes) && head->flag(bytes))
 }
 
 /// How a replayed stage disagrees with the recording, or empty when it

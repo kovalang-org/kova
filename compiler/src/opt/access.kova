@@ -2,7 +2,42 @@
 //! it writes only its result home or nothing, and which frame slots no
 //! call, store or terminator can reach.
 
+import std
+import std::math
 import kova_selfhost::core
+
+pub enum MemoryEffect implements std::Equality {
+    Unknown,
+    Read,
+    Result,
+}
+
+pub struct Access implements std::Equality {
+    pub memory: MemoryEffect = MemoryEffect.Unknown,
+    /// Pointer lanes only read through, not written, observed or retained.
+    pub reads: u64 = 0,
+}
+
+pub fn (a: Access).reads_arg(lane: usize) bool {
+    match a.memory {
+        MemoryEffect.Read => return true
+        MemoryEffect.Result => return lane != 0
+        MemoryEffect.Unknown => return (a.reads & access_bit(lane)) != 0
+    }
+}
+
+pub interface AccessLookup {
+    fn (r: Self).access(entry: u32) Access
+    /// Build a possibly unread callee, and return what is now known.
+    fn (r: mut Self)->resolve_access(entry: u32) Access
+}
+
+fn access_bit(lane: usize) u64 {
+    if lane >= 64 {
+        return 0
+    }
+    return u64(1) << u64(lane)
+}
 
 /// Whether `g` holds a snapshot copy: snapshot forwarding and path leaves
 /// run only on a body that has one before splicing.
@@ -19,4 +54,219 @@ pub fn has_snapshot(g: core::Graph) bool {
         }
     }
     return false
+}
+
+/// Bound the work to find a projected address's root; failure to find a
+/// root must not turn an unproved access into a read.
+fn address_root(g: Graph, ix: Index, ptr: ValueId) ?ValueId {
+    var v: ValueId = ptr
+    for _ in 0..<16 {
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.PtrAdd => v = op.pair[0]
+            null, _ => return v
+        }
+    }
+    return null
+}
+
+struct Summary {
+    value: Access,
+    inputs: u32,
+    result: bool,
+}
+
+fn (s: mut Summary)->reject_input(root: ValueId) {
+    if root.index < s.inputs {
+        s.value.memory = MemoryEffect.Unknown
+        s.value.reads &= ~access_bit(usize(root.index))
+    }
+}
+
+fn (s: mut Summary)->observe(g: Graph, ix: Index, v: ValueId) {
+    if g.lane(v) != Lane.Ptr {
+        return
+    }
+    if ix.slot_root(v) != null {
+        s.value.memory = MemoryEffect.Unknown
+        return
+    }
+    let root: ?ValueId = address_root(g, ix, v)
+    if root == null {
+        s.value = Access{ .. }
+    } else {
+        s->reject_input(root)
+    }
+}
+
+fn (s: mut Summary)->write(g: Graph, ix: Index, dest: ValueId) {
+    if ix.slot_root(dest) != null {
+        return
+    }
+    let root: ?ValueId = address_root(g, ix, dest)
+    if root == null {
+        s.value = Access{ .. }
+    } else if !s.result || root.index != 0 {
+        s.value.memory = MemoryEffect.Unknown
+        s->reject_input(root)
+    }
+}
+
+/// Summarise the finished body at the point the resolver publishes it.
+/// The summary does not promise that different inputs cannot alias.
+pub fn summarise_access(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: core::Index,
+    inputs: u32,
+    result: bool,
+    resolver: AccessLookup,
+) Access {
+    var s = Summary{
+        value: Access{ memory: MemoryEffect.Read, .. },
+        inputs: inputs,
+        result: result,
+    }
+    let first: usize
+    if result {
+        s.value.memory = MemoryEffect.Result
+        first = 1
+    } else {
+        first = 0
+    }
+    // The last input is the private ABI's environment, not a call lane.
+    for k in first..<math::min(usize(inputs - 1), 64) {
+        if g.lane(ValueId{ index: u32(k) }) == Lane.Ptr {
+            s.value.reads |= access_bit(k)
+        }
+    }
+    var operands = List<ValueId>.new()
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(b).insts
+        for row in g.inst_rows()[usize(range.start)..<range.end()] {
+            let op: Op = row.op
+            match op {
+                Op.PtrAdd => {
+                    if ix.constant(g, op.pair[1]) == null {
+                        s->observe(g, ix, op.pair[0])
+                        s->observe(g, ix, op.pair[1])
+                    }
+                }
+                Op.Load => {}
+                Op.Store => {
+                    s->write(g, ix, op.pointer)
+                    s->observe(g, ix, op.value)
+                }
+                Op.MemFill => s->write(g, ix, op.dest)
+                Op.MemCopy => s->write(g, ix, op.dest)
+                Op.Call => {
+                    let call: core::CallRow = p.call(op.call)
+                    let args: []ValueId = p.values(call.args)
+                    let effects: Access = resolver.access(call.callee)
+                    match effects.memory {
+                        MemoryEffect.Read => {}
+                        MemoryEffect.Result => s->write(g, ix, args[0])
+                        MemoryEffect.Unknown => {
+                            s.value.memory = MemoryEffect.Unknown
+                            for k, arg in args {
+                                if !effects.reads_arg(k) {
+                                    s->observe(g, ix, arg)
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    match op {
+                        Op.RuntimeCall, Op.CallIndirect, Op.ForeignCall => {
+                            s.value.memory = MemoryEffect.Unknown
+                        }
+                        _ => {}
+                    }
+                    operands->clear()
+                    p.op_uses(op, mut operands)
+                    for v in operands {
+                        s->observe(g, ix, v)
+                    }
+                }
+            }
+            if s.value == Access{ .. } {
+                return s.value
+            }
+        }
+        operands->clear()
+        p.term_uses(g.term_at(b), mut operands)
+        for v in operands {
+            s->observe(g, ix, v)
+        }
+        if s.value == Access{ .. } {
+            return s.value
+        }
+    }
+    return s.value
+}
+
+/// Frame slots no call, store or terminator can pass on or write through.
+/// A pass that resolves callees while scanning supplies their access
+/// summaries as of each call, not the summaries at the end of the scan.
+struct PrivateSlots {
+    slots: List<bool>,
+    operands: List<ValueId> = List<ValueId>.new(),
+}
+
+fn PrivateSlots.start(g: Graph) PrivateSlots {
+    return PrivateSlots{ slots: List<bool>.filled(g.slot_rows().len(), true), .. }
+}
+
+fn (s: PrivateSlots).has(slot: u32) bool {
+    return s.slots[usize(slot)]
+}
+
+fn (s: mut PrivateSlots)->escape(ix: Index, v: ValueId) {
+    let slot: ?u32 = ix.slot_root(v)
+    if slot != null {
+        s.slots[usize(slot)] = false
+    }
+}
+
+fn (s: mut PrivateSlots)->note_op(g: Graph, p: Payloads, ix: Index, op: Op, effects: Access) {
+    match op {
+        Op.SlotAddr, Op.Load, Op.MemFill, Op.MemCopy => {}
+        Op.PtrAdd => {
+            if ix.constant(g, op.pair[1]) == null {
+                s->escape(ix, op.pair[0])
+                s->escape(ix, op.pair[1])
+            }
+        }
+        Op.Store => s->escape(ix, op.value)
+        Op.Call => {
+            if effects.memory == MemoryEffect.Unknown {
+                for lane, arg in p.values(p.call(op.call).args) {
+                    if !effects.reads_arg(lane) {
+                        s->escape(ix, arg)
+                    }
+                }
+            }
+        }
+        _ => {
+            s.operands->clear()
+            p.op_uses(op, mut s.operands)
+            s->escape_operands(ix)
+        }
+    }
+}
+
+fn (s: mut PrivateSlots)->note_term(p: Payloads, ix: Index, term: Term) {
+    s.operands->clear()
+    p.term_uses(term, mut s.operands)
+    s->escape_operands(ix)
+}
+
+fn (s: mut PrivateSlots)->escape_operands(ix: Index) {
+    for v in s.operands {
+        let slot: ?u32 = ix.slot_root(v)
+        if slot != null {
+            s.slots[usize(slot)] = false
+        }
+    }
 }

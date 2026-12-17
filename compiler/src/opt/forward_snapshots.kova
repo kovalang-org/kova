@@ -1,0 +1,304 @@
+//! Forward an unchanged snapshot source to a call that cannot observe or
+//! retain the address. Keep the ABI and prove any result home disjoint.
+
+import std::math
+import std::mem
+import kova_selfhost::core
+
+struct Snapshots {
+    private: PrivateSlots,
+    /// 0, 1 or many definitions of the slot's address.
+    addresses: List<u8>,
+    /// Snapshot writes by destination value.
+    writes: List<?u32>,
+    keep: List<bool>,
+    forward: List<?ValueId>,
+}
+
+fn Snapshots.start(g: Graph) Snapshots {
+    let slots: usize = g.slot_rows().len()
+    let values: usize = g.lane_rows().len()
+    return Snapshots{
+        private: PrivateSlots.start(g),
+        addresses: List<u8>.filled(slots, 0),
+        writes: List<?u32>.filled(values, null),
+        keep: List<bool>.filled(slots, true),
+        forward: List<?ValueId>.filled(values, null),
+    }
+}
+
+fn (s: mut Snapshots)->scan(g: Graph, p: Payloads, ix: Index, r: mut AccessLookup) {
+    let insts: []Inst = g.inst_rows()
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(b).insts
+        for i in usize(range.start)..<range.end() {
+            let op: Op = insts[i].op
+            var a = Access{ .. }
+            match op {
+                Op.SlotAddr => {
+                    let at = usize(op.slot.index)
+                    if s.addresses[at] < 2 {
+                        s.addresses[at] += 1
+                    }
+                }
+                Op.MemCopy => {
+                    if op.snapshot {
+                        s.writes[usize(op.dest.index)] = u32(i)
+                    }
+                }
+                Op.Call => {
+                    let c: core::CallRow = p.call(op.call)
+                    a = r.access(c.callee)
+                    // The next pass might splice the call away. Only ask
+                    // to build a callee here if a snapshot might reach it.
+                    if a == Access{ .. } {
+                        for v in p.values(c.args) {
+                            if s.writes[usize(v.index)] != null {
+                                a = r->resolve_access(c.callee)
+                                break
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            s.private->note_op(g, p, ix, op, a)
+        }
+        s.private->note_term(p, ix, g.term_at(b))
+    }
+}
+
+fn (s: Snapshots).apart(ix: Index, source: ValueId, dest: ?u32) bool {
+    if dest == null {
+        return false
+    }
+    let from: ?u32 = ix.slot_root(source)
+    if from == null {
+        return s.private.has(dest)
+    }
+    return from != dest
+}
+
+fn (s: Snapshots).unchanged(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    source: ValueId,
+    first: u32,
+    last: u32,
+) bool {
+    for row in g.inst_rows()[usize(first + 1)..<usize(last)] {
+        let op: Op = row.op
+        let write: ?u32
+        match op {
+            Op.Store => write = ix.slot_root(op.pointer)
+            Op.MemCopy => write = ix.slot_root(op.dest)
+            Op.MemFill => write = ix.slot_root(op.dest)
+            Op.Lifetime => write = op.slot.index
+            _ => {
+                if p.effect_of(op) == core::Effect.Call {
+                    return false
+                }
+                continue
+            }
+        }
+        if !s.apart(ix, source, write) {
+            return false
+        }
+    }
+    return true
+}
+
+/// A whole snapshot whose address is defined once and used only for the
+/// copy and the argument (or the next copy in the chain).
+fn (s: Snapshots).snapshot_write(g: Graph, ix: Index, v: ValueId, first: u32, last: u32) ?u32 {
+    let def: ?Op = ix.op(g, v)
+    match def {
+        Op.SlotAddr => {
+            let slot: u32 = def.slot.index
+            if ix.uses(v) != 2 || s.addresses[usize(slot)] != 1 || !s.private.has(slot) {
+                return null
+            }
+            let at: ?u32 = s.writes[usize(v.index)]
+            if at == null || at < first || at >= last {
+                return null
+            }
+            let written: Op = g.inst_rows()[usize(at)].op
+            match written {
+                Op.MemCopy => {
+                    if written.bytes == g.slot_rows()[usize(slot)].size {
+                        return at
+                    }
+                }
+                _ => {}
+            }
+        }
+        null, _ => {}
+    }
+    return null
+}
+
+fn (s: Snapshots).private_source(g: Graph, ix: Index, source: ValueId, bytes: u32) bool {
+    let def: ?Op = ix.op(g, source)
+    match def {
+        Op.SlotAddr => {
+            let slot: u32 = def.slot.index
+            return s.private.has(slot) && g.slot_rows()[usize(slot)].size == bytes
+        }
+        null, _ => return false
+    }
+}
+
+fn (s: mut Snapshots)->forward_arg(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    arg: ValueId,
+    first: u32,
+    call: u32,
+    result: ?u32,
+    a: Access,
+) bool {
+    var use: u32 = call
+    var v: ValueId = arg
+    var bytes: u32 = 0
+    for depth in 0..<8 {
+        let at: ?u32 = s.snapshot_write(g, ix, v, first, use)
+        if at == null {
+            break
+        }
+        let op: Op = g.inst_rows()[usize(at)].op
+        match op {
+            Op.MemCopy => {
+                if depth == 0 {
+                    bytes = op.bytes
+                }
+                if (
+                    op.bytes != bytes
+                    || (
+                        a.memory == MemoryEffect.Unknown
+                        && !s.private_source(g, ix, op.source, bytes)
+                    )
+                ) {
+                    break
+                }
+                if !s.unchanged(g, p, ix, op.source, at, call) {
+                    break
+                }
+                if a.memory == MemoryEffect.Result && !s.apart(ix, op.source, result) {
+                    break
+                }
+                let slot: ?u32 = ix.slot_root(v)
+                if slot == null {
+                    panic("snapshot destination has no slot")
+                }
+                s.keep[usize(slot)] = false
+                use = at
+                v = op.source
+            }
+            _ => panic("snapshot write was not a copy")
+        }
+    }
+    if v == arg {
+        return false
+    }
+    s.forward[usize(arg.index)] = v
+    return true
+}
+
+fn (s: Snapshots).keep_slot(slot: ?u32) bool {
+    return slot == null || s.keep[usize(slot)]
+}
+
+/// Replay snapshot forwarding. The resolver is mutable only during the
+/// discovery scan; afterwards the pass sees all summaries it discovered.
+pub fn forward_snapshots(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    resolver: mut AccessLookup,
+    out: mut core::Graph,
+) u32 {
+    ix->analyse(g, p)
+    var s: Snapshots = Snapshots.start(g)
+    s->scan(g, p, ix, mut resolver)
+    var edits: u32 = 0
+    let insts: []Inst = g.inst_rows()
+    for b in ix.rpo() {
+        let range: core::Run<Inst> = g.basic(b).insts
+        for i in range.start..<u32(range.end()) {
+            let op: Op = insts[usize(i)].op
+            match op {
+                Op.Call => {
+                    let c: core::CallRow = p.call(op.call)
+                    let a: Access = resolver.access(c.callee)
+                    if a == Access{ .. } {
+                        continue
+                    }
+                    let args: []ValueId = p.values(c.args)
+                    let result: ?u32
+                    if a.memory == MemoryEffect.Result {
+                        result = ix.slot_root(args[0])
+                    } else {
+                        result = null
+                    }
+                    let first: u32 = math::max(range.start, i - math::min(i, 64))
+                    for lane, v in args {
+                        if a.reads_arg(lane) && s->forward_arg(g, p, ix, v, first, i, result, a) {
+                            edits += 1
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if edits == 0 {
+        return 0
+    }
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, inputs, s.keep[0..<s.keep.len()])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let range: core::Run<Inst> = g.basic(b).insts
+        for row in insts[usize(range.start)..<range.end()] {
+            let op: Op = row.op
+            match op {
+                Op.SlotAddr => {
+                    if !s.keep_slot(op.slot.index) {
+                        continue
+                    }
+                }
+                Op.Lifetime => {
+                    if !s.keep_slot(op.slot.index) {
+                        continue
+                    }
+                }
+                Op.MemCopy => {
+                    if !s.keep_slot(ix.slot_root(op.dest)) {
+                        continue
+                    }
+                }
+                Op.Call => {
+                    for v in p.values(p.call(op.call).args) {
+                        let from: ?ValueId = s.forward[usize(v.index)]
+                        if from != null {
+                            w->bind(v, w.m.value(from))
+                        }
+                    }
+                }
+                _ => {}
+            }
+            w->write(g, mut p, row.result, op)
+        }
+        w->end(mut p, g.term_at(b), [])
+    }
+    out.* = (own w).finish(g, [], [])
+    return edits
+}

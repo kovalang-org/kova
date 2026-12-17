@@ -60,6 +60,8 @@ const PASS_NAMES: [4]String = ["forward-snapshots", "path-leaves", "memory", "co
 
 struct MemoryStage implements core::StagePass {
     combine: opt::CombineLoads,
+    resolver: RecordedAccess = RecordedAccess{ .. },
+    forwarded: u32 = 0,
     pass: Pass = Pass.Memory,
     /// The lane's configuration lets the memory pass read any load.
     memory_all: bool = false,
@@ -87,6 +89,19 @@ fn (s: mut MemoryStage)->apply(
         Pass.ForwardSnapshots => {
             s.has_snapshot = opt::has_snapshot(g)
             s.screened = !s.has_snapshot
+            if s.screened {
+                return false
+            }
+            let edits: u32 = opt::forward_snapshots(
+                g,
+                mut p,
+                mut ix,
+                inputs,
+                mut s.resolver,
+                mut out,
+            )
+            s.forwarded += edits
+            return edits != 0
         }
         Pass.PathLeaves => s.screened = !s.snapshots
         Pass.Memory => s.screened = !opt::memory_candidate(g, s.memory_all)
@@ -162,11 +177,27 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         var shown: usize = 0
         // The bodies whose graph had a snapshot copy at snapshot forwarding.
         var snapshots = Map<u32, bool>.new()
+        var calls = AccessTape{ .. }
         for {
-            let s: ?core::TapeStage = tape->next(mut replay)
-            if s == null {
+            let next: ?core::TapeRow = tape->next_row(mut replay)
+            if next == null {
                 break
             }
+            let row: core::TapeRow = own next
+            let s: core::TapeStage
+            match row {
+                core::TapeRow.Other => {
+                    calls->observe(
+                        row.fields[0..<row.fields.len()],
+                        tape,
+                        mut replay,
+                        mut stage.resolver,
+                    )
+                    continue
+                }
+                core::TapeRow.Stage => s = own row.stage
+            }
+            calls->stage(s, mut stage.resolver)
             let pass: ?Pass = pass_named(s.stage)
             if pass == null {
                 continue
@@ -188,6 +219,11 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
                 problem = "recorded skipped, the screen runs the pass"
             } else if !input_fault && s.status != "skipped" && stage.screened {
                 problem = "the screen skips the pass, recorded ${s.status}"
+            } else if (
+                !input_fault
+                && (stage.resolver.different || stage.resolver.next != stage.resolver.replies.len())
+            ) {
+                problem = "different callee demand sequence at request ${stage.resolver.next} of ${stage.resolver.replies.len()}"
             } else if input_fault || !stage.unported {
                 problem = tape.mismatch(replay, s, outcome)
             } else {
@@ -231,6 +267,7 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         sum->add(all[i])
     }
     try stdout::print("total: ${sum.line()}\n", io)
+    try stdout::print("forwarded in replayed stages: ${stage.forwarded} snapshots\n", io)
     try stdout::print(
         "combined in replayed stages: ${stage.combined.words} words, ${stage.combined.compares} byte-run compares\n",
         io,
