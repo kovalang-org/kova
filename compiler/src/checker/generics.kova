@@ -990,9 +990,11 @@ fn (c: mut InstanceCopy)->anons(
             return null
         }
         let nested: ?checked::Run<checked::Anon> = c->anons(mut types, mut out, body.anons)
-        if nested == null || body.formats.count != 0 || body.calls_c {
+        let formats: ?checked::Run<checked::Type> = c->formats(mut types, mut out, body.formats)
+        if nested == null || formats == null || body.calls_c {
             return null
         }
+        body.formats = formats
         var captures = List<checked::AnonCapture>.new()
         for k in 0..<anon.captures.count {
             var copy: checked::AnonCapture = out.anon_capture_run(anon.captures)[usize(k)]
@@ -1012,6 +1014,36 @@ fn (c: mut InstanceCopy)->anons(
         out->set_anon(copied.start + i, anon)
     }
     return copied
+}
+
+// The types a copied body formats, each made concrete (Zig's
+// `bodyFormats`). Formatting a built-in value reaches no function; a type
+// the substitution makes would need its own `format` and what it holds
+// made (Zig's type-functions pass), which isn't ported: null.
+fn (c: mut InstanceCopy)->formats(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::Type>,
+) ?checked::Run<checked::Type> {
+    if run.count == 0 {
+        return run
+    }
+    var made = List<checked::Type>.new()
+    var changed: bool = false
+    for t in out.type_run(run) {
+        let concrete: checked::Type = c->concrete(mut types, t)
+        if concrete != t {
+            if concrete.is_union() || builtin_name(concrete.base()) == null {
+                return null
+            }
+            changed = true
+        }
+        made->push(concrete)
+    }
+    if !changed {
+        return run
+    }
+    return out->add_types(made)
 }
 
 // The template's facts `facts` as the instance's: each value's type made
@@ -1070,7 +1102,7 @@ fn (c: mut InstanceCopy)->publish(
             && !scalar(c->concrete(mut types, result))
             && !scalar_optional(c->concrete(mut types, result))
         )
-        || body.formats.count != 0
+        || (body.formats.count != 0 && !c.compound)
         || (body.anons.count != 0 && !c.compound)
         || body.calls_c
     ) {
@@ -1080,10 +1112,12 @@ fn (c: mut InstanceCopy)->publish(
     let template: checked::Template = out.fact_rows().template(packet.template)
     c.slot = slot
     let mark: checked::BodyMark = out->mark()
-    if !c->copy_tree(mut types, mut out, mut body, template) {
+    let formats: ?checked::Run<checked::Type> = c->formats(mut types, mut out, body.formats)
+    if formats == null || !c->copy_tree(mut types, mut out, mut body, template) {
         out->rollback(mark)
         return InstanceGap.BodyForm
     }
+    body.formats = formats
     body.facts = c->overlay(mut types, mut out, facts)
     return out->publish(body)
 }
