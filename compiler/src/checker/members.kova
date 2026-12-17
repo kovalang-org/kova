@@ -270,13 +270,15 @@ fn (w: BodyWorkspace).field_prefix() bool {
     return false
 }
 
-// `x.name`: start with the value it reads from.
+// `x.name`: resolve a type before starting a read from a value.
 fn (w: mut BodyWorkspace)->field_start(
+    out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     node: ast::ExprRef,
-) !BodyError {
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
     let kind: ast::ExprKind = arena.expr(node).kind
     match kind {
         ast::ExprKind.Field => {
@@ -289,6 +291,23 @@ fn (w: mut BodyWorkspace)->field_start(
                 ast::ExprKind.Name => {
                     let name: String = src.spelling(object.text)
                     if w.find_local(src, name) == null && w.constants.find(name) == null {
+                        let at: u32 = arena.expr(kind.object.strip_parens(arena)).start
+                        if std_only_type(src, input, at, name, mut diags) {
+                            return w->err(mut out)
+                        }
+                        let static_read: ?checked::ExprId = try w->local_static_field(
+                            mut out,
+                            src,
+                            arena,
+                            input,
+                            kind.object,
+                            name,
+                            kind.name,
+                            mut diags,
+                        )
+                        if static_read != null {
+                            return static_read
+                        }
                         let ty: ?checked::Type = checked::Type.from_name(name)
                         if ty != null {
                             w.refused = "a member of a built-in type other than a known numeric constant"
@@ -304,9 +323,107 @@ fn (w: mut BodyWorkspace)->field_start(
             }
             w.frames->push(CheckFrame.Member{ node: node })
             w.frames->push(CheckFrame.Expr{ node: kind.object, hint: null, cond: false })
+            return null
         }
         _ => panic("a field turn on something not a field")
     }
+}
+
+// A type at a member receiver obeys the same import boundary as a written annotation.
+fn std_only_type(
+    src: diag::Source,
+    input: BodyInput,
+    at: u32,
+    text: String,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let sep: ?usize = text.last_index_of("::")
+    if src.in_std || sep == null || !ast::is_type_shaped(text[(sep + 2)..]) {
+        return false
+    }
+    let m: ?u32 = input.scope.lookup(input.modules, text[..<sep])
+    if m == null {
+        return false
+    }
+    let only: ?StdOnly = std_only_of(input.modules.path(m))
+    if only == null {
+        return false
+    }
+    diags->add(
+        src,
+        at,
+        "not-built",
+        "`${text}` is a type of `${only.path}`, which only `std` imports so far: it holds ${only.holds}",
+        only.instead.clone(),
+    )
+    return true
+}
+
+fn (w: mut BodyWorkspace)->local_static_field(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    object: ast::ExprRef,
+    receiver: String,
+    written: ast::Name,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    if !ast::is_type_shaped(last_name(receiver)) || input.type_parameter(receiver) != null {
+        return null
+    }
+    let owner: ?u32 = try input.habit_type_row(src, receiver)
+    if owner == null || owner < input.types.frozen_len() {
+        return null
+    }
+    let row: TypeRow = input.types.row(owner)
+    if (
+        !row.is_decl(owner)
+        || row.generic != null
+        || row.alias != null
+        || row.iface != null
+        || row.c_record != null
+        || !input.sees_module(src, row.src)
+        || (row.in_test_file && !input.scope.is_test_file)
+    ) {
+        return null
+    }
+    let name: String = written.text(src)
+    if row.variants != null && row.record_variant(name) != null {
+        // Variant construction, including the payload and result transport, is separate.
+        return null
+    }
+    let attached: ?u32 = input.attached_on(owner, name)
+    if attached != null {
+        let callee: Callee = input.attached[usize(attached)]
+        if !input.reaches_member(src, callee.access) || callee.iterator_ || callee.view != null {
+            return null
+        }
+        return try w->function_value(mut out, input, callee)
+    }
+    if row.variants != null {
+        let domain: Domain = input.variants_at(owner)
+        var near = Nearest.of(name)
+        for k, n in domain.names {
+            near->add(n, domain.full(k))
+        }
+        diags->add(
+            src,
+            written.start,
+            "unknown-variant",
+            "`${domain.name}` has no variant `${name}`",
+            near.fix() ?? domain.list(),
+        )
+    } else {
+        diags->add(
+            src,
+            arena.expr(object.strip_parens(arena)).start,
+            "not-a-value",
+            "`${row.name}` is a type, and a type has no field values",
+            "read `${name}` from a value of the type, as in `p.${name}`",
+        )
+    }
+    return w->err(mut out)
 }
 
 // The field `node` names, of the value `v`, checked. One the value's
@@ -549,6 +666,37 @@ fn (w: mut BodyWorkspace)->member_field(
         )
         return null
     }
+    if input.types.array_item(t) != null {
+        let x: String = expr_text(src, arena, object)
+        let fix: String
+        if length_member(name) {
+            fix = "the number of items is `${x}.len()`"
+        } else {
+            fix = "an array has `len()`; `${x}[i]` reads an item, `${x}[a..<b]` is a slice, and `for x in ${x}` reads each"
+        }
+        diags->add(
+            src,
+            written.start,
+            "no-field",
+            "`${x}` is ${diag::an(input.type_text(t))}, an array, which has no fields",
+            own fix,
+        )
+        return null
+    }
+    if t == checked::STRING && length_member(name) {
+        let end: u32 = written.start + u32(name.len())
+        let at: u32 = arena.expr(object).start
+        let call: String = "${expr_text(src, arena, object)}.len()"
+        diags->add_edit(
+            src,
+            written.start,
+            "not-a-field",
+            "a `String` has no field `${name}`: its length in bytes is the function `len()`",
+            "write `${call}`",
+            List<diag::Piece>.from([diag::Piece{ start: at, end: end, text: own call, .. }]),
+        )
+        return null
+    }
     // An interface's value has the functions its table holds, and no field.
     let iface: ?u32 = input.interface_of(t)
     if iface != null {
@@ -602,7 +750,13 @@ fn (w: mut BodyWorkspace)->member_field(
             // concrete arguments determine its layout. Only a read can
             // use that information without a concrete field place.
             let record: ?u32 = input.record_row(t)
-            if record != null && input.types.row(record).generic != null && input.types.is_open(t) {
+            if (
+                record != null
+                && (
+                    input.plain_type(t)
+                    || (input.types.row(record).generic != null && input.types.is_open(t))
+                )
+            ) {
                 s = record
             } else {
                 s = input.field_holder(t)
@@ -619,6 +773,32 @@ fn (w: mut BodyWorkspace)->member_field(
         }
     }
     if s == null {
+        // Resolving a missing field does not need the receiver's storage layout.
+        let record: ?u32 = input.record_row(t)
+        if record != null && input.field_on(record, name) == null {
+            try w->no_field(
+                src,
+                input,
+                e,
+                record,
+                source_of(src, arena, object),
+                written,
+                write,
+                mut diags,
+            )
+            return null
+        }
+        let slice: ?u32 = t.named_index()
+        if !write && name == "len" && slice != null && input.types.is_slice(t) {
+            let access: ?MemberAccess = try input.installed_method(
+                input.types.row(slice).decl(slice),
+                name,
+            )
+            if access != null && input.reaches_member(src, access) {
+                method_parens(src, e, written, input.type_text(t), mut diags)
+                return null
+            }
+        }
         w.refused = "a field of a record outside the supported plain data or owning-part slice"
         return BodyError.OutsideSlice
     }
@@ -714,18 +894,8 @@ fn (w: mut BodyWorkspace)->no_field(
         return
     }
     let callee: Callee = input.attached[usize(k)]
-    if !write && callee.method_without_parens() {
-        let end: u32 = written.start + u32(name.len())
-        let call: String = "${src.text[usize(e.start)..<usize(end)]}()"
-        let piece = diag::Piece{ start: e.start, end: end, text: call.clone(), .. }
-        diags->add_edit(
-            src,
-            written.start,
-            "method-parens",
-            "`${name}` is a method of `${record}`, not a field: a method call needs parentheses",
-            "write `${call}`",
-            List<diag::Piece>.from([own piece]),
-        )
+    if !write && callee.method_without_parens() && input.reaches_member(src, callee.access) {
+        method_parens(src, e, written, record, mut diags)
         return
     }
     let fix: String
@@ -740,6 +910,30 @@ fn (w: mut BodyWorkspace)->no_field(
         "not-a-field",
         "`${name}` is a function attached to `${record}`, not a field",
         own fix,
+    )
+}
+
+fn length_member(name: String) bool {
+    return name == "len" || name == "length" || name == "size" || name == "count"
+}
+
+fn method_parens(
+    src: diag::Source,
+    e: ast::Expr,
+    written: ast::Name,
+    record: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = written.text(src)
+    let end: u32 = written.start + u32(name.len())
+    let call: String = "${src.text[usize(e.start)..<usize(end)]}()"
+    diags->add_edit(
+        src,
+        written.start,
+        "method-parens",
+        "`${name}` is a method of `${record}`, not a field: a method call needs parentheses",
+        "write `${call}`",
+        List<diag::Piece>.from([diag::Piece{ start: e.start, end: end, text: own call, .. }]),
     )
 }
 
@@ -872,6 +1066,11 @@ fn (w: mut BodyWorkspace)->method_call(
             let copy: ?CallStart = try w->type_copy(src, arena, input, node, line, mut diags)
             if copy != null {
                 return w->habit_started(mut out, arena, copy, line)
+            }
+            let receiver: ?String = w.unshadowed_receiver(src, arena, input, object)
+            let at: u32 = arena.expr(object.strip_parens(arena)).start
+            if receiver != null && std_only_type(src, input, at, receiver, mut diags) {
+                return w->habit_started(mut out, arena, CallStart.Failed, line)
             }
             let installed: ?CallRef = try w->static_installed(src, arena, mut input, node)
             if installed != null {
@@ -1420,6 +1619,25 @@ fn (w: mut BodyWorkspace)->method_on(
         s = nominal
     }
     // `format` and `hash` have compiler-derived implementations.
+    if (
+        name == "hash"
+        && (scalar(t) || t == checked::STRING)
+        && !line
+        && written_call_types(arena, node) == null
+        && call_args(arena, node).len() == 0
+        && own_mark(arena, receiver_of(arena, node)) == null
+    ) {
+        let hash: checked::ExprId = out->add_expr(
+            checked::Expr{
+                type: checked::TYPE_U64,
+                kind: checked::ExprKind.Hash{ operand: v, loc: w.loc(src, written.start) },
+                ..
+            },
+        )
+        try w->fits(out, arena, node, hash, want)
+        value.* = hash
+        return
+    }
     if name == "format" || name == "hash" {
         w.refused = "a call of `format` or `hash`"
         return BodyError.OutsideSlice
