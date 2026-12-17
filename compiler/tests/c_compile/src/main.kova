@@ -1,0 +1,165 @@
+//! Compare the same manifest's cold compiler invocations and products.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    let root: String = args[1]
+    let here: c_table::Target = c_build::host_target()
+    if (
+        here.os != c_table::Os.Linux
+        || here.arch != c_table::Arch.X8664
+        || host::find_program(["PATH=/usr/bin"], "gcc", io) == null
+    ) {
+        for row in [
+            "success/z_first.c.argv",
+            "success/a_second.c.argv",
+            "success/z_first.c.env",
+            "success/a_second.c.env",
+            "success/z_first.c.o",
+            "success/a_second.c.o",
+            "success/order",
+            "both_bad/z_first.c.argv",
+            "both_bad/a_second.c.argv",
+            "both_bad/z_first.c.env",
+            "both_bad/a_second.c.env",
+            "both_bad/first.stderr",
+        ] {
+            try stdout::print("skip ${row}: needs Linux x86-64 and the system GCC driver\n", io)
+        }
+        try stdout::print("C compile: 12 expected, 0 matched, 12 skipped, 0 unmatched\n", io)
+        return
+    }
+    let good: usize = try compare_case(root, "success", io)
+    let bad: usize = try compare_case(root, "both_bad", io)
+    if good != 7 || bad != 5 {
+        panic("the C compile receipt did not compare all populated rows")
+    }
+    try stdout::print(
+        "C compile: ${good + bad} expected, ${good + bad} matched, 0 skipped, 0 unmatched; 5 tamper controls\n",
+        io,
+    )
+}
+
+fn compare_case(root: String, case: String, io: std::Io) usize!std::IoError {
+    let work = "${root}/${case}"
+    let package_path = "${work}/package"
+    let port = "${work}/capture"
+    let ref = "${work}/reference"
+    let input: diag::Source = diag::Source.init(
+        "kova.toml",
+        try read("${package_path}/kova.toml", io),
+    )
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let manifest: ?package::Manifest = package::parse(package_path, own input, mut diags, io)
+    if manifest == null || manifest.c.sources.len() != 2 {
+        panic("the C compile receipt must parse two sources")
+    }
+    // The reference receives the effective map. Give the port earlier assignments
+    // too, to exercise selection and forwarding against the same effective inputs.
+    var env = List<String>.from(["PATH=/wrong-path", "CC=wrong-cc"])
+    let settings: String = try read("${work}/environment", io)
+    for entry in settings.split("\0") {
+        env->push(entry.clone())
+    }
+    let cc: List<String> = try host::c_command(env, false, false, false, io)
+    let flags = c_build::Flags{ cc: own cc, release: false, .. }
+    var batch = c_build::Objects.new("${work}/port-out", own env)
+    let done: c_build::BatchResult!c_build::CompileError = kova_selfhost::compile_package_sources(
+        manifest,
+        flags,
+        mut batch,
+        io,
+    )
+    if done.error != null {
+        panic("couldn't compile ${case}: ${done.error}")
+    }
+    let result: c_build::BatchResult = own done
+    var rows: usize = 0
+    for i, item in manifest.c.sources {
+        for kind in ["argv", "env"] {
+            let actual: String = try read("${port}/${item.value}.${kind}", io)
+            try equal_row(actual, "${ref}/${item.value}.${kind}", io)
+            rows += 1
+            if case == "success" && i == 0 {
+                try reject_row(actual, "${ref}/bad.${kind}", io)
+            }
+        }
+    }
+    match result {
+        c_build::BatchResult.Made => {
+            if case != "success" || result.objects.len() != manifest.c.sources.len() {
+                panic("unexpected object results for ${case}")
+            }
+            var order = ""
+            for i, object in result.objects {
+                let contents: String = try read(object.path, io)
+                let item: package::Citem = manifest.c.sources[i]
+                try equal_row(contents, "${ref}/${item.value}.o", io)
+                if i == 0 {
+                    try reject_row(contents, "${ref}/bad.o", io)
+                } else {
+                    order->append("\0")
+                }
+                // Bind the actual object returned in this slot to the source
+                // whose compiler call wrote it, without consulting the link row.
+                let source: String = try source_for(object.path, manifest.c, port, io)
+                order->append(source)
+                rows += 1
+            }
+            try equal_row(order, "${ref}/order", io)
+            try reject_row(order, "${ref}/bad.order", io)
+            rows += 1
+        }
+        c_build::BatchResult.Rejected => {
+            if case != "both_bad" {
+                panic("expected two objects: ${result.text}")
+            }
+            try equal_row(result.text, "${ref}/first.stderr", io)
+            try reject_row(result.text, "${ref}/bad.stderr", io)
+            rows += 1
+        }
+    }
+    return rows
+}
+
+fn source_for(path: String, c: package::Ctable, record: String, io: std::Io) String!std::IoError {
+    for source in c.sources {
+        if (try read("${record}/${source.value}.path", io)) == path {
+            return source.value.clone()
+        }
+    }
+    panic("compiled object has no recorded launch: ${path}")
+}
+
+fn equal_row(actual: String, path: String, io: std::Io) !std::IoError {
+    if !(try row_matches(actual, path, io)) {
+        if path.ends_with(".stderr") || path.ends_with(".argv") || path.ends_with(".env") {
+            let expected: String = try read(path, io)
+            try stdout::print("${path}\n--- Zig:\n${expected}\n--- port:\n${actual}\n", io)
+        }
+        panic("unmatched C compilation row ${path}")
+    }
+}
+
+fn reject_row(actual: String, path: String, io: std::Io) !std::IoError {
+    if try row_matches(actual, path, io) {
+        panic("the comparison accepted a tampered row ${path}")
+    }
+}
+
+fn row_matches(actual: String, path: String, io: std::Io) bool!std::IoError {
+    return (try read(path, io)) == actual
+}
+
+fn read(path: String, io: std::Io) String!std::IoError {
+    var f: fs::FileReader = try fs::FileReader.open(path, io)
+    return try f->read_all(4 << 20, io)
+}

@@ -1,0 +1,139 @@
+//! Find the tools used by native system links.
+
+import std
+import std::ascii
+import std::fs
+import std::path
+import kova_selfhost::target
+
+pub fn is_clang_driver(program: String) bool {
+    let name: String = path::basename(program)
+    if name == "clang" {
+        return true
+    }
+    let prefix: String = "clang-"
+    if !name.starts_with(prefix) || name.len() == prefix.len() {
+        return false
+    }
+    for b in name[prefix.len()..].bytes() {
+        if !ascii::is_digit(b) {
+            return false
+        }
+    }
+    return true
+}
+
+/// Choose the base command before a compile changes working directories. Root
+/// an explicit relative path here; a bare name is resolved at launch.
+pub fn c_command(
+    env: []String,
+    release: bool,
+    force_clang: bool,
+    prefer_clang: bool,
+    io: std::Io,
+) List<String>!std::IoError {
+    let configured: String = tool_env_value(env, "CC") ?? ""
+    var argv = List<String>.new()
+    for word in configured.split(" ") {
+        if word != "" {
+            argv->push(word.clone())
+        }
+    }
+    if force_clang || (prefer_clang && (argv.len() == 0 || !is_clang_driver(argv[0]))) {
+        argv->clear()
+        argv->push("clang")
+    } else if argv.len() == 0 {
+        if !release && find_program(env, "clang", io) != null {
+            argv->push("clang")
+        } else {
+            argv->push("cc")
+        }
+    }
+    if argv[0].contains("/") && !argv[0].starts_with("/") {
+        let here: String = try fs::cwd(io)
+        argv[0] = "${here}/${argv[0]}"
+    }
+    return argv
+}
+
+/// The executable `options` select, without changing argv[0]. `posix_spawnp`
+/// searches the parent's PATH even when the child gets a different environment.
+pub fn resolve_tool(program: String, options: RunOptions, io: std::Io) String!RunError {
+    if program.starts_with("/") {
+        return program.clone()
+    }
+    var cwd: String = options.cwd.clone()
+    if cwd == "" || !cwd.starts_with("/") {
+        let here: String!std::IoError = fs::cwd(io)
+        if here.error != null {
+            return RunError.System{ errno: 2 }
+        }
+        if cwd == "" {
+            cwd = here.clone()
+        } else {
+            cwd = "${here}/${cwd}"
+        }
+    }
+    if program.contains("/") {
+        return "${cwd}/${program}"
+    }
+    let entries: List<String>
+    if options.env == null {
+        entries = environment()
+    } else {
+        entries = options.env.clone()
+    }
+    let search: String = tool_env_value(entries, "PATH") ?? "/usr/local/bin:/bin:/usr/bin"
+    let found: ?String = find_on_path(search, program, cwd, io)
+    if found == null {
+        return RunError.System{ errno: 2 }
+    }
+    return found
+}
+
+/// Linux's C compile resolves a bare driver on the child's PATH from the
+/// launch directory. GCC uses that spelling in argv[0] to find its helpers.
+pub fn run_c_compile(argv: []String, options: RunOptions, io: std::Io) RunResult!RunError {
+    if runs_on_linux() && !argv[0].contains("/") {
+        let entries: []String
+        let inherited: List<String>
+        if options.env == null {
+            inherited = environment()
+            entries = inherited
+        } else {
+            entries = options.env
+        }
+        let found: ?String = find_program(entries, argv[0], io)
+        if found == null {
+            return RunError.System{ errno: 2 }
+        }
+        var resolved = List<String>.from([found.clone()])
+        target::append_c_flags(mut resolved, argv[1..])
+        return try run_resolved_tool(resolved, found, options)
+    }
+    return try run_tool(argv, options, io)
+}
+
+/// A link or other tool launch keeps the caller's argv spelling.
+pub fn run_tool(argv: []String, options: RunOptions, io: std::Io) RunResult!RunError {
+    let exe: String = try resolve_tool(argv[0], options, io)
+    return try run_resolved_tool(argv, exe, options)
+}
+
+pub fn run_resolved_tool(argv: []String, exe: String, options: RunOptions) RunResult!RunError {
+    var trace = IncludeTrace{ .. }
+    return try run_process(argv, options, exe, false, mut trace)
+}
+
+/// The command before an archive path and the ordered paths of its members.
+pub fn archive_command(os: target::Os, env: []String, io: std::Io) ?List<String> {
+    if os == target::Os.Macos {
+        return List<String>.from(["/usr/bin/libtool", "-static", "-D", "-o"])
+    }
+    for tool in ["ar", "llvm-ar"] {
+        if find_program(env, tool, io) != null {
+            return List<String>.from([tool.clone(), "rcsD"])
+        }
+    }
+    return null
+}

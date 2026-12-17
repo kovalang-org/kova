@@ -1,0 +1,344 @@
+//! Compile each C translation unit with its own cwd and preserve input-slot order.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+pub enum Flavor implements std::Equality {
+    Package,
+    Side,
+    Std,
+}
+
+/// A single source specification. A dependency uses its display prefix as a
+/// build-local link, so compiler diagnostics show that prefix, not its cache path.
+pub struct SourceJob {
+    pub dir: String,
+    pub path: String,
+    pub shown: ?String = null,
+    pub generated: bool = false,
+    pub flags: List<String> = List<String>.new(),
+}
+
+pub struct Flags {
+    pub cc: List<String>,
+    pub machine: List<String> = List<String>.new(),
+    pub release: bool,
+    pub sanitizer: core::Sanitizer = core::Sanitizer.None,
+    pub library: bool = false,
+}
+
+fn (flags: Flags).add_sanitizer(words: mut List<String>) {
+    match flags.sanitizer {
+        core::Sanitizer.None => {}
+        core::Sanitizer.Address => target::append_c_flags(mut words, target::C_ADDRESS)
+        core::Sanitizer.Thread => target::append_c_flags(mut words, target::C_THREAD)
+    }
+}
+
+pub fn (flags: Flags).link_words() List<String> {
+    var words: List<String> = flags.cc.clone()
+    target::append_c_flags(mut words, flags.machine)
+    if flags.release {
+        target::append_c_flags(mut words, target::C_RELEASE)
+    } else {
+        target::append_c_flags(mut words, target::C_DEV)
+    }
+    target::append_c_flags(mut words, target::C_OBJECT)
+    flags.add_sanitizer(mut words)
+    return words
+}
+
+pub fn (flags: Flags).object_words(flavor: Flavor) List<String> {
+    if flavor == Flavor.Std {
+        var words: List<String> = flags.cc.clone()
+        target::append_c_flags(mut words, target::C_STD)
+        target::append_c_flags(mut words, flags.machine)
+        flags.add_sanitizer(mut words)
+        words->push("-pthread")
+        if flags.library {
+            words->push("-fPIC")
+        } else {
+            words->push("-fPIE")
+        }
+        return words
+    }
+    var words: List<String> = flags.link_words()
+    if flavor == Flavor.Side {
+        target::append_c_flags(mut words, target::C_SUPPORT)
+    }
+    if flags.library {
+        words->push("-fvisibility=hidden")
+    }
+    return words
+}
+
+pub fn (source: SourceJob).words(prefix: []String) List<String> {
+    var words = List<String>.new()
+    target::append_c_flags(mut words, prefix)
+    target::append_c_flags(mut words, source.flags)
+    words->push("-w")
+    if source.shown != null {
+        words->push("-I${source.shown}")
+        words->push("-c")
+        words->push("${source.shown}/${source.path}")
+    } else {
+        if !source.generated {
+            words->push("-I.")
+        }
+        words->push("-c")
+        words->push(source.path.clone())
+    }
+    return words
+}
+
+pub enum CompileError implements std::Error, std::Equality {
+    File {
+        why: std::IoError,
+    },
+    Tool {
+        why: host::RunError,
+    },
+}
+
+pub struct CompiledObject {
+    pub path: String,
+    /// Absolute paths, in the order written by the compiler's dependency rule.
+    pub inputs: List<String>,
+    pub cached: bool = false,
+}
+
+pub enum CompileResult {
+    Made {
+        object: CompiledObject,
+    },
+    Rejected {
+        text: String,
+    },
+}
+
+pub enum BatchResult {
+    Made {
+        objects: List<CompiledObject>,
+    },
+    Rejected {
+        source: usize,
+        text: String,
+    },
+}
+
+/// One counter for all the batches in a single build. `dir` is absolute and
+/// private to the build; no compile or link writes into a source tree.
+pub struct Objects {
+    pub dir: String,
+    pub env: List<String>,
+    next: usize = 0,
+}
+
+pub fn Objects.new(dir: own String, env: own List<String>) Objects {
+    return Objects{ dir: own dir, env: own env, .. }
+}
+
+pub fn (batch: mut Objects)->compile(
+    prefix: []String,
+    sources: []SourceJob,
+    io: std::Io,
+) BatchResult!CompileError {
+    var objects = List<CompiledObject>.new()
+    var first: ?BatchResult = null
+    for i, source in sources {
+        let result: CompileResult = try batch->one(prefix, source, io)
+        match result {
+            CompileResult.Made => objects->push(own result.object)
+            CompileResult.Rejected => {
+                if first == null {
+                    first = BatchResult.Rejected{ source: i, text: own result.text }
+                }
+            }
+        }
+    }
+    if first != null {
+        return first
+    }
+    return BatchResult.Made{ objects: own objects }
+}
+
+pub fn (batch: mut Objects)->one(
+    prefix: []String,
+    source: SourceJob,
+    io: std::Io,
+) CompileResult!CompileError {
+    let prepared: String!std::IoError = source.working_dir(batch.dir, io)
+    if prepared.error != null {
+        return CompileError.File{ why: prepared.error }
+    }
+    let cwd: String = own prepared
+    let out = "${batch.dir}/.loose-${batch.next}.o"
+    batch.next += 1
+    let deps = "${out}.d"
+    let words: List<String> = source.words(prefix)
+    var argv: List<String> = words.clone()
+    let exe: String = path::basename(words[0])
+    var env: List<String> = batch.env.clone()
+    // The same source and debug paths as a system C build, with only the
+    // compiler's cwd spelling virtualized. User-supplied path flags are not rewritten.
+    if host::include_trace_supported() {
+        let here: String
+        if exe == "cc" || exe == "gcc" || host::is_clang_driver(exe) {
+            here = host::TRACE_VIRTUAL_CWD
+        } else {
+            here = cwd.clone()
+        }
+        if !here.contains("=") {
+            argv->push("-ffile-prefix-map=${here}=.")
+            env->push("PWD=${here}")
+        }
+    }
+    argv->push("-o")
+    argv->push(out.clone())
+    argv->push("-MD")
+    argv->push("-MF")
+    argv->push(deps.clone())
+    let options = host::RunOptions{ cwd: cwd.clone(), env: own env, .. }
+    let ran: host::RunResult!host::RunError = host::run_c_compile(argv, options, io)
+    if ran.error != null {
+        return CompileError.Tool{ why: ran.error }
+    }
+    let result: host::RunResult = own ran
+    if result.term != host::Term.Exited{ code: 0 } {
+        var text = String.from(own result.stdout)
+        text->append(String.over(result.stderr))
+        return CompileResult.Rejected{ text: own text }
+    }
+    let inputs: List<String>!std::IoError = source.read_inputs(cwd, deps, out, io)
+    if inputs.error != null {
+        return CompileError.File{ why: inputs.error }
+    }
+    return CompileResult.Made{ object: CompiledObject{ path: own out, inputs: own inputs, .. } }
+}
+
+fn (source: SourceJob).working_dir(scratch: String, io: std::Io) String!std::IoError {
+    let working: String
+    if source.shown == null {
+        working = source.dir
+    } else {
+        working = scratch
+    }
+    let real: ?String = try fs::realpath(working, io)
+    if real == null {
+        return std::IoError.NotFound
+    }
+    if source.shown != null {
+        let dir: ?String = try fs::realpath(source.dir, io)
+        if dir == null {
+            return std::IoError.NotFound
+        }
+        let name: String = package::join(real, source.shown)
+        let linked: !std::IoError = fs::symlink(dir, name, io)
+        if linked.error != null {
+            if linked.error != std::IoError.AlreadyExists || (try fs::readlink(name, io)) != dir {
+                return linked.error
+            }
+        }
+    }
+    return real
+}
+
+fn (source: SourceJob).read_inputs(
+    cwd: String,
+    deps: String,
+    out: String,
+    io: std::Io,
+) List<String>!std::IoError {
+    let input: fs::FileReader!std::IoError = fs::FileReader.open(deps, io)
+    if input.error != null {
+        if input.error == std::IoError.NotFound && source.path.ends_with(".s") {
+            let primary: String
+            if source.shown == null {
+                primary = source.path
+            } else {
+                primary = package::join(source.shown, source.path)
+            }
+            return List<String>.from([source.input_path(cwd, primary)])
+        }
+        return input.error
+    }
+    var file: fs::FileReader = own input
+    let text: String = try file->read_all(usize.MAX, io)
+    var names: List<String> = dep_names(text, out)
+    for entry in mut names {
+        entry.* = source.input_path(cwd, entry)
+    }
+    return names
+}
+
+fn (source: SourceJob).input_path(cwd: String, name: String) String {
+    let absolute: String
+    let virtual: []u8 = host::TRACE_VIRTUAL_CWD
+    if is_within(virtual, name) {
+        absolute = "${cwd}${name[virtual.len()..]}"
+    } else if name.starts_with("/") {
+        absolute = name.clone()
+    } else {
+        absolute = package::join(cwd, name)
+    }
+    // Replace the build-local link before resolving '..' in the dependency name.
+    if source.shown != null {
+        let link: String = package::join(cwd, source.shown)
+        let local: ?[]u8 = local_name(link, absolute)
+        if local != null {
+            return path::clean(package::join(source.dir, String.over(local)))
+        }
+    }
+    return path::clean(absolute)
+}
+
+/// One make dependency rule by a C compiler. Space, `#` and `$` can be escaped;
+/// a continuation is layout, not a character of an input filename.
+fn dep_names(text: String, out: String) List<String> {
+    var i: usize = 0
+    if text.starts_with(out) {
+        i = out.len()
+    }
+    for i < text.len() && text[i] != ':' {
+        i += 1
+    }
+    i += 1
+    var names = List<String>.new()
+    var name = ""
+    for i < text.len() {
+        let ch: u8 = text[i]
+        let next: u8
+        if i + 1 < text.len() {
+            next = text[i + 1]
+        } else {
+            next = 0
+        }
+        i += 1
+        if (ch == '\\' && (next == ' ' || next == '#')) || (ch == '$' && next == '$') {
+            name->push(next)
+            i += 1
+        } else if ch == '\\' && next == '\n' {
+            i += 1
+            if name != "" {
+                names->push(own name)
+                name = ""
+            }
+        } else if ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' {
+            if name != "" {
+                names->push(own name)
+                name = ""
+            }
+        } else {
+            name->push(ch)
+        }
+    }
+    if name != "" {
+        names->push(own name)
+    }
+    return names
+}
