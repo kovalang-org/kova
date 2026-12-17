@@ -141,7 +141,7 @@ fn (w: mut BodyLowering)->descriptor_view(
         )
         let empty: ValueId = w->text_address([])
         pointer = w.graph->emit(Lane.Ptr, Op.Select{ cond: nonempty, yes: items, no: empty })
-    } else if w.graph.compact_copies {
+    } else if w.graph.compact_copies || ty.mode == checked::Mode.ItemRun {
         home = w.graph->storage(layout.extent().size, layout.extent().alignment)
     } else {
         home = w->reserve(ty, layout)
@@ -151,6 +151,47 @@ fn (w: mut BodyLowering)->descriptor_view(
     let count_at: ValueId = w->item_address(home, dest.count_offset)
     w->write(count_at, count)
     return array_repr(home, false, false)
+}
+
+fn item_operand_supported(items: ?checked::ItemAdaptation) bool {
+    if items == null {
+        return true
+    }
+    match items {
+        checked::ItemAdaptation.Forward => return true
+        checked::ItemAdaptation.Array => return items.items.owner == null
+        _ => return false
+    }
+}
+
+/// Pass a private copy of the carrier to the callee. The checked call edge
+/// hands off the items, not ownership of their storage.
+fn (w: mut BodyLowering)->item_run_operand(
+    m: checked::Module,
+    row: checked::Boundary,
+    input: checked::ValueRow,
+    mode: checked::Mode,
+    value: Repr,
+    plan: BodyPlan,
+) ValueId!LowerFault {
+    if (
+        !item_operand_supported(row.items)
+        || row.adjustment != checked::Adjustment.Take
+        // A moved binding still reads the slice's value representation.
+        || (input.mode != checked::Mode.ItemRun && input.mode != checked::Mode.Value)
+        || mode != checked::Mode.ItemRun
+    ) {
+        return Form.CallOperand.unsupported()
+    }
+    let source: ?ValueId = value.address()
+    let layout: ?Layout = w->value_layout(m, plan, input.source, mode)
+    if source == null || layout == null {
+        return Form.Layout.unsupported()
+    }
+    let ty = checked::ValueType{ source: input.source, mode: mode }
+    let home: ValueId = w->reserve(ty, layout)
+    w->copy_bytes(home, source, layout.extent())
+    return home
 }
 
 /// A borrowed literal stores a same-sized read view when the item has one.

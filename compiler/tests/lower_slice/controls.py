@@ -57,7 +57,8 @@ def witness_row(tape, source, witness):
             raise SystemExit("a written witness needs its source file")
         lexical = witness.startswith("closure/")
         name = witness.removeprefix("closure/")
-        pattern = rb"\bfn (?:\([^\n]*\)(?:\.|->))?" + re.escape(name.encode()) + rb"\("
+        receiver = rb"(?:\([^\n]*\)(?:\.|->)|[A-Za-z_]\w*(?:<[^\n]+>)?\.)?"
+        pattern = rb"\bfn " + receiver + re.escape(name.encode()) + rb"\("
         spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
         file_name = source.name.encode()
         (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]

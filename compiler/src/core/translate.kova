@@ -297,6 +297,10 @@ enum LowerFrame {
         turn: ResultTurn,
     },
     PointerFree,
+    PlainClone {
+        occurrence: checked::OccId,
+        loc: checked::Loc,
+    },
     PointerMemory {
         turn: PointerMemory,
     },
@@ -902,6 +906,10 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.PointerMemory => {
             return try w->pointer_memory_next(m, body, mut cursor, plan, frame.turn, v)
         }
+        LowerFrame.PlainClone => {
+            let value: Repr = try w->plain_clone(m, body, plan, frame.occurrence, frame.loc, v)
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
+        }
         LowerFrame.PointerOffset, LowerFrame.PointerRead => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
@@ -1232,6 +1240,23 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.Ok, checked::ExprKind.Fail => {
             return try w->result_turn(m, body, mut cursor, plan, at, fact, node.kind)
         }
+        checked::ExprKind.PtrTryFillBytes => {
+            try w->pointer_memory_start(
+                m,
+                body,
+                cursor,
+                at,
+                PointerMemoryKind.Fill{ seed: node.kind.seed, loc: node.kind.loc },
+                node.kind.ptr,
+                node.kind.count,
+            )
+            return null
+        }
+        checked::ExprKind.Clone => {
+            w.frames->push(LowerFrame.PlainClone{ occurrence: at, loc: node.kind.loc })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
         checked::ExprKind.PtrResize => {
             try w->pointer_memory_start(
                 m,
@@ -1455,6 +1480,25 @@ fn (w: mut BodyLowering)->expression(
             }
             w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
             w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+            return null
+        }
+        checked::ExprKind.OwnItems => {
+            let child: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: cursor.next },
+            )
+            let run: ?RunLayout = w.types->lower_run(m, child.source, child.mode)
+            if (
+                fact.mode != checked::Mode.ItemRun
+                || run == null
+                || run.inline_count == null
+                || needs_drop(m, plan, run.item)
+            ) {
+                return Form.CallOperand.unsupported()
+            }
+            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
             return null
         }
         checked::ExprKind.ArraySlice => {

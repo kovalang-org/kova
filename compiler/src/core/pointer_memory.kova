@@ -1,6 +1,7 @@
 //! Operations on the backing allocation and initialized items of a raw run.
 //! The operations move bytes; the checked points move the cleanup duty.
 
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::target
 
@@ -10,6 +11,10 @@ enum PointerMemoryKind {
     },
     Move {
         count: checked::ExprId,
+    },
+    Fill {
+        seed: checked::ExprId,
+        loc: checked::Loc,
     },
     Write {
         loc: ?checked::LocId,
@@ -116,6 +121,40 @@ fn (w: mut BodyLowering)->pointer_memory_next(
             let bytes: ValueId = w->pointer_bytes(n, extent.size)
             w->move_bytes(first, second, bytes)
         }
+        PointerMemoryKind.Fill => {
+            let count: ?ValueId = turn.second
+            if count == null {
+                let seed: checked::ValueRow = try value_of(
+                    m.bodies,
+                    body,
+                    checked::OccId{ index: cursor.next },
+                )
+                if seed.source != turn.item {
+                    return LowerFault.BadFacts
+                }
+                var next: PointerMemory = turn
+                next.second = try w->lane_of(WORD, value)
+                w.frames->push(LowerFrame.PointerMemory{ turn: next })
+                w.frames->push(LowerFrame.Expr{ expr: kind.seed, place: false })
+                return null
+            }
+            let filled: ValueId = try w->try_fill_bytes(
+                m.bodies,
+                turn.item,
+                first,
+                count,
+                value,
+                kind.loc,
+            )
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                turn.site,
+                plan,
+                Repr.Lane{ value: filled },
+            )
+        }
         PointerMemoryKind.Write => {
             let layout: ?Layout = w->value_layout(m, plan, turn.item, checked::Mode.Value)
             if layout == null {
@@ -164,16 +203,66 @@ fn (w: mut BodyLowering)->pointer_bytes(n: ValueId, stride: u32) ValueId {
     return w->arithmetic(WORD, Arithmetic.Mul, [n, size])
 }
 
-/// Use memmove even for overlapping runs, but never pass empty runs' pointers
-/// to it: neither pointer has to designate storage if there are no bytes.
+/// A byte fill is a copy only for built-in scalars with a uniform byte
+/// representation. Compare bits so that negative floating zero is not a
+/// candidate for a zero fill.
+fn (w: mut BodyLowering)->try_fill_bytes(
+    b: checked::Bodies,
+    item: checked::Type,
+    to: ValueId,
+    count: ValueId,
+    seed: Repr,
+    at: checked::Loc,
+) ValueId!LowerFault {
+    let lane: ?Lane = scalar_lane(item)
+    if lane == null {
+        return w.graph->constant(Lane.Bool, 0)
+    }
+    let raw: ValueId = try w->lane_of(lane, seed)
+    let bits: ValueId
+    if lane.is_float() {
+        bits = w.graph->emit(lane.float_bits(), Op.Bitcast{ value: raw })
+    } else {
+        bits = raw
+    }
+    let byte: ValueId = w.graph->emit(STATUS, Op.Convert{ value: bits })
+    let fill_arg: ValueId = w.graph->emit(
+        Lane.Int{ bits: 32, signed: true },
+        Op.Convert{ value: byte },
+    )
+    let width: u32 = lane.bytes()
+    if width == 1 {
+        w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, count)
+        return w.graph->constant(Lane.Bool, 1)
+    }
+    let bit_lane: Lane = w.graph.lane(bits)
+    let broadcast: u64 = 0x0101010101010101
+    let pattern: u64 = broadcast >> u64(64 - width * 8)
+    let scale: ValueId = w.graph->constant(bit_lane, pattern)
+    let low: ValueId = w.graph->emit(bit_lane, Op.Convert{ value: byte })
+    let repeated: ValueId = w->arithmetic(bit_lane, Arithmetic.Mul, [low, scale])
+    let uniform: ValueId = w.graph->compare(Comparison.Eq, bits, repeated)
+    let done: BlockId = w.graph->when(uniform)
+    let stride: ValueId = w.graph->constant(WORD, u64(width))
+    let bytes: ValueId = try w->binary_lanes(b, ast::BinOp.Mul, [count, stride], at)
+    w->bulk_bytes(RUNTIME_MEMSET, to, fill_arg, bytes)
+    w.graph->close(done)
+    return uniform
+}
+
 fn (w: mut BodyLowering)->move_bytes(to: ValueId, from: ValueId, bytes: ValueId) {
+    w->bulk_bytes(RUNTIME_MEMMOVE, to, from, bytes)
+}
+
+/// An empty run's pointers do not have to designate storage.
+fn (w: mut BodyLowering)->bulk_bytes(op: u32, to: ValueId, from: ValueId, bytes: ValueId) {
     let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
     let empty: ValueId = w.graph->compare(Comparison.Eq, bytes, zero)
     let work: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
     w.graph->end(Term.Branch{ cond: empty, yes: done, no: work })
     w.graph->begin(work)
-    w->runtime_value(null, RUNTIME_MEMMOVE, [to, from, bytes])
+    w->runtime_value(null, op, [to, from, bytes])
     w.graph->close(done)
 }
 
