@@ -8,9 +8,12 @@
 //! calls. Every entry's body is scanned once, on one shared frame stack.
 //!
 //! This port plans the forms whose values are scalars, strings, slices,
-//! plain records and arrays, with direct calls between them, the cleanup
-//! recipes the bodies' facts ask for (`drop.kova`) and the display of an
-//! error `main` returns (`plan_display.kova`). A form outside them
+//! plain records and arrays, with direct calls between them (`plan_scan`,
+//! with operands in `plan_values`, owners in `plan_owner`, runs, text and
+//! pointers in `plan_runs`, `plan_text` and `plan_pointers`), std::os
+//! entries (`plan_os`), the cleanup recipes the bodies' facts ask for
+//! (`drop.kova`) and the display of an error `main` returns
+//! (`plan_display.kova`). A form outside them
 //! stops planning with `PlanFault.Unported`, which names it: the plan of
 //! such an image is not this port's to give, rather than a guess.
 
@@ -104,6 +107,51 @@ pub enum GapReason implements std::Equality {
     CleanupTargetLayout,
     ReplacementTargetType,
     PartialReplacementLayout,
+    InterfaceArgumentLayout,
+    ArgumentCopyLayout,
+    ArgumentBacking,
+    TemporaryOwnerDisposition,
+    EqualityOperandLayout,
+    EqualityOperandType,
+    WrittenOrderingOperandLayout,
+    MatchSubject,
+    OptionalMatchSubject,
+    BorrowedLiteralIndirectField,
+    ContiguousRunLayout,
+    ContiguousRunItemLayout,
+    DescriptorElementType,
+    BuiltInIterationLayout,
+    IterationItemLayout,
+    IterationChunkLayout,
+    ReversedItemIteration,
+    BorrowWithWriteBack,
+    BorrowErrorProjection,
+    AddressedErrorProjectionBacking,
+    IntrinsicSignature,
+    OsBindingSignature,
+    HexByteEntrySignature,
+    FormatRecipe,
+    LiteralFormatLayout,
+    FormatterAbi,
+    InterpolationOutputLayout,
+    FormatOutputLayout,
+    FunctionBackedCompoundAssignment,
+    AssignmentErrorProjection,
+    OutputBacking,
+    ParamFloat,
+    TypeConstant,
+    IfExpression,
+    OptionalNumericConversion,
+    OptionalPlaceFromCopy,
+    ForeignPointerOperandLayout,
+    ForeignPointerRetypeLayout,
+    PtrReadString,
+    PtrReadBytes,
+    RawAddressIntoCopiedView,
+    InlineArrayBackingProjection,
+    IterationArrayBackingProjection,
+    RunCopyErrorProjection,
+    RunCopyLayout,
 }
 
 /// A gap: what core can't build and where. `function` is the body it is in,
@@ -151,6 +199,10 @@ pub enum PlanForm implements std::Equality {
     Summaries,
     /// A display recipe that reaches itself, or a vector's.
     Display,
+    /// An equality or hash a recipe makes or a written `==` calls.
+    Key,
+    /// A clone of an owning value.
+    Clone,
 }
 
 pub fn (f: PlanForm).text() String {
@@ -170,6 +222,8 @@ pub fn (f: PlanForm).text() String {
         PlanForm.Operand => return "a projected operand or an item-run boundary"
         PlanForm.Summaries => return "replayed body summaries"
         PlanForm.Display => return "a display recipe not planned here"
+        PlanForm.Key => return "an equality or hash recipe"
+        PlanForm.Clone => return "a clone of an owning value"
     }
 }
 
@@ -214,6 +268,10 @@ pub struct Plan {
     pub display: DisplayBook = DisplayBook{ .. },
     /// Startup displays and cleans up the error `main` returns.
     pub root_error: bool = false,
+    /// Per open interpolation, whether a piece is a string's bytes.
+    text_pieces: List<bool> = List<bool>.new(),
+    /// The operand the body's `return` being scanned gives back.
+    output_input: ?checked::OccId = null,
     /// Recipes discovery enumerated without planning them, in order.
     discovery: List<String> = List<String>.new(),
 }
@@ -387,6 +445,8 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
     p.display->clear()
     p.root_error = false
     p.discovery->clear()
+    p.text_pieces->clear()
+    p.output_input = null
     p.prefix_functions->clear()
     for i, row in m.prefix_function_rows() {
         p.prefix_functions->put(row.slot, u32(i))
@@ -514,7 +574,13 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
     let slot: u32 = p.entries[usize(e)].function
     let f: checked::Function = try p.function_row(m, slot)
     p.entries[usize(e)].dev_operator = p.settings.dev_operators && f.declared_operator
-    if f.pack_flags != null || f.dispatch || (f.runtime != null && !f.generic) || heap_check(m, f) {
+    if f.pack_flags != null {
+        return p.unported(PlanForm.RecipeEntry)
+    }
+    if f.runtime == checked::Runtime.Os && !f.generic {
+        return try p->os_entry(m, e, f)
+    }
+    if f.dispatch || (f.runtime != null && !f.generic) || heap_check(m, f) {
         return p.unported(PlanForm.RecipeEntry)
     }
     if f.generic {
@@ -546,7 +612,7 @@ fn (p: mut Plan)->plan_entry(m: checked::Module, e: u32) !PlanFault {
         checked::ValueType{ source: ret, mode: template.signature.result.mode },
     )
     p.entries[usize(e)].result_home = result != null && result.is_home()
-    let shape: ?u32 = try p->entry_shape(m, facts, template, ret)
+    let shape: ?u32 = try p->entry_shape(m, facts, template, ret, p.settings.transport)
     p.entries[usize(e)].shape = shape
     if shape == null {
         p->gap_entry(slot, GapReason.EntrySignature)
@@ -581,14 +647,19 @@ fn (p: mut Plan)->gap_entry(function: u32, reason: GapReason) {
 
 /// The private entry's lanes: a home result's address first, then each
 /// formal's lane; a lane result comes back as itself. Null where a formal
-/// or the result has no layout.
+/// or the result has no layout. A `transported` entry carries its small
+/// homes as lanes.
 fn (p: mut Plan)->entry_shape(
     m: checked::Module,
     facts: checked::Facts,
     template: checked::Template,
     ret: checked::Type,
+    transported: bool,
 ) ?u32!PlanFault {
     let sig: checked::Signature = template.signature
+    if sig.in_formal != null {
+        return p.unported(PlanForm.Anonymous)
+    }
     if sig.result_role != checked::ResultRole.Returned {
         return p.unported(PlanForm.Signature)
     }
@@ -632,11 +703,11 @@ fn (p: mut Plan)->entry_shape(
         }
         p.shapes.lanes->push(lane)
         // A transported image carries a small home formal as lanes.
-        if p.settings.transport && formal.is_home() {
+        if transported && formal.is_home() {
             return p.unported(PlanForm.Layout)
         }
     }
-    if p.settings.transport && home {
+    if transported && home {
         return p.unported(PlanForm.Layout)
     }
     let result_lane: ?Lane

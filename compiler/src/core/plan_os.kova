@@ -1,0 +1,97 @@
+//! The entries of `std::os` declarations whose bodies the runtime or core
+//! supplies, with their lanes from `os.kova`'s rows. A shim the runtime
+//! binds takes the declaration's own lanes, which must be the row's; a
+//! recipe core writes has the row's lanes whatever the
+//! declaration says. Any other `std::os` body is a gap.
+
+import kova_selfhost::checked
+
+/// The entry of `std::os` function `f`.
+fn (p: mut Plan)->os_entry(m: checked::Module, e: u32, f: checked::Function) !PlanFault {
+    let slot: u32 = p.entries[usize(e)].function
+    let name: []u8 = m.text(f.name)
+    let row: checked::Body = m.bodies.body(f.body)
+    // UTF-8 counts and decoding are runtime calls with the declared lanes.
+    let leaf: bool = os_leaf_recipe(name) != null
+    let os: ?OsRow = os_row(name)
+    if os == null && !leaf {
+        p->gap_entry(slot, GapReason.EntryRecipe)
+        return
+    }
+    if os != null && !os.uses_declared_shape() {
+        if name == "append_hex_byte".bytes() {
+            let locals: []checked::Local = m.bodies.local_run(row.locals)
+            if f.ret != null || f.params != 2 || locals[1].type != checked::TYPE_U8 {
+                // Not the recipe's declaration: its body is unbound.
+                p->gap_entry(slot, GapReason.EntryRecipe)
+                return
+            }
+            if !locals[0].by_ref || locals[0].read_only || locals[0].type != checked::STRING {
+                p->gap_entry(slot, GapReason.HexByteEntrySignature)
+            }
+        }
+        p.entries[usize(e)].shape = p->row_shape(os)
+        return
+    }
+    let at: ?checked::FactsId = row.facts
+    if at == null {
+        if leaf {
+            p->gap_entry(slot, GapReason.IntrinsicSignature)
+            return
+        }
+        return p.bad()
+    }
+    let facts: checked::Facts = m.bodies.fact_rows().facts(at)
+    let template: checked::Template = m.bodies.fact_rows().template(facts.template)
+    let ret: checked::Type = f.ret ?? checked::VOID
+    let shape: ?u32 = try p->entry_shape(m, facts, template, ret, false)
+    let result: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: ret, mode: template.signature.result.mode },
+    )
+    if shape != null && (os == null || p.row_lanes(os, shape)) {
+        p.entries[usize(e)].shape = shape
+        p.entries[usize(e)].result_home = result != null && result.is_home()
+        return
+    }
+    if leaf {
+        p->gap_entry(slot, GapReason.IntrinsicSignature)
+    } else {
+        p->gap_entry(slot, GapReason.OsBindingSignature)
+    }
+}
+
+/// Whether prototype `shape` has the row's lanes: its inputs but the
+/// caller's site, and its result.
+fn (p: Plan).row_lanes(os: OsRow, shape: u32) bool {
+    let s: Shape = p.shapes.shape(shape)
+    let params: []Lane = p.shapes.param_lanes(s)
+    let inputs: List<Lane> = os.inputs()
+    if params.len() + 1 != inputs.len() || s.result != os.result_lane() {
+        return false
+    }
+    for k, lane in params {
+        if lane != inputs[k] {
+            return false
+        }
+    }
+    return true
+}
+
+/// A prototype of the row's lanes.
+fn (p: mut Plan)->row_shape(os: OsRow) u32 {
+    let inputs: List<Lane> = os.inputs()
+    let start = u32(p.shapes.lanes.len())
+    for k in 0..<(inputs.len() - 1) {
+        p.shapes.lanes->push(inputs[k])
+    }
+    let id = u32(p.shapes.rows.len())
+    p.shapes.rows->push(
+        Shape{
+            params: Run<Lane>{ start: start, count: u32(p.shapes.lanes.len()) - start },
+            result: os.result_lane(),
+            ..
+        },
+    )
+    return id
+}

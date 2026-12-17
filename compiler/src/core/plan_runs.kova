@@ -1,0 +1,253 @@
+//! Contiguous runs as planning reads them: a `String`'s bytes, an inline
+//! array's items, or a slice's or a `List`'s through its descriptor. The
+//! expressions and loops that read a run need its items laid out at a
+//! stride, and those that make a view of one need a descriptor of the
+//! same items.
+
+import std
+import kova_selfhost::checked
+
+/// A run's items and how they are held.
+struct RunLayout {
+    item: checked::ValueType,
+    strided: bool,
+    /// Items in place in an inline array, rather than behind a descriptor.
+    inline_: bool,
+}
+
+/// The run a value of `ty` holds; null where it holds none.
+fn (p: Plan).run_layout(m: checked::Module, ty: checked::ValueType) ?RunLayout!PlanFault {
+    if ty.source.is_optional() || ty.source.is_union() {
+        return null
+    }
+    let shape: ?RunShape = try p.run_shape(m, ty)
+    if shape == null {
+        return null
+    }
+    let named: ?u32 = ty.source.named_index()
+    let inline_: bool = named != null && (try p.type_row(m, named)).array != null
+    return RunLayout{ item: shape.item, strided: shape.strided, inline_: inline_ }
+}
+
+/// What an expression does with the run it reads.
+enum RunUse implements std::Equality {
+    /// `s.len`: counts it.
+    Length,
+    /// `a[i]`: reads an item in place.
+    Index,
+    /// `a[i..j]`: a view of some items.
+    Slice,
+    /// A view of all of them.
+    View,
+    /// An inline array's items as a slice.
+    ArrayView,
+}
+
+/// The run expression at `id` reads its operand, the next occurrence.
+fn (p: mut Plan)->run_operand(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    use: RunUse,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let source = checked::OccId{ index: c.next }
+    let operand: ?checked::ValueRow = rows.value(s.facts, source)
+    if operand == null {
+        return p.bad()
+    }
+    // Indexing reads the run in place; it makes no owner.
+    if use != RunUse.Index {
+        try p->require_owner_disposition(m, s, source)
+    }
+    let run: ?RunLayout = try p.run_layout(
+        m,
+        checked::ValueType{ source: operand.source, mode: operand.mode },
+    )
+    if run == null {
+        p->gap(s, id, GapReason.ContiguousRunLayout)
+        return
+    }
+    if !run.strided && (use == RunUse.Index || use == RunUse.Slice) {
+        p->gap(s, id, GapReason.ContiguousRunItemLayout)
+    }
+    if use != RunUse.Index && use != RunUse.Length {
+        let fact: ?checked::ValueRow = rows.value(s.facts, id)
+        if fact == null {
+            return p.bad()
+        }
+        let dest: ?RunLayout = try p.run_layout(
+            m,
+            checked::ValueType{ source: fact.source, mode: fact.mode },
+        )
+        if (
+            dest == null
+            || dest.inline_
+            || dest.item.source != run.item.source
+            || dest.item.mode != run.item.mode
+        ) {
+            p->gap(s, id, GapReason.DescriptorElementType)
+        }
+    }
+    if (
+        use == RunUse.ArrayView
+        && operand.backing == checked::Backing.Place
+        && !inline_place(rows, s.facts, operand.place)
+        && !try p.place_read(m, s, source, ReadRoute.Run)
+    ) {
+        p->gap(s, id, GapReason.InlineArrayBackingProjection)
+    }
+}
+
+/// A place whose address its resolver derives without evaluating an index
+/// again or borrowing a field of a transport copy.
+fn inline_place(rows: checked::FactRows, facts: checked::Facts, id: checked::PlaceId) bool {
+    var at: checked::PlaceId = id
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        match place {
+            checked::Place.Projected => {
+                let projection: checked::Projection = place.projection
+                match projection.step {
+                    checked::Step.Field => {}
+                    _ => return false
+                }
+                match projection.base {
+                    checked::ProjectionBase.Place => at = projection.base.place
+                    checked::ProjectionBase.Operand => return false
+                }
+            }
+            _ => return true
+        }
+    }
+}
+
+/// `for x in run`: its items at a stride, an array in place, and a chunk
+/// as a view of the same items.
+fn (p: mut Plan)->iteration(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    e: checked::Each,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let operand: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+    if operand == null {
+        return p.bad()
+    }
+    let run: ?RunLayout = try p.run_layout(
+        m,
+        checked::ValueType{ source: operand.source, mode: operand.mode },
+    )
+    if run == null {
+        p->gap(s, id, GapReason.BuiltInIterationLayout)
+    } else {
+        if !run.strided {
+            p->gap(s, id, GapReason.IterationItemLayout)
+        }
+        if (
+            run.inline_
+            && operand.backing == checked::Backing.Place
+            && !inline_place(rows, s.facts, operand.place)
+            && !try p.place_read(m, s, checked::OccId{ index: c.next }, ReadRoute.Run)
+        ) {
+            p->gap(s, id, GapReason.IterationArrayBackingProjection)
+        }
+        let item: ?u32 = e.item
+        if e.chunk != null && item != null {
+            let dest: ?checked::ValueRow = rows.value(s.facts, binding_occurrence(item))
+            if dest == null {
+                return p.bad()
+            }
+            let slice: ?RunLayout = try p.run_layout(
+                m,
+                checked::ValueType{ source: dest.source, mode: dest.mode },
+            )
+            if (
+                slice == null
+                || slice.inline_
+                || slice.item.source != run.item.source
+                || slice.item.mode != run.item.mode
+            ) {
+                p->gap(s, id, GapReason.IterationChunkLayout)
+            }
+        }
+    }
+    if e.reversed && e.chunk != null {
+        p->gap(s, id, GapReason.ReversedItemIteration)
+    }
+}
+
+/// `[x; n]`: items that own nothing are copies of the seed.
+fn (p: mut Plan)->array_fill(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(s.facts, id)
+    if fact == null {
+        return p.bad()
+    }
+    let run: ?RunLayout = try p.run_layout(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if run == null {
+        return
+    }
+    let seed = checked::OccId{ index: c.next }
+    try p->require_owner_disposition(m, s, seed)
+    let given: ?checked::ValueRow = rows.value(s.facts, seed)
+    if given == null {
+        return p.bad()
+    }
+    let fills: bool
+    if run.item.source.base() == checked::STRING {
+        fills = true
+    } else if !try p.needs_drop(m, run.item) {
+        fills = try p.installs(
+            m,
+            run.item,
+            checked::ValueType{ source: given.source, mode: given.mode },
+        )
+    } else {
+        // Owning items are clones of the seed.
+        return p.unported(PlanForm.Clone)
+    }
+    if !fills {
+        p->gap(s, id, GapReason.AggregateArrayFill)
+    }
+}
+
+/// `xs[a..<b] = src`: the source's items are the destination run's, at
+/// the same stride.
+fn (p: mut Plan)->run_copy(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    source: checked::OccId,
+    destination: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let a: ?checked::ValueRow = rows.value(s.facts, source)
+    let b: ?checked::ValueRow = rows.value(s.facts, destination)
+    if a == null || b == null {
+        return p.bad()
+    }
+    let from: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: a.source, mode: a.mode })
+    let to: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: b.source, mode: b.mode })
+    if (
+        from == null
+        || to == null
+        || !from.strided
+        || !to.strided
+        || from.item.source != to.item.source
+        || from.item.mode != to.item.mode
+    ) {
+        p->gap(s, site, GapReason.RunCopyLayout)
+    }
+}

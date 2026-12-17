@@ -47,8 +47,42 @@ enum ScanFrame {
         ordinal: u32,
         operand: checked::OccId,
     },
-    /// An assignment's place: its occurrence holds no computation here.
-    Destination,
+    /// An assignment's place: the call that makes it, if any, then the
+    /// indices of its path.
+    Destination {
+        bind: ?checked::ExprId,
+        path: checked::Run<checked::PathStep>,
+    },
+    /// Pieces of the interpolation at `site`, from `next`.
+    Pieces {
+        site: checked::OccId,
+        run: checked::Run<checked::Piece>,
+        next: u32,
+    },
+    /// After an interpolation's pieces; `out`: it writes to an output.
+    InterpEnd {
+        site: checked::OccId,
+        out: bool,
+    },
+    /// A run copy's destination, after its source at `source`.
+    CopyDestination {
+        site: checked::OccId,
+        source: checked::OccId,
+        path: checked::Run<checked::PathStep>,
+    },
+    /// The steps of a run copy's path from `next`: their indices, and a gap
+    /// for an error arm.
+    CopySteps {
+        site: checked::OccId,
+        path: checked::Run<checked::PathStep>,
+        next: u32,
+    },
+    /// After a run copy's place: both runs' items must be alike.
+    CopyCheck {
+        site: checked::OccId,
+        source: checked::OccId,
+        destination: checked::OccId,
+    },
     /// Leave a subtree: the cursor moves past what it didn't take.
     Finish {
         occurrence: checked::OccId,
@@ -85,6 +119,7 @@ fn (p: mut Plan)->scan(
         template: template,
         result: checked::ValueType{ source: ret, mode: template.signature.result.mode },
     }
+    p.output_input = null
     try p->scan_cleanup(m, s)
     for n in 0..<template.binding_count {
         let id = checked::OccId{ index: n + 1 }
@@ -664,8 +699,47 @@ fn (p: mut Plan)->walk(m: checked::Module, s: Scanned, c: mut ScanCursor, base: 
             }
             ScanFrame.Destination => {
                 let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
-                try p.finish(rows, s, mut c, id)
+                p.work->push(ScanFrame.Finish{ occurrence: id })
+                p->push_steps(m, frame.path)
+                let bind: ?checked::ExprId = frame.bind
+                if bind != null {
+                    p.work->push(ScanFrame.Expr{ expr: bind })
+                }
             }
+            ScanFrame.CopyDestination => {
+                let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Destination)
+                p.work->push(
+                    ScanFrame.CopyCheck{ site: frame.site, source: frame.source, destination: id },
+                )
+                p.work->push(ScanFrame.Finish{ occurrence: id })
+                p.work->push(ScanFrame.CopySteps{ site: frame.site, path: frame.path, next: 0 })
+            }
+            ScanFrame.CopySteps => {
+                if frame.next < frame.path.count {
+                    p.work->push(
+                        ScanFrame.CopySteps{
+                            site: frame.site,
+                            path: frame.path,
+                            next: frame.next + 1,
+                        },
+                    )
+                    let step: checked::PathStep = b.step_run(frame.path)[usize(frame.next)]
+                    match step {
+                        checked::PathStep.ErrorOf => {
+                            p->gap(s, frame.site, GapReason.RunCopyErrorProjection)
+                        }
+                        checked::PathStep.Item => {
+                            p.work->push(ScanFrame.Expr{ expr: step.at.index })
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ScanFrame.CopyCheck => {
+                try p->run_copy(m, s, frame.site, frame.source, frame.destination)
+            }
+            ScanFrame.Pieces => try p->piece(m, s, c, frame.site, frame.run, frame.next)
+            ScanFrame.InterpEnd => try p->interpolation_end(m, s, frame.site, frame.out)
             ScanFrame.Finish => try p.finish(rows, s, mut c, frame.occurrence)
         }
     }
@@ -696,22 +770,38 @@ fn (p: mut Plan)->statement(
         }
         checked::Stmt.Assign => {
             let a: checked::Assign = st.assign
-            if a.func != null || a.bind != null || a.path.count != 0 || a.type.is_lanes() {
-                return p.unported(PlanForm.Call)
+            if a.type.is_lanes() {
+                return p.unported(PlanForm.Expression)
             }
             let op: ?ast::BinOp = a.op
-            if op != null && !binary(op, scalar_lane(a.type)) {
-                p->gap(s, id, GapReason.CompoundAssignmentOpcode)
+            let func: ?u32 = a.func
+            if func != null {
+                p->request(func)
+                if !try p.compound_call(m, s, id, a, func) {
+                    p->gap(s, id, GapReason.FunctionBackedCompoundAssignment)
+                }
+            } else if op != null {
+                let lane: ?Lane = scalar_lane(a.type)
+                if lane == null || !binary(op, lane) {
+                    p->gap(s, id, GapReason.CompoundAssignmentOpcode)
+                }
+            }
+            for step in m.bodies.step_run(a.path) {
+                match step {
+                    checked::PathStep.ErrorOf => p->gap(s, id, GapReason.AssignmentErrorProjection)
+                    _ => {}
+                }
             }
             try p->check_boundary(m, s, id, 0, checked::BoundaryRole.Store)
-            // `=` works out the value before the place; `op=` reads the
-            // place first.
-            if op == null {
-                p.work->push(ScanFrame.Destination)
+            // `=` works out the value before the place, as does an update
+            // of a place a call makes; `op=` reads the place first.
+            let destination = ScanFrame.Destination{ bind: a.bind, path: a.path }
+            if op == null || a.bind != null {
+                p.work->push(destination)
                 p.work->push(ScanFrame.Expr{ expr: a.value })
             } else {
                 p.work->push(ScanFrame.Expr{ expr: a.value })
-                p.work->push(ScanFrame.Destination)
+                p.work->push(destination)
             }
         }
         checked::Stmt.Call => try p->call(m, s, mut c, st.call)
@@ -744,8 +834,175 @@ fn (p: mut Plan)->statement(
             }
         }
         checked::Stmt.Block => p.work->push(ScanFrame.Block{ stmts: st.stmts })
+        checked::Stmt.CopyRun => {
+            let copy: checked::CopyRun = st.copy
+            let end: ?checked::ExprId = copy.end
+            if end != null {
+                p.work->push(ScanFrame.Expr{ expr: end })
+            }
+            let start: ?checked::ExprId = copy.start
+            if start != null {
+                p.work->push(ScanFrame.Expr{ expr: start })
+            }
+            p.work->push(
+                ScanFrame.CopyDestination{
+                    site: id,
+                    source: checked::OccId{ index: c.next },
+                    path: copy.path,
+                },
+            )
+            p.work->push(ScanFrame.Expr{ expr: copy.src })
+        }
+        checked::Stmt.PtrWrite => p->push_pair(st.ptr, st.value)
+        checked::Stmt.PtrFree => p.work->push(ScanFrame.Expr{ expr: st.ptr })
+        checked::Stmt.PtrCopy => {
+            p.work->push(ScanFrame.Expr{ expr: st.count })
+            p->push_pair(st.to, st.from)
+        }
+        checked::Stmt.Range => {
+            let r: checked::RangeLoop = st.range
+            p.work->push(ScanFrame.Block{ stmts: r.body })
+            p.work->push(ScanFrame.Expr{ expr: r.end })
+            p.work->push(ScanFrame.Expr{ expr: r.start })
+        }
+        checked::Stmt.Each => {
+            let e: checked::Each = st.each
+            try p->iteration(m, s, c, id, e)
+            let chunk: ?checked::ExprId = e.chunk
+            if chunk != null {
+                p.work->push(ScanFrame.Expr{ expr: chunk })
+            }
+            p.work->push(ScanFrame.Block{ stmts: e.body })
+            p.work->push(ScanFrame.Expr{ expr: e.list })
+        }
+        checked::Stmt.Match => {
+            let mt: checked::Match = st.match_
+            try p->match_subject(m, s, c, id, mt)
+            let none: ?checked::BlockId = mt.null_block
+            if none != null {
+                p.work->push(
+                    ScanFrame.Blocks{
+                        run: checked::Run<checked::Block>{ start: none.index, count: 1 },
+                        next: 0,
+                    },
+                )
+            }
+            p.work->push(ScanFrame.Blocks{ run: mt.blocks, next: 0 })
+            p.work->push(ScanFrame.Expr{ expr: mt.subject })
+        }
         _ => return p.unported(PlanForm.Statement)
     }
+}
+
+/// A `match` branches on an integer's lane, a string's bytes or an enum's
+/// tag; an optional subject on its presence first.
+fn (p: mut Plan)->match_subject(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    mt: checked::Match,
+) !PlanFault {
+    let fact: ?checked::ValueRow = (
+        m.bodies
+        .fact_rows()
+        .value(s.facts, checked::OccId{ index: c.next })
+    )
+    if fact == null {
+        return p.bad()
+    }
+    var subject: checked::ValueType = try p.type_at_turn(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if mt.null_block != null {
+        if subject.source.is_optional() {
+            subject = checked::ValueType{ source: subject.source.item(), mode: subject.mode }
+        } else {
+            p->gap(s, id, GapReason.OptionalMatchSubject)
+        }
+    }
+    let ty: checked::Type = subject.source
+    if ty.is_int() && try p.entry_lane(m, subject) == null {
+        p->gap(s, id, GapReason.MatchSubject)
+    }
+    if ty != checked::STRING && !ty.is_int() {
+        let named: ?u32 = ty.named_index()
+        if named == null || (try p.type_row(m, named)).variants == null {
+            p->gap(s, id, GapReason.MatchSubject)
+        }
+    }
+}
+
+/// An update `x op= y` a written operator function performs: its two
+/// formals take the place's value and the operand as they are, and give
+/// back the place's type, none of which owns anything.
+fn (p: Plan).compound_call(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    update: checked::Assign,
+    function: u32,
+) bool!PlanFault {
+    let f: checked::Function = try p.function_row(m, function)
+    let at: ?checked::FactsId = m.bodies.body(f.body).facts
+    if at == null {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let callee: checked::Facts = rows.facts(at)
+    let sig: checked::Signature = rows.template(callee.template).signature
+    let dest = checked::ValueType{ source: update.type, .. }
+    let row: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+    if row == null {
+        return false
+    }
+    let operand: ?checked::ValueRow = rows.value(s.facts, row.input)
+    if operand == null {
+        return false
+    }
+    let rhs = checked::ValueType{ source: operand.source, mode: operand.mode }
+    let d: checked::Destination = row.destination
+    match d {
+        checked::Destination.Place => {}
+        _ => return false
+    }
+    if (
+        f.iterator_
+        || sig.formals.len != 2
+        || sig.result.source != dest.source
+        || try p.needs_drop(m, dest)
+        || try p.needs_drop(m, checked::ValueType{ source: rhs.source, .. })
+    ) {
+        return false
+    }
+    if sig.in_formal != null {
+        return p.unported(PlanForm.Anonymous)
+    }
+    for k in 0..<u32(2) {
+        let input: checked::ValueType
+        if k == 1 {
+            input = rhs
+        } else {
+            input = dest
+        }
+        let formal: ?checked::ValueRow = rows.value(
+            callee,
+            binding_occurrence(sig.formals.start + k),
+        )
+        if formal == null {
+            return p.bad()
+        }
+        let ty = checked::ValueType{ source: formal.source, mode: formal.mode }
+        let l: ?ValueLayout = try p.value_layout(m, ty)
+        if l == null || ty.source != input.source || (l.lane_of() == null && !l.is_home()) {
+            return false
+        }
+        if !try p.installs(m, ty, input) {
+            return false
+        }
+    }
+    return true
 }
 
 /// `return` with a value: the boundary to the body's result.
@@ -755,11 +1012,19 @@ fn (p: mut Plan)->output(m: checked::Module, s: Scanned, id: checked::OccId) !Pl
     if row == null {
         return
     }
-    // Only a result returned through a place needs its backing proved.
-    let result: ?ValueLayout = try p.value_layout(m, s.result)
-    if result != null && result == ValueLayout.Address {
-        return p.unported(PlanForm.Operand)
+    if (
+        !try p.backing_output(
+            m,
+            s,
+            row.input,
+            s.result,
+            row.adjustment == checked::Adjustment.Borrow,
+            ReadRoute.Projected,
+        )
+    ) {
+        p->gap(s, id, GapReason.OutputBacking)
     }
+    p.output_input = row.input
 }
 
 /// The boundary row `ordinal` at `site`.
@@ -870,7 +1135,8 @@ fn (p: mut Plan)->call(
     p.work->push(ScanFrame.Args{ site: id, call: call, next: 0 })
 }
 
-/// An operand bound to a direct call's formal must install in it.
+/// An operand bound to a direct call's formal: the formal takes it as
+/// translation passes it.
 fn (p: mut Plan)->argument(
     m: checked::Module,
     s: Scanned,
@@ -893,12 +1159,13 @@ fn (p: mut Plan)->argument(
     let rows: checked::FactRows = m.bodies.fact_rows()
     let callee_facts: checked::Facts = rows.facts(at)
     let callee_template: checked::Template = rows.template(callee_facts.template)
+    // A formal read through an `in` formal's place has a mode the facts
+    // here don't give.
+    if callee_template.signature.in_formal != null {
+        return p.unported(PlanForm.Anonymous)
+    }
     let formals: checked::Range = callee_template.signature.formals
     if ordinal >= formals.len {
-        return
-    }
-    let fact: ?checked::ValueRow = rows.value(s.facts, operand)
-    if fact == null {
         return
     }
     let formal: ?checked::ValueRow = rows.value(
@@ -908,40 +1175,131 @@ fn (p: mut Plan)->argument(
     if formal == null {
         return p.bad()
     }
-    let dest = checked::ValueType{ source: formal.source, mode: formal.mode }
-    let layout: ?ValueLayout = try p.value_layout(m, dest)
-    if layout == null {
+    try p->argument_backing(
+        m,
+        s,
+        site,
+        boundary_at(rows, s.facts, site, ordinal),
+        checked::ValueType{ source: formal.source, mode: formal.mode },
+        operand,
+    )
+}
+
+/// An addressed formal takes checked backing: the operand's place or
+/// pending owner home, an addressed operand, or a copy the facts
+/// authorize. Any other formal takes the operand as it installs.
+fn (p: mut Plan)->argument_backing(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    boundary: ?checked::Boundary,
+    dest: checked::ValueType,
+    operand: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(s.facts, operand)
+    if fact == null {
         return
     }
-    let row: ?checked::Boundary = boundary_at(rows, s.facts, site, ordinal)
+    let given = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let formal: ?ValueLayout = try p.value_layout(m, dest)
+    if formal == null {
+        return
+    }
+    if try p.interface_pair(m, dest) {
+        if !try p.interface_argument_covered(m, dest, given) {
+            p->gap(s, site, GapReason.InterfaceArgumentLayout)
+        }
+        return
+    }
+    let row: ?checked::Boundary = boundary
     if row == null {
         return
     }
-    // A primitive record or array copied at its turn is installed apart.
-    if row.copied_at_turn && dest.mode == checked::Mode.ReadView && layout.is_home() {
-        return p.unported(PlanForm.Operand)
+    let copied: ?checked::ValueType = try p.copied_argument_type(m, row, dest)
+    if copied != null {
+        if (
+            !try p.installs(m, copied, given)
+            || (formal != ValueLayout.Address && !try p.installs(m, dest, copied))
+        ) {
+            p->gap(s, site, GapReason.ArgumentCopyLayout)
+        }
+        return
     }
     if dest.mode == checked::Mode.ReadPlaceLeaf {
-        return p.unported(PlanForm.Operand)
-    }
-    match layout {
-        ValueLayout.Address => {
-            let given: ?ValueLayout = try p.value_layout(
+        if (
+            try p.backing_output(
                 m,
-                checked::ValueType{ source: fact.source, mode: fact.mode },
+                s,
+                row.input,
+                dest,
+                row.adjustment == checked::Adjustment.Borrow,
+                ReadRoute.Argument,
             )
-            if given == null {
-                return
-            }
-            if given != ValueLayout.Address {
-                return p.unported(PlanForm.Operand)
-            }
+            || try p.argument_owner_home(m, s.facts, row, dest) != null
+        ) {
+            return
         }
-        ValueLayout.Home => return p.unported(PlanForm.Operand)
-        _ => {
-            if dest.source != fact.source {
-                p->gap(s, site, GapReason.ArgumentLayout)
+        if !materializes_argument(rows, s.facts, row) {
+            p->gap(s, site, GapReason.ArgumentBacking)
+        } else if !try p.materializes(m, dest, given) {
+            p->gap(s, site, GapReason.ArgumentLayout)
+        }
+        return
+    }
+    if formal != ValueLayout.Address {
+        if !try p.installs(m, dest, given) {
+            p->gap(s, site, GapReason.ArgumentLayout)
+        }
+        return
+    }
+    let input: ?ValueLayout = try p.value_layout(m, given)
+    if input == null || input == ValueLayout.Address {
+        return
+    }
+    let place: ?checked::PlaceId
+    if fact.backing == checked::Backing.Place {
+        place = fact.place
+    } else {
+        place = try p.argument_owner_home(m, s.facts, row, dest)
+    }
+    if place != null {
+        if !addressable(rows, s.facts, place) {
+            p->gap(s, site, GapReason.ArgumentBacking)
+        }
+        return
+    }
+    if !materializes_argument(rows, s.facts, row) {
+        p->gap(s, site, GapReason.ArgumentBacking)
+        return
+    }
+    if !try p.materializes(m, dest, given) {
+        p->gap(s, site, GapReason.ArgumentLayout)
+    }
+}
+
+/// Whether a place's address can be had from its base: an item or a
+/// pointer step needs the address its evaluation computed.
+fn addressable(rows: checked::FactRows, facts: checked::Facts, id: checked::PlaceId) bool {
+    var at: checked::PlaceId = id
+    for {
+        let place: checked::Place = rows.place(facts, at)
+        match place {
+            checked::Place.Projected => {
+                let projection: checked::Projection = place.projection
+                match projection.step {
+                    checked::Step.Item, checked::Step.RawItem, checked::Step.Indirection => {
+                        return projection.result != null
+                    }
+                    checked::Step.ItemAny => return false
+                    _ => {}
+                }
+                match projection.base {
+                    checked::ProjectionBase.Operand => return true
+                    checked::ProjectionBase.Place => at = projection.base.place
+                }
             }
+            _ => return true
         }
     }
 }
@@ -957,6 +1315,21 @@ fn (p: mut Plan)->expression(
     let x: checked::Expr = b.expr(at)
     let id: checked::OccId = try p.take(rows, s, mut c, checked::Role.Expression)
     p.work->push(ScanFrame.Finish{ occurrence: id })
+    // The returned operand, through the wrappers its boundary injects.
+    let returned: bool = p.output_input == id
+    if returned {
+        p.output_input = null
+        let row: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+        if (
+            row != null
+            && (
+                row.adjustment == checked::Adjustment.InjectOptional
+                || row.adjustment == checked::Adjustment.InjectSuccess
+            )
+        ) {
+            p.output_input = row.input
+        }
+    }
     try p->check_value(m, s, id)
     let k: checked::ExprKind = x.kind
     match k {
@@ -994,57 +1367,325 @@ fn (p: mut Plan)->expression(
                 p.work->push(ScanFrame.Expr{ expr: operand })
             }
         }
-        checked::ExprKind.ArrayFilled => {
-            let item: checked::Type = try p.array_item(m, rows, s, id)
-            let seed: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
-            if seed == null {
+        checked::ExprKind.Moved,
+        checked::ExprKind.Null,
+        checked::ExprKind.ZeroRecord,
+        checked::ExprKind.PtrNull,
+        checked::ExprKind.PtrDrops => {}
+        // Kinds core has no recipe for: their operands are still scanned.
+        checked::ExprKind.ParamFloat => p->gap(s, id, GapReason.ParamFloat)
+        checked::ExprKind.TypeConstant => p->gap(s, id, GapReason.TypeConstant)
+        checked::ExprKind.If => {
+            p->gap(s, id, GapReason.IfExpression)
+            p.work->push(ScanFrame.Blocks{ run: k.blocks, next: 0 })
+            p.work->push(ScanFrame.Exprs{ run: k.conds, next: 0 })
+        }
+        checked::ExprKind.Wrap => {
+            try p->wrap(m, s, c, id, returned)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.CheckedConvert => {
+            let from: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+            let to: ?checked::ValueRow = rows.value(s.facts, id)
+            if from == null || to == null || !to.source.is_optional() {
                 return p.bad()
             }
-            // An owning seed needs its disposition planned.
-            if scalar_lane(seed.source) == null {
-                return p.unported(PlanForm.Operand)
+            let item: checked::Type = to.source.item()
+            if !from.source.is_number() || !(item.is_int() || item == checked::TYPE_F32) {
+                p->gap(s, id, GapReason.OptionalNumericConversion)
             }
-            // Items that own nothing are copies of the seed.
-            if seed.source != item {
-                p->gap(s, id, GapReason.AggregateArrayFill)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.Clone => return p.unported(PlanForm.Clone)
+        checked::ExprKind.BorrowedSlice => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.PtrAdd => p->push_pair(k.ptr, k.index)
+        checked::ExprKind.PtrAt => p->push_pair(k.ptr, k.index)
+        checked::ExprKind.PtrRead => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.PtrResize => p->push_pair(k.ptr, k.count)
+        checked::ExprKind.PtrTryFillBytes => {
+            p.work->push(ScanFrame.Expr{ expr: k.seed })
+            p->push_pair(k.ptr, k.count)
+        }
+        checked::ExprKind.PtrOf => {
+            try p->pointer_of(m, s, c, id)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.AsVoid => {
+            try p->pointer_read(m, s, c, id, k)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.PtrReadString => {
+            try p->pointer_read(m, s, c, id, k)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.PtrReadBytes => {
+            try p->pointer_read(m, s, c, id, k)
+            p->push_pair(k.ptr, k.count)
+        }
+        checked::ExprKind.Hash => return p.unported(PlanForm.Key)
+        // A loop reusing text scratch (`loop_text`) is lowering's choice:
+        // no plan row records it.
+        checked::ExprKind.Interp => try p->interpolation(m, s, c, id, k.out, k.pieces)
+        checked::ExprKind.Format => {
+            try p->format_call(m, s, c, id)
+            p.work->push(ScanFrame.Expr{ expr: k.out })
+            p.work->push(ScanFrame.Expr{ expr: k.value })
+        }
+        checked::ExprKind.Field => p.work->push(ScanFrame.Expr{ expr: k.object })
+        checked::ExprKind.Fail => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.Payload => p.work->push(ScanFrame.Expr{ expr: k.operand })
+        checked::ExprKind.Default => {
+            p.work->push(ScanFrame.Expr{ expr: k.alt })
+            p.work->push(ScanFrame.Expr{ expr: k.optional })
+        }
+        checked::ExprKind.StructLit => {
+            try p->literal_fields(m, s, id, null)
+            p.work->push(ScanFrame.Exprs{ run: k.fields, next: 0 })
+        }
+        checked::ExprKind.Variant => {
+            try p->literal_fields(m, s, id, k.index)
+            p.work->push(ScanFrame.Exprs{ run: k.fields, next: 0 })
+        }
+        // A test's `try` shows any error itself; this port plans programs.
+        checked::ExprKind.Try => {
+            if k.ret == null {
+                return p.unported(PlanForm.Expression)
             }
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.ArrayFilled => {
+            try p->array_fill(m, s, c, id)
             p.work->push(ScanFrame.Expr{ expr: k.value })
         }
         checked::ExprKind.ListIndex => {
-            // Indexing reads the run in place; it makes no owner.
-            try p.array_item(m, rows, s, checked::OccId{ index: c.next })
+            try p->run_operand(m, s, c, id, RunUse.Index)
             p.work->push(ScanFrame.Expr{ expr: k.at.index })
             p.work->push(ScanFrame.Expr{ expr: k.object })
+        }
+        checked::ExprKind.StrLen => {
+            try p->run_operand(m, s, c, id, RunUse.Length)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.StrSlice => {
+            try p->run_operand(m, s, c, id, RunUse.Slice)
+            p->push_slicing(k.slice)
+        }
+        checked::ExprKind.ListSlice => {
+            try p->run_operand(m, s, c, id, RunUse.Slice)
+            p->push_slicing(k.slice)
+        }
+        checked::ExprKind.AsSlice => {
+            try p->run_operand(m, s, c, id, RunUse.View)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.StrBytes => {
+            try p->run_operand(m, s, c, id, RunUse.View)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.BytesStr => {
+            try p->run_operand(m, s, c, id, RunUse.View)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.ArraySlice => {
+            try p->run_operand(m, s, c, id, RunUse.ArrayView)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
+        }
+        checked::ExprKind.Ref => {
+            try p->borrow(m, s, id, k.path, k.copied)
+            p->push_steps(m, k.path)
+        }
+        checked::ExprKind.ErrorOf => {
+            try p->error_projection(m, s, c, id)
+            p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         _ => return p.unported(PlanForm.Expression)
     }
 }
 
-/// The item of the inline array of scalars `id` holds, whose items are
-/// contiguous at their size.
-fn (p: Plan).array_item(
+/// Two operands, in order.
+fn (p: mut Plan)->push_pair(first: checked::ExprId, second: checked::ExprId) {
+    p.work->push(ScanFrame.Expr{ expr: second })
+    p.work->push(ScanFrame.Expr{ expr: first })
+}
+
+/// A slice's object, then its bounds.
+fn (p: mut Plan)->push_slicing(slice: checked::Slicing) {
+    let end: ?checked::ExprId = slice.end
+    if end != null {
+        p.work->push(ScanFrame.Expr{ expr: end })
+    }
+    let start: ?checked::ExprId = slice.start
+    if start != null {
+        p.work->push(ScanFrame.Expr{ expr: start })
+    }
+    p.work->push(ScanFrame.Expr{ expr: slice.object })
+}
+
+/// The index of each item step of a place path, in order.
+fn (p: mut Plan)->push_steps(m: checked::Module, path: checked::Run<checked::PathStep>) {
+    let steps: []checked::PathStep = m.bodies.step_run(path)
+    var k: usize = steps.len()
+    for k > 0 {
+        k -= 1
+        let step: checked::PathStep = steps[k]
+        match step {
+            checked::PathStep.Item => p.work->push(ScanFrame.Expr{ expr: step.at.index })
+            _ => {}
+        }
+    }
+}
+
+/// A borrow copied for a call writes back only as that call's operand,
+/// and never borrows an error arm.
+fn (p: mut Plan)->borrow(
     m: checked::Module,
-    rows: checked::FactRows,
     s: Scanned,
     id: checked::OccId,
-) checked::Type!PlanFault {
+    path: checked::Run<checked::PathStep>,
+    copied: bool,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    if copied && !written_back(rows, s.facts, id) {
+        p->gap(s, id, GapReason.BorrowWithWriteBack)
+    }
+    for step in m.bodies.step_run(path) {
+        match step {
+            checked::PathStep.ErrorOf => p->gap(s, id, GapReason.BorrowErrorProjection)
+            _ => {}
+        }
+    }
+}
+
+/// Whether `id` is an operand its call borrows with write-back.
+fn written_back(rows: checked::FactRows, facts: checked::Facts, id: checked::OccId) bool {
+    let occurrence: ?checked::Occurrence = rows.occurrence(facts, id)
+    if occurrence == null {
+        return false
+    }
+    let parent: ?checked::Occurrence = rows.occurrence(facts, occurrence.parent)
+    if parent == null || parent.role != checked::Role.Call {
+        return false
+    }
+    for row in rows.boundaries_at(facts, occurrence.parent) {
+        if row.role == checked::BoundaryRole.Argument && row.write_back && row.input == id {
+            return true
+        }
+    }
+    return false
+}
+
+/// `r.error` borrowed in place points into the result's own storage: a
+/// binding's cell or a pending owner's home.
+fn (p: mut Plan)->error_projection(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
     let fact: ?checked::ValueRow = rows.value(s.facts, id)
     if fact == null {
         return p.bad()
     }
+    let out: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if out == null || out != ValueLayout.NullableAddress {
+        return
+    }
+    let operand = checked::OccId{ index: c.next }
+    let v: ?checked::ValueRow = rows.value(s.facts, operand)
+    if v == null {
+        return p.bad()
+    }
+    let based: bool
+    if v.backing == checked::Backing.Place {
+        let place: checked::Place = rows.place(s.facts, v.place)
+        match place {
+            checked::Place.Binding, checked::Place.Selection => based = true
+            _ => based = false
+        }
+    } else {
+        based = rows.temporary_home(s.facts, operand) != null
+    }
+    if !based {
+        p->gap(s, id, GapReason.AddressedErrorProjectionBacking)
+    }
+}
+
+/// `?x` of a place is injected from its backing; a copy has none.
+fn (p: mut Plan)->wrap(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    returned: bool,
+) !PlanFault {
+    if returned {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(s.facts, id)
+    let operand: ?checked::ValueRow = rows.value(s.facts, checked::OccId{ index: c.next })
+    if fact == null || operand == null {
+        return p.bad()
+    }
+    let output: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if output == null || output != ValueLayout.NullableAddress {
+        return
+    }
+    let given: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: operand.source, mode: operand.mode },
+    )
+    if given == null || given != ValueLayout.Address {
+        p->gap(s, id, GapReason.OptionalPlaceFromCopy)
+    }
+}
+
+/// A literal borrowed in place can't hold a field through a box.
+fn (p: mut Plan)->literal_fields(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    variant: ?u32,
+) !PlanFault {
+    let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+    if fact == null {
+        return
+    }
+    let l: ?ValueLayout = try p.value_layout(
+        m,
+        checked::ValueType{ source: fact.source, mode: fact.mode },
+    )
+    if l == null || l != ValueLayout.Address {
+        return
+    }
     let named: ?u32 = fact.source.named_index()
     if named == null {
-        return p.unported(PlanForm.Operand)
+        return p.bad()
     }
     let decl: checked::TypeDecl = try p.type_row(m, named)
-    if decl.array == null || decl.fields.count == 0 {
-        return p.unported(PlanForm.Operand)
+    let fields: checked::Run<checked::Field>
+    if variant != null {
+        let arms: ?checked::Run<checked::Variant> = decl.variants
+        if arms == null {
+            return p.bad()
+        }
+        fields = m.variant_run(arms)[usize(variant)].fields
+    } else {
+        fields = decl.fields
     }
-    let item: checked::Type = m.field_run(decl.fields)[0].type
-    if scalar_lane(item) == null {
-        return p.unported(PlanForm.Operand)
+    for field in m.field_run(fields) {
+        if field.indirect_ {
+            p->gap(s, id, GapReason.BorrowedLiteralIndirectField)
+            return
+        }
     }
-    return item
 }
 
 /// A checked conversion between numbers, or from `bool` to an integer.
@@ -1083,7 +1724,8 @@ fn binary(op: ast::BinOp, lane: ?Lane) bool {
     }
 }
 
-/// A binary operator on scalars: its opcode and operand lanes.
+/// A binary operator: its opcode on the left operand's lane, an equality's
+/// key, a written order's entry, and the owners its operands make.
 fn (p: mut Plan)->binary_operator(
     m: checked::Module,
     s: Scanned,
@@ -1098,45 +1740,208 @@ fn (p: mut Plan)->binary_operator(
     if lhs == null || lhs_row == null {
         return p.bad()
     }
+    if lhs.source.is_lanes() {
+        return p.unported(PlanForm.Expression)
+    }
     // A primitive read through a place is copied at its turn: its lane is
     // the stored one.
-    let lane: ?Lane = scalar_lane(lhs.source)
-    if lane == null {
-        return p.unported(PlanForm.Operand)
-    }
+    let lane: ?Lane = try p.lane_at_turn(
+        m,
+        checked::ValueType{ source: lhs.source, mode: lhs.mode },
+    )
     if !binary(op, lane) {
         p->gap(s, id, GapReason.BinaryOpcode)
     }
     let equality: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
     let bool_op: bool = op == ast::BinOp.And || op == ast::BinOp.Or
-    let null_test: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
-    if null_test != null && null_test.role == checked::BoundaryRole.NullTest {
-        return p.unported(PlanForm.Operand)
+    var null_test: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+    if null_test != null && null_test.role != checked::BoundaryRole.NullTest {
+        null_test = null
     }
     let rhs_id = checked::OccId{ index: lhs_row.end }
-    if equality {
-        // A scalar's equality is its lane's: no recipe, and an operand
-        // needs only a layout.
-        try p->operand_disposition(m, s, lhs_id)
-        try p->operand_disposition(m, s, rhs_id)
-    } else if lane == Lane.Bool && !bool_op {
+    let left: Turn = try p.operand_at_turn(m, s, lhs_id)
+    let right: Turn = try p.operand_at_turn(m, s, rhs_id)
+    let string_order: bool = (
+        order_op(op) && left.type.source == checked::STRING && string_view(left.type)
+    )
+    let order: ?u32 = try p.written_order(m, op, left.type)
+    if equality && null_test == null {
+        let l: checked::ValueType = payload_of(left.type)
+        let r: checked::ValueType = payload_of(right.type)
+        if try p.equality_key(m, l.source) {
+            if try p.value_layout(m, l) == null || try p.value_layout(m, r) == null {
+                p->gap(s, id, GapReason.EqualityOperandLayout)
+            }
+        } else {
+            p->gap(s, id, GapReason.EqualityOperandType)
+        }
+    } else if order != null {
+        p->request(order)
+        try p->require_owner_disposition(m, s, lhs_id)
+        try p->require_owner_disposition(m, s, rhs_id)
+        let f: checked::Function = try p.function_row(m, order)
+        let at: ?checked::FactsId = m.bodies.body(f.body).facts
+        if at != null {
+            let callee: checked::Facts = rows.facts(at)
+            let sig: checked::Signature = rows.template(callee.template).signature
+            if sig.in_formal != null {
+                return p.unported(PlanForm.Anonymous)
+            }
+            let formals: checked::Range = sig.formals
+            // `>` and `<=` call `<` with the operands swapped.
+            let reversed: bool = op == ast::BinOp.Gt || op == ast::BinOp.Le
+            for k in 0..<u32(2) {
+                var operand: Turn = left
+                if (k == 1) != reversed {
+                    operand = right
+                }
+                let formal: ?checked::ValueRow = rows.value(
+                    callee,
+                    binding_occurrence(formals.start + k),
+                )
+                if formal == null {
+                    return p.bad()
+                }
+                if (
+                    !try p.read_argument_covered(
+                        m,
+                        checked::ValueType{ source: formal.source, mode: formal.mode },
+                        operand.type,
+                        operand.semantic_home,
+                    )
+                ) {
+                    p->gap(s, id, GapReason.WrittenOrderingOperandLayout)
+                }
+            }
+        }
+    } else if !equality && !string_order && (lane == null || (lane == Lane.Bool && !bool_op)) {
         p->gap(s, id, GapReason.BinaryOperandLayout)
+    }
+    if null_test != null {
+        try p->require_owner_disposition(m, s, null_test.input)
+    } else if equality || string_order {
+        try p->require_owner_disposition(m, s, lhs_id)
+        try p->require_owner_disposition(m, s, rhs_id)
     }
 }
 
-/// A compared operand that owns something needs its drop planned; a
-/// scalar owns nothing, whatever place it is read from.
-fn (p: mut Plan)->operand_disposition(
+fn order_op(op: ast::BinOp) bool {
+    return op == ast::BinOp.Lt || op == ast::BinOp.Le || op == ast::BinOp.Gt || op == ast::BinOp.Ge
+}
+
+/// An optional's payload, as an equality compares it; else the value.
+fn payload_of(ty: checked::ValueType) checked::ValueType {
+    if ty.source.is_optional() {
+        return checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+    }
+    return ty
+}
+
+/// An operand as an operator reads it at its turn, and whether it is an
+/// object in a home that outlasts the operator.
+struct Turn {
+    type: checked::ValueType,
+    semantic_home: bool,
+}
+
+fn (p: Plan).operand_at_turn(
     m: checked::Module,
     s: Scanned,
-    id: checked::OccId,
-) !PlanFault {
-    let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, id)
+    operand: checked::OccId,
+) Turn!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(s.facts, operand)
     if fact == null {
-        p->gap(s, id, GapReason.ValueFactAbsent)
-        return
+        return p.bad()
     }
-    if scalar_lane(fact.source) == null {
-        return p.unported(PlanForm.Operand)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let taken: checked::ValueType = try p.type_at_turn(m, ty)
+    let object: bool
+    if taken.source != ty.source || taken.mode != ty.mode {
+        let l: ?ValueLayout = try p.value_layout(m, taken)
+        object = l != null && l.is_home()
+    } else {
+        object = false
     }
+    return Turn{
+        type: taken,
+        semantic_home: rows.temporary_home(s.facts, operand) != null || object,
+    }
+}
+
+/// The written `<` an order on `ty` calls.
+fn (p: Plan).written_order(
+    m: checked::Module,
+    op: ast::BinOp,
+    ty: checked::ValueType,
+) ?u32!PlanFault {
+    if !order_op(op) {
+        return null
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return null
+    }
+    return (try p.type_row(m, named)).lt
+}
+
+/// Whether an equality on `ty` has an operation of its own: a lane's, a
+/// byte run's or an enum tag's. One a recipe makes or a written `==`
+/// calls is not planned here.
+fn (p: Plan).equality_key(m: checked::Module, ty: checked::Type) bool!PlanFault {
+    if ty == checked::VOID || ty == checked::STRING || scalar_lane(ty) != null {
+        return true
+    }
+    if ty.is_optional() || ty.is_union() || ty.is_lanes() {
+        return p.unported(PlanForm.Key)
+    }
+    let named: ?u32 = ty.named_index()
+    if named == null {
+        return p.unported(PlanForm.Key)
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.slice != null && decl.slice == checked::TYPE_U8 {
+        return true
+    }
+    // A C pointer compares its address.
+    if decl.pointee != null || decl.c_signature != null || decl.export_fn != null {
+        return true
+    }
+    if decl.slice != null || decl.list != null || decl.eq != null {
+        return p.unported(PlanForm.Key)
+    }
+    if decl.c_record != null || !decl.equality {
+        return false
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null || variants.count == 0 {
+        return p.unported(PlanForm.Key)
+    }
+    for arm in m.variant_run(variants) {
+        if arm.fields.count != 0 {
+            return p.unported(PlanForm.Key)
+        }
+    }
+    return true
+}
+
+/// Whether a read-only formal takes the operand as it is read: an
+/// addressed formal its storage, any other its installed value.
+fn (p: Plan).read_argument_covered(
+    m: checked::Module,
+    formal: checked::ValueType,
+    input: checked::ValueType,
+    semantic_home: bool,
+) bool!PlanFault {
+    let dest: ?ValueLayout = try p.value_layout(m, formal)
+    if dest == null {
+        return false
+    }
+    if dest != ValueLayout.Address {
+        return try p.installs(m, formal, input)
+    }
+    if try p.same_repr(m, formal, input) {
+        return true
+    }
+    return semantic_home && input.source == formal.source && input.mode == checked::Mode.Value
 }

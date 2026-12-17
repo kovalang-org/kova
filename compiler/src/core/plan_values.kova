@@ -1,0 +1,653 @@
+//! What planning asks of a value's representation: whether one value
+//! installs where another is expected, whether two have one form, and how
+//! an operand read through a place is taken at its turn. Each answer is the
+//! one translation acts on, read from the value layouts `plan.kova` derives.
+
+import std
+import kova_selfhost::checked
+
+/// The stored value an `Address` or `NullableAddress` of `ty` points at.
+fn stored_of(ty: checked::ValueType, l: ValueLayout) checked::Type {
+    if l == ValueLayout.NullableAddress && ty.source.is_optional() {
+        return ty.source.item()
+    }
+    return ty.source
+}
+
+/// Whether values of `a` and `b` are held alike: the same layout, through
+/// each wrapper's arms.
+fn (p: Plan).same_repr(
+    m: checked::Module,
+    a: checked::ValueType,
+    b: checked::ValueType,
+) bool!PlanFault {
+    if a.source == b.source && a.mode == b.mode {
+        return true
+    }
+    if a.source.is_optional() && b.source.is_optional() {
+        let x = checked::ValueType{ source: a.source.item(), mode: a.mode }
+        let y = checked::ValueType{ source: b.source.item(), mode: b.mode }
+        return try p.niche(m, x) == try p.niche(m, y) && try p.same_repr(m, x, y)
+    }
+    if a.source.is_union() && b.source.is_union() {
+        return (
+            try p.same_repr(
+                m,
+                checked::ValueType{ source: a.source.union_value(), mode: a.mode },
+                checked::ValueType{ source: b.source.union_value(), mode: b.mode },
+            )
+            && a.source.union_error() == b.source.union_error()
+        )
+    }
+    let x: ?ValueLayout = try p.value_layout(m, a)
+    let y: ?ValueLayout = try p.value_layout(m, b)
+    if x == null || y == null {
+        return x == null && y == null
+    }
+    if x != y {
+        return false
+    }
+    if x == ValueLayout.Address || x == ValueLayout.NullableAddress {
+        return stored_of(a, x) == stored_of(b, y)
+    }
+    // An array and a record of one extent are held alike only when both
+    // are the one or the other.
+    if x.is_home() && a.source != b.source {
+        return try p.is_array(m, a.source) == try p.is_array(m, b.source)
+    }
+    return true
+}
+
+fn (p: Plan).is_array(m: checked::Module, t: checked::Type) bool!PlanFault {
+    let named: ?u32 = t.named_index()
+    if named == null || t.is_optional() || t.is_union() {
+        return false
+    }
+    return (try p.type_row(m, named)).array != null
+}
+
+/// An optional's or a result's object whose leaves differ from `dest`'s in
+/// view-ness only: installing it converts it as a read does.
+fn (p: Plan).wrapper_of_other_leaves(
+    m: checked::Module,
+    dest: checked::ValueType,
+    src: checked::ValueType,
+) bool!PlanFault {
+    if !dest.source.is_optional() && !dest.source.is_union() {
+        return false
+    }
+    if dest.source != src.source {
+        return false
+    }
+    let l: ?ValueLayout = try p.value_layout(m, src)
+    if l == null || !l.is_home() {
+        return false
+    }
+    return !try p.same_repr(m, dest, src)
+}
+
+/// The bytes a value can be copied from: its own home's, or those of the
+/// storage it addresses.
+fn (p: Plan).copy_extent(m: checked::Module, ty: checked::ValueType) ?checked::Layout!PlanFault {
+    let l: ?ValueLayout = try p.value_layout(m, ty)
+    if l == null {
+        return null
+    }
+    match l {
+        ValueLayout.Home => return l.extent()
+        ValueLayout.Address => {
+            let stored: ?ValueLayout = try p.value_layout(
+                m,
+                checked::ValueType{ source: ty.source, .. },
+            )
+            if stored == null {
+                return null
+            }
+            return stored.extent()
+        }
+        _ => return null
+    }
+}
+
+/// Whether a value of `src` installs where `dest` is expected, as
+/// translation's `install` takes it.
+fn (p: Plan).installs(
+    m: checked::Module,
+    dest: checked::ValueType,
+    src: checked::ValueType,
+) bool!PlanFault {
+    if dest.source != src.source {
+        return false
+    }
+    let l: ?ValueLayout = try p.value_layout(m, dest)
+    if l == null {
+        return false
+    }
+    let from: ?ValueLayout = try p.value_layout(m, src)
+    if l == ValueLayout.Address {
+        return from != null && from == ValueLayout.Address
+    }
+    if l == ValueLayout.NullableAddress && from != null && from.is_home() {
+        return try p.wrapper_of_other_leaves(m, dest, src)
+    }
+    if !l.is_home() {
+        return true
+    }
+    if dest.source.is_optional() && from != null && from == ValueLayout.NullableAddress {
+        return try p.installs(
+            m,
+            checked::ValueType{ source: dest.source.item(), mode: dest.mode },
+            checked::ValueType{ source: src.source.item(), mode: src.mode },
+        )
+    }
+    if try p.wrapper_of_other_leaves(m, dest, src) {
+        return true
+    }
+    let bytes: ?checked::Layout = try p.copy_extent(m, src)
+    let extent: checked::Layout = l.extent()
+    return bytes != null && bytes.size == extent.size && bytes.align == extent.align
+}
+
+/// Whether `ty` is a primitive as the checker has it: a number, a `bool`,
+/// a vector or a function, or an optional or an array of one.
+fn (p: Plan).primitive(m: checked::Module, ty: checked::Type) bool!PlanFault {
+    let b: checked::Type = ty.base()
+    if b.is_union() || b == checked::STRING {
+        return false
+    }
+    let named: ?u32 = b.named_index()
+    if named == null {
+        return true
+    }
+    return (try p.type_row(m, named)).primitive
+}
+
+/// The stored value a place read takes its value from at its turn; null
+/// for a value that is no place.
+fn (p: Plan).stored_at_turn(
+    m: checked::Module,
+    ty: checked::ValueType,
+) ?checked::ValueType!PlanFault {
+    let place: ?ValueLayout = try p.value_layout(m, ty)
+    if place == null || place != ValueLayout.Address {
+        return null
+    }
+    return checked::ValueType{ source: ty.source, .. }
+}
+
+/// The type of an operand read at its turn: a lane or an object read
+/// through a place is the stored value.
+fn (p: Plan).type_at_turn(m: checked::Module, ty: checked::ValueType) checked::ValueType!PlanFault {
+    let stored: ?checked::ValueType = try p.stored_at_turn(m, ty)
+    if stored == null {
+        return ty
+    }
+    let l: ?ValueLayout = try p.value_layout(m, stored)
+    if l == null {
+        return ty
+    }
+    match l {
+        ValueLayout.Lane, ValueLayout.Home => return stored
+        _ => return ty
+    }
+}
+
+/// The lane an entry passes a value in: a scalar's, or a function's
+/// address; null for anything else.
+fn (p: Plan).entry_lane(m: checked::Module, ty: checked::ValueType) ?Lane!PlanFault {
+    if ty.source.is_optional() || ty.source.is_union() {
+        return null
+    }
+    let l: ?ValueLayout = try p.value_layout(m, ty)
+    if l == null {
+        return null
+    }
+    let lane: ?Lane = l.lane_of()
+    if lane == null {
+        return null
+    }
+    if scalar_lane(ty.source) != null {
+        return lane
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named != null && (try p.type_row(m, named)).func != null {
+        return lane
+    }
+    return null
+}
+
+/// The lane of an operand read at its turn.
+fn (p: Plan).lane_at_turn(m: checked::Module, ty: checked::ValueType) ?Lane!PlanFault {
+    let stored: ?checked::ValueType = try p.stored_at_turn(m, ty)
+    if stored != null {
+        return try p.entry_lane(m, stored)
+    }
+    return try p.entry_lane(m, ty)
+}
+
+/// Whether `ty` is an interface value: its data's address and its table.
+fn (p: Plan).interface_pair(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    let named: ?u32 = ty.source.named_index()
+    if named == null || ty.source.is_optional() || ty.source.is_union() {
+        return false
+    }
+    return (try p.type_row(m, named)).interface_ != null
+}
+
+/// An interface formal takes the pair's address, or a pair of its own:
+/// a writable formal needs a writable pair.
+fn (p: Plan).interface_argument_covered(
+    m: checked::Module,
+    dest: checked::ValueType,
+    src: checked::ValueType,
+) bool!PlanFault {
+    if dest.source != src.source {
+        return false
+    }
+    let given: ?ValueLayout = try p.value_layout(m, src)
+    if given == null {
+        return false
+    }
+    match given {
+        ValueLayout.Address => return true
+        ValueLayout.Home => {
+            let formal: ?ValueLayout = try p.value_layout(m, dest)
+            return (
+                formal != ValueLayout.Address
+                || src.mode == checked::Mode.WriteView
+                || dest.mode == checked::Mode.ReadPlace
+                || dest.mode == checked::Mode.ReadPlaceLeaf
+            )
+        }
+        _ => return false
+    }
+}
+
+/// The copy a read-only view formal takes of a primitive the checker let
+/// through because it is copied at its turn, where the view would read
+/// bytes that aren't the value's own; null where the formal borrows the
+/// operand.
+fn (p: Plan).copied_argument_type(
+    m: checked::Module,
+    row: checked::Boundary,
+    dest: checked::ValueType,
+) ?checked::ValueType!PlanFault {
+    if (
+        !row.copied_at_turn
+        || dest.mode != checked::Mode.ReadView
+        || row.adjustment != checked::Adjustment.Borrow
+        || row.write_back
+        || row.items != null
+    ) {
+        return null
+    }
+    let stored = checked::ValueType{ source: dest.source, .. }
+    if !try p.primitive(m, stored.source) {
+        return null
+    }
+    let object: ?ValueLayout = try p.value_layout(m, stored)
+    if object == null || !object.is_home() {
+        return null
+    }
+    if try p.same_repr(m, dest, stored) {
+        return null
+    }
+    return stored
+}
+
+/// The home of a pending owner the caller keeps through the call, which a
+/// read-only argument may borrow.
+fn (p: Plan).argument_owner_home(
+    m: checked::Module,
+    facts: checked::Facts,
+    row: checked::Boundary,
+    dest: checked::ValueType,
+) ?checked::PlaceId!PlanFault {
+    if !reads_place(row) || row.materialize_argument {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let home: ?checked::PlaceId = rows.temporary_home(facts, row.input)
+    if home == null {
+        return null
+    }
+    let storage: ?checked::Storage = rows.storage_at(facts, home)
+    if storage == null {
+        return null
+    }
+    if storage.extent != checked::Extent.Call && storage.extent != checked::Extent.Expression {
+        return null
+    }
+    let acquisition: checked::Acquisition = storage.acquisition
+    match acquisition {
+        checked::Acquisition.OwnedValue => {
+            if acquisition.site != row.input {
+                return null
+            }
+        }
+        _ => return null
+    }
+    let v: ?checked::ValueRow = rows.value(facts, row.input)
+    if v == null {
+        return null
+    }
+    let input = checked::ValueType{ source: v.source, mode: v.mode }
+    let formal: ?ValueLayout = try p.value_layout(m, dest)
+    if formal == null {
+        return null
+    }
+    if formal == ValueLayout.Address {
+        if input.source == dest.source && input.mode == checked::Mode.Value {
+            return home
+        }
+        return null
+    }
+    if (
+        dest.mode != checked::Mode.ReadPlaceLeaf
+        || input.mode != checked::Mode.Value
+        || !try p.wrapper_of_other_leaves(m, dest, input)
+    ) {
+        return null
+    }
+    return home
+}
+
+/// A boundary whose destination is a read place.
+fn reads_place(row: checked::Boundary) bool {
+    let d: checked::Destination = row.destination
+    match d {
+        checked::Destination.Mode => return d.mode == checked::Mode.ReadPlace
+        _ => return false
+    }
+}
+
+/// Whether the facts authorize a copy of a place-less argument for an
+/// addressed formal.
+fn materializes_argument(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    row: checked::Boundary,
+) bool {
+    if row.materialize_argument {
+        return true
+    }
+    if !reads_place(row) {
+        return false
+    }
+    let home: ?checked::PlaceId = rows.temporary_home(facts, row.input)
+    if home == null {
+        return false
+    }
+    let place: checked::Place = rows.place(facts, home)
+    match place {
+        checked::Place.Synthetic => {
+            return place.synthetic.role == checked::SyntheticRole.ArgumentHome
+        }
+        _ => return false
+    }
+}
+
+/// Whether a copy of a `src` can be made for an addressed `dest`.
+fn (p: Plan).materializes(
+    m: checked::Module,
+    dest: checked::ValueType,
+    src: checked::ValueType,
+) bool!PlanFault {
+    let l: ?ValueLayout = try p.value_layout(m, dest)
+    if l == null {
+        return false
+    }
+    match l {
+        ValueLayout.Address => {
+            return try p.installs(m, checked::ValueType{ source: dest.source, .. }, src)
+        }
+        ValueLayout.NullableAddress => {
+            let given: ?ValueLayout = try p.value_layout(m, src)
+            return (
+                given != null
+                && given.is_home()
+                && src.source.is_optional()
+                && src.source == dest.source
+            )
+        }
+        _ => return false
+    }
+}
+
+/// Whether a value of `ty` is the address of a value stored elsewhere: a
+/// place, a leaf place, or a view of a record that isn't copied.
+fn (p: Plan).address_shape(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
+    match try p.value_shape(m, ty) {
+        ValueShape.Address => return true
+        _ => return false
+    }
+}
+
+/// Whether returning or yielding `input` as `dest` needs the input's
+/// storage where its own read would detach a lane or copy an object.
+fn (p: Plan).output_needs_backing(
+    m: checked::Module,
+    input: checked::ValueType,
+    dest: checked::ValueType,
+) bool!PlanFault {
+    if try p.address_shape(m, dest) {
+        return !try p.address_shape(m, input) || input.source != dest.source
+    }
+    if dest.source.is_optional() {
+        var from: checked::ValueType = input
+        if input.source.is_optional() && !try p.address_shape(m, input) {
+            from = checked::ValueType{ source: input.source.item(), mode: input.mode }
+        }
+        return try p.output_needs_backing(
+            m,
+            from,
+            checked::ValueType{ source: dest.source.item(), mode: dest.mode },
+        )
+    }
+    if dest.source.is_union() && !try p.address_shape(m, dest) {
+        var from: checked::ValueType = input
+        if input.source.is_union() && !try p.address_shape(m, input) {
+            from = checked::ValueType{ source: input.source.union_value(), mode: input.mode }
+        }
+        return try p.output_needs_backing(
+            m,
+            from,
+            checked::ValueType{ source: dest.source.union_value(), mode: dest.mode },
+        )
+    }
+    return false
+}
+
+/// Whether translation can supply a returned operand's place: through an
+/// optional's or a success's injection to a read that has one.
+fn (p: Plan).backing_output(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    dest: checked::ValueType,
+    borrow: bool,
+    route: ReadRoute,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let input: ?checked::ValueRow = rows.value(s.facts, id)
+    if input == null {
+        return false
+    }
+    let given = checked::ValueType{ source: input.source, mode: input.mode }
+    if given.source == dest.source {
+        // Even a wrapper of the right layout may adapt its payload.
+        let conversion: ?checked::Boundary = boundary_at(rows, s.facts, id, 0)
+        if conversion != null {
+            let optional: bool = dest.source.is_optional() && !try p.address_shape(m, dest)
+            let result: bool = dest.source.is_union() && !try p.address_shape(m, dest)
+            match conversion.adjustment {
+                checked::Adjustment.InjectOptional => {
+                    if optional {
+                        return try p.backing_output(
+                            m,
+                            s,
+                            conversion.input,
+                            checked::ValueType{ source: dest.source.item(), mode: dest.mode },
+                            borrow,
+                            route,
+                        )
+                    }
+                }
+                checked::Adjustment.InjectSuccess => {
+                    if result {
+                        return try p.backing_output(
+                            m,
+                            s,
+                            conversion.input,
+                            checked::ValueType{
+                                source: dest.source.union_value(),
+                                mode: dest.mode,
+                            },
+                            borrow,
+                            route,
+                        )
+                    }
+                }
+                checked::Adjustment.InjectError => {
+                    if result {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if !try p.output_needs_backing(m, given, dest) {
+        return true
+    }
+    let addressed: bool = try p.address_shape(m, dest) || dest.source.is_optional()
+    if !addressed || given.source != dest.source || !borrow {
+        return false
+    }
+    return try p.place_read(m, s, id, route)
+}
+
+/// What a place read is for: a projection or an argument's backing, or an
+/// inline run's items.
+enum ReadRoute implements std::Equality {
+    Projected,
+    Argument,
+    Run,
+}
+
+/// Whether evaluating `id` can read its checked place where it lies,
+/// without a transport copy or replaying a dynamic projection: through
+/// the projection's typed base.
+fn (p: Plan).place_read(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    route: ReadRoute,
+) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var at: checked::OccId = id
+    for {
+        let input: ?checked::ValueRow = rows.value(s.facts, at)
+        if input == null {
+            return false
+        }
+        let l: ?ValueLayout = try p.value_layout(
+            m,
+            checked::ValueType{ source: input.source, mode: input.mode },
+        )
+        if l == null {
+            return false
+        }
+        if l == ValueLayout.Address {
+            return true
+        }
+        if input.backing != checked::Backing.Place {
+            return false
+        }
+        let place: checked::Place = rows.place(s.facts, input.place)
+        match place {
+            checked::Place.Binding => return try p.holds_place(m, s, place.binding)
+            checked::Place.Selection => return try p.holds_place(m, s, place.binding)
+            checked::Place.Synthetic => return false
+            checked::Place.Projected => {
+                let projection: checked::Projection = place.projection
+                if projection.result != at {
+                    return false
+                }
+                match projection.step {
+                    checked::Step.Indirection, checked::Step.RawItem => return true
+                    checked::Step.Field,
+                    checked::Step.VariantField,
+                    checked::Step.Item,
+                    checked::Step.Payload => {}
+                    _ => return false
+                }
+                // A narrowed payload lives in its wrapper's storage.
+                match projection.step {
+                    checked::Step.Payload => {
+                        if route != ReadRoute.Run {
+                            return p.unported(PlanForm.Operand)
+                        }
+                    }
+                    _ => {}
+                }
+                let child = checked::OccId{ index: at.index + 1 }
+                let base: ?checked::ValueRow = rows.value(s.facts, child)
+                if base == null {
+                    return false
+                }
+                let base_type = checked::ValueType{ source: base.source, mode: base.mode }
+                let held: ?ValueLayout = try p.value_layout(m, base_type)
+                if held == null {
+                    return false
+                }
+                if held == ValueLayout.Address {
+                    return true
+                }
+                match projection.step {
+                    checked::Step.Item => {
+                        let run: ?RunLayout = try p.run_layout(m, base_type)
+                        if run != null && !run.inline_ && run.strided {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+                let based: bool = base.backing == checked::Backing.Place
+                match projection.base {
+                    checked::ProjectionBase.Operand => {
+                        // A place-less operand is its own materialization.
+                        return (route == ReadRoute.Run || route == ReadRoute.Argument) && !based
+                    }
+                    checked::ProjectionBase.Place => {
+                        if !based || projection.base.place != base.place {
+                            return false
+                        }
+                    }
+                }
+                at = child
+            }
+        }
+    }
+}
+
+/// Whether binding `b`'s cell holds its type's stored bytes, or their
+/// address.
+fn (p: Plan).holds_place(m: checked::Module, s: Scanned, b: checked::BindingId) bool!PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for pass in rows.iterator_pass_rows(rows.template(s.facts.template)) {
+        if pass.item == b {
+            // An iterator pass's item cell holds the yield's transport.
+            return p.unported(PlanForm.Signature)
+        }
+    }
+    let stored: checked::ValueType = binding_type(rows, s.facts, b)
+    let l: ?ValueLayout = try p.value_layout(m, stored)
+    if l == null {
+        return false
+    }
+    return (
+        l == ValueLayout.Address
+        || try p.same_repr(m, stored, checked::ValueType{ source: stored.source, .. })
+    )
+}

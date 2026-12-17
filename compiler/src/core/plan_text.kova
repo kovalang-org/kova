@@ -1,0 +1,260 @@
+//! Text a body builds: interpolations and `format` calls. Each value an
+//! interpolation shows takes a text recipe: a number's, a `bool`'s or a
+//! string's bytes are appended in place; a type's written `format` is
+//! called with the output; an optional's or a record's literal is a
+//! display entry (`plan_display.kova`).
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+/// The text a `format` writes: a `String` place.
+fn is_output(ty: checked::ValueRow) bool {
+    return ty.source == checked::STRING && ty.mode == checked::Mode.WritePlace
+}
+
+/// The style a piece's spec chooses its recipe with.
+fn piece_style(spec: checked::Spec) TextStyle {
+    return TextStyle{
+        form: text_form(spec.form),
+        alt: spec.alt,
+        places: spec.places,
+        literal: spec.literal,
+    }
+}
+
+fn text_form(form: ast::SpecForm) TextForm {
+    match form {
+        ast::SpecForm.Plain => return TextForm.Plain
+        ast::SpecForm.Hex => return TextForm.Hex
+        ast::SpecForm.UpperHex => return TextForm.UpperHex
+        ast::SpecForm.Octal => return TextForm.Octal
+        ast::SpecForm.Bin => return TextForm.Bin
+        ast::SpecForm.Exp => return TextForm.Exp
+        ast::SpecForm.UpperExp => return TextForm.UpperExp
+        ast::SpecForm.Pointer => return TextForm.Pointer
+        ast::SpecForm.NoDotZero => return TextForm.NoDotZero
+    }
+}
+
+/// Whether a recipe is a display entry: an optional's, or a literal's
+/// written field by field.
+fn (r: TextRecipe).is_display() bool {
+    match r {
+        TextRecipe.Optional, TextRecipe.AggregateLiteral => return true
+        _ => return false
+    }
+}
+
+/// The value at `operand` shown at `id`: its owner needs a disposition,
+/// and an interpolated `piece` other than a written `format`'s is read at
+/// its turn.
+fn (p: mut Plan)->format_recipe(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    operand: checked::OccId,
+    spec: checked::Spec,
+    dynamic_places: bool,
+    piece: bool,
+) !PlanFault {
+    try p->require_owner_disposition(m, s, operand)
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(s.facts, operand)
+    if fact == null {
+        return p.bad()
+    }
+    var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    if piece {
+        let stored: ?TextRecipe = try p.text_recipe(
+            m,
+            checked::ValueType{ source: ty.source, .. },
+            piece_style(spec),
+            dynamic_places,
+        )
+        if stored != null {
+            match stored {
+                TextRecipe.Custom => {}
+                _ => ty = try p.type_at_turn(m, ty)
+            }
+        }
+    }
+    try p->format_type(
+        m,
+        s,
+        id,
+        ty,
+        rows.temporary_home(s.facts, operand) != null,
+        spec,
+        dynamic_places,
+    )
+}
+
+fn (p: mut Plan)->format_type(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    ty: checked::ValueType,
+    semantic_home: bool,
+    spec: checked::Spec,
+    dynamic_places: bool,
+) !PlanFault {
+    let recipe: ?TextRecipe = try p.text_recipe(m, ty, piece_style(spec), dynamic_places)
+    if recipe == null {
+        try p->discover_format(m, ty.source, spec.literal)
+        p->gap(s, id, GapReason.FormatRecipe)
+        return
+    }
+    if recipe.is_display() {
+        if !try p->require_display(m, ty, spec.literal) {
+            try p->discover_format(m, ty.source, true)
+            p->gap(s, id, GapReason.LiteralFormatLayout)
+        }
+        return
+    }
+    match recipe {
+        TextRecipe.Custom => {
+            p->request(recipe.function)
+            let f: checked::Function = try p.function_row(m, recipe.function)
+            let at: ?checked::FactsId = m.bodies.body(f.body).facts
+            if at == null {
+                // An unresolved edge of its own: not planned here.
+                return p.unported(PlanForm.Call)
+            }
+            let rows: checked::FactRows = m.bodies.fact_rows()
+            let facts: checked::Facts = rows.facts(at)
+            let sig: checked::Signature = rows.template(facts.template).signature
+            if sig.in_formal != null {
+                return p.unported(PlanForm.Anonymous)
+            }
+            let first: ?checked::ValueRow = rows.value(facts, binding_occurrence(sig.formals.start))
+            let out: ?checked::ValueRow = rows.value(
+                facts,
+                binding_occurrence(sig.formals.start + 1),
+            )
+            if first == null || out == null {
+                return p.bad()
+            }
+            if (
+                !try p.read_argument_covered(
+                    m,
+                    checked::ValueType{ source: first.source, mode: first.mode },
+                    ty,
+                    semantic_home,
+                )
+                || !is_output(out)
+            ) {
+                p->gap(s, id, GapReason.FormatterAbi)
+            }
+        }
+        // Written in place: a number, a `bool`, a string, an address.
+        _ => {}
+    }
+}
+
+/// An interpolation: its output, if it writes to one, then its pieces in
+/// order, then the bytes it made, which need a disposition when a piece
+/// is a string.
+fn (p: mut Plan)->interpolation(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+    out: ?checked::ExprId,
+    pieces: checked::Run<checked::Piece>,
+) !PlanFault {
+    p.work->push(ScanFrame.InterpEnd{ site: id, out: out != null })
+    p.work->push(ScanFrame.Pieces{ site: id, run: pieces, next: 0 })
+    p.text_pieces->push(false)
+    if out != null {
+        let at: ?checked::ValueRow = (
+            m.bodies
+            .fact_rows()
+            .value(s.facts, checked::OccId{ index: c.next })
+        )
+        if at == null {
+            return p.bad()
+        }
+        if !is_output(at) {
+            p->gap(s, id, GapReason.InterpolationOutputLayout)
+        }
+        p.work->push(ScanFrame.Expr{ expr: out })
+    }
+}
+
+/// Piece `next` of the interpolation at `site`.
+fn (p: mut Plan)->piece(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    site: checked::OccId,
+    run: checked::Run<checked::Piece>,
+    next: u32,
+) !PlanFault {
+    if next >= run.count {
+        return
+    }
+    p.work->push(ScanFrame.Pieces{ site: site, run: run, next: next + 1 })
+    let piece: checked::Piece = m.bodies.piece_run(run)[usize(next)]
+    match piece {
+        checked::Piece.Bytes => {}
+        checked::Piece.Value => {
+            let operand = checked::OccId{ index: c.next }
+            let fact: ?checked::ValueRow = m.bodies.fact_rows().value(s.facts, operand)
+            if fact == null {
+                return p.bad()
+            }
+            try p->format_recipe(m, s, site, operand, piece.spec, piece.places != null, true)
+            if fact.source == checked::STRING {
+                p.text_pieces[p.text_pieces.len() - 1] = true
+            }
+            let places: ?checked::ExprId = piece.places
+            if places != null {
+                p.work->push(ScanFrame.Expr{ expr: places })
+            }
+            let width: ?checked::ExprId = piece.width
+            if width != null {
+                p.work->push(ScanFrame.Expr{ expr: width })
+            }
+            p.work->push(ScanFrame.Expr{ expr: piece.expr })
+        }
+    }
+}
+
+/// After an interpolation's pieces: text it makes of a string piece's
+/// bytes is an owner of its own.
+fn (p: mut Plan)->interpolation_end(
+    m: checked::Module,
+    s: Scanned,
+    site: checked::OccId,
+    out: bool,
+) !PlanFault {
+    let bytes: ?bool = p.text_pieces->pop()
+    if bytes == null {
+        return p.bad()
+    }
+    if bytes && !out {
+        try p->check_owner_disposition(m, s, site, m.bodies.fact_rows().value(s.facts, site))
+    }
+}
+
+/// `x.format(mut out)`: the value, then the text it writes to.
+fn (p: mut Plan)->format_call(
+    m: checked::Module,
+    s: Scanned,
+    c: ScanCursor,
+    id: checked::OccId,
+) !PlanFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var cursor: ScanCursor = c
+    let value: checked::OccId = try p.take(rows, s, mut cursor, checked::Role.Expression)
+    try p.finish(rows, s, mut cursor, value)
+    let out: checked::OccId = try p.take(rows, s, mut cursor, checked::Role.Expression)
+    let at: ?checked::ValueRow = rows.value(s.facts, out)
+    if at == null {
+        return p.bad()
+    }
+    if !is_output(at) {
+        p->gap(s, id, GapReason.FormatOutputLayout)
+    }
+    try p->format_recipe(m, s, id, value, checked::Spec{ .. }, false, false)
+}
