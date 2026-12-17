@@ -134,9 +134,30 @@ fn (w: mut BodyLowering)->call_turn(
         ) {
             return Form.CallOperand.unsupported()
         }
+        let arg: checked::ExprId = args[usize(next)]
+        if c.through == null {
+            let kind: checked::ExprKind = b.expr(arg).kind
+            match kind {
+                checked::ExprKind.StrSlice => {
+                    // A ranged String borrow still needs its descriptor
+                    // reads made at the call operand's turn.
+                    return Form.CallOperand.unsupported()
+                }
+                checked::ExprKind.StrBytes => {
+                    // Whole descriptor conversions don't need a typed
+                    // read through the String's backing projection.
+                    let input: checked::ExprKind = b.expr(kind.operand).kind
+                    match input {
+                        checked::ExprKind.Local, checked::ExprKind.String => {}
+                        _ => return Form.CallOperand.unsupported()
+                    }
+                }
+                _ => {}
+            }
+        }
         let place: bool = try w->address_argument(m, body, row, c, plan)
         w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base, address: place })
-        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
+        w.frames->push(LowerFrame.Expr{ expr: arg, place: place })
         return null
     }
     let through: ?IndirectTurn = c.through
@@ -353,7 +374,6 @@ fn (w: mut BodyLowering)->plain_call_operand(
         && !source.is_optional()
         && !source.is_union()
     )
-    // A String view gets its own descriptor, not the allocation.
     if (
         !take_owner
         && row.adjustment != checked::Adjustment.Pass
@@ -385,7 +405,18 @@ fn (w: mut BodyLowering)->plain_call_operand(
         }
         Layout.Object => {
             let plain: bool = plain_object(m, plan, value_mode(ty), layout)
-            if !plain && !take_owner && !copy_view_operand(m, ty) {
+            // A borrowed slice copies only its descriptor. A wrapped slice
+            // needs a separate conversion of its payload.
+            let decl: ?checked::TypeDecl = declaration(m, source)
+            let copy_slice: bool = (
+                mode == checked::Mode.ReadView
+                && row.adjustment == checked::Adjustment.Borrow
+                && !source.is_optional()
+                && !source.is_union()
+                && decl != null
+                && decl.slice != null
+            )
+            if !plain && !take_owner && !copy_slice && !copy_view_operand(m, ty) {
                 return Form.CallOperand.unsupported()
             }
             match v {

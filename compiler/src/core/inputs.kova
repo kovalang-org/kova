@@ -5,6 +5,7 @@
 //! the checked layouts of typed slots.
 
 import std
+import kova_selfhost::checked
 
 /// A checked value type: the type's packed key and its value mode.
 pub struct TypeKey implements std::Equality {
@@ -82,6 +83,53 @@ pub fn (x: mut VerifyInputs)->reset() {
     x.outlines = 0
     x.closures = 0
     x.witnesses = 0
+}
+
+/// Checked layouts for array cells reached directly through a slot.
+/// Projected array cells still need their own checked layout walk.
+pub struct SlotArrayLayouts implements Layouts {
+    arrays: Map<u64, ArrayLayout> = Map<u64, ArrayLayout>.new(),
+}
+
+pub fn SlotArrayLayouts.for_graph(m: checked::Module, p: Plan, g: Graph) SlotArrayLayouts {
+    for item in g.item_rows() {
+        match item.backing {
+            Backing.Array => return slot_arrays(m, p, g.slot_rows())
+            _ => {}
+        }
+    }
+    return SlotArrayLayouts{ .. }
+}
+
+fn slot_arrays(m: checked::Module, p: Plan, slots: []SlotRow) SlotArrayLayouts {
+    var out = SlotArrayLayouts{ .. }
+    for slot in slots {
+        let ty: checked::Type = checked::Type.of_word(slot.stored)
+        let decl: ?checked::TypeDecl = m.declaration(ty)
+        if decl == null || decl.array == null || out.arrays.get(slot.stored) != null {
+            continue
+        }
+        let run: ?RunLayout!PlanFault = p.run_layout(m, checked::ValueType{ source: ty, .. })
+        if run.error != null || run == null || run.stride == null || run.inline_count == null {
+            continue
+        }
+        let count: u64 = run.inline_count
+        if count <= u64(u32.MAX) {
+            out.arrays->put(slot.stored, ArrayLayout{ count: u32(count), stride: run.stride })
+        }
+    }
+    return out
+}
+
+pub fn (_: SlotArrayLayouts).projected(_: TypeKey, _: u32, _: ?Projection) ?TypeKey {
+    return null
+}
+
+pub fn (l: SlotArrayLayouts).array(ty: TypeKey) ?ArrayLayout {
+    if ty.mode != mode_index(checked::Mode.Value) && ty.mode != mode_index(checked::Mode.Copy) {
+        return null
+    }
+    return l.arrays.get(ty.source)
 }
 
 /// Layouts for graphs without array receipts: every question is unanswered.
