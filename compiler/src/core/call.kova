@@ -38,11 +38,23 @@ fn (w: mut BodyLowering)->call(
     let home: ?Repr
     if ty != null {
         let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-        if layout == null || !returnable_home(m, plan, ty, layout) {
+        if layout == null || !returnable_home(m, ty, layout) {
             return Form.ResultHome.unsupported()
         }
-        let address: ValueId = w->reserve(ty, layout)
-        home = Repr.Object{ address: address, reusable: !ty.source.is_union(), snapshot: false }
+        let forwarded: ?ValueId = w.try_call_target(b, body, ty, value)
+        let extent: Extent = layout.extent()
+        let bounded: bool = (
+            !plan.compact_copies
+            && plan.sanitizer == 0
+            && extent.size >= BOUNDED_COPY_BYTES
+            && pending_result(m, body, site)
+        )
+        let address: ValueId = forwarded ?? w->call_home(ty, extent, site, bounded)
+        home = Repr.Object{
+            address: address,
+            reusable: !ty.source.is_union() && plain_object(m, plan, ty, layout),
+            snapshot: false,
+        }
         w.operands->push(address)
     } else {
         home = null
@@ -206,6 +218,15 @@ fn (w: mut BodyLowering)->operand_home(
             || row.adjustment == checked::Adjustment.Copy
         )
     )
+    return w->call_home(ty, extent, row.site, bounded)
+}
+
+fn (w: mut BodyLowering)->call_home(
+    ty: checked::ValueType,
+    extent: Extent,
+    site: checked::OccId,
+    bounded: bool,
+) ValueId {
     let slot: SlotId = w.graph->add_slot(
         SlotRow{
             size: extent.size,
@@ -218,7 +239,7 @@ fn (w: mut BodyLowering)->operand_home(
     )
     if bounded {
         w.graph->effect(Op.Lifetime{ slot: slot, live: true })
-        w.call_homes->push(CallHome{ site: row.site, slot: slot })
+        w.call_homes->push(CallHome{ site: site, slot: slot })
     }
     return w.graph->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
 }
