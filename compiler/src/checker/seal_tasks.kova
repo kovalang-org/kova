@@ -1,4 +1,4 @@
-//! Cold task transport for direct scalar calls. The record snapshots the
+//! Cold task transport for direct calls with plain scalar data. The record snapshots the
 //! operands at the spawn; only a successful join runs the delayed write.
 
 import kova_selfhost::checked
@@ -14,10 +14,14 @@ fn task_call_gap(
         return "a task without a fixed direct call signature"
     }
     let result: checked::Type = input.resolved_result(callee, target) ?? checked::VOID
+    var success: checked::Type = result
     if result.is_union() {
-        return "a task carrying an error union"
+        if !input.types.task_error_supported(result.union_error()) {
+            return "a task carrying an error that needs storage"
+        }
+        success = result.union_value()
     }
-    if result != checked::VOID && !scalar(result) {
+    if success != checked::VOID && !scalar(success) {
         return "a task with a non-scalar result"
     }
     for i, id in out.item_run(args) {
@@ -55,7 +59,13 @@ fn (w: mut SealWork)->group_body(out: mut checked::Bodies, s: mut Seal, stmt: ch
             )
             let scope: checked::OccId = s->open(mut out, checked::Role.Block, null)
             w.frames->push(
-                SealFrame.GroupEnd{ scope: scope, local: local, caller: caller, opened: s.tail },
+                SealFrame.GroupEnd{
+                    scope: scope,
+                    local: local,
+                    caller: caller,
+                    opened: s.tail,
+                    fail: group.fail,
+                },
             )
             w.frames->push(SealFrame.Stmts{ run: group.body, next: 0 })
         }
@@ -68,6 +78,7 @@ fn (s: mut Seal)->join_group(
     local: u32,
     caller: ?checked::TailId,
     opened: ?checked::TailId,
+    fallible: bool,
 ) {
     // At `}`, wait and publish before dropping the block's locals. Close
     // after those cleanups, without running the cancellation tail itself.
@@ -82,27 +93,52 @@ fn (s: mut Seal)->join_group(
             ],
         )
     )
+    s.join_edge(
+        mut out,
+        local,
+        opened,
+        after,
+        checked::PointRole.GroupSuccess,
+        checked::ActionKind.Publish,
+    )
+    if fallible {
+        s.join_edge(
+            mut out,
+            local,
+            opened,
+            after,
+            checked::PointRole.GroupFailure,
+            checked::ActionKind.TakeError,
+        )
+    }
+    s.tail = caller
+}
+
+fn (s: Seal).join_edge(
+    out: mut checked::Bodies,
+    local: u32,
+    opened: ?checked::TailId,
+    after: checked::Range,
+    role: checked::PointRole,
+    outcome: checked::ActionKind,
+) {
     let actions: checked::Range = (
         out
         ->fact_rows()
         ->add_actions(
             s.mark,
-            [
-                group_action(local, checked::ActionKind.Wait),
-                group_action(local, checked::ActionKind.Publish),
-            ],
+            [group_action(local, checked::ActionKind.Wait), group_action(local, outcome)],
         )
     )
     out->fact_rows()->add_point(
         checked::Cleanup{
-            point: checked::Point{ site: s.current, role: checked::PointRole.GroupSuccess, .. },
+            point: checked::Point{ site: s.current, role: role, .. },
             actions: actions,
             head: s.tail,
             stop: opened,
             after: after,
         },
     )
-    s.tail = caller
 }
 
 fn (s: mut Seal)->end_spawn(

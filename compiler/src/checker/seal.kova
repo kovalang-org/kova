@@ -44,6 +44,9 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    FailedTry {
+        site: checked::OccId,
+    },
     NullTestEnd {
         site: checked::OccId,
         input: checked::OccId,
@@ -123,6 +126,7 @@ enum SealFrame {
         local: u32,
         caller: ?checked::TailId,
         opened: ?checked::TailId,
+        fail: ?checked::ExprId,
     },
     SpawnEnd {
         stmt: checked::StmtId,
@@ -286,7 +290,20 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
 /// moved out of a local. A local read in place borrows, and a scalar is plain
 /// data, which nobody drops.
 fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bool {
-    let node: checked::Expr = out.expr(value)
+    // A tag does not create an owner. Only the injected payload can owe a drop.
+    var payload: ?checked::ExprId = value
+    for payload != null {
+        let kind: checked::ExprKind = out.expr(payload).kind
+        match kind {
+            checked::ExprKind.Wrap => payload = kind.operand
+            checked::ExprKind.Ok => payload = kind.operand
+            _ => break
+        }
+    }
+    if payload == null {
+        return false
+    }
+    let node: checked::Expr = out.expr(payload)
     if node.type.named_index() == null || types.is_plain(node.type) {
         return false
     }
@@ -596,6 +613,10 @@ fn (w: mut SealWork)->body(
             SealFrame.Expr => w->expression(mut out, mut s, types, frame.expr, false)
             SealFrame.ResultBase => w->expression(mut out, mut s, types, frame.expr, true)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.FailedTry => {
+                s.point(mut out, frame.site, checked::PointRole.FailedTry, 0, [], null)
+                s->close(mut out, frame.site)
+            }
             SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input)
             SealFrame.ProjectionEnd => {
                 let projection_base: checked::ProjectionBase
@@ -704,7 +725,10 @@ fn (w: mut SealWork)->body(
             SealFrame.GroupBody => w->group_body(mut out, mut s, frame.stmt)
             SealFrame.GroupEnd => {
                 s->close(mut out, frame.scope)
-                s->join_group(mut out, frame.local, frame.caller, frame.opened)
+                s->join_group(mut out, frame.local, frame.caller, frame.opened, frame.fail != null)
+                if frame.fail != null {
+                    w.frames->push(SealFrame.Expr{ expr: frame.fail })
+                }
             }
             SealFrame.SpawnEnd => s->end_spawn(mut out, frame.stmt, frame.call, frame.before)
             SealFrame.StructFields => {
@@ -1332,8 +1356,17 @@ fn (w: mut SealWork)->prepare_call_flow(
                 }
             }
         }
-        if !generic_formal && (formal.type.is_optional() || formal.type.is_union()) {
+        if (
+            !generic_formal
+            && (
+                formal.type.is_union()
+                || (formal.type.is_optional() && !scalar_optional(formal.type))
+            )
+        ) {
             return "a call with a non-copy argument"
+        }
+        if formal.type.is_optional() && (formal.writable || origin == u32(k)) {
+            return "a call borrowing an optional argument's place"
         }
         match arg.kind {
             checked::ExprKind.Dyn => {
@@ -1752,6 +1785,87 @@ fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.Expr{ expr: operand })
 }
 
+/// Injections keep the payload's mode, but a place becomes a tagged leaf.
+/// Peel the mode-preserving nodes without re-entering the expression walk.
+fn (w: SealWork).expression_mode(
+    out: checked::Bodies,
+    s: Seal,
+    types: TypeStore,
+    expr: checked::ExprId,
+) checked::Mode {
+    var leaf: checked::ExprId = expr
+    var injected: bool = false
+    for {
+        let node: checked::Expr = out.expr(leaf)
+        let kind: checked::ExprKind = node.kind
+        match kind {
+            checked::ExprKind.Wrap => {
+                if !scalar_optional(node.type) {
+                    break
+                }
+                injected = true
+                leaf = kind.operand
+            }
+            checked::ExprKind.Ok => {
+                let payload: ?checked::ExprId = kind.operand
+                if payload == null {
+                    return checked::Mode.Value
+                }
+                injected = true
+                leaf = payload
+            }
+            checked::ExprKind.Payload => leaf = kind.operand
+            checked::ExprKind.Try => leaf = kind.operand
+            _ => break
+        }
+    }
+    let node: checked::Expr = out.expr(leaf)
+    // A local's value that isn't plain data is read as a view of it, or
+    // where its binding is the caller's place, as that place; a binding
+    // that views its value is read as that view.
+    var mode = checked::Mode.Value
+    match node.kind {
+        checked::ExprKind.Ref => mode = checked::Mode.WritePlace
+        checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
+        checked::ExprKind.Call => mode = w.call_result_mode(node.kind.call)
+        checked::ExprKind.Field => {
+            if !types.is_plain(node.type) {
+                mode = checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.StructLit => {
+            if node.kind.view || node.kind.borrowed {
+                mode = checked::Mode.ReadView
+            }
+        }
+        checked::ExprKind.ArrayLit => {
+            if node.constant_array {
+                mode = checked::Mode.ReadPlace
+            }
+        }
+        checked::ExprKind.OwnItems => mode = checked::Mode.ItemRun
+        checked::ExprKind.ArraySlice, checked::ExprKind.ListSlice, checked::ExprKind.AsSlice => {
+            mode = w.item_view(leaf)
+        }
+        checked::ExprKind.BorrowedItems, checked::ExprKind.Dyn => mode = checked::Mode.ReadView
+        checked::ExprKind.String, checked::ExprKind.Null => mode = checked::Mode.Copy
+        _ => {
+            // A whole slice argument uses its original node as the item carrier.
+            if w.writable_items.contains(leaf.index) {
+                mode = checked::Mode.WriteView
+            }
+        }
+    }
+    if injected {
+        match mode {
+            checked::Mode.ReadPlace => return checked::Mode.ReadPlaceLeaf
+            checked::Mode.WritePlace => return checked::Mode.WritePlaceLeaf
+            _ => {}
+        }
+    }
+    return mode
+}
+
 /// The mode describes the occurrence, not just the checked node's type.
 /// A writable return follows the original storage down its field chain;
 /// an ordinary read can copy those same fields. A move clears its local's
@@ -1764,66 +1878,7 @@ fn (w: mut SealWork)->expression(
     original: bool,
 ) {
     let node: checked::Expr = out.expr(expr)
-    let injection: ?checked::ExprId
-    match node.kind {
-        checked::ExprKind.Wrap => {
-            if scalar_optional(node.type) {
-                injection = node.kind.operand
-            } else {
-                injection = null
-            }
-        }
-        _ => injection = null
-    }
-    let payload: checked::Expr
-    if injection != null {
-        payload = out.expr(injection)
-    } else {
-        payload = node
-    }
-    // A local's value that isn't plain data is read as a view of it, or
-    // where its binding is the caller's place, as that place; a binding
-    // that views its value is read as that view.
-    var mode = checked::Mode.Value
-    match payload.kind {
-        checked::ExprKind.Ref => mode = checked::Mode.WritePlace
-        checked::ExprKind.Local => mode = s.bindings[usize(payload.kind.local)].read_mode
-        checked::ExprKind.Call => mode = w.call_result_mode(payload.kind.call)
-        checked::ExprKind.Field => {
-            if !types.is_plain(payload.type) {
-                mode = checked::Mode.ReadView
-            }
-        }
-        checked::ExprKind.StructLit => {
-            if payload.kind.view || payload.kind.borrowed {
-                mode = checked::Mode.ReadView
-            }
-        }
-        checked::ExprKind.ArrayLit => {
-            if payload.constant_array {
-                mode = checked::Mode.ReadPlace
-            }
-        }
-        checked::ExprKind.OwnItems => mode = checked::Mode.ItemRun
-        checked::ExprKind.ArraySlice, checked::ExprKind.ListSlice, checked::ExprKind.AsSlice => {
-            mode = w.item_view(expr)
-        }
-        checked::ExprKind.BorrowedItems, checked::ExprKind.Dyn => mode = checked::Mode.ReadView
-        checked::ExprKind.String, checked::ExprKind.Null => mode = checked::Mode.Copy
-        _ => {
-            // A whole slice argument uses its original node as the item carrier.
-            if w.writable_items.contains(expr.index) {
-                mode = checked::Mode.WriteView
-            }
-        }
-    }
-    if injection != null {
-        if mode == checked::Mode.ReadPlace {
-            mode = checked::Mode.ReadPlaceLeaf
-        } else if mode == checked::Mode.WritePlace {
-            mode = checked::Mode.WritePlaceLeaf
-        }
-    }
+    var mode: checked::Mode = w.expression_mode(out, s, types, expr)
     let returned: bool = node.intent.output == checked::OutputIntent.Borrow
     if original {
         mode = checked::Mode.WritePlace
@@ -1952,12 +2007,23 @@ fn (w: mut SealWork)->expression(
             )
         }
         checked::ExprKind.Wrap => {
-            if injection == null {
+            seal_conversion(mut out, id, first, checked::Adjustment.InjectOptional)
+            w->operand(id, node.kind.operand)
+        }
+        checked::ExprKind.Ok => {
+            let payload: ?checked::ExprId = node.kind.operand
+            if payload == null {
                 s->close(mut out, id)
             } else {
-                seal_conversion(mut out, id, first, checked::Adjustment.InjectOptional)
-                w->operand(id, injection)
+                seal_conversion(mut out, id, first, checked::Adjustment.InjectSuccess)
+                w->operand(id, payload)
             }
+        }
+        checked::ExprKind.Try => {
+            // The checker currently publishes this only for a task group's
+            // fieldless error enum. The failure has no payload drop.
+            w.frames->push(SealFrame.FailedTry{ site: id })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
         }
         checked::ExprKind.Dyn => {
             seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)

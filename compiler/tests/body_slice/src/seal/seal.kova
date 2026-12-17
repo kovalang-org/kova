@@ -48,21 +48,28 @@ pub fn check_required_packet(
     io: std::Io,
 ) !std::IoError {
     mine->require_fact_control(f, seam::SECTION_FUNCTIONS, key, row)
-    if fixture == "task-transport" && target == "main" {
-        require_task_cleanup_controls(mut mine, rows, facts, f, key, row)
-        try stdout::print("${dir}: group cancel and publish action tampering refused\n", io)
+    if target == "main" {
+        if fixture == "task-transport" {
+            tamper_group_action(mut mine, rows, facts, f, key, row, checked::ActionKind.Cancel)
+            tamper_group_action(mut mine, rows, facts, f, key, row, checked::ActionKind.Publish)
+            try stdout::print("${dir}: group cancel and publish action tampering refused\n", io)
+        } else if fixture == "try-spawn" {
+            tamper_group_action(mut mine, rows, facts, f, key, row, checked::ActionKind.TakeError)
+            try stdout::print("${dir}: group take-error action tampering refused\n", io)
+        }
     }
 }
 
 /// Actions are the template's final column. Walk it backwards using the
-/// produced action rows to find the tags, not the recording's byte values.
-fn require_task_cleanup_controls(
+/// produced action rows to find the tag, not the recording's byte values.
+fn tamper_group_action(
     mine: mut seam::Encoded,
     rows: checked::FactRows,
     facts: checked::FactsId,
     f: seam::Fixture,
     key: u64,
     row: usize,
+    wanted: checked::ActionKind,
 ) {
     let kind: u64 = checker::row_kind("facts.Template")
     let actions: []checked::Action = rows.action_rows(rows.template(rows.facts(facts).template))
@@ -71,8 +78,6 @@ fn require_task_cleanup_controls(
             continue
         }
         var end: usize = usize(object.end)
-        var cancelled: bool = false
-        var published: bool = false
         var i: usize = actions.len()
         for i > 0 {
             i -= 1
@@ -82,39 +87,33 @@ fn require_task_cleanup_controls(
                 checked::Target.Part => end -= 11
                 _ => end -= 7
             }
-            if (
-                (action.kind == checked::ActionKind.Cancel && !cancelled)
-                || (action.kind == checked::ActionKind.Publish && !published)
-            ) {
-                let tag: u8 = checked::tag_of(checked::ACTION_KINDS, action.kind)
-                if mine.bytes[at] != tag {
-                    panic("cleanup did not encode its action")
-                }
-                mine.bytes[at] = checked::tag_of(checked::ACTION_KINDS, checked::ActionKind.Wait)
-                let bad: seam::Comparison!seam::WireError = mine.compare_row(
-                    f,
-                    seam::SECTION_FUNCTIONS,
-                    key,
-                    row,
-                )
-                mine.bytes[at] = tag
-                if (
-                    bad.error != null
-                    || bad.first == null
-                    || bad.first.object != u32(i_object)
-                    || bad.first.kind != kind
-                    || bad.first.offset != at - usize(object.start)
-                ) {
-                    panic("changed group action did not differ at its template byte")
-                }
-                cancelled = cancelled || action.kind == checked::ActionKind.Cancel
-                published = published || action.kind == checked::ActionKind.Publish
+            if action.kind != wanted {
+                continue
             }
-        }
-        if cancelled && published {
+            let tag: u8 = checked::tag_of(checked::ACTION_KINDS, wanted)
+            if mine.bytes[at] != tag {
+                panic("cleanup did not encode its action")
+            }
+            mine.bytes[at] = checked::tag_of(checked::ACTION_KINDS, checked::ActionKind.Wait)
+            let bad: seam::Comparison!seam::WireError = mine.compare_row(
+                f,
+                seam::SECTION_FUNCTIONS,
+                key,
+                row,
+            )
+            mine.bytes[at] = tag
+            if (
+                bad.error != null
+                || bad.first == null
+                || bad.first.object != u32(i_object)
+                || bad.first.kind != kind
+                || bad.first.offset != at - usize(object.start)
+            ) {
+                panic("changed group action did not differ at its template byte")
+            }
             return
         }
-        panic("task fixture did not seal both cancellation and publication")
+        panic("task fixture did not seal the requested group action")
     }
     panic("task fixture did not encode a template")
 }
