@@ -1,59 +1,32 @@
-// The by-value storage a local can be given: the same admission for a
-// `let`'s or `var`'s initializer and for the one assignment of a `let`
-// declared without a value.
+// A local holds whatever its initializer gives it, as Zig's `checkLocal`
+// does: a value of any checked type is stored by value, a place given to a
+// `let` without `own` is named (`name_place`), and a place given otherwise
+// is taken (`move_out`). What is left here is which String places a new
+// local takes on the shared take paths.
 import kova_selfhost::ast
 import kova_selfhost::checked
 
-// Whether `v`, written `written`, can be stored in a new local of type `ty`
-// (`declared` when the type was written): a value of a checked local type,
-// a carried value of the same type, or an owner the checker knows is fresh
-// or taken. A view is not decided here: the binding names it afterwards.
-fn (w: BodyWorkspace).stores_local_value(
+// Whether `v`, a String place given to a new local, is taken by the
+// local's take of a name or a field (Zig's `takeOut`): by a `var`, or by a
+// `let` with `own` (without, the `let` names the place). A field's take
+// decides its own place (`take_field`); a local is taken unless it is a
+// view, a loop's item or held by a lock.
+fn (w: BodyWorkspace).local_place_take(
     out: checked::Bodies,
     arena: ast::Arena,
-    input: BodyInput,
-    written: ast::ExprRef,
+    t: Taken,
     v: checked::ExprId,
-    ty: checked::Type,
-    declared: bool,
-    mutable: bool,
 ) bool {
-    let init: checked::Expr = out.expr(v)
-    return (
-        input.typed_storage(init, ty)
-        || input.text_seed(init, ty)
-        || (init.type == ty && input.types.fresh_list(init))
-        || checked_literal_binding(init, ty, mutable)
-        || string_clone(init, ty)
-        || (ty == checked::STRING && w.local_text_take(out, arena, written, v))
-        || (ty == init.type && input.value_transport(ty) && w.seal.owns_value(out, input.types, v))
-        || (
-            !mutable
-            && (
-                (declared && scalar_optional(ty))
-                || (input.copy_local_result(ty) && init.type == ty)
-            )
-        )
-    )
-}
-
-// A type whose values are stored whatever made them.
-fn (input: BodyInput).typed_storage(init: checked::Expr, ty: checked::Type) bool {
-    return (
-        ty == checked::ERR
-        // A value that failed its check, reported where it is, holds nothing.
-        || init.type == checked::ERR
-        || input.local_value_type(ty)
-        || (ty == init.type && input.stored_value_transport(ty))
-    )
-}
-
-// A `String` local seeded with static text, which it owns as a buffer.
-fn (input: BodyInput).text_seed(init: checked::Expr, ty: checked::Type) bool {
-    return (
-        !input.typed_storage(init, ty)
-        && ty == checked::STRING
-        && ty == init.type
-        && init.intent.static_string
-    )
+    if t.to != To.Var && !(t.to == To.Let && own_mark(arena, t.written) != null) {
+        return false
+    }
+    let kind: checked::ExprKind = out.expr(v).kind
+    match kind {
+        checked::ExprKind.Field => return true
+        checked::ExprKind.Local => {
+            let from: LocalDecl = w.decls[usize(kind.local)]
+            return from.lies.count == 0 && from.item == null && from.locked == null
+        }
+        _ => return false
+    }
 }
