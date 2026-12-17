@@ -1,0 +1,131 @@
+//! Checked bodies of hosted tests. Launchers and capability arguments are
+//! separate entries; only plain test bodies use this plan.
+
+import kova_selfhost::checked
+
+pub fn (p: mut Plan)->test_bodies(m: checked::Module, settings: PlanSettings) !PlanFault {
+    p->reset(m, settings)
+    if settings.summaries {
+        return PlanFault.Unported{ form: PlanForm.Summaries, function: null }
+    }
+    let tests: []checked::Test = m.test_rows()
+    let image: ?checked::Image = m.image
+    if image == null {
+        return p.bad()
+    }
+    if tests.len() == 0 || settings.system_link {
+        return p.unported(PlanForm.ImageKind)
+    }
+    for thunk in m.thunk_run(image.thunks) {
+        p.closures.thunks->add(NamedTarget{ function: thunk.func, source: thunk.type.word() })
+    }
+    let first: u32 = function_count(m)
+    for i, row in tests {
+        if row.io != checked::TestIo.None {
+            return p.unported(PlanForm.TestCapability)
+        }
+        let slot: u32 = first + u32(i)
+        p.roots->push(slot)
+        p->request(slot)
+    }
+    p.test_roots = true
+    try p->discover(m)
+    p->plan_visits()
+}
+
+pub fn (p: Plan).is_test_body(m: checked::Module, slot: ?u32) bool {
+    if !p.test_roots || slot == null {
+        return false
+    }
+    let first: u32 = function_count(m)
+    return slot >= first && usize(slot - first) < m.test_rows().len()
+}
+
+fn test_function(test_row: checked::Test) checked::Function {
+    return checked::Function{
+        identity: test_row.identity,
+        name: test_row.name,
+        file: test_row.file,
+        params: 0,
+        loc: test_row.loc,
+        ret: null,
+        c_call_mark: test_row.c_call_mark,
+        c_mark_site: test_row.c_mark_site,
+        body: test_row.body,
+        key: test_row.key,
+        ..
+    }
+}
+
+/// Edges introduced by a failed test's `try`, for verification after transport.
+pub fn (v: mut VerifyInputs)->bind_test_edges(plan: Plan) {
+    if plan.test_roots {
+        v->bind_display_entries(plan.display_base(), u32(plan.display.entries.len()))
+        v->bind_runtime("error_trace_step", [ENUM_TAG, Lane.Ptr], ENUM_TAG)
+        v->bind_runtime("error_trace_capture", [ENUM_TAG], null)
+        v->bind_runtime("record_test_error", [Lane.Ptr, Lane.Ptr], null)
+    }
+}
+
+/// The diagnostic reads a snapshot of the error. The failed edge then
+/// consumes the original error arm and unwinds the rest of the test.
+fn (w: mut BodyLowering)->failed_test_try(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    turn: TryTurn,
+    carrier: ValueId,
+    error: Repr,
+    trace: ?ValueId,
+) !LowerFault {
+    let p: Plan = w.types.plan
+    let ty: checked::ValueType = result_leaf(turn.input, true)
+    let display: ?u32 = p.display.index.get(display_key(ty, true))
+    if display == null {
+        return LowerFault.BadPlan
+    }
+    let callee: u32 = p.display_base() + display
+    let loc: checked::Loc = turn.loc
+    let where: ValueId
+    if loc.in_std {
+        where = ValueId{ index: u32(plan.inputs.len() - 1) }
+    } else {
+        let file: String = String.over(m.bodies.text(loc.file))
+        let bytes: Run<u8> = w.payloads->add_data("${file}:${loc.line}:${loc.col}")
+        where = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: bytes })
+    }
+    if trace != null {
+        w->runtime_value(null, runtime("error_trace_capture"), [trace])
+    }
+    let text: ValueId = w->text_home("")
+    let input: ValueId
+    let address: ?ValueId = error.address()
+    if address != null {
+        input = address
+    } else {
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
+        let size: Extent = layout.extent()
+        input = w.graph->storage(size.size, size.alignment)
+        try w->install(m, ty, layout, input, error)
+    }
+    let site: SiteId = w->site(m.bodies, loc)
+    let args: Run<ValueId> = w.payloads->add_values([text, input])
+    let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: args, site: site, .. })
+    w.graph->effect(Op.Call{ call: call })
+    w->runtime_value(null, runtime("record_test_error"), [text, where])
+    try w->action_point(
+        m,
+        body,
+        plan,
+        DropPoint{
+            site: turn.occurrence,
+            role: checked::PointRole.FailedTry,
+            at: turn.cleanup,
+            operand: DropOperand{ site: turn.operand, address: carrier },
+            ..
+        },
+    )
+}

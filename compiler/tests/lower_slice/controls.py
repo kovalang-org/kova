@@ -8,6 +8,7 @@ To check a witness without recorded Plan rows, then delete it on both sides:
     controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
 
 For a generated entry, pass `-` as SOURCE and `SCOPE/NAME` as NAME.
+For a test body, pass the test title as NAME.
 For a written function with one lexical closure, use `closure/FUNCTION`.
 """
 
@@ -59,13 +60,16 @@ def witness_row(tape, source, witness):
         name = witness.removeprefix("closure/")
         receiver = rb"(?:\([^\n]*\)(?:\.|->)|[A-Za-z_]\w*(?:<[^\n]+>)?\.)?"
         pattern = rb"\bfn " + receiver + re.escape(name.encode()) + rb"\("
-        spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
+        text = source.read_bytes()
+        spans = {str(match.start()) for match in re.finditer(pattern, text)}
+        test_pattern = rb'\btest "' + re.escape(name.encode()) + rb'"'
+        test_spans = {str(match.start()) for match in re.finditer(test_pattern, text)}
         file_name = source.name.encode()
         (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]
                   and cols[4] != "-"
                   and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file_name
                   and (cols[7].startswith("closure/function/") and cols[7].split("/")[2].split(":")[0] in spans
-                       if lexical else cols[5] in spans)]
+                       if lexical else cols[5] in (test_spans if cols[7] == "test_body" else spans))]
     return row
 
 

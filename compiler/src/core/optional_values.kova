@@ -16,18 +16,45 @@ fn (t: mut Types)->optional_home(
         _ => return null
     }
     let item: checked::Type = source.item()
-    if scalar_lane(item) == null && item != checked::STRING {
-        if mode != checked::Mode.Value || t->tagged_optional_payload(m, item) == null {
+    let record: bool = scalar_lane(item) == null && item != checked::STRING
+    if record {
+        if (
+            (mode != checked::Mode.Value && mode != checked::Mode.ReadView)
+            || t->tagged_optional_payload(m, item) == null
+        ) {
             return null
         }
     }
     let payload = checked::ValueType{ source: item, mode: mode }
     let layout: ?ValueLayout!PlanFault = t.plan.optional_layout(m, payload)
-    if layout.error != null || layout == null || !layout.is_home() {
+    if layout.error != null || layout == null {
+        return null
+    }
+    if layout == ValueLayout.NullableAddress && mode == checked::Mode.ReadView {
+        return Layout.Address{ stored: item }
+    }
+    if !layout.is_home() || (record && mode != checked::Mode.Value) {
         return null
     }
     let extent: checked::Layout = layout.extent()
     return Layout.Object{ extent: Extent{ size: u32(extent.size), alignment: u32(extent.align) } }
+}
+
+/// A nullable borrow names the payload of a tagged home, not the tag or a
+/// copy. The caller keeps its ownership of the home unchanged.
+fn (w: mut BodyLowering)->borrow_tagged_optional(
+    m: checked::Module,
+    source: checked::Type,
+    address: ValueId,
+) ValueId!LowerFault {
+    let extent: ?Extent = w.types->tagged_optional_payload(m, source.item())
+    if extent == null {
+        return Form.Layout.unsupported()
+    }
+    let nil: ValueId = w.graph->null_address()
+    let flag: ValueId = w->item_address(address, extent.size)
+    let present: ValueId = w->read(Lane.Bool, flag)
+    return w.graph->emit(Lane.Ptr, Op.Select{ cond: present, yes: address, no: nil })
 }
 
 fn (w: mut BodyLowering)->optional_some(
@@ -41,6 +68,10 @@ fn (w: mut BodyLowering)->optional_some(
         return Form.Layout.unsupported()
     }
     let item: checked::Type = ty.source.item()
+    match layout {
+        Layout.Object => {}
+        _ => return Form.Layout.unsupported()
+    }
     let payload: ?Layout = w->value_layout(m, plan, item, ty.mode)
     if payload == null {
         return Form.Layout.unsupported()
@@ -160,7 +191,12 @@ fn (v: Repr).is_absent() bool {
     }
 }
 
-fn (w: mut BodyLowering)->optional_present(source: checked::Type, value: Repr) ValueId!LowerFault {
+fn (w: mut BodyLowering)->optional_present(
+    m: checked::Module,
+    source: checked::Type,
+    mode: checked::Mode,
+    value: Repr,
+) ValueId!LowerFault {
     if value.is_absent() {
         return w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
     }
@@ -174,11 +210,22 @@ fn (w: mut BodyLowering)->optional_present(source: checked::Type, value: Repr) V
         let ptr: ValueId = w->read(Lane.Ptr, base)
         return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: [ptr, nil] })
     }
-    let lane: ?Lane = scalar_lane(item)
-    if lane == null {
-        return Form.Layout.unsupported()
+    if w.types->layout(m, source, mode) == Layout.Address{ stored: item } {
+        let nil: ValueId = w.graph->null_address()
+        return w.graph->compare(Comparison.Ne, base, nil)
     }
-    let tag: ValueId = w->item_address(base, u32(lane.bytes()))
+    let lane: ?Lane = scalar_lane(item)
+    let offset: u32
+    if lane != null {
+        offset = lane.bytes()
+    } else {
+        let extent: ?Extent = w.types->tagged_optional_payload(m, item)
+        if extent == null {
+            return Form.Layout.unsupported()
+        }
+        offset = extent.size
+    }
+    let tag: ValueId = w->item_address(base, offset)
     return w->read(Lane.Bool, tag)
 }
 
@@ -222,8 +269,8 @@ fn (w: mut BodyLowering)->optional_test(
         w.frames->push(LowerFrame.Expr{ expr: turn.right, place: false })
         return null
     }
-    let l: ValueId = try w->optional_present(turn.type.source, previous)
-    let r: ValueId = try w->optional_present(turn.type.source, value)
+    let l: ValueId = try w->optional_present(m, turn.type.source, turn.type.mode, previous)
+    let r: ValueId = try w->optional_present(m, turn.type.source, turn.type.mode, value)
     let cmp: Comparison
     if turn.equal {
         cmp = Comparison.Eq
@@ -275,7 +322,7 @@ fn (w: mut BodyLowering)->optional_default(
     if lane == null || !optional.is_optional() || optional.item() != fact.source {
         return Form.Expression.unsupported()
     }
-    let present: ValueId = try w->optional_present(optional, value)
+    let present: ValueId = try w->optional_present(m, optional, checked::Mode.Value, value)
     let keep: BlockId = w.graph->block([])
     let absent: BlockId = w.graph->block([])
     let home: ?ValueId

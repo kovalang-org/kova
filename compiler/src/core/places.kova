@@ -55,12 +55,13 @@ fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
     if ty.mode != checked::Mode.Value {
         return false
     }
-    if ty.source.base() == checked::STRING {
+    let leaf: checked::Type = ty.source.base()
+    if leaf == checked::STRING {
         return true
     }
-    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    let decl: ?checked::TypeDecl = declaration(m, leaf)
     if decl == null {
-        return plan.owner_layout(ty.source) != null
+        return plan.owner_layout(leaf) != null
     }
     return decl.needs_drop
 }
@@ -742,6 +743,18 @@ fn (w: mut BodyLowering)->read_binding(
     if stored.source.is_optional() && stored.source.item() == fact.source {
         return try w->project_optional(m, plan, ty, layout, source, place)
     }
+    if fact.source.is_optional() && layout == Layout.Address{ stored: fact.source.item() } {
+        if stored.source != fact.source || place {
+            return Form.Layout.unsupported()
+        }
+        let address: ValueId
+        if w.cells[usize(i)].layout == layout {
+            address = source
+        } else {
+            address = try w->borrow_tagged_optional(m, fact.source, source)
+        }
+        return Repr.Place{ address: address }
+    }
     if place {
         return Repr.Place{ address: source }
     }
@@ -782,7 +795,7 @@ fn (w: mut BodyLowering)->place_read(
             return false
         }
         match layout {
-            Layout.Address => return true
+            Layout.Address => return layout.stored == input.source
             _ => {}
         }
         if input.backing != checked::Backing.Place {
@@ -812,7 +825,7 @@ fn (w: mut BodyLowering)->place_read(
                     return false
                 }
                 match base_layout {
-                    Layout.Address => return true
+                    Layout.Address => return base_layout.stored == base.source
                     _ => {}
                 }
                 let from: checked::ProjectionBase = p.base
@@ -833,9 +846,10 @@ fn (w: mut BodyLowering)->place_read(
 
 /// A binding's storage holds the place's own bytes.
 fn (w: BodyLowering).holds_place(i: u32) bool {
-    match w.cells[usize(i)].layout {
+    let cell: Cell = w.cells[usize(i)]
+    match cell.layout {
         Layout.Object => return true
-        Layout.Address => return true
+        Layout.Address => return cell.layout.stored == cell.stored.source
         _ => return false
     }
 }
@@ -893,6 +907,22 @@ fn (w: mut BodyLowering)->field_read(
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     if layout == null {
         return Form.Layout.unsupported()
+    }
+    if fact.source.is_optional() && layout == Layout.Address{ stored: fact.source.item() } {
+        if place {
+            return Form.Layout.unsupported()
+        }
+        let cell: ValueId = w->item_address(base, member.offset)
+        let home: ValueId = w->follow_field(cell, member.boxed)
+        let address: ValueId = try w->borrow_tagged_optional(m, fact.source, home)
+        return try w->finish_expression(
+            m,
+            body,
+            mut cursor,
+            id,
+            plan,
+            Repr.Place{ address: address },
+        )
     }
     var addressed: bool = place
     match layout {

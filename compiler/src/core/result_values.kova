@@ -523,8 +523,9 @@ fn (w: mut BodyLowering)->build_result(
 
 struct TryTurn {
     occurrence: checked::OccId,
+    operand: checked::OccId,
     input: checked::ValueType,
-    result: checked::ValueType,
+    result: ?checked::ValueType,
     loc: checked::Loc,
     cleanup: ?checked::Loc = null,
     output: ?ValueId = null,
@@ -541,18 +542,23 @@ fn (w: mut BodyLowering)->try_start(
     plan: BodyPlan,
 ) !LowerFault {
     let result: ?checked::ValueType = plan.result_home
-    if ret == null || result == null || result.source != ret || !ret.is_union() {
+    if ret == null {
+        if !w.types.plan.is_test_body(m, plan.function) || result != null || plan.result != null {
+            return Form.ResultHome.unsupported()
+        }
+    } else if result == null || result.source != ret || !ret.is_union() {
         return Form.ResultHome.unsupported()
     }
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
-    let child: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: next })
+    let child_id = checked::OccId{ index: next }
+    let child: checked::ValueRow = try value_of(m.bodies, body, child_id)
     let input = checked::ValueType{ source: child.source, mode: child.mode }
     let success = checked::ValueType{ source: fact.source, mode: fact.mode }
     if (
         !input.source.is_union()
         || input.source.union_value() != success.source
         || input.mode != success.mode
-        || input.source.union_error() != result.source.union_error()
+        || (result != null && input.source.union_error() != result.source.union_error())
         || w->value_layout(m, plan, input.source, input.mode) == null
     ) {
         return Form.ResultHome.unsupported()
@@ -570,7 +576,8 @@ fn (w: mut BodyLowering)->try_start(
             }
             LowerFrame.Result => {
                 if (
-                    input.source == result.source
+                    result != null
+                    && input.source == result.source
                     && input.mode == result.mode
                     && !next_frame.turn.failed
                     && !has_result_work(m.bodies, body, at, checked::PointRole.FailedTry)
@@ -585,6 +592,7 @@ fn (w: mut BodyLowering)->try_start(
         LowerFrame.Try{
             turn: TryTurn{
                 occurrence: at,
+                operand: child_id,
                 input: input,
                 result: result,
                 loc: loc,
@@ -686,21 +694,26 @@ fn (w: mut BodyLowering)->try_finish(
     } else {
         trace = null
     }
-    // Stage the active error before unwinding. The checked transfer hands
-    // it to the result; failure cleanup drops only the other live owners.
-    let result: Repr = try w->build_result(
-        m,
-        plan,
-        ResultTurn{ occurrence: turn.occurrence, type: turn.result, failed: true, .. },
-        error,
-        trace,
-    )
-    try w->actions(m, body, turn.occurrence, checked::PointRole.FailedTry, plan, turn.cleanup)
-    let dest_layout: ?Layout = w->value_layout(m, plan, turn.result.source, turn.result.mode)
-    if dest_layout == null {
-        return Form.ResultHome.unsupported()
+    let dest: ?checked::ValueType = turn.result
+    if dest == null {
+        try w->failed_test_try(m, body, plan, turn, home, error, trace)
+    } else {
+        // Stage the active error before unwinding. The checked transfer hands
+        // it to the result; failure cleanup drops only the other live owners.
+        let result: Repr = try w->build_result(
+            m,
+            plan,
+            ResultTurn{ occurrence: turn.occurrence, type: dest, failed: true, .. },
+            error,
+            trace,
+        )
+        try w->actions(m, body, turn.occurrence, checked::PointRole.FailedTry, plan, turn.cleanup)
+        let dest_layout: ?Layout = w->value_layout(m, plan, dest.source, dest.mode)
+        if dest_layout == null {
+            return Form.ResultHome.unsupported()
+        }
+        try w->install(m, dest, dest_layout, ValueId{ index: 0 }, result)
     }
-    try w->install(m, turn.result, dest_layout, ValueId{ index: 0 }, result)
     w.graph->end(Term.Ret{ value: null })
     w.graph->begin(good)
     let success: Repr = try w->read_result_arm(m, plan, result_leaf(turn.input, false), home, false)
