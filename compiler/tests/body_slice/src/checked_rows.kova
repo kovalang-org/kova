@@ -29,6 +29,21 @@ fn checked_receipt(
     expect: mut common::ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
+    // Classify unsupported local output before opening the expected rows.
+    // Existing body refusals are already in each function's fate.
+    var symbolic_skips = List<?String>.new()
+    for fn_ in fns {
+        let sig: ?usize = fn_.signature
+        if sig != null && signatures[sig].type_params != 0 {
+            symbolic_skips->push("generic template's full row is not encoded")
+        } else if sig != null && witnesses.has_instance_calls(sig) {
+            symbolic_skips->push(
+                "only the concrete call targets are compared; the full row needs instance slots",
+            )
+        } else {
+            symbolic_skips->push(null)
+        }
+    }
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
     if count.error != null {
@@ -53,7 +68,7 @@ fn checked_receipt(
         }
         recorded = own image
     }
-    for fn_ in fns {
+    for fn_index, fn_ in fns {
         let label: String
         if fn_.role == checked::BodyRole.Writable {
             label = "${fn_.owner}->${fn_.name}"
@@ -88,13 +103,13 @@ fn checked_receipt(
             }
             found = common::unkeyed_function_row(recorded.module, fn_, src)
         }
-        let symbolic: bool = template || (sig != null && witnesses.has_instance_calls(sig))
+        let symbolic_skip: ?String = symbolic_skips[fn_index]
         if found != null {
             if claimed[found] {
                 panic("duplicate function row for ${base_key}")
             }
             claimed[found] = true
-            if symbolic && common::function_reached(f, found) != fn_.reached {
+            if symbolic_skip != null && common::function_reached(f, found) != fn_.reached {
                 differ += 1
                 try stdout::print("${dir}: ${label} function reach DIFFERS\n", io)
                 continue
@@ -123,11 +138,8 @@ fn checked_receipt(
             )
             continue
         }
-        if symbolic {
-            let why: String
-            if template {
-                why = "generic template's full row is not encoded"
-            } else {
+        if symbolic_skip != null {
+            if !template {
                 if sig == null || recorded == null {
                     panic("symbolic calls without a concrete image to compare")
                 }
@@ -146,10 +158,15 @@ fn checked_receipt(
                     differ += 1
                     continue
                 }
-                why = "only the concrete call targets are compared; the full row needs instance slots"
             }
             skipped += 1
-            try stdout::print("${dir}: ${label} checked row skipped: ${why}\n", io)
+            let skipped_key: String
+            if template {
+                skipped_key = "${base_key.trim_suffix("ordinary")}template"
+            } else {
+                skipped_key = base_key.clone()
+            }
+            try stdout::print("${dir}: ${skipped_key} checked row skipped: ${symbolic_skip}\n", io)
             continue
         }
         let body: checked::Body = module.bodies.body(id)
@@ -352,10 +369,12 @@ fn checked_receipt(
         }
     }
     if instance_keys.len() != 0 && recorded != null {
-        let result: [3]u32 = try calls::witness_receipt(
+        let result: [4]u32 = try calls::witness_receipt(
             witnesses,
             module.bodies,
             signatures,
+            fns,
+            src,
             instance_keys,
             recorded.module,
             f,
@@ -366,6 +385,8 @@ fn checked_receipt(
         skipped += result[0]
         differ += result[1]
         mine_unmatched += result[2]
+        equal += result[3]
+        fact_equal += result[3]
     }
     var recorded_unmatched: u32 = 0
     var elsewhere: u32 = 0

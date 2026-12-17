@@ -1,0 +1,287 @@
+//! Cold scalar instance receipt. The ordinary checker supplies both the call
+//! tape and the specialized bodies; the expected side reads KSC slots and
+//! the reference's publication events, never its body hashes.
+
+import std
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::seam
+import body_slice::common
+
+fn scalar_arguments(t: checked::Type) String {
+    let name: ?String = checker::builtin_name(t)
+    if name == null || !(t.is_int() || t == checked::BOOL) {
+        panic("not a scalar instance argument")
+    }
+    return "1:B${name.len()}:${name}"
+}
+
+pub fn scalar_instance_order(
+    fixture: String,
+    assisted: bool,
+    bodies: checked::Bodies,
+    fns: []common::Checked,
+    walk: checker::WitnessReplay,
+    keys: []String,
+    prefix: u32,
+    image: seam::Fixture,
+    src: diag::Source,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    if fixture != "inferred-scalars" {
+        return 0
+    }
+    if assisted {
+        panic("scalar instance receipt must use only locally checked bodies")
+    }
+    let instances: []checker::WitnessInstance = walk.instance_rows()
+    if instances.len() != 2 || walk.published_instances().len() != 2 {
+        try stdout::print("${dir}: expected two locally inferred and published scalar bodies\n", io)
+        return 1
+    }
+    var mine_slots = List<String>.new()
+    for i, key in keys {
+        mine_slots->push("${walk.instance_slot(i)}\t${key}")
+    }
+    var published = List<String>.new()
+    for i in walk.published_instances() {
+        published->push(keys[i].clone())
+    }
+    let entry: common::Checked = checked_entry(fns)
+    let signature: ?usize = entry.signature
+    let entry_key: String = seam::ordinary_body_key("root", src.name, entry.span, entry.role)
+    if signature == null {
+        panic("scalar instance fixture has no checked entry")
+    }
+    var mine_calls = List<String>.new()
+    for call in walk.call_sites(signature) {
+        let loc: ?checked::LocId = call.loc
+        if loc == null {
+            panic("a call tape site without a location")
+        }
+        let target: String
+        let slot: u32
+        let argument: ?checked::Type = call.argument
+        if argument != null {
+            let i: ?usize = walk.instance_index(call.slot, argument)
+            if i == null {
+                panic("an inferred call without an admitted instance")
+            }
+            target = keys[i].clone()
+            slot = walk.instance_slot(i)
+        } else {
+            slot = call.slot
+            let callee: common::Checked = instance_template(fns, usize(slot - prefix))
+            target = seam::ordinary_body_key("root", src.name, callee.span, callee.role)
+        }
+        let at: checked::Loc = bodies.loc(loc)
+        mine_calls->push("${at.line}:${at.col}\t${slot}\t${target}")
+    }
+    let recorded: seam::CheckedImage!seam::WireError = image.read_checked()
+    if recorded.error != null {
+        panic("invalid scalar instance fixture")
+    }
+    let meta: ?checked::Image = recorded.module.image
+    if meta == null {
+        panic("scalar instance fixture has no image metadata")
+    }
+    var want_slots = List<String>.new()
+    for i, fn_ in recorded.module.function_rows() {
+        let key: ?checked::BodyKey = fn_.key
+        if key != null && key.arguments != null {
+            want_slots->push(
+                "${meta.prefix_functions + u32(i)}\t${String.over(recorded.module.text(key.text))}",
+            )
+        }
+    }
+    var failures: u32 = try same_tape(mine_slots, want_slots, "instance slots and keys", dir, io)
+    let events: String = try common::load("${dir}/bodies.tsv", io)
+    let publications: List<String> = concrete_publications(events)
+    failures += try same_tape(published, publications, "publication order", dir, io)
+    let row: ?usize = common::function_row_for_key(image, entry_key)
+    if row == null {
+        panic("scalar instance fixture has no recorded entry")
+    }
+    var reader = checker::WitnessReplay.new(0, 1)
+    let image_bodies: checked::Bodies = recorded.module.bodies
+    reader->add_body(0, image_bodies, recorded.module.function_rows()[row].body, false)
+    var want_calls = List<String>.new()
+    for call in reader.call_sites(0) {
+        let loc: ?checked::LocId = call.loc
+        let target: ?checked::BodyKey = (
+            recorded.module.function_rows()[usize(call.slot - meta.prefix_functions)].key
+        )
+        if loc == null || target == null {
+            panic("a reference call tape site without a local body key")
+        }
+        let at: checked::Loc = image_bodies.loc(loc)
+        want_calls->push(
+            "${at.line}:${at.col}\t${call.slot}\t${String.over(recorded.module.text(target.text))}",
+        )
+    }
+    if mine_calls.len() != 4 {
+        try stdout::print("${dir}: expected four locally produced call sites\n", io)
+        failures += 1
+    }
+    failures += try same_tape(
+        mine_calls,
+        want_calls,
+        "ordered local calls (including repeated instances)",
+        dir,
+        io,
+    )
+    return failures
+}
+
+fn compare_scalar_leaf(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    template: common::Checked,
+    argument: checked::Type,
+    fixture: seam::Fixture,
+    row: usize,
+    key: String,
+    src: diag::Source,
+    dir: String,
+    io: std::Io,
+) bool!std::IoError {
+    let end: ?checked::Loc = bodies.body(id).end
+    if end == null {
+        panic("a published scalar instance without an end")
+    }
+    let at: diag::LineCol = src.line_col(template.name_at)
+    var decl = seam::FunctionRow{
+        name: template.name.clone(),
+        package: "root",
+        path: src.name.clone(),
+        loc: checked::Loc{ file: end.file, line: at.line, col: at.col, .. },
+        span: template.span,
+        role: template.role,
+        formals: u32(template.params.len()),
+        result: template.result,
+        arguments: scalar_arguments(argument),
+        ..
+    }
+    let kind: u64 = seam::section_row_kind(seam::SECTION_FUNCTIONS)
+    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+    let compared: seam::Comparison!seam::WireError = mine.compare_row(
+        fixture,
+        seam::SECTION_FUNCTIONS,
+        kind,
+        row,
+    )
+    if compared.error != null {
+        panic("invalid concrete function row")
+    }
+    let first: ?seam::Departure = compared.first
+    if first != null {
+        let object: ?u32 = first.object
+        let part: String
+        if object == null {
+            part = "the row"
+        } else {
+            part = "object ${object}"
+        }
+        try stdout::print(
+            "${dir}: ${key} concrete body DIFFERS in ${part} at byte ${first.offset}: mine ${first.mine}, Zig ${first.recorded}\n",
+            io,
+        )
+        return false
+    }
+    try stdout::print("${dir}: ${key} concrete row and facts equal (${compared.bytes} bytes)\n", io)
+    let wrong: checked::Type
+    if argument == checked::BOOL {
+        wrong = checked::TYPE_U8
+    } else {
+        wrong = checked::BOOL
+    }
+    decl.arguments = scalar_arguments(wrong)
+    let control: seam::Encoded = seam::encode_function(bodies, id, decl)
+    let rejected: seam::Comparison!seam::WireError = control.compare_row(
+        fixture,
+        seam::SECTION_FUNCTIONS,
+        kind,
+        row,
+    )
+    if rejected.error != null || rejected.first == null {
+        panic("changed concrete type argument passed the byte comparison")
+    }
+    return true
+}
+
+fn instance_template(fns: []common::Checked, signature: usize) common::Checked in fns {
+    for f in fns {
+        if f.signature == signature {
+            return f
+        }
+    }
+    panic("an instance or direct call with no local signature")
+}
+
+fn checked_entry(fns: []common::Checked) common::Checked in fns {
+    for f in fns {
+        if f.name == "main" {
+            return f
+        }
+    }
+    panic("scalar instance fixture has no entry")
+}
+
+fn concrete_publications(tsv: String) List<String> {
+    var out = List<String>.new()
+    for line in tsv.lines() {
+        if !line.starts_with("event\t0\t") {
+            continue
+        }
+        var fields = List<String>.new()
+        for field in line.split("\t") {
+            fields->push(field.clone())
+        }
+        if (
+            fields.len() == 12
+            && fields[8].starts_with("concrete")
+            && fields[9] == "publish"
+            && fields[10] == "published"
+        ) {
+            out->push(
+                "${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}",
+            )
+        }
+    }
+    return out
+}
+
+fn same_tape(
+    mine: []String,
+    want: []String,
+    what: String,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    if !tape_equal(mine, want) {
+        try stdout::print(
+            "${dir}: ${what} DIFFER: ${want.len()} recorded, ${mine.len()} produced\n--- produced\n${common::join(mine)}\n--- recorded\n${common::join(want)}\n",
+            io,
+        )
+        return 1
+    }
+    var reordered: List<String> = mine.clone()
+    let first: String = reordered[0].clone()
+    reordered[0] = reordered[1].clone()
+    reordered[1] = own first
+    if tape_equal(mine[0..<(mine.len() - 1)], want) || tape_equal(reordered, want) {
+        panic("a deleted or reordered row survived the tape comparison")
+    }
+    try stdout::print(
+        "${dir}: ${what}: ${mine.len()} equal, 0 unmatched (deletion and reorder refused)\n",
+        io,
+    )
+    return 0
+}
+
+fn tape_equal(mine: []String, want: []String) bool {
+    return mine.len() >= 2 && mine == want
+}

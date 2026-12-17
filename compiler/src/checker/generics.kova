@@ -1,0 +1,95 @@
+//! Specialize the checked bodies of sealed scalar leaves.
+
+import kova_selfhost::checked
+
+/// The cold scalar slice does not resolve constraints or error parameters.
+fn (types: TypeStore).unconstrained_param(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        t.depth() == 0
+        && row != null
+        && row.param
+        && row.constraints.len() == 0
+        && row.std_ifaces == 0
+        && row.numeric == 0
+        && row.lanes == null
+        && !row.constraint_error
+        && !row.is_error
+    )
+}
+
+/// A sealed leaf with unused scalar type parameters shares its checked return
+/// and fact template. Specialization changes the formal slots and value types,
+/// not the occurrence IDs or borrow judgments.
+fn publish_scalar_leaf(
+    out: mut checked::Bodies,
+    body: checked::BodyId,
+    sig: PublishedSignature,
+    param: checked::Type,
+    arg: checked::Type,
+    slot: u32,
+) ?checked::BodyId {
+    var leaf: checked::Body = out.body(body)
+    let facts: ?checked::FactsId = leaf.facts
+    if (
+        facts == null
+        || sig.owner != null
+        || sig.view != null
+        || sig.iterator_
+        || leaf.locals.count != u32(sig.params.len())
+        || leaf.stmts.count != 1
+        || leaf.formats.count != 0
+        || leaf.anons.count != 0
+        || leaf.calls_c
+    ) {
+        return null
+    }
+    let ret: checked::Stmt = out.stmt(checked::StmtId{ index: leaf.stmts.start })
+    match ret {
+        checked::Stmt.Ret => {
+            let value: ?checked::ExprId = ret.value
+            if value != null {
+                let expr: checked::Expr = out.expr(value)
+                if !scalar(expr.type) {
+                    return null
+                }
+                match expr.kind {
+                    checked::ExprKind.Int, checked::ExprKind.Local => {}
+                    _ => return null
+                }
+            }
+        }
+        _ => return null
+    }
+    var locals = List<checked::Local>.new()
+    for i, original in out.local_run(leaf.locals) {
+        if sig.params[i].writable || sig.params[i].owned {
+            return null
+        }
+        var local: checked::Local = original
+        if local.type == param && out.text(local.name) == "_".bytes() {
+            local.type = arg
+        }
+        if !scalar(local.type) {
+            return null
+        }
+        locals->push(local)
+    }
+    var packet: checked::Facts = out.fact_rows().facts(facts)
+    let template: checked::Template = out.fact_rows().template(packet.template)
+    var overlay = List<checked::TypeEdit>.new()
+    for i, value in out.fact_rows().value_rows(template) {
+        if value.source == param {
+            overlay->push(checked::TypeEdit{ value: u32(i), type: arg })
+        }
+    }
+    packet.key.instance = slot
+    packet.type_edits = out->fact_rows()->push_type_edits(overlay)
+    let published: checked::FactsId!checked::FactError = out->fact_rows()->publish_facts(packet)
+    if published.error != null {
+        panic("an invalid scalar specialization overlay")
+    }
+    leaf.facts = published
+    leaf.locals = out->add_locals(locals)
+    return out->add_body(leaf)
+}

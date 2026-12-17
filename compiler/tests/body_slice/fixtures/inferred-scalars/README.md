@@ -1,0 +1,1 @@
+The outer call infers `u32` from two typed operands. Its result operand nests a `bool` call and a repeat of the `u32` call, followed by an ordinary scalar call. Instance slots are allocated in first-demand order (`u32`, `bool`); leaf bodies publish in reverse order. The concrete checked rows keep the template's occurrence identities and overlay the types of its blank formals.

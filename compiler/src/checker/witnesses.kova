@@ -52,9 +52,11 @@ pub struct WitnessInstance {
     /// A diagnostic-only instance is checked but not emitted or keyed.
     pub reached: bool,
     pub selections: checked::Range = checked::Range{ .. },
+    pub body: ?checked::BodyId = null,
 }
 
 struct VisitRow {
+    body: ?checked::BodyId = null,
     demands: checked::Range = checked::Range{ .. },
     reached: bool = false,
     visited: bool = false,
@@ -67,6 +69,7 @@ pub struct WitnessReplay {
     tests: List<checked::Range> = List<checked::Range>.new(),
     later: List<usize> = List<usize>.new(),
     tables: List<Witness> = List<Witness>.new(),
+    published: List<usize> = List<usize>.new(),
     instances: List<WitnessInstance> = List<WitnessInstance>.new(),
     by_argument: Map<[2]u64, usize> = Map<[2]u64, usize>.new(),
     pending: List<usize> = List<usize>.new(),
@@ -252,22 +255,22 @@ pub fn (w: mut WitnessReplay)->resolve(
     for i in 0..<sigs.len() {
         if w.reached(i) {
             w->visit(mut out, sigs, i)
-            w->visit_instances(mut types, sigs)
+            w->visit_instances(mut out, mut types, sigs)
         }
     }
     for i in 0..<w.tests.len() {
         let run: checked::Range = w.tests[i]
         w->visit_demands(mut out, sigs, run, true)
-        w->visit_instances(mut types, sigs)
+        w->visit_instances(mut out, mut types, sigs)
     }
     for {
         let next: ?usize = w.later->pop()
         if next != null {
             w->visit(mut out, sigs, next)
-            w->visit_instances(mut types, sigs)
+            w->visit_instances(mut out, mut types, sigs)
         } else if w.pending_types.len() != 0 {
             w->reach_held_hooks(types, sigs)
-            w->visit_instances(mut types, sigs)
+            w->visit_instances(mut out, mut types, sigs)
         } else {
             break
         }
@@ -276,7 +279,7 @@ pub fn (w: mut WitnessReplay)->resolve(
     // may refer to a table already admitted, but cannot add or reach one.
     for i in 0..<sigs.len() {
         w->visit(mut out, sigs, i)
-        w->visit_instances(mut types, sigs)
+        w->visit_instances(mut out, mut types, sigs)
     }
 }
 
@@ -428,7 +431,11 @@ fn (w: mut WitnessReplay)->admit_call(
 // Each declared visit drains the instances it admitted, last admitted
 // first. Ordinary methods reached here still wait for the declaration sweep
 // or the separate LIFO worklist.
-fn (w: mut WitnessReplay)->visit_instances(types: mut TypeStore, sigs: []PublishedSignature) {
+fn (w: mut WitnessReplay)->visit_instances(
+    out: mut checked::Bodies,
+    types: mut TypeStore,
+    sigs: []PublishedSignature,
+) {
     for {
         let next: ?usize = w.pending->pop()
         if next == null {
@@ -471,7 +478,31 @@ fn (w: mut WitnessReplay)->visit_instances(types: mut TypeStore, sigs: []Publish
             start: start,
             len: u32(w.selections.len()) - start,
         }
+        let body: ?checked::BodyId = w.rows[f.signature].body
+        if body != null && f.reached && scalar(f.argument) && types.unconstrained_param(param) {
+            let instance: ?checked::BodyId = publish_scalar_leaf(
+                mut out,
+                body,
+                sigs[f.signature],
+                param,
+                f.argument,
+                w.instance_slot(next),
+            )
+            w.instances[next].body = instance
+            if instance != null {
+                w.published->push(next)
+            }
+        }
     }
+}
+
+/// Allocation is in discovery order; body publication follows the drain.
+pub fn (w: WitnessReplay).instance_slot(at: usize) u32 {
+    return w.prefix + u32(w.rows.len() + at)
+}
+
+pub fn (w: WitnessReplay).published_instances() []usize in w {
+    return w.published
 }
 
 pub fn (w: WitnessReplay).instance_rows() []WitnessInstance in w {
@@ -618,6 +649,9 @@ pub fn (w: mut WitnessReplay)->add_body(
 ) {
     let run: checked::Range = w->collect_demands(bodies, id, local)
     w.rows[signature].demands = run
+    if local {
+        w.rows[signature].body = id
+    }
 }
 
 pub fn (w: mut WitnessReplay)->add_test(bodies: checked::Bodies, id: checked::BodyId) {

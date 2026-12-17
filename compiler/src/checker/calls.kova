@@ -495,10 +495,19 @@ fn (w: mut BodyWorkspace)->call_target(
     let skip: usize = target.skipped()
     let count: usize = input.formal_count(src, arena, node, target)
     let type_param: ?checked::Type
+    var scalar_generic: bool = false
     if callee != null && callee.type_params != 0 {
         type_param = callee.single_type_param
-        if skip != 0 || type_param == null || input.interface_bound(type_param) == null {
-            w.refused = "a generic call other than a bare function with one local interface bound"
+        if type_param != null {
+            scalar_generic = input.types.unconstrained_param(type_param)
+        }
+        if (
+            (scalar_generic && callee.owner != null)
+            || skip != 0
+            || type_param == null
+            || (!scalar_generic && input.interface_bound(type_param) == null)
+        ) {
+            w.refused = "a generic call other than a bare function with one unconstrained or locally bounded type parameter"
             return BodyError.OutsideSlice
         }
     } else {
@@ -515,6 +524,10 @@ fn (w: mut BodyWorkspace)->call_target(
         }
         if input.types.is_open(p.type) {
             w.refused = "an open call parameter other than a bare read-only type parameter"
+            return BodyError.OutsideSlice
+        }
+        if scalar_generic && !scalar(p.type) {
+            w.refused = "a generic scalar call with a non-scalar fixed parameter"
             return BodyError.OutsideSlice
         }
         if p.writable {
@@ -558,6 +571,20 @@ fn (w: mut BodyWorkspace)->call_target(
         }
     }
     let result: ?checked::Type = input.result_of(src, arena, node, target)
+    if scalar_generic {
+        if (
+            (callee != null && (callee.view != null || callee.iterator_))
+            || w.is_task(node)
+            || w.task_probe == node
+        ) {
+            w.refused = "a generic call with result provenance, iterator or task adaptation"
+            return BodyError.OutsideSlice
+        }
+        if result != null && !scalar(result) && !input.types.is_open(result) {
+            w.refused = "a scalar generic call with a non-scalar result"
+            return BodyError.OutsideSlice
+        }
+    }
     if result != null && input.types.is_open(result) {
         w.refused = "an open call result"
         return BodyError.OutsideSlice
@@ -587,7 +614,13 @@ fn (w: mut BodyWorkspace)->call_target(
         ast::ExprKind.Call => {
             if e.kind.type_args != null {
                 let ta: ast::TypeArgs = arena.type_args.get(e.kind.type_args)
-                if type_param != null && infers && ta.list.len() == 1 && !ta.colons {
+                if (
+                    !scalar_generic
+                    && type_param != null
+                    && infers
+                    && ta.list.len() == 1
+                    && !ta.colons
+                ) {
                     written = input.record_named(ta.list[0].text(src))
                 }
                 if written == null {
@@ -667,6 +700,28 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
         for k, arg in args {
+            // The reference checks deferred operands after *all* typed
+            // operands, even for fixed formals. Do not diagnose them in
+            // source order until the call walk has a deferred pass.
+            if scalar_generic {
+                match arena.expr(arg.strip_parens(arena)).kind {
+                    ast::ExprKind.Int,
+                    ast::ExprKind.Float,
+                    ast::ExprKind.Null,
+                    ast::ExprKind.ArrayLit,
+                    ast::ExprKind.Anon => {
+                        w.refused = "a scalar generic call with a deferred operand"
+                        return BodyError.OutsideSlice
+                    }
+                    ast::ExprKind.Unary, ast::ExprKind.Binary => {
+                        if literal_only(arena, arg) {
+                            w.refused = "a scalar generic call with a deferred operand"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => {}
+                }
+            }
             if (
                 input.formal(src, arena, node, target, k).type == type_param
                 && parser::needs_context(arg, arena)
@@ -1310,6 +1365,12 @@ fn (w: mut BodyWorkspace)->call_argument(
             }
         }
     } else if p.type == rest.type_param {
+        if input.types.unconstrained_param(p.type) && !scalar(t) {
+            w.refused = "a generic scalar call whose inferred operand needs non-scalar facts"
+            return BodyError.OutsideSlice
+        }
+        // Both the scalar and witness paths bind one bare parameter. A
+        // written argument or the first checked operand keeps its binding.
         let bound: ?checked::Type = rest.type_arg
         if bound == null {
             rest.type_arg = t
@@ -1427,7 +1488,10 @@ fn (w: mut BodyWorkspace)->call_bound(
 ) bool!BodyError {
     let bound: ?u32 = input.interface_bound(param)
     if bound == null {
-        panic("a generic call without its interface bound")
+        if !input.types.unconstrained_param(param) {
+            panic("a checked generic call whose constraints were not admitted")
+        }
+        return true
     }
     if input.implements_iface(arg, bound) {
         return true
@@ -1570,7 +1634,14 @@ fn (w: mut BodyWorkspace)->mismatch(
     }
     let param: String = input.param_text(src, arena, call, k + skip)
     let fix: String
-    if converts(t, expected) {
+    let bool_literal: bool
+    match arena.expr(args[k].strip_parens(arena)).kind {
+        ast::ExprKind.Bool => bool_literal = true
+        _ => bool_literal = false
+    }
+    if expected == checked::TYPE_U8 && bool_literal {
+        fix = "pass a `u8`: a byte, as in `${in_call(src, e, arg, "','")}`, or a number from 0 to 255"
+    } else if converts(t, expected) {
         // A `bool` literal is replaced by the number it gives, not converted.
         match arg.kind {
             ast::ExprKind.Bool => {

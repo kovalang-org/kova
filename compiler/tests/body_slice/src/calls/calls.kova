@@ -2,11 +2,11 @@
 
 import std
 import std::math
-import std::hex
 import std::stdout
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
+import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 
@@ -52,8 +52,8 @@ fn assert_budget_step_retained(bodies: checked::Bodies, fate: common::Fate) {
 }
 
 /// Construct concrete keys from the template's source and the inferred type,
-/// before opening any concrete function row. The one-file body slice only
-/// infers ordinary nominal types declared in its anonymous root module.
+/// before opening any concrete function row. The one-file body slice infers
+/// scalars and ordinary nominal types declared in its anonymous root module.
 pub fn witness_keys(
     walk: checker::WitnessReplay,
     fns: []common::Checked,
@@ -63,21 +63,32 @@ pub fn witness_keys(
     var keys = List<String>.new()
     for instance in walk.instance_rows() {
         let named: ?u32 = instance.argument.named_index()
-        if named == null || named < types.frozen_len() || !types.row(named).is_decl(named) {
-            panic("a generic witness argument outside the receipt's nominal type keys")
+        let args: String
+        let nominal: ?String
+        if named == null {
+            args = scalar_arguments(instance.argument)
+            nominal = null
+        } else {
+            if named < types.frozen_len() || !types.row(named).is_decl(named) {
+                panic("a generic witness argument outside the receipt's nominal type keys")
+            }
+            let name: String = types.row(named).name
+            nominal = "${name.len()}:${name}0:"
+            args = "1:NA0:L${nominal}"
         }
-        let name: String = types.row(named).name
-        let nominal: String = "${name.len()}:${name}0:"
         var found: bool = false
         for f in fns {
             if f.signature == instance.signature {
                 if instance.reached {
                     let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
-                    let args: String = "1:NA0:L${nominal}"
-                    keys->push("${ordinary.trim_suffix("ordinary")}concrete${hex::encode(args)}")
+                    keys->push(seam::concrete_body_key(ordinary, args))
                 } else {
                     let parent: String = common::plain_identity(f.name)
-                    keys->push("I${parent.len()}:${parent}1:NA0:${nominal}")
+                    if nominal == null {
+                        keys->push("I${parent.len()}:${parent}${args}")
+                    } else {
+                        keys->push("I${parent.len()}:${parent}1:NA0:${nominal}")
+                    }
                 }
                 found = true
                 break
@@ -184,23 +195,24 @@ pub fn compare_instance_calls(
     return equal == mine.len() && equal == want.len()
 }
 
-/// Compare the (interface, substituted operand type, selected table) words
-/// in each concrete KSC body. The rest of the concrete body is not encoded
-/// by this slice. Returns skipped full rows, differing projections and
-/// unmatched concrete keys, respectively.
+/// Compare sealed scalar leaves in full; otherwise project call targets and
+/// (interface, substituted operand type, selected table) rows. Returns skipped
+/// full rows, differences, unmatched concrete keys and fully matched leaves.
 pub fn witness_receipt(
     mine: checker::WitnessReplay,
     bodies: checked::Bodies,
     signatures: []seam::SignatureRow,
+    fns: []common::Checked,
+    src: diag::Source,
     keys: []String,
     image: checked::Module,
     fixture: seam::Fixture,
     claimed: mut List<bool>,
     dir: String,
     io: std::Io,
-) [3]u32!std::IoError {
+) [4]u32!std::IoError {
     var reader = checker::WitnessReplay.new(0, 1)
-    var outcomes: [3]u32 = [0, 0, 0]
+    var outcomes: [4]u32 = [0, 0, 0, 0]
     var expected: usize = 0
     var equal: usize = 0
     var differ: usize = 0
@@ -233,6 +245,27 @@ pub fn witness_receipt(
                 "${dir}: ${key}: reach equal; witness body skipped (diagnostic-only template)\n",
                 io,
             )
+            continue
+        }
+        let leaf: ?checked::BodyId = instance.body
+        if leaf != null {
+            let template: common::Checked = instance_template(fns, instance.signature)
+            if try compare_scalar_leaf(
+                bodies,
+                leaf,
+                template,
+                instance.argument,
+                fixture,
+                row,
+                key,
+                src,
+                dir,
+                io,
+            ) {
+                outcomes[3] += 1
+            } else {
+                outcomes[1] += 1
+            }
             continue
         }
         reader->add_body(0, image.bodies, function.body, true)
