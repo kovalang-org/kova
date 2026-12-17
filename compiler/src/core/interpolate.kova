@@ -18,6 +18,9 @@ struct TextInput {
     value: Repr,
     recipe: TextRecipe,
     semantic_home: bool,
+    // The width and decimal places names give.
+    width: ?ValueId = null,
+    places: ?ValueId = null,
 }
 
 fn (w: mut BodyLowering)->interpolate_start(
@@ -37,10 +40,18 @@ fn (w: mut BodyLowering)->interpolate_start(
         w.frames->push(LowerFrame.Expr{ expr: out, place: false })
         return null
     }
-    if w.loop != null && w.types.plan.settings.loop_text {
+    if w.loop != null && !w.loop_text_known(plan) {
         return Form.TextLoop.unsupported()
     }
-    turn.output = w->text_home("")
+    let scratch: ?ValueId = w.loop_text_buffer(site)
+    if scratch != null {
+        let start: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        let none: ValueId = w.graph->null_address()
+        w->runtime_value(null, runtime("string_keep_first"), [scratch, start, none])
+        turn.output = scratch
+    } else {
+        turn.output = w->text_home("")
+    }
     turn.fresh = true
     return try w->interpolate_piece(m, body, mut cursor, plan, targets, turn, 0)
 }
@@ -68,15 +79,59 @@ fn (w: mut BodyLowering)->resume_text(
             let piece: checked::Piece = b.piece_run(frame.turn.pieces)[usize(frame.next - 1)]
             match piece {
                 checked::Piece.Value => {
-                    let input: TextInput = try w->text_input(
-                        m,
-                        body,
-                        frame.operand,
-                        value,
-                        piece.spec,
-                        true,
-                    )
-                    w.text_inputs->push(input)
+                    if frame.size == 0 {
+                        let input: TextInput = try w->text_input(
+                            m,
+                            body,
+                            frame.operand,
+                            value,
+                            piece.spec,
+                            true,
+                            piece.places != null,
+                            later_piece(b.piece_run(frame.turn.pieces), frame.next),
+                        )
+                        w.text_inputs->push(input)
+                    } else {
+                        let fact: checked::ValueRow = try value_of(b, body, frame.operand)
+                        let lane: ?Lane = scalar_lane(fact.source)
+                        let last: ?TextInput = w.text_inputs->pop()
+                        if lane == null || last == null {
+                            return LowerFault.BadFacts
+                        }
+                        var input: TextInput = last
+                        if frame.size == 1 {
+                            input.width = try w->lane_of(lane, value)
+                        } else {
+                            input.places = try w->lane_of(lane, value)
+                        }
+                        w.text_inputs->push(input)
+                    }
+                    let size: u8
+                    let named: ?checked::ExprId
+                    let width: ?checked::ExprId = piece.width
+                    let places: ?checked::ExprId = piece.places
+                    if frame.size == 0 && width != null {
+                        size = 1
+                        named = width
+                    } else if frame.size < 2 && places != null {
+                        size = 2
+                        named = places
+                    } else {
+                        size = 0
+                        named = null
+                    }
+                    if named != null {
+                        w.frames->push(
+                            LowerFrame.TextPiece{
+                                turn: frame.turn,
+                                next: frame.next,
+                                operand: checked::OccId{ index: cursor.next },
+                                size: size,
+                            },
+                        )
+                        w.frames->push(LowerFrame.Expr{ expr: named, place: false })
+                        return null
+                    }
                 }
                 _ => return LowerFault.BadFacts
             }
@@ -98,6 +153,8 @@ fn (w: mut BodyLowering)->resume_text(
                 value,
                 checked::Spec{ .. },
                 false,
+                false,
+                false,
             )
             try text_output(b, body, cursor)
             w.frames->push(
@@ -111,11 +168,22 @@ fn (w: mut BodyLowering)->resume_text(
             if out == null {
                 return LowerFault.BadFacts
             }
-            try w->write_text(m, targets, out, frame.input, checked::Spec{ .. }, frame.loc)
+            try w->write_text(m, plan, targets, out, frame.input, checked::Spec{ .. }, frame.loc)
             return try w->finish_expression(m, body, mut cursor, frame.site, plan, Repr.Unit)
         }
         _ => return LowerFault.BadFacts
     }
+}
+
+// Whether a value piece follows the first `next` pieces.
+fn later_piece(pieces: []checked::Piece, next: u32) bool {
+    for piece in pieces[usize(next)..] {
+        match piece {
+            checked::Piece.Value => return true
+            _ => {}
+        }
+    }
+    return false
 }
 
 fn text_output(b: checked::Bodies, body: Lowered, cursor: Cursor) !LowerFault {
@@ -140,20 +208,10 @@ fn (w: mut BodyLowering)->interpolate_piece(
         let piece: checked::Piece = pieces[usize(i)]
         match piece {
             checked::Piece.Value => {
-                let spec: checked::Spec = piece.spec
-                if (
-                    spec.form != ast::SpecForm.Plain
-                    || piece.width != null
-                    || piece.places != null
-                    || spec.width != 0
-                    || spec.plus
-                    || spec.zero
-                    || spec.alt
-                ) {
-                    return Form.Display.unsupported()
-                }
                 let operand = checked::OccId{ index: cursor.next }
-                w.frames->push(LowerFrame.TextPiece{ turn: turn, next: i + 1, operand: operand })
+                w.frames->push(
+                    LowerFrame.TextPiece{ turn: turn, next: i + 1, operand: operand, size: 0 },
+                )
                 w.frames->push(LowerFrame.Expr{ expr: piece.expr, place: false })
                 return null
             }
@@ -170,7 +228,9 @@ fn (w: mut BodyLowering)->interpolate_piece(
             checked::Piece.Bytes => w->append_text(out, b.text(piece.text))
             checked::Piece.Value => {
                 let value: TextInput = w.text_inputs[input]
-                try w->write_text(m, targets, out, value, piece.spec, piece.loc)
+                let scope: TextScope = w->text_scope_begin(out, piece.spec, value.width)
+                try w->write_text(m, plan, targets, out, value, piece.spec, piece.loc)
+                w->text_scope_end(scope, out, piece.spec, value.width, value.recipe.ascii())
                 input += 1
             }
         }
@@ -195,6 +255,8 @@ fn (w: mut BodyLowering)->text_input(
     input: Repr,
     spec: checked::Spec,
     piece: bool,
+    dynamic_places: bool,
+    later: bool,
 ) TextInput!LowerFault {
     let fact: checked::ValueRow = try value_of(m.bodies, body, operand)
     let style: TextStyle = piece_style(spec)
@@ -202,7 +264,7 @@ fn (w: mut BodyLowering)->text_input(
     var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     var value: Repr = input
     if piece {
-        let base: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, stored, style, false)
+        let base: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, stored, style, dynamic_places)
         if base.error != null {
             return LowerFault.BadPlan
         }
@@ -216,19 +278,36 @@ fn (w: mut BodyLowering)->text_input(
                     }
                     if taken.mode != ty.mode {
                         let lane: ?Lane = scalar_lane(taken.source)
+                        var retype: bool = true
                         if lane != null {
                             value = Repr.Lane{ value: try w->lane_of(lane, input) }
                         } else if taken.source != checked::STRING {
-                            // A later operand can require an eager aggregate snapshot.
-                            return Form.Display.unsupported()
+                            // An aggregate read through a place is written where
+                            // it lies; any other value keeps its type. A later
+                            // piece could need an eager snapshot of a primitive.
+                            match input {
+                                Repr.Place => {
+                                    if later {
+                                        return Form.Display.unsupported()
+                                    }
+                                    value = Repr.Object{
+                                        address: input.address,
+                                        reusable: false,
+                                        snapshot: false,
+                                    }
+                                }
+                                _ => retype = false
+                            }
                         }
-                        ty = taken
+                        if retype {
+                            ty = taken
+                        }
                     }
                 }
             }
         }
     }
-    let recipe: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, ty, style, false)
+    let recipe: ?TextRecipe!PlanFault = w.types.plan.text_recipe(m, ty, style, dynamic_places)
     if recipe.error != null {
         return LowerFault.BadPlan
     }
@@ -240,11 +319,13 @@ fn (w: mut BodyLowering)->text_input(
         value: value,
         recipe: recipe,
         semantic_home: m.bodies.fact_rows().temporary_home(body.facts, operand) != null,
+        ..
     }
 }
 
 fn (w: mut BodyLowering)->write_text(
     m: checked::Module,
+    plan: BodyPlan,
     targets: CallTargets,
     out: ValueId,
     input: TextInput,
@@ -266,6 +347,9 @@ fn (w: mut BodyLowering)->write_text(
             try w->append_scalar(out, try input.value.lane())
         }
         TextRecipe.Fixed => {
+            if input.places != null {
+                return try w->write_number(m.bodies, plan, out, input, spec, loc)
+            }
             let places: ?u32 = spec.places
             if places == null {
                 return LowerFault.BadFacts
@@ -330,7 +414,7 @@ fn (w: mut BodyLowering)->write_text(
                 }
             }
         }
-        _ => return Form.Display.unsupported()
+        _ => try w->write_number(m.bodies, plan, out, input, spec, loc)
     }
 }
 

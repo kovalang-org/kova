@@ -1,0 +1,286 @@
+//! A piece's format spec past the plain form: a width and its padding, a
+//! sign, a pretty literal, a hex literal's digits, radix, exponent and
+//! pointer forms, and decimal places a name gives. The decoration around a
+//! piece reads the text's length before the piece is written and pads or
+//! edits what it wrote after.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+const SIGNED32: Lane = Lane.Int{ bits: 32, signed: true }
+
+// What a piece's decoration keeps between writing and finishing it.
+struct TextScope {
+    start: ?ValueId = null,
+    saved_hex: ?ValueId = null,
+}
+
+fn hex_literal(s: checked::Spec) bool {
+    return s.literal && (s.form == ast::SpecForm.Hex || s.form == ast::SpecForm.UpperHex)
+}
+
+// Whether what the recipe writes is ASCII, a number or a `bool`, so a width
+// counts its bytes; other text's width counts terminal columns.
+fn (r: TextRecipe).ascii() bool {
+    match r {
+        TextRecipe.Integer,
+        TextRecipe.LiteralInteger,
+        TextRecipe.Radix,
+        TextRecipe.Pointer,
+        TextRecipe.Boolean,
+        TextRecipe.Shortest,
+        TextRecipe.NoDotZero,
+        TextRecipe.Fixed,
+        TextRecipe.Exponent,
+        TextRecipe.IntegerExponent => return true
+        _ => return false
+    }
+}
+
+fn (w: mut BodyLowering)->text_scope_begin(
+    out: ValueId,
+    spec: checked::Spec,
+    width: ?ValueId,
+) TextScope {
+    var scope = TextScope{ .. }
+    if spec.width != 0 || width != null || spec.plus || (spec.literal && spec.alt) {
+        scope.start = w->read(WORD, w->item_address(out, 8))
+    }
+    if hex_literal(spec) {
+        let flags: u64 = 4 | u64(spec.form == ast::SpecForm.UpperHex) | (u64(spec.alt) << 1)
+        let bits: ValueId = w.graph->emit(SIGNED32, Op.Iconst{ bits: flags })
+        scope.saved_hex = w->runtime_value(SIGNED32, runtime("text_swap_hex"), [bits])
+    }
+    return scope
+}
+
+fn (w: mut BodyLowering)->text_scope_end(
+    scope: TextScope,
+    out: ValueId,
+    spec: checked::Spec,
+    width: ?ValueId,
+    ascii: bool,
+) {
+    let saved: ?ValueId = scope.saved_hex
+    if saved != null {
+        w->runtime_value(SIGNED32, runtime("text_swap_hex"), [saved])
+    }
+    let start: ?ValueId = scope.start
+    if start == null {
+        return
+    }
+    if spec.literal && spec.alt {
+        w->runtime_value(null, runtime("text_pretty"), [out, start])
+    } else if spec.plus {
+        w->runtime_value(null, runtime("text_plus"), [out, start])
+    }
+    if spec.width == 0 && width == null {
+        return
+    }
+    let n: ValueId = width ?? w.graph->emit(WORD, Op.Iconst{ bits: u64(spec.width) })
+    if spec.zero {
+        let prefix: u64
+        if spec.alt || spec.form == ast::SpecForm.Pointer {
+            prefix = 2
+        } else {
+            prefix = 0
+        }
+        let skip: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: prefix })
+        w->runtime_value(null, runtime("text_pad_zeros"), [out, start, n, skip])
+        return
+    }
+    let fill: String = utf8_of(spec.fill)
+    var side: u64 = 0
+    match spec.align {
+        ast::Align.Right => side = 1
+        ast::Align.Center => side = 2
+        _ => {}
+    }
+    let align: ValueId = w.graph->emit(SIGNED32, Op.Iconst{ bits: side })
+    let bytes: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: w.payloads->add_data(fill) })
+    let len: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(fill.len()) })
+    var pad: u32 = runtime("text_pad_columns")
+    if ascii {
+        pad = runtime("text_pad")
+    }
+    w->runtime_value(null, pad, [out, start, n, align, bytes, len])
+}
+
+fn utf8_of(c: u32) String {
+    var s: String = ""
+    if c < 0x80 {
+        s->push(u8(c))
+    } else if c < 0x800 {
+        s->push(u8(0xC0 | (c >> 6)))
+        s->push(u8(0x80 | (c & 0x3F)))
+    } else if c < 0x10000 {
+        s->push(u8(0xE0 | (c >> 12)))
+        s->push(u8(0x80 | ((c >> 6) & 0x3F)))
+        s->push(u8(0x80 | (c & 0x3F)))
+    } else {
+        s->push(u8(0xF0 | (c >> 18)))
+        s->push(u8(0x80 | ((c >> 12) & 0x3F)))
+        s->push(u8(0x80 | ((c >> 6) & 0x3F)))
+        s->push(u8(0x80 | (c & 0x3F)))
+    }
+    return s
+}
+
+// The decimal places a runtime number recipe takes: a name's value, read
+// through the runtime's check, or the written count, or none.
+fn (w: mut BodyLowering)->text_places(
+    spec: checked::Spec,
+    places: ?ValueId,
+    site: ?ValueId,
+) ValueId!LowerFault {
+    if places != null {
+        if site == null {
+            return LowerFault.BadFacts
+        }
+        let digits: ?ValueId = w->runtime_value(SIGNED32, runtime("text_places"), [places, site])
+        if digits == null {
+            return LowerFault.BadFacts
+        }
+        return digits
+    }
+    let written: u64 = u64(spec.places ?? 0xFFFFFFFF)
+    return w.graph->emit(SIGNED32, Op.Iconst{ bits: written })
+}
+
+// The number recipes past plain decimal: radix, pointer, exponent, a float
+// without `.0`, and fixed places a name gives.
+fn (w: mut BodyLowering)->write_number(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    out: ValueId,
+    input: TextInput,
+    spec: checked::Spec,
+    loc: ?checked::Loc,
+) !LowerFault {
+    let recipe: TextRecipe = input.recipe
+    // A name's places are checked at the piece's site; a column limit
+    // takes the name's value as it is.
+    let site: ?ValueId
+    let places: ?ValueId = input.places
+    var columns: bool = false
+    match recipe {
+        TextRecipe.Columns => columns = true
+        _ => {}
+    }
+    if places == null || columns {
+        site = null
+    } else if loc == null || loc.in_std {
+        site = ValueId{ index: u32(plan.inputs.len() - 1) }
+    } else {
+        site = w->pointer_site(b, plan, loc)
+    }
+    match recipe {
+        TextRecipe.Columns => {
+            let addr: ?ValueId = input.value.address()
+            if addr == null {
+                return LowerFault.BadFacts
+            }
+            let limit: ValueId = (
+                places ?? w.graph->emit(WORD, Op.Iconst{ bits: u64(spec.places ?? 0) })
+            )
+            w->runtime_value(null, runtime("text_columns"), [out, addr, limit])
+        }
+        TextRecipe.Radix => {
+            let word: ValueId = w.graph->emit(WORD, Op.Convert{ value: try input.value.lane() })
+            let base: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(recipe.base) })
+            let flags: ValueId = w.graph->emit(SIGNED32, Op.Iconst{ bits: u64(recipe.flags) })
+            w->runtime_value(null, runtime("text_radix"), [out, word, base, flags])
+        }
+        TextRecipe.Pointer => {
+            w->runtime_value(null, runtime("text_pointer"), [out, try input.value.lane()])
+        }
+        TextRecipe.IntegerExponent => {
+            let value: ValueId = try input.value.lane()
+            let lane: Lane = w.graph.lane(value)
+            match lane {
+                Lane.Int => {
+                    let wide: ValueId = w.graph->emit(
+                        Lane.Int{ bits: 64, signed: lane.signed },
+                        Op.Convert{ value: value },
+                    )
+                    let word: ValueId = w.graph->emit(WORD, Op.Convert{ value: wide })
+                    let signed: ValueId = w.graph->emit(
+                        Lane.Bool,
+                        Op.Iconst{ bits: u64(lane.signed) },
+                    )
+                    let digits: ValueId = try w->text_places(spec, places, site)
+                    let upper: ValueId = w.graph->emit(
+                        Lane.Bool,
+                        Op.Iconst{ bits: u64(recipe.upper) },
+                    )
+                    w->runtime_value(
+                        null,
+                        runtime("text_exp_int"),
+                        [out, word, signed, digits, upper],
+                    )
+                }
+                _ => return LowerFault.BadFacts
+            }
+        }
+        TextRecipe.Fixed, TextRecipe.NoDotZero, TextRecipe.Exponent => {
+            let value: ValueId = try input.value.lane()
+            let lane: Lane = w.graph.lane(value)
+            if lane != Lane.F32 && lane != Lane.F64 {
+                return LowerFault.BadFacts
+            }
+            let single: bool = lane == Lane.F32
+            let wide: ValueId
+            if single {
+                wide = w.graph->emit(Lane.F64, Op.NumericConvert{ value: value, checked_at: null })
+            } else {
+                wide = value
+            }
+            let f32_digits: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(single) })
+            match recipe {
+                TextRecipe.Fixed => {
+                    let digits: ValueId = try w->text_places(spec, places, site)
+                    w->runtime_value(null, runtime("text_fixed"), [out, wide, digits])
+                }
+                TextRecipe.NoDotZero => {
+                    let one: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+                    w->runtime_value(null, runtime("text_float"), [out, wide, f32_digits, one])
+                }
+                TextRecipe.Exponent => {
+                    let digits: ValueId = try w->text_places(spec, places, site)
+                    let upper: ValueId = w.graph->emit(
+                        Lane.Bool,
+                        Op.Iconst{ bits: u64(recipe.upper) },
+                    )
+                    w->runtime_value(
+                        null,
+                        runtime("text_exp"),
+                        [out, wide, f32_digits, digits, upper],
+                    )
+                }
+                _ => return LowerFault.BadFacts
+            }
+        }
+        _ => return Form.Display.unsupported()
+    }
+}
+
+// Foreign prototypes of the spec recipes.
+pub fn (v: mut VerifyInputs)->bind_spec_runtime() {
+    v->bind_runtime("text_swap_hex", [SIGNED32], SIGNED32)
+    v->bind_runtime("text_pretty", [Lane.Ptr, WORD], null)
+    v->bind_runtime("text_plus", [Lane.Ptr, WORD], null)
+    v->bind_runtime("text_pad_zeros", [Lane.Ptr, WORD, WORD, WORD], null)
+    let pad: [6]Lane = [Lane.Ptr, WORD, WORD, SIGNED32, Lane.Ptr, WORD]
+    v->bind_runtime("text_pad", pad[0..], null)
+    v->bind_runtime("text_pad_columns", pad[0..], null)
+    v->bind_runtime("text_places", [WORD, Lane.Ptr], SIGNED32)
+    v->bind_runtime("text_columns", [Lane.Ptr, Lane.Ptr, WORD], null)
+    v->bind_runtime(
+        "text_radix",
+        [Lane.Ptr, WORD, Lane.Int{ bits: 32, signed: false }, SIGNED32],
+        null,
+    )
+    v->bind_runtime("text_pointer", [Lane.Ptr, Lane.Ptr], null)
+    v->bind_runtime("text_exp", [Lane.Ptr, Lane.F64, Lane.Bool, SIGNED32, Lane.Bool], null)
+    v->bind_runtime("text_exp_int", [Lane.Ptr, WORD, Lane.Bool, SIGNED32, Lane.Bool], null)
+}

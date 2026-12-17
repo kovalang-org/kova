@@ -1,0 +1,199 @@
+//! Text a loop's passes rebuild in one scratch String. Only a fresh
+//! interpolation that a call in the loop's body takes as a direct read-only
+//! argument, or whose bytes it takes so, can borrow it: the checked owner
+//! still ends at its full expression, and lowering keeps only the backing
+//! allocation from one pass to the next, freeing it where the loop ends or
+//! a `return` leaves it.
+
+import kova_selfhost::checked
+
+// An interpolation `site` that the scratch of `loop` serves.
+pub struct LoopTextRow {
+    pub function: u32,
+    pub lexical: ?u32,
+    pub loop: checked::OccId,
+    pub site: checked::OccId,
+}
+
+// A `.bytes()` the scan has met in the body being scanned.
+struct TextBytes {
+    function: u32,
+    lexical: ?u32,
+    site: checked::OccId,
+}
+
+// The scan's position for loop text, and the rows it found, in the order
+// their interpolations finish.
+struct LoopTexts {
+    rows: List<LoopTextRow> = List<LoopTextRow>.new(),
+    // The innermost loop whose parts the scan is in, and the innermost
+    // direct call in it whose operands it is in.
+    loop: ?checked::OccId = null,
+    call: ?checked::OccId = null,
+    bytes: List<TextBytes> = List<TextBytes>.new(),
+}
+
+fn (t: mut LoopTexts)->clear() {
+    t.rows->clear()
+    t.loop = null
+    t.call = null
+    t.bytes->clear()
+}
+
+fn (t: mut LoopTexts)->restore(loop: ?checked::OccId, call: ?checked::OccId) {
+    t.loop = loop
+    t.call = call
+}
+
+pub fn (p: Plan).loop_text_rows() []LoopTextRow in p {
+    return p.loop_text.rows[0..]
+}
+
+// Enter parts scanned under `loop` and `call`; a frame restores the old
+// pair once they are done.
+fn (p: mut Plan)->text_scope(loop: ?checked::OccId, call: ?checked::OccId) {
+    if loop == p.loop_text.loop && call == p.loop_text.call {
+        return
+    }
+    p.work->push(ScanFrame.TextScope{ loop: p.loop_text.loop, call: p.loop_text.call })
+    p.loop_text.loop = loop
+    p.loop_text.call = call
+}
+
+// A `loop`, a range or an `each` over a run: its parts, header included.
+fn (p: mut Plan)->text_loop(id: checked::OccId) {
+    if p.settings.loop_text {
+        let call: ?checked::OccId = p.loop_text.call
+        p->text_scope(id, call)
+    }
+}
+
+// An iterator's `for`: its passes have their own exits.
+fn (p: mut Plan)->text_no_loop() {
+    let call: ?checked::OccId = p.loop_text.call
+    p->text_scope(null, call)
+}
+
+// A call's operands, under it when it is a direct call to an ordinary
+// function inside a loop.
+fn (p: mut Plan)->text_call(
+    m: checked::Module,
+    call: checked::Call,
+    id: checked::OccId,
+) !PlanFault {
+    let loop: ?checked::OccId = p.loop_text.loop
+    var direct: bool = loop != null && call.through == null && call.func < function_count(m)
+    if direct {
+        let f: checked::Function = try p.function_row(m, call.func)
+        direct = !f.iterator_
+    }
+    if direct {
+        p->text_scope(loop, id)
+    } else {
+        p->text_scope(loop, null)
+    }
+}
+
+fn (p: mut Plan)->text_bytes(s: Scanned, id: checked::OccId) {
+    if p.loop_text.loop != null {
+        p.loop_text.bytes->push(TextBytes{ function: s.function, lexical: s.lexical, site: id })
+    }
+}
+
+fn (t: LoopTexts).has_bytes(s: Scanned, id: checked::OccId) bool {
+    var i: usize = t.bytes.len()
+    for i != 0 {
+        i -= 1
+        let row: TextBytes = t.bytes[i]
+        if row.site == id && row.function == s.function && row.lexical == s.lexical {
+            return true
+        }
+    }
+    return false
+}
+
+// A finished interpolation at `id`: a row when the call being scanned
+// takes it, or its bytes, as a direct read-only argument from the loop's
+// body (a header expression is not part of a pass).
+fn (p: mut Plan)->loop_text_site(
+    m: checked::Module,
+    s: Scanned,
+    id: checked::OccId,
+    out: bool,
+) !PlanFault {
+    let loop: ?checked::OccId = p.loop_text.loop
+    let call: ?checked::OccId = p.loop_text.call
+    if out || loop == null || call == null {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    var input: checked::OccId = id
+    var parent: checked::OccId = try p.parent_of(rows, s, id)
+    if parent != call {
+        if !p.loop_text.has_bytes(s, parent) {
+            return
+        }
+        input = parent
+        parent = try p.parent_of(rows, s, parent)
+    }
+    if parent != call {
+        return
+    }
+    var under: checked::OccId = call
+    for {
+        let next: checked::OccId = try p.parent_of(rows, s, under)
+        if next == loop {
+            break
+        }
+        if next == under {
+            return
+        }
+        under = next
+    }
+    let row: ?checked::Occurrence = rows.occurrence(s.facts, under)
+    if row == null || row.role != checked::Role.Block {
+        return
+    }
+    var ordinal: u32 = 0
+    for arg in rows.boundaries_at(s.facts, call) {
+        if arg.ordinal != ordinal || rows.occurrence(s.facts, arg.input) == null {
+            return
+        }
+        ordinal += 1
+        if arg.input != input {
+            continue
+        }
+        var read_only: bool = false
+        let to: checked::Destination = arg.destination
+        match to {
+            checked::Destination.Mode => read_only = to.mode == checked::Mode.ReadView
+            _ => {}
+        }
+        if (
+            arg.adjustment != checked::Adjustment.Borrow
+            || !read_only
+            || arg.borrow_result != null
+            || arg.borrow_group != null
+            || arg.items != null
+            || arg.write_back
+        ) {
+            return
+        }
+        p.loop_text.rows->push(
+            LoopTextRow{ function: s.function, lexical: s.lexical, loop: loop, site: id },
+        )
+        return
+    }
+}
+
+fn (p: Plan).parent_of(
+    rows: checked::FactRows,
+    s: Scanned,
+    id: checked::OccId,
+) checked::OccId!PlanFault {
+    let row: ?checked::Occurrence = rows.occurrence(s.facts, id)
+    if row == null {
+        return p.bad()
+    }
+    return row.parent
+}

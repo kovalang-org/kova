@@ -125,6 +125,11 @@ enum ScanFrame {
         cursor: ScanCursor,
         output: ?checked::OccId,
     },
+    // Leave the parts of a loop or a call (`plan_loop_text.kova`).
+    TextScope {
+        loop: ?checked::OccId,
+        call: ?checked::OccId,
+    },
     // Leave a subtree: the cursor moves past what it didn't take.
     Finish {
         occurrence: checked::OccId,
@@ -198,6 +203,7 @@ fn (p: mut Plan)->start_scan(
 ) ScanCursor!PlanFault {
     p.output_input = null
     p.owning_items = null
+    p.loop_text->restore(null, null)
     try p->scan_cleanup(m, s)
     for n in 0..<s.template.binding_count {
         try p->check_value(m, s, binding_occurrence(n))
@@ -859,6 +865,7 @@ fn (p: mut Plan)->walk(
                         return p.bad()
                     }
                     let body: checked::Body = b.body(closure.anon.body)
+                    p->text_scope(null, null)
                     p.work->push(
                         ScanFrame.Resume{
                             owning_items: p.owning_items,
@@ -883,6 +890,7 @@ fn (p: mut Plan)->walk(
                 p.output_input = frame.output
                 p.owning_items = frame.owning_items
             }
+            ScanFrame.TextScope => p.loop_text->restore(frame.loop, frame.call)
             ScanFrame.Finish => try p.finish(rows, s, mut c, frame.occurrence)
         }
     }
@@ -962,6 +970,7 @@ fn (p: mut Plan)->statement(
             p.work->push(ScanFrame.Expr{ expr: st.value })
         }
         checked::Stmt.Iterate => {
+            p->text_no_loop()
             p.work->push(ScanFrame.Iteration{ site: id, stmt: at })
             try p->call(m, s, mut c, st.iterate.call)
         }
@@ -970,8 +979,7 @@ fn (p: mut Plan)->statement(
             p.work->push(ScanFrame.Exprs{ run: st.conds, next: 0 })
         }
         checked::Stmt.Loop => {
-            // Reusing text scratch across passes (`loop_text`) concerns only
-            // text-building expressions, which this walk doesn't take.
+            p->text_loop(id)
             p.work->push(ScanFrame.Block{ stmts: st.body })
             let cond: ?checked::ExprId = st.cond
             if cond != null {
@@ -1012,12 +1020,14 @@ fn (p: mut Plan)->statement(
             p->push_pair(st.to, st.from)
         }
         checked::Stmt.Range => {
+            p->text_loop(id)
             let r: checked::RangeLoop = st.range
             p.work->push(ScanFrame.Block{ stmts: r.body })
             p.work->push(ScanFrame.Expr{ expr: r.end })
             p.work->push(ScanFrame.Expr{ expr: r.start })
         }
         checked::Stmt.Each => {
+            p->text_loop(id)
             let e: checked::Each = st.each
             try p->iteration(m, s, c, id, e)
             let chunk: ?checked::ExprId = e.chunk
@@ -1344,6 +1354,7 @@ fn (p: mut Plan)->walk_call(
         return p.bad()
     }
     p.work->push(ScanFrame.Finish{ occurrence: id })
+    try p->text_call(m, call, id)
     let callee: ScanCallee
     if through == null {
         if call.func >= function_count(m) {
@@ -1810,8 +1821,6 @@ fn (p: mut Plan)->expression(
             }
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
-        // A loop reusing text scratch (`loop_text`) is lowering's choice:
-        // no plan row records it.
         checked::ExprKind.Interp => try p->interpolation(m, s, c, id, k.out, k.pieces)
         checked::ExprKind.Format => {
             try p->format_call(m, s, c, id)
@@ -1950,6 +1959,7 @@ fn (p: mut Plan)->expression(
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }
         checked::ExprKind.StrBytes => {
+            p->text_bytes(s, id)
             try p->run_operand(m, s, c, id, RunUse.View)
             p.work->push(ScanFrame.Expr{ expr: k.operand })
         }

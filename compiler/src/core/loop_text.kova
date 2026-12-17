@@ -1,0 +1,87 @@
+//! A loop's text scratch (`plan_loop_text.kova`): one String per
+//! interpolation Plan gave the loop, made before its first pass and emptied
+//! by each pass that builds the text in it. The checked drop of that text
+//! keeps the allocation; the loop's exhausted edge and every `return` free
+//! it instead.
+
+import kova_selfhost::checked
+
+// The scratch of one interpolation `site` in loop `loop`.
+struct LoopText {
+    loop: checked::OccId,
+    site: checked::OccId,
+    buffer: ValueId,
+}
+
+// Whether Plan's loop text rows apply to this body: a fresh interpolation
+// in a loop of a body without them would refuse rather than guess.
+fn (w: BodyLowering).loop_text_known(plan: BodyPlan) bool {
+    return (
+        !w.types.plan.settings.loop_text
+        || (w.image_planned && plan.function != null && !w.types.plan.settings.summaries)
+    )
+}
+
+// Open loop `loop`'s scratch Strings, in the order Plan found them.
+fn (w: mut BodyLowering)->open_loop_text(plan: BodyPlan, loop: checked::OccId) {
+    let function: ?u32 = plan.function
+    if !w.image_planned || function == null {
+        return
+    }
+    let count: usize = w.types.plan.loop_text_rows().len()
+    for i in 0..<count {
+        let row: LoopTextRow = w.types.plan.loop_text_rows()[i]
+        if row.function == function && row.lexical == w.lexical && row.loop == loop {
+            let buffer: ValueId = w->text_home("")
+            w.loop_texts->push(LoopText{ loop: loop, site: row.site, buffer: buffer })
+        }
+    }
+}
+
+// The scratch an interpolation at `site` builds its text in, if any.
+fn (w: BodyLowering).loop_text_buffer(site: checked::OccId) ?ValueId {
+    for row in w.loop_texts {
+        if row.site == site {
+            return row.buffer
+        }
+    }
+    return null
+}
+
+// Whether a `return` from here frees scratch text.
+fn (w: BodyLowering).loop_text_open() bool {
+    return w.loop_texts.len() != 0
+}
+
+// Leave loop `loop`: free its scratch where `drop` (its exhausted edge
+// is reached), last opened first.
+fn (w: mut BodyLowering)->close_loop_text(loop: checked::OccId, drop: bool) {
+    var n: usize = w.loop_texts.len()
+    for n != 0 && w.loop_texts[n - 1].loop == loop {
+        n -= 1
+        if drop {
+            let buffer: ValueId = w.loop_texts[n].buffer
+            w->free_text(buffer)
+        }
+    }
+    w.loop_texts->keep_first(n)
+}
+
+// A `return`: free every open loop's scratch, innermost first.
+fn (w: mut BodyLowering)->return_loop_text() {
+    var n: usize = w.loop_texts.len()
+    for n != 0 {
+        n -= 1
+        let buffer: ValueId = w.loop_texts[n].buffer
+        w->free_text(buffer)
+    }
+}
+
+// A String's allocation, if it has one.
+fn (w: mut BodyLowering)->free_text(home: ValueId) {
+    let zero: ValueId = w.graph->integer(0)
+    let capacity: ValueId = w.graph->load(WORD, home, STRING_CAP_OFFSET)
+    let done: BlockId = w.graph->when(w.graph->compare(Comparison.Ne, capacity, zero))
+    w.graph->free(mut w.payloads, w->read(Lane.Ptr, home))
+    w.graph->close(done)
+}
