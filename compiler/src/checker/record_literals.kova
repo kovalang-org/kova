@@ -508,9 +508,83 @@ fn owned_aggregate(value: checked::Expr, fielded: bool) bool {
     }
 }
 
-fn (w: mut SealWork)->seal_literal_fields(id: checked::OccId, fields: checked::ExprRun) {
-    w.frames->push(SealFrame.ExprEnd{ id: id })
-    w.frames->push(SealFrame.StructFields{ object: id, fields: fields, next: 0, component: null })
+struct LiteralFields {
+    object: checked::OccId,
+    fields: checked::ExprRun,
+    variant: ?u32,
+    // An owned literal takes its fields; a view or borrowed one borrows them.
+    owned: bool,
+    before: ?checked::TailId,
+    next: u32 = 0,
+    input: ?checked::OccId = null,
+    pending: bool = false,
+}
+
+// Zig's `aggregate`. A literal takes each owned field in written order, so
+// an earlier field is a pending owner while later ones run: a `try` there
+// drops it; completing the literal hands it on.
+fn (w: mut SealWork)->literal_fields(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    types: TypeStore,
+    turn: LiteralFields,
+) {
+    let input: ?checked::OccId = turn.input
+    if input != null {
+        let field: checked::Expr = out.expr(out.item_run(turn.fields)[usize(turn.next - 1)])
+        if !types.primitive(field.type) {
+            let step: checked::ComponentStep
+            let variant: ?u32 = turn.variant
+            if variant == null {
+                step = checked::ComponentStep.Field{ field: turn.next - 1 }
+            } else {
+                step = checked::ComponentStep.VariantField{
+                    at: checked::VariantField{ variant: variant, field: turn.next - 1 },
+                }
+            }
+            out->fact_rows()->push_component(
+                checked::Component{ object: turn.object, input: input, step: step },
+            )
+        }
+        if turn.pending {
+            s.owner_home(mut out, input)
+            s->keep(
+                mut out,
+                checked::Action{
+                    target: checked::Target.Temporary{ site: input },
+                    kind: checked::ActionKind.Drop,
+                    ..
+                },
+            )
+        }
+    }
+    if turn.next == turn.fields.count {
+        s->keep_only_expression_tails(mut out, turn.before)
+        return
+    }
+    let value: checked::ExprId = out.item_run(turn.fields)[usize(turn.next)]
+    var next: LiteralFields = turn
+    next.next += 1
+    next.input = out.fact_rows().next(s.mark)
+    next.pending = turn.owned && next.next < turn.fields.count && w.owns_value(out, types, value)
+    w.frames->push(SealFrame.LiteralFields{ turn: next })
+    if turn.owned {
+        w.frames->push(SealFrame.Expr{ expr: value })
+    } else {
+        w->borrow_run(out, types, value, next.input)
+    }
+}
+
+// Zig's `keepOnlyExpressionTails`: pending operands handed on no longer
+// need an unwind action; other temporaries stay for the full expression.
+fn (s: mut Seal)->keep_only_expression_tails(out: mut checked::Bodies, before: ?checked::TailId) {
+    var cursor: ?checked::TailId = s.tail
+    for cursor != before && cursor != null && s.expression_tails.contains(cursor.index) {
+        cursor = out.fact_rows().open_tail(s.mark, cursor).parent
+    }
+    if cursor != before {
+        s->keep_expression_tails(mut out, before)
+    }
 }
 
 fn (w: mut BodyWorkspace)->take_literal_field(
