@@ -251,11 +251,17 @@ fn (w: mut BodyWorkspace)->qualified_habit(
             s.typed = try input.habit_type(src, s.qualifier)
         }
         let turn: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
-        if turn == null && s.form == HabitForm.Dot && s.typed {
+        if turn != null {
+            return turn
+        }
+        if s.form == HabitForm.Path && ast::is_type_shaped(s.qualifier) {
+            return try w->type_path_habit(src, arena, input, s, line, mut diags)
+        }
+        if s.form == HabitForm.Dot && s.typed {
             w.refused = "a call with a type as its receiver"
             return BodyError.OutsideSlice
         }
-        return turn
+        return null
     }
     s.typed = false
     s.module = modules.path(m).clone()
@@ -1017,10 +1023,37 @@ fn (w: mut BodyWorkspace)->habit_call(
         }
     }
     if type_path {
-        w.refused = "a call of `T::name(…)`, where `T` is a type"
-        return BodyError.OutsideSlice
+        return try w->type_path_habit(src, arena, input, s, line, mut diags)
     }
     return null
+}
+
+/// `::` after a type: use a dot, with an edit only for a reachable function.
+fn (w: mut BodyWorkspace)->type_path_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let message: String = "`::` follows a module, and `${s.qualifier}` is a type: `.` follows a type"
+    let args: []ast::ExprRef = call_args(arena, s.node)
+    let fix: HabitFix
+    if try input.habit_type_has_function(src, s.qualifier, s.name) {
+        let expr: ast::Expr = arena.expr(s.node)
+        let text: String = "${s.qualifier}.${src.text[usize(s.name_at)..<usize(expr.end)]}"
+        fix = HabitFix.whole(src, arena, s.node, text)
+    } else {
+        fix = HabitFix{
+            words: "write `${s.qualifier}.${s.name}(…)`",
+            edit: List<diag::Piece>.new(),
+            ..
+        }
+    }
+    var error: diag::Diagnostic = habit_error(src, s.name_at - 2, "type-path", message, fix.words)
+    error.edit = own fix.edit
+    return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
 }
 
 /// The turn of the call `s` by the handler `handler`: null where it declines.
@@ -1083,6 +1116,41 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "pointers.view" => return try w->view_habit(src, arena, s, args, line, mut diags)
         "math.min_max" => return try w->min_max_habit(src, arena, s, args, line, mut diags)
         "math.other_name" => return try w->other_name_habit(arena, s, args)
+        // Hold only calls these unported handlers would report, not every
+        // spelling their rows admit ahead of the type-path fallback.
+        "math.type_path" => {
+            if s.form != HabitForm.Path || parser::math_name(s.name) == null {
+                return null
+            }
+        }
+        "process.rust_command_call", "process.stdio_call" => {
+            let qualifier: String
+            if handler == "process.rust_command_call" {
+                qualifier = "Command"
+            } else {
+                qualifier = "Stdio"
+            }
+            if (
+                last_name(s.qualifier) != qualifier
+                || s.name_at < 2
+                || src.text[usize(s.name_at - 2)..<usize(s.name_at)] != "::"
+            ) {
+                return null
+            }
+        }
+        "strings.rust_new" => {
+            if s.form != HabitForm.Path || s.module != null || args.len() != 0 {
+                return null
+            }
+        }
+        "parse_radix.radix_call" => {
+            if s.name == "from_str_radix" {
+                let t: ?checked::Type = checked::Type.from_name(s.qualifier)
+                if src.in_std || s.module != null || args.len() != 2 || t == null || !t.is_int() {
+                    return null
+                }
+            }
+        }
         "process.run_call" => return try w->run_habit(src, arena, s, args, line, mut diags)
         "process.setenv_call" => return try w->setenv_habit(src, arena, s, args, line, mut diags)
         "process.pid_call" => return try w->pid_habit(src, arena, s, args, line, mut diags)
