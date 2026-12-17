@@ -207,7 +207,7 @@ fn (w: mut BodyWorkspace)->null_compare(
             ..
         },
     )
-    let p: ?ReferencePlace = w.presence_place(out, input, value)
+    let p: ?ReferencePlace = w.presence_place(out, value)
     if p != null && w.decls[usize(p.local)].changing_presence() {
         w.presence.tests->put(id.index, b.at)
         w.presence.roots->add(p.local)
@@ -257,6 +257,12 @@ fn same_presence_path(a: []checked::PathStep, b: []checked::PathStep) bool {
                     _ => return false
                 }
             }
+            checked::PathStep.ErrorOf => {
+                match y {
+                    checked::PathStep.ErrorOf => {}
+                    _ => return false
+                }
+            }
             _ => return false
         }
     }
@@ -267,12 +273,24 @@ fn (a: ReferencePlace).same_presence(b: ReferencePlace) bool {
     return a.local == b.local && same_presence_path(a.path, b.path)
 }
 
-fn (w: BodyWorkspace).presence_place(
-    out: checked::Bodies,
-    input: BodyInput,
-    value: checked::ExprId,
-) ?ReferencePlace {
-    let place: ?ReferencePlace = inline_place(out, value, true)
+// `x.error` is the place of `x` with an error step: a test of it proves
+// either the error or the value of the same result.
+fn (w: BodyWorkspace).presence_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
+    let place: ?ReferencePlace
+    let kind: checked::ExprKind = out.expr(value).kind
+    match kind {
+        checked::ExprKind.ErrorOf => {
+            let result: ?ReferencePlace = inline_place(out, kind.operand, true)
+            if result == null || result.path.len() != 0 {
+                return null
+            }
+            place = ReferencePlace{
+                local: result.local,
+                path: List<checked::PathStep>.from([checked::PathStep.ErrorOf]),
+            }
+        }
+        _ => place = inline_place(out, value, true)
+    }
     if place == null {
         return null
     }
@@ -282,10 +300,29 @@ fn (w: BodyWorkspace).presence_place(
     if l.writable_in != null || l.alias != null || l.item != null || l.locked != null {
         return null
     }
-    if l.lies.count != 0 || (place.path.len() != 0 && !input.types.is_plain(l.type)) {
+    if l.lies.count != 0 {
         return null
     }
     return place
+}
+
+fn (p: ReferencePlace).error_of() bool {
+    if p.path.len() != 1 {
+        return false
+    }
+    match p.path[0] {
+        checked::PathStep.ErrorOf => return true
+        _ => return false
+    }
+}
+
+// What one proof of presence makes of a value of type `t`: what an
+// optional holds, or the value of a result.
+fn proved_type(t: checked::Type) checked::Type {
+    if t.is_optional() {
+        return t.item()
+    }
+    return t.union_value()
 }
 
 struct PresenceTest {
@@ -325,7 +362,6 @@ enum PresenceTurn {
 // operand could decide the test, only a proof common to both will do.
 fn (w: BodyWorkspace).edge_presence(
     out: checked::Bodies,
-    input: BodyInput,
     id: checked::ExprId,
     holds: bool,
     until: u32,
@@ -357,10 +393,20 @@ fn (w: BodyWorkspace).edge_presence(
                 }
                 var proved = List<ReferencePlace>.new()
                 let test_: ?PresenceTest = presence_test(out, turn.id)
-                if test_ != null && test_.present_when == turn.holds {
-                    let place: ?ReferencePlace = w.presence_place(out, input, test_.value)
+                if test_ != null {
+                    let place: ?ReferencePlace = w.presence_place(out, test_.value)
                     if place != null && w.presence.survives(turn.id, place, until) {
-                        proved->push(place.clone())
+                        if test_.present_when == turn.holds {
+                            proved->push(place.clone())
+                        } else if place.error_of() {
+                            // Where `x.error` is null, `x` holds its value.
+                            proved->push(
+                                ReferencePlace{
+                                    local: place.local,
+                                    path: List<checked::PathStep>.new(),
+                                },
+                            )
+                        }
                     }
                 }
                 results->push(own proved)
@@ -442,17 +488,27 @@ fn (m: mut MoveState)->join_presence(a: ?u32, b: ?u32) ?u32 {
 
 fn (w: mut BodyWorkspace)->presence_edge(
     out: checked::Bodies,
-    input: BodyInput,
     condition: checked::ExprId,
     holds: bool,
     at: u32,
     until: u32,
 ) {
-    for p in w.edge_presence(out, input, condition, holds, until) {
+    for p in w.edge_presence(out, condition, holds, until) {
         let i = usize(p.local)
+        // A match arm's advice doesn't describe a tested result.
+        let kind: NonNullKind
+        if w.decls[i].type.is_union() {
+            kind = NonNullKind.IfExit
+        } else {
+            kind = NonNullKind.Arm
+        }
         if p.path.len() == 0 {
             if w.moves.flows[i].non_null == null {
-                w.moves.flows[i].non_null = NonNull{ at: at, kind: NonNullKind.Arm }
+                w.moves.flows[i].non_null = NonNull{ at: at, kind: kind }
+            }
+        } else if p.error_of() {
+            if w.moves.flows[i].result_error == null {
+                w.moves.flows[i].result_error = NonNull{ at: at, kind: kind }
             }
         } else {
             let head: ?u32 = w.moves.flows[i].present_fields
@@ -464,12 +520,7 @@ fn (w: mut BodyWorkspace)->presence_edge(
 }
 
 // An open right-hand turn carries the proof into that operand only.
-fn (w: BodyWorkspace).short_presence(
-    out: checked::Bodies,
-    input: BodyInput,
-    p: ReferencePlace,
-    at: u32,
-) bool {
+fn (w: BodyWorkspace).short_presence(out: checked::Bodies, p: ReferencePlace, at: u32) bool {
     for frame in w.frames.items().reversed() {
         match frame {
             CheckFrame.Binary => {
@@ -478,7 +529,6 @@ fn (w: BodyWorkspace).short_presence(
                         if contains_presence(
                             w.edge_presence(
                                 out,
-                                input,
                                 frame.turn.left,
                                 frame.binary.op == ast::BinOp.And,
                                 at,
@@ -500,32 +550,73 @@ fn (w: BodyWorkspace).short_presence(
 
 fn (w: BodyWorkspace).narrow_field(
     out: mut checked::Bodies,
-    input: BodyInput,
     value: checked::ExprId,
     at: u32,
 ) checked::ExprId {
-    let e: checked::Expr = out.expr(value)
-    if e.type.is_optional() {
-        match e.kind {
-            checked::ExprKind.Field => {
-                let p: ?ReferencePlace = w.presence_place(out, input, value)
-                if p != null {
-                    let i = usize(p.local)
-                    if (
-                        (
-                            i < w.moves.flows.len()
-                            && w.moves.field_present(w.moves.flows[i].present_fields, p.path)
-                        )
-                        || w.short_presence(out, input, p, at)
-                    ) {
-                        return payload_at(mut out, value, e.type.item())
-                    }
-                }
+    match out.expr(value).kind {
+        checked::ExprKind.Field => {
+            let p: ?ReferencePlace = w.presence_place(out, value)
+            if p != null {
+                return w.peel_proved(mut out, value, own p, at)
             }
-            _ => {}
         }
+        _ => {}
     }
     return value
+}
+
+// `v`, read at the place `p`, as what it holds once for each proof that
+// holds here: a `??T` proved twice is a `T`.
+fn (w: BodyWorkspace).peel_proved(
+    out: mut checked::Bodies,
+    value: checked::ExprId,
+    p: own ReferencePlace,
+    at: u32,
+) checked::ExprId {
+    var v: checked::ExprId = value
+    var place: ReferencePlace = own p
+    for out.expr(v).type.is_optional() && w.place_proved(out, place, at) {
+        v = payload_at(mut out, v, out.expr(v).type.item())
+        place.path->push(checked::PathStep.Payload)
+    }
+    return v
+}
+
+// The type a store through the local `decl` starts from: what each proof
+// that holds here makes of it, with a payload step for each.
+fn (w: BodyWorkspace).proved_root(
+    out: checked::Bodies,
+    decl: usize,
+    at: u32,
+    steps: mut List<checked::PathStep>,
+) checked::Type {
+    var t: checked::Type = w.decls[decl].type
+    var place = ReferencePlace{ local: u32(decl), path: List<checked::PathStep>.new() }
+    for (t.is_optional() || t.is_union()) && w.place_proved(out, place, at) {
+        t = proved_type(t)
+        steps->push(checked::PathStep.Payload)
+        place.path->push(checked::PathStep.Payload)
+    }
+    return t
+}
+
+// Whether the flow, or the left operand of an open `&&` or `||`, proves
+// the place present here.
+fn (w: BodyWorkspace).place_proved(out: checked::Bodies, p: ReferencePlace, at: u32) bool {
+    let i = usize(p.local)
+    if i < w.moves.flows.len() {
+        let flow: Flow = w.moves.flows[i]
+        if p.path.len() == 0 && flow.non_null != null {
+            return true
+        }
+        if p.error_of() && flow.result_error != null {
+            return true
+        }
+        if w.moves.field_present(flow.present_fields, p.path) {
+            return true
+        }
+    }
+    return w.short_presence(out, p, at)
 }
 
 fn (w: mut BodyWorkspace)->presence_local_read(
@@ -539,6 +630,15 @@ fn (w: mut BodyWorkspace)->presence_local_read(
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let t: checked::Type = w.decls[local].type
+    if !t.is_optional() && !t.is_union() {
+        return null
+    }
+    let at: u32 = arena.expr(e).start
+    // A field is read from what a proved optional or result holds, the
+    // same proof whatever the value's storage.
+    if w.payload_member(src, arena) && w.proved(out, local, at) {
+        return try w->proved_payload(mut out, src, input, local, at, mut diags)
+    }
     if !t.is_optional() {
         return null
     }
@@ -559,7 +659,6 @@ fn (w: mut BodyWorkspace)->presence_local_read(
     ) {
         return null
     }
-    let at: u32 = arena.expr(e).start
     let test_: bool = w.reads_optional_operand(arena, e)
     if owned && !test_ && !w.field_prefix() {
         if want == t && !present && !w.decls[local].borrowed_param() {
@@ -568,15 +667,7 @@ fn (w: mut BodyWorkspace)->presence_local_read(
         w.refused = "an owning optional record read outside a field of its proved payload"
         return BodyError.OutsideSlice
     }
-    if (
-        present
-        || w.short_presence(
-            out,
-            input,
-            ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
-            at,
-        )
-    ) {
+    if w.proved(out, local, at) {
         return try w->proved_payload(mut out, src, input, local, at, mut diags)
     }
     // A C argument or `ptr::call` takes a C pointer or function pointer
@@ -645,19 +736,7 @@ fn (w: mut BodyWorkspace)->presence_callee(
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
     let t: checked::Type = w.decls[local].type
-    if (
-        t.is_optional()
-        && input.function_type(t.item()) != null
-        && (
-            w.moves.non_null(local) != null
-            || w.short_presence(
-                out,
-                input,
-                ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
-                at,
-            )
-        )
-    ) {
+    if t.is_optional() && input.function_type(t.item()) != null && w.proved(out, local, at) {
         return try w->proved_payload(mut out, src, input, local, at, mut diags)
     }
     return try w->read_local(mut out, src, input, local, at, mut diags)
@@ -675,7 +754,50 @@ fn (w: mut BodyWorkspace)->proved_payload(
     if out.expr(base).type == checked::ERR {
         return base
     }
-    return payload_at(mut out, base, w.decls[local].type.item())
+    let v: checked::ExprId = payload_at(mut out, base, proved_type(w.decls[local].type))
+    let inner = ReferencePlace{
+        local: u32(local),
+        path: List<checked::PathStep>.from([checked::PathStep.Payload]),
+    }
+    return w.peel_proved(mut out, v, own inner, at)
+}
+
+fn (w: BodyWorkspace).proved(out: checked::Bodies, local: usize, at: u32) bool {
+    return w.place_proved(
+        out,
+        ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
+        at,
+    )
+}
+
+// Whether the value being read is the object of a field other than a
+// result's `.error`, which reads the result itself.
+fn (w: BodyWorkspace).payload_member(src: diag::Source, arena: ast::Arena) bool {
+    for top in w.frames.items().reversed() {
+        match top {
+            CheckFrame.Done => continue
+            CheckFrame.Member => {
+                let k: ast::ExprKind = arena.expr(top.node).kind
+                match k {
+                    ast::ExprKind.Field => return k.name.text(src) != "error"
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return false
+}
+
+// `x.error` where a test proved that `x` holds an error: what the error
+// optional holds.
+fn (w: BodyWorkspace).error_proved(
+    out: checked::Bodies,
+    projection: checked::ExprId,
+    at: u32,
+) bool {
+    let p: ?ReferencePlace = w.presence_place(out, projection)
+    return p != null && w.place_proved(out, p, at)
 }
 
 // Tag tests and changes are written in the same body. Rebuilding a
@@ -732,6 +854,7 @@ fn (w: mut BodyWorkspace)->presence_change(place: ReferencePlace, at: u32, how: 
     let i = usize(place.local)
     if place.path.len() == 0 {
         w.moves.flows[i].non_null = null
+        w.moves.flows[i].result_error = null
         w.moves.flows[i].present_fields = null
         return
     }
@@ -772,6 +895,7 @@ fn (m: mut MoveState)->end_field_presence(i: usize, written: []checked::PathStep
 fn (m: mut MoveState)->presence_loop_head(i: usize, d: LocalDecl) {
     if d.changing_presence() {
         m.flows[i].non_null = null
+        m.flows[i].result_error = null
         m.flows[i].present_fields = null
     }
 }
@@ -993,13 +1117,12 @@ fn (w: mut BodyWorkspace)->pull_transfer(
 
 fn (w: mut BodyWorkspace)->presence_loop_condition(
     out: checked::Bodies,
-    input: BodyInput,
     state: ForState,
     v: checked::ExprId,
     errors: usize,
 ) {
     w->loop_condition(state, v, errors)
-    w->presence_edge(out, input, v, true, state.node.start, state.node.body.start)
+    w->presence_edge(out, v, true, state.node.start, state.node.body.start)
 }
 
 // The payload expression records whether a read already unwrapped its
@@ -1053,4 +1176,147 @@ fn (input: BodyInput).presence_argument_hint(
         return param
     }
     return arg_hint(arena, arg, param)
+}
+
+// A field read through an optional or result no proof covers. With no
+// test, match or starting value behind it, the reference reports it with
+// a guard to write first; any earlier note has its own advice, not
+// ported, and so has a binding whose `try` the fix could suggest.
+fn (w: mut BodyWorkspace)->unproved_member(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+    t: checked::Type,
+    use: FieldUse,
+    diags: mut diag::DiagnosticList,
+) ?MemberField!BodyError {
+    let object: ast::ExprRef
+    let name: String
+    match e.kind {
+        ast::ExprKind.Field => {
+            object = e.kind.object.strip_parens(arena)
+            name = e.kind.name.text(src)
+        }
+        _ => panic("a member that is not a field")
+    }
+    let read: bool
+    match use {
+        FieldUse.Read, FieldUse.Borrowed => read = true
+        _ => read = false
+    }
+    let local: ?usize = w.unnoted_local(src, arena, object)
+    if !read || local == null || !(t.is_optional() || t.is_union()) {
+        w.refused = input.field_gap(t)
+        return BodyError.OutsideSlice
+    }
+    let x: String = source_of(src, arena, object)
+    let at: u32 = arena.expr(object).start
+    if t.is_optional() {
+        diags->add(
+            src,
+            at,
+            "optional-value",
+            "`${x}` is ${diag::an(input.type_text(t))}, which may be null, so its fields can't be read",
+            "test it first, as in `if ${x} == null { ${w.guard_leave(input, x, "is null", "unexpected null")} }`, then read `${x}.${name}`; or, for a value to use when it is null, assign a `let` in each block of an `if`",
+        )
+        return null
+    }
+    let value: checked::Type = t.union_value()
+    if value == checked::VOID {
+        diags->add(
+            src,
+            at,
+            "result-value",
+            "`${x}` is ${diag::an(input.type_text(t))}, which holds no value: only an error, or nothing",
+            "use it only to test its error, as in `if ${x}.error != null { … }`",
+        )
+        return null
+    }
+    let d: LocalDecl = w.decls[local]
+    let ret: ?checked::Type = input.result
+    let tries: bool = (
+        w.test_body || (ret != null && ret.is_union() && ret.union_error() == t.union_error())
+    )
+    // A held-only value has its own fix, and a binding `try` could take
+    // is shown with that `try`.
+    if !input.types.is_plain(value) || (d.param == null && tries) {
+        w.refused = input.field_gap(t)
+        return BodyError.OutsideSlice
+    }
+    let shown: String = input.type_text(value)
+    diags->add(
+        src,
+        at,
+        "result-value",
+        "`${x}` is ${diag::an(input.type_text(t))}, which may hold an error, so it can't be used as ${diag::an(shown)} here",
+        "test its error first, as in `if ${x}.error != null { ${w.guard_leave(input, x, "holds an error", "unexpected error")} }`, after which `${x}` is the `${shown}`",
+    )
+    return null
+}
+
+// The local `object` names when nothing could have noted its presence
+// yet: an immutable local or parameter read here for the first time,
+// whose starting value, if any, is a call.
+fn (w: BodyWorkspace).unnoted_local(
+    src: diag::Source,
+    arena: ast::Arena,
+    object: ast::ExprRef,
+) ?usize {
+    let kind: ast::ExprKind = arena.expr(object).kind
+    let local: ?usize
+    match kind {
+        ast::ExprKind.Name => local = w.find_local(src, src.spelling(kind.text))
+        _ => return null
+    }
+    if local == null {
+        return null
+    }
+    let d: LocalDecl = w.decls[local]
+    if (
+        d.changing_presence()
+        || d.reads != 1
+        || d.writable_in != null
+        || d.alias != null
+        || d.item != null
+        || d.pull
+        || d.locked != null
+        || w.moves.non_null(local) != null
+        || w.moves.error_proof(local) != null
+    ) {
+        return null
+    }
+    if d.param != null {
+        return local
+    }
+    let value: ?ast::ExprRef = d.value
+    if value == null {
+        return null
+    }
+    match arena.expr(value.strip_parens(arena)).kind {
+        ast::ExprKind.Call, ast::ExprKind.MethodCall => return local
+        _ => return null
+    }
+}
+
+// How a guard a fix writes leaves: a test file fails the test, naming a
+// subject written as a name or field path.
+fn (w: BodyWorkspace).guard_leave(
+    input: BodyInput,
+    subject: String,
+    reason: String,
+    fallback: String,
+) String {
+    if !input.scope.is_test_file {
+        if input.result != null && !w.iterator_body {
+            return "return …"
+        }
+        return "return"
+    }
+    for b in subject.bytes() {
+        if !is_word_byte(b) && b != '.' {
+            return "panic(\"${fallback}\")"
+        }
+    }
+    return "panic(\"${subject} ${reason}\")"
 }
