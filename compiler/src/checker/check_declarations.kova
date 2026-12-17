@@ -543,6 +543,10 @@ fn (u: Unit).record_line_gap(
             }
             continue
         }
+        if !native && imports_std && p.text == "std::Clone" {
+            // A type without a cleanup hook cannot name `std::Clone`.
+            continue
+        }
         if !native && params.len() == 0 && p.segments == 1 && u.empty_file_interface(p.text) {
             continue
         }
@@ -590,7 +594,7 @@ fn field_form_gap(
         let reason: String
         if f.default != null && (native || variant) {
             reason = "field default evaluation"
-        } else if f.optional_indirect != null {
+        } else if native && f.optional_indirect != null {
             reason = "an optional indirect field's diagnostics"
         } else if f.marked && (native || f.key == null) {
             reason = "field mark recovery or native wire metadata"
@@ -651,11 +655,11 @@ struct CrossConstant {
     declared_in: usize,
     read_in: usize,
     name: ast::Name,
+    initializer: bool,
 }
 
-// A body can read an already folded scalar from a sibling. The declaration
-// passes still evaluate types and constants in each file's arena, so only
-// unqualified reads in bodies can cross that boundary.
+// A body or a constant initializer can read a folded value from a sibling.
+// Types are read before value checking, so lengths still cannot cross files.
 fn constant_needs_package_scope(
     units: []Unit,
     file: u32,
@@ -669,8 +673,9 @@ fn constant_needs_package_scope(
     let written: ?ast::Name = c.type_name
     let local_reads: bool
     if !native && written != null {
-        let t: ?checked::Type = checked::Type.from_name(written.text(src))
-        local_reads = t != null && scalar(t)
+        let text: String = written.text(src)
+        let t: ?checked::Type = checked::Type.from_name(text)
+        local_reads = text == "String" || (t != null && scalar(t))
     } else {
         local_reads = false
     }
@@ -687,6 +692,7 @@ fn constant_needs_package_scope(
         var qualifier: ?lexer::Token = null
         var qualified_head = false
         var read: ?ast::Name = null
+        var initializer = false
         for i, token in tokens {
             if token.tag == lexer::Tag.Newline {
                 continue
@@ -728,14 +734,28 @@ fn constant_needs_package_scope(
                 }
             }
             if same && tokens[next_import_token(tokens, i + 1)].tag != lexer::Tag.ColonColon {
-                if !can_read || !inside_checked_body(u.file, token.start) {
+                if !can_read {
                     return true
+                }
+                if inside_constant_value(u.file, token.start) {
+                    initializer = true
+                } else if !inside_checked_body(u.file, token.start) {
+                    return true
+                } else if initializer {
+                    continue
                 }
                 read = ast::Name.span(token.start, token.end)
             }
         }
         if read != null {
-            cross_constants->push(CrossConstant{ declared_in: usize(file), read_in: k, name: read })
+            cross_constants->push(
+                CrossConstant{
+                    declared_in: usize(file),
+                    read_in: k,
+                    name: read,
+                    initializer: initializer,
+                },
+            )
         }
     }
     return false
@@ -804,6 +824,21 @@ fn token_text(text: String, token: lexer::Token) String in text {
     return text[usize(token.start)..<usize(token.end)]
 }
 
+fn inside_constant_value(file: ast::File, at: u32) bool {
+    for d in file.decls {
+        match d {
+            ast::Decl.Const => {
+                let value: ast::Expr = file.arena.expr(d.value.value)
+                if value.start <= at && at < value.end {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
 fn inside_checked_body(file: ast::File, at: u32) bool {
     for d in file.decls {
         match d {
@@ -867,11 +902,19 @@ fn resolved_declaration_gap(
         ) {
             return CheckGap.of(src, row.name_start, "type alias admission")
         }
+        let d: ast::Decl = u.file.decls[a.index]
         for k in 0..<row.lists() {
-            for f in row.list(k) {
+            let written: []ast::Field = written_fields(d, k)
+            for n, f in row.list(k) {
+                let mark: ?u32 = written[n].optional_indirect
+                if (
+                    mark == null && f.invalid_result != null && !row.exported && row.args.len() == 0
+                ) {
+                    continue
+                }
                 if (
                     !declaration_type_ready(f.type, src, units, store)
-                    || (f.is_indirect && !indirect_record(f.type, store))
+                    || (mark == null && f.is_indirect && !indirect_record(f.type, store))
                     || (
                         row.public
                         && (row.variants != null || f.public)
@@ -884,9 +927,27 @@ fn resolved_declaration_gap(
                         "field type, visibility or indirect storage validation",
                     )
                 }
+                if (
+                    mark != null
+                    && !fix_optional_indirect(
+                        src,
+                        mark,
+                        written[n],
+                        f.type,
+                        row,
+                        d,
+                        store,
+                        mut diags,
+                    )
+                ) {
+                    return CheckGap.of(src, mark, "an optional indirect field's diagnostics")
+                }
             }
         }
-        let d: ast::Decl = u.file.decls[a.index]
+        let clone_gap: ?CheckGap = check_derived_clone(src, row, mut diags)
+        if clone_gap != null {
+            return clone_gap
+        }
         let comparison_gap: ?CheckGap = derived_comparison_gap(u.src, row, store)
         if comparison_gap != null {
             return comparison_gap
@@ -967,6 +1028,311 @@ fn resolved_declaration_gap(
         }
     }
     return null
+}
+
+fn rejected_field_result(t: checked::Type) ?checked::Type {
+    if t.base().is_union() {
+        return t
+    }
+    return null
+}
+
+// The collector leaves `ERR` in these fields. Choose a repair only after
+// forward references have their fields, so it cannot introduce a layout cycle.
+fn repair_result_fields(
+    units: []Unit,
+    first: u32,
+    declarations: []DeclAt,
+    store: TypeStore,
+    before: usize,
+    diags: mut diag::DiagnosticList,
+) ?usize {
+    if diags.items.len() == before {
+        return null
+    }
+    var repaired = Set<usize>.new()
+    for j, a in declarations {
+        let owner: u32 = first + u32(j)
+        let row: TypeRow = store.row(owner)
+        if row.exported || row.args.len() != 0 {
+            continue
+        }
+        let u: Unit = units[a.unit]
+        for k in 0..<row.lists() {
+            let written: []ast::Field = written_fields(u.file.decls[a.index], k)
+            for n, f in row.list(k) {
+                let result: ?checked::Type = f.invalid_result
+                if result == null {
+                    continue
+                }
+                let name: String = store.type_name(result)
+                if (
+                    name != written[n].type_name.text(u.src)
+                    || (
+                        row.public
+                        && (row.variants != null || f.public)
+                        && private_type(result, store)
+                    )
+                ) {
+                    // Leave spelling and visibility interactions to their own checks.
+                    continue
+                }
+                let lc: diag::LineCol = u.src.line_col(written[n].type_name.start)
+                for p in before..<diags.items.len() {
+                    let item: diag::Diagnostic = diags.items[p]
+                    if (
+                        item.name == "result-place"
+                        && item.file == u.src.name
+                        && item.line == lc.line
+                        && item.col == lc.col
+                        && item.message.starts_with("a field can't hold ")
+                    ) {
+                        diags.items[p].message = "a field can't be ${diag::an(name)}: a value or an error is only the return type of a function or the type of a local"
+                        diags.items[p].fix = result_field_fix(owner, f, result.base(), store)
+                        repaired->add(p)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    for p in before..<diags.items.len() {
+        if !repaired.contains(p) {
+            return p
+        }
+    }
+    return null
+}
+
+fn result_field_fix(owner: u32, field: Field, result: checked::Type, store: TypeStore) String {
+    let success: checked::Type = result.union_value()
+    let failure: checked::Type = result.union_error()
+    let can_hold_error: bool = !field.is_indirect && finite_result_part(owner, failure, store)
+    if !field.is_indirect && finite_result_part(owner, success, store) {
+        let value: String = store.type_name(success)
+        let fix: String = "hold ${diag::an(value)}, and test the result before storing it"
+        if can_hold_error {
+            return "${fix}; or hold the error, ${diag::an(store.type_name(failure))}"
+        }
+        return fix
+    }
+    if can_hold_error {
+        return "hold the error, `?${store.type_name(failure)}`, and test the result before storing it"
+    }
+    return "test the result before storing it, and represent the outcomes you need with a finite layout"
+}
+
+fn finite_result_part(owner: u32, t: checked::Type, store: TypeStore) bool {
+    if t == checked::VOID || t == checked::ERR || store.is_slice(t) || store.capability(t) != null {
+        return false
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return true
+    }
+    if store.row(i).iface != null {
+        return false
+    }
+    var todo = List<u32>.from([i])
+    var seen = Set<u32>.new()
+    for {
+        let next: ?u32 = todo->pop()
+        if next == null {
+            return true
+        }
+        let row: TypeRow = store.row(next)
+        if row.decl(next) == owner {
+            return false
+        }
+        if seen.contains(next) {
+            continue
+        }
+        seen->add(next)
+        if row.array != null && row.is_instance(next) {
+            let item: ?u32 = row.args[0].base().named_index()
+            if item != null {
+                todo->push(item)
+            }
+        }
+        for k in 0..<row.lists() {
+            for f in row.list(k) {
+                let held: ?u32 = f.type.base().named_index()
+                if !f.is_indirect && held != null {
+                    todo->push(held)
+                }
+            }
+        }
+    }
+}
+
+fn written_fields(d: ast::Decl, k: usize) []ast::Field in d {
+    match d {
+        ast::Decl.Struct => return d.value.fields
+        ast::Decl.Enum => {
+            if k == 0 {
+                return []
+            }
+            return d.value.variants[k - 1].fields
+        }
+        _ => return []
+    }
+}
+
+// The parser knows why this field is refused; its resolved type determines
+// whether removing `indirect` or moving the storage can make a valid field.
+fn fix_optional_indirect(
+    src: diag::Source,
+    at: u32,
+    field: ast::Field,
+    t: checked::Type,
+    owner: TypeRow,
+    d: ast::Decl,
+    store: TypeStore,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if owner.exported || t == checked::ERR || !t.is_optional() {
+        return false
+    }
+    let lc: diag::LineCol = src.line_col(at)
+    for k in 0..<diags.items.len() {
+        let item: diag::Diagnostic = diags.items[k]
+        if (
+            item.file != src.name
+            || item.line != lc.line
+            || item.col != lc.col
+            || item.name != "not-built"
+        ) {
+            continue
+        }
+        let base: checked::Type = t.base()
+        let row: ?TypeRow = store.at(base)
+        let name: String = field.name.text(src)
+        if row != null && row.array != null {
+            let payload: String = store.type_name(row.args[0])
+            if row.array > 0 && t.depth() == 1 {
+                diags.items[k].fix = "hold the items elsewhere with `${name}: List<${payload}>`; a list has no fixed length, and an empty list stands for `null`"
+            } else {
+                diags.items[k].fix = "use an enum with a variant for each absent state and a present variant holding a `List<${payload}>`; the tag distinguishes absence from an empty list"
+            }
+        } else if indirect_record(base, store) {
+            if t.depth() > 1 {
+                diags.items[k].fix = "use an enum with a variant for each absent state, and an `indirect` field for the value"
+                return true
+            }
+            let params: []ast::TypeParam
+            match d {
+                ast::Decl.Struct => params = d.value.params
+                ast::Decl.Enum => params = d.value.params
+                _ => return false
+            }
+            let payload: String = store.type_name(base)
+            let args: String = tail_params(params, src, payload, false)
+            let head: String = tail_params(params, src, payload, true)
+            let public: String
+            if owner.public && (owner.variants != null || field.public) {
+                public = "pub "
+            } else {
+                public = ""
+            }
+            diags.items[k].fix = "give the absence a variant of an enum, held in place, as in `${name}: Tail${args}` with `${public}enum Tail${head} { End, More { ${name}: indirect ${payload} } }`"
+        } else if (
+            base.is_number()
+            || base == checked::BOOL
+            || base == checked::STRING
+            || (row != null && (row.pointer || row.func != null))
+        ) {
+            diags.items[k].fix = "hold the optional directly: `${name}: ${field.type_name.text(src)}`"
+            if at < field.type_name.start && src.text[usize(at)..].starts_with("indirect") {
+                var end: usize = usize(at) + "indirect".len()
+                for (
+                    end < usize(field.type_name.start)
+                    && (src.text[end] == ' ' || src.text[end] == '\t')
+                ) {
+                    end += 1
+                }
+                diags.items[k].edit->push(diag::Piece{ start: at, end: u32(end), text: "", .. })
+                diags.items[k].verify_edit = diag::VerifyEdit.Compile
+            }
+        } else {
+            diags.items[k].fix = "use a field type with a finite layout; `indirect` can only hold a record with a layout"
+        }
+        return true
+    }
+    return false
+}
+
+fn tail_params(params: []ast::TypeParam, src: diag::Source, payload: String, bounds: bool) String {
+    var out: String = ""
+    for p in params {
+        let name: String = p.name.text(src)
+        if !declaration_word(payload, name) {
+            continue
+        }
+        if out.len() == 0 {
+            out->append("<")
+        } else {
+            out->append(", ")
+        }
+        out->append(name)
+        if bounds {
+            for j, c in p.constraints {
+                if j == 0 {
+                    out->append(": ")
+                } else {
+                    out->append(" & ")
+                }
+                out->append(c.text)
+            }
+        }
+    }
+    if out.len() != 0 {
+        out->append(">")
+    }
+    return out
+}
+
+fn check_derived_clone(src: diag::Source, row: TypeRow, diags: mut diag::DiagnosticList) ?CheckGap {
+    for p in row.written_implements {
+        if p.text != "std::Clone" {
+            continue
+        }
+        let gap: CheckGap = CheckGap.of(src, p.start, "interface conformance for `std::Clone`")
+        if row.written_implements.len() != 1 || row.drops {
+            return gap
+        }
+        let before: String = src.text[usize(row.decl_start)..<usize(p.start)]
+        let keyword: ?usize = before.last_index_of("implements")
+        if keyword == null || !src.text[usize(p.start)..].starts_with(p.text) {
+            return gap
+        }
+        var start: usize = usize(row.decl_start) + keyword
+        for start > usize(row.decl_start) && declaration_space(src.text[start - 1]) {
+            start -= 1
+        }
+        var end: usize = usize(p.start) + p.text.len()
+        if end < src.text.len() && src.text[end] == ',' {
+            end += 1
+        }
+        for end < src.text.len() && declaration_space(src.text[end]) {
+            end += 1
+        }
+        let name: String = row.declared_name.clone() ?? row.name.clone()
+        diags->add_edit(
+            src,
+            p.start,
+            "derived-clone",
+            "`${name}` names `std::Clone`, but the compiler decides its clone from the copied fields",
+            "remove `std::Clone` from the line",
+            List<diag::Piece>.from([
+                diag::Piece{ start: u32(start), end: u32(end), text: " ", .. },
+            ]),
+        )
+    }
+    return null
+}
+
+fn declaration_space(byte: u8) bool {
+    return byte == ' ' || byte == '\t' || byte == '\n' || byte == '\r'
 }
 
 // The written-type reader creates the rows but does not prove generic
@@ -1302,7 +1668,7 @@ fn publish_record_lines(
                 } else {
                     row.std_at[2] = p.start
                 }
-            } else if p.text != "std::Error" {
+            } else if p.text != "std::Error" && p.text != "std::Clone" {
                 let iface: ?u32 = try declared.lookup(types.installed(), u32(a.unit), p.text)
                 if iface == null || iface < first || types.row(iface).iface == null {
                     let gap: CheckGap = CheckGap.of(
@@ -1503,11 +1869,16 @@ fn check_declaration_types(
     let before_types: usize = diags.items.len()
     try declared->collect_types(units, mut types, mut diags)
     let at: List<DeclAt> = declared_at(units)
-    if diags.items.len() != before_types {
-        let gap: CheckGap = diagnostic_gap(
-            diags.items[before_types],
-            "declaration type diagnostics",
-        )
+    let unresolved: ?usize = repair_result_fields(
+        units,
+        first_type,
+        at,
+        types,
+        before_types,
+        mut diags,
+    )
+    if unresolved != null {
+        let gap: CheckGap = diagnostic_gap(diags.items[unresolved], "declaration type diagnostics")
         if inventory.incomplete {
             inventory->unreached(
                 gap.site(),
@@ -1567,10 +1938,15 @@ fn check_package_constants(
     constants: mut Map<usize, Constants>,
     cross_constants: []CrossConstant,
 ) ?CheckGap!RowError {
-    for k, u in units {
-        if !declares_constants(u.file) {
-            continue
+    let order: ConstantOrder = constant_order(units, cross_constants)
+    if order.cycle != null {
+        let gap: CheckGap = constant_scope_gap(units, order.cycle)
+        if inventory->stop(gap, "constant initializers") {
+            return gap
         }
+    }
+    for k in order.ready {
+        let u: Unit = units[k]
         u.file_context(scopes[k], u32(k), mut input, mut unbound)
         module_functions(
             u.src,
@@ -1580,8 +1956,25 @@ fn check_package_constants(
             units,
             mut input,
         )
+        workspace.constants = Constants.of(u.file, u.src, mut input)
+        let reads: ?List<CrossConstant> = order.reads.get(k)
+        if reads != null {
+            let missing: ?CrossConstant = seed_constants(
+                units,
+                reads,
+                constants,
+                mut workspace.constants,
+            )
+            if missing != null {
+                let gap: CheckGap = constant_scope_gap(units, missing)
+                if inventory->stop(gap, "dependent constant initializers") {
+                    return gap
+                }
+                continue
+            }
+        }
         var scratch = checked::Bodies.new()
-        let skipped: List<String> = workspace->check_constants(
+        let skipped: List<String> = workspace->check_prepared_constants(
             mut scratch,
             u.src,
             u.file,
@@ -1618,47 +2011,171 @@ fn check_package_constants(
     return null
 }
 
-// A sibling body needs the folded value and its type, not the declaration's
+struct ConstantOrder {
+    ready: List<usize>,
+    reads: Map<usize, List<CrossConstant>>,
+    cycle: ?CrossConstant,
+}
+
+// Only initializer reads constrain file order. In a file the evaluator
+// follows references itself, and bodies start after all constants fold.
+fn constant_order(units: []Unit, reads: []CrossConstant) ConstantOrder {
+    var required = Map<usize, List<CrossConstant>>.new()
+    var dependents = Map<usize, List<usize>>.new()
+    var waiting = List<usize>.filled(units.len(), 0)
+    for r in reads {
+        if !r.initializer {
+            continue
+        }
+        let file: usize = r.read_in
+        var edges: List<CrossConstant> = required->remove(file) ?? List<CrossConstant>.new()
+        edges->push(r)
+        required->put(file, own edges)
+        var users: List<usize> = dependents->remove(r.declared_in) ?? List<usize>.new()
+        users->push(file)
+        dependents->put(r.declared_in, own users)
+        waiting[file] += 1
+    }
+    var ready = List<usize>.new()
+    for k, u in units {
+        if waiting[k] == 0 && declares_constants(u.file) {
+            ready->push(k)
+        }
+    }
+    var cursor: usize = 0
+    for cursor < ready.len() {
+        let users: ?List<usize> = dependents.get(ready[cursor])
+        cursor += 1
+        if users == null {
+            continue
+        }
+        for user in users {
+            waiting[user] -= 1
+            if waiting[user] == 0 && declares_constants(units[user].file) {
+                ready->push(user)
+            }
+        }
+    }
+    var cycle: ?CrossConstant = null
+    for r in reads {
+        if r.initializer && waiting[r.read_in] != 0 {
+            cycle = r
+            break
+        }
+    }
+    return ConstantOrder{ ready: own ready, reads: own required, cycle: cycle }
+}
+
+fn constant_scope_gap(units: []Unit, read: CrossConstant) CheckGap {
+    return CheckGap.of(
+        units[read.read_in].src,
+        read.name.start,
+        "multi-file, exported or conflicting constant declarations",
+    )
+}
+
+fn seed_constants(
+    units: []Unit,
+    reads: []CrossConstant,
+    constants: Map<usize, Constants>,
+    dest: mut Constants,
+) ?CrossConstant {
+    for read in reads {
+        let name: String = read.name.text(units[read.read_in].src)
+        let value: ?Constant = sibling_constant(constants, name, read)
+        if value == null {
+            return read
+        }
+        dest->put_sibling(name, own value)
+    }
+    return null
+}
+
+// Store decoded bytes, not a key into the constant check's scratch text pool.
+fn (w: mut BodyWorkspace)->finish_text_constant(
+    out: checked::Bodies,
+    k: u32,
+    kind: checked::ExprKind,
+) bool {
+    match kind {
+        checked::ExprKind.String => {
+            w.constants.rows[usize(k)].text = String.over(out.text(kind.text)).clone()
+            w->end_with(k, checked::STRING, checked::Int128{ .. })
+            return true
+        }
+        _ => return false
+    }
+}
+
+fn (w: BodyWorkspace).read_text_constant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    at: u32,
+    value: String,
+) checked::ExprId {
+    let text: checked::Text = out->intern(value)
+    return out->add_expr(
+        checked::Expr{
+            type: checked::STRING,
+            kind: checked::ExprKind.String{ text: text },
+            intent: checked::Intent{ static_string: true, .. },
+            origin: out->add_loc(w.loc(src, at)),
+            ..
+        },
+    )
+}
+
+// A sibling needs the folded value and its type, not the declaration's
 // AST or any record payload tied to the original file.
+fn sibling_constant(constants: Map<usize, Constants>, name: String, read: CrossConstant) ?Constant {
+    let source: ?Constants = constants.get(read.declared_in)
+    if source == null {
+        return null
+    }
+    let slot: ?u32 = source.find(name)
+    if slot == null || source.rows[usize(slot)].state != ConstState.Checked {
+        return null
+    }
+    let folded: Constant = source.rows[usize(slot)]
+    let t: checked::Type = folded.type
+    if !scalar(t) && t != checked::ERR && t != checked::STRING {
+        return null
+    }
+    return Constant{
+        name: read.name,
+        written: ast::ExprRef{ index: 0 },
+        type: t,
+        value: folded.value,
+        text: folded.text.clone(),
+        state: ConstState.Checked,
+        public: folded.public,
+        read_by_constant: folded.read_by_constant || read.initializer,
+        ..
+    }
+}
+
+fn (dest: mut Constants)->put_sibling(name: String, value: own Constant) {
+    if dest.find(name) == null {
+        dest.by_name->put(name.clone(), u32(dest.rows.len()))
+        dest.rows->push(own value)
+    }
+}
+
 fn share_body_constants(
     units: []Unit,
     reads: []CrossConstant,
     constants: mut Map<usize, Constants>,
 ) {
     for read in reads {
+        if read.initializer {
+            continue
+        }
         let name: String = read.name.text(units[read.read_in].src)
-        let source: ?Constants = constants.get(read.declared_in)
-        if source == null {
-            continue
+        let value: ?Constant = sibling_constant(constants, name, read)
+        if value != null {
+            var dest: Constants = constants->remove(read.read_in) ?? Constants{ .. }
+            dest->put_sibling(name, own value)
+            constants->put(read.read_in, own dest)
         }
-        let slot: ?u32 = source.find(name)
-        if slot == null || source.rows[usize(slot)].state != ConstState.Checked {
-            continue
-        }
-        let folded: Constant = source.rows[usize(slot)]
-        let t: checked::Type = folded.type
-        if !scalar(t) && t != checked::ERR {
-            continue
-        }
-        let bits: checked::Int128 = folded.value
-        let is_public: bool = folded.public
-        let by_constant: bool = folded.read_by_constant
-        var current: Constants = constants->remove(read.read_in) ?? Constants{ .. }
-        if current.find(name) == null {
-            current.by_name->put(name.clone(), u32(current.rows.len()))
-            current.rows->push(
-                Constant{
-                    name: read.name,
-                    written: ast::ExprRef{ index: 0 },
-                    type: t,
-                    value: bits,
-                    state: ConstState.Checked,
-                    public: is_public,
-                    read_by_constant: by_constant,
-                    ..
-                },
-            )
-        }
-        constants->put(read.read_in, own current)
     }
 }
