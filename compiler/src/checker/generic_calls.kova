@@ -1,0 +1,378 @@
+//! Type evidence is gathered at the ordinary operand turn, before a place is
+//! borrowed or a source is taken. The instantiated type controls the transfer;
+//! the template's formal still controls the checked call's convention.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (types: TypeStore).generic_formal(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t.base())
+    return t.depth() <= 1 && row != null && row.param
+}
+
+fn (types: TypeStore).mentions_parameter(t: checked::Type, parameter: checked::Type) bool {
+    let base: checked::Type = t.base()
+    if base == parameter {
+        return true
+    }
+    if !types.is_open(base) {
+        return false
+    }
+    if base.is_union() {
+        return (
+            types.mentions_parameter(base.union_value(), parameter)
+            || types.mentions_parameter(base.union_error(), parameter)
+        )
+    }
+    let row: ?TypeRow = types.at(base)
+    if row != null {
+        for item in row.args {
+            if types.mentions_parameter(item, parameter) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn (types: TypeStore).infers_parameter(t: checked::Type) bool {
+    let row: ?TypeRow = types.at(t)
+    return (
+        row != null
+        && row.param
+        && row.constraints.len() == 0
+        && !row.constraint_error
+        && !row.is_error
+        && row.lanes == null
+    )
+}
+
+fn (input: BodyInput).generic_evidence(t: checked::Type) bool {
+    // A bare caller parameter preserves the size of a substitution. Do
+    // not admit growing vectors such as T -> List<T> without a cycle check.
+    if input.types.is_open(t) {
+        return input.types.infers_parameter(t)
+    }
+    return (
+        scalar(t)
+        || scalar_optional(t)
+        || t.is_float()
+        || t == checked::STRING
+        || input.plain_call_value(t)
+        || input.names_owner(t)
+        || input.copyable_buffer(t)
+    )
+}
+
+// Match the same constructor on both sides, binding parameters in order.
+// This exact path does not guess a function adaptation or a run conversion.
+fn (w: mut BodyWorkspace)->compound_evidence(
+    input: BodyInput,
+    params: []checked::Type,
+    bindings: checked::Range,
+    formal: checked::Type,
+    actual: checked::Type,
+) bool {
+    let slot: ?usize = scalar_parameter(formal, params)
+    if slot != null {
+        let arg: checked::Type = w->bind_call_type(bindings, slot, formal, actual)
+        return input.generic_evidence(arg) && scalar_layer(formal, arg) == actual
+    }
+    if formal.depth() != actual.depth() {
+        return false
+    }
+    let p: checked::Type = formal.base()
+    let a: checked::Type = actual.base()
+    if p.is_union() && a.is_union() {
+        return (
+            w->compound_evidence(input, params, bindings, p.union_value(), a.union_value())
+            && w->compound_evidence(input, params, bindings, p.union_error(), a.union_error())
+        )
+    }
+    if !input.types.is_open(formal) {
+        return formal == actual
+    }
+    let pr: ?TypeRow = input.types.at(p)
+    let ar: ?TypeRow = input.types.at(a)
+    if (
+        pr == null
+        || ar == null
+        || pr.generic == null
+        || pr.generic != ar.generic
+        || pr.args.len() != ar.args.len()
+    ) {
+        return false
+    }
+    for i, pat in pr.args {
+        if !w->compound_evidence(input, params, bindings, pat, ar.args[i]) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (w: mut BodyWorkspace)->generic_argument_mode(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    formal: Formal,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let actual: checked::Expr = out.expr(value)
+    if formal.writable {
+        match actual.kind {
+            checked::ExprKind.Ref => {}
+            _ => {
+                w.refused = "an inferred writable argument without a checked place"
+                return BodyError.OutsideSlice
+            }
+        }
+    } else if formal.owned {
+        if !input.types.is_plain(actual.type) && !input.owned_formal(actual.type) {
+            w.refused = "an inferred owning argument without supported transport"
+            return BodyError.OutsideSlice
+        }
+        let written: ast::ExprRef = call_args(arena, call.node)[usize(call.next)]
+        try w->call_take(
+            mut out,
+            src,
+            arena,
+            input,
+            call,
+            written,
+            value,
+            false,
+            call.arg_errors,
+            mut diags,
+        )
+    }
+}
+
+fn (input: BodyInput).generic_result(
+    callee: ?Callee,
+    target: CallRef,
+    bindings: []checked::Type,
+) ?checked::Type {
+    let result: ?checked::Type = input.resolved_result(callee, target)
+    if result == null || bindings.len() == 0 || callee == null || !input.types.is_open(result) {
+        return result
+    }
+    let skip: usize = input.types.owner_arguments(target.bound_owner()).len()
+    if skip > bindings.len() || bindings.len() - skip != callee.type_params.len() {
+        return checked::ERR
+    }
+    return input.types.bound_type(result, callee.type_params, bindings[skip..])
+}
+
+fn (types: TypeStore).bound_type(
+    formal: checked::Type,
+    params: []checked::Type,
+    bindings: []checked::Type,
+) checked::Type {
+    if !types.is_open(formal) {
+        return formal
+    }
+    let b: checked::Type = formal.base()
+    var made: checked::Type = checked::ERR
+    if b.is_union() {
+        let value: checked::Type = types.bound_type(b.union_value(), params, bindings)
+        let err: checked::Type = types.bound_type(b.union_error(), params, bindings)
+        if value.base().is_union() || err.named_index() == null {
+            return checked::ERR
+        }
+        made = value.error_union(err)
+    } else {
+        let k: ?usize = scalar_parameter(b, params)
+        if k != null {
+            made = bindings[k]
+        } else {
+            let row: ?TypeRow = types.at(b)
+            if row == null {
+                return checked::ERR
+            }
+            let g: ?u32 = row.generic
+            if g == null || row.param {
+                return checked::ERR
+            }
+            var args = List<checked::Type>.new()
+            var changed: bool = false
+            for arg in row.args {
+                let t: checked::Type = types.bound_type(arg, params, bindings)
+                if t == checked::ERR {
+                    return checked::ERR
+                }
+                changed = changed || t != arg
+                args->push(t)
+            }
+            if !changed {
+                return formal
+            }
+            let found: ?u32!RowError = types.find(Made.Instance{ generic: g, args: args })
+            if found.error != null || found == null || !types.holds(found) {
+                return checked::ERR
+            }
+            made = checked::Type.of_named(found)
+        }
+    }
+    if u32(made.depth()) + u32(formal.depth()) > u32(checked::MAX_DEPTH) {
+        return checked::ERR
+    }
+    for _ in 0..<formal.depth() {
+        made = made.optional()
+    }
+    return made
+}
+
+fn (input: BodyInput).generic_result_transport(callee: ?Callee, result: checked::Type) bool {
+    return (
+        callee != null
+        && callee.type_params.len() != 0
+        && callee.view == null
+        && !callee.iterator_
+        && (input.generic_evidence(result) || input.types.generic_formal(result))
+    )
+}
+
+// This call gives a concrete type for a numeric bound. A symbolic mismatch
+// can require a different fix on the caller's declaration; keep that refused.
+fn (input: BodyInput).numeric_argument_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: PendingCall,
+    param: checked::Type,
+    arg: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let bounds: u8 = input.types.numeric_bounds(param)
+    if (
+        bounds == 0
+        || (!arg.is_number() && arg != checked::BOOL && arg != checked::STRING)
+        || numeric_admits(bounds, arg)
+    ) {
+        return false
+    }
+    match call.target {
+        CallRef.Named => {}
+        _ => return false
+    }
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let parameter: String = input.types.type_name(param)
+    let actual: String = input.types.type_name(arg)
+    let spelling: String = numeric_spelling(bounds)
+    let choices: String = numeric_choices(bounds)
+    var example: checked::Type = checked::TYPE_U64
+    for t in [checked::TYPE_F64, checked::TYPE_I64, checked::TYPE_U64] {
+        if numeric_admits(bounds, t) {
+            example = t
+            break
+        }
+    }
+    let shown: String = number_name(example)
+    let fix: String
+    if arg.is_number() {
+        fix = "pass ${choices}: `${shown}(x)` converts a number to one"
+    } else {
+        fix = "pass ${choices}, as `${shown}`: only the built-in numbers meet `${spelling}`"
+    }
+    diags->add(
+        src,
+        arena.expr(call.node).start,
+        "unmet-constraint",
+        "`${name}` takes ${diag::an(parameter)} under `${spelling}`, ${choices}, and `${parameter}` is ${diag::an(actual)} in this call",
+        own fix,
+    )
+    return true
+}
+
+// A wanted function type is evidence for the parameters of the function
+// value, not for an ordinary call's result. Keep the provided function type
+// only after both its type vector and its modes have matched.
+fn (w: mut BodyWorkspace)->generic_function_value(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    callee: Callee,
+    want: checked::Type,
+) checked::ExprId!BodyError {
+    let row: ?TypeRow = input.types.at(want)
+    if row == null || row.func == null || callee.iterator_ || callee.view != null {
+        w.refused = "a generic function value without an ordinary function type"
+        return BodyError.OutsideSlice
+    }
+    let shape: FuncShape = row.shape()
+    let ret: ?checked::Type = callee.types.ret
+    if shape.modes.len() != callee.types.params.len() || shape.ret != (ret != null) {
+        w.refused = "a generic function value with a different arity"
+        return BodyError.OutsideSlice
+    }
+    let run = checked::Range{
+        start: u32(w.type_bindings.len()),
+        len: u32(callee.type_params.len()),
+    }
+    for _ in callee.type_params {
+        w.type_bindings->push(checked::ERR)
+    }
+    for i, formal in callee.types.params {
+        // Fitting contravariant ownership needs the callback adaptation, not
+        // just a type equation. This path admits identical read modes.
+        if (
+            formal.writable
+            || formal.owned
+            || shape.modes[i] != ParamMode.Borrow
+            || !w->compound_evidence(input, callee.type_params, run, formal.type, row.args[i])
+        ) {
+            w.refused = "a generic function value needing parameter adaptation"
+            return BodyError.OutsideSlice
+        }
+    }
+    if w.call_bindings(run).contains(checked::ERR) {
+        w.refused = "a generic function value requiring written type arguments"
+        return BodyError.OutsideSlice
+    }
+    if (
+        ret != null
+        && !w->compound_evidence(input, callee.type_params, run, ret, row.args[shape.modes.len()])
+    ) {
+        w.refused = "a generic function value needing result adaptation"
+        return BodyError.OutsideSlice
+    }
+    for i in 0..<callee.type_params.len() {
+        let t: checked::Type = w.call_bindings(run)[i]
+        if !input.types.installed_owner_argument(callee.type_params[i], t) {
+            w.refused = "a generic function value without proved type arguments"
+            return BodyError.OutsideSlice
+        }
+    }
+    let args: checked::Run<checked::Type> = out->add_types(w.call_bindings(run))
+    w.type_bindings->cut(usize(run.start))
+    return out->add_expr(
+        checked::Expr{
+            type: want,
+            kind: checked::ExprKind.Func{ func: callee.slot, type_args: args },
+            ..
+        },
+    )
+}
+
+// A generic function named as an operand needs a wanted function type. Do
+// not ask it for evidence before ordinary operands have supplied that type.
+fn (input: BodyInput).deferred_generic(
+    src: diag::Source,
+    arena: ast::Arena,
+    arg: ast::ExprRef,
+) bool {
+    if deferred_scalar(arena, arg) {
+        return true
+    }
+    let kind: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let f: ?Callee = input.callees.get(src.spelling(kind.text))
+            return f != null && f.type_params.len() != 0
+        }
+        _ => return false
+    }
+}

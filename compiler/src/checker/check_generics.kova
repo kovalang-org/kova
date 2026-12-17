@@ -1,6 +1,5 @@
 //! Check each generic definition once with symbolic types. The ordinary call
-//! checker validates arguments; its scalar generic path only binds concrete
-//! scalars or bare symbolic parameters, not growing type arguments. Keep
+//! checker validates each argument against the instantiated formal. Keep
 //! native instance publication separate from checking a definition.
 
 import kova_selfhost::ast
@@ -19,13 +18,8 @@ fn (declared: Declared).generic_function_gap(
     if f.marks.len() != 0 {
         return "a generic marked function"
     }
-    if f.owner != null || f.operator != null || f.iterator_ || f.view != null || f.place != null {
+    if f.owner != null || f.operator != null || f.iterator_ || f.place != null {
         return "a generic attachment, operator, iterator or borrowed result"
-    }
-    for p in f.params {
-        if p.mode != null {
-            return "a generic function with an owned or writable parameter"
-        }
     }
     var seen = Set<String>.new()
     for p in f.type_params {
@@ -45,12 +39,30 @@ fn (declared: Declared).generic_function_gap(
         if p.constraints.len() == 0 {
             continue
         }
-        if p.constraints.len() != 1 {
-            return "combined bounds on a generic function type parameter"
+        var seen_bounds = Set<String>.new()
+        var numeric: u8 = 0
+        var interfaces: u8 = 0
+        for c in p.constraints {
+            let bound: String = c.text
+            if numeric_constraint(bound) == 0 && compiler_interface_bound(bound) == 0 {
+                if p.constraints.len() != 1 {
+                    return "combined bounds on a generic function type parameter"
+                }
+                return "generic function bound `${bound}`"
+            }
+            if seen_bounds.contains(bound) {
+                return "a duplicate generic function bound"
+            }
+            seen_bounds->add(bound.clone())
+            numeric |= numeric_constraint(bound)
+            interfaces |= compiler_interface_bound(bound)
         }
-        let bound: String = p.constraints[0].text
-        if numeric_constraint(bound) == 0 && compiler_interface_bound(bound) == 0 {
-            return "generic function bound `${bound}`"
+        if (
+            numeric != 0
+            && p.constraints.len() != 1
+            && !(numeric == (INTEGER_BOUND | SIGNED_BOUND) && interfaces == 0)
+        ) {
+            return "combined bounds on a generic function type parameter"
         }
         if !declared.imported(file, "std") {
             return "a generic function bound without its `std` import"
@@ -71,13 +83,14 @@ fn generic_function_scope(
             continue
         }
         let slot: u32 = generic_parameter_index(scope[k].type)
-        let bound: String = p.constraints[0].text
         var row: TypeRow = types.row(slot).clone()
-        row.numeric = numeric_constraint(bound)
-        row.std_ifaces = compiler_interface_bound(bound)
+        for bound in p.constraints {
+            row.numeric |= numeric_constraint(bound.text)
+            row.std_ifaces |= compiler_interface_bound(bound.text)
+        }
         if row.numeric != 0 {
             row.std_ifaces = EQUALITY_IFACE | ORDER_IFACE
-            if row.numeric == INTEGER_BOUND {
+            if (row.numeric & INTEGER_BOUND) != 0 {
                 row.std_ifaces |= HASH_BOUND
             }
         }
@@ -90,29 +103,18 @@ fn (sig: SignatureTypes).generic_signature_gap(scope: []Scoped, types: TypeStore
     if scope.len() == 0 {
         return null
     }
-    // Within this signature slice every occurrence of a type parameter is
-    // the whole type or its optional item. Do not guess the checks that
-    // expanding an open aggregate or a function type would need.
-    for p in sig.params {
-        if !types.simple_open_type(p.type) {
-            return "a compound open parameter of a generic function"
-        }
-    }
     let ret: ?checked::Type = sig.ret
-    if ret != null && !types.simple_open_type(ret) {
-        return "a compound open result of a generic function"
-    }
     for p in scope {
         let row: TypeRow = types.row(generic_parameter_index(p.type))
         if row.numeric != 0 || (row.std_ifaces & CLONE_BOUND) != 0 {
             continue
         }
-        var uses: usize = usize(ret != null && ret.base() == p.type)
+        var uses: usize = usize(ret != null && types.mentions_parameter(ret, p.type))
         var borrowed: bool = false
         for arg in sig.params {
-            if arg.type.base() == p.type {
+            if types.mentions_parameter(arg.type, p.type) {
                 uses += 1
-                borrowed = borrowed || (arg.type == p.type && !arg.owned)
+                borrowed = borrowed || (arg.type == p.type && !arg.owned && !arg.writable)
             }
         }
         if uses == 1 && borrowed {
@@ -122,14 +124,6 @@ fn (sig: SignatureTypes).generic_signature_gap(scope: []Scoped, types: TypeStore
         }
     }
     return null
-}
-
-fn (types: TypeStore).simple_open_type(t: checked::Type) bool {
-    if !types.is_open(t) {
-        return true
-    }
-    let row: ?TypeRow = types.at(t.base())
-    return t.depth() <= 1 && row != null && row.param
 }
 
 fn generic_scope_types(scope: []Scoped) List<checked::Type> {
