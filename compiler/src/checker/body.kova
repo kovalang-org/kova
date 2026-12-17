@@ -1217,6 +1217,7 @@ fn (w: mut BodyWorkspace)->walk(
                     if (
                         !scalar(ty)
                         && !input.owner_type(ty)
+                        && ty != checked::STRING
                         && !handle
                         && !network
                         && !http
@@ -1231,7 +1232,12 @@ fn (w: mut BodyWorkspace)->walk(
                 } else if written == null {
                     mode = ParamMode.Borrow
                 } else {
-                    if !input.part_owner(ty) && !input.optional_parts(ty) && !network {
+                    if (
+                        !input.part_owner(ty)
+                        && !input.optional_parts(ty)
+                        && !network
+                        && ty != checked::STRING
+                    ) {
                         w.refused = "an `own` parameter other than a moving record of the slice"
                         return BodyError.OutsideSlice
                     }
@@ -1301,6 +1307,9 @@ fn (w: mut BodyWorkspace)->walk(
                     w->note_fact_gap("a standard network parameter")
                 } else if http {
                     w->note_fact_gap("a standard HTTP parameter")
+                }
+                if mode != ParamMode.Borrow && ty == checked::STRING {
+                    w->note_fact_gap("a writable or owned String parameter")
                 }
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
             }
@@ -2003,7 +2012,20 @@ fn (w: mut BodyWorkspace)->statement(
             // A record of plain data changes only through an operator the
             // file declares; a number only by `+%=` and `-%=`.
             var hint: ?checked::Type = local.type
-            if input.plain_type(local.type) {
+            let byte_add: bool = op == ast::BinOp.Add && input.types.byte_list(local.type)
+            let string_growth: bool = (
+                local.type == checked::STRING
+                && (op == ast::BinOp.Add || self_join_rhs(source, arena, a, written))
+            )
+            if op == ast::BinOp.Add && (string_growth || byte_add) {
+                hint = null
+                if byte_add {
+                    match arena.expr(a.value.strip_parens(arena)).kind {
+                        ast::ExprKind.Int => hint = checked::TYPE_U8
+                        _ => {}
+                    }
+                }
+            } else if input.plain_type(local.type) {
                 if op == null {
                     w.refused = "`=` to a local of a record of plain data"
                     return BodyError.OutsideSlice
@@ -2027,7 +2049,14 @@ fn (w: mut BodyWorkspace)->statement(
                 && input.types.scalar_array(local.type)
                 && w.held_loop_run(u32(found)) != null
             )
-            if local.type != checked::ERR && !input.local_type(local.type) && !held_array {
+            if (
+                local.type != checked::ERR
+                && !input.local_type(local.type)
+                && !held_array
+                && !string_growth
+                && !byte_add
+                && !(input.types.byte_list(local.type) && go_append_assignment(source, arena, a))
+            ) {
                 w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
             }
@@ -2039,7 +2068,7 @@ fn (w: mut BodyWorkspace)->statement(
                 return BodyError.OutsideSlice
             }
             if backing != null || local.param == ParamMode.Mut || lock_writes {
-                if through == null || star != null {
+                if !string_growth && !byte_add && (through == null || star != null) {
                     let what: String
                     if locked != null {
                         what = "the data of the `lock mut` on line ${local.line}, a place the mutex keeps"
@@ -2064,7 +2093,12 @@ fn (w: mut BodyWorkspace)->statement(
                     )
                 }
             } else if (
-                locked == null && through != null && local.type != checked::ERR && local.mutable
+                locked == null
+                && through != null
+                && local.type != checked::ERR
+                && local.mutable
+                && !string_growth
+                && !byte_add
             ) {
                 whole_write_of_var(
                     source,
@@ -2724,7 +2758,14 @@ fn (w: mut BodyWorkspace)->resume(
                     input.types.scalar_array(ty) && is_array_lit(arena, past_own(arena, written))
                 )
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
-                if (
+                let text_seed: bool = (
+                    ty == checked::STRING
+                    && ty == out.expr(v).type
+                    && out.expr(v).intent.static_string
+                )
+                if text_seed {
+                    w->note_fact_gap("a local text buffer")
+                } else if (
                     !literal_array
                     && !fresh_list
                     && (
@@ -2848,13 +2889,21 @@ fn (w: mut BodyWorkspace)->resume(
                 return
             }
             if l.param == ParamMode.Borrow {
-                let t: String = try scalar_type_name(l.type)
+                let t: String
+                let copy: String
+                if l.type == checked::STRING {
+                    t = "String"
+                    copy = "${name}.clone()"
+                } else {
+                    t = try scalar_type_name(l.type)
+                    copy = name.clone()
+                }
                 diagnostics->add(
                     source,
                     a.target,
                     "assign-parameter",
                     "`${name}` is a parameter taken read-only, so it can't change",
-                    "copy it into a `var` and change that, as in `var ${typed("${name}_copy", l.type, t)} = ${name}`; or, for the caller to see the change, take it as `mut`, `${name}: mut ${t}`",
+                    "copy it into a `var` and change that, as in `var ${typed("${name}_copy", l.type, t)} = ${copy}`; or, for the caller to see the change, take it as `mut`, `${name}: mut ${t}`",
                 )
                 return
             }
@@ -2911,8 +2960,22 @@ fn (w: mut BodyWorkspace)->resume(
                 after: skip,
                 ..
             }
+            let grows_buffer: bool = (
+                a.op == ast::BinOp.Add
+                && (l.type == checked::STRING || input.types.byte_list(l.type))
+            )
             if !w->borrow_met(source, input, access, mut diagnostics) {
-                w->change_place(out, source, input, access, [], 0, mut diagnostics)
+                let held: ?LoopHold
+                if grows_buffer {
+                    held = w.growth_loop_hold(a.decl)
+                } else {
+                    held = null
+                }
+                if held != null {
+                    w.report_loop_run_change(source, input, held, access, 0, mut diagnostics)
+                } else {
+                    w->change_place(out, source, input, access, [], 0, mut diagnostics)
+                }
             }
             if a.op == null && l.writable_in == null {
                 // The local holds the new value on this path.
@@ -2922,6 +2985,18 @@ fn (w: mut BodyWorkspace)->resume(
                 }
             }
             if l.type == checked::ERR || out.expr(v).type == checked::ERR {
+                return
+            }
+            if grows_buffer {
+                try w->compound_text(
+                    source,
+                    arena,
+                    input.types,
+                    a,
+                    l.type,
+                    out.expr(v).type,
+                    mut diagnostics,
+                )
                 return
             }
             let func: ?u32
