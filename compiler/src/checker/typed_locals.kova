@@ -25,6 +25,7 @@ fn (input: BodyInput).local_value_type(t: checked::Type) bool {
         || t.is_float()
         || input.array_run_type(t)
         || input.plain_local_optional(t)
+        || input.optional_parts(t)
     )
 }
 
@@ -171,40 +172,266 @@ fn (input: mut BodyInput)->written_local_name(
             return pointer
         }
     }
-    // Use the written-type reader for composed types, but only take rows
-    // that the body's binding and transfer paths know how to use.
-    if text.contains("!") || optional || text.contains("::") {
-        if !bare.starts_with("[_]") {
-            let composed: ?checked::Type = try input->call_written_type(src, text, start)
-            if composed != null && input.visible_type_tree(src, composed) {
-                if (
-                    input.scalar_result(composed)
-                    || input.local_value_type(composed)
-                    || composed == checked::STRING
-                    || input.types.capability(composed) != null
-                ) {
-                    return composed
-                }
-            }
+    if bare.starts_with("[_]") {
+        // The length of this type comes from the initializer, not the spelling.
+        return null
+    }
+    if (
+        !(
+            optional
+            || text.contains("!")
+            || text.contains("::")
+            || text.contains("<")
+            || text.starts_with("[")
+        )
+    ) {
+        let ty: ?checked::Type = try input->visible_nominal(src, text, start)
+        if (
+            ty != null
+            && (
+                input.enum_row(ty, true) != null
+                || input.record_row(ty) != null
+                || input.installed_plain_record(ty) != null
+            )
+        ) {
+            return ty
         }
         return null
     }
-    // Other compound types have their own contextual readers.
-    if bare.starts_with("[") || bare.starts_with("List<") || bare.contains("(") {
+    // Resolve the spelling independently of the context. A well-formed type
+    // still needs a binding and transfer path before it can be used here.
+    let ty: ?checked::Type = try input->call_written_type(src, text, start)
+    if ty == null || !input.visible_type_tree(src, ty) {
         return null
     }
-    let ty: ?checked::Type = try input->visible_nominal(src, text, start)
     if (
-        ty != null
-        && (
-            input.enum_row(ty, true) != null
-            || input.record_row(ty) != null
-            || input.installed_plain_record(ty) != null
-        )
+        input.local_value_type(ty)
+        || input.copy_local_result(ty)
+        || ty == checked::STRING
+        || input.local_list(ty)
+        || input.types.slice_item(ty.base()) != null
+        || input.types.capability(ty) != null
     ) {
         return ty
     }
     return null
+}
+
+// A stored result can be copied when both arms have a known plain value
+// representation. Its later projections still need their own checking.
+fn (input: BodyInput).copy_local_result(t: checked::Type) bool {
+    if !t.is_union() {
+        return false
+    }
+    let value: checked::Type = t.union_value()
+    let failure: checked::Type = t.union_error()
+    let row: ?TypeRow = input.types.at(failure)
+    return (
+        (value == checked::VOID || input.local_value_type(value))
+        && row != null
+        && row.variants != null
+        && input.types.is_plain(t)
+    )
+}
+
+fn (w: mut BodyWorkspace)->local_annotation(
+    input: mut BodyInput,
+    src: diag::Source,
+    written: ast::Name,
+) ?checked::Type!BodyError {
+    let text: String = written.text(src)
+    if !text.starts_with("c::") || input.c == null {
+        return try input->written_local_name(src, text, written.start)
+    }
+    let callback: ?checked::Type = try input->local_c_function(text)
+    if callback != null {
+        return callback
+    }
+    if input.scope.c == null {
+        return null
+    }
+    let h: ?ForeignHeader = input.c
+    let name: String = text[3..]
+    if (
+        h == null
+        || (
+            h.typedefs.get(name) == null
+            && h.record_spelling(name) == null
+            && !(name.starts_with("enum_") && h.enums.get("enum ${name[5..]}") != null)
+        )
+    ) {
+        return null
+    }
+    // The type method can resolve C spellings, but its diagnostics belong
+    // to method receivers, not to declarations.
+    var diags = diag::DiagnosticList{ .. }
+    let t: checked::Type = try w->c_method_type(
+        mut input,
+        src,
+        ForeignPath{
+            name: name.clone(),
+            at: written.start + 3,
+            module_at: written.start,
+            run: ast::Run<ast::ExprRef>{ .. },
+            value: true,
+            type_args: false,
+        },
+        mut diags,
+    )
+    if t == checked::ERR || diags.items.len() != 0 {
+        return null
+    }
+    return t
+}
+
+fn (input: BodyInput).local_list(t: checked::Type) bool {
+    return input.types.run_items(t) != null && !input.types.is_slice(t)
+}
+
+fn (input: BodyInput).local_has_binding(arena: ast::Arena, l: ast::Local, t: checked::Type) bool {
+    return (
+        input.local_value_type(t)
+        || t == checked::STRING
+        || input.local_list(t)
+        || (
+            !l.mutable
+            && (
+                scalar_optional(t)
+                || input.copy_local_result(t)
+                || input.scalar_slice(t)
+                || input.types.capability(t) != null
+                || input.local_array_slice(arena, l, t) != null
+            )
+        )
+    )
+}
+
+fn (input: BodyInput).local_array_slice(
+    arena: ast::Arena,
+    local: ast::Local,
+    t: checked::Type,
+) ?checked::Type {
+    if local.mutable || local.pull || local.go != null || t.depth() > 1 {
+        return null
+    }
+    let item: ?checked::Type = input.types.slice_item(t.base())
+    if item == null || !(item == checked::STRING || input.array_run_item(item)) {
+        return null
+    }
+    let written: ?ast::ExprRef = local.value
+    if written == null {
+        return null
+    }
+    let literal: ast::ExprRef = written.strip_parens(arena)
+    if !is_array_lit(arena, literal) || array_run_items(arena, literal).len() == 0 {
+        return null
+    }
+    return item
+}
+
+fn (w: mut BodyWorkspace)->local_array_frame(
+    node: ast::ExprRef,
+    item: ?checked::Type,
+    declared: ?checked::Type,
+) {
+    let want: ArrayRunWant
+    if item == null {
+        want = ArrayRunWant.Array{ type: declared }
+    } else {
+        want = ArrayRunWant.Items{ type: item }
+    }
+    w.frames->push(CheckFrame.RunLiteral{ node: node, want: want, borrowed: item != null })
+}
+
+// Check the array's items before rejecting the view. Bind an error local
+// so subsequent statements can be checked without publishing an invalid view.
+fn (w: mut BodyWorkspace)->reject_local_array_view(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    value: checked::ExprId,
+    base: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let local: ast::Local = pending.decl
+    let written: ?ast::ExprRef = local.value
+    let annotation: ?ast::Name = local.type_name
+    let t: ?checked::Type = pending.declared
+    if (
+        written == null
+        || annotation == null
+        || t == null
+        || input.local_array_slice(arena, local, t) == null
+    ) {
+        return false
+    }
+    let literal: ast::ExprRef = written.strip_parens(arena)
+    if out.expr(value).type != checked::ERR {
+        let name: String = local.name.text(src)
+        let subject: String = array_view_subject(src, arena, literal)
+        let at: u32 = arena.expr(written).start
+        let text: String = annotation.text(src)
+        let message: String = "`${subject}` is borrowed as a slice, but the array is dropped at the end of this statement, so `${name}` can't hold a view of it"
+        if text.starts_with("[]") && src.text[usize(annotation.start)..].starts_with("[]") {
+            let suffix: String = src.text[usize(annotation.start + 2)..<usize(local.type_end)]
+            let replacement: String = "[_]${suffix}"
+            diags->add_edit(
+                src,
+                at,
+                "view-temp",
+                own message,
+                "write `${replacement}` for `${text}`, so `${name}` holds the array itself",
+                List<diag::Piece>.from([
+                    diag::Piece{
+                        start: annotation.start,
+                        end: local.type_end,
+                        text: own replacement,
+                        ..
+                    },
+                ]),
+            )
+        } else if subject != source_of(src, arena, literal) {
+            diags->add(
+                src,
+                at,
+                "view-temp",
+                own message,
+                "bind the array first in a separate `let` with an inferred-length array type (`[_]` followed by the item type), then use that name as the initializer for `${name}`",
+            )
+        } else {
+            w.refused = "a short array borrowed as an optional or aliased local slice"
+            return BodyError.OutsideSlice
+        }
+    }
+    try w->declare(mut out, src, input, local.name, checked::ERR, false, null, mut diags)
+    let i: usize = w.decls.len() - 1
+    w.decls[i].declared = LocalSpan{ start: local.start, end: pending.end }
+    w.decls[i].value = written
+    let recovery: checked::ExprId = w->err(mut out)
+    w->append(
+        base,
+        checked::Stmt.Local{ local: w.decls[i].local.index - w.locals_base, value: recovery },
+    )
+    return true
+}
+
+fn array_view_subject(src: diag::Source, arena: ast::Arena, literal: ast::ExprRef) String {
+    let text: String = source_of(src, arena, literal)
+    if text.len() <= 40 && !text.contains("\n") {
+        return text.clone()
+    }
+    var preview = "["
+    for item in array_run_items(arena, literal) {
+        let part: String = source_of(src, arena, item)
+        if preview.len() + part.len() + ", …]".len() > 40 || part.contains("\n") {
+            break
+        }
+        preview->append("${part}, ")
+    }
+    preview->append("…]")
+    return preview
 }
 
 fn unresolved_local_type(text: String) String {
