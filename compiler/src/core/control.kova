@@ -904,9 +904,13 @@ fn stored_type(fact: checked::ValueRow) checked::ValueType {
     return checked::ValueType{ source: fact.source, mode: fact.mode }
 }
 
+// A compound store's destination, kept with its path and evaluated
+// indices: lowering its operands (a call's receiver) reuses the shared ones.
 struct StorePrior {
     root: u32,
     value: ValueId,
+    path: List<StoreStep>,
+    indices: List<ValueId>,
 }
 
 // With a plain RHS, resolve each projection before moving to the next.
@@ -920,6 +924,7 @@ struct StoreTurn {
     next: usize = 0,
     location: ?Written = null,
     input: ?Repr,
+    path: List<StoreStep>,
 }
 
 fn (w: mut BodyLowering)->assign_value(
@@ -949,7 +954,13 @@ fn (w: mut BodyLowering)->assign_value(
             if prior == null {
                 try w->start_store(m, body, mut cursor, plan, site, x, target.site, input)
             } else {
-                let place: Written = try w->saved_destination(m, plan, prior.root)
+                let place: Written = try w->saved_destination(
+                    m,
+                    plan,
+                    prior.root,
+                    prior.path,
+                    prior.indices,
+                )
                 let op: ?ast::BinOp = x.op
                 if op == null {
                     return LowerFault.BadFacts
@@ -1015,6 +1026,7 @@ fn (w: mut BodyLowering)->start_store(
         destination: destination,
         root: root,
         input: input,
+        path: w.path.clone(),
         ..
     }
     w.store_indices->clear()
@@ -1032,10 +1044,10 @@ fn (w: mut BodyLowering)->store_turn(
     turn: StoreTurn,
     index: ?Repr,
 ) !LowerFault {
-    var state: StoreTurn = turn
+    var state: StoreTurn = turn.clone()
     if index != null {
         let value: ValueId = try index.lane()
-        let step: StoreStep = w.store_step(state.next)
+        let step: StoreStep = state.path[state.path.len() - 1 - state.next]
         match step {
             StoreStep.Item => {
                 let place: ?Written = state.location
@@ -1049,8 +1061,8 @@ fn (w: mut BodyLowering)->store_turn(
         }
         state.next += 1
     }
-    for k in state.next..<w.path.len() {
-        let step: StoreStep = w.store_step(k)
+    for k in state.next..<state.path.len() {
+        let step: StoreStep = state.path[state.path.len() - 1 - k]
         let place: ?Written = state.location
         match step {
             StoreStep.Field => {
@@ -1070,7 +1082,7 @@ fn (w: mut BodyLowering)->store_turn(
                     }
                 }
                 state.next = k
-                w.frames->push(LowerFrame.StoreIndex{ turn: state })
+                w.frames->push(LowerFrame.StoreIndex{ turn: own state })
                 w.frames->push(LowerFrame.Expr{ expr: step.at.index, place: false })
                 return
             }
@@ -1097,7 +1109,8 @@ fn (w: mut BodyLowering)->store_turn(
         )
         return
     }
-    let place: Written = try w->saved_destination(m, plan, turn.root)
+    let indices: List<ValueId> = w.store_indices.clone()
+    let place: Written = try w->saved_destination(m, plan, turn.root, state.path, indices)
     let fact: checked::ValueRow = try value_of(m.bodies, body, turn.destination)
     let ty: checked::ValueType = stored_type(fact)
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
@@ -1112,8 +1125,13 @@ fn (w: mut BodyLowering)->store_turn(
         w->follow_field(place.cell, place.boxed),
         false,
     )
-    let prior = StorePrior{ root: turn.root, value: try old.lane() }
-    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: turn.assign, prior: prior })
+    let prior = StorePrior{
+        root: turn.root,
+        value: try old.lane(),
+        path: own state.path,
+        indices: own indices,
+    }
+    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: turn.assign, prior: own prior })
     w.frames->push(LowerFrame.Expr{ expr: turn.assign.value, place: false })
 }
 
@@ -1121,15 +1139,17 @@ fn (w: mut BodyLowering)->saved_destination(
     m: checked::Module,
     plan: BodyPlan,
     root: u32,
+    path: []StoreStep,
+    indices: []ValueId,
 ) Written!LowerFault {
     var place: Written = try w->write_root(root)
     var next: usize = 0
-    for k in 0..<w.path.len() {
-        let step: StoreStep = w.store_step(k)
+    for k in 0..<path.len() {
+        let step: StoreStep = path[path.len() - 1 - k]
         match step {
             StoreStep.Field => place = try w->write_field(m, plan, place, step.index)
             StoreStep.Item => {
-                let value: ValueId = w.store_indices[next]
+                let value: ValueId = indices[next]
                 place = try w->write_item(m, plan, place, value, step.at.loc)
                 next += 1
             }

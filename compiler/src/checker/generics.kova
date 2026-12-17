@@ -159,6 +159,7 @@ pub enum InstanceGap implements std::Error, std::Equality {
     OwnedTransport,
     CallTarget,
     WitnessTable,
+    PackRecord,
 }
 
 pub fn (gap: InstanceGap).text() String {
@@ -172,6 +173,7 @@ pub fn (gap: InstanceGap).text() String {
         InstanceGap.WitnessTable => {
             return "an interface erasure without a complete concrete witness table"
         }
+        InstanceGap.PackRecord => return "a written pack record outside the linked slice"
     }
 }
 
@@ -295,6 +297,324 @@ fn (c: mut InstanceCopy)->copy_call(
     return call
 }
 
+// Each kind the local scalar slice specializes; a std instance's copy
+// takes every kind (`patch_expr`).
+fn sealed_kind(k: checked::ExprKind) bool {
+    match k {
+        checked::ExprKind.TypeConstant,
+        checked::ExprKind.Int,
+        checked::ExprKind.Bool,
+        checked::ExprKind.Local,
+        checked::ExprKind.Null,
+        checked::ExprKind.Convert,
+        checked::ExprKind.CheckedConvert,
+        checked::ExprKind.WrapConvert,
+        checked::ExprKind.Binary,
+        checked::ExprKind.Neg,
+        checked::ExprKind.Not,
+        checked::ExprKind.BitNot,
+        checked::ExprKind.Wrap,
+        checked::ExprKind.Payload,
+        checked::ExprKind.AsVoid,
+        checked::ExprKind.Dyn,
+        checked::ExprKind.Field,
+        checked::ExprKind.Call => return true
+        _ => return false
+    }
+}
+
+fn (c: mut InstanceCopy)->operand(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    old: ?checked::ExprId,
+) ?checked::ExprId {
+    return c->copy_maybe(mut types, mut out, old)
+}
+
+fn (c: mut InstanceCopy)->items(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::ExprRun,
+) checked::ExprRun {
+    if run.count == 0 {
+        return run
+    }
+    let key: [2]u32 = [run.start, run.count]
+    let known: ?checked::ExprRun = c.runs.get(key)
+    if known != null {
+        return known
+    }
+    var items = List<checked::ExprId>.new()
+    for i in 0..<run.count {
+        let item: checked::ExprId = out.item_run(run)[usize(i)]
+        items->push(c->copy_expr(mut types, mut out, item))
+    }
+    let copied: checked::ExprRun = out->add_items(items)
+    c.runs->put(key, copied)
+    return copied
+}
+
+fn (c: mut InstanceCopy)->steps(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::PathStep>,
+) checked::Run<checked::PathStep> {
+    var steps = List<checked::PathStep>.new()
+    var changed: bool = false
+    for i in 0..<run.count {
+        var s: checked::PathStep = out.step_run(run)[usize(i)]
+        match s {
+            checked::PathStep.Item => {
+                s.at.index = c->copy_expr(mut types, mut out, s.at.index)
+                changed = true
+            }
+            _ => {}
+        }
+        steps->push(s)
+    }
+    if !changed {
+        return run
+    }
+    return out->add_steps(steps)
+}
+
+fn (c: mut InstanceCopy)->foreign_args(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::ForeignArg>,
+) checked::Run<checked::ForeignArg> {
+    var args = List<checked::ForeignArg>.new()
+    for i in 0..<run.count {
+        var a: checked::ForeignArg = out.foreign_arg_run(run)[usize(i)]
+        match a {
+            checked::ForeignArg.Null => {}
+            checked::ForeignArg.Value => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Pointer => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Read => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Borrowed => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Context => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Items => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.String => a.value = c->copy_expr(mut types, mut out, a.value)
+            checked::ForeignArg.Counted => a.value = c->copy_expr(mut types, mut out, a.value)
+        }
+        args->push(a)
+    }
+    return out->add_foreign_args(args)
+}
+
+fn (c: mut InstanceCopy)->pieces(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::Piece>,
+) checked::Run<checked::Piece> {
+    var pieces = List<checked::Piece>.new()
+    for i in 0..<run.count {
+        var p: checked::Piece = out.piece_run(run)[usize(i)]
+        match p {
+            checked::Piece.Bytes => {}
+            checked::Piece.Value => {
+                p.expr = c->copy_expr(mut types, mut out, p.expr)
+                p.width = c->operand(mut types, mut out, p.width)
+                p.places = c->operand(mut types, mut out, p.places)
+            }
+        }
+        pieces->push(p)
+    }
+    return out->add_pieces(pieces)
+}
+
+fn (c: mut InstanceCopy)->block(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    old: checked::Block,
+) ?checked::Block {
+    var b: checked::Block = old
+    let stmts: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, old.stmts)
+    if stmts == null {
+        return null
+    }
+    b.stmts = stmts
+    b.value = c->operand(mut types, mut out, old.value)
+    return b
+}
+
+fn (c: mut InstanceCopy)->blocks(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::Block>,
+) ?checked::Run<checked::Block> {
+    var blocks = List<checked::Block>.new()
+    for i in 0..<run.count {
+        let old: checked::Block = out.block_run(run)[usize(i)]
+        let b: ?checked::Block = c->block(mut types, mut out, old)
+        if b == null {
+            return null
+        }
+        blocks->push(b)
+    }
+    return out->add_blocks(blocks)
+}
+
+// A copy of statement run `run`, each statement's parts specialized;
+// null for a statement outside the copier.
+fn (c: mut InstanceCopy)->stmts(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    run: checked::Run<checked::Stmt>,
+) ?checked::Run<checked::Stmt> {
+    var stmts = List<checked::Stmt>.new()
+    for i in run.start..<run.end() {
+        let s: ?checked::Stmt = c->stmt(mut types, mut out, checked::StmtId{ index: i })
+        if s == null {
+            return null
+        }
+        stmts->push(s)
+    }
+    return out->add_stmts(stmts)
+}
+
+fn (c: mut InstanceCopy)->stmt(
+    types: mut TypeStore,
+    out: mut checked::Bodies,
+    id: checked::StmtId,
+) ?checked::Stmt {
+    var s: checked::Stmt = out.stmt(id)
+    match s {
+        checked::Stmt.Ret => s.value = c->operand(mut types, mut out, s.value)
+        checked::Stmt.Local => s.value = c->operand(mut types, mut out, s.value)
+        checked::Stmt.Eval => s.value = c->copy_expr(mut types, mut out, s.value)
+        checked::Stmt.Call => {
+            let call: ?checked::Call = c->copy_call(
+                mut types,
+                mut out,
+                s.call,
+                DirectSite.Statement{ id: id },
+            )
+            if call == null {
+                return null
+            }
+            s.call = call
+        }
+        _ => {
+            if !c.compound {
+                return null
+            }
+        }
+    }
+    if !c.compound {
+        return s
+    }
+    match s {
+        checked::Stmt.Ret, checked::Stmt.Local, checked::Stmt.Eval, checked::Stmt.Call => {}
+        checked::Stmt.Break, checked::Stmt.Continue, checked::Stmt.AdoptRun => {}
+        checked::Stmt.Yield => s.value = c->copy_expr(mut types, mut out, s.value)
+        checked::Stmt.Panic => s.message = c->operand(mut types, mut out, s.message)
+        checked::Stmt.DebugPrint => s.line = c->copy_expr(mut types, mut out, s.line)
+        checked::Stmt.PtrWrite => {
+            s.ptr = c->copy_expr(mut types, mut out, s.ptr)
+            s.value = c->copy_expr(mut types, mut out, s.value)
+        }
+        checked::Stmt.PtrFree => s.ptr = c->copy_expr(mut types, mut out, s.ptr)
+        checked::Stmt.PtrCopy => {
+            s.to = c->copy_expr(mut types, mut out, s.to)
+            s.from = c->copy_expr(mut types, mut out, s.from)
+            s.count = c->copy_expr(mut types, mut out, s.count)
+        }
+        checked::Stmt.Assign => {
+            // An operator the program declares is called by its instance.
+            if s.assign.type_args.count != 0 {
+                return null
+            }
+            s.assign.value = c->copy_expr(mut types, mut out, s.assign.value)
+            s.assign.bind = c->operand(mut types, mut out, s.assign.bind)
+            s.assign.path = c->steps(mut types, mut out, s.assign.path)
+            s.assign.type = c->concrete(mut types, s.assign.type)
+        }
+        checked::Stmt.CopyRun => {
+            s.copy.src = c->copy_expr(mut types, mut out, s.copy.src)
+            s.copy.start = c->operand(mut types, mut out, s.copy.start)
+            s.copy.end = c->operand(mut types, mut out, s.copy.end)
+            s.copy.path = c->steps(mut types, mut out, s.copy.path)
+            s.copy.type = c->concrete(mut types, s.copy.type)
+        }
+        checked::Stmt.Block => {
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.stmts)
+            if body == null {
+                return null
+            }
+            s.stmts = body
+        }
+        checked::Stmt.If => {
+            s.conds = c->items(mut types, mut out, s.conds)
+            let blocks: ?checked::Run<checked::Block> = c->blocks(mut types, mut out, s.blocks)
+            if blocks == null {
+                return null
+            }
+            s.blocks = blocks
+        }
+        checked::Stmt.Match => {
+            s.match_.subject = c->copy_expr(mut types, mut out, s.match_.subject)
+            let blocks: ?checked::Run<checked::Block> = c->blocks(
+                mut types,
+                mut out,
+                s.match_.blocks,
+            )
+            if blocks == null {
+                return null
+            }
+            s.match_.blocks = blocks
+            let more: ?checked::BlockId = s.match_.null_block
+            if more != null {
+                let shared: checked::Block = out.block(more)
+                let b: ?checked::Block = c->block(mut types, mut out, shared)
+                if b == null {
+                    return null
+                }
+                s.match_.null_block = out->add_block(b)
+            }
+        }
+        checked::Stmt.Loop => {
+            s.cond = c->operand(mut types, mut out, s.cond)
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.body)
+            if body == null {
+                return null
+            }
+            s.body = body
+        }
+        checked::Stmt.Range => {
+            s.range.type = c->concrete(mut types, s.range.type)
+            s.range.start = c->copy_expr(mut types, mut out, s.range.start)
+            s.range.end = c->copy_expr(mut types, mut out, s.range.end)
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.range.body)
+            if body == null {
+                return null
+            }
+            s.range.body = body
+        }
+        checked::Stmt.Each => {
+            s.each.list = c->copy_expr(mut types, mut out, s.each.list)
+            s.each.chunk = c->operand(mut types, mut out, s.each.chunk)
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.each.body)
+            if body == null {
+                return null
+            }
+            s.each.body = body
+        }
+        checked::Stmt.Lock => {
+            s.lock_.mutex = c->copy_expr(mut types, mut out, s.lock_.mutex)
+            let body: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, s.lock_.body)
+            if body == null {
+                return null
+            }
+            s.lock_.body = body
+        }
+        // Iteration, task groups and spawns name their own calls and
+        // statement rows; they wait for their own copy.
+        checked::Stmt.Iterate, checked::Stmt.Group, checked::Stmt.Spawn => return null
+    }
+    return s
+}
+
 fn (c: mut InstanceCopy)->patch_expr(
     types: mut TypeStore,
     out: mut checked::Bodies,
@@ -305,11 +625,16 @@ fn (c: mut InstanceCopy)->patch_expr(
         panic("an expression queued without a copy")
     }
     var e: checked::Expr = out.expr(id)
-    if !scalar(e.type) && !scalar_optional(e.type) && e.type != checked::VOID {
-        match e.kind {
-            // A nominal local is admitted only at a read-view formal, below.
-            checked::ExprKind.Local, checked::ExprKind.Dyn => {}
-            _ => return false
+    if !c.compound {
+        if !sealed_kind(e.kind) {
+            return false
+        }
+        if !scalar(e.type) && !scalar_optional(e.type) && e.type != checked::VOID {
+            match e.kind {
+                // A nominal local is admitted only at a read-view formal, below.
+                checked::ExprKind.Local, checked::ExprKind.Dyn => {}
+                _ => return false
+            }
         }
     }
     match e.kind {
@@ -330,50 +655,118 @@ fn (c: mut InstanceCopy)->patch_expr(
                 _ => return false
             }
         }
-        checked::ExprKind.Int,
+        // A literal of a numeric parameter rounds to a float argument; the
+        // copier keeps integers only.
+        checked::ExprKind.Int => {
+            if e.type.is_float() {
+                return false
+            }
+        }
+        checked::ExprKind.ParamFloat => return false
+        checked::ExprKind.String,
+        checked::ExprKind.Float,
         checked::ExprKind.Bool,
         checked::ExprKind.Local,
-        checked::ExprKind.Null => {}
-        checked::ExprKind.Convert => {
+        checked::ExprKind.Moved,
+        checked::ExprKind.Null,
+        checked::ExprKind.Prototype,
+        checked::ExprKind.ZeroRecord,
+        checked::ExprKind.TaskResult,
+        checked::ExprKind.TaskSlot,
+        checked::ExprKind.GroupError,
+        checked::ExprKind.PtrNull => {}
+        // The compiler writes a hash by the concrete type's own; anonymous
+        // functions are copied with their parent, which the copier doesn't.
+        checked::ExprKind.Hash, checked::ExprKind.Anon => return false
+        checked::ExprKind.Func => {
+            if e.kind.type_args.count != 0 {
+                return false
+            }
+        }
+        checked::ExprKind.PtrDrops => e.kind.type = c->concrete(mut types, e.kind.type)
+        checked::ExprKind.Interp => {
+            e.kind.out = c->operand(mut types, mut out, e.kind.out)
+            e.kind.pieces = c->pieces(mut types, mut out, e.kind.pieces)
+        }
+        checked::ExprKind.Format => {
+            e.kind.value = c->copy_expr(mut types, mut out, e.kind.value)
+            e.kind.out = c->copy_expr(mut types, mut out, e.kind.out)
+        }
+        checked::ExprKind.ListStr => {
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         }
+        checked::ExprKind.StrLen => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.ListIndex => {
+            e.kind.object = c->copy_expr(mut types, mut out, e.kind.object)
+            e.kind.at.index = c->copy_expr(mut types, mut out, e.kind.at.index)
+        }
+        checked::ExprKind.StrSlice => {
+            e.kind.slice.object = c->copy_expr(mut types, mut out, e.kind.slice.object)
+            e.kind.slice.start = c->operand(mut types, mut out, e.kind.slice.start)
+            e.kind.slice.end = c->operand(mut types, mut out, e.kind.slice.end)
+        }
+        checked::ExprKind.ListSlice => {
+            e.kind.slice.object = c->copy_expr(mut types, mut out, e.kind.slice.object)
+            e.kind.slice.start = c->operand(mut types, mut out, e.kind.slice.start)
+            e.kind.slice.end = c->operand(mut types, mut out, e.kind.slice.end)
+        }
+        checked::ExprKind.AsSlice => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.ArraySlice => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.OwnItems => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.ArrayLit => e.kind.items = c->items(mut types, mut out, e.kind.items)
+        checked::ExprKind.BorrowedItems => e.kind.items = c->items(mut types, mut out, e.kind.items)
+        checked::ExprKind.ArrayFilled => {
+            e.kind.value = c->copy_expr(mut types, mut out, e.kind.value)
+        }
+        checked::ExprKind.StrBytes => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.BytesStr => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.BorrowedSlice => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.Parse => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         checked::ExprKind.CheckedConvert => {
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         }
         checked::ExprKind.WrapConvert => {
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         }
-        checked::ExprKind.Binary => {
-            e.kind.lhs = c->copy_expr(mut types, mut out, e.kind.lhs)
-            e.kind.rhs = c->copy_expr(mut types, mut out, e.kind.rhs)
+        checked::ExprKind.BitsConvert => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.Taken => {
+            e.kind.projection = c->operand(mut types, mut out, e.kind.projection)
+        }
+        checked::ExprKind.TakenFrom => {
+            e.kind.object = c->copy_expr(mut types, mut out, e.kind.object)
         }
         checked::ExprKind.Neg => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         checked::ExprKind.Not => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         checked::ExprKind.BitNot => {
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
         }
-        checked::ExprKind.Wrap => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
-        checked::ExprKind.Payload => {
-            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Binary => {
+            e.kind.lhs = c->copy_expr(mut types, mut out, e.kind.lhs)
+            e.kind.rhs = c->copy_expr(mut types, mut out, e.kind.rhs)
         }
-        checked::ExprKind.AsVoid => {
-            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Select => {
+            e.kind.mask = c->copy_expr(mut types, mut out, e.kind.mask)
+            e.kind.a = c->copy_expr(mut types, mut out, e.kind.a)
+            e.kind.b = c->copy_expr(mut types, mut out, e.kind.b)
         }
-        checked::ExprKind.Dyn => {
-            let table: ?u32 = c.tables.get(old.index)
-            if table == null || e.kind.borrowed {
-                return false
-            }
-            e.kind.table = table
+        checked::ExprKind.Convert => {
             e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
-        }
-        // A field of a value the substitution leaves borrowed: a slice's
-        // `count`, a record's scalar field.
-        checked::ExprKind.Field => {
-            if e.kind.arm != null || !c.compound {
-                return false
-            }
-            e.kind.object = c->copy_expr(mut types, mut out, e.kind.object)
         }
         checked::ExprKind.Call => {
             let call: ?checked::Call = c->copy_call(
@@ -387,7 +780,102 @@ fn (c: mut InstanceCopy)->patch_expr(
             }
             e.kind.call = call
         }
-        _ => return false
+        checked::ExprKind.ForeignCall => {
+            e.kind.args = c->foreign_args(mut types, mut out, e.kind.args)
+        }
+        checked::ExprKind.PointerCall => {
+            e.kind.through = c->copy_expr(mut types, mut out, e.kind.through)
+            e.kind.args = c->foreign_args(mut types, mut out, e.kind.args)
+        }
+        // A field of a value the substitution leaves borrowed: a slice's
+        // `count`, a record's scalar field.
+        checked::ExprKind.Field => {
+            if e.kind.arm != null || !c.compound {
+                return false
+            }
+            e.kind.object = c->copy_expr(mut types, mut out, e.kind.object)
+        }
+        checked::ExprKind.StructLit => e.kind.fields = c->items(mut types, mut out, e.kind.fields)
+        checked::ExprKind.If => {
+            e.kind.conds = c->items(mut types, mut out, e.kind.conds)
+            let blocks: ?checked::Run<checked::Block> = c->blocks(mut types, mut out, e.kind.blocks)
+            if blocks == null {
+                return false
+            }
+            e.kind.blocks = blocks
+        }
+        checked::ExprKind.Variant => e.kind.fields = c->items(mut types, mut out, e.kind.fields)
+        checked::ExprKind.Clone => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Wrap => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Payload => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.ErrorOf => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.Ok => e.kind.operand = c->operand(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Fail => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.Try => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+            let ret: ?checked::Type = e.kind.ret
+            if ret != null {
+                e.kind.ret = c->concrete(mut types, ret)
+            }
+        }
+        checked::ExprKind.Default => {
+            e.kind.optional = c->copy_expr(mut types, mut out, e.kind.optional)
+            e.kind.alt = c->copy_expr(mut types, mut out, e.kind.alt)
+        }
+        checked::ExprKind.Ref => e.kind.path = c->steps(mut types, mut out, e.kind.path)
+        checked::ExprKind.PlaceBound => {
+            e.kind.call = c->copy_expr(mut types, mut out, e.kind.call)
+            e.kind.then = c->copy_expr(mut types, mut out, e.kind.then)
+        }
+        checked::ExprKind.Dyn => {
+            let table: ?u32 = c.tables.get(old.index)
+            if table == null || e.kind.borrowed {
+                return false
+            }
+            e.kind.table = table
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.Upcast => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.PtrAdd => {
+            e.kind.ptr = c->copy_expr(mut types, mut out, e.kind.ptr)
+            e.kind.index = c->copy_expr(mut types, mut out, e.kind.index)
+        }
+        checked::ExprKind.PtrAt => {
+            e.kind.ptr = c->copy_expr(mut types, mut out, e.kind.ptr)
+            e.kind.index = c->copy_expr(mut types, mut out, e.kind.index)
+        }
+        checked::ExprKind.PtrOf => e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        checked::ExprKind.AsVoid => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.PtrRead => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.PtrReadString => {
+            e.kind.operand = c->copy_expr(mut types, mut out, e.kind.operand)
+        }
+        checked::ExprKind.PtrReadBytes => {
+            e.kind.ptr = c->copy_expr(mut types, mut out, e.kind.ptr)
+            e.kind.count = c->copy_expr(mut types, mut out, e.kind.count)
+        }
+        checked::ExprKind.PtrCopyItems => {
+            e.kind.args = c->foreign_args(mut types, mut out, e.kind.args)
+        }
+        checked::ExprKind.PtrResize => {
+            e.kind.ptr = c->copy_expr(mut types, mut out, e.kind.ptr)
+            e.kind.count = c->copy_expr(mut types, mut out, e.kind.count)
+        }
+        checked::ExprKind.PtrTryFillBytes => {
+            e.kind.ptr = c->copy_expr(mut types, mut out, e.kind.ptr)
+            e.kind.count = c->copy_expr(mut types, mut out, e.kind.count)
+            e.kind.seed = c->copy_expr(mut types, mut out, e.kind.seed)
+        }
     }
     out->set_expr(id, e)
     return true
@@ -403,6 +891,13 @@ fn (c: mut InstanceCopy)->copy_tree(
     for i, original in out.local_run(body.locals) {
         var local: checked::Local = original
         local.type = c->concrete(mut types, local.type)
+        // A std instance's arguments are built-in values (`instance_arguments`):
+        // putting one in a parameter's place makes no owner, place convention
+        // or flow obligation the template's facts don't already hold.
+        if c.compound {
+            locals->push(local)
+            continue
+        }
         if local.own_ || local.by_ref {
             return false
         }
@@ -424,30 +919,9 @@ fn (c: mut InstanceCopy)->copy_tree(
         }
         locals->push(local)
     }
-    var stmts = List<checked::Stmt>.new()
-    let run: checked::Run<checked::Stmt> = body.stmts
-    for i in run.start..<run.end() {
-        let id = checked::StmtId{ index: i }
-        var s: checked::Stmt = out.stmt(id)
-        match s {
-            checked::Stmt.Ret => s.value = c->copy_maybe(mut types, mut out, s.value)
-            checked::Stmt.Local => s.value = c->copy_maybe(mut types, mut out, s.value)
-            checked::Stmt.Eval => s.value = c->copy_expr(mut types, mut out, s.value)
-            checked::Stmt.Call => {
-                let call: ?checked::Call = c->copy_call(
-                    mut types,
-                    mut out,
-                    s.call,
-                    DirectSite.Statement{ id: id },
-                )
-                if call == null {
-                    return false
-                }
-                s.call = call
-            }
-            _ => return false
-        }
-        stmts->push(s)
+    let stmts: ?checked::Run<checked::Stmt> = c->stmts(mut types, mut out, body.stmts)
+    if stmts == null {
+        return false
     }
     for c.pending.len() != 0 {
         let e: checked::ExprId = c.pending->pop(0)
@@ -456,7 +930,7 @@ fn (c: mut InstanceCopy)->copy_tree(
         }
     }
     body.locals = out->add_locals(locals)
-    body.stmts = out->add_stmts(stmts)
+    body.stmts = stmts
     return true
 }
 
@@ -473,18 +947,21 @@ fn (c: mut InstanceCopy)->publish(
         return InstanceGap.TemplateUnsealed
     }
     for formal in sig.params {
-        if formal.owned {
+        if formal.owned && !c.compound {
             return InstanceGap.OwnedTransport
         }
     }
+    // A std instance's view result and owned result keep the template's
+    // facts, as its formals do; the local scalar slice has neither.
     let result: ?checked::Type = sig.ret
     if (
         sig.owner != null
-        || sig.view != null
+        || (sig.view != null && !c.compound)
         || sig.place != 0
         || sig.iterator_
         || (
             result != null
+            && !c.compound
             && !scalar(c->concrete(mut types, result))
             && !scalar_optional(c->concrete(mut types, result))
         )

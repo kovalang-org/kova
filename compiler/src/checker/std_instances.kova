@@ -8,6 +8,8 @@
 //! admits and specializes them exactly as it does a local template.
 
 import kova_selfhost::checked
+import kova_selfhost::image
+import kova_selfhost::std_assets
 
 // Reads an installed std function's checked template into the image's
 // module: its stub row, with the template's body. The checker can't decode
@@ -23,6 +25,15 @@ pub struct StdTemplate {
     pub slot: u32,
     pub function: checked::Function,
     owner: ?u32,
+}
+
+// What linking an instance of a loaded template from the written pack reads:
+// its slot, the identity its instances' names extend, and its formals.
+struct StdLink {
+    slot: u32,
+    parent: ?String,
+    params: List<checked::Local>,
+    function: checked::Function,
 }
 
 // The signature of std template `slot`, as instantiation reads it, in the
@@ -169,6 +180,7 @@ fn (image: mut PackageImage)->load_std_templates(
             continue
         }
         let signature: usize = image.sigs.len()
+        reach.std_links->push(image.std_link(slot, f, sig))
         image.sigs->push(own sig)
         image.std_templates->push(StdTemplate{ slot: slot, function: f, owner: owner })
         reach.rows->push(VisitRow{ .. })
@@ -254,4 +266,211 @@ fn (image: mut PackageImage)->name_std_owners(types: mut TypeStore, walk: Witnes
             image.std_owners->put(i, types.row(k).name.clone())
         }
     }
+}
+
+fn (image: PackageImage).std_link(
+    slot: u32,
+    f: checked::Function,
+    sig: PublishedSignature,
+) StdLink {
+    let identity: ?checked::Text = f.identity
+    let parent: ?String
+    if identity != null {
+        parent = String.over(image.module.text(identity)).clone()
+    } else {
+        parent = null
+    }
+    // The formals as the existing compiler's `paramLocals` makes a linked
+    // boundary's: a `mut` or `in` formal by reference, an `in` one read-only.
+    var params = List<checked::Local>.new()
+    let body: checked::Body = image.module.bodies.body(f.body)
+    for k, p in sig.params {
+        let in_place: bool = !p.writable && sig.view == u32(k)
+        params->push(
+            checked::Local{
+                name: image.module.bodies.local_run(body.locals)[k].name,
+                type: p.type,
+                by_ref: p.writable || in_place,
+                read_only: in_place,
+                own_: p.owned,
+                ..
+            },
+        )
+    }
+    return StdLink{ slot: slot, parent: own parent, params: own params, function: f }
+}
+
+// `args` as an instance identity spells them (Zig's `body_identity`
+// `arguments`), for arguments the walk can spell before the image's rows
+// exist: built-in types, optional or not. Null for any other.
+fn instance_argument_key(args: []checked::Type) ?String {
+    var key: String = "${args.len()}:"
+    for t in args {
+        var at: checked::Type = t
+        for at.is_optional() {
+            key->append("?")
+            at = at.item()
+        }
+        if at.named_index() != null || at.is_union() || at == checked::ERR || at == checked::VOID {
+            return null
+        }
+        let name: String = checked::BUILTIN_NAMES[usize(at.word())]
+        key->append("B${name.len()}:${name}")
+    }
+    return key
+}
+
+// A development build links an instance of a std template the written pack
+// has, as the existing compiler's `instantiate` does (`Unchecked.link`): its
+// body is the pack's boundary, with the formals' types made concrete and the
+// pack's modes, and the walk visits nothing of the template's body, so the
+// instance calls no further instances. True when instance `at` is the pack's
+// (or the pack has it and no test or `main` reaches it yet).
+fn (w: mut WitnessReplay)->link_std_instance(
+    out: mut checked::Bodies,
+    types: mut TypeStore,
+    sigs: []PublishedSignature,
+    at: usize,
+) bool {
+    let f: WitnessInstance = w.instances[at]
+    if w.std_pack == null || f.signature < w.declared {
+        return false
+    }
+    let link: StdLink = w.std_links[f.signature - w.declared]
+    let parent: ?String = link.parent
+    let key: ?String = instance_argument_key(w.arguments(f.type_args))
+    if parent == null || key == null {
+        return false
+    }
+    let identity: String = "I${parent.len()}:${parent}${key}"
+    let pack: std_assets::Pack = w.std_pack
+    let record: ?std_assets::PackRecord = pack.find(
+        "kova",
+        identity,
+        image::spelling_hash(identity),
+    )
+    if record == null {
+        return false
+    }
+    if !f.reached {
+        return true
+    }
+    let sig: PublishedSignature = sigs[f.signature]
+    let args: []checked::Type = w.arguments(f.type_args)
+    let modes: List<u8> = pack.modes(record).clone()
+    let library: ?Prefix = types.installed()
+    var view: ?u32 = null
+    if library != null {
+        let read: ?u32!RowError = library.view_formal(link.slot)
+        if read.error == null {
+            view = read
+        }
+    }
+    if (
+        record.flags.c != 0
+        || record.flags.threaded
+        || record.flags.simulated
+        || modes.len() != link.params.len() + 1
+        || (view != null && usize(view) >= link.params.len())
+    ) {
+        w.instances[at].gap = InstanceGap.PackRecord
+        return true
+    }
+    for mode in modes {
+        if usize(mode) >= checked::MODES.len() {
+            w.instances[at].gap = InstanceGap.PackRecord
+            return true
+        }
+    }
+    var locals = List<checked::Local>.new()
+    for p in link.params {
+        var local: checked::Local = p
+        local.type = types->subst(p.type, sig.type_params, args)
+        locals->push(local)
+    }
+    var row: checked::Function = link.function
+    let ret: ?checked::Type = sig.ret
+    if ret != null {
+        row.ret = types->subst(ret, sig.type_params, args)
+    }
+    let stub = checked::Body{
+        locals: out->add_locals(locals),
+        stmts: checked::Run<checked::Stmt>{ .. },
+        ..
+    }
+    let slot: u32 = link.slot
+    let body: checked::BodyId = packed_boundary(mut out, stub, row, modes, view, slot)
+    let result: ?checked::Type = row.ret
+    w.instances[at].body = body
+    w.instances[at].pack_flags = record.flags
+    if result != null {
+        w.instances[at].result = result
+        w->hold_type(result)
+    }
+    w.published->push(at)
+    return true
+}
+
+// The checked boundary of a function the written pack supplies: its formals
+// bound with the pack's modes, and its result, keyed by its std slot.
+pub fn packed_boundary(
+    bodies: mut checked::Bodies,
+    stub: checked::Body,
+    f: checked::Function,
+    modes: []u8,
+    view: ?u32,
+    slot: u32,
+) checked::BodyId {
+    let mark: checked::FactMark = bodies.fact_rows().mark()
+    let root = checked::OccId{ index: 0 }
+    bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{
+            parent: root,
+            end: f.params + 1,
+            role: checked::Role.Root,
+            value: null,
+        },
+    )
+    for i in 0..<f.params {
+        let source: checked::Type = bodies.local_run(stub.locals)[usize(i)].type
+        bodies->fact_rows()->push_occurrence(
+            checked::Occurrence{
+                parent: root,
+                end: i + 2,
+                role: checked::Role.Binding,
+                value: checked::ValueId{ index: i },
+            },
+        )
+        bodies->fact_rows()->push_value(
+            checked::ValueRow{
+                source: source,
+                mode: checked::MODES[usize(modes[usize(i) + 1])],
+                place: checked::PlaceId{ index: i },
+                backing: checked::Backing.Place,
+            },
+        )
+    }
+    let role: checked::ResultRole
+    if f.iterator_ {
+        role = checked::ResultRole.Yielded
+    } else {
+        role = checked::ResultRole.Returned
+    }
+    let signature = checked::Signature{
+        formals: checked::Range{ start: 0, len: f.params },
+        result: checked::ValueType{
+            source: f.ret ?? checked::VOID,
+            mode: checked::MODES[usize(modes[0])],
+        },
+        result_role: role,
+        in_formal: view,
+        ..
+    }
+    var body: checked::Body = stub
+    body.facts = (
+        bodies
+        ->fact_rows()
+        ->seal(mark, f.params, signature, checked::FactKey{ ordinal: slot, .. })
+    )
+    return bodies->add_body(body)
 }
