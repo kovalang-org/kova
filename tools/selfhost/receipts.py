@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Run the self-hosted compiler's slice receipts on small programs, recorded by the compiler they are compared with.
 
-  receipts.py KOVA PACKAGE OUT SCRATCH
+  receipts.py KOVA PACKAGE OUT SCRATCH [--driver NAME ...]
 
 KOVA is an installed compiler (`bin/kova`, its C reader archive in `lib/` and header in `include/`) built from this
 tree's Zig sources; PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
 CPATH name the install's and kstash's archives and headers, as for building compiler/.
 
-Every driver under PACKAGE/tests with a `receipt.toml` is built, the small programs it declares are recorded by KOVA
+Every selected driver under PACKAGE/tests with a `receipt.toml` is built (all drivers by default), its programs are recorded by KOVA
 (`seam_fixtures.py`, about a tenth of a second each with an optimised compiler), and its receipt runs over them; a
 driver exits non-zero when a comparison differs or a row is unmatched. Recording with the compiler that runs here
 keeps the receipts in step with the Zig sources: a stored recording would go stale with each change to them or to
@@ -46,9 +46,20 @@ import subprocess
 import sys
 import tomllib
 
+from routing import receipt_paths
+
 ROOT = Path(__file__).resolve().parents[2]
 SEAM_FIXTURES = ROOT / 'tools/selfhost/seam_fixtures.py'
 JOBS = 4
+
+
+def memory_jobs(meminfo=Path('/proc/meminfo')):
+    """Budget a quarter of available RAM for about 512 MiB per worker."""
+    try:
+        match = re.search(r'^MemAvailable:\s+(\d+) kB$', meminfo.read_text(), re.M)
+    except OSError:
+        match = None
+    return max(1, min(JOBS, int(match[1]) // (4 * 512 * 1024))) if match else JOBS
 
 
 def run(argv, label, *, stack=None):
@@ -111,11 +122,17 @@ def main():
     parser.add_argument('package', type=Path)
     parser.add_argument('out', type=Path)
     parser.add_argument('scratch', type=Path)
+    parser.add_argument('--driver', action='append', help='select this receipt driver (repeatable)')
+    parser.add_argument('--fit-memory', action='store_true', help='reduce concurrency when memory is scarce')
     args = parser.parse_args()
     kova, scratch = args.kova.resolve(), args.scratch.resolve()
     names = {'root': ROOT, 'bin': kova.parent, 'python': sys.executable, 'in': scratch / 'in',
              'fixtures': scratch / 'fixtures'}
-    drivers = [Driver(d, names) for d in sorted((args.package.resolve() / 'tests').glob('*/receipt.toml'))]
+    declarations = {d.parent.name: d for d in receipt_paths(args.package.resolve())}
+    selected = set(args.driver) if args.driver else declarations.keys()
+    if missing := selected - declarations.keys():
+        raise Failure(f'unknown receipt drivers: {", ".join(sorted(missing))}')
+    drivers = [Driver(d, names) for name, d in declarations.items() if name in selected]
     recorded = scratch / 'recorded'
     recorded.mkdir(parents=True)
 
@@ -130,7 +147,7 @@ def main():
         source, flags = key
         run([sys.executable, '-B', SEAM_FIXTURES, *flags, kova, source, into], f'recording {source} {" ".join(flags)}')
 
-    with ThreadPoolExecutor(JOBS) as pool:
+    with ThreadPoolExecutor(memory_jobs() if args.fit_memory else JOBS) as pool:
         for future in [pool.submit(generate, d) for d in drivers]:
             future.result()
         # Each distinct program and flags once, linked into the fixtures of every driver that declares it.

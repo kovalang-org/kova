@@ -158,8 +158,9 @@ ROUTES = (
     # The self-hosted compiler: built, and its package tests run (fast_plan's kova_steps).
     Route('compiler package', r'compiler/', fast=frozenset({'compiler-tests'})),
     # The slice receipts (tools/selfhost/receipts.py): each driver under compiler/tests/ with a receipt.toml against
-    # what the Zig sources record for small programs, for any change to the package's modules or its drivers.
-    Route('compiler receipts', r'(?:compiler/(?:src|tests)/|tools/selfhost/(?:receipts|seam_fixtures)\.py$)',
+    # what the Zig sources record for small programs. Narrow the driver set in fast_plan.
+    Route('compiler receipts', r'(?:compiler/(?:(?:src|tests)/|kova\.toml$|c\.h$)|'
+          r'tools/selfhost/(?:(?:receipts|routing|seam_fixtures)\.py|seam_smoke\.kova)$|build_runtime\.zig$|build\.zig\.zon$)',
           fast=frozenset({'compiler-receipts'})),
     # The formatter against the Zig one: what it reads (lexer, parser, syntax tree, doc comments) and the command.
     Route('compiler comparison', r'(?:tools/selfhost/|compiler/(?:src/(?:lexer|parser|ast|doc)|cmd/kova_format)/)',
@@ -170,7 +171,7 @@ ROUTES = (
     Route('seam fixtures', r'(?:src/(?:checked\w*|seam_wire|std_pack|checker/std_prefix_wire|driver/(?:\w+_fixture|fixture_rows)'
           r'|core/(?:backend_fixture|opt/kernel_wire))\.zig|tools/selfhost/(?:seam_(?:fixtures|corpus)\.py|seam_smoke\.kova))$',
           fast=frozenset({'seam-fixtures'})),
-    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema'})),
+    Route('seam fixture schema', fixture_schema_sources(), fast=frozenset({'fixture-schema', 'compiler-receipts'})),
     Route('docs', r'(?:docs/.*\.md$|tools/(?:check_docs(?:_integration)?|test_check_docs|unwrap_md)\.py$)',
           fast=frozenset({'docs'})),
     # Each std module's C, built for programs and libraries; a library's object keeps its exports alone.
@@ -226,7 +227,7 @@ ROUTES = (
           ('memory/dev_nested_view_error_union', 'nested-view-error-union'),
           ('memory/dev_nullable_writable_place', 'nullable-writable-place'),
       )),
-    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api'})),
+    Route('std', r'lib/std/', cases=('err_module_names', 'err_internals'), fast=frozenset({'api', 'compiler-receipts'})),
     # A panic, trace or note names a line of std as `std/<path>:<line>`: an edit that moves it changes that output.
     Route('std source', r'lib/(std/.*\.kova)$', case_text=(r'\1:',), fast=frozenset({'std-check'})),
     Route('CRC tables', r'lib/std/checksum/tables\.kova\Z', cases=('crc_tables',)),
@@ -378,6 +379,7 @@ from target_cases import (DELEGATED, IN_PLACE_LANE, NATIVE, RUN_CHECKOUT, TARGET
                           TARGET_SAMPLE_PER_SUBJECT)
 from process_group import signal_group  # noqa: E402
 from shared_host import SHARED_HOST  # noqa: E402
+from selfhost.routing import receipt_selection, test_modules  # noqa: E402
 
 # Whether this is x86-64 Linux, which decides the steps that apply. Where commands run is SHARED_HOST's: on a
 # shared development host, which opts in (tools/shared_host.py), they queue in heavy.sh, which shares the host and
@@ -628,7 +630,7 @@ def routable_probe(name):
 
 
 def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snapshot_checks=False, update=False,
-              cold=False):
+              cold=False, receipt_drivers=()):
     """The steps `fast` runs for `changed`, and the routes behind them; `cold` runs compiler/'s tests without the
     pass cache."""
     routes = matches(changed)
@@ -786,7 +788,7 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
     # compiler/ is compiled and tested by a ReleaseFast compiler of this tree's Zig sources where the change leaves
     # them alone: the store's (shared_build.py), one build for every checkout of those sources. A change to them
     # builds and tests it with the Debug compiler `build` installs, which verifies lowered code.
-    receipts = 'compiler-receipts' in extra or only == 'compiler-receipts'
+    receipts = only == 'compiler-receipts' or (only is None and 'compiler-receipts' in extra)
     kova_steps = 'compiler-tests' in extra or 'selfhost' in extra or only == 'selfhost' or receipts
     release = kova_steps and not any(shared_build.is_input(path) for path in changed.paths)
     c_table = 'c-table-parity' in extra or only == 'c-table-parity'
@@ -842,25 +844,29 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
             [*heavy, binary, 'build', f'--out-dir={output}', str(package)],
             prepare=partial(mirror, ROOT / 'compiler', package), env=compiler_env, after=(compiler,),
             validate=lambda _: rewritten(ROOT / 'compiler', package))
-        if 'compiler-tests' in extra:
-            add('compiler-tests', extra['compiler-tests'],
-                [*heavy, binary, 'test', *(['--no-cache'] if cold else []), str(package)], after=('compiler-build',),
-                env=compiler_env)
+        if 'compiler-tests' in extra and only in (None, 'selfhost'):
+            flags = ['--no-cache'] if cold else []
+            modules = test_modules(ROOT, changed.paths) if only is None else None
+            argv = ([sys.executable, '-B', str(ROOT / 'tools/selfhost/routing.py'), binary, str(package),
+                     *modules, *flags] if modules else [binary, 'test', *flags, str(package)])
+            add('compiler-tests', extra['compiler-tests'], [*heavy, *argv], after=('compiler-build',), env=compiler_env)
         if 'selfhost' in extra or only == 'selfhost':
             add('selfhost', extra.get('selfhost', '--only=selfhost'),
                 [sys.executable, '-B', str(ROOT / 'tools/selfhost/oracle.py'), binary, binary, '--smoke',
                  '--formatter', str(output / 'kova_format'), '--scratch', str(scratch)], after=('compiler-build',))
-        # Recorded by the shared ReleaseFast compiler, never by a Zig build of this change's own; by hand, by the
-        # Debug one.
-        if receipts and (release or only == 'compiler-receipts'):
-            add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
-                [*heavy, sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
-                 str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts')], after=('compiler-build',),
-                env=compiler_env)
-        elif receipts:
-            notes.append('not run: compiler-receipts: the change edits the Zig build\'s inputs and fast records '
-                         'fixtures only with the shared ReleaseFast compiler; --only compiler-receipts runs it with '
-                         'the Debug one')
+        if receipts:
+            selection = receipt_selection(ROOT, changed.paths) if release and only is None else None
+            drivers = [f'--driver={name}' for name in receipt_drivers]
+            if selection is not None:
+                selected, unaffected = selection
+                notes.extend(f'compiler-receipts/{name}: not run: unaffected' for name in unaffected)
+                drivers = [f'--driver={name}' for name in selected]
+            if selection is None or drivers:
+                add('compiler-receipts', extra.get('compiler-receipts', '--only=compiler-receipts'),
+                    [*heavy, sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
+                     str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'), '--fit-memory', *drivers],
+                    after=('compiler-build',),
+                    env=compiler_env)
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
@@ -1354,14 +1360,16 @@ def fast_base(ref, tree):
 
 
 def fast(args):
-    plan = dict(filters=args.filter or (), only=args.only, snapshot_checks=True, update=args.update, cold=args.no_cache)
+    drivers = args.receipts or ()
+    plan = dict(filters=args.filter or (), only='compiler-receipts' if drivers else args.only, snapshot_checks=True,
+                update=args.update, cold=args.no_cache, receipt_drivers=drivers)
     scratch = Path(tempfile.mkdtemp(prefix='kova-fast.', dir='/var/tmp'))
     keep_logs = False
     try:
         tree, env = worktree_tree(scratch)
         base = fast_base(args.base, tree)
         if not args.dry_run and not args.update:
-            key = hashlib.sha256(json.dumps([tree, base, plan['filters'], args.only]).encode()).hexdigest()
+            key = hashlib.sha256(json.dumps([tree, base, plan['filters'], plan['only'], *drivers]).encode()).hexdigest()
             receipt = receipt_root() / 'fast' / key
             if receipt.is_file() and not args.no_cache:
                 # The pass line, then its notes (what didn't run and why).
@@ -1573,7 +1581,10 @@ def main(argv=None):
                              help='compare with the merge base of this ref (default: main; HEAD~1 if clean at main)')
     fast_parser.add_argument('--filter', type=options, metavar='CASE[,CASE...]',
                              help='add cases to those routed by the diff: ' + FILTER_FORMS)
-    fast_parser.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
+    selection = fast_parser.add_mutually_exclusive_group()
+    selection.add_argument('--only', choices=FAST_ONLY, help='run this check alone')
+    selection.add_argument('--receipts', metavar='DRIVER[,DRIVER...]',
+                           help='build the compiler and run only these receipt drivers')
     fast_parser.add_argument('--no-cache', action='store_true',
                              help="run compiler/'s package tests without their pass cache, even where a receipt "
                                   'says this tree passed')
@@ -1593,6 +1604,11 @@ def main(argv=None):
         parser.add_argument('-v', '--verbose', action='store_true', help='show commands and detailed output')
     args = p.parse_args(argv)
     if args.command == 'fast':
+        if args.receipts is not None:
+            names = args.receipts.split(',')
+            if not all(re.fullmatch(r'[a-z0-9_]+', name) for name in names):
+                fast_parser.error('--receipts requires comma-separated driver names')
+            args.receipts = sorted(set(names))
         if args.update and not ((args.only == 'cases' and args.filter) or args.only in TARGETS):
             fast_parser.error('-Dupdate=true requires --only cases and --filter CASE[,CASE...], '
                               'or --only TARGET (its passing cases, those --filter selects or every case)')

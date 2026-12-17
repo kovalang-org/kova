@@ -1,0 +1,73 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from selfhost import routing
+
+
+class ReceiptRouting(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.write('kova.toml', 'name = "compiler"\n')
+        self.write('src/root.kova', 'import compiler :: middle as alias\n')
+        self.write('src/middle/a.kova', 'import compiler::nested::checker // implementation\n')
+        self.write('src/middle/b.kova', '')
+        self.write('src/nested/checker/check.linux.kova', '')
+        self.write('src/lower/lower.kova', '')
+        self.driver('direct', 'import compiler::nested::checker\n')
+        self.driver('indirect', 'import compiler\n')
+        self.driver('lower', 'import compiler::lower\n')
+
+    def write(self, relative, content):
+        file = self.root / 'compiler' / relative
+        file.parent.mkdir(parents=True, exist_ok=True)
+        file.write_text(content)
+        return file
+
+    def driver(self, name, source, spec=''):
+        self.write(f'tests/{name}/kova.toml', f'name = "{name}"\n[deps]\ncompiler = {{ path = "../.." }}\n')
+        self.write(f'tests/{name}/src/main.kova', source)
+        self.write(f'tests/{name}/receipt.toml', 'argv = ["receipt"]\n' + spec)
+
+    def select(self, *paths):
+        return routing.receipt_selection(self.root, paths)
+
+    def test_direct_and_transitive_imports_including_nested_and_root_modules(self):
+        self.assertEqual(self.select('compiler/src/nested/checker/check.linux.kova'),
+                         (['direct', 'indirect'], ['lower']))
+        self.assertEqual(self.select('compiler/src/middle/b.kova'), (['indirect'], ['direct', 'lower']))
+        self.assertEqual(self.select('compiler/src/lower/lower.kova'), (['lower'], ['direct', 'indirect']))
+
+    def test_direct_driver_edits_and_cross_driver_inputs(self):
+        self.driver('fixture_consumer', 'import compiler::lower\n',
+                    '[record]\nx = { source = "{dir}/../direct/input.kova" }\n')
+        self.assertEqual(self.select('compiler/tests/direct/input.kova'),
+                         (['direct', 'fixture_consumer'], ['indirect', 'lower']))
+
+    def test_unknown_driver_inputs_only_force_that_driver(self):
+        self.driver('generated', 'import compiler::lower\n', 'generate = ["{python}", "{dir}/generate.py"]\n')
+        self.driver('unknown', 'import "something"\n')
+        self.assertEqual(self.select('compiler/src/nested/checker/check.linux.kova'),
+                         (['direct', 'generated', 'indirect', 'unknown'], ['lower']))
+
+    def test_shared_inputs_removals_and_unrecognized_package_layout_run_all(self):
+        for path in ('compiler/kova.toml', 'compiler/src/missing.kova', 'compiler/src/host/header.h',
+                     'lib/std/std.kova', 'src/main.zig', 'tools/selfhost/receipts.py'):
+            with self.subTest(path=path):
+                self.assertIsNone(self.select('compiler/src/lower/lower.kova', path))
+        self.write('src/middle/a.kova', 'import unsupported/path\n')
+        self.assertIsNone(self.select('compiler/src/lower/lower.kova'))
+
+    def test_tests_reach_imports_of_test_files_and_commands(self):
+        self.write('src/lower/lower.test.kova', 'import compiler::middle\n')
+        self.write('cmd/tool/main.kova', 'import compiler::lower\n')
+        affected = routing.test_modules(self.root, ['compiler/src/nested/checker/check.linux.kova'])
+        self.assertEqual(affected, ['cmd/tool', 'src', 'src/lower', 'src/middle', 'src/nested/checker'])
+        self.assertIsNone(routing.test_modules(self.root, ['compiler/c.h']))
+
+    def test_test_targets_do_not_include_unaffected_descendants(self):
+        files = set(map(Path, ['src/root.test.kova', 'src/a/own.test.kova', 'src/a/sub/child.test.kova',
+                               'src/a/unaffected/other.test.kova', 'src/b/other.test.kova']))
+        modules = set(map(Path, ['src', 'src/a', 'src/a/sub']))
+        self.assertEqual(routing.test_targets(files, modules),
+                         list(map(Path, ['src/a/own.test.kova', 'src/a/sub', 'src/root.test.kova'])))

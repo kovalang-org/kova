@@ -214,7 +214,8 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('compiler/src/core/graph.kova',)))
         self.assertEqual(set(planned) - set(t.LINTS),
                          {'release-build', 'compiler-build', 'compiler-tests', 'compiler-receipts'})
-        self.assertEqual(notes, [])
+        self.assertTrue(notes)
+        self.assertTrue(all(n.endswith(': not run: unaffected') for n in notes))
         # Its Python suites are tools/selfhost's own; a compiler/ change runs none.
         self.assertEqual(t.python_suites(Diff(('compiler/src/core/graph.kova',))), {})
         self.assertIn('selfhost-units', steps(Diff(('tools/selfhost/oracle.py',)))[0])
@@ -225,17 +226,20 @@ class Fast(unittest.TestCase):
         self.assertEqual(release.argv[5:12], [t.HEAVY, 'build', '--', 'zig', 'build', 'install', '-Doptimize=ReleaseFast'])
         self.assertNotIn(t.VERIFY, release.argv)
         self.assertEqual((build.after, tests.after), (('release-build',), ('compiler-build',)))
+        self.assertEqual(build.argv[:4], [t.HEAVY, 'test', '--', str(t.RELEASE_PREFIX / 'bin/kova')])
         for step in (build, tests):
-            self.assertEqual(step.argv[:4], [t.HEAVY, 'test', '--', str(t.RELEASE_PREFIX / 'bin/kova')])
             self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', step.env['CC'])
         # The same copy of compiler/ each run, so the build and pass caches hit; the pass cache unless cold.
         package = str(t.COMPILER_SCRATCH / 'compiler')
         self.assertEqual(build.argv[-1], package)
         self.assertEqual(steps(Diff(('compiler/src/core/graph.kova',)), scratch=Path('/elsewhere'))[0]['compiler-build'].argv,
                          build.argv)
-        self.assertEqual(tests.argv[4:], ['test', package])
+        self.assertEqual(tests.argv[:6], [t.HEAVY, 'test', '--', sys.executable, '-B',
+                                          str(t.ROOT / 'tools/selfhost/routing.py')])
+        self.assertEqual(tests.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
+        self.assertIn('src/core', tests.argv[8:])
         cold = steps(Diff(('compiler/src/core/graph.kova',)), cold=True)[0]['compiler-tests']
-        self.assertEqual(cold.argv[4:], ['test', '--no-cache', package])
+        self.assertEqual(cold.argv, [*tests.argv, '--no-cache'])
 
     def test_the_formatter_comparison_runs_for_what_the_formatter_reads(self):
         for path in ('compiler/src/lexer/lexer.kova', 'compiler/src/parser/expr.kova', 'compiler/src/ast/ast.kova',
@@ -266,20 +270,27 @@ class Fast(unittest.TestCase):
                                                      str(t.ROOT / 'tools/selfhost/receipts.py')])
                 self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
                 self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', receipts.env['CC'])
-        for path in ('compiler/cmd/kova_format/main.kova', 'compiler/kova.toml',
-                     'compiler/PORTING.md', 'tools/selfhost/oracle.py',
-                     'src/checker/body.zig'):
+        for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md',
+                     'tools/selfhost/oracle.py', 'src/checker/body.zig'):
             with self.subTest(path=path):
                 self.assertNotIn('compiler-receipts', steps(Diff((path,)))[0])
-        # Never recorded by a Zig build of the change's own; by hand, with the Debug one.
-        planned, notes = steps(Diff(('compiler/src/checker/expr.kova', 'src/format.zig')))
-        self.assertNotIn('compiler-receipts', planned)
-        self.assertTrue(any(note.startswith('not run: compiler-receipts:') for note in notes), notes)
-        planned, _ = steps(Diff(('compiler/src/checker/expr.kova', 'src/format.zig')), only='compiler-receipts')
-        self.assertEqual(set(planned), {'build', 'compiler-build', 'compiler-receipts'})
-        self.assertEqual(planned['compiler-receipts'].argv[6], str(t.ROOT / 'zig-out/bin/kova'))
-        planned, _ = steps(Diff(()), only='compiler-receipts')
+        for path in ('compiler/kova.toml', 'tools/selfhost/receipts.py', 'tools/selfhost/seam_fixtures.py',
+                     t.FIXTURE_SCHEMA, 'lib/std/std.kova', 'build.zig'):
+            with self.subTest(path=path):
+                receipts = steps(Diff((path,)))[0]['compiler-receipts']
+                self.assertEqual(receipts.argv[10:], ['--fit-memory'])  # no --driver selectors
+        changed = Diff(('compiler/src/checker/expr.kova', 'src/format.zig'))
+        for only in (None, 'compiler-receipts'):
+            receipts = steps(changed, only=only)[0]['compiler-receipts']
+            self.assertEqual(receipts.argv[6], str(t.ROOT / 'zig-out/bin/kova'))
+            self.assertEqual(receipts.argv[10:], ['--fit-memory'])
+        planned, notes = steps(Diff(('compiler/src/checker/expr.kova',)), only='compiler-receipts')
         self.assertEqual(set(planned), {'release-build', 'compiler-build', 'compiler-receipts'})
+        self.assertEqual(planned['compiler-receipts'].argv[10:], ['--fit-memory'])
+        self.assertEqual(notes, [])
+        named, _ = steps(Diff(()), only='compiler-receipts', receipt_drivers=('body_slice', 'c_checking'))
+        self.assertEqual(set(named), set(planned))
+        self.assertEqual(named['compiler-receipts'].argv[-2:], ['--driver=body_slice', '--driver=c_checking'])
 
     def test_a_change_to_the_zig_build_inputs_tests_compiler_with_the_debug_build(self):
         for other in ('src/format.zig', 'docs/guide.md', 'build.zig', 'tools/static_archive.zig'):
@@ -532,7 +543,8 @@ class Fast(unittest.TestCase):
         planned, notes = steps(Diff(('tests/cases/programs/hello/runs.txt', 'tests/cases/tooling/err_cleanup/a.kova', 'lib/runtime/io.c',
                                      os_kova), {os_kova: ['export fn f() {']}), filters=['tasks'])
         self.assertEqual(list(planned), ['doc-links', 'runtime-layout', 'probe-c', 'runtime-conformance', 'units', 'build',
-                                         'std-check', 'cases', 'checked-heap', 'linux-arm64', 'api', 'core'])
+                                         'compiler-build', 'compiler-receipts', 'std-check', 'cases', 'checked-heap',
+                                         'linux-arm64', 'api', 'core'])
         expected = whole(doc_snapshot_cases(t.case_paths(t.ROOT)) | {'err_cleanup', 'hello'}) | {
             'c_library', 'cabi', 'err_internals', 'err_module_names', 'export', 'tasks',
         }
@@ -861,7 +873,7 @@ class Fast(unittest.TestCase):
             self.assertTrue(t.supplemental_verdict('checked-heap', report, {'hello', 'extra'}, lines))
 
     def dry_run(self, verbose):
-        args = Namespace(update=False, no_cache=False, base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
+        args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=True, filter=['hello'], only=None, verbose=verbose)
         out = io.StringIO()
         with (patch('subprocess.call', side_effect=AssertionError('ran')),
               patch.object(t, 'git', return_value='base\n'),
@@ -1150,7 +1162,7 @@ class FastRun(unittest.TestCase):
             stopped.set()
 
         out = io.StringIO()
-        args = Namespace(update=False, no_cache=False, base='main', dry_run=False, filter=[], only=None, verbose=verbose)
+        args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=False, filter=[], only=None, verbose=verbose)
         with (TemporaryDirectory(dir='/var/tmp') as tmp,
               patch.object(t, 'receipt_root', return_value=Path(tmp)),
               patch.object(t, 'worktree_tree', return_value=('tree', None)),
@@ -1399,7 +1411,7 @@ class FastReceipts(unittest.TestCase):
               patch.object(t, 'changes', return_value=Diff(())),
               patch.object(t, 'run_steps', side_effect=[None, 'PASS 1.0s\nnote: not run: core: why'] + ['PASS 1.0s'] * 5)
               as run):
-            args = Namespace(update=False, no_cache=False, base='main', dry_run=False, filter=None, only=None, verbose=False)
+            args = Namespace(update=False, no_cache=False, receipts=None, base='main', dry_run=False, filter=None, only=None, verbose=False)
             self.assertEqual(t.fast(args), 1)
             scratch = run.call_args.args[5]
             shutil.rmtree(scratch)
