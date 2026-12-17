@@ -44,6 +44,9 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    ResultBase {
+        expr: checked::ExprId,
+    },
     ProjectionEnd {
         site: checked::OccId,
         input: checked::OccId,
@@ -110,6 +113,14 @@ enum SealFrame {
         args: checked::ExprRun,
         next: u32,
     },
+    ArgumentEnd {
+        site: checked::OccId,
+        input: checked::OccId,
+        value: checked::ExprId,
+        ordinal: u32,
+        mode: checked::Mode,
+        origin: bool,
+    },
     ForeignArgs {
         site: checked::OccId,
         args: checked::Run<checked::ForeignArg>,
@@ -129,8 +140,19 @@ struct SealBinding {
     drops: bool,
 }
 
+/// Resolved signature data needed by the occurrence walk. Only adapted
+/// calls get a row, keyed by their nonempty argument run. The checked tree
+/// and its wire encoding don't carry this scratch table.
+struct CallFlow {
+    start: u32,
+    origin: ?u32,
+    result: checked::Mode,
+}
+
 pub struct SealWork {
     frames: work::Work<SealFrame>,
+    calls: Map<u32, CallFlow> = Map<u32, CallFlow>.new(),
+    argument_modes: List<checked::Mode> = List<checked::Mode>.new(),
     /// How each binding holds its value, kept between bodies.
     bindings: List<SealBinding> = List<SealBinding>.new(),
 }
@@ -145,6 +167,16 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
+    if w.calls.len() > KEEP_BYTES / 32 {
+        w.calls = Map<u32, CallFlow>.new()
+    } else {
+        w.calls->clear()
+    }
+    if w.argument_modes.len() > KEEP_BYTES {
+        w.argument_modes = List<checked::Mode>.new()
+    } else {
+        w.argument_modes->clear()
+    }
     if w.bindings.len() > KEEP_BYTES / 3 {
         w.bindings = List<SealBinding>.new()
     }
@@ -192,9 +224,11 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         return false
     }
     match node.kind {
-        checked::ExprKind.Local, checked::ExprKind.ArraySlice, checked::ExprKind.Func => {
-            return false
-        }
+        checked::ExprKind.Local,
+        checked::ExprKind.Field,
+        checked::ExprKind.Ref,
+        checked::ExprKind.ArraySlice,
+        checked::ExprKind.Func => return false
         checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
         _ => return true
     }
@@ -296,8 +330,13 @@ fn (s: mut Seal)->owns(out: mut checked::Bodies, binding: u32) {
     )
 }
 
-/// Seal the body whose statements are `stmts`. Its locals are its bindings,
-/// formals first.
+fn sealable_result_place(place: checked::ResultPlace, result: ?checked::Type) bool {
+    return (
+        place == checked::ResultPlace.None
+        || (place == checked::ResultPlace.Whole && result != null && scalar(result))
+    )
+}
+
 /// A result marked `in` borrows either a read-only view or a writable place.
 fn result_mode(view: ?u32, place: checked::ResultPlace, result: checked::Type) checked::Mode {
     if view == null {
@@ -322,6 +361,7 @@ fn (w: mut SealWork)->body(
     formals: u32,
     result: ?checked::Type,
     view: ?u32,
+    result_place: checked::ResultPlace,
     yielding: bool,
     modes: []checked::Mode,
     types: TypeStore,
@@ -332,7 +372,7 @@ fn (w: mut SealWork)->body(
         mark: out.fact_rows().mark(),
         locals: locals,
         bindings: mem::replace(mut w.bindings, List<SealBinding>.new()),
-        result: result_mode(view, checked::ResultPlace.None, result ?? checked::VOID),
+        result: result_mode(view, result_place, result ?? checked::VOID),
         ..
     }
     s.bindings->clear()
@@ -428,7 +468,8 @@ fn (w: mut SealWork)->body(
                 }
                 s.tail = frame.before
             }
-            SealFrame.Expr => w->expression(mut out, mut s, frame.expr)
+            SealFrame.Expr => w->expression(mut out, mut s, types, frame.expr, false)
+            SealFrame.ResultBase => w->expression(mut out, mut s, types, frame.expr, true)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
             SealFrame.ProjectionEnd => {
                 let projection_base: checked::ProjectionBase
@@ -541,19 +582,37 @@ fn (w: mut SealWork)->body(
                             next: frame.next + 1,
                         },
                     )
-                    w->argument(
-                        mut out,
-                        s,
-                        frame.site,
-                        frame.next,
-                        SealedArgument{
+                    let flow: ?CallFlow = w.calls.get(frame.args.start)
+                    let mode: checked::Mode
+                    if flow == null {
+                        mode = checked::Mode.Copy
+                    } else {
+                        mode = w.argument_modes[usize(flow.start + frame.next)]
+                    }
+                    w.frames->push(
+                        SealFrame.ArgumentEnd{
+                            site: frame.site,
+                            input: out.fact_rows().next(s.mark),
                             value: arg,
-                            mode: checked::Mode.Copy,
-                            adjustment: checked::Adjustment.Copy,
-                            ..
+                            ordinal: frame.next,
+                            mode: mode,
+                            origin: flow != null && flow.origin == frame.next,
                         },
                     )
+                    w.frames->push(SealFrame.Expr{ expr: arg })
                 }
+            }
+            SealFrame.ArgumentEnd => {
+                s.call_argument(
+                    mut out,
+                    types,
+                    frame.site,
+                    frame.input,
+                    frame.ordinal,
+                    frame.value,
+                    frame.mode,
+                    frame.origin,
+                )
             }
             SealFrame.ForeignArgs => {
                 if frame.next < frame.args.count {
@@ -958,7 +1017,7 @@ fn (s: mut Seal)->end_statement(
                 // A view is handed back borrowed; any other value is the
                 // caller's to own.
                 let adjustment: checked::Adjustment
-                if s.result == checked::Mode.ReadView {
+                if s.result != checked::Mode.Value {
                     adjustment = checked::Adjustment.Borrow
                 } else {
                     adjustment = handed(out, types, row.value)
@@ -1007,6 +1066,205 @@ fn (s: mut Seal)->end_statement(
         }
     }
     s->close(mut out, id)
+}
+
+/// Keep the resolved argument contract for this body's adapted calls.
+/// Scalar copies need no row. The checker's evaluated operands, not the
+/// written marks alone, identify the transport each argument can use.
+fn (w: mut SealWork)->call_flow(
+    out: checked::Bodies,
+    input: BodyInput,
+    callee: ?Callee,
+    target: CallRef,
+    args: checked::ExprRun,
+) ?String {
+    let result: ?checked::Type = input.resolved_result(callee, target)
+    let origin: ?u32
+    let place: checked::ResultPlace
+    if callee == null {
+        origin = null
+        place = checked::ResultPlace.None
+    } else {
+        if callee.type_params != 0 {
+            return "a generic call"
+        }
+        origin = callee.view
+        place = callee.place
+    }
+    if !sealable_result_place(place, result) {
+        return "a call returning a writable place outside the whole scalar subset"
+    }
+    if result != null && !scalar(result) {
+        if origin == null {
+            return "a call with a non-scalar result"
+        }
+        if result.is_optional() || result.is_union() {
+            return "a call returning a borrowed sum"
+        }
+    }
+    let start: usize = w.argument_modes.len()
+    for k, id in out.item_run(args) {
+        let formal: Formal = input.resolved_formal(callee, target, k)
+        let arg: checked::Expr = out.expr(id)
+        if formal.owned {
+            return "an owning call argument"
+        }
+        if (
+            formal.type.is_optional()
+            || formal.type.is_union()
+            || input.interface_of(formal.type) != null
+        ) {
+            return "a call with a non-copy argument"
+        }
+        let mode: checked::Mode
+        if formal.writable {
+            match arg.kind {
+                checked::ExprKind.Ref => {
+                    if input.types.is_slice(arg.type) || !input.types.is_plain(arg.type) {
+                        return "a writable call argument with unported storage"
+                    }
+                }
+                _ => return "a writable call argument without a checked place"
+            }
+            mode = checked::Mode.WritePlace
+        } else if input.function_type(formal.type) != null {
+            mode = checked::Mode.Callback
+        } else if origin == u32(k) {
+            mode = checked::Mode.ReadPlace
+        } else if input.types.primitive(formal.type) {
+            mode = checked::Mode.Copy
+        } else {
+            mode = checked::Mode.ReadView
+        }
+        if (
+            (mode == checked::Mode.ReadView || mode == checked::Mode.ReadPlace)
+            && owns_value(out, input.types, id)
+        ) {
+            match arg.kind {
+                checked::ExprKind.Call => {
+                    if w.call_result_mode(arg.kind.call) == checked::Mode.Value {
+                        return "a call borrowing a temporary owner"
+                    }
+                }
+                _ => return "a call borrowing a temporary owner"
+            }
+        }
+        if w.argument_modes.len() != start {
+            w.argument_modes->push(mode)
+        } else if mode != checked::Mode.Copy {
+            for _ in 0..<k {
+                w.argument_modes->push(checked::Mode.Copy)
+            }
+            w.argument_modes->push(mode)
+        }
+    }
+    if w.argument_modes.len() != start {
+        w.calls->put(
+            args.start,
+            CallFlow{
+                start: u32(start),
+                origin: origin,
+                result: result_mode(origin, place, result ?? checked::VOID),
+            },
+        )
+    }
+    return null
+}
+
+fn (w: SealWork).call_result_mode(call: checked::Call) checked::Mode {
+    if call.args.count != 0 {
+        let flow: ?CallFlow = w.calls.get(call.args.start)
+        if flow != null {
+            return flow.result
+        }
+    }
+    return checked::Mode.Value
+}
+
+/// A call argument's place is known only after its owning edges have run.
+/// A place-less lane (or descriptor) can be materialized at its turn. A
+/// borrowed aggregate needs an explicit cell for its copy instead.
+fn (s: Seal).call_argument(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    site: checked::OccId,
+    input: checked::OccId,
+    ordinal: u32,
+    value: checked::ExprId,
+    mode: checked::Mode,
+    origin: bool,
+) {
+    let arg: checked::Expr = out.expr(value)
+    var edge = checked::Boundary{
+        ordinal: ordinal,
+        site: site,
+        role: checked::BoundaryRole.Argument,
+        input: input,
+        destination: checked::Destination.Mode{ mode: mode },
+        write_back: arg.intent.write_back,
+        copied_at_turn: arg.intent.copied_at_turn,
+        ..
+    }
+    match mode {
+        checked::Mode.Copy => edge.adjustment = checked::Adjustment.Copy
+        checked::Mode.Callback => edge.adjustment = checked::Adjustment.AdaptCallback
+        _ => edge.adjustment = checked::Adjustment.Borrow
+    }
+    if origin {
+        let parent: checked::OccId = out.fact_rows().open_parent(s.mark, site)
+        if out.fact_rows().occurrence_role(s.mark, parent) == checked::Role.Expression {
+            edge.borrow_result = parent
+        }
+    }
+    if mode == checked::Mode.ReadPlace || mode == checked::Mode.ReadView {
+        let base: checked::ProjectionBase = out.fact_rows().operand_base(s.mark, input)
+        match base {
+            checked::ProjectionBase.Operand => {
+                if (
+                    mode == checked::Mode.ReadView
+                    || arg.type.is_number()
+                    || arg.type.is_lanes()
+                    || arg.type == checked::BOOL
+                    || arg.type == checked::STRING
+                    || types.is_slice(arg.type)
+                ) {
+                    edge.materialize_argument = true
+                } else {
+                    let home: checked::PlaceId = (
+                        out
+                        ->fact_rows()
+                        ->add_place(
+                            s.mark,
+                            s.locals.count,
+                            checked::Place.Synthetic{
+                                synthetic: checked::Synthetic{
+                                    value: input,
+                                    role: checked::SyntheticRole.ArgumentHome,
+                                },
+                            },
+                        )
+                    )
+                    out->fact_rows()->push_temporary_home(
+                        checked::TemporaryHome{ site: input.index, place: home },
+                    )
+                    out->fact_rows()->add_storage(
+                        checked::Storage{
+                            place: home,
+                            begin: checked::Point{
+                                site: input,
+                                role: checked::PointRole.Acquisition,
+                                ..
+                            },
+                            extent: checked::Extent.Expression,
+                            ..
+                        },
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    out->fact_rows()->add_boundary(edge)
 }
 
 struct SealedArgument {
@@ -1128,11 +1386,17 @@ fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.Expr{ expr: operand })
 }
 
-/// Every operand this checker publishes is a plain scalar, a fresh empty
-/// record or a local's value: reading one in place borrows it, and a record
-/// read as a view leaves the path unchanged. A move out of a local clears
-/// its flag where it is taken.
-fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: checked::ExprId) {
+/// The mode describes the occurrence, not just the checked node's type.
+/// A writable return follows the original storage down its field chain;
+/// an ordinary read can copy those same fields. A move clears its local's
+/// flag at the occurrence that takes it.
+fn (w: mut SealWork)->expression(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    types: TypeStore,
+    expr: checked::ExprId,
+    original: bool,
+) {
     let node: checked::Expr = out.expr(expr)
     // A local's value that isn't plain data is read as a view of it, or
     // where its binding is the caller's place, as that place; a binding
@@ -1141,11 +1405,20 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
     match node.kind {
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
         checked::ExprKind.Local => mode = s.bindings[usize(node.kind.local)].read_mode
+        checked::ExprKind.Call => mode = w.call_result_mode(node.kind.call)
+        checked::ExprKind.Field => {
+            if !types.is_plain(node.type) {
+                mode = checked::Mode.ReadView
+            }
+        }
         checked::ExprKind.ArraySlice => mode = checked::Mode.ReadView
         checked::ExprKind.String => mode = checked::Mode.Copy
         _ => {}
     }
-    if mode == checked::Mode.Value && node.intent.output == checked::OutputIntent.Borrow {
+    let returned: bool = node.intent.output == checked::OutputIntent.Borrow
+    if original {
+        mode = checked::Mode.WritePlace
+    } else if returned && (mode == checked::Mode.Value || mode == checked::Mode.Copy) {
         mode = s.result
     }
     let id: checked::OccId = s->open(
@@ -1172,7 +1445,11 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
                     step: checked::Step.Field{ field: node.kind.index },
                 },
             )
-            w.frames->push(SealFrame.Expr{ expr: node.kind.object })
+            if original || (returned && s.result == checked::Mode.WritePlace) {
+                w.frames->push(SealFrame.ResultBase{ expr: node.kind.object })
+            } else {
+                w.frames->push(SealFrame.Expr{ expr: node.kind.object })
+            }
         }
         checked::ExprKind.PtrRead => {
             w.frames->push(
