@@ -10,6 +10,7 @@ pub fn process_value_fixture(fixture: String) bool {
         fixture == "habits-process-fields" || fixture == "habits-process-argv"
         || fixture == "habits-process-fixes" || fixture == "habits-process-entry"
         || fixture == "habits-process-main-args"
+        || fixture == "habits-process-launch" || fixture == "habits-process-launch-entry"
     )
 }
 
@@ -59,6 +60,61 @@ pub fn check_diagnostics(
         return 1
     }
     return 0
+}
+
+/// These repairs must be produced before the recording is opened.
+pub fn process_launch_witnesses(items: []diag::Diagnostic, entry: bool) {
+    var make = false
+    var array_call = false
+    var shell = false
+    var setter = false
+    var competing = false
+    var header = false
+    for i, item in items {
+        let fix: ?String = item.fix
+        if fix != null && fix.contains("command.env->put(own key, own value)") {
+            setter = true
+        }
+        if i > 0 && item.message.contains("`subprocess.check_output`") {
+            competing = items[i - 1].name == "unknown-name"
+        }
+        for piece in item.edit {
+            make = make || piece.text == "process::Command.new(\"make\", [])"
+            array_call = array_call || piece.text.starts_with("try process::Command.new(\"ls\", [\"-l\"]).run(")
+            shell = shell || piece.text.starts_with("try process::Command.new(\"sh\", [\"-c\", \"make all\"]).run(")
+            header = header || piece.text == ", io: std::Io"
+        }
+    }
+    if entry {
+        if !make || !array_call || !shell || !header {
+            panic("missing an entry point construction, launch or capability edit")
+        }
+    } else if !setter || !competing {
+        panic("missing a setter or competing argument diagnostic")
+    }
+}
+
+/// A receipt cannot allow the outer launch diagnostic before its bad operand.
+pub fn process_launch_order_control(items: []diag::Diagnostic, expected: String) {
+    for i in 1..<items.len() {
+        if items[i].message.contains("`subprocess.check_output`") {
+            var reordered = List<diag::Diagnostic>.new()
+            for j, item in items {
+                if j == i - 1 {
+                    reordered->push(items[i].clone())
+                } else if j == i {
+                    reordered->push(items[i - 1].clone())
+                } else {
+                    reordered->push(item.clone())
+                }
+            }
+            if seam::diagnostic_rows(false, reordered) == expected {
+                panic("the process launch receipt accepted swapped diagnostics")
+            }
+            return
+        }
+    }
+    panic("missing process launch order control")
 }
 
 /// Perturb each piece independently, including header and import pieces,

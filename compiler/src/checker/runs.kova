@@ -307,6 +307,7 @@ struct ArrayRun {
     wanted: ?checked::Type = null,
     next: usize = 0,
     contextual: bool = false,
+    process: bool = false,
     borrowed: bool,
     failed: bool = false,
     errors: usize = 0,
@@ -319,6 +320,8 @@ enum ArrayRunWant {
     Items {
         type: checked::Type,
     },
+    /// Checked on its own for a rejected call, never published as an array.
+    Process,
 }
 
 fn (w: mut BodyWorkspace)->start_array_run(
@@ -334,6 +337,7 @@ fn (w: mut BodyWorkspace)->start_array_run(
     let items: []ast::ExprRef = array_run_items(arena, node)
     let item: ?checked::Type
     let fixed: ?checked::Type
+    var process = false
     match want {
         ArrayRunWant.Array => {
             fixed = want.type
@@ -351,12 +355,25 @@ fn (w: mut BodyWorkspace)->start_array_run(
             fixed = null
             item = want.type
         }
+        ArrayRunWant.Process => {
+            fixed = null
+            item = null
+            process = true
+        }
     }
     let base: usize = w.args.len()
     for _ in items {
         w.args->push(checked::ExprId{ index: 0 })
     }
-    let run = ArrayRun{ node: node, base: base, item: item, wanted: fixed, borrowed: borrowed, .. }
+    let run = ArrayRun{
+        node: node,
+        base: base,
+        item: item,
+        wanted: fixed,
+        process: process,
+        borrowed: borrowed,
+        ..
+    }
     return try w->next_array_item(mut out, src, arena, mut input, run, mut diags)
 }
 
@@ -387,6 +404,16 @@ fn (w: mut BodyWorkspace)->next_array_item(
                 if run.failed {
                     break
                 }
+                if run.process && items.len() == 0 {
+                    diags->add(
+                        src,
+                        arena.expr(run.node).start,
+                        "untyped-literal",
+                        "an empty array literal, `[]`, needs the type of its items from where it goes",
+                        "write the type where it goes, as in `let xs: [0]u32 = []`; an empty list is `List<u32>.new()`",
+                    )
+                    break
+                }
                 w.refused = "the item type of an array literal with no context or typed item"
                 return BodyError.OutsideSlice
             }
@@ -396,6 +423,10 @@ fn (w: mut BodyWorkspace)->next_array_item(
         }
         let e: ast::ExprRef = items[run.next]
         run.next += 1
+        if run.process && is_array_lit(arena, e) {
+            w.refused = "a nested array literal in a process argument"
+            return BodyError.OutsideSlice
+        }
         if scalar_part_takes_type(e, arena) == run.contextual {
             // The continuation diagnoses mismatches for parts with a type of their own.
             let hint: ?checked::Type
@@ -410,7 +441,7 @@ fn (w: mut BodyWorkspace)->next_array_item(
             return null
         }
     }
-    if run.failed {
+    if run.failed || run.process {
         w.args->cut(run.base)
         return w->err(mut out)
     }
@@ -477,8 +508,14 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     let t: checked::Type = out.expr(v).type
     if t == checked::ERR || run.errors != diags.items.len() {
         run.failed = true
-    } else if !scalar(t) {
-        w.refused = "an array literal with a non-scalar item"
+    } else if (
+        !scalar(t) && !(run.process && t == checked::STRING && out.expr(v).intent.static_string)
+    ) {
+        if run.process {
+            w.refused = "a non-scalar process array item that needs ownership checking"
+        } else {
+            w.refused = "an array literal with a non-scalar item"
+        }
         return BodyError.OutsideSlice
     } else if run.item == null {
         run.item = t
@@ -487,8 +524,7 @@ fn (w: mut BodyWorkspace)->array_item_ready(
         let written: ast::ExprRef = array_run_items(arena, run.node)[run.next - 1]
         let name: String = input.type_text(item)
         let fix: String
-        // Both are scalars and differ, so only an integer can take a conversion.
-        if item.is_int() {
+        if item.is_int() && (!run.process || converts(t, item)) {
             let verb: String
             match arena.expr(written).kind {
                 ast::ExprKind.Bool => verb = "write the number"

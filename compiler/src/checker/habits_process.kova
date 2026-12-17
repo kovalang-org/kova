@@ -1,14 +1,9 @@
-//! Process and terminal habits, the handlers of the call hook's rows for
-//! them (`habit_turn`): other languages' ways to run a program, C's
-//! `system("make")` and Python's `check_output`, answered with
-//! `std::process`'s one way, a `process::Command` and its `run`; `setenv`
-//! (a child's is `command.env->put`); reads of the environment or process ID;
-//! `getppid`, which has no function; and a password, the
-//! terminal's size and raw mode, answered on the stream's file or a
-//! `tty::Terminal`.
+//! Foreign process launch and environment setters, and terminal calls.
 
 import kova_selfhost::ast
+import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::parser
 
 /// What `process::Command.run` is, after an error's start.
 const WHAT_RUN: String = "a program is run by a `process::Command`, plain data, and its `run`, which waits for its end and keeps what it wrote: `out.stdout`, `out.stderr`, and how it ended, `out.exit`"
@@ -42,75 +37,208 @@ fn (w: mut BodyWorkspace)->habit_words(
     return try w->habit_after_args(arena, s.node, args, line, own error, mut diags)
 }
 
-/// C's `system(…)`, Python's `subprocess.run(…)`, `s`: the command and its
-/// `run`. A list literal first, as Python's `["git", "status"]`, makes the
-/// command, which the fix writes with `io`; with no `String` given, as no
-/// value this slice checks is, the fix is in words.
-fn (w: mut BodyWorkspace)->run_habit(
+/// Launches and setters share the independent argument check. Their advice
+/// starts generic and uses the checked text operands once that check ends.
+fn (w: mut BodyWorkspace)->process_call_habit(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     s: HabitShape,
+    job: ProcessRead,
     args: []ast::ExprRef,
     line: bool,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    if args.len() > 0 {
-        let first: ast::ExprKind = arena.expr(args[0].strip_parens(arena)).kind
-        match first {
-            ast::ExprKind.ArrayLit => {
-                if first.items.count > 0 {
-                    w.refused = s.whose("list of arguments makes a command the fix runs with `io`")
-                    return BodyError.OutsideSlice
-                }
-            }
-            _ => {}
+    let why: String
+    let fix: String
+    match job {
+        ProcessRead.Construct => {
+            why = WHAT_RUN
+            fix = "write `process::Command.new(program, [arg, …])`, then `try command.run(process::Stdin.Empty, io)`"
         }
+        ProcessRead.Launch => {
+            why = WHAT_RUN
+            fix = "write `process::Command.new(program, [arg, …]).run(process::Stdin.Empty, io)`"
+        }
+        ProcessRead.SetEnv => {
+            why = ENV_WHY
+            fix = child_env_fix(env_change(s.name, []))
+        }
+        _ => panic("not a launch, construction or environment setter")
     }
-    return try w->habit_words(
+    let error: diag::Diagnostic = habit_error(
         src,
-        arena,
-        s,
-        args,
-        line,
         s.missing_at(),
         "unknown-function",
-        "${s.missing()}: ${WHAT_RUN}",
-        "write `process::Command.new(program, [arg, …]).run(process::Stdin.Empty, io)`",
+        "${s.missing()}: ${why}",
+        fix,
+    )
+    let read = ProcessReadArgs{ job: job, shell_if_one: last_name(s.qualifier) != "exec", .. }
+    return try w->process_args_start(
+        src,
+        arena,
+        input,
+        s.node,
+        read,
+        args,
+        line,
+        own error,
         mut diags,
     )
 }
 
-/// C's `setenv(k, v, 1)`, Go's `os.Setenv(k, v)`, `s`: this program's
-/// environment never changes; a child's does, on its command. No value this
-/// slice checks is a `String`, so the fix names none.
-fn (w: mut BodyWorkspace)->setenv_habit(
+fn env_change(name: String, strings: []String) String {
+    if name.contains("lear") {
+        return "command.env->clear()"
+    }
+    if name.contains("nset") || name.contains("remove") {
+        if strings.len() > 0 {
+            return "command.env->remove(${strings[0]})"
+        }
+        return "command.env->remove(name)"
+    }
+    if strings.len() >= 2 {
+        return "command.env->put(${strings[0]}, ${strings[1]})"
+    }
+    return "command.env->put(name, value)"
+}
+
+fn (w: mut BodyWorkspace)->process_call_fix(
     src: diag::Source,
     arena: ast::Arena,
-    s: HabitShape,
-    args: []ast::ExprRef,
-    line: bool,
-    diags: mut diag::DiagnosticList,
-) CallStart!BodyError {
-    let put: String
-    if s.name.contains("lear") {
-        put = "command.env->clear()"
-    } else if s.name.contains("nset") || s.name.contains("remove") {
-        put = "command.env->remove(name)"
-    } else {
-        put = "command.env->put(name, value)"
+    input: BodyInput,
+    out: checked::Bodies,
+    rest: AloneArgs,
+    read: ProcessReadArgs,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    let node: ast::ExprRef = rest.node
+    let args: []ast::ExprRef = call_args(arena, node)
+    let name: String = callee_text(src, arena, node)
+    var strings = List<String>.new()
+    for i, arg in args {
+        if out.expr(w.args.at(read.base + i)).type == checked::STRING {
+            if read.job == ProcessRead.SetEnv {
+                strings->push(taken_process_arg(src, arena, input, w, arg, checked::STRING))
+            } else {
+                strings->push(source_of(src, arena, alone_operand(arena, arg)))
+            }
+        }
     }
-    return try w->habit_words(
+    let first: checked::Type = out.expr(w.args.at(read.base)).type
+    w.args->cut(read.base)
+    if read.job == ProcessRead.SetEnv {
+        var d: diag::Diagnostic = own error
+        d.fix = child_env_fix(env_change(name, strings))
+        return d
+    }
+    let bind: FixModule = input.scope.fix_module(input.modules, "std::process")
+    let command: ?String = launch_command(src, arena, args, first, strings, read, name, bind.name)
+    if command == null {
+        return error
+    }
+    if read.job == ProcessRead.Construct {
+        return try w->process_io_fix(
+            src,
+            arena,
+            input,
+            node,
+            command,
+            ", then `try command.run(process::Stdin.Empty, io)`",
+            bind,
+            false,
+            false,
+            rest.line,
+            own error,
+        )
+    }
+    let cap: String = process_io_text(src, arena, read.io)
+    let text: String = "${command}.run(${bind.name}::Stdin.Empty, ${cap})"
+    return try w->process_io_fix(
         src,
         arena,
-        s,
-        args,
-        line,
-        s.missing_at(),
-        "unknown-function",
-        "${s.missing()}: ${ENV_WHY}",
-        child_env_fix(put),
-        mut diags,
+        input,
+        node,
+        text,
+        "",
+        bind,
+        read.io == null,
+        true,
+        rest.line,
+        own error,
     )
+}
+
+/// A written argv list wins over a program and a separate list. Failing
+/// that, only checked strings supply the program and its arguments.
+fn launch_command(
+    src: diag::Source,
+    arena: ast::Arena,
+    args: []ast::ExprRef,
+    first: checked::Type,
+    strings: []String,
+    read: ProcessReadArgs,
+    name: String,
+    module_name: String,
+) ?String {
+    let array: ast::ExprRef = args[0].strip_parens(arena)
+    if is_array_lit(arena, array) {
+        let items: []ast::ExprRef = array_run_items(arena, array)
+        if items.len() > 0 {
+            var tail = List<String>.new()
+            for item in items[1..] {
+                tail->push(source_of(src, arena, item))
+            }
+            return "${module_name}::Command.new(${source_of(src, arena, items[0])}, ${command_list(tail)})"
+        }
+    }
+    if first == checked::STRING && args.len() > 1 && is_array_lit(arena, args[1]) {
+        let tail: String = given_text(src, arena, args[1])
+        return "${module_name}::Command.new(${strings[0]}, ${tail})"
+    }
+    if strings.len() == 0 {
+        return null
+    }
+    if (
+        read.job == ProcessRead.Launch
+        && shell_launch(arena, args, read.shell_if_one, name, strings.len())
+    ) {
+        return "${module_name}::Command.new(\"sh\", [\"-c\", ${strings[0]}])"
+    }
+    return "${module_name}::Command.new(${strings[0]}, ${command_list(strings[1..])})"
+}
+
+fn shell_launch(
+    arena: ast::Arena,
+    args: []ast::ExprRef,
+    shell_if_one: bool,
+    name: String,
+    count: usize,
+) bool {
+    for arg in args {
+        if is_array_lit(arena, arg) {
+            return false
+        }
+    }
+    return (
+        (shell_if_one && count == 1)
+        || parser::is_one_of(
+            name,
+            ["system", "popen", "exec", "execSync", "getoutput", "getstatusoutput", "shell"],
+        )
+    )
+}
+
+fn command_list(items: []String) String {
+    var text = "["
+    for i, item in items {
+        if i != 0 {
+            text->append(", ")
+        }
+        text->append(item)
+    }
+    text->append("]")
+    return text
 }
 
 fn child_env_fix(put: String) String {

@@ -17,11 +17,18 @@ enum ProcessRead implements std::Equality {
     Executable,
     CommandRun,
     CommandEdit,
+    Construct,
+    Launch,
+    SetEnv,
     Words,
 }
 
-/// Keep only the arguments a replacement needs: an Io, a lookup name and
-/// default, or the types given to a command builder.
+fn (job: ProcessRead).collects_args() bool {
+    return job == ProcessRead.Construct || job == ProcessRead.Launch || job == ProcessRead.SetEnv
+}
+
+/// Keep the checked arguments a replacement needs. Launches and setters
+/// use a suffix of the expression scratch, starting at `base`.
 struct ProcessReadArgs {
     job: ProcessRead,
     io: ?ast::ExprRef = null,
@@ -31,6 +38,8 @@ struct ProcessReadArgs {
     go: bool = false,
     first: checked::Type = checked::ERR,
     second: checked::Type = checked::ERR,
+    base: usize = 0,
+    shell_if_one: bool = false,
 }
 
 fn (w: mut BodyWorkspace)->process_read(
@@ -62,6 +71,9 @@ fn (w: mut BodyWorkspace)->process_read(
             ProcessRead.Args,
             ProcessRead.CommandRun,
             ProcessRead.CommandEdit,
+            ProcessRead.Construct,
+            ProcessRead.Launch,
+            ProcessRead.SetEnv,
             ProcessRead.Words => panic("this process habit has its own message")
             ProcessRead.FindProgram => {
                 why = "a program is found as `run` would find it, on the `PATH`'s absolute entries, by `process::find_program(name, io)`, null where none has it"
@@ -101,6 +113,32 @@ fn (w: mut BodyWorkspace)->process_read_start(
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
     let read = ProcessReadArgs{ job: job, go: go, .. }
+    return try w->process_args_start(
+        src,
+        arena,
+        input,
+        node,
+        read,
+        args,
+        line,
+        own error,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->process_args_start(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    state: ProcessReadArgs,
+    args: []ast::ExprRef,
+    line: bool,
+    error: own diag::Diagnostic,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var read: ProcessReadArgs = state
+    read.base = w.args.len()
     if args.len() == 0 {
         diags.items->push(try w->process_read_fix(src, arena, input, node, read, line, own error))
         return CallStart.Failed
@@ -116,6 +154,31 @@ fn (w: mut BodyWorkspace)->process_read_start(
         ..
     }
     return CallStart.Alone{ alone: alone, first: args[0] }
+}
+
+/// Only launches and construction check a written argv literal on its own.
+fn (w: BodyWorkspace).is_command_array_operand(arena: ast::Arena, node: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Alone => {
+            let alone: AloneArgs = parent.alone
+            match alone.then {
+                AloneThen.ProcessRead => {
+                    let job: ProcessRead = alone.then.read.job
+                    let operand: ast::ExprRef = process_read_operand(arena, alone, alone.next)
+                    return (
+                        (job == ProcessRead.Launch || job == ProcessRead.Construct)
+                        && operand.strip_parens(arena) == node
+                    )
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
 }
 
 /// A `null` in a rejected process form needs no type of its own.
@@ -138,10 +201,14 @@ fn (w: mut BodyWorkspace)->process_read_next(
     rest: AloneArgs,
     previous: ProcessReadArgs,
     held_at: u32,
-    t: checked::Type,
+    v: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     var read: ProcessReadArgs = previous
+    let t: checked::Type = out.expr(v).type
+    if read.job.collects_args() {
+        w.args->push(v)
+    }
     let operand: ast::ExprRef = process_read_operand(arena, rest, rest.next - 1)
     if read.job == ProcessRead.CommandEdit {
         if rest.next == 1 {
@@ -171,9 +238,13 @@ fn (w: mut BodyWorkspace)->process_read_next(
         return null
     }
     let error: diag::Diagnostic = w.held[usize(held_at)].clone()
-    diags.items->push(
-        try w->process_read_fix(src, arena, input, rest.node, read, rest.line, own error),
-    )
+    let fixed: diag::Diagnostic
+    if read.job.collects_args() {
+        fixed = try w->process_call_fix(src, arena, input, out, rest, read, own error)
+    } else {
+        fixed = try w->process_read_fix(src, arena, input, rest.node, read, rest.line, own error)
+    }
+    diags.items->push(own fixed)
     if !rest.line {
         return w->err(mut out)
     }
@@ -189,7 +260,7 @@ fn (w: mut BodyWorkspace)->process_read_fix(
     line: bool,
     error: own diag::Diagnostic,
 ) diag::Diagnostic!BodyError {
-    if read.job == ProcessRead.Args || read.job == ProcessRead.Words {
+    if read.job == ProcessRead.Args || read.job == ProcessRead.Words || read.job.collects_args() {
         return error
     }
     if read.job == ProcessRead.CommandEdit {
