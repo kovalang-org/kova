@@ -702,20 +702,15 @@ fn (w: mut BodyWorkspace)->call_target(
             continue
         }
         if p.writable {
-            if input.interface_of(p.type) != null {
+            if input.interface_formal(p.type) {
+                // Erasing a written place to its interface isn't ported.
                 w.refused = "a writable interface argument"
                 return BodyError.OutsideSlice
             }
             writable_args = true
             if (
                 (callee != null && callee.view != null && !place_call)
-                || !(
-                    scalar(p.type)
-                    || input.pointee(p.type) != null
-                    || input.record_row(p.type) != null
-                    || scalar(input.types.buffer_item(p.type) ?? checked::ERR)
-                    || input.types.scalar_array_tree(p.type)
-                )
+                || !input.writable_formal_storage(p.type)
                 || (w.open_groups.len() != 0 && !task)
             ) {
                 w.refused = "a mutable call argument outside the fixed scalar, pointer, local record or scalar buffer signature slice"
@@ -724,6 +719,23 @@ fn (w: mut BodyWorkspace)->call_target(
         } else if p.owned {
             if !w.takes_task_result(node) || !input.owned_formal(p.type) {
                 try w->own_argument(input, p.type, false, task, callee)
+            }
+            if input.function_type(p.type) != null && k >= skip {
+                // A borrowed callback kept by the callee has its own error,
+                // which names the keeping parameter; that isn't ported.
+                let given: ast::Expr = arena.expr(
+                    past_own(arena, args[k - skip]).strip_parens(arena),
+                )
+                match given.kind {
+                    ast::ExprKind.Name => {
+                        let d: ?usize = w.find_local(src, src.spelling(given.kind.text))
+                        if d != null && w.decls[d].callback {
+                            w.refused = "a borrowed callback given to an owning parameter"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    _ => {}
+                }
             }
             owning_args = true
         } else if (
@@ -735,7 +747,9 @@ fn (w: mut BodyWorkspace)->call_target(
             )
             && input.types.capability(p.type) == null
             && !(!generic && !task && input.stored_value_transport(p.type))
-            && !(task && (input.plain_type(p.type) || p.type == checked::STRING))
+            && !(
+                task && (input.plain_type(p.type) || p.type.is_float() || p.type == checked::STRING)
+            )
             && !(w.open_groups.len() == 0 && !task && input.fixed_plain_value(callee, p.type))
             && !(
                 callee != null
@@ -752,6 +766,12 @@ fn (w: mut BodyWorkspace)->call_target(
                 )
             )
             && p.type != checked::STRING
+            && !(
+                !generic
+                && !task
+                && w.open_groups.len() == 0
+                && (callee == null || callee.view == null)
+            )
         ) {
             if (
                 generic
@@ -2123,8 +2143,9 @@ fn (w: mut BodyWorkspace)->call_started(
 }
 
 // Mark the literal `v`, or the one an optional wraps, as one whose parts
-// the call borrows. Borrowed fields aren't ported: their checked row and
-// facts differ from an owned literal's.
+// the call borrows. Plain parts copy, so reading them borrowed is reading
+// them owned; a literal of owning parts would keep its parts in their
+// places, which isn't ported. A part that is a literal is borrowed too.
 fn (w: mut BodyWorkspace)->lend_literal(
     out: mut checked::Bodies,
     input: BodyInput,
@@ -2139,23 +2160,41 @@ fn (w: mut BodyWorkspace)->lend_literal(
         }
         _ => {}
     }
+    let plain: bool = input.types.is_plain(lit.type)
+    let fields: checked::ExprRun
     match lit.kind {
         checked::ExprKind.StructLit => {
-            if lit.kind.fields.count != 0 {
-                w.refused = "a literal argument whose fields a read-only parameter borrows"
-                return BodyError.OutsideSlice
-            }
-            if input.types.is_plain(lit.type) {
+            fields = lit.kind.fields
+            if plain {
                 lit.kind.borrowed = true
-                out->set_expr(at, lit)
             }
         }
         checked::ExprKind.Variant => {
+            // A borrowed variant's checked marks aren't ported.
             w.refused = "a literal argument whose fields a read-only parameter borrows"
             return BodyError.OutsideSlice
         }
-        _ => {}
+        _ => return
     }
+    if fields.count != 0 && !plain {
+        w.refused = "a literal argument whose fields a read-only parameter borrows"
+        return BodyError.OutsideSlice
+    }
+    for f in out.item_run(fields) {
+        var part: checked::Expr = out.expr(f)
+        match part.kind {
+            checked::ExprKind.Wrap => part = out.expr(part.kind.operand)
+            _ => {}
+        }
+        match part.kind {
+            checked::ExprKind.StructLit, checked::ExprKind.Variant => {
+                w.refused = "a literal argument with a literal part a read-only parameter borrows"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    out->set_expr(at, lit)
 }
 
 // The argument's value, without the call's ownership marks.
@@ -2501,6 +2540,32 @@ fn (w: mut BodyWorkspace)->call_argument(
             }
             arg = run_slice_view(mut out, input.types, v, p.type)
         }
+    } else if (
+        t != p.type
+        && p.type.is_optional()
+        && p.type.item() == t
+        && !given
+        && reference_place(out, v) != null
+    ) {
+        // A named value is taken or borrowed as it is, then wrapped as
+        // present. A literal's wrap carries its own checked marks.
+        if p.owned {
+            try w->call_take(
+                mut out,
+                src,
+                arena,
+                input,
+                call,
+                written,
+                v,
+                false,
+                call.arg_errors,
+                mut diags,
+            )
+        }
+        arg = out->add_expr(
+            checked::Expr{ type: p.type, kind: checked::ExprKind.Wrap{ operand: v }, .. },
+        )
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, p.type, t, mut diags)
