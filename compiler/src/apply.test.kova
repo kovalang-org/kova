@@ -1,0 +1,211 @@
+import std::testing
+import kova_selfhost::diag
+
+fn apply_diagnostic(
+    name: own String,
+    file: own String,
+    offset: u32,
+    edit: own []diag::Piece,
+) diag::Diagnostic {
+    return diag::Diagnostic{
+        name: own name,
+        file: own file,
+        line: 1,
+        col: offset + 1,
+        message: "m",
+        fix: "fix",
+        edit: List<diag::Piece>.from(own edit),
+        ..
+    }
+}
+
+fn applied_piece(first: u32, last: u32, text: own String) diag::Piece {
+    return diag::Piece{ start: first, end: last, text: own text, .. }
+}
+
+test "apply counts each accepted edit once in each file and in first-written order" {
+    var passes = ApplyPasses.new(List<String>.from(["both"]))
+    var files: [2]diag::Source = [
+        diag::Source.init("z.kova", "a d"),
+        diag::Source.init("a.kova", "c c"),
+    ]
+    let both: List<diag::Diagnostic> = List<diag::Diagnostic>.from([
+        apply_diagnostic(
+            "both",
+            "z.kova",
+            0,
+            [
+                applied_piece(0, 1, "b"),
+                diag::Piece{ start: 0, end: 1, text: "b", file: "a.kova" },
+                diag::Piece{ start: 2, end: 3, text: "b", file: "a.kova" },
+            ],
+        ),
+        apply_diagnostic(
+            "both",
+            "z.kova",
+            2,
+            [
+                applied_piece(2, 3, "e"),
+                diag::Piece{ start: 0, end: 0, text: "e", file: "absent.kova" },
+            ],
+        ),
+    ])
+    let first: ApplyStep = passes->advance(own both, files, List<String>.new())
+    match first {
+        ApplyStep.Write => {
+            testing::expect(first.files.len() == 2)
+            testing::expect(first.files[0].file == "z.kova" && first.files[0].text == "b d")
+            testing::expect(first.files[1].file == "a.kova" && first.files[1].text == "b b")
+            files[0].text = first.files[0].text.clone()
+            files[1].text = first.files[1].text.clone()
+        }
+        _ => panic("no writes")
+    }
+    let next: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic(
+                "both",
+                "z.kova",
+                2,
+                [diag::Piece{ start: 0, end: 0, text: "e", file: "absent.kova" }],
+            ),
+        ]),
+        files,
+        List<String>.new(),
+    )
+    match next {
+        ApplyStep.Done => {
+            testing::expect(next.outcome.failed() && next.outcome.errors == 1)
+            testing::expect(
+                next.outcome.report
+                == "applied 1 z.kova\napplied 1 a.kova\nleft z.kova:1:3 [both] not a file the edits may change: m\npasses 2, applied 1, left 1\n",
+            )
+        }
+        _ => panic("unexpected writes")
+    }
+}
+
+test "an edit inside kept code waits and a contested site can be edited again" {
+    var passes = ApplyPasses.new(List<String>.from(["n"]))
+    let files: [1]diag::Source = [diag::Source.init("f.kova", "atoi(atoi(s))")]
+    var outer: diag::Diagnostic = apply_diagnostic(
+        "n",
+        "f.kova",
+        0,
+        [applied_piece(0, 5, "i64.parse("), applied_piece(12, 13, ")")],
+    )
+    outer.kept = [5, 12]
+    let inner: diag::Diagnostic = apply_diagnostic(
+        "n",
+        "f.kova",
+        5,
+        [applied_piece(5, 10, "i64.parse("), applied_piece(11, 12, ")")],
+    )
+    testing::expect(edits_overlap(outer, inner) && edits_overlap(inner, outer))
+    let first: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([own outer, own inner]),
+        files,
+        List<String>.new(),
+    )
+    match first {
+        ApplyStep.Write => testing::expect(first.files[0].text == "i64.parse(atoi(s))")
+        _ => panic("no writes")
+    }
+    let pair: [1]diag::Source = [diag::Source.init("g.kova", "aaa")]
+    var repeated = ApplyPasses.new(List<String>.from(["pair"]))
+    let step: ApplyStep = repeated->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("pair", "g.kova", 0, [applied_piece(0, 2, "a")]),
+            apply_diagnostic("pair", "g.kova", 1, [applied_piece(1, 3, "a")]),
+        ]),
+        pair,
+        List<String>.new(),
+    )
+    match step {
+        ApplyStep.Write => testing::expect(step.files[0].text == "aa")
+        _ => panic("no writes")
+    }
+    let after: [1]diag::Source = [diag::Source.init("g.kova", "aa")]
+    let next: ApplyStep = repeated->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("pair", "g.kova", 0, [applied_piece(0, 2, "a")]),
+        ]),
+        after,
+        List<String>.new(),
+    )
+    match next {
+        ApplyStep.Write => testing::expect(next.files[0].text == "a")
+        _ => panic("the overlapping edit still needs to run")
+    }
+}
+
+test "a fix that persists at a rebased site is reported once, with other errors and broken files" {
+    var passes = ApplyPasses.new(List<String>.from(["same", "bare"]))
+    let files: [1]diag::Source = [diag::Source.init("f.kova", "q r")]
+    let first: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("same", "f.kova", 0, [applied_piece(0, 1, "qq")]),
+        ]),
+        files,
+        List<String>.from(["g.kova"]),
+    )
+    match first {
+        ApplyStep.Write => testing::expect(first.files[0].text == "qq r")
+        _ => panic("no writes")
+    }
+    let after: [1]diag::Source = [diag::Source.init("f.kova", "qq r")]
+    var bare: diag::Diagnostic = apply_diagnostic("bare", "f.kova", 3, [])
+    bare.warning = true
+    let stop: ApplyStep = passes->advance(
+        List<diag::Diagnostic>.from([
+            apply_diagnostic("same", "f.kova", 1, [applied_piece(1, 2, "q")]),
+            own bare,
+            apply_diagnostic("other", "f.kova", 3, []),
+        ]),
+        after,
+        List<String>.from(["f.kova", "g.kova"]),
+    )
+    match stop {
+        ApplyStep.Done => {
+            testing::expect(
+                stop.outcome.failed() && stop.outcome.errors == 2 && stop.outcome.broken == 1,
+            )
+            testing::expect(
+                stop.outcome.report
+                == "applied 1 f.kova\nleft f.kova:1:2 [same] still there after its edit: m\nleft f.kova:1:4 [bare] no edit: m\nbroken f.kova\nunparsed g.kova\npasses 2, applied 1, left 2, 1 other error\n",
+            )
+        }
+        _ => panic("the error should not be edited again")
+    }
+}
+
+test "fixes that make each other's errors stop after fifty writes" {
+    var passes = ApplyPasses.new(List<String>.from(["to_a", "to_b"]))
+    for i in 0..=APPLY_CAP {
+        let source_text: String
+        let d: diag::Diagnostic
+        if i % 2 == 0 {
+            source_text = "a"
+            d = apply_diagnostic("to_b", "f.kova", 0, [applied_piece(0, 1, "b")])
+        } else {
+            source_text = "b"
+            d = apply_diagnostic("to_a", "f.kova", 0, [applied_piece(0, 1, "a")])
+        }
+        let files: [1]diag::Source = [diag::Source.init("f.kova", own source_text)]
+        let step: ApplyStep = passes->advance(
+            List<diag::Diagnostic>.from([own d]),
+            files,
+            List<String>.new(),
+        )
+        match step {
+            ApplyStep.Write => testing::expect(i < APPLY_CAP && step.files[0].text != files[0].text)
+            ApplyStep.Done => {
+                testing::expect(i == APPLY_CAP && step.outcome.failed())
+                testing::expect(
+                    step.outcome.report
+                    == "applied 50 f.kova\nleft f.kova:1:1 [to_b] still there after 50 passes: m\npasses 51, applied 50, left 1\n",
+                )
+            }
+        }
+    }
+}

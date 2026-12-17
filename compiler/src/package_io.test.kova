@@ -1,0 +1,95 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+import kova_selfhost::package
+
+test "in-memory source reads prefer explicit edits to recorded rewrites and never write the disk" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    try put_product("${folder}/one.kova", "disk\n", io)
+    let files: [1]package::File = [
+        package::File{
+            path: "one.kova",
+            read: "one.kova",
+            module: "",
+            root: true,
+            package: null,
+            ..
+        },
+    ]
+    let local = package::Local{ .. }
+    var inputs = SourceInputs{ .. }
+    try inputs->record_rewrite("one.kova", "first\n")
+    try inputs->record_rewrite("one.kova", "latest\n")
+    inputs->second_check()
+    testing::expect(
+        inputs->record_rewrite("one.kova", "forbidden\n").error == RewriteError.SecondRewrite,
+    )
+    let loaded: Read = try read_sources_with(folder, files, local, [], false, inputs, io)
+    testing::expect(loaded.sources[0].text == "latest\n")
+    inputs.replaced->push(ReplacedSource{ file: "one.kova", text: "edit\n", .. })
+    let edited: Read = try read_sources_with(folder, files, local, [], false, inputs, io)
+    testing::expect(edited.sources[0].text == "edit\n")
+    testing::expect((try get_product("${folder}/one.kova", io)) == "disk\n")
+    try fs::remove_tree(folder, io)
+}
+
+test "a failed source stage leaves every source unchanged, even through symlinks" (io: std::Io) {
+    let folder: String = try fs::mkdtemp(io)
+    try put_product("${folder}/one", "old first", io)
+    try fs::chmod("${folder}/one", 0o751, io)
+    try fs::symlink("one", "${folder}/link.kova", io)
+    try put_product("${folder}/two.kova", "old second", io)
+    let changes: [2]SourceRewrite = [
+        SourceRewrite{ sub_path: "link.kova", name: "link.kova", text: "new" },
+        SourceRewrite{ sub_path: "two.kova", name: "two.kova", text: "x".repeat(8192) },
+    ]
+    let failed: !host::FileFailure
+    let limit: host::FileSizeLimit!host::SystemError = host::FileSizeLimit.limit(4096)
+    if limit.error != null {
+        panic("could not set the file size limit")
+    }
+    hold own limit {
+        failed = write_sources(folder, changes, std::Stop.new(), io)
+    }
+    testing::expect(failed.error != null && failed.error.cause == host::Cause.FileTooBig)
+    testing::expect((try get_product("${folder}/one", io)) == "old first")
+    testing::expect((try get_product("${folder}/two.kova", io)) == "old second")
+    testing::expect((try names(folder, io)) == "link.kova one two.kova ")
+
+    testing::expect(write_sources(folder, changes, std::Stop.new(), io).error == null)
+    testing::expect((try get_product("${folder}/one", io)) == "new")
+    testing::expect((try fs::readlink("${folder}/link.kova", io)) == "one")
+    let meta: ?fs::Stat = try fs::stat("${folder}/one", io)
+    testing::expect(meta != null && meta.mode == 0o751)
+    testing::expect((try fs::stat("${folder}/two.kova", io)) != null)
+    testing::expect((try names(folder, io)) == "link.kova one two.kova ")
+    try fs::remove_tree(folder, io)
+}
+
+fn refuse_stage_sync(_: host::RewriteFile) !host::SystemError {
+    return host::SystemError{ errno: 5 }
+}
+
+test "a staging fsync failure keeps the original bytes and removes the written stage" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    try put_product("${folder}/one.kova", "old", io)
+    let changes: [1]SourceRewrite = [
+        SourceRewrite{ sub_path: "one.kova", name: "one.kova", text: "new" },
+    ]
+    let failed: !host::FileFailure = write_sources_with_sync(
+        folder,
+        changes,
+        refuse_stage_sync,
+        std::Stop.new(),
+        io,
+    )
+    testing::expect(failed.error != null && failed.error.cause == host::Cause.InputOutput)
+    testing::expect((try get_product("${folder}/one.kova", io)) == "old")
+    testing::expect((try names(folder, io)) == "one.kova ")
+    try fs::remove_tree(folder, io)
+}

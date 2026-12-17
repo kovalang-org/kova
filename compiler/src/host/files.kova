@@ -4,6 +4,7 @@ import c
 import std
 import std::fs
 import std::ptr
+import std::time
 
 /// A new file in memory, closed on exec, on Linux; closed by its drop.
 pub struct MemoryFile implements std::Cleanup {
@@ -45,6 +46,166 @@ pub fn (f: MemoryFile).write_at(data: []u8, offset: u64) !SystemError {
 #c(never_blocks)
 fn (f: mut MemoryFile)->cleanup() {
     c::kova_host_close(f.fd)
+}
+
+/// A private source rewrite with the original file's full permission bits.
+/// Closing it does not remove the staged name.
+pub struct RewriteFile implements std::Cleanup {
+    fd: i32,
+}
+
+pub fn RewriteFile.create(source: String, staged: String) RewriteFile!SystemError {
+    return try open_rewrite(-1, source, staged)
+}
+
+pub fn (dir: WrittenDir).create_rewrite(source: String, staged: String) RewriteFile!SystemError {
+    return try open_rewrite(dir.fd, source, staged)
+}
+
+#c(blocks)
+fn open_rewrite(dir: i32, source: String, staged: String) RewriteFile!SystemError {
+    let original: ptr::CString = try file_name(source)
+    let temporary: ptr::CString = try file_name(staged)
+    let fd: i32 = c::kova_host_open_rewrite(dir, original, temporary)
+    if fd < 0 {
+        return SystemError{ errno: -fd }
+    }
+    return RewriteFile{ fd: fd }
+}
+
+#c(blocks)
+pub fn (file: RewriteFile).write(text: String) !SystemError {
+    try file_errno(c::kova_host_write_at(file.fd, text.bytes(), text.len(), 0))
+}
+
+#c(blocks)
+pub fn (file: RewriteFile).sync() !SystemError {
+    try file_errno(c::kova_host_sync_file(file.fd))
+}
+
+#c(never_blocks)
+fn (file: mut RewriteFile)->cleanup() {
+    c::kova_host_close(file.fd)
+}
+
+/// Native directory for writes requiring mode-aware exclusive staging or exact
+/// permission bits. Own the descriptor rather than re-opening its pathname.
+pub struct WrittenDir implements std::Cleanup {
+    fd: i32,
+}
+
+pub fn WrittenDir.open(path: String) WrittenDir!SystemError {
+    return try open_written_dir(-1, path)
+}
+
+pub fn (dir: WrittenDir).open_child(name: String) WrittenDir!SystemError {
+    return try open_written_dir(dir.fd, name)
+}
+
+#c(blocks)
+fn open_written_dir(parent: i32, name: String) WrittenDir!SystemError {
+    let path: ptr::CString = try file_name(name)
+    let fd: i32 = c::kova_host_open_dir(parent, path)
+    if fd < 0 {
+        return SystemError{ errno: -fd }
+    }
+    return WrittenDir{ fd: fd }
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).create_dir(name: String, mode: u32) !SystemError {
+    let child: ptr::CString = try file_name(name)
+    try file_errno(c::kova_host_mkdir_at(dir.fd, child, mode))
+}
+
+/// Keeps an exclusive inode lock until dropped.
+pub struct WrittenDirLock implements std::Cleanup {
+    handle: WrittenDir,
+}
+
+fn (_: mut WrittenDirLock)->cleanup() {}
+
+pub fn (dir: WrittenDir).open_lock(doing: Doing, io: std::Io) WrittenDirLock!FileFailure {
+    let opened: WrittenDir!SystemError = dir.open_child(".")
+    if opened.error != null {
+        return FileFailure{ doing: doing.clone(), cause: Cause.system(opened.error) }
+    }
+    let handle: WrittenDir = own opened
+    for {
+        let err: i32 = handle.try_lock()
+        if err == 0 {
+            return WrittenDirLock{ handle: own handle }
+        }
+        if err > 0 {
+            return FileFailure{
+                doing: doing.clone(),
+                cause: Cause.system(SystemError{ errno: err }),
+            }
+        }
+        let waited: !std::IoError = time::sleep(5ms, io)
+        if waited.error != null {
+            return FileFailure.at(doing, waited.error)
+        }
+    }
+}
+
+#c(never_blocks)
+fn (dir: WrittenDir).try_lock() i32 {
+    return c::kova_host_try_dir_lock(dir.fd)
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).matches_path(path: String) bool {
+    let named: ?ptr::CString = ptr::CString.from(path.clone())
+    return named != null && c::kova_host_same_dir(dir.fd, named)
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).is_dir(name: String) bool {
+    let child: ?ptr::CString = ptr::CString.from(name.clone())
+    return child != null && c::kova_host_is_dir_at(dir.fd, child)
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).transfer(
+    name: String,
+    dest: WrittenDir,
+    target: String,
+    link: bool,
+) !SystemError {
+    let from: ptr::CString = try file_name(name)
+    let to: ptr::CString = try file_name(target)
+    try file_errno(c::kova_host_transfer_at(dir.fd, from, dest.fd, to, link))
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).remove(name: String, directory: bool) !SystemError {
+    let child: ptr::CString = try file_name(name)
+    try file_errno(c::kova_host_unlink_at(dir.fd, child, directory))
+}
+
+#c(blocks)
+pub fn (dir: WrittenDir).clear() {
+    c::kova_host_clear_dir(dir.fd)
+}
+
+#c(never_blocks)
+fn (dir: mut WrittenDir)->cleanup() {
+    c::kova_host_close(dir.fd)
+}
+
+fn file_name(name: String) ptr::CString!SystemError {
+    let z: ?ptr::CString = ptr::CString.from(name.clone())
+    if z == null {
+        return SystemError{ errno: 22 }
+    }
+    return z
+}
+
+fn file_errno(errno: i32) !SystemError {
+    if errno != 0 {
+        return SystemError{ errno: errno }
+    }
 }
 
 /// The path of the program `name` runs as a spawn finds it: `name` itself with a `/` in it, else

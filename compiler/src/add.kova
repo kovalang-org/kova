@@ -1,0 +1,691 @@
+//! `kova add` validates a proposed dependency against the whole graph, then
+//! rewrites only its table entry. A directory lock serializes edits through
+//! aliases of the same manifest; an editor's concurrent change is refused.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+
+enum AddKind implements std::Equality {
+    Path,
+    Git,
+    Name,
+}
+
+struct AddRequest {
+    kind: AddKind,
+    text: String,
+    version: ?String = null,
+}
+
+fn AddRequest.parse(word: String) AddRequest {
+    if word.starts_with("./") || word.starts_with("../") || path::is_absolute(word) {
+        return AddRequest{ kind: AddKind.Path, text: word.clone(), .. }
+    }
+    let scheme: ?usize = word.index_of("://")
+    if scheme != null {
+        // The authority may have userinfo; only an @ after the first path slash is a version.
+        let authority: usize = scheme + 3
+        let slash: ?usize = word[authority..].index_of("/")
+        let after: usize
+        if slash == null {
+            after = word.len()
+        } else {
+            after = authority + slash
+        }
+        return AddKind.Git.versioned_add(word, after)
+    }
+    let colon: ?usize = word.index_of(":")
+    if colon != null && !word[..<colon].contains("/") {
+        return AddKind.Git.versioned_add(word, colon + 1)
+    }
+    if word == "." || word == ".." || word.contains("/") {
+        return AddRequest{ kind: AddKind.Path, text: word.clone(), .. }
+    }
+    return AddKind.Name.versioned_add(word, 0)
+}
+
+fn (kind: AddKind).versioned_add(word: String, after: usize) AddRequest {
+    let split: ?usize = word[after..].last_index_of("@")
+    if split == null {
+        return AddRequest{ kind: kind, text: word.clone(), .. }
+    }
+    let at: usize = after + split
+    return AddRequest{ kind: kind, text: word[..<at].clone(), version: word[(at + 1)..].clone() }
+}
+
+pub fn add_package(word: String, io: std::Io) Said {
+    var said = Said{ .. }
+    let requested: AddRequest = AddRequest.parse(word)
+    if requested.kind != AddKind.Path {
+        if requested.text == "" {
+            said->refuse("name a dependency or give its Git URL or local path")
+            return said
+        }
+        let version: ?String = requested.version
+        if version != null && !package::is_version(version) {
+            said->refuse(
+                "`${version}` is not a version; use three numbers with no leading zeros, as in `1.2.0`",
+            )
+            said.status = 2
+            return said
+        }
+    }
+    let added: !host::FileFailure = requested.add_here(word, mut said, io)
+    if added.error != null {
+        said.err->append(added.error.message(null))
+        said.status = 1
+    }
+    return said
+}
+
+fn (request: AddRequest).add_here(word: String, said: mut Said, io: std::Io) !host::FileFailure {
+    let cwd: String = try output_realpath(".", host::Doing.ReadPackage{ path: "." }, io)
+    let root: ?String = try nearest_manifest_dir(cwd, io)
+    if root == null {
+        said->refuse(
+            "no `kova.toml` in this directory or above it; run `kova init` to make a package",
+        )
+        return
+    }
+    let reading = host::Doing.ReadPackage{ path: root.clone() }
+    let manifest_path: String = try output_realpath(package::join(root, "kova.toml"), reading, io)
+    let opened: host::WrittenDir!host::SystemError = host::WrittenDir.open(
+        path::dirname(manifest_path),
+    )
+    if opened.error != null {
+        return host::FileFailure{ doing: own reading, cause: host::Cause.system(opened.error) }
+    }
+    let dir: host::WrittenDir = own opened
+    hold try dir.open_lock(reading, io) {
+        var pins = package::Pins.new()
+        let result: !host::FileFailure = request.add_locked(
+            word,
+            cwd,
+            root,
+            manifest_path,
+            dir,
+            mut pins,
+            mut said,
+            io,
+        )
+        (own pins).finish(io)
+        if result.error != null {
+            return result.error
+        }
+    }
+}
+
+/// Finds the nearest manifest above a canonical working directory.
+pub fn nearest_manifest_dir(cwd: String, io: std::Io) ?String!host::FileFailure {
+    for dir in path::ancestors(cwd) {
+        let file: String = package::join(dir, "kova.toml")
+        let exists: ?fs::Stat!std::IoError = fs::stat(file, io)
+        if exists.error != null {
+            return host::FileFailure.at(host::Doing.ReadPackage{ path: file }, exists.error)
+        }
+        if exists != null {
+            return dir.clone()
+        }
+    }
+    return null
+}
+
+fn (request: AddRequest).add_locked(
+    word: String,
+    cwd: String,
+    root: String,
+    manifest_path: String,
+    dir: host::WrittenDir,
+    pins: mut package::Pins,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    var diags = diag::DiagnosticList.capturing_lines()
+    let loaded: ?package::Manifest!std::IoError = package::read_manifest(root, mut diags, io)
+    if loaded.error != null {
+        return host::FileFailure.at(host::Doing.ReadPackage{ path: root.clone() }, loaded.error)
+    }
+    if diags.items.len() != 0 {
+        said->add_diagnostics(mut diags)
+        return
+    }
+    if loaded == null {
+        said->refuse("no `kova.toml` in `${root}`; run `kova init` to make a package")
+        return
+    }
+    let manifest: package::Manifest = loaded
+    if cwd != root {
+        said.err->append("package ${manifest.name} at ${root}\n")
+    }
+    let asked: ?package::Require = request.existing(manifest.requires)
+    if request.kind == AddKind.Name && asked == null {
+        said->refuse(
+            "`${request.text}` is not in `[deps]`; add it by its Git URL or directory path",
+        )
+        return
+    }
+    if asked != null && request.version == null {
+        try inspect_dependency(manifest, asked, mut pins, mut diags, mut said, io)
+        return
+    }
+    let fetched: ?package::Fetched = try request.fetch_for_add(
+        word,
+        cwd,
+        manifest,
+        asked,
+        mut pins,
+        mut diags,
+        mut said,
+        io,
+    )
+    if diags.items.len() != 0 {
+        said->add_diagnostics(mut diags)
+        return
+    }
+    if fetched == null {
+        said.status = 1
+        return
+    }
+    let node: package::Node = fetched.node
+    if node.name == manifest.name {
+        said->refuse(
+            "`${manifest.name}` is this package's own name; its modules import each other by path",
+        )
+        return
+    }
+    let origin: package::NodeOrigin = node.origin
+    match origin {
+        package::NodeOrigin.Git => {
+            if !try add_library(node.dir, fetched.manifest, node.label, false, mut said, io) {
+                return
+            }
+        }
+        package::NodeOrigin.Path => {}
+    }
+    let old: ?package::Require = dependency_named(manifest.requires, node.name)
+    let unchanged: bool = same_dependency(node, old, mut said)
+    if said.status != 0 {
+        return
+    }
+    let proposed: String
+    if unchanged {
+        proposed = manifest.src.text.clone()
+    } else {
+        proposed = add_manifest_edit(manifest, old, node)
+    }
+    let next: ?package::Manifest = package::parse(
+        root,
+        diag::Source.init(manifest.src.name.clone(), proposed.clone()),
+        mut diags,
+        io,
+    )
+    if next == null || diags.items.len() != 0 {
+        said->add_diagnostics(mut diags)
+        return
+    }
+    let graph: package::Resolved!std::IoError = (own next).resolve_for_add(mut pins, mut diags, io)
+    if graph.error != null {
+        return add_io(graph.error)
+    }
+    if graph.failed {
+        said->add_diagnostics(mut diags)
+        return
+    }
+    for dep in graph.found {
+        let local: bool = dep.package.local != null
+        let selected_other: bool = dep.manifest.name == node.name && dep.dir != node.dir
+        if (
+            (local || selected_other)
+            && !try add_library(dep.dir, dep.manifest, dep.label, local, mut said, io)
+        ) {
+            return
+        }
+    }
+    if (
+        !unchanged
+        && !try write_add_manifest(dir, root, manifest_path, manifest.src.text, proposed, io)
+    ) {
+        said->refuse("`kova.toml` changed while resolving dependencies; run `kova add` again")
+        return
+    }
+    said.err->append(package::override_notes(graph.found))
+    match origin {
+        package::NodeOrigin.Path => said.out->append("${node.name}: ${origin.path}\n")
+        package::NodeOrigin.Git => said.out->append("${node.name}@${node.version}\n")
+    }
+}
+
+fn (request: AddRequest).existing(requires: []package::Require) ?package::Require in requires {
+    for i in 0..<requires.len() {
+        let r: package::Require = requires[i]
+        if (
+            (request.kind == AddKind.Name && r.name == request.text)
+            || (request.kind == AddKind.Git && !r.is_path() && r.url() == request.text)
+        ) {
+            return requires[i]
+        }
+    }
+    return null
+}
+
+fn dependency_named(requires: []package::Require, name: String) ?package::Require in requires {
+    for i in 0..<requires.len() {
+        if requires[i].name == name {
+            return requires[i]
+        }
+    }
+    return null
+}
+
+fn (request: AddRequest).fetch_for_add(
+    word: String,
+    cwd: String,
+    manifest: package::Manifest,
+    asked: ?package::Require,
+    pins: mut package::Pins,
+    diags: mut diag::DiagnosticList,
+    said: mut Said,
+    io: std::Io,
+) ?package::Fetched!host::FileFailure {
+    let src: diag::Source = diag::Source.init("kova add", word.clone())
+    if request.kind == AddKind.Path {
+        let path_request = package::Require{
+            name: "",
+            origin: package::Origin.Path{ path: request.text.clone() },
+            at: 0,
+            table_start: 0,
+            table_end: 0,
+        }
+        let found: ?package::Fetched!std::IoError = package::for_path_add(
+            cwd,
+            manifest,
+            own path_request,
+            own src,
+            mut diags,
+            io,
+        )
+        if found.error != null {
+            return add_io(found.error)
+        }
+        if found != null {
+            match found.node.origin {
+                package::NodeOrigin.Path => {
+                    if !valid_add_text(found.node.origin.path) {
+                        said->refuse(
+                            "give a directory whose relative path has no quotes, backslashes or control characters",
+                        )
+                        return null
+                    }
+                }
+                _ => panic("a path request resolved to Git")
+            }
+        }
+        return found
+    }
+    if asked != null && asked.is_path() {
+        said->refuse(
+            "`${asked.name}` is a path dependency and has no requested version; give its Git URL to use a versioned dependency",
+        )
+        return null
+    }
+    let url: String
+    if asked != null {
+        url = asked.url()
+    } else {
+        url = request.text
+    }
+    if !valid_add_text(url) {
+        said->refuse("give a Git URL without quotes, backslashes or control characters")
+        return null
+    }
+    let requested: ?String = request.version
+    let version: String
+    if requested != null {
+        version = requested.clone()
+    } else {
+        let newest: package::Latest!std::IoError = package::latest(url, io)
+        if newest.error != null {
+            return add_io(newest.error)
+        }
+        match newest {
+            package::Latest.Version => version = newest.version.clone()
+            package::Latest.Untagged => {
+                said->refuse("`${url}` has no `vX.Y.Z` tag; use a package with a version tag")
+                return null
+            }
+            package::Latest.Offline => {
+                if url.starts_with("file://") {
+                    said->refuse(
+                        "could not list tags for `${url}`; for local development, use `kova add ../dir` with the package directory",
+                    )
+                } else {
+                    said->refuse(
+                        "could not list tags for `${url}`; check the Git URL and connection, or give an explicit version already in the cache",
+                    )
+                }
+                return null
+            }
+        }
+    }
+    let name: String
+    if request.kind == AddKind.Name && asked != null {
+        name = asked.name.clone()
+    } else {
+        name = ""
+    }
+    let hash: ?String
+    if asked != null && asked.version() == version {
+        hash = asked.pin().clone()
+    } else {
+        hash = null
+    }
+    let where: diag::Source
+    let at: u32
+    if asked == null {
+        where = own src
+        at = 0
+    } else {
+        where = manifest.src.clone()
+        at = asked.at
+    }
+    let r = package::Require{
+        name: own name,
+        origin: package::Origin.Git{ url: url.clone(), version: own version, hash: own hash },
+        at: at,
+        table_start: 0,
+        table_end: 0,
+    }
+    let result: ?package::Fetched!std::IoError = (own r).for_add(own where, mut pins, mut diags, io)
+    if result.error != null {
+        return add_io(result.error)
+    }
+    return result
+}
+
+fn valid_add_text(text: String) bool {
+    for ch in text.bytes() {
+        if ch < 32 || ch == 127 || ch == '"' || ch == '\\' {
+            return false
+        }
+    }
+    return true
+}
+
+fn (said: mut Said)->add_diagnostics(diags: mut diag::DiagnosticList) {
+    diags->render_captured(mut said.err)
+    said.status = 1
+}
+
+fn add_io(error: std::IoError) host::FileFailure {
+    return host::FileFailure{ doing: null, cause: host::Cause.of(error) }
+}
+
+fn inspect_dependency(
+    manifest: package::Manifest,
+    asked: package::Require,
+    pins: mut package::Pins,
+    diags: mut diag::DiagnosticList,
+    said: mut Said,
+    io: std::Io,
+) !host::FileFailure {
+    let graph: package::Resolved!std::IoError = manifest.clone().resolve(mut pins, mut diags, io)
+    if graph.error != null {
+        return add_io(graph.error)
+    }
+    if graph.failed {
+        said->add_diagnostics(mut diags)
+        return
+    }
+    said.err->append(package::override_notes(graph.found))
+    for dep in graph.found {
+        if dep.manifest.name != asked.name {
+            continue
+        }
+        let local: ?String = dep.package.local
+        if local != null {
+            said.out->append("${asked.name}: ${local}\n")
+            return
+        }
+        let newest: package::Latest!std::IoError = package::latest(asked.url(), io)
+        if newest.error != null {
+            return add_io(newest.error)
+        }
+        let version: String
+        match newest {
+            package::Latest.Version => version = newest.version.clone()
+            package::Latest.Untagged => version = "none"
+            package::Latest.Offline => version = "unknown: offline"
+        }
+        said.out->append(
+            "${asked.name}: requested ${asked.version()}, selected ${dep.manifest.version}, newest ${version}\n",
+        )
+        return
+    }
+    panic("resolved graph omitted a direct dependency")
+}
+
+fn add_library(
+    dir: String,
+    manifest: package::Manifest,
+    label: String,
+    local: bool,
+    said: mut Said,
+    io: std::Io,
+) bool!host::FileFailure {
+    let info: ?fs::Stat!std::IoError = fs::stat(package::join(dir, "src"), io)
+    if info.error != null {
+        return add_io(info.error)
+    }
+    if info == null || info.kind != fs::Kind.Dir {
+        said->refuse(
+            "`${manifest.name}` ${manifest.version} has no `src/` directory; add a package with `kova.toml` and `src/`",
+        )
+        return false
+    }
+    var ignored = diag::DiagnosticList{ .. }
+    let files: List<package::File>!std::IoError = package::dependency_root_files(
+        dir,
+        manifest,
+        mut ignored,
+        io,
+    )
+    if files.error != null {
+        return add_io(files.error)
+    }
+    let loaded: Read!std::IoError = read_sources(dir, files, package::Local{ .. }, [], false, io)
+    if loaded.error != null {
+        return add_io(loaded.error)
+    }
+    var sources: Read = own loaded
+    var all_tokens = List<List<lexer::Token>>.new()
+    var declared = parser::Habits.new()
+    for source in sources.sources {
+        let tokens: List<lexer::Token> = lexer::tokenize(source.text).tokens
+        declared->merge(parser::declared_habits(source.text, tokens))
+        all_tokens->push(own tokens)
+    }
+    var workspace = parser::ParseWorkspace.new()
+    for i in 0..<sources.sources.len() {
+        let parsed: ast::File!parser::Error = workspace->parse(
+            mut sources.sources[i],
+            mut all_tokens[i],
+            mut ignored,
+            false,
+            declared,
+            false,
+            io,
+        )
+        if parsed.error != null {
+            continue
+        }
+        let source: diag::Source = sources.sources[i]
+        for decl in parsed.decls {
+            match decl {
+                ast::Decl.Func => {
+                    let f: ast::Fn = decl.value
+                    if f.owner == null && f.name.text(source) == "main" {
+                        let line: u32 = source.line_col(f.name.start).line
+                        let advice: String
+                        if local {
+                            advice = "Move the program to `cmd/` in the local package, or use another directory."
+                        } else {
+                            advice = "Use a version without a root `main`, or put the program in `cmd/` beside its library."
+                        }
+                        said->refuse(
+                            "`${label}${source.name}:${line}` declares `main`; a dependency must be a library. ${advice}",
+                        )
+                        return false
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return true
+}
+
+fn same_dependency(node: package::Node, old: ?package::Require, said: mut Said) bool {
+    if old == null {
+        return false
+    }
+    let origin: package::NodeOrigin = node.origin
+    match origin {
+        package::NodeOrigin.Path => return old.is_path() && old.path() == origin.path
+        package::NodeOrigin.Git => {
+            if old.is_path() {
+                return false
+            }
+            if old.url() != origin.url {
+                said->refuse(
+                    "`${node.name}` is already fetched from `${old.url()}`, not `${origin.url}`; a build has one copy of each package, so a fork needs its own name",
+                )
+                return false
+            }
+            return old.version() == node.version && (old.pin() ?? "") == origin.hash
+        }
+    }
+}
+
+fn write_add_manifest(
+    dir: host::WrittenDir,
+    root: String,
+    actual: String,
+    original: String,
+    proposed: String,
+    io: std::Io,
+) bool!host::FileFailure {
+    let manifest_dir: String = path::dirname(actual)
+    let name: String = path::basename(actual)
+    let doing = host::Doing.WriteSource{ file: "kova.toml", dir: manifest_dir.clone() }
+    try check_output_stop(doing, io)
+    let temporary: String = output_nonce(io)
+    let created: host::RewriteFile!host::SystemError = dir.create_rewrite(name, temporary)
+    if created.error != null {
+        // The old target may have gone or been relinked before we could stage.
+        if !try manifest_unchanged(dir, root, actual, original, io) {
+            return false
+        }
+        return host::FileFailure{ doing: own doing, cause: host::Cause.system(created.error) }
+    }
+    let saved: !host::SystemError = save_rewrite(own created, proposed, sync_rewrite)
+    let published: bool!host::FileFailure
+    if saved.error != null {
+        published = host::FileFailure{
+            doing: doing.clone(),
+            cause: host::Cause.system(saved.error),
+        }
+    } else {
+        published = publish_add_manifest(dir, root, actual, original, name, temporary, doing, io)
+    }
+    if dir.remove(temporary, false).error != null {}
+    if published.error != null {
+        return published.error
+    }
+    return published
+}
+
+fn publish_add_manifest(
+    dir: host::WrittenDir,
+    root: String,
+    actual: String,
+    original: String,
+    name: String,
+    temporary: String,
+    doing: host::Doing,
+    io: std::Io,
+) bool!host::FileFailure {
+    try check_output_stop(doing, io)
+    if !try manifest_unchanged(dir, root, actual, original, io) {
+        return false
+    }
+    // No path lookup at publication. An uncooperative writer can still change
+    // a name or its bytes between the check and this rename.
+    let moved: !host::SystemError = dir.transfer(temporary, dir, name, false)
+    if moved.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(moved.error) }
+    }
+    return true
+}
+
+fn manifest_unchanged(
+    dir: host::WrittenDir,
+    root: String,
+    actual: String,
+    original: String,
+    io: std::Io,
+) bool!host::FileFailure {
+    let p: String = package::join(root, "kova.toml")
+    let reading = host::Doing.ReadPackage{ path: root.clone() }
+    let still: ?String!std::IoError = fs::realpath(p, io)
+    if still.error != null {
+        return host::FileFailure.at(reading, still.error)
+    }
+    if still == null || still != actual {
+        return false
+    }
+    let now: String!std::IoError = package::read_file(p, io)
+    if now.error == std::IoError.NotFound {
+        return false
+    }
+    if now.error != null {
+        return host::FileFailure.at(reading, now.error)
+    }
+    return now == original && dir.matches_path(path::dirname(actual))
+}
+
+fn add_manifest_edit(
+    manifest: package::Manifest,
+    old: ?package::Require,
+    node: package::Node,
+) String {
+    let text: String = manifest.src.text
+    let value: String = node.table()
+    if old != null {
+        return "${text[..<usize(old.table_start)]}${value}${text[usize(old.table_end)..]}"
+    }
+    let deps: ?usize = manifest.deps_end
+    let at: usize = deps ?? text.len()
+    let first_line: usize = text.index_of("\n") ?? 0
+    let nl: String
+    if first_line > 0 && text[first_line - 1] == '\r' {
+        nl = "\r\n"
+    } else {
+        nl = "\n"
+    }
+    var out: String = text[..<at].clone()
+    if at > 0 && text[at - 1] != '\n' {
+        out->append(nl)
+    }
+    if deps == null {
+        out->append("${nl}[deps]${nl}")
+    }
+    out->append("${node.name} = ${value}${nl}${text[at..]}")
+    return out
+}

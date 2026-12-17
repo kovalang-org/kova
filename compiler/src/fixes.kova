@@ -1,0 +1,292 @@
+//! Check each proposed diagnostic edit in isolation. A trial sees only that
+//! edit's overlays; it never writes to the source tree or publishes its work
+//! as the package being built.
+
+import std
+import kova_selfhost::diag
+import kova_selfhost::host
+
+pub struct FixSnapshot {
+    /// Printed order, with development warning flags even for a release check.
+    pub diags: List<diag::Diagnostic>,
+    pub sources: List<diag::Source>,
+    /// Whether an isolated numeric cast was reached and checked.
+    pub cast_checked: bool = false,
+}
+
+pub interface EditRechecker {
+    /// Checks with formatting reported, no C output, and no source writes.
+    /// Result sources retain the edited bytes for diagnostic placement.
+    fn (checker: mut Self)->recheck(
+        inputs: SourceInputs,
+        io: std::Io,
+    ) ?FixSnapshot!host::FileFailure
+}
+
+pub struct FixOptions {
+    /// With no report, run only the tentative trials needed by normal checks.
+    pub report: bool = false,
+    pub release: bool = false,
+}
+
+pub enum FixError implements std::Error {
+    Uncheckable,
+    CheckFailed {
+        cause: host::FileFailure,
+    },
+}
+
+/// Removes tentative edits that don't pass their trial. With `report`, also
+/// replays non-tentative edits and returns the `--fixes` report to append after
+/// rendering the original diagnostics. All retained source text is per trial.
+pub fn (before: mut FixSnapshot)->check_fixes(
+    checker: mut EditRechecker,
+    options: FixOptions,
+    io: std::Io,
+) String!FixError {
+    var report = ""
+    var apart = false
+    for i in 0..<before.diags.len() {
+        let d: diag::Diagnostic = before.diags[i]
+        let verified: bool = d.verify_edit != diag::VerifyEdit.None
+        if d.edit.len() == 0 || (!options.report && !verified) {
+            continue
+        }
+        let overlays: ?SourceInputs = before.overlays_for(d)
+        if overlays == null {
+            continue
+        }
+        let checked: ?FixSnapshot!host::FileFailure = checker->recheck(overlays, io)
+        if checked.error != null {
+            return FixError.CheckFailed{ cause: checked.error.clone() }
+        }
+        if checked == null || checked.source_named(d.file) == null {
+            if !verified {
+                return FixError.Uncheckable
+            }
+            before.diags[i].edit = List<diag::Piece>.new()
+            continue
+        }
+        let delta: FixDelta = before.trial_delta(i, checked, overlays)
+        let failed: ?usize = delta.first_error
+        if verified && failed != null {
+            before->reject_fix(i, checked.diags[failed])
+            continue
+        }
+        if d.verify_edit == diag::VerifyEdit.NumericCast && !checked.cast_checked {
+            before.diags[i].edit = List<diag::Piece>.new()
+            continue
+        }
+        if options.report {
+            if report == "" || apart {
+                report->append("\n")
+            }
+            apart = delta.left.len() > 0
+            append_trial_report(mut report, d, checked, delta.left, options.release)
+        }
+    }
+    return report
+}
+
+fn (snapshot: FixSnapshot).source_named(name: String) ?diag::Source in snapshot {
+    for i in 0..<snapshot.sources.len() {
+        if snapshot.sources[i].name == name {
+            return snapshot.sources[i]
+        }
+    }
+    return null
+}
+
+fn (snapshot: FixSnapshot).overlays_for(d: diag::Diagnostic) ?SourceInputs {
+    let source: ?diag::Source = snapshot.source_named(d.file)
+    if source == null || source.in_dependency() {
+        return null
+    }
+    let cast: ?u32
+    if d.verify_edit == diag::VerifyEdit.NumericCast {
+        let insert: usize
+        if d.edit.len() == 2 {
+            insert = d.edit[0].text.len()
+        } else {
+            insert = 0
+        }
+        cast = d.edit[d.edit.len() - 1].start + u32(insert)
+    } else {
+        cast = null
+    }
+    var inputs = SourceInputs{ .. }
+    inputs.replaced->push(fix_overlay(source, d, cast))
+    for piece in d.edit {
+        let file: ?String = piece.file
+        if file == null || inputs.replacement(file) != null {
+            continue
+        }
+        let other: ?diag::Source = snapshot.source_named(file)
+        if other == null || other.in_dependency() {
+            return null
+        }
+        inputs.replaced->push(fix_overlay(other, d, null))
+    }
+    return inputs
+}
+
+fn fix_overlay(src: diag::Source, d: diag::Diagnostic, cast: ?u32) ReplacedSource {
+    let pieces: List<diag::Piece> = diag::pieces_in(d.edit, d.file, src.name)
+    return ReplacedSource{
+        file: src.name.clone(),
+        text: diag::apply_edit(src.text, pieces),
+        edit: own pieces,
+        cast_at: cast,
+    }
+}
+
+struct FixDelta {
+    left: List<usize> = List<usize>.new(),
+    first_error: ?usize = null,
+}
+
+fn (before: FixSnapshot).trial_delta(
+    tried: usize,
+    after: FixSnapshot,
+    inputs: SourceInputs,
+) FixDelta {
+    var delta = FixDelta{ .. }
+    var matched = List<bool>.filled(before.diags.len(), false)
+    // The proposal is meant to remove this diagnostic even if another
+    // diagnostic at the same site can still be matched.
+    matched[tried] = true
+    for i, d in after.diags {
+        let coords: diag::LineCol = diag::LineCol{ line: d.line, col: d.col }
+        let overlay: ?ReplacedSource = inputs.replacement(d.file)
+        let original: ?diag::LineCol
+        if overlay != null && overlay.edit.len() != 0 {
+            original = before.rebase_fix_site(after, d, overlay.edit)
+        } else {
+            original = coords
+        }
+        if original != null && before.match_fix_site(d, original, mut matched) {
+            continue
+        }
+        if delta.first_error == null && !d.warning && d.name != "format" {
+            delta.first_error = i
+        }
+        delta.left->push(i)
+    }
+    return delta
+}
+
+/// Null where the error's cause was part of the edit: it must count even if
+/// the old text had the same diagnostic elsewhere at the same mapped site.
+fn (before: FixSnapshot).rebase_fix_site(
+    after: FixSnapshot,
+    d: diag::Diagnostic,
+    pieces: []diag::Piece,
+) ?diag::LineCol {
+    let was: ?diag::Source = before.source_named(d.file)
+    let now: ?diag::Source = after.source_named(d.file)
+    if was == null || now == null {
+        panic("a fix recheck omitted an edited source")
+    }
+    let cause: ?u32 = d.cause
+    if cause != null {
+        let from: u32 = diag::edited_from(cause, pieces)
+        for p in pieces {
+            if p.start <= from && from <= p.end {
+                return null
+            }
+        }
+    }
+    let offset: u32 = diag::edited_from(apply_offset(now, d), pieces)
+    return was.line_col(offset)
+}
+
+fn (before: FixSnapshot).match_fix_site(
+    d: diag::Diagnostic,
+    coords: diag::LineCol,
+    matched: mut []bool,
+) bool {
+    for i, old in before.diags {
+        if (
+            !matched[i]
+            && old.file == d.file
+            && old.name == d.name
+            && old.line == coords.line
+            && old.col == coords.col
+        ) {
+            matched[i] = true
+            return true
+        }
+    }
+    return false
+}
+
+fn (before: mut FixSnapshot)->reject_fix(index: usize, why: diag::Diagnostic) {
+    let d: diag::Diagnostic = before.diags[index]
+    let cast_choice: bool = (
+        d.verify_edit == diag::VerifyEdit.NumericCast && why.name == "cast-choice"
+    )
+    let module_dot: bool = d.name == "module-dot"
+    let bad_import: bool = module_dot && why.name == "unknown-module"
+    let unknown_type: bool = module_dot && why.name == "unknown-type"
+    let lead: String
+    if cast_choice || bad_import || unknown_type {
+        lead = ""
+    } else {
+        lead = "the proposed edit still fails: "
+    }
+    let message = "${d.message}; ${lead}${why.message}"
+    let advice: ?String
+    if bad_import {
+        advice = "check the module path, then use its imported name before `::`"
+    } else if why.fix != null {
+        advice = why.fix.clone()
+    } else if unknown_type {
+        advice = "choose a type the module defines and write it after the imported module's name and `::`"
+    } else {
+        advice = null
+    }
+    before.diags[index].edit = List<diag::Piece>.new()
+    before.diags[index].message = own message
+    before.diags[index].fix = own advice
+    if why.fix != null && !bad_import {
+        before.diags[index].detail = why.detail.clone()
+    } else {
+        before.diags[index].detail = null
+    }
+}
+
+fn append_trial_report(
+    report: mut String,
+    d: diag::Diagnostic,
+    after: FixSnapshot,
+    left: []usize,
+    release: bool,
+) {
+    report->append("fix of ${d.file}:${d.line}:${d.col} [${d.name}]: ")
+    if left.len() == 0 {
+        report->append("clean\n")
+        return
+    }
+    if left.len() == 1 {
+        report->append("1 error, placed in the edited file\n")
+    } else {
+        report->append("${left.len()} errors, placed in the edited file\n")
+    }
+    for i, slot in left {
+        if i > 0 {
+            report->append("\n")
+        }
+        let x: diag::Diagnostic = after.diags[slot]
+        let src: ?diag::Source = after.source_named(x.file)
+        if src == null {
+            panic("no source for a diagnostic from a fix recheck")
+        }
+        if release && x.warning {
+            var shown: diag::Diagnostic = x.clone()
+            shown.warning = false
+            diag::render_one(mut report, shown, src.line_text(x.line))
+        } else {
+            diag::render_one(mut report, x, src.line_text(x.line))
+        }
+    }
+}

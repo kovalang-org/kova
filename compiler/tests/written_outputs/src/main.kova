@@ -1,18 +1,23 @@
-//! Runs `kova init` as the command does, and compares it with the existing
-//! compiler's run of the same command line on the same directory: its exit
+//! Compares edits, init, add and build publication with the existing compiler's run
+//! of the same command line on the same directory: its exit
 //! status, each output stream and the files it leaves, byte for byte.
 
 import std
+import std::env
 import std::fs
 import std::process
 import std::stderr
 import std::stdout
 import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::target
 
 /// `written_outputs init [FOLDER] [--name=NAME]`: `kova init`'s command line,
 /// run here.
-/// `written_outputs receipt KOVA CASES`: for each directory of `CASES` (in
-/// name order), its `args`, a command line a line each, run by `KOVA` in its
+/// `written_outputs receipt KOVA INPUT`: for each directory of `INPUT/cases` (in
+/// name order), its `args`, NUL-separated words, run by `KOVA` in its
 /// `zig/work` and by this program in its `kova/work`, two copies of one tree;
 /// a row with a `skip_<row>` file, which says why, is counted, not compared.
 /// Fails if a row is unmatched.
@@ -20,23 +25,45 @@ fn main(args: []String, io: std::Io) u8 {
     if args.len() > 1 && args[1] == "init" && args.len() <= 4 {
         return init(args[2..], io)
     }
+    if args.len() == 3 && args[1] == "add" {
+        return say(kova_selfhost::add_package(args[2], io), io)
+    }
+    if args.len() > 1 && args[1] == "check" {
+        return say(check_edits(args[2..], io), io)
+    }
+    if args.len() > 1 && args[1] == "build" {
+        return build(args[2..], io)
+    }
     if args.len() == 4 && args[1] == "receipt" {
-        let tally: Tally!std::IoError = receipt(args[2], args[3], io)
+        let tally: Receipt!std::IoError = receipt(args[2], args[3], io)
         if tally.error != null {
             stderr::print("receipt: ${tally.error}\n", io)
             return 1
         }
-        let t: Tally = tally
-        if stdout::print("${t.line("init")}\n", io).error != null {
+        let t: Receipt = tally
+        if (
+            stdout::print(
+                "${t.init.line("init")}\n${t.build.line("build publication")}\n${t.add.line("add")}\n${t.apply.line("apply")}\n${t.fixes.line("fixes")}\n",
+                io,
+            ).error
+            != null
+        ) {
             return 1
         }
-        if t.unmatched != 0 {
+        if (
+            t.init.unmatched
+                + t.build.unmatched
+                + t.add.unmatched
+                + t.apply.unmatched
+                + t.fixes.unmatched
+            != 0
+        ) {
             return 1
         }
         return 0
     }
     stderr::print(
-        "usage: written_outputs init [FOLDER] [--name=NAME] | written_outputs receipt KOVA CASES\n",
+        "usage: written_outputs init [FOLDER] [--name=NAME] | written_outputs receipt KOVA INPUT\n",
         io,
     )
     return 2
@@ -53,12 +80,80 @@ fn init(words: []String, io: std::Io) u8 {
             folder = word.clone()
         }
     }
-    let said: kova_selfhost::Said = kova_selfhost::init_package(folder, name, io)
+    return say(kova_selfhost::init_package(folder, name, std::Stop.new(), io), io)
+}
+
+fn say(said: kova_selfhost::Said, io: std::Io) u8 {
     if stdout::print(said.out, io).error != null {
         return 1
     }
     stderr::print(said.err, io)
     return said.status
+}
+
+/// The product is an executable built by the reference compiler.
+/// This adapter exercises publication, not code generation.
+fn build(words: []String, io: std::Io) u8 {
+    var dest: ?String = null
+    for word in words {
+        if word.starts_with("--out-dir=") {
+            dest = word["--out-dir=".len()..].clone()
+        }
+    }
+    let product: String = env::get("KOVA_WRITTEN_PRODUCT", io) ?? ""
+    let local: target::Target = (
+        target::Target.parse(c_build::host_target().name()) ?? target::LINUX_X86_64
+    )
+    let prepared: kova_selfhost::BuildOutputs!host::FileFailure = kova_selfhost::BuildOutputs.prepare(
+        ".",
+        dest,
+        local,
+        local,
+        false,
+        core::Sanitizer.None,
+        ["sample"],
+        std::Stop.new(),
+        io,
+    )
+    if prepared.error != null {
+        stderr::print(prepared.error.message("build"), io)
+        return 1
+    }
+    var outputs: kova_selfhost::BuildOutputs = own prepared
+    var report = ""
+    let staged: !std::IoError = stage_product(product, outputs.staged(0), io)
+    if staged.error != null {
+        (own outputs).finish()
+        stderr::print("could not stage the receipt product: ${staged.error}\n", io)
+        return 2
+    }
+    let published: !host::FileFailure = outputs->publish(mut report, std::Stop.new(), io)
+    if published.error != null {
+        (own outputs).finish()
+        stderr::print("${report}${published.error.message("build")}", io)
+        return 1
+    }
+    let paths: String = outputs.paths()
+    (own outputs).finish()
+    if stdout::print(paths, io).error != null {
+        return 1
+    }
+    return 0
+}
+
+fn stage_product(product: String, path: String, io: std::Io) !std::IoError {
+    let bytes: String = try load(product, io)
+    var file: fs::FileWriter = try fs::FileWriter.open_mode(path, fs::IfExists.Fail, 0o777, io)
+    try file->write(bytes, io)
+    try file.sync(io)
+}
+
+struct Receipt {
+    init: Tally = Tally{ .. },
+    build: Tally = Tally{ .. },
+    add: Tally = Tally{ .. },
+    apply: Tally = Tally{ .. },
+    fixes: Tally = Tally{ .. },
 }
 
 /// Row tallies for the receipt.
@@ -73,18 +168,50 @@ fn (t: Tally).line(what: String) String {
     return "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
 }
 
-fn receipt(kova: String, cases: String, io: std::Io) Tally!std::IoError {
+fn (t: mut Tally)->add(other: Tally) {
+    t.expected += other.expected
+    t.matched += other.matched
+    t.skipped += other.skipped
+    t.unmatched += other.unmatched
+}
+
+fn receipt(kova: String, input: String, io: std::Io) Receipt!std::IoError {
     let me: String = try process::executable(io)
-    var tally = Tally{ .. }
+    let reference: process::Output = try run(
+        kova,
+        ["build", "--out-dir=../built", "sample.kova"],
+        "${input}/product",
+        null,
+        [],
+        io,
+    )
+    if reference.exit != process::Exit.Exited{ code: 0 } {
+        stderr::print("could not build the receipt product: ${reference.stderr}\n", io)
+        return std::IoError.Other
+    }
+    let product: ?String = try fs::realpath("${input}/product/built/sample", io)
+    if product == null {
+        return std::IoError.NotFound
+    }
+    var totals = Receipt{ .. }
+    let cases = "${input}/cases"
     let listed: ?List<fs::DirEntry> = try fs::readdir(cases, io)
     if listed == null {
         return std::IoError.NotFound
     }
+    let git_env: List<String> = command_line(try load("${input}/git-env", io))
     for entry in listed {
         let case = "${cases}/${entry.name}"
         let words: List<String> = command_line(try load("${case}/args", io))
-        let zig: process::Output = try run(kova, words, "${case}/zig", io)
-        let ours: process::Output = try run(me, words, "${case}/kova", io)
+        let env_words: usize
+        if entry.name.starts_with("add_git_") {
+            env_words = git_env.len()
+        } else {
+            env_words = 0
+        }
+        let git_words: []String = git_env[..<env_words]
+        let zig: process::Output = try run(kova, words, "${case}/zig", null, git_words, io)
+        let ours: process::Output = try run(me, words, "${case}/kova", product, git_words, io)
         let zig_root: String = (try fs::realpath("${case}/zig", io)) ?? ""
         let our_root: String = (try fs::realpath("${case}/kova", io)) ?? ""
         // Each case's rows: exit status, output, error output and the files left.
@@ -101,12 +228,41 @@ fn receipt(kova: String, cases: String, io: std::Io) Tally!std::IoError {
             rooted(ours.stderr, our_root),
             try tree("${case}/kova", io),
         ]
+        let want_pin = "${case}/want-pin"
+        let exit_ok: bool
+        let pin_ok: bool
+        if (try fs::stat(want_pin, io)) != null {
+            let url: String = try load(want_pin, io)
+            exit_ok = (
+                zig.exit == process::Exit.Exited{ code: 0 }
+                && ours.exit == process::Exit.Exited{ code: 0 }
+            )
+            pin_ok = (
+                try has_git_pin("${case}/zig", url, io) && try has_git_pin("${case}/kova", url, io)
+            )
+        } else {
+            exit_ok = true
+            pin_ok = true
+        }
+        var tally = Tally{ .. }
         for i, row in rows {
             tally.expected += 1
             let skip = "${case}/skip_${row}"
             if (try fs::stat(skip, io)) != null {
                 tally.skipped += 1
                 try stdout::print("skip ${entry.name} ${row}: ${try load(skip, io)}", io)
+            } else if row == "exit" && !exit_ok {
+                tally.unmatched += 1
+                try stdout::print(
+                    "${entry.name}: expected both commands to exit zero\n--- zig: ${zig.exit}\n${theirs[2]}--- kova: ${ours.exit}\n${mine[2]}",
+                    io,
+                )
+            } else if row == "files" && !pin_ok {
+                tally.unmatched += 1
+                try stdout::print(
+                    "${entry.name}: expected both commands to write the Git pin\n",
+                    io,
+                )
             } else if theirs[i] == mine[i] {
                 tally.matched += 1
             } else {
@@ -117,27 +273,75 @@ fn receipt(kova: String, cases: String, io: std::Io) Tally!std::IoError {
                 )
             }
         }
+        match words[0] {
+            "init" => totals.init->add(tally)
+            "build" => totals.build->add(tally)
+            "add" => totals.add->add(tally)
+            "check" => {
+                if entry.name.starts_with("apply_") {
+                    totals.apply->add(tally)
+                } else {
+                    totals.fixes->add(tally)
+                }
+            }
+            _ => return std::IoError.Other
+        }
     }
-    return tally
+    return totals
 }
 
-/// `args`'s lines: a line each, an empty one an empty word.
+fn has_git_pin(dir: String, url: String, io: std::Io) bool!std::IoError {
+    let text: String = try load("${dir}/work/kova.toml", io)
+    // Check the selected dependency and its 32-byte content hash; the files
+    // row also compares the complete manifest and hence the exact hash.
+    let start = "lib = { git = \"${url}\", version = \"1.0.0\", hash = \"b3:"
+    for line in text.split("\n") {
+        if line.starts_with(start) && line.ends_with("\" }") {
+            let hash: String = line[start.len()..<(line.len() - 3)]
+            if hash.len() != 64 {
+                return false
+            }
+            for c in hash.bytes() {
+                if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
 fn command_line(text: String) List<String> {
     var words = List<String>.new()
-    var end: usize = text.len()
-    if text.ends_with("\n") {
-        end -= 1
-    }
-    for line in text[..<end].split("\n") {
+    for line in text.split("\0") {
         words->push(line.clone())
     }
     return words
 }
 
 /// Runs `program` with `words` in `dir`'s `work`.
-fn run(program: String, words: []String, dir: String, io: std::Io) process::Output!std::IoError {
+fn run(
+    program: String,
+    words: []String,
+    dir: String,
+    product: ?String,
+    git_env: []String,
+    io: std::Io,
+) process::Output!std::IoError {
     var command = process::Command.new(program, words)
+    if git_env.len() != 0 {
+        command.env->clear()
+        command.env->put("PATH", env::get("PATH", io) ?? "/usr/bin:/bin")
+        for i in 0..<(git_env.len() / 2) {
+            command.env->put(git_env[2 * i], git_env[2 * i + 1])
+        }
+    }
     command.cwd = "${dir}/work"
+    command.env->put("XDG_CACHE_HOME", "${dir}-cache")
+    if product != null {
+        command.env->put("KOVA_WRITTEN_PRODUCT", product)
+    }
     return try command.run(process::Stdin.Empty, io)
 }
 

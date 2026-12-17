@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -348,6 +349,7 @@ size_t kova_host_errno_name(int32_t err, uint8_t *out, size_t out_len) {
         KOVA_HOST_ERRNO(TXTBSY)
         KOVA_HOST_ERRNO(FBIG)
         KOVA_HOST_ERRNO(NOSPC)
+        KOVA_HOST_ERRNO(DQUOT)
         KOVA_HOST_ERRNO(SPIPE)
         KOVA_HOST_ERRNO(ROFS)
         KOVA_HOST_ERRNO(MLINK)
@@ -1372,6 +1374,88 @@ int32_t kova_host_machine(void) {
 #else
     return arch;
 #endif
+}
+
+int32_t kova_host_open_dir(int32_t parent, const char *name) {
+    const int flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC;
+    int fd = parent < 0 ? open(name, flags) : openat(parent, name, flags | O_NOFOLLOW);
+    return fd < 0 ? -errno : fd;
+}
+
+int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode) {
+    return mkdirat(dir, name, (mode_t)mode) == 0 ? 0 : errno;
+}
+
+int32_t kova_host_try_dir_lock(int32_t fd) {
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) return 0;
+    return errno == EWOULDBLOCK || errno == EINTR ? -1 : errno;
+}
+
+bool kova_host_same_dir(int32_t fd, const char *path) {
+    struct stat opened, named;
+    return fstat(fd, &opened) == 0 && stat(path, &named) == 0 &&
+           opened.st_dev == named.st_dev && opened.st_ino == named.st_ino;
+}
+
+bool kova_host_is_dir_at(int32_t fd, const char *name) {
+    struct stat st;
+    return fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISDIR(st.st_mode);
+}
+
+int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link) {
+    int rc = link ? linkat(from, name, to, target, 0) : renameat(from, name, to, target);
+    return rc == 0 ? 0 : errno;
+}
+
+int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir) {
+    return unlinkat(fd, name, dir ? AT_REMOVEDIR : 0) == 0 ? 0 : errno;
+}
+
+// Empty a private staging tree using only opened directories. Never descend into a link.
+void kova_host_clear_dir(int32_t fd) {
+    int scan = kova_host_open_dir(fd, ".");
+    if (scan < 0) return;
+    DIR *dir = fdopendir(scan);
+    if (dir == NULL) {
+        close(scan);
+        return;
+    }
+    struct dirent *entry;
+    while ((entry = readdir(dir)) != NULL) {
+        const char *name = entry->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+        if (unlinkat(fd, name, 0) == 0) continue;
+        int child = kova_host_open_dir(fd, name);
+        if (child < 0) continue;
+        kova_host_clear_dir(child);
+        close(child);
+        unlinkat(fd, name, AT_REMOVEDIR);
+    }
+    closedir(dir);
+}
+
+int32_t kova_host_open_rewrite(int32_t dir, const char *source, const char *staged) {
+    if (dir < 0) dir = AT_FDCWD;
+    struct stat st;
+    if (fstatat(dir, source, &st, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
+    if (S_ISLNK(st.st_mode)) return -ELOOP;
+    const mode_t mode = st.st_mode & 07777;
+    int fd;
+    do fd = openat(dir, staged, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, mode);
+    while (fd < 0 && errno == EINTR);
+    if (fd < 0) return -errno;
+    if (fchmod(fd, mode) == 0) return fd;
+    const int err = errno;
+    close(fd);
+    unlinkat(dir, staged, 0);
+    return -err;
+}
+
+int32_t kova_host_sync_file(int32_t fd) {
+    int result;
+    do result = fsync(fd);
+    while (result != 0 && errno == EINTR);
+    return result == 0 ? 0 : errno;
 }
 
 int32_t kova_host_open_read(const uint8_t *path, size_t path_len) {

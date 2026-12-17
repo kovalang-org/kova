@@ -1,0 +1,221 @@
+//! Standalone parser cases exercise the real edit and publication paths
+//! without the semantic checker. Only cases whose diagnostics come from the
+//! parser or formatter belong here.
+
+import std
+import kova_selfhost
+import kova_selfhost::ast
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::parser
+
+enum CheckMode implements std::Equality {
+    Report,
+    Write,
+}
+
+struct ParsedCheck {
+    snapshot: kova_selfhost::FixSnapshot,
+    unparsed: List<String>,
+}
+
+struct ParserRechecker implements kova_selfhost::EditRechecker {
+    file: String,
+    checked: usize = 0,
+}
+
+fn (c: mut ParserRechecker)->recheck(
+    inputs: kova_selfhost::SourceInputs,
+    io: std::Io,
+) ?kova_selfhost::FixSnapshot!host::FileFailure {
+    c.checked += 1
+    let result: ParsedCheck = try parsed_check(c.file, inputs, CheckMode.Report, io)
+    return result.snapshot
+}
+
+fn parsed_check(
+    file: String,
+    inputs: kova_selfhost::SourceInputs,
+    mode: CheckMode,
+    io: std::Io,
+) ParsedCheck!host::FileFailure {
+    let files: [1]package::File = [
+        package::File{
+            path: file.clone(),
+            read: file.clone(),
+            module: "",
+            root: true,
+            package: null,
+            ..
+        },
+    ]
+    let result: kova_selfhost::Read!std::IoError = kova_selfhost::read_sources_with(
+        ".",
+        files,
+        package::Local{ .. },
+        [],
+        false,
+        inputs,
+        io,
+    )
+    if result.error != null {
+        return host::FileFailure.at(host::Doing.ReadSource{ path: file }, result.error)
+    }
+    var read: kova_selfhost::Read = own result
+    var ds = diag::DiagnosticList{ .. }
+    let parsed: ast::File!parser::Error = parser::parse(mut read.sources[0], mut ds, io)
+    var unparsed = List<String>.new()
+    if ds.items.len() != 0 || parsed.error != null {
+        unparsed->push(file.clone())
+    } else {
+        let format: parser::Outcome = parser::format_checked(mut read.sources[0], parsed, io)
+        match format {
+            parser::Outcome.Changed => {
+                if mode == CheckMode.Report {
+                    kova_selfhost::report_unformatted(read.sources[0], format.src.text, mut ds)
+                } else {
+                    try kova_selfhost::write_sources(
+                        ".",
+                        [
+                            kova_selfhost::SourceRewrite{
+                                sub_path: file.clone(),
+                                name: file.clone(),
+                                text: format.src.text.clone(),
+                            },
+                        ],
+                        std::Stop.new(),
+                        io,
+                    )
+                    read.sources[0] = format.src.clone()
+                }
+            }
+            parser::Outcome.Unchanged => {}
+            _ => panic("formatter refused a receipt input")
+        }
+    }
+    diag::sort(mut ds.items)
+    diag::drop_hidden(mut ds.items)
+    return ParsedCheck{
+        snapshot: kova_selfhost::FixSnapshot{ diags: own ds.items, sources: own read.sources, .. },
+        unparsed: own unparsed,
+    }
+}
+
+fn check_edits(words: []String, io: std::Io) kova_selfhost::Said {
+    var mode = CheckMode.Write
+    var release = false
+    var file = ""
+    var codes = List<String>.new()
+    for word in words {
+        if word == "--release" {
+            mode = CheckMode.Report
+            release = true
+        } else if word.starts_with("--apply=") {
+            for code in word["--apply=".len()..].split(",") {
+                codes->push(code.clone())
+            }
+        } else if word != "--fixes" {
+            file = word.clone()
+        }
+    }
+    var checker = ParserRechecker{ file: file.clone(), .. }
+    if codes.len() == 0 {
+        return checker->replay_fixes(mode, release, io)
+    }
+    var passes: kova_selfhost::ApplyPasses = kova_selfhost::ApplyPasses.new(own codes)
+    for {
+        let result: ParsedCheck!host::FileFailure = parsed_check(
+            file,
+            kova_selfhost::SourceInputs.new(),
+            mode,
+            io,
+        )
+        if result.error != null {
+            return kova_selfhost::Said{ err: result.error.message("check"), status: 1, .. }
+        }
+        var snapshot: kova_selfhost::FixSnapshot = own result.snapshot
+        let trial: String!kova_selfhost::FixError = snapshot->check_fixes(
+            mut checker,
+            kova_selfhost::FixOptions{ release: release, .. },
+            io,
+        )
+        if trial.error != null {
+            return kova_selfhost::Said{ err: "receipt could not recheck a fix\n", status: 1, .. }
+        }
+        let step: kova_selfhost::ApplyStep = passes->advance(
+            own snapshot.diags,
+            snapshot.sources,
+            own result.unparsed,
+        )
+        match step {
+            kova_selfhost::ApplyStep.Write => {
+                var written = List<kova_selfhost::SourceRewrite>.new()
+                for source in step.files {
+                    written->push(
+                        kova_selfhost::SourceRewrite{
+                            sub_path: source.file.clone(),
+                            name: source.file.clone(),
+                            text: source.text.clone(),
+                        },
+                    )
+                }
+                let saved: !host::FileFailure = kova_selfhost::write_sources(
+                    ".",
+                    written,
+                    std::Stop.new(),
+                    io,
+                )
+                if saved.error != null {
+                    return kova_selfhost::Said{ err: saved.error.message("check"), status: 1, .. }
+                }
+            }
+            kova_selfhost::ApplyStep.Done => {
+                let status: u8
+                if step.outcome.failed() {
+                    status = 1
+                } else {
+                    status = 0
+                }
+                return kova_selfhost::Said{ out: step.outcome.report.clone(), status: status, .. }
+            }
+        }
+    }
+}
+
+fn (checker: mut ParserRechecker)->replay_fixes(
+    mode: CheckMode,
+    release: bool,
+    io: std::Io,
+) kova_selfhost::Said {
+    let result: ParsedCheck!host::FileFailure = parsed_check(
+        checker.file,
+        kova_selfhost::SourceInputs.new(),
+        mode,
+        io,
+    )
+    if result.error != null {
+        return kova_selfhost::Said{ err: result.error.message("check"), status: 1, .. }
+    }
+    var snapshot: kova_selfhost::FixSnapshot = own result.snapshot
+    let trial: String!kova_selfhost::FixError = snapshot->check_fixes(
+        mut checker,
+        kova_selfhost::FixOptions{ report: true, release: release },
+        io,
+    )
+    if trial.error != null {
+        return kova_selfhost::Said{ err: "receipt could not recheck a fix\n", status: 1, .. }
+    }
+    var said = kova_selfhost::Said{ .. }
+    for i in 0..<snapshot.diags.len() {
+        if release {
+            snapshot.diags[i].warning = false
+        }
+        if !snapshot.diags[i].warning {
+            said.status = 1
+        }
+    }
+    diag::render(mut said.out, mut snapshot.diags, snapshot.sources)
+    said.out->append(trial)
+    return said
+}

@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Write the `kova init` cases the receipt runs: `OUT/cases/<case>/args`, the command line a line each, and two
+"""Write the command cases: `OUT/cases/<case>/args`, NUL-separated arguments, and two
 copies of the directory it runs in, `zig/work` and `kova/work`, one for each compiler.
 
-  generate.py OUT
+  generate.py OUT ROOT
 
 A row of a case that can't be compared has a `skip_<row>` file (`exit`, `stdout`, `stderr` or `files`) that says why.
 """
 
 import os
 from pathlib import Path
+import os
+import subprocess
 import sys
 
 MAIN = 'fn main() {}\n'
@@ -110,16 +112,126 @@ SKIPPED = {
 }
 
 
+def build_case(work):
+    files(sample_dot_kova=MAIN)(work)
+
+
+def build_with(setup):
+    def both(work):
+        build_case(work)
+        setup(work)
+    return both
+
+
+BUILDS = {
+    'build_default': ([], build_case),
+    'build_override': (['--out-dir=published/deep'], build_case),
+    'build_here': (['--out-dir=.'], build_case),
+    'build_replaces_existing': (['--out-dir=out'], build_with(files(out__sample='old\n'))),
+    'build_replaces_link': (['--out-dir=out'], build_with(link('../target', 'out/sample', files(target='keep\n')))),
+    'build_dest_alias': (['--out-dir=alias'], build_with(link('actual', 'alias', mkdirs('actual')))),
+    'build_keeps_ignore': ([], build_with(files(**{'kova-out___dot_gitignore': 'keep\n'}))),
+    'build_dest_is_file': (['--out-dir=conflict'], build_with(files(conflict='keep\n'))),
+    'build_dest_past_file': (['--out-dir=conflict/out'], build_with(files(conflict='keep\n'))),
+    'build_member_is_dir': (['--out-dir=out'], build_with(mkdirs('out/sample'))),
+    'build_dest_newline': (['--out-dir=out\nputs'], build_case),
+}
+
+
+MANIFEST = 'name = "app"\n'
+LIBRARY = 'pub fn value() u32 {\n    return 1\n}\n'
+
+
+def add_case(manifest=MANIFEST, source=LIBRARY, **extra):
+    return files(kova_dot_toml=manifest, lib__kova_dot_toml='name = "lib"\nversion = "1.0.0"\n',
+                 lib__src__lib_dot_kova=source, **extra)
+
+
+PATH_LINE = '[deps]\nlib = { path = "lib" } # keep\n'
+ADDS = {
+    'add_local': ('./lib', add_case()),
+    'add_stable': ('./lib', add_case(MANIFEST + '\n' + PATH_LINE)),
+    'add_inspect_path': ('lib', add_case(MANIFEST + '\n' + PATH_LINE)),
+    'add_version_path': ('lib@1.0.1', add_case(MANIFEST + '\n' + PATH_LINE)),
+    'add_missing_dep': ('nothing', add_case()),
+    'add_missing_dir': ('./missing', add_case()),
+    'add_missing_manifest': ('./outside', mkdirs('outside')),
+    'add_bad_version': ('lib@01.0.1', add_case()),
+    'add_empty': ('', add_case()),
+    'add_bad_manifest': ('./lib', add_case('name = 1\n')),
+    'add_root_main': ('./lib', add_case(source=MAIN)),
+    'add_crlf': ('./lib', add_case('name = "app"\r\n\r\n[deps]')),
+    'add_replaces_table': ('./lib', add_case(MANIFEST + '\n' + PATH_LINE.replace('"lib"', '"old"'))),
+    'add_manifest_alias': ('./lib', link('real/kova.toml', 'kova.toml', files(
+        real__kova_dot_toml=MANIFEST, lib__kova_dot_toml='name = "lib"\n', lib__src__lib_dot_kova=LIBRARY))),
+}
+
+
+def local_git(out):
+    """A tagged dependency; setup and both receipt legs use the same isolated Git settings."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'package_selection'))
+    from receipt import git, git_settings
+
+    settings = git_settings(out)
+    env = {'PATH': os.environ.get('PATH', os.defpath), **settings}
+    repo = out / 'git'
+    files(kova_dot_toml='name = "lib"\nversion = "1.0.0"\n', src__lib_dot_kova=LIBRARY)(repo)
+    for args in (['init', '-q'], ['add', '.'], ['-c', 'user.name=Receipt', '-c', 'user.email=receipt@example.invalid',
+                                               '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture'],
+                 ['-c', 'tag.gpgsign=false', 'tag', 'v1.0.0']):
+        git(args, env, cwd=repo)
+    (out / 'git-env').write_bytes(b'\0'.join(word.encode() for pair in settings.items() for word in pair))
+    return repo.resolve().as_uri()
+
+
+def check_cases(root):
+    cases = root / 'tests' / 'cases' / 'tooling'
+    block = files(block_dot_kova=(cases / 'err_semicolon_multiple/block.kova').read_text())
+    source = (cases / 'err_semicolon_separator/sum.kova').read_text()
+
+    def sum_case(work):
+        files(sum_dot_kova=source)(work)
+        (work / 'sum.kova').chmod(0o751)
+
+    return [
+        ('apply_overlapping_syntax', ['check', '--release', '--apply=syntax', 'block.kova'], block),
+        ('apply_separator', ['check', '--release', '--apply=syntax', 'sum.kova'], sum_case),
+        ('apply_unparsed', ['check', '--release', '--apply=other', 'block.kova'], block),
+        ('apply_format_advice', ['check', '--release', '--apply=format', 'sample.kova'],
+         files(sample_dot_kova='fn main(){}\n')),
+        ('fixes_overlapping_syntax', ['check', '--fixes', 'block.kova'], block),
+        ('fixes_separator', ['check', '--fixes', 'sum.kova'], sum_case),
+        ('fixes_release_format', ['check', '--release', '--fixes', 'sample.kova'],
+         files(sample_dot_kova='fn main(){}\n')),
+    ]
+
+
 def main():
-    out = Path(sys.argv[1]) / 'cases'
-    for name, (words, setup) in CASES.items():
-        case = out / name
+    out = Path(sys.argv[1])
+    product = out / 'product' / 'work'
+    product.mkdir(parents=True)
+    build_case(product)
+    entries = [(n, ['init', *words], setup) for n, (words, setup) in CASES.items()]
+    entries += [(n, ['build', *words, 'sample.kova'], setup) for n, (words, setup) in BUILDS.items()]
+    entries += [(n, ['add', word], setup) for n, (word, setup) in ADDS.items()]
+    entries += check_cases(Path(sys.argv[2]))
+    url = local_git(out)
+    git_app = files(kova_dot_toml=MANIFEST + 'version = "0.1.0"\n')
+    entries += [
+        ('add_git_latest', ['add', url], git_app),
+        ('add_git_pin', ['add', f'{url}@1.0.0'], git_app),
+        ('add_git_offline', ['add', url + '-missing'], git_app),
+    ]
+    for name, words, setup in entries:
+        case = out / 'cases' / name
         for side in ('zig', 'kova'):
             work = case / side / 'work'
             work.mkdir(parents=True)
             if setup:
                 setup(work)
-        (case / 'args').write_text(''.join(f'{w}\n' for w in ['init', *words]))
+        if name in ('add_git_latest', 'add_git_pin'):
+            (case / 'want-pin').write_text(url)
+        (case / 'args').write_bytes(b'\0'.join(w.encode() for w in words))
         for row, why in SKIPPED.get(name, {}).items():
             (case / f'skip_{row}').write_text(why)
 

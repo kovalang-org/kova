@@ -173,6 +173,20 @@ bool kova_host_executable(const uint8_t *path, size_t path_len);
 int32_t kova_host_machine(void);
 // open(2) of `path` to read, close-on-exec: its descriptor, -errno.
 int32_t kova_host_open_read(const uint8_t *path, size_t path_len);
+
+// Directory operations not exposed by the standard directory capability. Descriptors
+// are close-on-exec; opening a child or removing an entry does not follow a symlink.
+int32_t kova_host_open_dir(int32_t parent, const char *name);
+int32_t kova_host_mkdir_at(int32_t dir, const char *name, uint32_t mode);
+int32_t kova_host_try_dir_lock(int32_t fd);
+bool kova_host_same_dir(int32_t fd, const char *path);
+bool kova_host_is_dir_at(int32_t fd, const char *name);
+int32_t kova_host_transfer_at(int32_t from, const char *name, int32_t to, const char *target, bool link);
+int32_t kova_host_unlink_at(int32_t fd, const char *name, bool dir);
+void kova_host_clear_dir(int32_t fd);
+// Create an exclusive staged file with all permission bits of an existing source.
+int32_t kova_host_open_rewrite(int32_t dir, const char *source, const char *staged);
+int32_t kova_host_sync_file(int32_t fd);
 // stat(2) of `path` through links, or fstat(2) of `fd` where it is 0 or more, into `out`'s seven
 // fields: the kind (0 block device, 1 character device, 2 directory, 3 pipe, 4 link, 5 file,
 // 6 socket, 7 whiteout, 10 other), the inode, the size, the modification time's seconds and

@@ -1,0 +1,360 @@
+//! Plans one pass of `kova check --apply`, then consumes the next check of
+//! the written files. The caller owns checking and publishing each batch.
+
+import std::math
+import std::mem
+import kova_selfhost::diag
+
+const APPLY_CAP: usize = 50
+
+pub struct AppliedSource {
+    pub file: String,
+    pub text: String,
+}
+
+pub struct ApplyOutcome {
+    pub report: String,
+    pub passes: usize,
+    pub applied: usize,
+    pub left: usize,
+    pub broken: usize,
+    pub errors: usize,
+    pub other: usize,
+}
+
+pub fn (outcome: ApplyOutcome).failed() bool {
+    return outcome.errors != 0 || outcome.broken != 0
+}
+
+pub enum ApplyStep {
+    Write {
+        files: List<AppliedSource>,
+    },
+    Done {
+        outcome: ApplyOutcome,
+    },
+}
+
+pub struct ApplyPasses {
+    codes: List<String>,
+    unparsed_first: List<String> = List<String>.new(),
+    file_slots: Map<String, usize> = Map<String, usize>.new(),
+    // Reporting uses first-written order, never map iteration order.
+    counts: List<AppliedFile> = List<AppliedFile>.new(),
+    applied: List<PriorEdit> = List<PriorEdit>.new(),
+    stuck: List<PriorEdit> = List<PriorEdit>.new(),
+    passes: usize = 0,
+    total: usize = 0,
+}
+
+struct AppliedFile {
+    name: String,
+    count: usize = 0,
+    // Only the preceding pass's pieces, to rebase sites in the next check.
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+}
+
+struct CandidateEdit {
+    index: usize,
+    offset: u32,
+    contested: bool = false,
+}
+
+struct PriorEdit {
+    diagnostic: diag::Diagnostic,
+    offset: u32,
+    contested: bool,
+}
+
+pub fn ApplyPasses.new(codes: own List<String>) ApplyPasses {
+    return ApplyPasses{ codes: own codes, .. }
+}
+
+/// `diags` are in printed order, with their severity in the requested mode.
+/// `sources` are in check order; dependency files cannot be edited. A `Write`
+/// must be published successfully before giving the next check to `advance`.
+pub fn (passes: mut ApplyPasses)->advance(
+    diags: own List<diag::Diagnostic>,
+    sources: []diag::Source,
+    unparsed: own List<String>,
+) ApplyStep {
+    let capped: bool = passes.passes == APPLY_CAP
+    passes.passes += 1
+    var editable = Map<String, usize>.new()
+    for i, src in sources {
+        if !src.in_dependency() && editable.get(src.name) == null {
+            editable->put(src.name.clone(), i)
+        }
+    }
+    var taken = List<CandidateEdit>.new()
+    var stuck = List<CandidateEdit>.new()
+    for i, d in diags {
+        let src_at: ?usize = editable.get(d.file)
+        if (
+            src_at == null
+            || !apply_names(d.name, passes.codes)
+            || d.edit.len() == 0
+            || !edit_files_exist(editable, d)
+        ) {
+            continue
+        }
+        let offset: u32 = apply_offset(sources[src_at], d)
+        if passes.still_there(d, offset) {
+            stuck->push(CandidateEdit{ index: i, offset: offset, .. })
+            continue
+        }
+        if capped {
+            continue
+        }
+        var blocked = false
+        for j in 0..<taken.len() {
+            let first: diag::Diagnostic = diags[taken[j].index]
+            if edits_overlap(first, d) {
+                blocked = true
+                if first.name == d.name {
+                    taken[j].contested = true
+                }
+            }
+        }
+        if !blocked {
+            taken->push(CandidateEdit{ index: i, offset: offset, .. })
+        }
+    }
+    if taken.len() == 0 {
+        return ApplyStep.Done{ outcome: passes.outcome(diags, sources, editable, unparsed, stuck) }
+    }
+    if passes.passes == 1 {
+        passes.unparsed_first = own unparsed
+    }
+    for i in 0..<passes.counts.len() {
+        // A pass can stop touching a file; only the last text is a rebase input.
+        passes.counts[i].pieces = List<diag::Piece>.new()
+    }
+    var written = List<AppliedSource>.new()
+    for src in sources {
+        if src.in_dependency() {
+            continue
+        }
+        var pieces = List<diag::Piece>.new()
+        var count: usize = 0
+        for entry in taken {
+            let d: diag::Diagnostic = diags[entry.index]
+            let selected: List<diag::Piece> = diag::pieces_in(d.edit, d.file, src.name)
+            if selected.len() != 0 {
+                count += 1
+                pieces->append(own selected)
+            }
+        }
+        if count == 0 {
+            continue
+        }
+        written->push(
+            AppliedSource{ file: src.name.clone(), text: diag::apply_edit(src.text, pieces) },
+        )
+        let prior: ?usize = passes.file_slots.get(src.name)
+        let slot: usize
+        if prior == null {
+            slot = passes.counts.len()
+            passes.file_slots->put(src.name.clone(), slot)
+            passes.counts->push(AppliedFile{ name: src.name.clone(), .. })
+        } else {
+            slot = prior
+        }
+        passes.counts[slot].count += count
+        passes.counts[slot].pieces = own pieces
+    }
+    passes.total += taken.len()
+    var owned: List<diag::Diagnostic> = own diags
+    passes.applied = keep_edits(taken, mut owned)
+    passes.stuck = keep_edits(stuck, mut owned)
+    return ApplyStep.Write{ files: own written }
+}
+
+fn apply_names(word: String, words: []String) bool {
+    for w in words {
+        if w == word {
+            return true
+        }
+    }
+    return false
+}
+
+fn apply_offset(src: diag::Source, d: diag::Diagnostic) u32 {
+    return src.line_starts[usize(d.line - 1)] + d.col - 1
+}
+
+fn edit_files_exist(files: Map<String, usize>, d: diag::Diagnostic) bool {
+    for p in d.edit {
+        let name: ?String = p.file
+        if name != null && files.get(name) == null {
+            return false
+        }
+    }
+    return true
+}
+
+fn edits_overlap(x: diag::Diagnostic, y: diag::Diagnostic) bool {
+    for p in x.edit {
+        for q in y.edit {
+            if (
+                (p.file ?? x.file) == (q.file ?? y.file)
+                && (p.start == q.start || (p.start < q.end && q.start < p.end))
+            ) {
+                return true
+            }
+        }
+    }
+    return keeps_edited_code(x, y) || keeps_edited_code(y, x)
+}
+
+fn keeps_edited_code(x: diag::Diagnostic, y: diag::Diagnostic) bool {
+    let kept: ?[2]u32 = x.kept
+    if kept == null {
+        return false
+    }
+    for q in y.edit {
+        if (
+            x.file == (q.file ?? y.file)
+            && q.start < kept[1]
+            && math::max(q.end, q.start + 1) > kept[0]
+        ) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (passes: ApplyPasses).still_there(d: diag::Diagnostic, offset: u32) bool {
+    let slot: ?usize = passes.file_slots.get(d.file)
+    let was: u32
+    if slot == null {
+        was = offset
+    } else {
+        was = diag::edited_from(offset, passes.counts[slot].pieces)
+    }
+    for row in passes.stuck {
+        let prior: diag::Diagnostic = row.diagnostic
+        if prior.file == d.file && prior.name == d.name && row.offset == was {
+            return true
+        }
+    }
+    for row in passes.applied {
+        let prior: diag::Diagnostic = row.diagnostic
+        if (
+            row.contested
+            || prior.file != d.file
+            || prior.name != d.name
+            || prior.message != d.message
+        ) {
+            continue
+        }
+        if row.offset == was {
+            return true
+        }
+        for p in prior.edit {
+            if (
+                (p.file ?? prior.file) == prior.file
+                && p.start == was
+                && p.start <= row.offset
+                && row.offset <= p.end
+            ) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn keep_edits(rows: []CandidateEdit, diags: mut List<diag::Diagnostic>) List<PriorEdit> {
+    var out = List<PriorEdit>.new()
+    for row in rows {
+        let d: diag::Diagnostic = mem::replace(
+            mut diags[row.index],
+            diag::Diagnostic{ name: "", file: "", line: 0, col: 0, message: "", fix: null, .. },
+        )
+        out->push(PriorEdit{ diagnostic: own d, offset: row.offset, contested: row.contested })
+    }
+    return out
+}
+
+fn (passes: ApplyPasses).outcome(
+    diags: []diag::Diagnostic,
+    sources: []diag::Source,
+    editable: Map<String, usize>,
+    unparsed: []String,
+    stuck: []CandidateEdit,
+) ApplyOutcome {
+    var report = ""
+    for file in passes.counts {
+        report->append("applied ${file.count} ${file.name}\n")
+    }
+    var left: usize = 0
+    var errors: usize = 0
+    var other: usize = 0
+    for d in diags {
+        let named: bool = apply_names(d.name, passes.codes)
+        if !d.warning {
+            errors += 1
+            if !named {
+                other += 1
+            }
+        }
+        if named {
+            let why: String = left_reason(d, diags, sources, editable, stuck)
+            report->append("left ${d.file}:${d.line}:${d.col} [${d.name}] ${why}: ${d.message}\n")
+            left += 1
+        }
+    }
+    var broken: usize = 0
+    for file in unparsed {
+        if passes.passes == 1 || apply_names(file, passes.unparsed_first) {
+            report->append("unparsed ${file}\n")
+        } else {
+            report->append("broken ${file}\n")
+            broken += 1
+        }
+    }
+    report->append("passes ${passes.passes}, applied ${passes.total}, left ${left}")
+    if other == 1 {
+        report->append(", 1 other error")
+    } else if other > 1 {
+        report->append(", ${other} other errors")
+    }
+    report->append("\n")
+    return ApplyOutcome{
+        report: own report,
+        passes: passes.passes,
+        applied: passes.total,
+        left: left,
+        broken: broken,
+        errors: errors,
+        other: other,
+    }
+}
+
+fn left_reason(
+    d: diag::Diagnostic,
+    diags: []diag::Diagnostic,
+    sources: []diag::Source,
+    editable: Map<String, usize>,
+    stuck: []CandidateEdit,
+) String {
+    let slot: ?usize = editable.get(d.file)
+    if slot == null {
+        return "not a file the edits may change"
+    }
+    if d.edit.len() == 0 {
+        return "no edit"
+    }
+    if !edit_files_exist(editable, d) {
+        return "not a file the edits may change"
+    }
+    let offset: u32 = apply_offset(sources[slot], d)
+    for row in stuck {
+        let x: diag::Diagnostic = diags[row.index]
+        if x.file == d.file && x.name == d.name && row.offset == offset {
+            return "still there after its edit"
+        }
+    }
+    return "still there after ${APPLY_CAP} passes"
+}

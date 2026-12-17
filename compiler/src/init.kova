@@ -31,9 +31,9 @@ fn (s: mut Said)->refuse(message: String) {
 /// `kova init`: a package in `folder`, as given (`.` where none was), named `given_name`, else
 /// after the directory. A failed read or write is said on the error stream, as for every
 /// command whose output stream a program or a pipe may read.
-pub fn init_package(folder: String, given_name: ?String, io: std::Io) Said {
+pub fn init_package(folder: String, given_name: ?String, stop: std::Stop, io: std::Io) Said {
     var said = Said{ .. }
-    let made: !host::FileFailure = init_in(folder, given_name, mut said, io)
+    let made: !host::FileFailure = init_in(folder, given_name, mut said, stop, io)
     if made.error != null {
         said.err->append(made.error.message("init"))
         said.status = 1
@@ -41,13 +41,20 @@ pub fn init_package(folder: String, given_name: ?String, io: std::Io) Said {
     return said
 }
 
-fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !host::FileFailure {
+fn init_in(
+    folder: String,
+    given_name: ?String,
+    said: mut Said,
+    stop: std::Stop,
+    io: std::Io,
+) !host::FileFailure {
+    let io_work: std::Io = io.until(stop)
     if folder.len() == 0 {
         said->refuse("an empty path names no directory; omit it to use the working directory")
         return
     }
     let doing = host::Doing.InitPackage{ path: folder.clone() }
-    let found: ?String!std::IoError = present(folder, io)
+    let found: ?String!std::IoError = present(folder, io_work)
     if found.error != null {
         return host::FileFailure.at(doing, found.error)
     }
@@ -56,7 +63,7 @@ fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !ho
     if found != null {
         location = own found
     } else {
-        let made: ?String!std::IoError = new_location(folder, io)
+        let made: ?String!std::IoError = new_location(folder, io_work)
         if made.error != null {
             return host::FileFailure.at(doing, made.error)
         }
@@ -85,18 +92,18 @@ fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !ho
     }
 
     if !existing {
-        let mkdir: !std::IoError = fs::mkdir(location, io)
+        let mkdir: !std::IoError = fs::mkdir(location, io_work)
         if mkdir.error != null {
             return host::FileFailure.at(doing, mkdir.error)
         }
     }
-    let opened: fs::Dir!std::IoError = fs::Dir.open(location, io)
+    let opened: fs::Dir!std::IoError = fs::Dir.open(location, io_work)
     if opened.error != null {
         return host::FileFailure.at(doing, opened.error)
     }
     let dir: fs::Dir = opened
     for reserved in ["kova.toml", "src"] {
-        let at: ?fs::Stat!std::IoError = fs::lstat("${location}/${reserved}", io)
+        let at: ?fs::Stat!std::IoError = fs::lstat("${location}/${reserved}", io_work)
         if at.error != null {
             return host::FileFailure.at(doing, at.error)
         }
@@ -108,7 +115,7 @@ fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !ho
         }
     }
 
-    let listed: List<fs::DirEntry>!std::IoError = dir.readdir(io)
+    let listed: List<fs::DirEntry>!std::IoError = dir.readdir(io_work)
     if listed.error != null {
         return host::FileFailure.at(doing, listed.error)
     }
@@ -135,7 +142,7 @@ fn init_in(folder: String, given_name: ?String, said: mut Said, io: std::Io) !ho
     }
 
     let manifest = "name = \"${name}\"\nversion = \"0.1.0\"\n"
-    try install(dir, location, sources, manifest, doing, mut said, io)
+    try install(dir, location, sources, manifest, doing, mut said, stop, io)
     said.out->append("initialized package ${name}\n")
     for source in sources {
         said.out->append("moved  ${source} -> src/${source}\n")
@@ -255,14 +262,16 @@ fn install(
     manifest: String,
     doing: host::Doing,
     said: mut Said,
+    stop: std::Stop,
     io: std::Io,
 ) !host::FileFailure {
-    let stage_name = ".kova-init-${random::token(io)}"
-    let made: !std::IoError = dir.create_dir(stage_name, io)
+    let io_work: std::Io = io.until(stop)
+    let stage_name = ".kova-init-${random::token(io_work)}"
+    let made: !std::IoError = dir.create_dir(stage_name, io_work)
     if made.error != null {
         return host::FileFailure.at(doing, made.error)
     }
-    let opened: fs::Dir!std::IoError = dir.open_dir(stage_name, io)
+    let opened: fs::Dir!std::IoError = dir.open_dir(stage_name, io_work)
     if opened.error != null {
         if dir.remove_dir(stage_name, io).error != null {}
         return host::FileFailure.at(doing, opened.error)
@@ -288,6 +297,7 @@ fn install(
         texts,
         doing,
         mut said,
+        stop,
         io,
     )
     for name in staged {
@@ -308,15 +318,17 @@ fn install_staged(
     texts: []String,
     doing: host::Doing,
     said: mut Said,
+    stop: std::Stop,
     io: std::Io,
 ) !host::FileFailure {
+    let io_work: std::Io = io.until(stop)
     for i, name in staged {
-        let written: !std::IoError = write_new(stage, name, texts[i], io)
+        let written: !std::IoError = write_new(stage, name, texts[i], io_work)
         if written.error != null {
             return host::FileFailure.at(doing, written.error)
         }
     }
-    let src_made: !std::IoError = dir.create_dir("src", io)
+    let src_made: !std::IoError = dir.create_dir("src", io_work)
     if src_made.error != null {
         return host::FileFailure.at(doing, src_made.error)
     }
@@ -328,6 +340,7 @@ fn install_staged(
         staged,
         doing,
         mut said,
+        stop,
         io,
     )
     if filled.error != null {
@@ -352,9 +365,11 @@ fn fill_src(
     staged: []String,
     doing: host::Doing,
     said: mut Said,
+    stop: std::Stop,
     io: std::Io,
 ) !host::FileFailure {
-    let opened: fs::Dir!std::IoError = dir.open_dir("src", io)
+    let io_work: std::Io = io.until(stop)
+    let opened: fs::Dir!std::IoError = dir.open_dir("src", io_work)
     if opened.error != null {
         return host::FileFailure.at(doing, opened.error)
     }
@@ -363,14 +378,14 @@ fn fill_src(
         // The starter files, then the manifest; on a failure, the starters linked are removed.
         var linked: usize = 0
         for name in staged[1..] {
-            let link: !std::IoError = stage.hard_link(name, src, name, io)
+            let link: !std::IoError = stage.hard_link(name, src, name, io_work)
             if link.error != null {
                 remove_linked(src, staged[1..<(1 + linked)], io)
                 return host::FileFailure.at(doing, link.error)
             }
             linked += 1
         }
-        let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io)
+        let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io_work)
         if published.error != null {
             remove_linked(src, staged[1..], io)
             return host::FileFailure.at(doing, published.error)
@@ -380,7 +395,7 @@ fn fill_src(
     // A source moves to a free name only: one made after the checks stays, and fails the move.
     var moved: usize = 0
     for source in sources {
-        let move: !std::IoError = dir.publish(source, src, source, io)
+        let move: !std::IoError = dir.publish(source, src, source, io_work)
         if move.error != null {
             move_back(dir, src, location, sources[..<moved], mut said, io)
             return host::FileFailure.at(
@@ -390,7 +405,7 @@ fn fill_src(
         }
         moved += 1
     }
-    let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io)
+    let published: !std::IoError = stage.hard_link("kova.toml", dir, "kova.toml", io_work)
     if published.error != null {
         move_back(dir, src, location, sources, mut said, io)
         return host::FileFailure.at(doing, published.error)

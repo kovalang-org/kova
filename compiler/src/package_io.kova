@@ -5,14 +5,70 @@
 //! package is a small number into the command's table, not a lookup.
 
 import std
+import std::fs
 import std::mem
 import std::path
 import kova_selfhost::ast
 import kova_selfhost::diag
+import kova_selfhost::host
 import kova_selfhost::lexer
 import kova_selfhost::package
 import kova_selfhost::parser
 import kova_selfhost::target
+
+/// One provisional edit in an isolated check. Pieces are local to `file`.
+pub struct ReplacedSource {
+    pub file: String,
+    pub text: String,
+    pub edit: List<diag::Piece> = List<diag::Piece>.new(),
+    /// Offset of the cast that the recheck must reach to verify the edit.
+    pub cast_at: ?u32 = null,
+}
+
+/// Text inputs for a command that checks edits or probes its rewrites
+/// without changing the disk. A proposed edit wins over a recorded rewrite.
+pub struct SourceInputs {
+    pub replaced: List<ReplacedSource> = List<ReplacedSource>.new(),
+    rewrites: Map<String, String> = Map<String, String>.new(),
+    second: bool = false,
+}
+
+pub fn SourceInputs.new() SourceInputs {
+    return SourceInputs{ .. }
+}
+
+pub enum RewriteError implements std::Error, std::Equality {
+    SecondRewrite,
+}
+
+pub fn (inputs: SourceInputs).replacement(file: String) ?ReplacedSource in inputs {
+    for i in 0..<inputs.replaced.len() {
+        if inputs.replaced[i].file == file {
+            return inputs.replaced[i]
+        }
+    }
+    return null
+}
+
+pub fn (inputs: SourceInputs).text(file: String) ?String in inputs {
+    let edited: ?ReplacedSource = inputs.replacement(file)
+    if edited != null {
+        return edited.text
+    }
+    return inputs.rewrites.get(file)
+}
+
+pub fn (inputs: mut SourceInputs)->record_rewrite(file: String, text: own String) !RewriteError {
+    if inputs.second {
+        return RewriteError.SecondRewrite
+    }
+    inputs.rewrites->put(file.clone(), own text)
+}
+
+/// The second check reads the last rewrite of each file but must write nothing.
+pub fn (inputs: mut SourceInputs)->second_check() {
+    inputs.second = true
+}
 
 /// The sources read, in the order of the files they were read from, and the
 /// rows of the packages they are in.
@@ -57,15 +113,19 @@ fn (r: mut Read)->source(
     local: package::Local,
     internals: []String,
     of_std: bool,
+    inputs: SourceInputs,
     io: std::Io,
 ) diag::Source!std::IoError {
-    let at: String
-    if path::is_absolute(f.read) {
-        at = f.read.clone()
+    let overlay: ?String = inputs.text(f.path)
+    let text: String
+    if overlay != null {
+        text = overlay.clone()
+    } else if path::is_absolute(f.read) {
+        text = try package::read_file(f.read, io)
     } else {
-        at = package::join(dir, f.read)
+        text = try package::read_file(package::join(dir, f.read), io)
     }
-    var src = diag::Source.init(f.path.clone(), try package::read_file(at, io))
+    var src = diag::Source.init(f.path.clone(), own text)
     src.module = f.module.clone()
     src.root = f.root
     src.package = r->intern(local, f.package)
@@ -92,9 +152,21 @@ pub fn read_sources(
     of_std: bool,
     io: std::Io,
 ) Read!std::IoError {
+    return try read_sources_with(dir, files, local, internals, of_std, SourceInputs{ .. }, io)
+}
+
+pub fn read_sources_with(
+    dir: String,
+    files: []package::File,
+    local: package::Local,
+    internals: []String,
+    of_std: bool,
+    inputs: SourceInputs,
+    io: std::Io,
+) Read!std::IoError {
     var r = Read{ .. }
     for f in files {
-        let src: diag::Source = try r->source(dir, f, local, internals, of_std, io)
+        let src: diag::Source = try r->source(dir, f, local, internals, of_std, inputs, io)
         r.sources->push(own src)
     }
     return r
@@ -137,6 +209,28 @@ pub fn read_selected(
     roots: SelectedRoots,
     layout: mut package::Layout,
     internals: []String,
+    io: std::Io,
+) Read!std::IoError {
+    return try read_selected_with(
+        dir,
+        files,
+        local,
+        roots,
+        mut layout,
+        internals,
+        SourceInputs{ .. },
+        io,
+    )
+}
+
+pub fn read_selected_with(
+    dir: String,
+    files: []package::File,
+    local: package::Local,
+    roots: SelectedRoots,
+    layout: mut package::Layout,
+    internals: []String,
+    inputs: SourceInputs,
     io: std::Io,
 ) Read!std::IoError {
     var modules = List<Module>.new()
@@ -206,7 +300,7 @@ pub fn read_selected(
             if !m.with_tests && target::is_test(f.path) {
                 continue
             }
-            var src: diag::Source = try r->source(dir, f, local, internals, false, io)
+            var src: diag::Source = try r->source(dir, f, local, internals, false, inputs, io)
             src.partial_module = m.has_tests && !m.with_tests
             let tokens: List<lexer::Token> = lexer::tokenize(src.text).tokens
             let imports: List<ast::Import> = parser::explicit_imports(mut src, own tokens)
@@ -243,4 +337,148 @@ pub fn read_selected(
         }
     }
     return r
+}
+
+/// A source or manifest to rewrite. The path to open may differ from the
+/// name printed by diagnostics (for instance, a std source).
+pub struct SourceRewrite {
+    pub sub_path: String,
+    pub name: String,
+    pub text: String,
+}
+
+struct StagedRewrite {
+    temporary: String,
+    target_path: String,
+}
+
+/// Writes and syncs every replacement beside its resolved target before any
+/// rename. A staging failure leaves every old file in place. As in the old
+/// compiler, a failed rename leaves the earlier renames in place.
+pub fn write_sources(
+    dir: String,
+    changes: []SourceRewrite,
+    stop: std::Stop,
+    io: std::Io,
+) !host::FileFailure {
+    try write_sources_with_sync(dir, changes, sync_rewrite, stop, io)
+}
+
+fn write_sources_with_sync(
+    dir: String,
+    changes: []SourceRewrite,
+    sync: fn(host::RewriteFile) !host::SystemError,
+    stop: std::Stop,
+    io: std::Io,
+) !host::FileFailure {
+    var staged = List<StagedRewrite>.new()
+    let result: !host::FileFailure = stage_and_replace_sources(
+        dir,
+        changes,
+        mut staged,
+        sync,
+        io.until(stop),
+    )
+    for file in staged {
+        if file.temporary != "" && fs::remove(file.temporary, io).error != null {}
+    }
+    if result.error != null {
+        return result.error
+    }
+}
+
+fn stage_and_replace_sources(
+    dir: String,
+    changes: []SourceRewrite,
+    staged: mut List<StagedRewrite>,
+    sync: fn(host::RewriteFile) !host::SystemError,
+    io: std::Io,
+) !host::FileFailure {
+    for change in changes {
+        let original: String = source_rewrite_path(dir, change.sub_path)
+        let resolved: ?String!std::IoError = present(original, io)
+        if resolved.error != null {
+            return rewrite_failure(dir, change, original, host::Cause.of(resolved.error), io)
+        }
+        if resolved == null {
+            return rewrite_failure(dir, change, original, host::Cause.FileNotFound, io)
+        }
+        let temporary: String = package::join(path::dirname(resolved), output_nonce(io))
+        let created: host::RewriteFile!host::SystemError = host::RewriteFile.create(
+            resolved,
+            temporary,
+        )
+        if created.error != null {
+            return rewrite_failure(dir, change, original, host::Cause.system(created.error), io)
+        }
+        let saved: !host::SystemError = save_rewrite(own created, change.text, sync)
+        staged->push(StagedRewrite{ temporary: own temporary, target_path: own resolved })
+        if saved.error != null {
+            return rewrite_failure(dir, change, original, host::Cause.system(saved.error), io)
+        }
+    }
+    for i in 0..<staged.len() {
+        let moved: !std::IoError = fs::rename(staged[i].temporary, staged[i].target_path, io)
+        if moved.error != null {
+            let change: SourceRewrite = changes[i]
+            return rewrite_failure(
+                dir,
+                change,
+                source_rewrite_path(dir, change.sub_path),
+                host::Cause.of(moved.error),
+                io,
+            )
+        }
+        staged[i].temporary = ""
+    }
+}
+
+fn save_rewrite(
+    file: own host::RewriteFile,
+    text: String,
+    sync: fn(host::RewriteFile) !host::SystemError,
+) !host::SystemError {
+    try file.write(text)
+    try sync(file)
+}
+
+fn sync_rewrite(file: host::RewriteFile) !host::SystemError {
+    try file.sync()
+}
+
+fn source_rewrite_path(dir: String, sub_path: String) String {
+    if path::is_absolute(sub_path) {
+        return sub_path.clone()
+    }
+    return package::join(dir, sub_path)
+}
+
+fn rewrite_failure(
+    dir: String,
+    change: SourceRewrite,
+    original: String,
+    cause: own host::Cause,
+    io: std::Io,
+) host::FileFailure {
+    let parent_dir: ?usize = parent(change.sub_path, change.sub_path.len())
+    var shown: String = dir.clone()
+    if parent_dir != null {
+        let folder: String = change.sub_path[..<parent_dir]
+        if dir == "." || path::is_absolute(folder) {
+            shown = folder.clone()
+        } else {
+            shown = package::join(dir, folder)
+        }
+    }
+    let info: ?fs::Stat!std::IoError = fs::lstat(original, io)
+    if info.error == null && info != null && info.kind == fs::Kind.Symlink {
+        let real: ?String!std::IoError = fs::realpath(original, io)
+        if real.error == null && real != null {
+            shown = path::dirname(real).clone()
+        }
+    }
+    return host::FileFailure{
+        doing: host::Doing.WriteSource{ file: change.name.clone(), dir: own shown },
+        cause: own cause,
+    }
 }

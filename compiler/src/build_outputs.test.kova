@@ -1,0 +1,191 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::target
+
+fn put_product(p: String, text: String, io: std::Io) !std::IoError {
+    var file: fs::FileWriter = try fs::FileWriter.open(p, fs::IfExists.Fail, io)
+    try file->write(text, io)
+}
+
+fn get_product(p: String, io: std::Io) String!std::IoError {
+    var file: fs::FileReader = try fs::FileReader.open(p, io)
+    return try file->read_all(1024, io)
+}
+
+test "build publication restores a backed-up symlink and removes a new output after a late rename fails" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    try put_product("${folder}/target", "old", io)
+    try fs::symlink("target", "${folder}/one", io)
+    try put_product("${folder}/three", "old third", io)
+    let local: target::Target = target::LINUX_X86_64
+    var outputs: BuildOutputs = try BuildOutputs.prepare(
+        folder,
+        folder,
+        local,
+        local,
+        false,
+        core::Sanitizer.None,
+        ["one", "two", "three"],
+        std::Stop.new(),
+        io,
+    )
+    let stage: String = "${folder}/${outputs.stage_name}"
+    try put_product(outputs.staged(0), "new one", io)
+    try put_product(outputs.staged(1), "new two", io)
+    // A missing staged third entry refuses its rename after the first two succeed.
+    var report = ""
+    let result: !host::FileFailure = outputs->publish(mut report, std::Stop.new(), io)
+    testing::expect(result.error != null && result.error.cause == host::Cause.FileNotFound)
+    testing::expect(report == "")
+    (own outputs).finish()
+    testing::expect((try fs::readlink("${folder}/one", io)) == "target")
+    testing::expect((try get_product("${folder}/one", io)) == "old")
+    testing::expect((try fs::lstat("${folder}/two", io)) == null)
+    testing::expect((try get_product("${folder}/three", io)) == "old third")
+    testing::expect((try fs::lstat(stage, io)) == null)
+    try fs::remove_tree(folder, io)
+}
+
+test "build creates its default ignore file once and refuses an output directory before any replace" (
+    io: std::Io,
+) {
+    let folder: String = try fs::mkdtemp(io)
+    let local: target::Target = target::LINUX_X86_64
+    let cross: target::Target = target::MACOS_ARM64
+    let products: [2]String = ["one", "two"]
+    var outputs: BuildOutputs = try BuildOutputs.prepare(
+        folder,
+        null,
+        cross,
+        local,
+        true,
+        core::Sanitizer.Thread,
+        products,
+        std::Stop.new(),
+        io,
+    )
+    let output_dir = "${folder}/kova-out/macos-arm64/release-sanitize-thread"
+    testing::expect((try get_product("${folder}/kova-out/.gitignore", io)) == "*\n")
+    try fs::mkdir("${output_dir}/two", io)
+    try put_product("${output_dir}/one", "mine", io)
+    try put_product(outputs.staged(0), "new", io)
+    var report = ""
+    let result: !host::FileFailure = outputs->publish(mut report, std::Stop.new(), io)
+    testing::expect(result.error != null && result.error.cause == host::Cause.IsDir)
+    testing::expect((try get_product("${output_dir}/one", io)) == "mine")
+    (own outputs).finish()
+    try fs::remove_tree(folder, io)
+}
+
+fn build_pair(folder: String, io: std::Io) BuildOutputs!host::FileFailure {
+    let local: target::Target = target::LINUX_X86_64
+    return try BuildOutputs.prepare(
+        folder,
+        folder,
+        local,
+        local,
+        false,
+        core::Sanitizer.None,
+        ["one", "two"],
+        std::Stop.new(),
+        io,
+    )
+}
+
+test "exclusive staging refuses a populated stage name" (io: std::Io) {
+    let folder: String = try fs::mkdtemp(io)
+    try fs::mkdir("${folder}/.build-collision", io)
+    try put_product("${folder}/.build-collision/mine", "not yours", io)
+    let dest: host::WrittenDir = try host::WrittenDir.open(folder)
+    let stage: host::WrittenDir!host::FileFailure = open_build_stage(
+        dest,
+        ".build-collision",
+        build_writing(folder, folder),
+        io,
+    )
+    testing::expect(stage.error != null && stage.error.cause == host::Cause.PathAlreadyExists)
+    testing::expect((try get_product("${folder}/.build-collision/mine", io)) == "not yours")
+    try fs::remove_tree(folder, io)
+}
+
+test "build publication and cleanup stay on the opened destination after its name moves" (
+    io: std::Io,
+) {
+    let root: String = try fs::mkdtemp(io)
+    let folder = "${root}/out"
+    var outputs: BuildOutputs = try build_pair(folder, io)
+    let stage_name: String = outputs.stage_name.clone()
+    try put_product(outputs.staged(0), "new one", io)
+    try put_product(outputs.staged(1), "new two", io)
+    try fs::mkdir("${folder}/${stage_name}/nested", io)
+    try fs::symlink("../../../elsewhere", "${folder}/${stage_name}/nested/link", io)
+    try put_product("${root}/elsewhere", "not ours", io)
+    try fs::rename(folder, "${root}/moved", io)
+    try fs::mkdir("${folder}/${stage_name}", io)
+    try put_product("${folder}/${stage_name}/mine", "not yours", io)
+    var report = ""
+    try outputs->publish(mut report, std::Stop.new(), io)
+    (own outputs).finish()
+    testing::expect((try get_product("${root}/moved/one", io)) == "new one")
+    testing::expect((try fs::lstat("${root}/moved/${stage_name}", io)) == null)
+    testing::expect((try get_product("${folder}/${stage_name}/mine", io)) == "not yours")
+    testing::expect((try get_product("${root}/elsewhere", io)) == "not ours")
+    try fs::remove_tree(root, io)
+}
+
+test "cancellation after the first rename rolls back through the live capability" (io: std::Io) {
+    let folder: String = try fs::mkdtemp(io)
+    var outputs: BuildOutputs = try build_pair(folder, io)
+    let stage = "${folder}/${outputs.stage_name}"
+    try put_product("${folder}/one", "old one", io)
+    try put_product(outputs.staged(0), "new one", io)
+    try put_product(outputs.staged(1), "new two", io)
+    let stop = std::Stop.new()
+    var report = ""
+    hold try outputs.dest.open_lock(build_writing(folder, folder), io) {
+        try outputs->backup_set(io)
+        try outputs.replace_output(0, io.until(stop))
+        stop.request()
+        let failed: !host::FileFailure = outputs->publish_from(1, mut report, stop, io)
+        testing::expect(
+            failed.error
+            == host::FileFailure.at(
+                build_writing(outputs.members[1].shown, folder),
+                std::IoError.Cancelled,
+            ),
+        )
+    }
+    (own outputs).finish()
+    testing::expect(report == "")
+    testing::expect((try get_product("${folder}/one", io)) == "old one")
+    testing::expect((try fs::lstat("${folder}/two", io)) == null)
+    testing::expect((try fs::lstat(stage, io)) == null)
+    try fs::remove_tree(folder, io)
+}
+
+test "a failed restore keeps the backed up bytes for manual repair" (io: std::Io) {
+    let folder: String = try fs::mkdtemp(io)
+    var outputs: BuildOutputs = try build_pair(folder, io)
+    let stage = "${folder}/${outputs.stage_name}"
+    try put_product("${folder}/one", "old one", io)
+    try put_product(outputs.staged(0), "new one", io)
+    var report = ""
+    hold try outputs.dest.open_lock(build_writing(folder, folder), io) {
+        try outputs->backup_set(io)
+        try outputs.replace_output(0, io)
+        // An editor puts a directory at the name that needs its old file back.
+        try fs::remove("${folder}/one", io)
+        try fs::mkdir("${folder}/one", io)
+        let failed: !host::FileFailure = outputs->publish_from(1, mut report, std::Stop.new(), io)
+        testing::expect(failed.error != null && failed.error.cause == host::Cause.FileNotFound)
+    }
+    (own outputs).finish()
+    testing::expect(report.contains("couldn't restore the previous output set"))
+    testing::expect((try get_product("${stage}/.old-0", io)) == "old one")
+    try fs::remove_tree(folder, io)
+}

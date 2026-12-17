@@ -1,0 +1,338 @@
+//! Publish private build products as a set. The destination's directory inode
+//! serializes publishers; hard links keep the old set intact until replacement.
+
+import std
+import std::fs
+import std::hex
+import std::path
+import std::random
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::package
+import kova_selfhost::target
+
+pub struct BuildOutputs {
+    dest: host::WrittenDir,
+    stage: host::WrittenDir,
+    dest_path: String,
+    stage_name: String,
+    members: List<OutputMember>,
+    keep_stage: bool = false,
+}
+
+struct OutputMember {
+    name: String,
+    staged: String,
+    shown: String,
+    backup: String,
+    existed: bool = false,
+}
+
+/// Prepares a private directory on the output filesystem. The caller fills
+/// the paths from `staged`, then publishes. Call `finish` on success or failure.
+pub fn BuildOutputs.prepare(
+    target_dir: String,
+    override: ?String,
+    build_for: target::Target,
+    local: target::Target,
+    release: bool,
+    sanitize: core::Sanitizer,
+    names: []String,
+    stop: std::Stop,
+    io: std::Io,
+) BuildOutputs!host::FileFailure {
+    for name in names {
+        let cause: host::Cause
+        if name == ".gitignore" {
+            cause = host::Cause.ReservedOutputName
+        } else if name.contains("\n") {
+            cause = host::Cause.MultilineOutputPath
+        } else if name == "" || name == "." || name == ".." || name.contains("/") {
+            cause = host::Cause.BadPathName
+        } else {
+            continue
+        }
+        return host::FileFailure{ doing: build_writing(name, target_dir), cause: own cause }
+    }
+    let dest_path: String
+    if override != null {
+        dest_path = override.clone()
+    } else {
+        let root: String = package::join(target_dir, "kova-out")
+        try make_output_dir(root, target_dir, io)
+        try ignore_build_outputs(root, stop, io)
+        let mode: String
+        if release {
+            mode = "release"
+        } else {
+            mode = "dev"
+        }
+        let suffix: String
+        match sanitize {
+            core::Sanitizer.None => suffix = ""
+            core::Sanitizer.Address => suffix = "-sanitize"
+            core::Sanitizer.Thread => suffix = "-sanitize-thread"
+        }
+        if build_for == local {
+            dest_path = "${root}/${mode}${suffix}"
+        } else {
+            dest_path = "${root}/${build_for.name()}/${mode}${suffix}"
+        }
+    }
+    try make_output_dir(dest_path, path::dirname(dest_path), io)
+    let opened: host::WrittenDir!host::SystemError = host::WrittenDir.open(dest_path)
+    if opened.error != null {
+        return output_failure(dest_path, path::dirname(dest_path), opened.error)
+    }
+    let dest: host::WrittenDir = own opened
+    let here: String = try output_realpath(".", host::Doing.ReadPackage{ path: "." }, io)
+    let doing: host::Doing = build_writing(dest_path, dest_path)
+    let absolute: String = try output_realpath(dest_path, doing, io)
+    let relative: String = package::relative_dir(here, absolute)
+    if relative.contains("\n") {
+        return host::FileFailure{ doing: own doing, cause: host::Cause.MultilineOutputPath }
+    }
+    let stage_name = ".build-${output_nonce(io)}"
+    let stage: host::WrittenDir = try open_build_stage(dest, stage_name, doing, io)
+    let stage_path: String = package::join(absolute, stage_name)
+    var members = List<OutputMember>.new()
+    for i, name in names {
+        let shown: String
+        if relative == "." {
+            shown = name.clone()
+        } else {
+            shown = package::join(relative, name)
+        }
+        members->push(
+            OutputMember{
+                name: name.clone(),
+                staged: package::join(stage_path, name),
+                shown: own shown,
+                backup: ".old-${i}",
+                ..
+            },
+        )
+    }
+    return BuildOutputs{
+        dest: own dest,
+        stage: own stage,
+        dest_path: own dest_path,
+        stage_name: own stage_name,
+        members: own members,
+        ..
+    }
+}
+
+pub fn (outputs: BuildOutputs).staged(index: usize) String in outputs {
+    return outputs.members[index].staged
+}
+
+pub fn (outputs: BuildOutputs).paths() String {
+    var text = ""
+    for f in outputs.members {
+        text->append("${f.shown}\n")
+    }
+    return text
+}
+
+// Just like init, any existing entry is a collision, not a directory we own.
+fn open_build_stage(
+    dest: host::WrittenDir,
+    name: String,
+    doing: host::Doing,
+    io: std::Io,
+) host::WrittenDir!host::FileFailure {
+    try check_output_stop(doing, io)
+    let made: !host::SystemError = dest.create_dir(name, 0o700)
+    if made.error != null {
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(made.error) }
+    }
+    let opened: host::WrittenDir!host::SystemError = dest.open_child(name)
+    if opened.error != null {
+        if dest.remove(name, true).error != null {}
+        return host::FileFailure{ doing: doing.clone(), cause: host::Cause.system(opened.error) }
+    }
+    return opened
+}
+
+pub fn (outputs: own BuildOutputs).finish() {
+    if !outputs.keep_stage {
+        // Native cleanup is deliberately not subject to the command's stop.
+        outputs.stage.clear()
+        if outputs.dest.remove(outputs.stage_name, true).error != null {}
+    }
+}
+
+/// Back up all existing names, without following symlinks. If a rename later
+/// fails, undo the completed renames in reverse order with the caller’s live
+/// `io`, not the capability narrowed by `stop`. Keep the staging area if a restoration itself fails.
+pub fn (outputs: mut BuildOutputs)->publish(
+    report: mut String,
+    stop: std::Stop,
+    io: std::Io,
+) !host::FileFailure {
+    let doing: host::Doing = build_writing(outputs.dest_path, outputs.dest_path)
+    let io_work: std::Io = io.until(stop)
+    try check_output_stop(doing, io_work)
+    hold try outputs.dest.open_lock(doing, io_work) {
+        try outputs->backup_set(io_work)
+        try outputs->publish_from(0, mut report, stop, io)
+    }
+}
+
+fn (outputs: mut BuildOutputs)->backup_set(io: std::Io) !host::FileFailure {
+    if outputs.members.len() > 1 {
+        for i in 0..<outputs.members.len() {
+            let existed: bool = try outputs.backup_output(i, io)
+            outputs.members[i].existed = existed
+        }
+    }
+}
+
+fn (outputs: mut BuildOutputs)->publish_from(
+    first: usize,
+    report: mut String,
+    stop: std::Stop,
+    io: std::Io,
+) !host::FileFailure {
+    let io_work: std::Io = io.until(stop)
+    for i in first..<outputs.members.len() {
+        let replaced: !host::FileFailure = outputs.replace_output(i, io_work)
+        if replaced.error != null {
+            var n: usize = i
+            for n > 0 {
+                n -= 1
+                if !outputs.restore_output(n, io) {
+                    outputs.keep_stage = true
+                }
+            }
+            if outputs.keep_stage {
+                report->append(
+                    "error: couldn't restore the previous output set; check `${outputs.dest_path}/${outputs.stage_name}` for backups before rebuilding\n",
+                )
+            }
+            return replaced.error
+        }
+    }
+}
+
+fn (outputs: BuildOutputs).backup_output(index: usize, io: std::Io) bool!host::FileFailure {
+    let f: OutputMember = outputs.members[index]
+    let doing: host::Doing = build_writing(f.shown, outputs.dest_path)
+    try check_output_stop(doing, io)
+    let linked: !host::SystemError = outputs.dest.transfer(f.name, outputs.stage, f.backup, true)
+    if linked.error == null {
+        return true
+    }
+    let cause: host::Cause = host::Cause.system(linked.error)
+    if cause == host::Cause.FileNotFound {
+        return false
+    }
+    // POSIX refuses hard links to directories with EPERM; name the kind specifically.
+    if outputs.dest.is_dir(f.name) {
+        return host::FileFailure.at(doing, std::IoError.IsDir)
+    }
+    return host::FileFailure{ doing: own doing, cause: own cause }
+}
+
+fn (outputs: BuildOutputs).replace_output(index: usize, io: std::Io) !host::FileFailure {
+    let f: OutputMember = outputs.members[index]
+    let doing: host::Doing = build_writing(f.shown, outputs.dest_path)
+    try check_output_stop(doing, io)
+    let moved: !host::SystemError = outputs.stage.transfer(f.name, outputs.dest, f.name, false)
+    if moved.error != null {
+        return host::FileFailure{ doing: own doing, cause: host::Cause.system(moved.error) }
+    }
+}
+
+fn (outputs: BuildOutputs).restore_output(index: usize, io: std::Io) bool {
+    if io.cancelled() || io.timed_out() {
+        return false
+    }
+    let f: OutputMember = outputs.members[index]
+    if f.existed {
+        return outputs.stage.transfer(f.backup, outputs.dest, f.name, false).error == null
+    }
+    return outputs.dest.remove(f.name, false).error == null
+}
+
+fn check_output_stop(doing: host::Doing, io: std::Io) !host::FileFailure {
+    if io.cancelled() {
+        return host::FileFailure.at(doing, std::IoError.Cancelled)
+    }
+    if io.timed_out() {
+        return host::FileFailure.at(doing, std::IoError.TimedOut)
+    }
+}
+
+fn output_failure(file: String, dir: String, error: host::SystemError) host::FileFailure {
+    return host::FileFailure{ doing: build_writing(file, dir), cause: host::Cause.system(error) }
+}
+
+fn build_writing(file: String, dir: String) host::Doing {
+    return host::Doing.WriteOutput{ file: file.clone(), dir: dir.clone() }
+}
+
+fn output_realpath(p: String, doing: host::Doing, io: std::Io) String!host::FileFailure {
+    let found: ?String!std::IoError = fs::realpath(p, io)
+    if found.error != null {
+        return host::FileFailure.at(doing, found.error)
+    }
+    if found == null {
+        return host::FileFailure.at(doing, std::IoError.NotFound)
+    }
+    return found
+}
+
+fn make_output_dir(p: String, dir: String, io: std::Io) !host::FileFailure {
+    let made: !std::IoError = fs::mkdir(p, io)
+    if made.error == std::IoError.AlreadyExists {
+        return host::FileFailure.at(build_writing(p, dir), std::IoError.NotDir)
+    }
+    if made.error != null {
+        return host::FileFailure.at(build_writing(p, dir), made.error)
+    }
+}
+
+fn output_nonce(io: std::Io) String {
+    var bytes = [8]u8.filled(0)
+    random::fill(mut bytes, io)
+    return hex::encode(bytes)
+}
+
+fn ignore_build_outputs(root: String, stop: std::Stop, io: std::Io) !host::FileFailure {
+    let file: String = package::join(root, ".gitignore")
+    let known: ?fs::Stat!std::IoError = fs::lstat(file, io)
+    let doing: host::Doing = build_writing(file, root)
+    if known.error != null {
+        return host::FileFailure.at(doing, known.error)
+    }
+    if known != null {
+        return
+    }
+    let opened: fs::Dir!std::IoError = fs::Dir.open(root, io)
+    if opened.error != null {
+        return host::FileFailure.at(doing, opened.error)
+    }
+    let dir: fs::Dir = opened
+    let temp: String = output_nonce(io)
+    let created: fs::FileWriter!std::IoError = dir.create_file(temp, io)
+    if created.error != null {
+        return host::FileFailure.at(doing, created.error)
+    }
+    let result: !std::IoError = link_ignore(dir, temp, own created, io.until(stop))
+    if dir.remove_file(temp, io).error != null {}
+    if result.error != null {
+        return host::FileFailure.at(doing, result.error)
+    }
+}
+
+fn link_ignore(dir: fs::Dir, temp: String, file: own fs::FileWriter, io: std::Io) !std::IoError {
+    var out: fs::FileWriter = own file
+    try out->write("*\n", io)
+    try out.sync(io)
+    let linked: !std::IoError = dir.hard_link(temp, dir, ".gitignore", io)
+    if linked.error != null && linked.error != std::IoError.AlreadyExists {
+        return linked.error
+    }
+}

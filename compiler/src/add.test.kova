@@ -1,0 +1,47 @@
+import std
+import std::fs
+import std::testing
+import kova_selfhost::host
+
+test "a denied add write gives no release-mode workaround" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let actual = "${root}/kova.toml"
+    try put_product(actual, "old", io)
+    let dir: host::WrittenDir = try host::WrittenDir.open(root)
+    try fs::chmod(root, 0o500, io)
+    let result: bool!host::FileFailure = write_add_manifest(dir, root, actual, "old", "new", io)
+    try fs::chmod(root, 0o700, io)
+    testing::expect(result.error != null && result.error.cause == host::Cause.AccessDenied)
+    if result.error != null {
+        let message: String = result.error.message(null)
+        testing::expect(message.contains("make it writable") && !message.contains("--release"))
+    }
+    testing::expect((try get_product(actual, io)) == "old")
+    testing::expect((try names(root, io)) == "kova.toml ")
+    try fs::remove_tree(root, io)
+}
+
+test "add refuses changed bytes or a relink made during dependency resolution" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let actual = "${root}/kova.toml"
+    let dir: host::WrittenDir = try host::WrittenDir.open(root)
+    let before = "name = \"app\"\n"
+    let during = "name = \"edited\"\n"
+    let proposed = "name = \"app\"\n\n[deps]\nlib = { path = \"../lib\" }\n"
+    try put_product(actual, during, io)
+    testing::expect(!try write_add_manifest(dir, root, actual, before, proposed, io))
+    testing::expect((try get_product(actual, io)) == during)
+    testing::expect((try names(root, io)) == "kova.toml ")
+
+    let initial_target = "${root}/old.toml"
+    try put_product(initial_target, before, io)
+    try put_product("${root}/other.toml", before, io)
+    try fs::remove(actual, io)
+    try fs::symlink("other.toml", actual, io)
+    testing::expect(!try write_add_manifest(dir, root, initial_target, before, proposed, io))
+    testing::expect((try fs::readlink(actual, io)) == "other.toml")
+    testing::expect((try get_product(actual, io)) == before)
+    testing::expect((try get_product(initial_target, io)) == before)
+    testing::expect((try names(root, io)) == "kova.toml old.toml other.toml ")
+    try fs::remove_tree(root, io)
+}

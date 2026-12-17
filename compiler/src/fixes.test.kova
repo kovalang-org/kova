@@ -1,0 +1,108 @@
+import std
+import std::testing
+import kova_selfhost::diag
+import kova_selfhost::host
+
+struct FixedRecheck implements EditRechecker {
+    result: ?FixSnapshot,
+    text: ?String = null,
+    probe: ?u32 = null,
+}
+
+fn (check: mut FixedRecheck)->recheck(
+    inputs: SourceInputs,
+    _: std::Io,
+) ?FixSnapshot!host::FileFailure {
+    check.text = inputs.text("f.kova").clone()
+    let replacement: ?ReplacedSource = inputs.replacement("f.kova")
+    if replacement != null {
+        check.probe = replacement.cast_at
+    }
+    return check.result.clone()
+}
+
+fn fix_snapshot(text: own String, diagnostics: own []diag::Diagnostic) FixSnapshot {
+    return FixSnapshot{
+        diags: List<diag::Diagnostic>.from(own diagnostics),
+        sources: List<diag::Source>.from([diag::Source.init("f.kova", own text)]),
+        ..
+    }
+}
+
+test "a diagnostic with a cause inside the edit cannot match a preexisting diagnostic" (
+    io: std::Io,
+) {
+    var before: FixSnapshot = fix_snapshot(
+        "xy",
+        [
+            apply_diagnostic("own-missing", "f.kova", 0, [applied_piece(0, 0, "own ")]),
+            apply_diagnostic("moved", "f.kova", 1, []),
+        ],
+    )
+    var check = FixedRecheck{
+        result: fix_snapshot("own xy", [apply_diagnostic("moved", "f.kova", 5, [])]),
+        ..
+    }
+    let clean: String = try before->check_fixes(mut check, FixOptions{ report: true, .. }, io)
+    testing::expect(clean == "\nfix of f.kova:1:1 [own-missing]: clean\n")
+    let edited: ?FixSnapshot = check.result
+    if edited == null {
+        panic("missing trial result")
+    }
+    check.result = fix_snapshot(
+        "own xy",
+        [
+            diag::Diagnostic{
+                name: "moved",
+                file: "f.kova",
+                line: 1,
+                col: 6,
+                message: "m",
+                fix: null,
+                cause: 2,
+                ..
+            },
+        ],
+    )
+    let left: String = try before->check_fixes(mut check, FixOptions{ report: true, .. }, io)
+    testing::expect(
+        left.starts_with(
+            "\nfix of f.kova:1:1 [own-missing]: 1 error, placed in the edited file\nf.kova:1:6: error[moved]: m\n",
+        ),
+    )
+    testing::expect(check.text == "own xy")
+}
+
+test "tentative repairs reject failed checks and require a cast probe to be reached" (io: std::Io) {
+    var proposal: diag::Diagnostic = apply_diagnostic(
+        "module-dot",
+        "f.kova",
+        1,
+        [applied_piece(1, 2, "::")],
+    )
+    proposal.verify_edit = diag::VerifyEdit.Compile
+    var before: FixSnapshot = fix_snapshot("a.b", [own proposal])
+    var check = FixedRecheck{
+        result: fix_snapshot("a::b", [apply_diagnostic("unknown-module", "f.kova", 0, [])]),
+        ..
+    }
+    let report: String = try before->check_fixes(mut check, FixOptions{ .. }, io)
+    testing::expect(report == "")
+    testing::expect(before.diags[0].edit.len() == 0)
+    testing::expect(before.diags[0].message == "m; m")
+    testing::expect(
+        before.diags[0].fix == "check the module path, then use its imported name before `::`",
+    )
+
+    var cast: diag::Diagnostic = apply_diagnostic(
+        "cast",
+        "f.kova",
+        1,
+        [applied_piece(0, 0, "import std\n"), applied_piece(1, 2, "f64(x)")],
+    )
+    cast.verify_edit = diag::VerifyEdit.NumericCast
+    var original: FixSnapshot = fix_snapshot("ax", [own cast])
+    check.result = fix_snapshot("import std\naf64(x)", [])
+    let ignored: String = try original->check_fixes(mut check, FixOptions{ report: true, .. }, io)
+    testing::expect(check.probe == 12 && ignored == "" && original.diags[0].edit.len() == 0)
+}

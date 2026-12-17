@@ -56,20 +56,28 @@ def make_repos(source, into, env):
             git([f'--git-dir={repo}/.git', 'tag', tag], env)
 
 
-def side_env(side, source, repos):
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('KOVA_', 'GIT_', 'XDG_'))}
+def git_settings(side, protocols='file', config=()):
+    """Git configuration isolated from the user's home, system config and hooks."""
     for leaf in ('cache', 'home', 'tmp'):
         (side / leaf).mkdir(exist_ok=True)
-    rewrite = f'url.file://{repos}/.insteadOf'
-    protocols = source / 'git-protocols.txt'
-    env.update({
+    config = (*config, ('core.hooksPath', '/dev/null'))
+    env = {
         'XDG_CACHE_HOME': str(side / 'cache'), 'HOME': str(side / 'home'), 'TMPDIR': str(side / 'tmp'),
         'LC_ALL': 'C', 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': '/dev/null',
-        'GIT_ALLOW_PROTOCOL': protocols.read_text().strip() if protocols.exists() else 'file',
-        'GIT_CONFIG_COUNT': '2', 'GIT_CONFIG_KEY_0': rewrite, 'GIT_CONFIG_VALUE_0': 'https://git.example/',
-        'GIT_CONFIG_KEY_1': rewrite, 'GIT_CONFIG_VALUE_1': 'file://git.example/',
-    })
+        'GIT_ALLOW_PROTOCOL': protocols, 'GIT_CONFIG_COUNT': str(len(config)),
+    }
+    for i, (key, value) in enumerate(config):
+        env[f'GIT_CONFIG_KEY_{i}'] = key
+        env[f'GIT_CONFIG_VALUE_{i}'] = value
     return env
+
+
+def side_env(side, source, repos):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(('KOVA_', 'GIT_', 'XDG_'))}
+    rewrite = f'url.file://{repos}/.insteadOf'
+    protocols = source / 'git-protocols.txt'
+    return env | git_settings(side, protocols.read_text().strip() if protocols.exists() else 'file',
+                              ((rewrite, 'https://git.example/'), (rewrite, 'file://git.example/')))
 
 
 def change_cache(side):
