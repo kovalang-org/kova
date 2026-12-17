@@ -41,6 +41,7 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// for untyped locals with the next check's source, each checked function row
 /// with `core-0.ksc` and each verified graph with `graphs.rows`, and fails if
 /// any comparison differs, a row is unmatched or a named target did not match.
+/// Parse-refusal fixtures compare only the parser's diagnostics.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 5 || (args[1] != "walk" && args[1] != "receipt") {
         panic("usage: body_slice walk IMAGE STD DIR... | receipt IMAGE STD INPUTS DIR...")
@@ -58,9 +59,12 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     for dir in args[first..] {
         let exclusions: ?Map<String, String>
         var expect = ReceiptExpect{ .. }
+        var parse_refusal: bool = false
         if receipt {
             let fixture: String = path::basename(path::dirname(dir))
             let config: String = "${args[4]}/${fixture}"
+            expect.independent = try exists("${config}/independent", io)
+            parse_refusal = try exists("${config}/parse_refusal", io)
             exclusions = try read_exclusions("${config}/exclusions.tsv", io)
             expect.fact_refusals = try read_exclusions("${config}/fact_refusals.tsv", io)
             let skip_rows: String = try load("${config}/std_skips.tsv", io)
@@ -82,18 +86,22 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         }
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
-            failures += try one(
-                mut module,
-                mut workspace,
-                mut lower,
-                image,
-                dir,
-                check,
-                !try exists("${dir}/front-${check + 1}.ksf", io),
-                exclusions,
-                mut expect,
-                io,
-            )
+            if parse_refusal {
+                failures += try parse_receipt(dir, check, io)
+            } else {
+                failures += try one(
+                    mut module,
+                    mut workspace,
+                    mut lower,
+                    image,
+                    dir,
+                    check,
+                    !try exists("${dir}/front-${check + 1}.ksf", io),
+                    exclusions,
+                    mut expect,
+                    io,
+                )
+            }
             check += 1
         }
         if check == 0 {
@@ -134,6 +142,7 @@ struct ReceiptExpect {
     targets: Map<String, bool> = Map<String, bool>.new(),
     fact_refusals: Map<String, String> = Map<String, String>.new(),
     std_skips: Set<String> = Set<String>.new(),
+    independent: bool = false,
 }
 
 /// The installed std prefix the recording was made with.
@@ -251,6 +260,49 @@ fn exists(path: String, io: std::Io) bool!std::IoError {
     return try fs::stat(path, io) != null
 }
 
+fn read_front(dir: String, check: u32, io: std::Io) seam::Recorded!std::IoError {
+    let path: String = "${dir}/front-${check}.ksf"
+    let read: seam::Recorded!seam::WireError = seam::read_request(try load(path, io))
+    if read.error != null {
+        panic("invalid seam fixture ${path}")
+    }
+    return read
+}
+
+/// Read the source eagerly so the diagnostic comes from the parser alone.
+fn parse_receipt(dir: String, check: u32, io: std::Io) u32!std::IoError {
+    let front: seam::Recorded = try read_front(dir, check, io)
+    if front.units.len() != 1 || try exists("${dir}/core-0.ksc", io) {
+        try stdout::print("${dir}: a parse refusal needs one source and no checked image\n", io)
+        return 1
+    }
+    var src: diag::Source = front.units[0].src.clone()
+    var diagnostics = diag::DiagnosticList{ .. }
+    let parsed: ast::File!parser::Error = parser::parse(mut src, mut diagnostics, io)
+    var refused: bool = parsed.error != null
+    for d in diagnostics.items {
+        refused = refused || !d.warning
+    }
+    if !refused || diagnostics.items.len() == 0 {
+        try stdout::print("${dir} check ${check}: expected a parser error\n", io)
+        return 1
+    }
+    let mine: String = seam::diagnostic_rows(!refused, diagnostics.items)
+    let expected: String = try load("${dir}/front-${check}.tsv", io)
+    if mine != expected {
+        try stdout::print(
+            "${dir} check ${check}: parser diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
+            io,
+        )
+        return 1
+    }
+    try stdout::print(
+        "${dir} check ${check}: parser diagnostics equal (${diagnostics.items.len()} rows; no body checked)\n",
+        io,
+    )
+    return 0
+}
+
 /// The recorded inputs a lowering needs beyond the checked body.
 struct Recorded {
     image: seam::ImageRow,
@@ -354,12 +406,7 @@ fn one(
     io: std::Io,
 ) u32!std::IoError {
     let receipt: bool = exclusions != null
-    let front_path: String = "${dir}/front-${check}.ksf"
-    let read_front: seam::Recorded!seam::WireError = seam::read_request(try load(front_path, io))
-    if read_front.error != null {
-        panic("invalid seam fixture ${front_path}")
-    }
-    var front: seam::Recorded = own read_front
+    var front: seam::Recorded = try read_front(dir, check, io)
     let decls_path: String = "${dir}/front-${check}.ksd"
     let decls_bytes: String = try load(decls_path, io)
     var table: checker::TypeStore = installed.type_store(decls_bytes.clone())
@@ -910,7 +957,7 @@ fn one(
         panic("an accepted check has a checked image")
     }
     let witnesses: ?checker::WitnessReplay
-    if has_borrows(module.bodies, first_expr) {
+    if expect.independent || has_borrows(module.bodies, first_expr) {
         var walk: checker::WitnessReplay = try witness_inputs(
             module.bodies,
             checked_fns,
@@ -919,6 +966,7 @@ fn one(
             core_rows,
             core_path,
             src.name,
+            expect.independent,
             io,
         )
         walk->resolve(mut module.bodies, mut input.types, signatures, roots)
@@ -930,7 +978,7 @@ fn one(
         }
         witnesses = own walk
     } else {
-        // Other body slices still take reach as a graph and row input.
+        // Without a witness walk, only lowering uses recorded reach.
         for i in 0..<checked_fns.len() {
             let row: ?usize = function_row(
                 core_rows,
@@ -1048,6 +1096,7 @@ fn witness_inputs(
     core_rows: seam::Fixture,
     core_path: String,
     path: String,
+    independent: bool,
     io: std::Io,
 ) checker::WitnessReplay!std::IoError {
     var out = checker::WitnessReplay.new(prefix, count)
@@ -1061,6 +1110,9 @@ fn witness_inputs(
         match fate {
             Fate.Published => out->add_body(at, bodies, fate.body, true)
             Fate.Skipped => {
+                if independent {
+                    panic("`${f.name}` needs a recorded body input: ${fate.why}")
+                }
                 let row: ?usize = function_row(core_rows, path, f.span, f.role)
                 if row == null {
                     continue
@@ -1661,12 +1713,13 @@ fn graphs(
         if claimed.contains(frame.ordinal) {
             continue
         }
+        let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
         if frame.package == "-" {
             generated += 1
+            try stdout::print("${site} skipped: generated graph has no deferred source body\n", io)
         } else if frame.package != package {
             elsewhere += 1
         } else {
-            let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
             let why: ?String = refusals.get(frame.key)
             let by_variant: ?String = frame.generated
             if by_variant != null {
@@ -1897,7 +1950,7 @@ fn checked_receipt(
                 }
             }
         }
-        let decl = seam::FunctionRow{
+        var decl = seam::FunctionRow{
             name: fn_.name.clone(),
             owner: fn_.owner.clone(),
             on_value: fn_.on_value,
@@ -1949,6 +2002,19 @@ fn checked_receipt(
             }
             let target: String = fn_.qualified_name()
             let needs_facts: ?bool = expect.targets.get(target)
+            if expect.independent && needs_facts != null {
+                decl.reached = !decl.reached
+                let control: seam::Encoded = seam::encode_function(module.bodies, id, decl)
+                let changed: seam::Comparison!seam::WireError = control.compare_row(
+                    f,
+                    FUNCTIONS,
+                    row_key,
+                    found,
+                )
+                if changed.error != null || changed.first == null {
+                    panic("`${target}`: checked row with a changed reach bit must differ")
+                }
+            }
             if needs_facts == true && sealed {
                 mine->require_fact_control(f, FUNCTIONS, row_key, found)
             }

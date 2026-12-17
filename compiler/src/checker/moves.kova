@@ -84,6 +84,19 @@ struct Move {
     earlier: bool = false,
 }
 
+/// Where an immutable optional's non-null payload became available.
+struct NonNull {
+    at: u32,
+    kind: NonNullKind,
+}
+
+enum NonNullKind {
+    Arm,
+    MatchExit,
+    IfExit,
+    LoopExit,
+}
+
 /// A local's value at the point being checked, over every path to it.
 struct Flow {
     /// Set when the value is moved on some path: the first move on the first
@@ -95,6 +108,7 @@ struct Flow {
     /// The depth of the outermost loop whose head the value comes from,
     /// unchanged since: a use of it is a use each later pass makes too.
     pending: ?u32 = null,
+    non_null: ?NonNull = null,
 }
 
 /// A loop being checked, whose body is at depth `depth`: rows `base..base +
@@ -133,7 +147,7 @@ struct Branch {
 }
 
 /// One saved flow is about five words.
-const FLOW_BYTES: usize = 40
+const FLOW_BYTES: usize = 48
 
 const BRANCH_BYTES: usize = 16
 
@@ -206,6 +220,9 @@ fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
         out.moved = a.moved
     }
     out.changed = changes->join(a.changed, b.changed)
+    if a.non_null == null {
+        out.non_null = null
+    }
     let x: ?u32 = a.pending
     let y: ?u32 = b.pending
     if x != null && (y == null || x < y) {
@@ -270,7 +287,7 @@ fn (m: mut MoveState)->arm_end() {
 
 /// The innermost `if` ended. Without an `else`, the path where every
 /// condition fails reaches the code after it too.
-fn (m: mut MoveState)->branch_end(has_else: bool) {
+fn (m: mut MoveState)->branch_end(has_else: bool, exit: ?NonNull) {
     if !has_else {
         m->arrive()
     }
@@ -281,7 +298,13 @@ fn (m: mut MoveState)->branch_end(has_else: bool) {
     }
     let ends: usize = usize(b.base + b.n)
     for i in 0..<usize(b.n) {
+        let before: ?NonNull = m.saved.at(usize(b.base) + i).non_null
         m.flows[i] = m.saved.at(ends + i)
+        if before != null || after {
+            m.flows[i].non_null = before
+        } else if m.flows[i].non_null != null {
+            m.flows[i].non_null = exit
+        }
     }
     m.dead = after
     m.saved->cut(usize(b.base))
@@ -379,6 +402,7 @@ fn (m: mut MoveState)->join_rows(
 /// `break`s, its exit and the end of a pass.
 fn (w: mut BodyWorkspace)->loop_end(
     source: diag::Source,
+    head_at: u32,
     input: BodyInput,
     diagnostics: mut diag::DiagnosticList,
 ) {
@@ -464,13 +488,21 @@ fn (w: mut BodyWorkspace)->loop_end(
         after = w.moves->join_rows(breaks, after, exit, exited, n)
         after = w.moves->join_rows(breaks, after, back, back_dead, n)
     }
-    if after == null {
-        w.moves.dead = true
-    } else {
+    if after != null {
         for i in 0..<n {
             w.moves.flows[i] = w.moves.saved.at(breaks + i)
         }
-        w.moves.dead = after
+    }
+    w.moves.dead = after ?? true
+    for i in 0..<n {
+        let proof: ?NonNull = w.moves.flows[i].non_null
+        if proof != null && proof.at >= head_at {
+            if w.moves.dead {
+                w.moves.flows[i].non_null = null
+            } else {
+                w.moves.flows[i].non_null = NonNull{ at: head_at, kind: NonNullKind.LoopExit }
+            }
+        }
     }
     // The loop's head is behind: only the loops around it still are.
     for i in 0..<w.moves.flows.len() {

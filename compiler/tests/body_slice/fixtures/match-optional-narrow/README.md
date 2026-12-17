@@ -1,1 +1,1 @@
-In a non-null arm and after the null arm returns, the same subject may be narrowed. Neither read uses its declared optional type in the checker slice.
+The second check compares the order and edits of a missing null arm, the two-arm null-test habit, and a `null` pattern on a value whose optional tag is already proved inside an arm or after a null arm exits.

@@ -14,8 +14,8 @@
 //! three. No arms list every `String`: a `match` on one has a `_`.
 //!
 //! On an optional, `null` has a block of its own: `_` only covers the
-//! other values. This slice checks optional formals as match subjects;
-//! reading a formal narrowed by an arm is not yet ported.
+//! other values. An arm that takes only values exposes the integer payload
+//! of an immutable formal, as does an exit reached only from such arms.
 
 import std
 import std::ascii
@@ -278,6 +278,7 @@ struct ArmInfo {
     live: bool,
     block: bool,
     takes_null: bool = false,
+    takes_values: bool = false,
 }
 
 /// A span of values of the built `match`, and the block that takes it.
@@ -301,6 +302,10 @@ struct MatchState {
     values: u32,
     strings: u32,
     null_block: ?checked::BlockId = null,
+    /// The bare immutable optional formal that the arms can narrow.
+    formal: ?usize = null,
+    /// The subject was already narrowed before this match.
+    non_null: ?NonNull = null,
     every_arm_leaves: bool = true,
     fall: ?FallOff = null,
     /// The code before the `match` couldn't be reached.
@@ -369,8 +374,11 @@ fn (w: mut BodyWorkspace)->match_statement(
     w.frames->push(CheckFrame.MatchSubject{ node: subject })
 }
 
-/// Optional formals are admitted so the match can read their tags. Other
-/// reads still need the ordinary optional flow rules, including narrowing.
+fn scalar_optional(t: checked::Type) bool {
+    return t.is_optional() && t.item().is_int()
+}
+
+/// Optional formals whose tags and patterns this checker can read.
 fn (input: BodyInput).match_formal(t: checked::Type) bool {
     if !t.is_optional() {
         return false
@@ -397,12 +405,14 @@ fn (w: mut BodyWorkspace)->match_subject_value(
         ast::ExprKind.Name => {
             let local: ?usize = w.find_local(source, source.spelling(node.kind.text))
             if local != null && w.decls[local].type.is_optional() {
-                if w.decls[local].matched_optional {
-                    w.refused = "a match subject that may have been narrowed by an earlier `match`"
-                    return BodyError.OutsideSlice
-                }
-                w.decls[local].matched_optional = true
-                return try w->read_local(mut out, source, input, local, node.start, mut diagnostics)
+                return try w->read_optional_formal(
+                    mut out,
+                    source,
+                    input,
+                    local,
+                    node.start,
+                    mut diagnostics,
+                )
             }
         }
         _ => {}
@@ -417,6 +427,78 @@ fn (w: mut BodyWorkspace)->match_subject_value(
         false,
         mut diagnostics,
     )
+}
+
+/// Optional scalar payloads are read in place, with no runtime check.
+fn (w: mut BodyWorkspace)->read_optional_formal(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    local: usize,
+    at: u32,
+    diagnostics: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let proof: ?NonNull = w.moves.non_null(local)
+    let base: checked::ExprId = try w->read_local(
+        mut out,
+        source,
+        input,
+        local,
+        at,
+        mut diagnostics,
+    )
+    if proof == null {
+        return base
+    }
+    if !w.decls[local].type.item().is_int() {
+        w.refused = "a narrowed non-integer optional payload"
+        return BodyError.OutsideSlice
+    }
+    // The source names the payload read; the unwrapping edge's base is
+    // implicit, so it has no separate source location.
+    var operand: checked::Expr = out.expr(base)
+    let origin: ?checked::LocId = operand.origin
+    operand.origin = null
+    out->set_expr(base, operand)
+    return out->add_expr(
+        checked::Expr{
+            type: w.decls[local].type.item(),
+            kind: checked::ExprKind.Payload{ operand: base },
+            origin: origin,
+            ..
+        },
+    )
+}
+
+fn (m: MoveState).non_null(local: usize) ?NonNull {
+    if local >= m.flows.len() {
+        return null
+    }
+    return m.flows[local].non_null
+}
+
+/// Path projections and optionals that could be written need invalidation
+/// at writes and borrows. Only immutable formals participate here.
+fn (w: BodyWorkspace).narrowable_formal(
+    source: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+) ?usize {
+    let node: ast::Expr = arena.expr(e.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Name => {
+            let i: ?usize = w.find_local(source, source.spelling(node.kind.text))
+            if i != null {
+                let t: checked::Type = w.decls[i].type
+                let mode: ?ParamMode = w.decls[i].param
+                if mode != null && mode != ParamMode.Mut && t.is_optional() {
+                    return i
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 /// The parser already places Go's `switch` declaration ahead of the match
@@ -684,6 +766,13 @@ fn (w: mut BodyWorkspace)->match_head(
         w.frames->push(CheckFrame.Scope{ scope: parent })
         return
     }
+    let formal: ?usize = w.narrowable_formal(source, arena, m.subject)
+    let non_null: ?NonNull
+    if formal != null {
+        non_null = w.moves.non_null(formal)
+    } else {
+        non_null = null
+    }
     let state = MatchState{
         node: m,
         at: node.start,
@@ -694,6 +783,8 @@ fn (w: mut BodyWorkspace)->match_head(
         infos: u32(w.match_arms.len()),
         values: u32(w.match_values.len()),
         strings: u32(w.match_strings.len()),
+        formal: formal,
+        non_null: non_null,
         unreached: w.unreached,
         ..
     }
@@ -738,7 +829,9 @@ fn (w: mut BodyWorkspace)->match_head(
             return
         }
         // Optional match facts have a tag test and a separate null block.
-        w->note_fact_gap("an optional match")
+        if formal == null || !t.is_int() {
+            w->note_fact_gap("an optional match")
+        }
     } else {
         optional = null
     }
@@ -1285,11 +1378,22 @@ fn (w: mut BodyWorkspace)->scan_match(
         var block: bool = false
         let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
         var takes_null: bool = false
+        var takes_values: bool = false
         for n, pat in patterns {
             let line: u32 = source.line_col(pat.start).line
             if is_null_pattern(arena, pat) {
                 if scan.optional == null {
-                    null_on_value(source, arena, input, m, arm, n, scan.type, mut diagnostics)
+                    null_on_value(
+                        source,
+                        arena,
+                        input,
+                        m,
+                        arm,
+                        n,
+                        scan.type,
+                        scan.state.non_null,
+                        mut diagnostics,
+                    )
                     scan.bad = true
                 } else {
                     let first: ?u32 = scan.null_line
@@ -1345,6 +1449,7 @@ fn (w: mut BodyWorkspace)->scan_match(
                     live = true
                 }
                 _ => {
+                    takes_values = true
                     let wildcard: ?u32 = scan.wildcard
                     if wildcard != null {
                         let seen: u32 = source.line_col(wildcard).line
@@ -1425,7 +1530,9 @@ fn (w: mut BodyWorkspace)->scan_match(
                 Alternative.Dead => {}
             }
         }
-        w.match_arms->push(ArmInfo{ live: live, block: block, takes_null: takes_null })
+        w.match_arms->push(
+            ArmInfo{ live: live, block: block, takes_null: takes_null, takes_values: takes_values },
+        )
         if block {
             scan.block += 1
         }
@@ -1598,12 +1705,20 @@ fn null_on_value(
     arm: ast::Arm,
     n: usize,
     t: checked::Type,
+    non_null: ?NonNull,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let patterns: []ast::Pattern = arena.patterns.get(arm.patterns)
     let pat: ast::Pattern = patterns[n]
     let x: String = expr_text(source, arena, m.subject)
-    let message: String = "`null` is not a pattern of this `match`: `${x}` is ${diag::an(input.types.type_name(t))}, which is never null"
+    let type_name: String = input.types.type_name(t)
+    let what_type: diag::Article = diag::an(type_name)
+    let message: String
+    if non_null == null {
+        message = "`null` is not a pattern of this `match`: `${x}` is ${what_type}, which is never null"
+    } else {
+        message = "`null` is not a pattern of this `match`: `${x}` is ${what_type} here, never null: ${non_null.why(source)}"
+    }
     let span: [2]u32
     let what: String
     if patterns.len() > 1 {
@@ -1635,6 +1750,18 @@ fn null_on_value(
         "remove ${what}",
         List<diag::Piece>.from([diag::Piece{ start: span[0], end: span[1], text: "", .. }]),
     )
+}
+
+fn (n: NonNull).why(source: diag::Source) String {
+    let line: u32 = source.line_col(n.at).line
+    match n.kind {
+        NonNullKind.Arm => {
+            return "this arm of the `match` on line ${line} takes it only where it isn't null"
+        }
+        NonNullKind.MatchExit => return "the `match` on line ${line} leaves when it is null"
+        NonNullKind.IfExit => return "the `if` on line ${line} leaves when it is null"
+        NonNullKind.LoopExit => return "the loop on line ${line} is left only where it isn't null"
+    }
 }
 
 fn missing_null(
@@ -3184,6 +3311,10 @@ fn (w: mut BodyWorkspace)->next_match_arm(
     // Each block starts from the state after the value; an arm that never
     // matches is code that can't be reached.
     w.moves->arm_start()
+    let formal: ?usize = state.formal
+    if formal != null && state.non_null == null && info.takes_values && !info.takes_null {
+        w.moves.flows[formal].non_null = NonNull{ at: state.at, kind: NonNullKind.Arm }
+    }
     if !info.live {
         w.moves.dead = true
         w.unreached = true
@@ -3337,7 +3468,7 @@ fn (w: mut BodyWorkspace)->match_arm_ended(
 /// Add the finished `match` to its block, when it is built. It leaves when
 /// every arm that can match leaves.
 fn (w: mut BodyWorkspace)->end_match(out: mut checked::Bodies, base: usize, state: MatchState) {
-    w.moves->branch_end(true)
+    w.moves->branch_end(true, NonNull{ at: state.at, kind: NonNullKind.MatchExit })
     var parent: ScopeState = w->pop_scope(base)
     if state.built {
         var blocks = List<checked::Block>.new()

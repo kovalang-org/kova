@@ -12,6 +12,8 @@ checks, and optionally a `fixture.toml`:
 
   body_targets = ["func"] # function rows that must compare equal in the checked image
   fact_targets = ["func"] # the same, but also require a fully compared facts packet
+  independent = true     # no recorded body inputs, reach flags or fact ordinals
+  parse_refusal = true   # compare parser diagnostics only, with no body replay
   [fact_refusals]         # first fact gap required for named checked bodies
   unsealed = "a reason"
 
@@ -66,7 +68,10 @@ def main():
     for fixture in sorted(p for p in FIXTURES.iterdir() if p.is_dir() and p.name != '__pycache__'):
         declared = fixture / 'fixture.toml'
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
-        unknown = set(spec) - {'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals'}
+        unknown = set(spec) - {
+            'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals',
+            'independent', 'parse_refusal',
+        }
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
         if args.fast and not spec.get('fast', True):
@@ -105,7 +110,15 @@ def main():
                 targets[body] = marker
         (config / 'body_targets.txt').write_text(
             ''.join(f'{marker}{body}\n' for body, marker in targets.items()), encoding='utf-8')
+        if spec.get('independent', False):
+            (config / 'independent').touch()
         flags = spec.get('flags', [])
+        if spec.get('parse_refusal', False):
+            if '--invalid' not in flags or package.is_dir() or any(spec.get(key) for key in (
+                'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals', 'independent',
+            )):
+                sys.exit(f'{declared}: parse_refusal requires one invalid source and no body expectations')
+            (config / 'parse_refusal').touch()
         records.append(f'{json.dumps(fixture.name)} = {{ source = {json.dumps(str(path))}, flags = {json.dumps(flags)} }}\n')
         print(fixture.name, path, *flags)
     (out / 'record.toml').write_text(''.join(records), encoding='utf-8')

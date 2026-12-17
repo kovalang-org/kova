@@ -44,6 +44,11 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    PayloadEnd {
+        id: checked::OccId,
+        input: checked::OccId,
+        base: checked::PlaceId,
+    },
     /// Between the sides of `&&` or `||` at `id`, whose left side is the
     /// occurrence `first`: the right side may not run.
     Bypass {
@@ -61,6 +66,7 @@ enum SealFrame {
     MatchBlocks {
         site: checked::OccId,
         blocks: checked::Run<checked::Block>,
+        null_block: ?checked::BlockId,
     },
     /// The end of the `match` statement at `site`, whose blocks started
     /// from `before`.
@@ -408,6 +414,35 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Expr => w->expression(mut out, mut s, frame.expr)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.PayloadEnd => {
+                let place: checked::PlaceId = (
+                    out
+                    ->fact_rows()
+                    ->add_place(
+                        s.mark,
+                        s.locals.count,
+                        checked::Place.Projected{
+                            projection: checked::Projection{
+                                base: checked::ProjectionBase.Place{ place: frame.base },
+                                step: checked::Step.Payload,
+                                result: frame.id,
+                            },
+                        },
+                    )
+                )
+                out->fact_rows()->set_place(s.mark, frame.id, place)
+                out->fact_rows()->add_boundary(
+                    checked::Boundary{
+                        site: frame.id,
+                        role: checked::BoundaryRole.Projection,
+                        input: frame.input,
+                        destination: checked::Destination.Join{ site: frame.id },
+                        adjustment: checked::Adjustment.Unwrap,
+                        ..
+                    },
+                )
+                s->close(mut out, frame.id)
+            }
             SealFrame.Bypass => {
                 // The bypass acquires nothing on the right side.
                 s.point(mut out, frame.id, checked::PointRole.Bypass, 0, [], s.tail)
@@ -432,8 +467,11 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Destination => s->destination(mut out, types, frame.stmt, frame.input)
             SealFrame.MatchBlocks => {
-                // A `match` on a number keeps no temporary for its value.
+                // A plain subject keeps no temporary. The null block is last.
                 w.frames->push(SealFrame.MatchEnd{ site: frame.site, before: s.tail })
+                if frame.null_block != null {
+                    w.frames->push(SealFrame.Block{ stmts: out.block(frame.null_block).stmts })
+                }
                 let blocks: []checked::Block = out.block_run(frame.blocks)
                 var k: usize = blocks.len()
                 for k > 0 {
@@ -607,7 +645,13 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
             }
         }
         checked::Stmt.Match => {
-            w.frames->push(SealFrame.MatchBlocks{ site: id, blocks: row.match_.blocks })
+            w.frames->push(
+                SealFrame.MatchBlocks{
+                    site: id,
+                    blocks: row.match_.blocks,
+                    null_block: row.match_.null_block,
+                },
+            )
             w.frames->push(SealFrame.Expr{ expr: row.match_.subject })
         }
         checked::Stmt.Loop => {
@@ -1070,6 +1114,18 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
             w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
+        }
+        checked::ExprKind.Payload => {
+            let operand: checked::Expr = out.expr(node.kind.operand)
+            match operand.kind {
+                checked::ExprKind.Local => {
+                    let base = checked::PlaceId{ index: operand.kind.local }
+                    let input: checked::OccId = out.fact_rows().next(s.mark)
+                    w.frames->push(SealFrame.PayloadEnd{ id: id, input: input, base: base })
+                    w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
+                }
+                _ => panic("a narrowed operand other than a local")
+            }
         }
         checked::ExprKind.Call => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
