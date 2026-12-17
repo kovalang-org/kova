@@ -75,7 +75,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         start = 2
     }
     if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, transport:DIR or refuse:REASON:DIR)")
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, cleanup:STEP=DIR, transport:DIR or refuse:REASON:DIR)")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -88,6 +88,15 @@ fn run(args: []String, io: std::Io) !std::IoError {
     for arg in args[start..] {
         let transport: bool = receipt && arg.starts_with("transport:")
         let startup: bool = receipt && arg.starts_with("startup:")
+        let cleanup: ?std::Cut
+        if receipt && arg.starts_with("cleanup:") {
+            cleanup = arg["cleanup:".len()..].cut("=")
+            if cleanup == null || cleanup.before.len() == 0 || cleanup.after.len() == 0 {
+                panic("expected cleanup:STEP=DIR")
+            }
+        } else {
+            cleanup = null
+        }
         let refuse: ?std::Cut
         if receipt && arg.starts_with("refuse:") {
             refuse = arg["refuse:".len()..].cut(":")
@@ -102,6 +111,8 @@ fn run(args: []String, io: std::Io) !std::IoError {
             dir = arg["transport:".len()..]
         } else if startup {
             dir = arg["startup:".len()..]
+        } else if cleanup != null {
+            dir = cleanup.after
         } else if refuse != null {
             dir = refuse.after
         } else {
@@ -141,6 +152,9 @@ fn run(args: []String, io: std::Io) !std::IoError {
             panic("${dir}: expected no pack or only a written pack")
         }
         let pack_open: bool = forms == std_assets::Opened.Written
+        if pack_open && cleanup != null {
+            panic("${dir}: cleanup projection needs a capture without a pack")
+        }
         if pack_open && installed == null && !startup {
             panic("${dir}: replay needs the reference install's written pack")
         }
@@ -158,7 +172,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
             },
             checked_heap: options.checked_heap,
             literal_switches: (options.settings & 2) != 0,
-            record_graphs: receipt && !transport && !startup && refuse == null,
+            record_graphs: receipt && !transport && !startup && cleanup == null && refuse == null,
             record_transport: transport,
             raw_access_lines: options.passes == 0,
             // Lowering policy: forward-snapshots, path-leaves or memory;
@@ -176,6 +190,18 @@ fn run(args: []String, io: std::Io) !std::IoError {
                 panic("${dir}: ${adapter.error}")
             }
             try startup_receipt(dir, adapter, io)
+            continue
+        }
+        if cleanup != null {
+            let built: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_cleanup(
+                module,
+                settings,
+                cleanup.before,
+            )
+            if built.error != null {
+                panic("${dir}: ${built.error}")
+            }
+            try cleanup_receipt(dir, built, io)
             continue
         }
         if receipt && pack_open && refuse == null {
@@ -225,7 +251,10 @@ fn run(args: []String, io: std::Io) !std::IoError {
             )
         }
         if !receipt {
-            try stdout::print("${dir}: ${n} fragments in the assembled image; no output rows compared\n", io)
+            try stdout::print(
+                "${dir}: ${n} fragments in the assembled image; no output rows compared\n",
+                io,
+            )
             continue
         }
         let requests: usize = try audit(dir, w, module, settings.plan.dev_operators, pack_open, io)

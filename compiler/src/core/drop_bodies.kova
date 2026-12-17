@@ -83,18 +83,74 @@ pub fn (w: CleanupLowering).verified_index() Index in w {
     return w.index
 }
 
-/// The lanes of cleanup entry `k`: the runner's and a step's (the stack,
-/// the work's address and item), the push's (the stack and a whole work
-/// frame), then the inherited site. A step returns the next step's code
-/// address, or null to have the runner pop.
+// The push takes one more pointer than the runner and steps. All inherit a site.
+const CLEANUP_INPUTS: [5]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr]
+const CLEANUP_SITE: usize = 4
+
+fn cleanup_param_start(k: u32) usize {
+    if k == PUSH_ENTRY {
+        return 0
+    }
+    return 1
+}
+
+fn cleanup_result(k: u32) ?Lane {
+    if k < 2 {
+        return null
+    }
+    return Lane.Ptr
+}
+
 pub fn cleanup_signature(k: u32) Signature {
+    return Signature{
+        inputs: u32(CLEANUP_INPUTS.len() - cleanup_param_start(k)),
+        result: cleanup_result(k),
+    }
+}
+
+pub fn (b: DropBook).entry_name(k: u32) String in b {
     if k == RUNNER_ENTRY {
-        return Signature{ inputs: 4, result: null }
+        return "run"
     }
     if k == PUSH_ENTRY {
-        return Signature{ inputs: 5, result: null }
+        return "push"
     }
-    return Signature{ inputs: 4, result: Lane.Ptr }
+    return b.steps[usize(k - 2)].name
+}
+
+/// Bind the cleanup ABI before any other shapes. The runner's indirect
+/// call uses prototype zero, the step shape, in both selection and verification.
+pub fn (v: mut VerifyInputs)->bind_cleanups(b: DropBook, base: u32) {
+    if v.shapes.rows.len() != 0 || v.prototypes.len() != 0 {
+        panic("cleanup ABI must precede other prototypes")
+    }
+    let step: u32 = v.shapes->scalar_prototype(
+        CLEANUP_INPUTS[cleanup_param_start(2)..<CLEANUP_SITE],
+        cleanup_result(2),
+        false,
+    )
+    v.prototypes->push(step)
+    let run: u32 = v.shapes->scalar_prototype(
+        CLEANUP_INPUTS[cleanup_param_start(RUNNER_ENTRY)..<CLEANUP_SITE],
+        null,
+        false,
+    )
+    let push: u32 = v.shapes->scalar_prototype(
+        CLEANUP_INPUTS[cleanup_param_start(PUSH_ENTRY)..<CLEANUP_SITE],
+        null,
+        false,
+    )
+    v.entries->put(base, run)
+    v.entries->put(base + 1, push)
+    for i in 2..<b.entry_count() {
+        v.entries->put(base + u32(i), step)
+    }
+    v.entry_count = base + u32(b.entry_count())
+    v->bind_runtime("walk_stack_resize", [Lane.Ptr, WORD, WORD, Lane.Ptr], Lane.Ptr)
+    v->bind_runtime("memmove", [Lane.Ptr, Lane.Ptr, WORD], null)
+    v->bind_runtime("free", [Lane.Ptr], null)
+    v->bind_runtime("trace_enter_run", [Lane.Ptr, WORD], null)
+    v->bind_runtime("trace_leave", [Lane.Ptr], null)
 }
 
 /// Lower cleanup entry `k` of `p`'s book: the runner (0), the push (1) or
@@ -112,17 +168,15 @@ pub fn (w: mut CleanupLowering)->lower(
     w.index->reset()
     w.prototypes->clear()
     let sig: Signature = cleanup_signature(k)
+    w->start(CLEANUP_INPUTS[cleanup_param_start(k)..], p.settings)
     if k == RUNNER_ENTRY {
-        w->start([Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
         w->runner_body()
     } else if k == PUSH_ENTRY {
-        w->start([Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
         w->push_body()
     } else {
         if usize(k - 2) >= p.cleanup.steps.len() {
             return LowerFault.BadPlan
         }
-        w->start([Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
         let built: !PlanFault = w->step_body(p, m, k - 2, runner, targets)
         if built.error != null {
             w.graph->reset()
@@ -330,7 +384,11 @@ fn (w: mut CleanupLowering)->runner_body() {
         w.param(dispatch, 1),
         w.param(dispatch, 2),
     ])
-    let shape: u32 = w.prototypes->scalar_prototype([Lane.Ptr, Lane.Ptr, WORD], Lane.Ptr, false)
+    let shape: u32 = w.prototypes->scalar_prototype(
+        CLEANUP_INPUTS[cleanup_param_start(2)..<CLEANUP_SITE],
+        cleanup_result(2),
+        false,
+    )
     let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: shape, .. })
     let next: ValueId = w.graph->emit(
         Lane.Ptr,

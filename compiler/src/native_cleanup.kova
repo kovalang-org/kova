@@ -1,0 +1,107 @@
+//! Late native cleanup bodies. Plan assigns every possible entry an
+//! ordinal, but only relocations in emitted fragments make one live.
+
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+
+fn (b: mut NativeBackend)->bind_cleanups(p: core::Plan) {
+    let base: ?u32 = p.cleanup_runner()
+    if base == null {
+        b.inputs.entry_count = u32(p.entry_rows().len())
+    } else {
+        b.inputs->bind_cleanups(p.cleanup, base)
+    }
+}
+
+fn (b: mut NativeBackend)->name_cleanups(p: core::Plan) {
+    for k in 0..<p.cleanup.entry_count() {
+        b.bindings->add(
+            core::BindingSpace.Private,
+            core::CLEANUP_SCOPE,
+            p.cleanup.entry_name(u32(k)),
+        )
+    }
+}
+
+fn (b: mut NativeBackend)->emit_cleanups(
+    p: core::Plan,
+    m: checked::Module,
+    targets: core::CallTargets,
+    witness: ?String,
+    out: mut ImageBuild,
+) !NativeFault {
+    let base: ?u32 = p.cleanup_runner()
+    if base == null {
+        if witness != null {
+            return NativeFault.Refused{ row: STARTUP, reason: "no planned cleanup entries" }
+        }
+        return
+    }
+    var pending = Map<String, u32>.new()
+    for k in 0..<p.cleanup.entry_count() {
+        pending->put(p.cleanup.entry_name(u32(k)).clone(), u32(k))
+    }
+    var queue = List<u32>.new()
+    if witness == null {
+        for f in out.out.rows.fragments() {
+            cleanup_imports(out.out, f, mut pending, mut queue)
+        }
+        // All imports from the initial image are roots, visited in Plan
+        // order; imports found later append in the emitting row's fixup order.
+        queue[0..]->sort()
+    } else {
+        let step: ?u32 = pending->remove(witness)
+        if step == null || step < 2 {
+            return NativeFault.Refused{
+                row: STARTUP,
+                reason: "requested cleanup step is not planned",
+            }
+        }
+        pending->remove(p.cleanup.entry_name(0))
+        queue->append([0, step])
+    }
+    var lower = core::CleanupLowering.new()
+    b.inputs.rules.after_pass = false
+    var next: usize = 0
+    for next < queue.len() {
+        let k: u32 = queue[next]
+        next += 1
+        let row: u32 = base + k
+        let lowered: !core::LowerFault = lower->lower(p, m, k, base, targets)
+        if lowered.error != null {
+            return NativeFault.Lower{ row: row, fault: lowered.error }
+        }
+        let id: ?u32 = b.inputs.entries.get(row)
+        if id == null {
+            panic("a planned cleanup entry has no prototype")
+        }
+        try b->compile(lower.verified_graph(), lower.payload_rows(), id, row, null, mut out)
+        let fragments: []image::Fragment = out.out.rows.fragments()
+        cleanup_imports(out.out, fragments[fragments.len() - 1], mut pending, mut queue)
+    }
+}
+
+fn cleanup_imports(
+    packet: image::Packet<image::Image>,
+    f: image::Fragment,
+    pending: mut Map<String, u32>,
+    queue: mut List<u32>,
+) {
+    let symbols: []image::Symbol = packet.rows.symbols(f)
+    for fix in packet.rows.fixups(f) {
+        let link: image::Linkage = symbols[usize(fix.symbol)].linkage
+        match link {
+            image::Linkage.Imported => {
+                if packet.bytes(link.name.scope) == core::CLEANUP_SCOPE.bytes() {
+                    let name: String = String.over(packet.bytes(link.name.spelling))
+                    let k: ?u32 = pending->remove(name)
+                    if k != null {
+                        queue->push(k)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}

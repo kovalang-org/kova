@@ -155,6 +155,40 @@ pub fn (w: mut NativePipeline)->written_startup(
     return out.out
 }
 
+/// Emit the cleanup closure of one requested step, without claiming a
+/// complete image. A caller exercising this boundary supplies the name;
+/// Plan supplies the step, entry ordinals and call targets.
+pub fn (w: mut NativePipeline)->written_cleanup(
+    m: checked::Module,
+    settings: NativeSettings,
+    step: String,
+) image::Packet<image::Image>!NativeFault {
+    if settings.plan.release || settings.plan.system_link || settings.plan.sanitizer != 0 {
+        return NativeFault.Refused{ row: STARTUP, reason: "not a cold written development cleanup" }
+    }
+    try w->plan_image(m, settings.plan)
+    w.transported->clear()
+    w.native->begin_image(false)
+    var targets = core::CallTargets.new()
+    w.native->bind_cleanups(w.plan)
+    for i, job in w.plan.entry_rows() {
+        let row = u32(i)
+        let shape: ?u32 = job.shape
+        if shape == null || planned_function(w.plan, m, job.function).identity == null {
+            // This entry is not callable, but still occupies a Plan ordinal.
+            w.native.bindings->add(core::BindingSpace.Private, "", "")
+        } else {
+            try w.native->bind_private(w.plan, m, job, row)
+            let result: ?core::Lane = w.plan.shapes.shape(shape).result
+            targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
+        }
+    }
+    w.native->name_cleanups(w.plan)
+    var out: ImageBuild = new_image(false)
+    try w.native->emit_cleanups(w.plan, m, targets, step, mut out)
+    return out.out
+}
+
 /// Freshly emit a written x86-64 program. There is no replay, cache or
 /// optimiser on this route. Release still uses the release selector and
 /// allocator; it does not run any optimiser pass. When checking used an
@@ -185,9 +219,12 @@ pub fn (w: mut NativePipeline)->written(
     var targets = core::CallTargets.new()
     w.transported->clear()
     w.native->begin_image(settings.record_graphs)
-    let jobs: []core::PlanEntry = w.plan.entry_rows()
-    w.native.inputs.entry_count = u32(jobs.len())
-    for i, job in jobs {
+    if pack != null && w.plan.cleanup_runner() != null {
+        return NativeFault.Refused{ row: STARTUP, reason: "late cleanup with a written pack" }
+    }
+    let count: u32 = u32(w.plan.entry_rows().len())
+    w.native->bind_cleanups(w.plan)
+    for i, job in w.plan.entry_rows() {
         let f: checked::Function = planned_function(w.plan, m, job.function)
         let row = u32(i)
         let shape: ?u32 = job.shape
@@ -229,12 +266,13 @@ pub fn (w: mut NativePipeline)->written(
         let result: ?core::Lane = w.plan.shapes.shape(shape).result
         targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
     }
+    w.native->name_cleanups(w.plan)
     w.native.inputs->bind_value_runtime()
     var result: ImageBuild = new_image(settings.plan.release)
     try w.native->emit_startup(w.plan, m, settings, mut result)
     var pack_link = std_assets::PackLink.new()
-    for k, job in jobs {
-        let row = u32(k)
+    for row in 0..<count {
+        let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
         let f: checked::Function = planned_function(w.plan, m, job.function)
         if pack != null {
             let symbol: core::BindingName = w.native.bindings.name(core::BindingSpace.Private, row)
@@ -282,7 +320,12 @@ pub fn (w: mut NativePipeline)->written(
             hoist_invariants: settings.hoist_invariants,
             ..
         }
-        let lowered: !core::LowerFault = w.lower->lower(m, f.body, plan, targets)
+        let lowered: !core::LowerFault
+        if w.plan.cleanup_runner() == null {
+            lowered = w.lower->lower(m, f.body, plan, targets)
+        } else {
+            lowered = w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
+        }
         if lowered.error != null {
             return NativeFault.Lower{ row: row, fault: lowered.error }
         }
@@ -325,6 +368,7 @@ pub fn (w: mut NativePipeline)->written(
             try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut result)
         }
     }
+    try w.native->emit_cleanups(w.plan, m, targets, null, mut result)
     let constants_start: usize = result.out.rows.fragments().len()
     result.pool.fragments(mut result.out)
     if pack != null {
@@ -430,7 +474,7 @@ fn (b: mut NativeBackend)->emit_startup(
         mut g,
         mut p,
     )
-    try b->compile(g, p, id, STARTUP, "", mut out)
+    try b->compile(g, p, id, STARTUP, null, mut out)
 }
 
 fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
@@ -455,7 +499,7 @@ fn (b: mut NativeBackend)->compile(
     payloads: core::Payloads,
     id: u32,
     row: u32,
-    key: []u8,
+    key: ?[]u8,
     out: mut ImageBuild,
 ) !NativeFault {
     let shape: core::Shape = b.inputs.shapes.shape(id)
@@ -471,17 +515,23 @@ fn (b: mut NativeBackend)->compile(
     if verified.error != null {
         return NativeFault.Verify{ row: row, fault: verified.error }
     }
+    let scope: []u8
+    let name: []u8
+    if row == STARTUP {
+        scope = core::WRITTEN_MAIN_SCOPE
+        name = core::WRITTEN_MAIN_NAME
+    } else {
+        let symbol: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+        scope = b.bindings.text_of(symbol.scope)
+        name = b.bindings.text_of(symbol.spelling)
+    }
     if b.record_graphs {
         let body: String
-        if row == STARTUP {
-            body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(core::WRITTEN_MAIN_SCOPE)}:${hex::encode(core::WRITTEN_MAIN_NAME)}"
+        if key == null {
+            body = "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(name)}"
+        } else if key.len() == 0 {
+            body = ""
         } else {
-            if key.len() == 0 {
-                return NativeFault.Refused{
-                    row: row,
-                    reason: "no checked body key for graph receipt",
-                }
-            }
             body = "${String.over(key)}\tbase"
         }
         let parts: core::VerifiedParts = g.native_verified_parts(payloads, b.inputs, id, b.index)
@@ -504,16 +554,6 @@ fn (b: mut NativeBackend)->compile(
         mode = mir::Mode.Full
     } else {
         mode = mir::Mode.Fast
-    }
-    let scope: []u8
-    let name: []u8
-    if row == STARTUP {
-        scope = core::WRITTEN_MAIN_SCOPE
-        name = core::WRITTEN_MAIN_NAME
-    } else {
-        let symbol: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
-        scope = b.bindings.text_of(symbol.scope)
-        name = b.bindings.text_of(symbol.spelling)
     }
     let emitted: u32!mir::EmitError = b.emitter->x86_fragment(
         g,
