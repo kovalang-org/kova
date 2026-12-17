@@ -2,4 +2,6 @@
 
 `input/drop_exits.kova` requires `scope_exit` in both modes: a nested return drops the inner binding before the outer bindings in reverse declaration order. Fallthrough drops the inner binding at the block end.
 
+`input/raw_drops.kova` requires the `List<String>.clear` body in development and release. The checked statement-end drop uses the original pointee, not the raw take's snapshot. Run `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness lib/std/list.kova clear RAW_DROPS_DEV_ONE RAW_DROPS_RELEASE_ONE` to remove the `clear` row and frame together; both captures must refuse the missing witness.
+
 `input/partial_drops.kova` requires six Plan-admitted graph matches in each mode: taking a box without following its dead pointer at cleanup, replacing a record after taking a nested part, refilling a box on just the dead path, dispatching to the active enum arm, taking from a pending temporary, and dropping an optionally evaluated temporary through its saved address after a short circuit. For each name in the receipt, `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness compiler/tests/lower_slice/input/partial_drops.kova NAME PARTS_DEV_ONE PARTS_RELEASE_ONE` removes the TSV row and its binary frame together. Both captures must refuse the missing witness.
