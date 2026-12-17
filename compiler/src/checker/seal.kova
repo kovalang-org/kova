@@ -44,6 +44,9 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    BorrowEnd {
+        input: checked::OccId,
+    },
     ResultBase {
         expr: checked::ExprId,
     },
@@ -280,9 +283,61 @@ fn (s: Seal).point(
     )
 }
 
-fn (s: mut Seal)->keep(out: mut checked::Bodies, action: checked::Action) {
-    let rows: checked::Range = out->fact_rows()->add_actions(s.mark, [action])
+fn (s: mut Seal)->keep_actions(out: mut checked::Bodies, actions: []checked::Action) {
+    let rows: checked::Range = out->fact_rows()->add_actions(s.mark, actions)
     s.tail = out->fact_rows()->add_tail(s.mark, s.tail, rows)
+}
+
+fn (s: mut Seal)->keep(out: mut checked::Bodies, action: checked::Action) {
+    s->keep_actions(mut out, [action])
+}
+
+/// The operand has finished producing an owner. Borrow it until the
+/// enclosing statement ends, including any exits from a loop pass.
+fn (s: mut Seal)->borrow_owner(out: mut checked::Bodies, input: checked::OccId) {
+    let place: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Synthetic{
+                synthetic: checked::Synthetic{
+                    value: input,
+                    role: checked::SyntheticRole.PendingOwner,
+                },
+            },
+        )
+    )
+    out->fact_rows()->push_temporary_home(checked::TemporaryHome{ site: input.index, place: place })
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: place,
+            begin: checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: checked::Acquisition.OwnedValue{ site: input },
+        },
+    )
+    let target = checked::Target.Temporary{ site: input }
+    s.point(
+        mut out,
+        input,
+        checked::PointRole.Acquisition,
+        0,
+        [checked::Action{ target: target, kind: checked::ActionKind.SetLive, .. }],
+        s.tail,
+    )
+    s->keep_actions(
+        mut out,
+        [
+            checked::Action{
+                target: target,
+                kind: checked::ActionKind.Drop,
+                guard: checked::Guard.Live,
+            },
+            checked::Action{ target: target, kind: checked::ActionKind.ClearLive, .. },
+        ],
+    )
 }
 
 fn (s: mut Seal)->begin_storage(
@@ -445,7 +500,7 @@ fn (w: mut SealWork)->body(
                     )
                 }
             }
-            SealFrame.Stmt => w->statement(mut out, mut s, frame.stmt)
+            SealFrame.Stmt => w->statement(mut out, mut s, types, frame.stmt)
             SealFrame.StmtEnd => {
                 s->end_statement(mut out, types, frame.stmt, frame.id, frame.input, frame.before)
             }
@@ -481,6 +536,7 @@ fn (w: mut SealWork)->body(
             SealFrame.Expr => w->expression(mut out, mut s, types, frame.expr, false)
             SealFrame.ResultBase => w->expression(mut out, mut s, types, frame.expr, true)
             SealFrame.ExprEnd => s->close(mut out, frame.id)
+            SealFrame.BorrowEnd => s->borrow_owner(mut out, frame.input)
             SealFrame.ProjectionEnd => {
                 let projection_base: checked::ProjectionBase
                 let raw: bool
@@ -747,7 +803,12 @@ fn (w: mut SealWork)->body(
     return out->fact_rows()->seal(s.mark, locals.count, signature, key)
 }
 
-fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: checked::StmtId) {
+fn (w: mut SealWork)->statement(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    types: TypeStore,
+    stmt: checked::StmtId,
+) {
     let row: checked::Stmt = out.stmt(stmt)
     let id: checked::OccId = s->open(mut out, checked::Role.Statement, null)
     let input: checked::OccId = out.fact_rows().next(s.mark)
@@ -840,7 +901,7 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
                     iterator_call: null,
                 },
             )
-            w.frames->push(SealFrame.Expr{ expr: e.list })
+            w->borrow_run(out, types, e.list, input)
         }
         checked::Stmt.Iterate => {
             let pass: checked::Iterate = row.iterate
@@ -1467,6 +1528,20 @@ fn seal_conversion(
     )
 }
 
+/// Schedule the owner acquisition after evaluation, before the next
+/// operand (or the first loop pass). Slices are views and own no backing.
+fn (w: mut SealWork)->borrow_run(
+    out: checked::Bodies,
+    types: TypeStore,
+    value: checked::ExprId,
+    input: checked::OccId,
+) {
+    if !types.is_slice(out.expr(value).type) && owns_value(out, types, value) {
+        w.frames->push(SealFrame.BorrowEnd{ input: input })
+    }
+    w.frames->push(SealFrame.Expr{ expr: value })
+}
+
 /// The one operand of the expression at `id`.
 fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.ExprEnd{ id: id })
@@ -1652,7 +1727,7 @@ fn (w: mut SealWork)->expression(
             if slice.start != null {
                 w.frames->push(SealFrame.Expr{ expr: slice.start })
             }
-            w.frames->push(SealFrame.Expr{ expr: slice.object })
+            w->borrow_run(out, types, slice.object, first)
         }
         checked::ExprKind.ArraySlice => w->operand(id, node.kind.operand)
         _ => s->close(mut out, id)
