@@ -8,16 +8,70 @@ import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::image
 
+const RECIPE_WITNESSES: [2]String = [
+    "core display\ttext.value.18:NS3:std7:IoError0:",
+    "kova\tRS7:std::osN7:stopped",
+]
+const LIST_MEMORY_WITNESSES: [2]String = [
+    "kova\tI37:FS3:stdMS3:std4:List14:make_tail_room1:B3:u16",
+    "kova\tI38:FS3:stdMS3:std4:List15:move_allocation1:B3:u16",
+]
+
+enum CensusMode implements std::Equality {
+    All,
+    Recipes,
+    ListMemory,
+}
+
+struct CensusProbe {
+    startup: ?List<u8> = null,
+    startup_fault: ?String = null,
+    bodies: ?kova_selfhost::NativeProbe = null,
+    bodies_fault: ?String = null,
+}
+
+struct Census {
+    matches: u32 = 0,
+    differs: u32 = 0,
+    blocked: u32 = 0,
+    unknown: u32 = 0,
+    extra: usize = 0,
+    missing: List<String> = List<String>.new(),
+    controls: List<CensusControl> = List<CensusControl>.new(),
+}
+
+/// Where to mutate one independently matched row in the reference KFR.
+struct CensusControl {
+    first: usize,
+    end: usize,
+    code: usize,
+}
+
 fn blocker_census(
     w: mut kova_selfhost::NativePipeline,
     module: checked::Module,
     settings: kova_selfhost::NativeSettings,
     cleanup: ?String,
-    recipes: bool,
+    mode: CensusMode,
     witness: ?String,
     dir: String,
     io: std::Io,
 ) !std::IoError {
+    let private_witness: List<String>
+    if witness == null {
+        private_witness = List<String>.new()
+    } else {
+        private_witness = List<String>.from(["kova\t${witness}"])
+    }
+    let required: []String
+    match mode {
+        CensusMode.All => required = private_witness
+        CensusMode.Recipes => required = RECIPE_WITNESSES[0..]
+        CensusMode.ListMemory => {
+            try verify_resize_abis(io)
+            required = LIST_MEMORY_WITNESSES[0..]
+        }
+    }
     let startup: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written_startup(
         module,
         settings,
@@ -27,8 +81,74 @@ fn blocker_census(
         settings,
         cleanup,
     )
-    var emitted = Map<String, u32>.new()
+    var probe = CensusProbe{ .. }
+    if startup.error == null {
+        probe.startup = encoded(startup, 0)
+    } else {
+        probe.startup_fault = refusal_text(startup.error)
+    }
     if bodies.error == null {
+        if mode == CensusMode.Recipes {
+            check_recipe_refusal(bodies, dir)
+        }
+        probe.bodies = own bodies
+    } else {
+        if mode == CensusMode.Recipes {
+            panic("${dir}: recipe probe failed: ${bodies.error}")
+        }
+        match bodies.error {
+            kova_selfhost::NativeFault.Plan, kova_selfhost::NativeFault.Gap => {
+                probe.bodies_fault = refusal_text(bodies.error)
+            }
+            _ => panic("${dir}: cleanup probe failed: ${bodies.error}")
+        }
+    }
+    let file: String = try load("${dir}/fragments-0.kfr", io)
+    let tally: Census = try probe.compare(file, required, dir, true, io)
+    let n: u32 = tally.matches + tally.differs + tally.blocked + tally.unknown
+    try stdout::print(
+        "${dir}: ${n} fragments; ${tally.matches} byte matches with recorded checked inputs, ${tally.differs} differing, ${tally.blocked} blocked, ${tally.unknown} unattributed\n",
+        io,
+    )
+    if tally.differs + tally.unknown != 0 {
+        panic("${dir}: differing or unattributed fragments")
+    }
+    for missing in tally.missing {
+        panic("${dir}: required fragment did not match: ${missing}")
+    }
+    if tally.extra != 0 {
+        panic("${dir}: emitted fragments missing from the reference")
+    }
+    if required.len() != 0 {
+        if tally.controls.len() != required.len() {
+            panic("${dir}: missing witness controls")
+        }
+        try probe.check_controls(file, required, tally, dir, io)
+    }
+}
+
+fn check_recipe_refusal(bodies: kova_selfhost::NativeProbe, dir: String) {
+    let refused: ?kova_selfhost::NativeFault = bodies.refused.get("kova\tRS7:std::osN8:sim_turn")
+    match refused {
+        kova_selfhost::NativeFault.Verify => {
+            if refused.fault.kind != core::FaultKind.UnboundRuntimeCall {
+                panic("${dir}: sim_turn did not refuse an unbound runtime call: ${refused}")
+            }
+        }
+        null, _ => panic("${dir}: expected a bound verifier refusal for sim_turn: ${refused}")
+    }
+}
+
+fn (probe: CensusProbe).compare(
+    file: []u8,
+    required: []String,
+    dir: String,
+    report: bool,
+    io: std::Io,
+) Census!std::IoError {
+    var emitted = Map<String, u32>.new()
+    let bodies: ?kova_selfhost::NativeProbe = probe.bodies
+    if bodies != null {
         for i, fragment in bodies.emitted.rows.fragments() {
             let key: String = definition(bodies.emitted.rows, fragment, bodies.emitted.pool())
             if emitted.contains(key) {
@@ -36,47 +156,18 @@ fn blocker_census(
             }
             emitted->put(own key, u32(i))
         }
-    } else {
-        match bodies.error {
-            kova_selfhost::NativeFault.Plan, kova_selfhost::NativeFault.Gap => {}
-            _ => panic("${dir}: cleanup probe failed: ${bodies.error}")
-        }
     }
-    if recipes {
-        if bodies.error != null {
-            panic("${dir}: recipe probe failed: ${bodies.error}")
-        }
-        let refused: ?kova_selfhost::NativeFault = bodies.refused.get(
-            "kova\tRS7:std::osN8:sim_turn",
-        )
-        match refused {
-            kova_selfhost::NativeFault.Verify => {
-                if refused.fault.kind != core::FaultKind.UnboundRuntimeCall {
-                    panic("${dir}: sim_turn did not refuse an unbound runtime call: ${refused}")
-                }
-            }
-            null, _ => panic("${dir}: expected a bound verifier refusal for sim_turn: ${refused}")
-        }
-    }
-    let file: String = try load("${dir}/fragments-0.kfr", io)
-    if !file.starts_with(KFR_MAGIC) || file.len() < 8 {
+    if file.len() < 8 || file[0..<4] != KFR_MAGIC.bytes() {
         panic("${dir}: invalid fragment header")
     }
     let n: u32 = u32.from_little_endian(file[4..<8])
     let startup_key: String = "${core::WRITTEN_MAIN_SCOPE}\t${core::WRITTEN_MAIN_NAME}"
     var at: usize = 8
-    var matches: u32 = 0
-    var differs: u32 = 0
-    var blocked: u32 = 0
-    var unknown: u32 = 0
+    var tally = Census{ .. }
     var seen = Set<String>.new()
-    var required = Set<String>.new()
-    if recipes {
-        required->add("${core::DISPLAY_SCOPE}\ttext.value.18:NS3:std7:IoError0:")
-        required->add("kova\tRS7:std::osN7:stopped")
-    }
-    if witness != null {
-        required->add("kova\t${witness}")
+    var pending = Set<String>.new()
+    for key in required {
+        pending->add(key.clone())
     }
     for i in 0..<n {
         var one = image::Image.new()
@@ -84,7 +175,8 @@ fn blocker_census(
         if end.error != null {
             panic("${dir}: invalid fragment ${i}")
         }
-        let key: String = definition(one, one.fragments()[0], file)
+        let fragment: image::Fragment = one.fragments()[0]
+        let key: String = definition(one, fragment, file)
         if seen.contains(key) {
             panic("${dir}: duplicate reference definition ${key}")
         }
@@ -93,16 +185,11 @@ fn blocker_census(
         let actual: ?List<u8>
         let why: ?String
         if key == startup_key {
-            if startup.error == null {
-                actual = encoded(startup, 0)
-                why = null
-            } else {
-                actual = null
-                why = refusal_text(startup.error)
-            }
-        } else if bodies.error != null {
+            actual = probe.startup.clone()
+            why = probe.startup_fault.clone()
+        } else if bodies == null {
             actual = null
-            why = refusal_text(bodies.error)
+            why = probe.bodies_fault.clone()
         } else if row != null {
             actual = encoded(bodies.emitted, usize(row))
             why = null
@@ -111,36 +198,98 @@ fn blocker_census(
             why = blocked_reason(bodies, key)
         }
         if actual != null {
-            if actual == file[at..<end].bytes() {
-                matches += 1
-                required->remove(key)
-                try stdout::print("match\t${i}\t${key}\n", io)
+            if actual == file[at..<end] {
+                tally.matches += 1
+                if pending.contains(key) {
+                    pending->remove(key)
+                    if report {
+                        let code: usize = code_offset(one, fragment)
+                        tally.controls->push(CensusControl{ first: at, end: end, code: code })
+                    }
+                }
+                if report {
+                    try stdout::print("match\t${i}\t${key}\n", io)
+                }
             } else {
-                differs += 1
-                try stdout::print("differs\t${i}\t${key}\n", io)
+                tally.differs += 1
+                if report {
+                    try stdout::print("differs\t${i}\t${key}\n", io)
+                }
             }
         } else if why != null {
-            blocked += 1
-            try stdout::print("blocked\t${i}\t${key}\t${why}\n", io)
+            tally.blocked += 1
+            if report {
+                try stdout::print("blocked\t${i}\t${key}\t${why}\n", io)
+            }
         } else {
-            unknown += 1
-            try stdout::print("unattributed\t${i}\t${key}\n", io)
+            tally.unknown += 1
+            if report {
+                try stdout::print("unattributed\t${i}\t${key}\n", io)
+            }
         }
         at = end
     }
-    if at != file.len() || !seen.contains(startup_key) || emitted.len() != 0 {
-        panic("${dir}: missing or extra fragment rows")
+    if at != file.len() || !seen.contains(startup_key) {
+        panic("${dir}: missing or trailing fragment rows")
+    }
+    tally.extra = emitted.len()
+    for key in pending.items() {
+        tally.missing->push(key.clone())
+    }
+    return tally
+}
+
+fn code_offset(rows: image::Image, fragment: image::Fragment) usize {
+    for section in rows.sections(fragment) {
+        if section.permissions == image::Permissions.Code && section.bytes.len != 0 {
+            return usize(section.bytes.start)
+        }
+    }
+    panic("a census witness has no code to tamper with")
+}
+
+fn (probe: CensusProbe).check_controls(
+    file: []u8,
+    required: []String,
+    intact: Census,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let n: u32 = u32.from_little_endian(file[4..<8])
+    for control in intact.controls {
+        var tampered: List<u8> = file.clone()
+        tampered[control.code] ^= 1
+        let changed: Census = try probe.compare(tampered, required, dir, false, io)
+        if (
+            changed.differs != 1
+            || changed.missing.len() != 1
+            || changed.matches != intact.matches - 1
+            || changed.blocked != intact.blocked
+            || changed.unknown != 0
+            || changed.extra != 0
+        ) {
+            panic("${dir}: changed witness did not fail as a byte difference")
+        }
+        var deleted: List<u8> = file[0..<4].clone()
+        deleted->append(u32.to_little_endian(n - 1))
+        deleted->append(file[8..<control.first])
+        deleted->append(file[control.end..])
+        let absent: Census = try probe.compare(deleted, required, dir, false, io)
+        if (
+            absent.differs != 0
+            || absent.missing.len() != 1
+            || absent.matches != intact.matches - 1
+            || absent.blocked != intact.blocked
+            || absent.unknown != 0
+            || absent.extra != 1
+        ) {
+            panic("${dir}: deleted witness did not fail as a missing match")
+        }
     }
     try stdout::print(
-        "${dir}: ${n} fragments; ${matches} byte matches with recorded checked inputs, ${differs} differing, ${blocked} blocked, ${unknown} unattributed\n",
+        "${dir}: ${required.len()} required rows; their tamper and deletion controls rejected\n",
         io,
     )
-    if differs + unknown != 0 {
-        panic("${dir}: differing or unattributed fragments")
-    }
-    for missing in required.items() {
-        panic("${dir}: required native fragment did not match: ${missing}")
-    }
 }
 
 fn blocked_reason(probe: kova_selfhost::NativeProbe, key: String) ?String {

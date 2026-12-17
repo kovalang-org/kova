@@ -1,0 +1,74 @@
+//! Verifier controls for allocation calls. The seeded fragment capture uses
+//! ordinary resize; build the aligned call here to check its extra word lane.
+
+import std
+import std::stdout
+import kova_selfhost::core
+
+fn verify_resize_abis(io: std::Io) !std::IoError {
+    var bound = core::VerifyInputs.new()
+    bound->bind_value_runtime()
+    let unbound = core::VerifyInputs.new()
+    let ptr = core::ValueId{ index: 0 }
+    let word = core::ValueId{ index: 1 }
+    let args: [5]core::ValueId = [ptr, word, word, ptr, word]
+    for callee in [core::RUNTIME_RESIZE, core::RUNTIME_RESIZE_ALIGNED] {
+        let n: usize
+        if callee == core::RUNTIME_RESIZE_ALIGNED {
+            n = 5
+        } else {
+            n = 4
+        }
+        let valid: ?core::Fault = resize_fault(bound, callee, args[0..<n], core::Lane.Ptr)
+        if valid != null {
+            panic("runtime ${callee}: rejected a resize call with its real ABI: ${valid}")
+        }
+        var bad_arg: [5]core::ValueId = args
+        bad_arg[n - 1] = args[n - 2]
+        let missing: ?core::Fault = resize_fault(unbound, callee, args[0..<n], core::Lane.Ptr)
+        if (
+            missing == null
+            || missing.kind != core::FaultKind.UnboundRuntimeCall
+            || missing.order != 1
+        ) {
+            panic("runtime ${callee}: verifier did not diagnose the absent prototype")
+        }
+        let operand: ?core::Fault = resize_fault(bound, callee, bad_arg[0..<n], core::Lane.Ptr)
+        let result: ?core::Fault = resize_fault(bound, callee, args[0..<n], core::WORD)
+        for fault in [operand, result] {
+            if fault == null || fault.order != 1 {
+                panic("runtime ${callee}: bound verification did not reject the invalid call")
+            }
+        }
+    }
+    try stdout::print(
+        "2 resize ABIs verified; 6 unbound, operand and result controls rejected\n",
+        io,
+    )
+}
+
+fn resize_fault(
+    inputs: core::VerifyInputs,
+    callee: u32,
+    args: []core::ValueId,
+    result: core::Lane,
+) ?core::Fault {
+    var graph = core::Graph.new()
+    graph->start([core::Lane.Ptr, core::WORD])
+    var payloads = core::Payloads.new()
+    let operands: core::Run<core::ValueId> = payloads->add_values(args)
+    let call: core::CallId = payloads->add_call(core::CallRow{ callee: callee, args: operands, .. })
+    let out: core::ValueId = graph->emit(result, core::Op.RuntimeCall{ call: call })
+    graph->end(core::Term.Ret{ value: out })
+    let sig = core::Signature{ inputs: 2, result: result }
+    var index = core::Index.new()
+    let verified: !core::Fault = graph.verify(
+        payloads,
+        sig,
+        [],
+        inputs,
+        core::NoLayouts{},
+        mut index,
+    )
+    return verified.error
+}
