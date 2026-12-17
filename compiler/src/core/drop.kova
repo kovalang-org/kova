@@ -252,7 +252,7 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
         let frame: InternFrame = p.cleanup.open[top]
         let job: DropJob = p.cleanup.jobs[usize(frame.key)]
         if frame.next == job.parts.count {
-            p->close_job(m, frame.key)
+            try p->close_job(m, frame.key)
             p.cleanup.open->keep_first(top)
             continue
         }
@@ -276,12 +276,12 @@ fn (p: mut Plan)->intern_drop(m: checked::Module, ty: checked::ValueType) ?u32!P
 // before any of them: a box or a `List` of itself leads back here.
 fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanFault {
     if p.cleanup.steps.len() == 0 {
-        p->add_step(m, "release", null, DropStepBody.Release)
-        p->add_step(m, "leave_std", null, DropStepBody.LeaveStd)
+        try p->add_step(m, "release", null, DropStepBody.Release)
+        try p->add_step(m, "leave_std", null, DropStepBody.LeaveStd)
     }
     let key = u32(p.cleanup.jobs.len())
     p.cleanup.full->put(drop_key(ty), key)
-    let step: u32 = p->add_step(m, "drop", ty, DropStepBody.Drop{ key: key })
+    let step: u32 = try p->add_step(m, "drop", ty, DropStepBody.Drop{ key: key })
     p.cleanup.jobs->push(DropJob{ ty: ty, step: step, .. })
     let start = u32(p.cleanup.parts.len())
     let form: DropForm = try p->drop_recipe(m, ty, key)
@@ -296,10 +296,10 @@ fn (p: mut Plan)->open_job(m: checked::Module, ty: checked::ValueType) u32!PlanF
 
 // Every part of `key` is interned: a job whose work only reads its boxes
 // gets the step that frees the box holding it.
-fn (p: mut Plan)->close_job(m: checked::Module, key: u32) {
+fn (p: mut Plan)->close_job(m: checked::Module, key: u32) !PlanFault {
     let ty: checked::ValueType = p.cleanup.jobs[usize(key)].ty
     if p.cleanup.detaches(key) {
-        p.cleanup.jobs[usize(key)].boxed = p->add_step(
+        p.cleanup.jobs[usize(key)].boxed = try p->add_step(
             m,
             "boxed",
             ty,
@@ -328,19 +328,19 @@ fn (p: mut Plan)->add_step(
     role: String,
     ty: ?checked::ValueType,
     body: DropStepBody,
-) u32 {
+) u32!PlanFault {
     let at = u32(p.cleanup.steps.len())
-    p.cleanup.steps->push(DropStep{ name: p.drop_name(m, role, ty), body: body })
+    p.cleanup.steps->push(DropStep{ name: try p.drop_name(m, role, ty), body: body })
     return at
 }
 
 // A step's spelling: its role, then the mode and spelling of its type.
-fn (p: Plan).drop_name(m: checked::Module, role: String, ty: ?checked::ValueType) String {
+fn (p: Plan).drop_name(m: checked::Module, role: String, ty: ?checked::ValueType) String!PlanFault {
     if ty == null {
         return role.clone()
     }
     var out: String = "${role}.${mode_name(ty.mode)}."
-    p.spell_type(m, mut out, ty.source)
+    try p.spell_type(m, mut out, ty.source)
     return out
 }
 
@@ -765,59 +765,12 @@ fn mode_name(mode: checked::Mode) String {
     }
 }
 
-// The names of the built-in types, by their word.
-const BUILTIN_NAMES: [44]String = [
-    "u8",
-    "u16",
-    "u32",
-    "u64",
-    "usize",
-    "i8",
-    "i16",
-    "i32",
-    "i64",
-    "isize",
-    "f32",
-    "f64",
-    "bool",
-    "string",
-    "f32x4",
-    "f32x8",
-    "f64x2",
-    "f64x4",
-    "i8x16",
-    "i8x32",
-    "u8x16",
-    "u8x32",
-    "i16x8",
-    "i16x16",
-    "u16x8",
-    "u16x16",
-    "i32x4",
-    "i32x8",
-    "u32x4",
-    "u32x8",
-    "i64x2",
-    "i64x4",
-    "u64x2",
-    "u64x4",
-    "mask8x16",
-    "mask8x32",
-    "mask16x8",
-    "mask16x16",
-    "mask32x4",
-    "mask32x8",
-    "mask64x2",
-    "mask64x4",
-    "void",
-    "err",
-]
-
 // `t` in an internal name, from its checker identity: `?` and an
 // optional's item, `!` and a result's value and error, `B` and a
 // built-in's length-prefixed name, or a declared type's length-prefixed
-// identity. No spelling is the start of another.
-fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) {
+// identity. No spelling is the start of another. A type the image gives
+// no identity is unported here, where Zig's rows always have one.
+fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) !PlanFault {
     var at: checked::Type = t
     for {
         if at.is_optional() {
@@ -827,7 +780,7 @@ fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) {
         }
         if at.is_union() {
             out->append("!")
-            p.spell_type(m, mut out, at.union_value())
+            try p.spell_type(m, mut out, at.union_value())
             at = at.union_error()
             continue
         }
@@ -835,17 +788,14 @@ fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) {
     }
     let named: ?u32 = at.named_index()
     if named == null {
-        let name: String = BUILTIN_NAMES[usize(at.word())]
+        let name: String = checked::BUILTIN_NAMES[usize(at.word())]
         out->append("B${name.len()}:${name}")
         return
     }
-    let decl: checked::TypeDecl!PlanFault = p.type_row(m, named)
-    if decl.error != null {
-        panic("an internal name spells a type without a row")
-    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
     let identity: ?checked::Text = decl.identity
     if identity == null {
-        panic("an internal name spells a type without an identity")
+        return p.unported(PlanForm.TypeIdentity)
     }
     let bytes: []u8 = m.text(identity)
     out->append("${bytes.len()}:")
@@ -933,7 +883,7 @@ fn spelled_name(m: checked::Module, text: []u8, at: mut usize) ?checked::Type {
     at.* = start + n
     let spelled: []u8 = text[start..<(start + n)]
     if builtin {
-        for k, known in BUILTIN_NAMES {
+        for k, known in checked::BUILTIN_NAMES {
             if known.bytes() == spelled {
                 return checked::Type.of_word(u64(k))
             }
@@ -973,7 +923,7 @@ fn (p: Plan).key_type(m: checked::Module, out: mut String, t: checked::Type) !Pl
     }
     let named: ?u32 = t.named_index()
     if named == null {
-        out->append(BUILTIN_NAMES[usize(t.word())])
+        out->append(checked::BUILTIN_NAMES[usize(t.word())])
         return
     }
     let decl: checked::TypeDecl = try p.type_row(m, named)
