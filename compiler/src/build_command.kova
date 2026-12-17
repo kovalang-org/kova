@@ -1,4 +1,4 @@
-//! Cold development builds of standalone x86-64 Linux programs.
+//! Cold builds of standalone x86-64 Linux programs.
 
 import std
 import std::env
@@ -23,7 +23,12 @@ import kova_selfhost::target
 pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
     var given: ?String = null
     var out: ?String = null
+    var release = false
     for arg in args {
+        if arg == "--release" {
+            release = true
+            continue
+        }
         if (
             arg == "--no-cache"
             || arg == "--target=linux-x86_64"
@@ -46,7 +51,7 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = build_standalone(command, input, out, started, io)
+    let result: u8!std::IoError = build_standalone(command, input, out, release, started, io)
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -62,6 +67,7 @@ fn build_standalone(
     command: String,
     input: String,
     out: ?String,
+    release: bool,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
@@ -100,8 +106,8 @@ fn build_standalone(
     let trial = CheckInput{
         dir: dir.clone(),
         local: package::Local{ files: try package::standalone_files(dir, stem, io), .. },
-        release: false,
-        report_format: false,
+        release: release,
+        report_format: release,
         inputs: SourceInputs.new(),
         program: true,
         ..
@@ -134,7 +140,7 @@ fn build_standalone(
             if m == null {
                 return print_refusal("executable needs `fn main`", input, io)
             }
-            return try build_image(command, m, dir, stem, out, started, io)
+            return try build_image(command, m, dir, stem, out, release, started, io)
         }
     }
 }
@@ -191,15 +197,21 @@ fn build_image(
     dir: String,
     name: String,
     out: ?String,
+    release: bool,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings = NativeSettings{
-        plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
-        checked_heap: false,
-        literal_switches: true,
-        ..
+    let settings: NativeSettings
+    if release {
+        settings = cold_release_settings()
+    } else {
+        settings = NativeSettings{
+            plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
+            checked_heap: false,
+            literal_switches: true,
+            ..
+        }
     }
     let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
     let site: String = "${name}.kova"
@@ -249,7 +261,7 @@ fn build_image(
         }
         return ran
     }
-    let written: String!host::FileFailure = publish_executable(dir, name, out, product, io)
+    let written: String!host::FileFailure = publish_executable(dir, name, out, release, product, io)
     if written.error != null {
         stderr::print("${written.error.message(command)}\n", io)
         return 1
@@ -258,9 +270,8 @@ fn build_image(
     return 0
 }
 
-// The written launcher only implements the exit status of a scalar program.
-// Admit its runtime imports before linking or starting it. In particular, a
-// written panic would already have run before we could see its report.
+// A scalar image can return a status or report a language panic with the
+// written runtime. Refuse other runtime imports before linking or launching.
 fn (probe: NativeProbe).run_image_gap() ?String {
     let packet: image::Packet<image::Image> = probe.emitted
     let fragments: []image::Fragment = packet.rows.fragments()
@@ -303,6 +314,7 @@ fn (probe: NativeProbe).run_image_gap() ?String {
                             spelling == "kova_start"
                             || spelling == "kova_trace_enter_run"
                             || spelling == "kova_trace_leave"
+                            || spelling == "kova_panic"
                         )
                     ) {
                         continue
@@ -361,6 +373,7 @@ fn publish_executable(
     dir: String,
     name: String,
     out: ?String,
+    release: bool,
     bytes: []u8,
     io: std::Io,
 ) String!host::FileFailure {
@@ -370,7 +383,7 @@ fn publish_executable(
         out,
         target::LINUX_X86_64,
         target::LINUX_X86_64,
-        false,
+        release,
         core::Sanitizer.None,
         [name.clone()],
         stop,
@@ -432,10 +445,17 @@ fn run_temporary(
         return print_refusal("written program launch: ${result.error}", site, io)
     }
     let term: host::Term = result.term
-    // Scalar entries cannot write. A runtime panic or fault needs the hosted
-    // report path (in particular its frame and source names), not these bytes.
-    if result.stderr.len() != 0 || result.stdout.len() != 0 {
-        return print_refusal("hosted runtime output or panic report", site, io)
+    let report: String = String.over(result.stderr)
+    if (
+        result.stdout.len() == 0
+        && term == host::Term.Signal{ number: host::signal_number(10) }
+        && report.starts_with("panic: ")
+    ) {
+        stderr::print(report, io)
+        return term.program_status()
+    }
+    if report != "" || result.stdout.len() != 0 {
+        return print_refusal("hosted runtime output or fault report", site, io)
     }
     match term {
         host::Term.Exited => return term.program_status()

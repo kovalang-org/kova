@@ -1,0 +1,216 @@
+//! Cold release optimisation for standalone native bodies. Passes that need
+//! the image-wide demand driver must prove they have no work in this lane.
+
+import std::mem
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::opt
+
+fn cold_release_settings() NativeSettings {
+    let config: core::Config = core::Config.release().image(true, false)
+    return NativeSettings{
+        plan: core::PlanSettings{
+            release: true,
+            checks: false,
+            transport: config.transport,
+            loop_text: config.loop_text,
+            ..
+        },
+        checked_heap: false,
+        literal_switches: config.literal_switches,
+        snapshot_copies: config.passes.has(core::Pass.ForwardSnapshots),
+        split_record_init: config.passes.has(core::Pass.Memory),
+        tagged_return_home: config.tagged_return_home,
+        owner_result_home: config.owner_result_home,
+        input_views: config.simplify.places,
+        hoist_invariants: config.passes.has(core::Pass.HoistInvariants),
+        optimise: config,
+        ..
+    }
+}
+
+// Named slot layouts are refused before this lane runs promotion.
+struct ScalarSlots implements opt::SliceLayouts {}
+
+fn (_: ScalarSlots).slice_layout(_: core::SlotRow) bool {
+    return false
+}
+
+fn (b: mut NativeBackend)->release_body(
+    original: core::Graph,
+    payloads: core::Payloads,
+    layouts: core::Layouts,
+    id: u32,
+    space: core::BindingSpace,
+    row: u32,
+    key: ?[]u8,
+    config: core::Config,
+    out: mut ImageBuild,
+) !NativeFault {
+    if !opt::pipeline_frame_fits(original) {
+        try b->emit_verified_core(original, payloads, id, space, row, key, mut out)
+        return
+    }
+    let shape: core::Shape = b.inputs.shapes.shape(id)
+    if (
+        shape.result == core::Lane.Ptr
+        || shape.results.count != 0
+        || original.home_rows().len() != 0
+    ) {
+        return NativeFault.Refused{ row: row, reason: "release optimisation of home-backed ABI" }
+    }
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    let results: []core::Lane = b.inputs.shapes.result_lanes(shape)
+    var g = core::Graph.new()
+    var next = core::Graph.new()
+    var p = core::Payloads.new()
+    original.copy_into(payloads, mut g, mut p)
+    let indexed: ?core::Fault = b.index->index(g, p, sig.inputs)
+    if indexed != null {
+        return NativeFault.Verify{ row: row, fault: indexed }
+    }
+    var promoted = false
+    for pass in core::Pass.all() {
+        if !config.passes.has(pass) {
+            continue
+        }
+        let edited: bool = try release_pass(
+            pass,
+            config,
+            sig.inputs,
+            row,
+            promoted,
+            g,
+            mut p,
+            mut b.index,
+            mut next,
+        )
+        if pass == core::Pass.Promote {
+            promoted = edited
+        }
+        if edited {
+            mem::swap(mut g, mut next)
+            let verified: !core::Fault = g.verify(p, sig, results, b.inputs, layouts, mut b.index)
+            if verified.error != null {
+                return NativeFault.Verify{ row: row, fault: verified.error }
+            }
+        }
+    }
+    if config.unroll && opt::unroll_candidate(g, p) {
+        return NativeFault.Refused{ row: row, reason: "release optimisation `unroll`" }
+    }
+    try b->emit_verified_core(g, p, id, space, row, key, mut out)
+}
+
+fn release_pass(
+    pass: core::Pass,
+    config: core::Config,
+    inputs: u32,
+    row: u32,
+    promoted: bool,
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    next: mut core::Graph,
+) bool!NativeFault {
+    match pass {
+        core::Pass.Simplify, core::Pass.SimplifyAfterPromote => {
+            if pass == core::Pass.SimplifyAfterPromote && !promoted {
+                return false
+            }
+            var work = opt::Simplify.new()
+            var counts = opt::Counts{ .. }
+            return work->run(g, mut p, mut ix, inputs, config.simplify, false, mut next, mut counts)
+        }
+        core::Pass.Promote => {
+            for slot in g.slot_rows() {
+                if checked::Type.of_word(slot.stored).named_index() != null {
+                    return NativeFault.Refused{
+                        row: row,
+                        reason: "release promote: named slot layout",
+                    }
+                }
+            }
+            var work = opt::Promotion.new()
+            var counts = opt::PromoteCounts{ .. }
+            return work->run(
+                g,
+                mut p,
+                mut ix,
+                inputs,
+                row != STARTUP,
+                ScalarSlots{},
+                mut next,
+                mut counts,
+            )
+        }
+        core::Pass.Specialise => {
+            if row == STARTUP {
+                return false
+            }
+            for inst in g.inst_rows() {
+                match inst.op {
+                    core::Op.CallIndirect, core::Op.EntryAddr, core::Op.ClosureAddr => {
+                        return release_pass_gap(row, pass)
+                    }
+                    _ => {}
+                }
+            }
+            return false
+        }
+        core::Pass.ForwardSnapshots, core::Pass.PathLeaves => {
+            if opt::has_snapshot(g) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.Inline => {
+            if row != STARTUP && g.references_entries() {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.Memory => {
+            if opt::memory_candidate(g, config.memory_all) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        // No splices or memory forwarding were admitted above.
+        core::Pass.PromoteAfterInline => return false
+        core::Pass.Switches => {
+            if opt::switches_candidate(g) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.Select => {
+            if opt::select_candidate(g, p, config.select_reductions) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.CombineLoads => {
+            if opt::combine_candidate(g, p) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.HoistInvariants => {
+            if opt::hoist_candidate(g) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+        core::Pass.LookupTable => {
+            if row != STARTUP && opt::lookup_candidate(g, false) {
+                return release_pass_gap(row, pass)
+            }
+            return false
+        }
+    }
+}
+
+fn release_pass_gap(row: u32, pass: core::Pass) NativeFault {
+    return NativeFault.Refused{ row: row, reason: "release optimisation `${pass.name()}`" }
+}
