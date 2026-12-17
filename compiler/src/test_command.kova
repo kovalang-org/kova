@@ -29,14 +29,22 @@ struct TestOptions {
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
     var given: ?String = null
     var opts = TestOptions{ fresh: env::get("KOVA_TEST_FRESH", io) == "1", .. }
+    var run = TestRun{ .. }
     for arg in args {
+        let taken: ?u8 = run->take(arg, io)
         let mode: core::Sanitizer = sanitizer_option(arg)
-        if mode != core::Sanitizer.None && opts.sanitizer == core::Sanitizer.None {
+        if taken != null {
+            if taken != 0 {
+                return taken
+            }
+            // No pass is cached for a run with its own seed or heap.
+            opts.fresh = opts.fresh || run.seed != null || run.checked_heap
+        } else if mode != core::Sanitizer.None && opts.sanitizer == core::Sanitizer.None {
             opts.sanitizer = mode
             opts.fresh = true
         } else if arg == "--no-cache" {
             opts.fresh = true
-        } else if arg == "--fixes" || arg == "--target=linux-x86_64" {
+        } else if arg == "--target=linux-x86_64" {
             continue
         } else if arg == "--release" {
             opts.release = true
@@ -56,7 +64,7 @@ pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) 
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = test_selected(exe, input, opts, started, io)
+    let result: u8!std::IoError = test_selected(exe, input, opts, run, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
@@ -104,6 +112,7 @@ fn test_selected(
     exe: String,
     input: String,
     opts: TestOptions,
+    run: TestRun,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
@@ -228,16 +237,21 @@ fn test_selected(
         CheckAttempt.ReadFailed => return attempt.cause
         CheckAttempt.Refused => return show_gap(attempt.gap, mut inv, io)
         CheckAttempt.Checked => {
-            if attempt.rewrites.len() != 0 {
-                return print_refusal("test source rewrites", attempt.rewrites[0].name, io)
-            }
-            if attempt.snapshot.diags.len() != 0 {
-                let d: diag::Diagnostic = attempt.snapshot.diags[0]
-                return print_refusal(
-                    "test diagnostic `${d.name}`",
-                    "${d.file}:${d.line}:${d.col}",
-                    io,
-                )
+            let lead: String
+            let shown: TestCheck = (own trial).test_check(
+                own attempt.snapshot,
+                attempt.rewrites,
+                run.fixes,
+                input,
+                io,
+            )
+            match shown {
+                TestCheck.Refused => return print_refusal(shown.reason, shown.site, io)
+                TestCheck.Done => {
+                    try stdout::print(shown.output, io)
+                    return shown.status
+                }
+                TestCheck.Run => lead = own shown.lead
             }
             let m: ?checked::Module = attempt.module
             if m == null {
@@ -247,7 +261,7 @@ fn test_selected(
                 return print_refusal("checked test selection", input, io)
             }
             if m.test_rows().len() == 0 {
-                try stdout::print("0 tests: 0 passed, 0 failed\n", io)
+                try stdout::print("${lead}0 tests: 0 passed, 0 failed\n", io)
                 return 0
             }
             if !opts.fresh {
@@ -262,6 +276,8 @@ fn test_selected(
                 dir: absolute.clone(),
                 release: opts.release,
                 sanitizer: opts.sanitizer,
+                run: run,
+                lead: own lead,
             }
             return try execute_test_image(
                 m,
@@ -288,16 +304,20 @@ fn execute_test_image(
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings: NativeSettings!core::ParseError = command_native_settings(
+    let settings: NativeSettings!core::ParseError = replay.run.native_settings(
         replay.release,
         replay.sanitizer,
-        true,
         io,
     )
     if settings.error != null {
         return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", site, io)
     }
-    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, pack, null)
+    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(
+        m,
+        settings,
+        replay.run.image_pack(pack),
+        null,
+    )
     if probe.error != null {
         return print_refusal("native test image: ${probe.error}", site, io)
     }
@@ -391,7 +411,7 @@ fn test_temporary(
     let file = "${dir}/tests"
     try write_temporary(file, bytes, io)
     // Commit the report only after every root yielded a verdict we support.
-    var report = ""
+    var report: String = replay.lead.clone()
     var passes: usize = 0
     let tests: []checked::Test = m.test_rows()
     for i, row in tests {
@@ -402,7 +422,7 @@ fn test_temporary(
             return print_refusal("test source location", source, io)
         }
         let site = "${source}:${at.line}"
-        let seed: u64 = test_seed(name)
+        let seed: u64 = replay.run.seed ?? test_seed(name)
         let want: ?checked::TestPanics = row.panics
         let note = "${dir}/panic-${i}"
         let args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}", note.clone()])

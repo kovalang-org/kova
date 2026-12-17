@@ -1,0 +1,101 @@
+// The options of `kova test` that change how its check reports and how its
+// tests run.
+
+import std
+import std::stderr
+import kova_selfhost::core
+import kova_selfhost::std_assets
+
+struct TestRun {
+    // `--fixes`: each fix that is an edit is checked again and reported.
+    fixes: bool = false,
+    // `--seed=N`: every test's hashing seed, instead of one from its name.
+    seed: ?u64 = null,
+    // `--internal-checked-heap`: the runtime checks every allocation and
+    // reports what a test leaves allocated.
+    checked_heap: bool = false,
+}
+
+// Takes `arg` if it is one of these options: null if not, 0 if taken, or the
+// usage status after printing why its value is wrong. A repeat is not taken.
+fn (run: mut TestRun)->take(arg: String, io: std::Io) ?u8 {
+    if arg == "--fixes" && !run.fixes {
+        run.fixes = true
+        return 0
+    }
+    if arg == "--internal-checked-heap" && !run.checked_heap {
+        run.checked_heap = true
+        return 0
+    }
+    if !arg.starts_with("--seed=") || run.seed != null {
+        return null
+    }
+    let value: ?u64 = seed_value(arg.trim_prefix("--seed="))
+    if value == null {
+        stderr::print(
+            "error: `${arg}` is no seed: write `--seed=N`, N a whole number from 0 to ${u64.MAX}, as a failed test prints it\n",
+            io,
+        )
+        return 2
+    }
+    run.seed = value
+    return 0
+}
+
+fn (run: TestRun).native_settings(
+    release: bool,
+    sanitizer: core::Sanitizer,
+    io: std::Io,
+) NativeSettings!core::ParseError {
+    var settings: NativeSettings = try command_native_settings(release, sanitizer, true, io)
+    settings.checked_heap = run.checked_heap
+    return settings
+}
+
+// The installed std pack was built for the plain heap; a checked heap builds
+// std's bodies with the tests.
+fn (run: TestRun).image_pack(pack: ?std_assets::Pack) ?std_assets::Pack in pack {
+    if run.checked_heap {
+        return null
+    }
+    return pack
+}
+
+// A whole number in base 10 as the reference parses one: an optional sign,
+// then digits that single underscores may separate. A minus sign leaves only
+// zero in range.
+fn seed_value(text: String) ?u64 {
+    let bytes: []u8 = text
+    let negative: bool = text.starts_with("-")
+    let first: usize
+    if negative || text.starts_with("+") {
+        first = 1
+    } else {
+        first = 0
+    }
+    if first == bytes.len() {
+        return null
+    }
+    var value: u64 = 0
+    for i in first..<bytes.len() {
+        let byte: u8 = bytes[i]
+        if byte == '_' {
+            if i == first || i + 1 == bytes.len() || bytes[i - 1] == '_' {
+                return null
+            }
+            continue
+        }
+        if byte < '0' || byte > '9' {
+            return null
+        }
+        let digit: u64 = u64(byte - '0')
+        if value > (u64.MAX - digit) / 10 {
+            return null
+        }
+        value = value * 10 + digit
+        if negative && value != 0 {
+            return null
+        }
+    }
+    return value
+}

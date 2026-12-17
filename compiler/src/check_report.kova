@@ -1,0 +1,131 @@
+// What a check shows, shared by `kova check` and `kova test`: tentative edits
+// pass their trials, `--fixes` replays the rest, a release check makes every
+// warning an error, and stdout gets the rewritten files' lines, then the
+// diagnostics, then the fix reports.
+
+import std
+import std::stderr
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+
+enum Settled {
+    Ready {
+        replay: String,
+    },
+    Refused {
+        reason: String,
+        site: String,
+    },
+}
+
+// Records the rewrites as the trials' starting text and checks the snapshot's
+// edits. `input` names an unfinished replay's site.
+fn (trial: mut CheckTrial)->settle(
+    snapshot: mut FixSnapshot,
+    rewrites: []SourceRewrite,
+    options: FixOptions,
+    input: String,
+    io: std::Io,
+) Settled {
+    for d in snapshot.diags {
+        if d.verify_edit == diag::VerifyEdit.NumericCast && d.edit.len() != 0 {
+            return Settled.Refused{
+                reason: "numeric cast fix verification",
+                site: "${d.file}:${d.line}:${d.col}",
+            }
+        }
+    }
+    for change in rewrites {
+        if trial.input.inputs->record_rewrite(change.name, change.text.clone()).error != null {
+            panic("initial rewrites recorded on a second check")
+        }
+    }
+    let replay: String!FixError = snapshot->check_fixes(mut trial, options, io)
+    let gap: ?checker::CheckGap = trial.gap
+    if gap != null {
+        return Settled.Refused{ reason: gap.reason.clone(), site: gap.site() }
+    }
+    if replay.error != null {
+        return Settled.Refused{ reason: "isolated fix replay", site: input.clone() }
+    }
+    if options.release {
+        for d in mut snapshot.diags {
+            d.warning = false
+        }
+    }
+    return Settled.Ready{ replay: own replay }
+}
+
+fn checked_output(rewrites: []SourceRewrite, snapshot: mut FixSnapshot, replay: String) String {
+    var output = ""
+    for change in rewrites {
+        output->append("formatted  ${change.name}\n")
+    }
+    diag::render(mut output, mut snapshot.diags, snapshot.sources)
+    output->append(replay)
+    return output
+}
+
+// What a test run does after its check.
+enum TestCheck {
+    // No errors: the tests run, and their report follows `lead`.
+    Run {
+        lead: String,
+    },
+    // Errors, or a rewrite that could not be written: no test runs, and
+    // stdout gets `output`.
+    Done {
+        output: String,
+        status: u8,
+    },
+    Refused {
+        reason: String,
+        site: String,
+    },
+}
+
+// `kova test` reports its check as `kova check` does, and runs no test after
+// an error. Rewrites are written before any test runs; the formatted text is
+// what the tests are built from.
+fn (input: own CheckInput).test_check(
+    snapshot: own FixSnapshot,
+    rewrites: []SourceRewrite,
+    fixes: bool,
+    site: String,
+    io: std::Io,
+) TestCheck {
+    if snapshot.diags.len() == 0 && rewrites.len() == 0 {
+        return TestCheck.Run{ lead: "" }
+    }
+    let release: bool = input.release
+    // Trials check edits as `kova check` does, apart from any program or test image.
+    var trial = CheckTrial{ input: own input, .. }
+    trial.input.program = false
+    trial.input.tests = false
+    var shown: FixSnapshot = own snapshot
+    let settled: Settled = trial->settle(
+        mut shown,
+        rewrites,
+        FixOptions{ report: fixes, release: release },
+        site,
+        io,
+    )
+    let replay: String
+    match settled {
+        Settled.Refused => {
+            return TestCheck.Refused{ reason: settled.reason.clone(), site: settled.site.clone() }
+        }
+        Settled.Ready => replay = own settled.replay
+    }
+    let written: !host::FileFailure = write_sources(trial.input.dir, rewrites, std::Stop.new(), io)
+    if written.error != null {
+        stderr::print("${written.error.message("test")}\n", io)
+        return TestCheck.Done{ output: "", status: 1 }
+    }
+    let output: String = checked_output(rewrites, mut shown, replay)
+    if checker::has_error(shown.diags) {
+        return TestCheck.Done{ output: own output, status: 1 }
+    }
+    return TestCheck.Run{ lead: own output }
+}
