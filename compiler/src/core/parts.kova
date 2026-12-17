@@ -1,0 +1,395 @@
+//! Ordinary bodies' split cleanup trees and their body-local live cells.
+
+import kova_selfhost::checked
+
+struct PendingDrop {
+    address: ?ValueId = null,
+    /// Holds the live address, not just a bit, across paths on which the
+    /// expression may not have a dominating address.
+    flag: ?ValueId = null,
+}
+
+struct BodyOwnership {
+    part_flags: Map<u32, Run<ValueId>> = Map<u32, Run<ValueId>>.new(),
+    flags: List<ValueId> = List<ValueId>.new(),
+    pending: Map<u32, PendingDrop> = Map<u32, PendingDrop>.new(),
+}
+
+fn (o: mut BodyOwnership)->reset() {
+    if o.flags.len() > KEEP_BYTES / 4 || o.pending.len() > KEEP_BYTES / 32 {
+        o.* = BodyOwnership{ .. }
+    } else {
+        o.part_flags->clear()
+        o.flags->clear()
+        o.pending->clear()
+    }
+}
+
+fn (o: BodyOwnership).part_flag(part: checked::PartId) ValueId!LowerFault {
+    let run: ?Run<ValueId> = o.part_flags.get(part.root.index)
+    if run == null || part.ordinal >= run.count {
+        return LowerFault.BadFacts
+    }
+    return o.flags[usize(run.start + part.ordinal)]
+}
+
+fn (w: mut BodyLowering)->bool_flag() ValueId {
+    let flag: ValueId = w.graph->storage(1, 1)
+    w->write(flag, w.graph->constant(Lane.Bool, 0))
+    return flag
+}
+
+fn (w: mut BodyLowering)->reserve_drop_flags(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let template: checked::Template = rows.template(body.facts.template)
+    for action in rows.action_rows(template) {
+        let target: checked::Target = action.target
+        match target {
+            checked::Target.Binding => {
+                if action.guard == checked::Guard.Live {
+                    let k = usize(target.binding.index)
+                    if k >= w.cells.len() {
+                        return LowerFault.BadFacts
+                    }
+                    if w.cells[k].flag == null {
+                        w.cells[k].flag = w->bool_flag()
+                    }
+                }
+            }
+            checked::Target.Temporary => {
+                var entry: PendingDrop = (
+                    w.ownership.pending.get(target.site.index) ?? PendingDrop{ .. }
+                )
+                if action.guard == checked::Guard.Live && entry.flag == null {
+                    let slot: SlotId = w.graph->add_slot(
+                        SlotRow{
+                            size: 8,
+                            alignment: 8,
+                            temporary_flag: !plan.compact_copies,
+                            stored: checked::VOID.word(),
+                            ..
+                        },
+                    )
+                    let flag: ValueId = w.graph->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+                    w->write(flag, w.graph->null_address())
+                    entry.flag = flag
+                }
+                w.ownership.pending->put(target.site.index, entry)
+            }
+            _ => {}
+        }
+    }
+    // The facts order tracked roots by place. Issue all flags of each root
+    // (including synthetic roots), in that root's path order.
+    for tracked in rows.tracked_parts_rows(template) {
+        let first = u32(w.ownership.flags.len())
+        for _ in 0..<tracked.paths.len {
+            let flag: ValueId = w->bool_flag()
+            w.ownership.flags->push(flag)
+        }
+        w.ownership.part_flags->put(
+            tracked.root.index,
+            Run<ValueId>{ start: first, count: tracked.paths.len },
+        )
+        let place: checked::Place = rows.place(body.facts, tracked.root)
+        match place {
+            checked::Place.Synthetic => {
+                let site: u32 = place.synthetic.value.index
+                if w.ownership.pending.get(site) == null {
+                    w.ownership.pending->put(site, PendingDrop{ .. })
+                }
+            }
+            _ => {}
+        }
+    }
+    if template.run_effects.count != 0 {
+        return Form.Ownership.unsupported()
+    }
+}
+
+/// Save the completed expression's home before running its acquisition.
+/// A guarded cleanup can subsequently reach it only by reading its flag.
+fn (w: mut BodyLowering)->remember_owner(site: checked::OccId, v: Repr) {
+    let entry: ?PendingDrop = w.ownership.pending.get(site.index)
+    if entry != null {
+        var stored: PendingDrop = entry
+        stored.address = v.address()
+        w.ownership.pending->put(site.index, stored)
+    }
+}
+
+/// The extent of this drop, in preorder. Address and branch scopes use one
+/// explicit stack: checked input controls the depth of the tree.
+struct PartScope {
+    parent: ValueId,
+    release: ?ValueId = null,
+    done: ?BlockId = null,
+    /// Only a variant dispatcher has a tag; its arms jump to `done`.
+    tag: ?ValueId = null,
+    next_arm: ?BlockId = null,
+}
+
+fn (w: mut BodyLowering)->drop_tracked(
+    m: checked::Module,
+    plan: BodyPlan,
+    key: PartialKey,
+    split: bool,
+    ty: checked::ValueType,
+    base: ValueId,
+    at: ?checked::Loc,
+) !LowerFault {
+    if !split {
+        try w->drop_home(m, plan, ty, base, at)
+        return
+    }
+    let run: ?Run<PartOp> = w.types.plan.partial_index.get(key)
+    if run == null {
+        // Replaying the whole-type cleanup book does not supply a split.
+        return Form.Cleanup.unsupported()
+    }
+    var stack = List<PartScope>.new()
+    var address: ValueId = base
+    for i in 0..<run.count {
+        let op: PartOp = w.types.plan.partial_ops[usize(run.start + i)]
+        match op {
+            PartOp.Leaf => try w->drop_home(m, plan, op.type, address, at)
+            PartOp.Field => {
+                let done: ?BlockId
+                let flag: ?u32 = op.flag
+                if flag != null {
+                    let cell: ValueId = try w.ownership.part_flag(
+                        checked::PartId{ root: checked::PlaceId{ index: key.root }, ordinal: flag },
+                    )
+                    done = w.graph->when(w->read(Lane.Bool, cell))
+                } else {
+                    done = null
+                }
+                // The dead edge must not even load a previously freed box.
+                var child: ValueId = w.graph->byte_address(address, op.offset)
+                let release: ?ValueId
+                if op.boxed {
+                    child = w->read(Lane.Ptr, child)
+                    release = child
+                } else {
+                    release = null
+                }
+                stack->push(PartScope{ parent: address, release: release, done: done, .. })
+                address = child
+            }
+            PartOp.Optional => {
+                let cond: ValueId!PlanFault = w.graph->present(w.types.plan, m, op.type, address)
+                if cond.error != null {
+                    return LowerFault.BadPlan
+                }
+                let done: BlockId = w.graph->when(cond)
+                stack->push(PartScope{ parent: address, done: done, .. })
+            }
+            PartOp.Result => {
+                let tag: ValueId = try w->part_tag(m, op.type, address, Lane.Bool)
+                let bad: BlockId = w.graph->block([])
+                let good: BlockId = w.graph->block([])
+                let done: BlockId = w.graph->block([])
+                w.graph->end(Term.Branch{ cond: tag, yes: bad, no: good })
+                w.graph->begin(bad)
+                try w->drop_home(m, plan, op.error_type, address, at)
+                w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+                w.graph->begin(good)
+                stack->push(PartScope{ parent: address, done: done, .. })
+            }
+            PartOp.Variants => {
+                let tag: ValueId = try w->part_tag(m, op.type, address, ENUM_TAG)
+                let done: BlockId = w.graph->block([])
+                stack->push(PartScope{ parent: address, done: done, tag: tag, .. })
+            }
+            PartOp.Arm => {
+                let sum: PartScope = stack[stack.len() - 1]
+                let tag: ?ValueId = sum.tag
+                if tag == null {
+                    return LowerFault.BadPlan
+                }
+                let hit: BlockId = w.graph->block([])
+                let next: BlockId = w.graph->block([])
+                let cond: ValueId = w.graph->compare(
+                    Comparison.Eq,
+                    tag,
+                    w.graph->constant(ENUM_TAG, u64(op.index)),
+                )
+                w.graph->end(Term.Branch{ cond: cond, yes: hit, no: next })
+                w.graph->begin(hit)
+                stack->push(PartScope{ parent: address, done: sum.done, next_arm: next, .. })
+            }
+            PartOp.End => {
+                let scope: ?PartScope = stack->pop()
+                if scope == null {
+                    return LowerFault.BadPlan
+                }
+                if scope.release != null {
+                    w.graph->free(mut w.payloads, scope.release)
+                }
+                if scope.done != null {
+                    w.graph->end(Term.Jump{ to: scope.done, args: Run<ValueId>{ .. } })
+                    w.graph->begin(scope.next_arm ?? scope.done)
+                }
+                address = scope.parent
+            }
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->part_tag(
+    m: checked::Module,
+    ty: checked::ValueType,
+    base: ValueId,
+    lane: Lane,
+) ValueId!LowerFault {
+    let cell: ValueId!PlanFault = w.graph->sum_tag(w.types.plan, m, ty, base)
+    if cell.error != null {
+        return LowerFault.BadPlan
+    }
+    return w->read(lane, cell)
+}
+
+fn (w: mut BodyLowering)->take_part(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+) Repr!LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let part: ?checked::PartId = taken_part(rows, body.facts, site)
+    if part == null {
+        return LowerFault.BadFacts
+    }
+    let tracked: checked::Range = tracked_at(rows, rows.template(body.facts.template), part.root)
+    if part.ordinal >= tracked.len {
+        return LowerFault.BadFacts
+    }
+    let path: checked::Range = (
+        rows.part_path_rows(rows.template(body.facts.template))[usize(tracked.start + part.ordinal)]
+    )
+    let root: checked::Place = rows.place(body.facts, part.root)
+    var address: ?ValueId = null
+    let root_type: checked::Type
+    match root {
+        checked::Place.Binding => {
+            let binding: u32 = root.binding.index
+            if binding >= body.bindings {
+                return LowerFault.BadFacts
+            }
+            let cell: Cell = w.cells[usize(binding)]
+            if (
+                rows.owner_at(body.facts, root.binding) == null
+                || cell.stored.mode != checked::Mode.Value
+            ) {
+                return Form.Ownership.unsupported()
+            }
+            address = cell.address
+            root_type = cell.stored.source
+        }
+        checked::Place.Synthetic => {
+            let from: checked::OccId = root.synthetic.value
+            let pending: ?PendingDrop = w.ownership.pending.get(from.index)
+            if pending != null {
+                address = pending.address
+            }
+            root_type = (try value_of(m.bodies, body, from)).source
+        }
+        _ => return Form.Ownership.unsupported()
+    }
+    if address == null {
+        return Form.Ownership.unsupported()
+    }
+    var source: checked::Type = root_type
+    var cell: ValueId = address
+    var boxed: bool = false
+    let steps: []checked::Part = rows.part_rows(rows.template(body.facts.template))
+    for step in steps[usize(path.start)..<usize(path.start + path.len)] {
+        for source.is_optional() || source.is_union() {
+            if source.is_union() {
+                // A result-arm read can carry typed projection metadata.
+                return Form.ResultHome.unsupported()
+            }
+            source = source.item()
+        }
+        let member: ?Member = w.types->aggregate_field(m, source, step.variant, step.field)
+        if member == null {
+            return Form.Layout.unsupported()
+        }
+        cell = w->field_address(cell, member.offset, step.field, step.variant)
+        boxed = member.boxed
+        if boxed {
+            cell = w->read(Lane.Ptr, cell)
+        }
+        source = member.type
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    let value: Repr = try w->snapshot(m, plan, ty, layout, cell, false)
+    let taken_box: ?ValueId
+    if boxed {
+        taken_box = cell
+    } else {
+        taken_box = null
+    }
+    try w->action_point(
+        m,
+        body,
+        plan,
+        DropPoint{ site: site, role: checked::PointRole.Take, taken_box: taken_box, .. },
+    )
+    return value
+}
+
+/// Keep a live box at the same address; after a take, refill its pointer
+/// cell with a new box before the install or any load of that cell.
+fn (w: mut BodyLowering)->rebuild_box(
+    b: checked::Bodies,
+    row: checked::PartialReplacement,
+    place: Written,
+    layout: Layout,
+    loc: checked::Loc,
+    plan: BodyPlan,
+) !LowerFault {
+    let exact: ?u32 = row.exact
+    if exact == null || !place.boxed {
+        return LowerFault.BadFacts
+    }
+    let flag: ValueId = try w.ownership.part_flag(checked::PartId{ root: row.root, ordinal: exact })
+    let allocate: BlockId = w.graph->block([])
+    let ready: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: w->read(Lane.Bool, flag), yes: ready, no: allocate })
+    w.graph->begin(allocate)
+    let nil: ValueId = w.graph->null_address()
+    let one: ValueId = w.graph->integer(1)
+    var at = ValueId{ index: u32(plan.inputs.len() - 1) }
+    if !loc.in_std {
+        let file: String = String.over(b.text(loc.file))
+        let text: String = "${file}:${loc.line}:${loc.col}"
+        let data: Run<u8> = w.payloads->add_data(text)
+        at = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: data })
+    }
+    let extent: Extent = layout.extent()
+    let stride: ValueId = w.graph->integer(u64(extent.size))
+    let args: Run<ValueId>
+    let callee: u32
+    if extent.alignment > 16 {
+        let align: ValueId = w.graph->integer(u64(extent.alignment))
+        args = w.payloads->add_values([nil, one, stride, at, align])
+        callee = runtime("resize_aligned")
+    } else {
+        args = w.payloads->add_values([nil, one, stride, at])
+        callee = runtime("resize")
+    }
+    let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: args, .. })
+    let box: ValueId = w.graph->emit(Lane.Ptr, Op.RuntimeCall{ call: call })
+    w->write(place.address, box)
+    w.graph->close(ready)
+}

@@ -4,16 +4,16 @@
 
 import kova_selfhost::checked
 
-fn (w: mut BodyLowering)->drop_binding(
+/// Drop the installed value in its own storage, not a read snapshot. A
+/// split root uses its checked paths; an intact home uses the type recipe.
+fn (w: mut BodyLowering)->drop_home(
     m: checked::Module,
-    plain_tables: bool,
-    guard: checked::Guard,
-    cell: Cell,
+    plan: BodyPlan,
     ty: checked::ValueType,
+    address: ValueId,
     at: ?checked::Loc,
 ) !LowerFault {
     let p: Plan = w.types.plan
-    let runner: ?u32 = p.cleanup_runner()
     let key: ?u32 = p.cleanup.job_of(ty)
     if key == null {
         let needed: bool!PlanFault = p.needs_drop(m, ty)
@@ -22,24 +22,11 @@ fn (w: mut BodyLowering)->drop_binding(
         }
         return
     }
-    let address: ?ValueId = cell.address
-    if runner == null || address == null {
-        return LowerFault.BadFacts
+    let runner: ?u32 = p.cleanup_runner()
+    if runner == null {
+        return LowerFault.BadPlan
     }
-    let end: ?BlockId
-    if guard == checked::Guard.Live {
-        let flag: ?ValueId = cell.flag
-        if flag == null {
-            return LowerFault.BadFacts
-        }
-        end = w.graph->when(w.graph->read(Lane.Bool, flag))
-    } else {
-        end = null
-    }
-    try w->drop_value(m, plain_tables, runner, key, address, at)
-    if end != null {
-        w.graph->close(end)
-    }
+    try w->drop_value(m, plan.plain_table_drops, runner, key, address, at)
 }
 
 fn (w: mut BodyLowering)->drop_value(
@@ -79,6 +66,397 @@ fn (w: mut BodyLowering)->drop_value(
         }
     }
     w->call_drop(runner, runner + 2 + j.step, address, m.bodies, at)
+    if done != null {
+        w.graph->close(done)
+    }
+}
+
+/// A point owns any transient address its actions use: a projected store's
+/// destination cell or the box just read by a take. Neither escapes the point.
+struct DropPoint {
+    site: checked::OccId,
+    role: checked::PointRole,
+    ordinal: u32 = 0,
+    at: ?checked::Loc = null,
+    replacement: ?DropDestination = null,
+    taken_box: ?ValueId = null,
+}
+
+struct DropDestination {
+    place: Written,
+    type: checked::ValueType,
+    split: ?checked::PartialReplacement,
+}
+
+fn (w: mut BodyLowering)->action_point(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    for row in b.fact_rows().points_at(body.facts, point.site) {
+        if row.point.role != point.role || row.point.ordinal != point.ordinal {
+            continue
+        }
+        try w->run_actions(m, body, b.fact_rows().action_run(body.facts, row.actions), plan, point)
+        var next: ?checked::TailId = row.head
+        for next != row.stop {
+            if next == null {
+                return LowerFault.BadFacts
+            }
+            let link: checked::Tail = b.fact_rows().tail(body.facts, next)
+            try w->run_actions(
+                m,
+                body,
+                b.fact_rows().action_run(body.facts, link.actions),
+                plan,
+                point,
+            )
+            next = link.parent
+        }
+        try w->run_actions(m, body, b.fact_rows().action_run(body.facts, row.after), plan, point)
+        if point.role == checked::PointRole.ExpressionEnd && w.call_homes.len() != 0 {
+            try w->end_call_homes(b, body, point.site)
+        }
+        return
+    }
+}
+
+fn (w: mut BodyLowering)->run_actions(
+    m: checked::Module,
+    body: Lowered,
+    actions: []checked::Action,
+    plan: BodyPlan,
+    point: DropPoint,
+) !LowerFault {
+    for action in actions {
+        match action.kind {
+            // The typed operation performs the handoff. EndStorage only
+            // emits a lifetime mark with address sanitization.
+            checked::ActionKind.EndBorrow,
+            checked::ActionKind.Transfer,
+            checked::ActionKind.EndStorage => {}
+            checked::ActionKind.SetLive, checked::ActionKind.ClearLive => {
+                try w->set_drop_live(
+                    m,
+                    body,
+                    action.target,
+                    action.kind == checked::ActionKind.SetLive,
+                )
+            }
+            checked::ActionKind.Drop => try w->drop_action(m, body, plan, point, action)
+            checked::ActionKind.ReleaseStorage => {
+                let target: checked::Target = action.target
+                let box: ?ValueId = point.taken_box
+                if point.role != checked::PointRole.Take || box == null {
+                    return Form.Cleanup.unsupported()
+                }
+                match target {
+                    checked::Target.Part => w.graph->free(mut w.payloads, box)
+                    _ => return Form.Cleanup.unsupported()
+                }
+            }
+            _ => return Form.Cleanup.unsupported()
+        }
+    }
+}
+
+fn (w: mut BodyLowering)->set_drop_live(
+    m: checked::Module,
+    body: Lowered,
+    target: checked::Target,
+    live: bool,
+) !LowerFault {
+    let flag: ?ValueId
+    match target {
+        checked::Target.Binding => {
+            if usize(target.binding.index) >= w.cells.len() {
+                return LowerFault.BadFacts
+            }
+            let cell: Cell = w.cells[usize(target.binding.index)]
+            flag = cell.flag
+            if flag == null {
+                return
+            }
+            let ty: ?checked::ValueType = binding_drop_type(m, body, target.binding, cell)
+            if ty == null || (w.image_planned && !try w.owning_drop_type(m, ty)) {
+                return
+            }
+        }
+        checked::Target.Part => flag = try w.ownership.part_flag(target.part)
+        checked::Target.Temporary => {
+            let row: ?PendingDrop = w.ownership.pending.get(target.site.index)
+            if row != null && row.flag != null {
+                let fact: ?checked::ValueRow = m.bodies.fact_rows().value(body.facts, target.site)
+                if (
+                    fact == null
+                    || !try w.owning_drop_type(
+                        m,
+                        checked::ValueType{ source: fact.source, mode: fact.mode },
+                    )
+                ) {
+                    return
+                }
+                let address: ?ValueId = row.address
+                let value: ValueId
+                if live {
+                    if address == null {
+                        return Form.Cleanup.unsupported()
+                    }
+                    value = address
+                } else {
+                    value = w.graph->null_address()
+                }
+                w->write(row.flag, value)
+            }
+            return
+        }
+        _ => return Form.Cleanup.unsupported()
+    }
+    w->write(flag, w.graph->constant(Lane.Bool, u64(live)))
+}
+
+fn replacement_at(
+    rows: checked::FactRows,
+    body: Lowered,
+    site: checked::OccId,
+) ?checked::PartialReplacement {
+    let replacements: []checked::PartialReplacement = rows.replacement_rows(
+        rows.template(body.facts.template),
+    )
+    var lo: usize = 0
+    var hi: usize = replacements.len()
+    for lo < hi {
+        let mid: usize = lo + (hi - lo) / 2
+        let row: checked::PartialReplacement = replacements[mid]
+        if row.site == site {
+            return row
+        }
+        if row.site.index < site.index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return null
+}
+
+fn (w: mut BodyLowering)->guard_drop(guard: checked::Guard, flag: ?ValueId) ?BlockId!LowerFault {
+    if guard != checked::Guard.Live {
+        return null
+    }
+    if flag == null {
+        return LowerFault.BadFacts
+    }
+    return w.graph->when(w->read(Lane.Bool, flag))
+}
+
+fn binding_drop_type(
+    m: checked::Module,
+    body: Lowered,
+    binding: checked::BindingId,
+    cell: Cell,
+) ?checked::ValueType {
+    let owner: ?checked::BindingOwner = m.bodies.fact_rows().owner_at(body.facts, binding)
+    if owner == null || cell.layout.is_lane() {
+        return null
+    }
+    return checked::ValueType{ source: cell.stored.source, mode: owner.mode }
+}
+
+fn (w: BodyLowering).owning_drop_type(m: checked::Module, ty: checked::ValueType) bool!LowerFault {
+    let needed: bool!PlanFault = w.types.plan.needs_drop(m, ty)
+    if needed.error != null {
+        return LowerFault.BadPlan
+    }
+    return needed
+}
+
+fn (w: mut BodyLowering)->drop_action(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+    action: checked::Action,
+) !LowerFault {
+    let target: checked::Target = action.target
+    match target {
+        checked::Target.Binding => {
+            let binding: u32 = target.binding.index
+            if binding >= body.bindings {
+                return LowerFault.BadFacts
+            }
+            let cell: Cell = w.cells[usize(binding)]
+            let ty: ?checked::ValueType = binding_drop_type(m, body, target.binding, cell)
+            if ty == null || (w.image_planned && !try w.owning_drop_type(m, ty)) {
+                return
+            }
+            let key = PartialKey{ facts: body.facts_id.index, root: binding, site: 0 }
+            let split: bool = w.ownership.part_flags.get(binding) != null
+            let address: ?ValueId = cell.address
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            if !w.image_planned {
+                // The isolated body driver can supply one legacy recipe
+                // without an image plan, never a split tree.
+                let legacy: ?EmptyOwnerLayout = plan.owner_layout(ty.source)
+                let at: ?checked::Loc = point.at
+                if (
+                    split
+                    || action.guard != checked::Guard.Live
+                    || cell.layout.extent().size != 0
+                    || legacy == null
+                    || at == null
+                ) {
+                    return Form.Cleanup.unsupported()
+                }
+                let done: ?BlockId = try w->guard_drop(action.guard, cell.flag)
+                w->call_drop(legacy.drop_runner, legacy.drop_step, address, m.bodies, at)
+                if done != null {
+                    w.graph->close(done)
+                }
+                return
+            }
+            let done: ?BlockId = try w->guard_drop(action.guard, cell.flag)
+            try w->drop_tracked(m, plan, key, split, ty, address, point.at)
+            if done != null {
+                w.graph->close(done)
+            }
+        }
+        checked::Target.Temporary => {
+            try w->drop_pending(m, body, plan, point, target.site, action.guard)
+        }
+        checked::Target.Part, checked::Target.Projection => {
+            let dest: ?DropDestination = point.replacement
+            if dest == null {
+                return Form.Cleanup.unsupported()
+            }
+            // A generic projection's drop row can survive specialization to plain data.
+            match target {
+                checked::Target.Projection => {
+                    if !try w.owning_drop_type(m, dest.type) {
+                        return
+                    }
+                }
+                _ => {}
+            }
+            let replacement: ?checked::PartialReplacement = dest.split
+            let done: ?BlockId
+            if action.guard == checked::Guard.Live {
+                match target {
+                    checked::Target.Part => {
+                        let flag: ValueId = try w.ownership.part_flag(target.part)
+                        done = try w->guard_drop(action.guard, flag)
+                    }
+                    _ => return Form.Cleanup.unsupported()
+                }
+            } else {
+                done = null
+            }
+            let address: ValueId = w->written_address(dest.place)
+            if replacement != null {
+                let key = PartialKey{
+                    facts: body.facts_id.index,
+                    root: replacement.root.index,
+                    site: point.site.index,
+                }
+                try w->drop_tracked(
+                    m,
+                    plan,
+                    key,
+                    replacement.descendants.len != 0,
+                    dest.type,
+                    address,
+                    point.at,
+                )
+            } else {
+                try w->drop_home(m, plan, dest.type, address, point.at)
+            }
+            if done != null {
+                w.graph->close(done)
+            }
+        }
+        _ => return Form.Cleanup.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->drop_pending(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    point: DropPoint,
+    site: checked::OccId,
+    guard: checked::Guard,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: ?checked::ValueRow = rows.value(body.facts, site)
+    if fact == null {
+        return
+    }
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    if !try w.owning_drop_type(m, ty) {
+        return
+    }
+    let occurrence: ?checked::Occurrence = rows.occurrence(body.facts, site)
+    if occurrence == null {
+        return LowerFault.BadFacts
+    }
+    if (
+        point.role == checked::PointRole.ExpressionEnd
+        && occurrence.parent == point.site
+        && fact.backing != checked::Backing.None
+    ) {
+        let place: checked::Place = rows.place(body.facts, fact.place)
+        match place {
+            checked::Place.Projected => {
+                match place.projection.step {
+                    // An immediate raw take cleans up in the original
+                    // place, whose address we do not yet retain.
+                    checked::Step.Indirection => return Form.Cleanup.unsupported()
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    let row: ?PendingDrop = w.ownership.pending.get(site.index)
+    if row == null {
+        return LowerFault.BadFacts
+    }
+    var address: ?ValueId = row.address
+    let done: ?BlockId
+    if guard == checked::Guard.Live {
+        let flag: ?ValueId = row.flag
+        if flag == null {
+            return LowerFault.BadFacts
+        }
+        let held: ValueId = w->read(Lane.Ptr, flag)
+        address = held
+        let nil: ValueId = w.graph->null_address()
+        done = w.graph->when(w.graph->compare(Comparison.Ne, held, nil))
+    } else {
+        done = null
+    }
+    if address == null {
+        return Form.Cleanup.unsupported()
+    }
+    let root: ?checked::PlaceId = rows.temporary_home(body.facts, site)
+    if root == null {
+        try w->drop_home(m, plan, ty, address, point.at)
+    } else {
+        let key = PartialKey{ facts: body.facts_id.index, root: root.index, site: 0 }
+        try w->drop_tracked(
+            m,
+            plan,
+            key,
+            w.ownership.part_flags.get(root.index) != null,
+            ty,
+            address,
+            point.at,
+        )
+    }
     if done != null {
         w.graph->close(done)
     }

@@ -892,7 +892,7 @@ fn (w: mut BodyLowering)->assign_start(
         return LowerFault.BadFacts
     }
     let place: Written = try w->written_place(m, body, plan, fact.place)
-    let prior: Repr = try w->snapshot(m, plan, ty, layout, place.address, true)
+    let prior: Repr = try w->snapshot(m, plan, ty, layout, w->written_address(place), true)
     w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: prior })
     w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
 }
@@ -944,15 +944,6 @@ fn (w: mut BodyLowering)->assign_value(
     if layout == null {
         return Form.Layout.unsupported()
     }
-    for each in (
-        m.bodies
-        .fact_rows()
-        .replacement_rows(m.bodies.fact_rows().template(body.facts.template))
-    ) {
-        if each.site == site {
-            return Form.Ownership.unsupported()
-        }
-    }
     // The value may have changed the destination's storage: find it anew.
     let place: Written = try w->written_place(m, body, plan, fact.place)
     let v: Repr
@@ -967,7 +958,26 @@ fn (w: mut BodyLowering)->assign_value(
         let right: ValueId = try input.lane()
         v = Repr.Lane{ value: try w->binary(m.bodies, op, [left, right], x.loc) }
     }
-    try w->actions(m, body, site, checked::PointRole.BeforeReplace, plan, x.loc)
+    let replacement: ?checked::PartialReplacement = replacement_at(m.bodies.fact_rows(), body, site)
+    try w->action_point(
+        m,
+        body,
+        plan,
+        DropPoint{
+            site: site,
+            role: checked::PointRole.BeforeReplace,
+            at: x.loc,
+            replacement: DropDestination{
+                place: place,
+                type: checked::ValueType{ source: fact.source, .. },
+                split: replacement,
+            },
+            ..
+        },
+    )
+    if replacement != null && replacement.rebuild_indirect {
+        try w->rebuild_box(m.bodies, replacement, place, layout, x.loc, plan)
+    }
     let store: ?Lane = place.store
     let lane: ?Lane = scalar_lane(ty.source)
     if store != null && lane != null {
@@ -975,7 +985,7 @@ fn (w: mut BodyLowering)->assign_value(
         let bits: ValueId = w->widen(value, lane, store)
         w->write(place.address, bits)
     } else {
-        try w->install(m, ty, layout, place.address, v)
+        try w->install(m, ty, layout, w->written_address(place), v)
     }
     try w->actions(m, body, site, checked::PointRole.Install, plan, x.loc)
 }

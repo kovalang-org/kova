@@ -99,8 +99,6 @@ fn (w: mut BodyLowering)->reserve_cells(
     body: Lowered,
     plan: BodyPlan,
 ) !LowerFault {
-    let rows: checked::FactRows = m.bodies.fact_rows()
-    let template: checked::Template = rows.template(body.facts.template)
     for i in 0..<body.bindings {
         let fact: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: i + 1 })
         let stored = checked::ValueType{ source: fact.source, mode: fact.mode }
@@ -114,34 +112,7 @@ fn (w: mut BodyLowering)->reserve_cells(
         }
         w.cells->push(cell)
     }
-    for action in rows.action_rows(template) {
-        if action.guard != checked::Guard.Live {
-            continue
-        }
-        let target: checked::Target = action.target
-        match target {
-            checked::Target.Binding => {
-                let k = usize(target.binding.index)
-                if k >= w.cells.len() {
-                    return LowerFault.BadFacts
-                }
-                if w.cells[k].flag == null {
-                    let flag: ValueId = w.graph->storage(1, 1)
-                    w.cells[k].flag = flag
-                    let zero: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
-                    w.graph->effect(Op.Store{ pointer: flag, value: zero })
-                }
-            }
-            checked::Target.Temporary => return Form.Ownership.unsupported()
-            _ => {}
-        }
-    }
-    if template.tracked_parts.count != 0 {
-        return Form.Ownership.unsupported()
-    }
-    if template.run_effects.count != 0 {
-        return Form.Ownership.unsupported()
-    }
+    try w->reserve_drop_flags(m, body, plan)
     for k in 0..<body.formals.len {
         let binding: u32 = body.formals.start + k
         let cell: Cell = w.cells[usize(binding)]
@@ -609,6 +580,18 @@ fn (w: mut BodyLowering)->read_local(
     place: bool,
 ) Repr!LowerFault {
     let i: u32 = try binding_of(m, body, fact)
+    return try w->read_binding(m, body, plan, fact, layout, place, i)
+}
+
+fn (w: mut BodyLowering)->read_binding(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    fact: checked::ValueRow,
+    layout: Layout,
+    place: bool,
+    i: u32,
+) Repr!LowerFault {
     if i >= body.bindings {
         return LowerFault.BadFacts
     }
@@ -794,8 +777,7 @@ fn (w: mut BodyLowering)->field_read(
             && inline_place(m.bodies.fact_rows(), body.facts, fact.place),
         )
     }
-    try w->finish_expression(m, body, mut cursor, id, plan)
-    return v
+    return try w->finish_expression(m, body, mut cursor, id, plan, v)
 }
 
 /// A lane operand as an operator reads it.
@@ -926,8 +908,7 @@ fn (w: mut BodyLowering)->record_field(
         reusable: plain_object(m, plan, ty, layout),
         snapshot: false,
     }
-    try w->finish_expression(m, body, mut cursor, occurrence, plan)
-    return v
+    return try w->finish_expression(m, body, mut cursor, occurrence, plan, v)
 }
 
 /// In a variant's shared payload, only unsigned bits can widen a store.
@@ -1185,7 +1166,15 @@ fn binding_boundary(
 /// record's scalar field as when it widens it over the padding after it.
 struct Written {
     address: ValueId,
+    boxed: bool = false,
     store: ?Lane = null,
+}
+
+fn (w: mut BodyLowering)->written_address(place: Written) ValueId {
+    if place.boxed {
+        return w->read(Lane.Ptr, place.address)
+    }
+    return place.address
 }
 
 /// The place an assignment writes: its binding's storage, through fields.
@@ -1232,21 +1221,27 @@ fn (w: mut BodyLowering)->written_place(
     var address: ValueId = try w->selected(root)
     var record: checked::Type = w.cells[usize(root)].stored.source
     var store: ?Lane = null
+    var boxed: bool = false
     var k: usize = w.path.len()
     for k > 0 {
         k -= 1
         let index: u32 = w.path[k]
         let member: ?Member = w.types->field(m, record, index)
-        if member == null || member.boxed {
+        if member == null {
             return Form.Aggregate.unsupported()
         }
         address = w->field_address(address, member.offset, index, null)
+        boxed = member.boxed
+        if boxed && k != 0 {
+            address = w->read(Lane.Ptr, address)
+        }
         store = null
         let decl: ?checked::TypeDecl = declaration(m, record)
         let lane: ?Lane = scalar_lane(member.type)
         let extent: ?Extent = w.types->extent(m, record)
         if (
             k == 0
+            && !boxed
             && !plan.compact_copies
             && decl != null
             && field_wise(m, decl)
@@ -1260,5 +1255,5 @@ fn (w: mut BodyLowering)->written_place(
         }
         record = member.type
     }
-    return Written{ address: address, store: store }
+    return Written{ address: address, boxed: boxed, store: store }
 }
