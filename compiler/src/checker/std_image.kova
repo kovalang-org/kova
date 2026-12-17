@@ -1,0 +1,105 @@
+//! Reachable installed declarations whose calling boundaries the package
+//! image may have to publish.
+
+import kova_selfhost::checked
+import kova_selfhost::std_assets
+
+fn (w: WitnessReplay).installed_demands() Set<u32> {
+    var result = Set<u32>.new()
+    for row in w.rows {
+        if row.reached {
+            w.collect_installed(row.demands, mut result)
+        }
+    }
+    for row in w.tests {
+        w.collect_installed(row.demands, mut result)
+    }
+    return result
+}
+
+fn (w: WitnessReplay).collect_installed(run: checked::Range, slots: mut Set<u32>) {
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => {
+                if d.call.slot < w.prefix && d.call.type_args.len == 0 {
+                    slots->add(d.call.slot)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub struct ImageFormat {
+    pub slot: u32,
+    pub literal: bool,
+}
+
+// Formats are selected after the declaration image is frozen. Use the
+// declaration's Format implementation; only std's opaque non-errors also
+// use their text formatter for literal display.
+pub fn (library: Prefix).image_format(slot: u32) ?ImageFormat!RowError {
+    let row: TypeRow = try library.type_row(slot)
+    if row.open || row.pointer || row.iface != null {
+        return null
+    }
+    let decl: TypeRow
+    if row.is_instance(slot) {
+        decl = try library.type_row(row.decl(slot))
+    } else {
+        decl = row.clone()
+    }
+    if (decl.std_ifaces & (1 << 3)) == 0 {
+        return null
+    }
+    let target: ?u32 = try library.attached_slot(row.decl(slot), "format")
+    if target == null {
+        return null
+    }
+    var literal: bool = !decl.is_error
+    if literal && decl.variants == null && decl.fields.len() != 0 {
+        literal = false
+        for field in decl.fields {
+            if !field.public {
+                literal = true
+                break
+            }
+        }
+    }
+    return ImageFormat{ slot: target, literal: literal }
+}
+
+fn (p: Prefix).hashing_slots() ?checked::Hashing!RowError {
+    let section: std_assets::PrefixSection = std_assets::PrefixSection.ByName
+    let int: ?u32 = try p.name(section, "std::hash_u64")
+    let string: ?u32 = try p.name(section, "std::hash_string")
+    let mix: ?u32 = try p.name(section, "std::hash_mix")
+    let seed: ?u32 = try p.name(section, "std::os::hash_seed")
+    let bytes: ?u32 = try p.name(section, "std::os::hash_bytes")
+    if int == null || string == null || mix == null || seed == null || bytes == null {
+        return null
+    }
+    return checked::Hashing{ int: int, string: string, mix: mix, seed: seed, bytes: bytes }
+}
+
+pub struct StdBodyDemands {
+    pub types: List<checked::Type>,
+    pub functions: Set<u32>,
+}
+
+pub fn (image: PackageImage).std_body_demands(body: checked::BodyId) StdBodyDemands {
+    var reach = WitnessReplay.new(image.prefix, 0)
+    reach.hashing = image.hashing
+    let run: checked::Range = reach->collect_demands(image.module.bodies, body, false)
+    var types = List<checked::Type>.new()
+    var functions = Set<u32>.new()
+    reach.collect_installed(run, mut functions)
+    for demand in reach.demands {
+        match demand {
+            WitnessDemand.Held => types->push(demand.type)
+            _ => {}
+        }
+    }
+    return StdBodyDemands{ types: own types, functions: own functions }
+}

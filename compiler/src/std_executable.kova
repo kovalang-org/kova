@@ -1,0 +1,318 @@
+//! Executable std boundaries from the bootstrap declarations image.
+//! Development links the written pack; release lowers checked source bodies.
+
+import std
+import std::env
+import kova_selfhost::checker
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::mir
+import kova_selfhost::seam
+import kova_selfhost::std_assets
+
+fn installed_prefix_path(io: std::Io) ?String {
+    let given: ?String = env::get("KOVA_SELFHOST_STD_PREFIX", io)
+    if given != null {
+        return given.clone()
+    }
+    return std_assets::installed_path(std_assets::PREFIX_IMAGE, io)
+}
+
+fn (input: CheckInput).executable_std_pack(
+    units: []checker::Unit,
+    library: checker::Prefix,
+    io: std::Io,
+) ?std_assets::Pack {
+    if !input.program || input.release {
+        return null
+    }
+    for unit in units {
+        for imp in unit.file.imports {
+            if imp.path == "std" || imp.path.starts_with("std::") {
+                let path: ?String = installed_prefix_path(io)
+                if path != null {
+                    return library.bootstrap_written(path, io)
+                }
+                return null
+            }
+        }
+    }
+    return null
+}
+
+fn publish_executable_library(
+    image: mut checker::PackageImage,
+    library: checker::Prefix,
+    pack: ?std_assets::Pack,
+    tests: bool,
+    release: bool,
+) !checker::RowError {
+    let objects: seam::Fixture = seam::Fixture.of_objects(
+        String.over(library.section(std_assets::PrefixSection.Objects)).clone(),
+    )
+    var demands: Set<u32> = image.installed_demands(tests)
+    for slot in image.layouts {
+        let row: checked::TypeDecl = try read_library_layout(
+            mut image.module,
+            library,
+            objects,
+            slot,
+        )
+        let hook: ?u32 = row.format
+        if hook != null {
+            demands->add(hook)
+        }
+        image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
+    }
+    if release {
+        return try publish_release_library(mut image, library, objects, demands)
+    }
+    if pack == null {
+        return
+    }
+    for row in image.module.prefix_function_rows() {
+        demands->remove(row.slot)
+    }
+    for slot in demands.items() {
+        let function: ?checked::Function = try read_packed_boundary(
+            mut image.module,
+            library,
+            objects,
+            pack,
+            slot,
+        )
+        if function != null {
+            image.module->add_prefix_function(
+                checked::PrefixFunction{ slot: slot, function: function },
+            )
+        }
+    }
+}
+
+fn read_library_layout(
+    m: mut checked::Module,
+    library: checker::Prefix,
+    objects: seam::Fixture,
+    slot: u32,
+) checked::TypeDecl!checker::RowError {
+    let bytes: []u8 = try library.row(
+        std_assets::PrefixSection.Layouts,
+        usize(slot),
+        checker::row_kind("checked.TypeDecl"),
+    )
+    let row: checked::TypeDecl!seam::WireError = seam::read_prefix_layout(mut m, objects, bytes)
+    if row.error != null {
+        return checker::RowError.Malformed
+    }
+    var layout: checked::TypeDecl = row
+    let hook: ?checker::ImageFormat = try library.image_format(slot)
+    if hook != null {
+        layout.format = hook.slot
+        layout.format_literal = hook.literal
+    }
+    return layout
+}
+
+fn read_boundary(
+    m: mut checked::Module,
+    library: checker::Prefix,
+    objects: seam::Fixture,
+    slot: u32,
+    template: []u8,
+) ?seam::PrefixRead!checker::RowError {
+    let stub: []u8 = try library.row(
+        std_assets::PrefixSection.Stubs,
+        usize(slot),
+        checker::row_kind("checked.Function"),
+    )
+    let row: seam::PrefixRead!seam::WireError = seam::read_prefix_function(
+        mut m,
+        objects,
+        stub,
+        template,
+        [],
+    )
+    if row.error != null {
+        return null
+    }
+    return row
+}
+
+fn read_packed_boundary(
+    m: mut checked::Module,
+    library: checker::Prefix,
+    objects: seam::Fixture,
+    pack: std_assets::Pack,
+    slot: u32,
+) ?checked::Function!checker::RowError {
+    let row: ?seam::PrefixRead = try read_boundary(mut m, library, objects, slot, [0])
+    if row == null {
+        return checker::RowError.Malformed
+    }
+    var f: checked::Function = row.function
+    let name: ?checked::Text = f.identity
+    if name == null || f.generic || f.dispatch || f.declared_operator || f.view {
+        return null
+    }
+    let spelling: []u8 = m.text(name)
+    let record: ?std_assets::PackRecord = pack.find(
+        "kova",
+        spelling,
+        image::spelling_hash(spelling),
+    )
+    if record == null || record.flags.c != 0 || record.flags.threaded || record.flags.simulated {
+        return null
+    }
+    let modes: []u8 = pack.modes(record)
+    let stub_body: checked::Body = m.bodies.body(f.body)
+    if modes.len() != usize(f.params) + 1 || stub_body.locals.count != f.params {
+        return checker::RowError.Malformed
+    }
+    for mode in modes {
+        if usize(mode) >= checked::MODES.len() {
+            return checker::RowError.Malformed
+        }
+    }
+    f.pack_flags = record.flags
+    f.body = make_packed_boundary(mut m.bodies, stub_body, f, modes, slot)
+    return f
+}
+
+fn make_packed_boundary(
+    bodies: mut checked::Bodies,
+    stub: checked::Body,
+    f: checked::Function,
+    modes: []u8,
+    slot: u32,
+) checked::BodyId {
+    let mark: checked::FactMark = bodies.fact_rows().mark()
+    let root = checked::OccId{ index: 0 }
+    bodies->fact_rows()->push_occurrence(
+        checked::Occurrence{
+            parent: root,
+            end: f.params + 1,
+            role: checked::Role.Root,
+            value: null,
+        },
+    )
+    for i in 0..<f.params {
+        let source: checked::Type = bodies.local_run(stub.locals)[usize(i)].type
+        bodies->fact_rows()->push_occurrence(
+            checked::Occurrence{
+                parent: root,
+                end: i + 2,
+                role: checked::Role.Binding,
+                value: checked::ValueId{ index: i },
+            },
+        )
+        bodies->fact_rows()->push_value(
+            checked::ValueRow{
+                source: source,
+                mode: checked::MODES[usize(modes[usize(i) + 1])],
+                place: checked::PlaceId{ index: i },
+                backing: checked::Backing.Place,
+            },
+        )
+    }
+    let role: checked::ResultRole
+    if f.iterator_ {
+        role = checked::ResultRole.Yielded
+    } else {
+        role = checked::ResultRole.Returned
+    }
+    let signature = checked::Signature{
+        formals: checked::Range{ start: 0, len: f.params },
+        result: checked::ValueType{
+            source: f.ret ?? checked::VOID,
+            mode: checked::MODES[usize(modes[0])],
+        },
+        result_role: role,
+        ..
+    }
+    var body: checked::Body = stub
+    body.facts = (
+        bodies
+        ->fact_rows()
+        ->seal(mark, f.params, signature, checked::FactKey{ ordinal: slot, .. })
+    )
+    return bodies->add_body(body)
+}
+
+fn written_run_body(scope: String) bool {
+    return scope == "kova" || scope == core::DISPLAY_SCOPE || scope == mir::CONSTANT_SCOPE
+}
+
+// These runtime operations use the same process I/O, error trace and
+// allocation contract in the written and hosted forms. Keep refusing
+// arbitrary imports until the hosted runner is available.
+fn written_run_runtime(scope: String, name: String) bool {
+    if scope == "C" {
+        return name == "memmove"
+    }
+    if scope != "runtime" {
+        return false
+    }
+    return (
+        name == "kova_start"
+        || name == "kova_start_hash"
+        || name == "kova_native_argv"
+        || name == "kova_core_group_open"
+        || name == "kova_group_cancel"
+        || name == "kova_native_group_wait"
+        || name == "kova_native_group_publish"
+        || name == "kova_native_group_close"
+        || name == "kova_os_hash_bytes"
+        || name == "kova_trace_enter_run"
+        || name == "kova_trace_leave"
+        || name == "kova_panic"
+        || name == "kova_index_fail"
+        || name == "kova_error_trace_capture"
+        || name == "kova_error_trace_stderr"
+        || name == "kova_error_trace_step"
+        || name == "kova_free_alloc"
+        || name == "kova_os_print_write"
+        || name == "kova_os_real"
+        || name == "kova_os_sim_write"
+        || name == "kova_os_stopped"
+        || name == "kova_os_string_append"
+        || name == "kova_native_text_put"
+        || name == "kova_native_text_stderr"
+        || name == "kova_native_fmt_u64"
+        || name == "kova_native_fmt_bool"
+    )
+}
+
+// Do not capture and replay a program's output: a pipe in place of the
+// caller's stdout hides errors such as writes to a full device.
+fn run_std_temporary(
+    file: String,
+    name: String,
+    bytes: []u8,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
+    let site: String = "${name}.kova:main"
+    let launch: ?host::LaunchState = started.launch
+    if launch == null {
+        return print_refusal("written program launch state", site, io)
+    }
+    try write_temporary(file, bytes, io)
+    let argv: List<String> = host::file_args(host::self_path(), launch, file, [name.clone()], null)
+    let child: host::Child!host::SystemError = host::Child.start(
+        argv,
+        host::Spawn{ env: started.program_env.clone(), .. },
+    )
+    if child.error != null {
+        return print_refusal("written program launch: ${child.error.name()}", site, io)
+    }
+    var running: host::Child = own child
+    let tracked: host::Tracked = host::Tracked.of(running.id(), false)
+    let term: host::Term!host::SystemError = running->wait()
+    (own tracked).untrack()
+    if term.error != null {
+        return print_refusal("written program wait: ${term.error.name()}", site, io)
+    }
+    return term.program_status()
+}

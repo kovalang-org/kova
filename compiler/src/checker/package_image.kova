@@ -1,6 +1,7 @@
 //! Retain the checked rows for a program or test executable. Diagnostic-only
 //! checks need not keep a package's bodies alive.
 
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -9,9 +10,12 @@ import kova_selfhost::package
 pub struct PackageImage {
     pub module: checked::Module,
     pub keep: bool,
+    pub library: ?Prefix = null,
+    pub layouts: List<u32> = List<u32>.new(),
     prefix: u32 = 0,
     prefix_types: u32 = 0,
     pub main: ?u32 = null,
+    hashing: ?checked::Hashing = null,
     functions: List<checked::Function> = List<checked::Function>.new(),
 }
 
@@ -60,51 +64,45 @@ pub fn (image: mut PackageImage)->publish(
     )
 }
 
-// Body rows keep the checker's type slots. The package suffix is dense;
-// inherited layouts the checker used keep their slots in the sparse prefix.
-fn (image: mut PackageImage)->publish_types(types: TypeStore, units: []Unit) ?CheckGap {
+// The package suffix is dense, while inherited layouts retain their
+// checker slots and only the rows the checker demanded are published.
+fn (image: mut PackageImage)->publish_types(types: mut TypeStore, units: []Unit) ?CheckGap {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
     }
-    let main: ?u32 = image.main
-    if main != null {
-        let ret: ?checked::Type = image.functions[usize(main - image.prefix)].ret
-        if ret != null && ret != checked::TYPE_U8 && ret != checked::VOID {
-            return CheckGap.of(units[0].src, 0, "executable main error display")
-        }
-    }
-    let prefix: u32 = types.frozen_len()
-    image.prefix_types = prefix
-    for slot in 0..<prefix {
+    image.prefix_types = types.frozen_len()
+    for slot in 0..<image.prefix_types {
         if types.holds(slot) {
-            let layout: ?checked::TypeDecl = image_type(mut image.module, types, slot)
-            if layout != null {
-                image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: layout })
-            }
+            image.layouts->push(slot)
         }
     }
-    for slot in prefix..<types.published_len() {
-        let layout: ?checked::TypeDecl = image_type(mut image.module, types, slot)
+    for slot in image.prefix_types..<types.published_len() {
+        let row: TypeRow = types.row(slot)
+        let ty: checked::Type = checked::Type.of_named(slot)
+        let layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
         if layout == null {
-            return CheckGap.of(units[0].src, 0, "executable type layout `${types.row(slot).name}`")
+            return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
         }
         image.module->add_type(layout)
     }
+    image.library = mem::replace(mut types.prefix, null)
     return null
 }
 
-// Startup borrows std's Io. Keep the installed field types and pointer
-// shape rather than inventing an ABI at the entry.
-fn image_type(m: mut checked::Module, types: TypeStore, slot: u32) ?checked::TypeDecl {
-    let row: TypeRow = types.row(slot)
-    let type: checked::Type = checked::Type.of_named(slot)
-    let pointee: ?checked::Type = types.pointee(type)
-    if (
-        !row.open
-        && pointee == null
-        && row.name != "std::Io"
-        && (row.array == null || !types.is_plain(type))
-    ) {
+fn local_image_type(
+    m: mut checked::Module,
+    types: TypeStore,
+    row: TypeRow,
+    ty: checked::Type,
+) ?checked::TypeDecl {
+    let pointee: ?checked::Type = types.pointee(ty)
+    let slice: ?checked::Type
+    if types.is_slice(ty) {
+        slice = row.args[0]
+    } else {
+        slice = null
+    }
+    if !row.open && pointee == null && slice == null && row.array == null {
         return null
     }
     let name: checked::Text = m->intern(row.name)
@@ -119,10 +117,35 @@ fn image_type(m: mut checked::Module, types: TypeStore, slot: u32) ?checked::Typ
         variants: null,
         pointee: pointee,
         drops: row.drops,
-        needs_drop: !row.open && !types.is_plain(type),
+        needs_drop: !row.open && slice == null && !types.is_plain(ty),
         array: row.array,
+        slice: slice,
         ..
     }
+}
+
+fn (image: PackageImage).reach(main: ?u32) WitnessReplay {
+    var reach = WitnessReplay.new(image.prefix, image.functions.len())
+    reach.hashing = image.hashing
+    for i, f in image.functions {
+        reach->add_body(i, image.module.bodies, f.body, true)
+    }
+    if main == null {
+        for row in image.module.test_rows() {
+            reach->add_test(image.module.bodies, row.body)
+        }
+        reach->close_calls([])
+    } else {
+        reach->close_calls([usize(main - image.prefix)])
+    }
+    return reach
+}
+
+pub fn (image: PackageImage).installed_demands(tests: bool) Set<u32> {
+    if tests {
+        return image.reach(null).installed_demands()
+    }
+    return image.reach(image.main).installed_demands()
 }
 
 pub fn (image: own PackageImage).finish(tests: bool) ?checked::Module {
@@ -135,19 +158,8 @@ pub fn (image: own PackageImage).finish(tests: bool) ?checked::Module {
     if main == null && !tests {
         return null
     }
+    let reach: WitnessReplay = image.reach(main)
     var m: checked::Module = own image.module
-    var reach = WitnessReplay.new(image.prefix, image.functions.len())
-    for i, f in image.functions {
-        reach->add_body(i, m.bodies, f.body, true)
-    }
-    if main == null {
-        for row in m.test_rows() {
-            reach->add_test(m.bodies, row.body)
-        }
-        reach->close_calls([])
-    } else {
-        reach->close_calls([usize(main - image.prefix)])
-    }
     for i, f in image.functions {
         var row: checked::Function = f
         row.reached = reach.reached(i)
@@ -162,7 +174,7 @@ pub fn (image: own PackageImage).finish(tests: bool) ?checked::Module {
         tables: checked::Run<checked::Table>{ .. },
         thunks: checked::Run<checked::Thunk>{ .. },
         fn_entries: checked::Run<checked::FnEntry>{ .. },
-        hashing: null,
+        hashing: image.hashing,
         constants: checked::Run<checked::ExportConst>{ .. },
     }
     return m

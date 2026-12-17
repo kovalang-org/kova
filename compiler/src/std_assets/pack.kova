@@ -7,6 +7,8 @@
 //! fragments are read.
 
 import std
+import std::fs
+import std::path
 import kova_selfhost::image
 import kova_selfhost::store
 import kova_selfhost::target
@@ -96,11 +98,40 @@ pub struct Pack {
 // The pack in `bytes`: null unless it is stamped `stamp`, its size is its
 // length, and its table has a slot and fits in the file.
 pub fn Pack.read(bytes: own String, stamp: store::Key, modules: HeaderSlots) ?Pack {
-    let slots: ?u32 = directory_count(bytes, stamp, modules)
-    if slots == null || slots == 0 || usize(slots) > (bytes.len() - modules.header_size()) / 4 {
+    if directory_count(bytes, stamp, modules) == null {
         return null
     }
-    return Pack{ data: own bytes, table: modules.header_size(), slots: usize(slots) }
+    return Pack.framed(own bytes, modules.header_size())
+}
+
+fn Pack.framed(bytes: own String, table: usize) ?Pack {
+    let slots: usize = usize(asset_word(bytes, STAMP + 4))
+    if slots == 0 || slots > (bytes.len() - table) / 4 {
+        return null
+    }
+    return Pack{ data: own bytes, table: table, slots: slots }
+}
+
+// During bootstrap the explicit declarations image selects a trusted Zig
+// install. Its companion pack comes from the same directory. We have no
+// Zig compiler identity to derive a stamp; a normal install uses Pack.open.
+pub fn Pack.bootstrap_written(prefix: PrefixImage, prefix_path: String, io: std::Io) ?Pack {
+    let file: String = "${path::dirname(prefix_path)}/${PackForm.Written.file()}"
+    let opened: fs::FileReader!std::IoError = fs::FileReader.open(file, io)
+    if opened.error != null {
+        return null
+    }
+    var input: fs::FileReader = own opened
+    let bytes: String!std::IoError = input->read_all(MAX_ASSET, io)
+    let header: usize = prefix.spans[0][0] - PREFIX_SECTIONS.len() * 4
+    if (
+        bytes.error != null
+        || bytes.len() < header
+        || usize(asset_word(bytes, STAMP)) != bytes.len()
+    ) {
+        return null
+    }
+    return Pack.framed(own bytes, header)
 }
 
 pub fn Pack.open(file: String, stamp: store::Key, modules: HeaderSlots, io: std::Io) ?Pack {

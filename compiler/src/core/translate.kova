@@ -326,6 +326,21 @@ enum LowerFrame {
         turn: ResultTurn,
     },
     PointerFree,
+    GroupCap {
+        at: checked::OccId,
+        erased: checked::OccId,
+        group: checked::Group,
+    },
+    GroupLimit {
+        at: checked::OccId,
+        group: checked::Group,
+        cap: ValueId,
+    },
+    GroupEnd {
+        at: checked::OccId,
+        scope: checked::OccId,
+        end: ?checked::Loc,
+    },
     PlainClone {
         occurrence: checked::OccId,
         loc: checked::Loc,
@@ -376,10 +391,10 @@ enum LowerFrame {
         lane: Lane,
         home: ?ValueId,
     },
-    ScalarHash {
+    BuiltinHash {
         occurrence: checked::OccId,
         callee: u32,
-        lane: Lane,
+        lane: ?Lane,
         loc: checked::Loc,
     },
     // A binary operator: its left operand, then its right.
@@ -898,6 +913,13 @@ fn (w: mut BodyLowering)->turn(
             w.drop_site = frame.opened
             try cursor->finish(b, body, frame.id)
         }
+        LowerFrame.GroupEnd => {
+            try cursor->finish(b, body, frame.scope)
+            if w.graph.current != null {
+                w.drop_site = frame.end
+                try w->actions(m, body, frame.at, checked::PointRole.GroupSuccess, plan, frame.end)
+            }
+        }
         LowerFrame.EndStmt => {
             if w.graph.current != null {
                 try w->actions(m, body, frame.id, checked::PointRole.ExpressionEnd, plan, null)
@@ -968,6 +990,25 @@ fn (w: mut BodyLowering)->resume(
             )
         }
         LowerFrame.Result => return try w->finish_result(m, body, mut cursor, plan, frame.turn, v)
+        LowerFrame.GroupCap => {
+            try cursor->finish(b, body, frame.erased)
+            let cap: ?ValueId = v.address()
+            if cap == null {
+                return Form.Statement.unsupported()
+            }
+            let group: checked::Group = frame.group
+            if group.limit == null {
+                let unlimited: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64.MAX })
+                try w->open_group(m, body, mut cursor, frame.at, group, cap, unlimited, plan)
+            } else {
+                w.frames->push(LowerFrame.GroupLimit{ at: frame.at, group: group, cap: cap })
+                w.frames->push(LowerFrame.Expr{ expr: group.limit, place: false })
+            }
+        }
+        LowerFrame.GroupLimit => {
+            let limit: ValueId = try w->lane_of(WORD, v)
+            try w->open_group(m, body, mut cursor, frame.at, frame.group, frame.cap, limit, plan)
+        }
         LowerFrame.PointerFree => {
             let pointer: ValueId = try w->lane_of(Lane.Ptr, v)
             w->runtime_value(null, runtime("free"), [pointer])
@@ -1207,15 +1248,27 @@ fn (w: mut BodyLowering)->resume(
                 Repr.Lane{ value: out },
             )
         }
-        LowerFrame.ScalarHash => {
+        LowerFrame.BuiltinHash => {
+            let lane: ?Lane = frame.lane
             let address: ?ValueId = v.address()
-            let bits: ValueId
-            if address == null {
-                bits = try v.lane()
+            let arg: ValueId
+            if lane == null {
+                if address == null {
+                    return Form.Call.unsupported()
+                }
+                // A string hash calls the builtin with its own descriptor.
+                let extent: Extent = STRING_EXTENT
+                arg = w.graph->storage(extent.size, extent.alignment)
+                w->copy_bytes(arg, address, extent)
             } else {
-                bits = w->read(frame.lane, address)
+                let bits: ValueId
+                if address == null {
+                    bits = try v.lane()
+                } else {
+                    bits = w->read(lane, address)
+                }
+                arg = w.graph->emit(WORD, Op.Convert{ value: bits })
             }
-            let arg: ValueId = w.graph->emit(WORD, Op.Convert{ value: bits })
             let args: Run<ValueId> = w.payloads->add_values([arg])
             let site: SiteId = w->site(b, frame.loc)
             let out: ?Repr = w->emit_callable_call(frame.callee, args, site, null, null, WORD, null)
@@ -1334,7 +1387,10 @@ fn (w: mut BodyLowering)->expression(
             let operand = checked::OccId{ index: cursor.next }
             let input: checked::ValueRow = try value_of(b, body, operand)
             let lane: ?Lane = scalar_lane(input.source)
-            if lane == null || (!input.source.is_int() && input.source != checked::BOOL) {
+            if (
+                input.source != checked::STRING
+                && (lane == null || (!input.source.is_int() && input.source != checked::BOOL))
+            ) {
                 return Form.Expression.unsupported()
             }
             let image: ?checked::Image = m.image
@@ -1345,12 +1401,18 @@ fn (w: mut BodyLowering)->expression(
             if hashing == null {
                 return LowerFault.BadPlan
             }
-            let target: ?CallTarget = targets.get(hashing.int)
+            let slot: u32
+            if input.source == checked::STRING {
+                slot = hashing.string
+            } else {
+                slot = hashing.int
+            }
+            let target: ?CallTarget = targets.get(slot)
             if target == null || target.result != WORD || target.result_home != null {
                 return Form.Call.unsupported()
             }
             w.frames->push(
-                LowerFrame.ScalarHash{
+                LowerFrame.BuiltinHash{
                     occurrence: at,
                     callee: target.entry,
                     lane: lane,
@@ -1919,6 +1981,16 @@ fn (w: mut BodyLowering)->statement(
 ) !LowerFault {
     let b: checked::Bodies = m.bodies
     match stmt {
+        checked::Stmt.Group => {
+            let group: checked::Group = stmt.group
+            let cap: ?checked::ExprId = group_capability(m, group)
+            if cap == null || group.fail != null {
+                return Form.Statement.unsupported()
+            }
+            let erased: checked::OccId = try cursor->take(b, body, checked::Role.Expression)
+            w.frames->push(LowerFrame.GroupCap{ at: at, erased: erased, group: group })
+            w.frames->push(LowerFrame.Expr{ expr: cap, place: false })
+        }
         checked::Stmt.PtrFree => {
             w.frames->push(LowerFrame.PointerFree)
             w.frames->push(LowerFrame.Expr{ expr: stmt.ptr, place: false })

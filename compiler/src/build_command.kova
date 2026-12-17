@@ -17,6 +17,7 @@ import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
 import kova_selfhost::package
+import kova_selfhost::std_assets
 import kova_selfhost::target
 
 pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
@@ -148,6 +149,7 @@ fn build_selected(
             return try build_image(
                 command,
                 m,
+                attempt.pack,
                 chosen.dir,
                 chosen.name,
                 out,
@@ -165,16 +167,7 @@ fn build_selected(
 fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     for unit in units {
         for imp in unit.file.imports {
-            if imp.path == "std" {
-                continue
-            }
-            let admitted: bool
-            if tests {
-                admitted = admitted_test_import(imp.path)
-            } else {
-                admitted = imp.path.starts_with("std::")
-            }
-            if !admitted {
+            if imp.path != "std" && !imp.path.starts_with("std::") {
                 return checker::CheckGap.of(unit.src, imp.start, "executable import `${imp.path}`")
             }
         }
@@ -197,15 +190,6 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
                             "executable function identity",
                         )
                     }
-                    for p in f.params {
-                        if tests && p.mode != null {
-                            return checker::CheckGap.of(
-                                unit.src,
-                                p.name.start,
-                                "executable parameter mode",
-                            )
-                        }
-                    }
                 }
                 ast::Decl.Test => {
                     if tests {
@@ -225,6 +209,7 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
 fn build_image(
     command: String,
     m: checked::Module,
+    pack: ?std_assets::Pack,
     dir: String,
     name: String,
     out: ?String,
@@ -238,7 +223,7 @@ fn build_image(
     if settings.error != null {
         return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", name, io)
     }
-    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
+    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, pack, null)
     let site: String = "${name}.kova"
     if probe.error != null {
         return print_refusal("native image: ${probe.error}", site, io)
@@ -280,7 +265,13 @@ fn build_image(
         return print_refusal("native link: ${product.error}", site, io)
     }
     if command == "run" {
-        let ran: u8!std::IoError = run_written(name, product, started.program_env, io)
+        let ran: u8!std::IoError = run_written(
+            name,
+            product,
+            started,
+            m.prefix_function_rows().len() != 0,
+            io,
+        )
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
@@ -300,7 +291,7 @@ fn build_image(
 fn (probe: NativeProbe).run_image_gap() ?String {
     let packet: image::Packet<image::Image> = probe.emitted
     let fragments: []image::Fragment = packet.rows.fragments()
-    var bodies = Map<String, usize>.new()
+    var bodies = Map<[2]String, usize>.new()
     var callers = List<List<usize>>.new()
     var unproven = List<usize>.filled(fragments.len(), 0)
     for i, fragment in fragments {
@@ -309,8 +300,14 @@ fn (probe: NativeProbe).run_image_gap() ?String {
             match symbol.linkage {
                 image::Linkage.Global => {
                     let name: image::Name = symbol.linkage.definition.name
-                    if String.over(packet.bytes(name.scope)) == "kova" {
-                        bodies->put(String.over(packet.bytes(name.spelling)).clone(), i)
+                    if written_run_body(String.over(packet.bytes(name.scope))) {
+                        bodies->put(
+                            [
+                                String.over(packet.bytes(name.scope)).clone(),
+                                String.over(packet.bytes(name.spelling)).clone(),
+                            ],
+                            i,
+                        )
                     }
                 }
                 _ => {}
@@ -324,8 +321,8 @@ fn (probe: NativeProbe).run_image_gap() ?String {
                     let name: image::Name = symbol.linkage.name
                     let scope: String = String.over(packet.bytes(name.scope))
                     let spelling: String = String.over(packet.bytes(name.spelling))
-                    if scope == "kova" {
-                        let callee: ?usize = bodies.get(spelling)
+                    if written_run_body(scope) {
+                        let callee: ?usize = bodies.get([scope.clone(), spelling.clone()])
                         if callee == null {
                             return "unresolved run body `${spelling}`"
                         }
@@ -334,14 +331,8 @@ fn (probe: NativeProbe).run_image_gap() ?String {
                         continue
                     }
                     if (
-                        scope == "runtime"
-                        && (
-                            spelling == "kova_start"
-                            || spelling == "kova_trace_enter_run"
-                            || spelling == "kova_trace_leave"
-                            || spelling == "kova_panic"
-                            || (probe.release && release_run_check(spelling))
-                        )
+                        written_run_runtime(scope, spelling)
+                        || (scope == "runtime" && probe.release && release_run_check(spelling))
                     ) {
                         continue
                     }
@@ -438,10 +429,21 @@ fn (outputs: mut BuildOutputs)->publish_staged(
     return outputs.paths()
 }
 
-fn run_written(name: String, bytes: []u8, program_env: []String, io: std::Io) u8!std::IoError {
-    let temp: host::Temp = try host::Temp.make(program_env, "kova-run", io)
+fn run_written(
+    name: String,
+    bytes: []u8,
+    started: Started,
+    stream: bool,
+    io: std::Io,
+) u8!std::IoError {
+    let temp: host::Temp = try host::Temp.make(started.program_env, "kova-run", io)
     let file: String = "${temp.path}/${name}"
-    let result: u8!std::IoError = run_temporary(file, name, bytes, program_env, io)
+    let result: u8!std::IoError
+    if stream {
+        result = run_std_temporary(file, name, bytes, started, io)
+    } else {
+        result = run_temporary(file, name, bytes, started.program_env, io)
+    }
     (own temp).finish(io)
     if result.error != null {
         return result.error

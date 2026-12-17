@@ -639,7 +639,11 @@ fn (b: mut NativeBackend)->emit_startup(
         display_entry = plan.display_base() + display
     }
     let id: u32 = b.inputs->bind_written_startup()
-    let root: core::Shape = b.inputs.shapes.shape(b.inputs.entries.get(0) ?? 0)
+    let logical: ?u32 = plan.entry_rows()[0].shape
+    if logical == null {
+        return NativeFault.Refused{ row: STARTUP, reason: "missing startup root shape" }
+    }
+    let root: core::Shape = plan.shapes.shape(logical)
     var g = core::Graph.new()
     var p = core::Payloads.new()
     spec.lower(
@@ -651,7 +655,23 @@ fn (b: mut NativeBackend)->emit_startup(
         mut g,
         mut p,
     )
-    try b->compile(g, p, core::NoLayouts{}, id, core::BindingSpace.Private, STARTUP, null, mut out)
+    var physical = core::Graph.new()
+    let graph: core::Graph
+    if !adapter_only && g.transport_homes(mut p, plan, null, mut physical) {
+        graph = own physical
+    } else {
+        graph = own g
+    }
+    try b->compile(
+        graph,
+        p,
+        core::NoLayouts{},
+        id,
+        core::BindingSpace.Private,
+        STARTUP,
+        null,
+        mut out,
+    )
 }
 
 fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
@@ -740,6 +760,13 @@ fn (b: mut NativeBackend)->emit_verified_core(
     }
     // Cold path: selection consumes the very graph just verified above.
     let options: mir::Options = mir::Options.of(out.release, false, out.release, true)
+    var emitted_shapes = List<u32>.new()
+    if has_call_parts(g) {
+        emitted_shapes = List<u32>.filled(usize(b.inputs.entry_count), 0)
+        for bound in b.inputs.entries.entries() {
+            emitted_shapes[usize(bound.key)] = bound.value
+        }
+    }
     let selection: core::Prototypes
     let entry: u32
     if b.inputs.prototypes.len() == 0 {
@@ -752,9 +779,21 @@ fn (b: mut NativeBackend)->emit_verified_core(
             b.selection_shapes->copy_shape(b.inputs.shapes, proto)
         }
         entry = b.selection_shapes->copy_shape(b.inputs.shapes, id)
+        for i in 0..<emitted_shapes.len() {
+            emitted_shapes[i] = b.selection_shapes->copy_shape(b.inputs.shapes, emitted_shapes[i])
+        }
         selection = b.selection_shapes
     }
-    b.selector->select(g, payloads, selection, entry, [], mir::Isa.X8664, options, mut b.selected)
+    b.selector->select(
+        g,
+        payloads,
+        selection,
+        entry,
+        emitted_shapes,
+        mir::Isa.X8664,
+        options,
+        mut b.selected,
+    )
     let mode: mir::Mode
     if out.release {
         mode = mir::Mode.Full
@@ -779,4 +818,14 @@ fn (b: mut NativeBackend)->emit_verified_core(
     if emitted.error != null {
         return NativeFault.Emit{ row: row, fault: emitted.error }
     }
+}
+
+fn has_call_parts(g: core::Graph) bool {
+    for inst in g.inst_rows() {
+        match inst.op {
+            core::Op.CallLane => return true
+            _ => {}
+        }
+    }
+    return false
 }

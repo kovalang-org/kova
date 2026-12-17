@@ -1,0 +1,135 @@
+// Release asks the installed library for checked templates, not for native
+// fragments. Publish only the closure of the package's std demands.
+
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::seam
+import kova_selfhost::std_assets
+
+struct ReleaseDemands {
+    functions: List<u32> = List<u32>.new(),
+    types: List<u32> = List<u32>.new(),
+    known_functions: Set<u32> = Set<u32>.new(),
+    known_types: Set<u32> = Set<u32>.new(),
+}
+
+fn (d: mut ReleaseDemands)->function(slot: ?u32) {
+    if slot != null && !d.known_functions.contains(slot) {
+        d.known_functions->add(slot)
+        d.functions->push(slot)
+    }
+}
+
+fn (d: mut ReleaseDemands)->type(ty: ?checked::Type) {
+    if ty == null {
+        return
+    }
+    let base: checked::Type = ty.base()
+    if base.is_union() {
+        d->type(base.union_value())
+        d->type(base.union_error())
+        return
+    }
+    let slot: ?u32 = base.named_index()
+    if slot != null && !d.known_types.contains(slot) {
+        d.known_types->add(slot)
+        d.types->push(slot)
+    }
+}
+
+fn (d: mut ReleaseDemands)->layout(m: checked::Module, row: checked::TypeDecl) {
+    d->type(row.pointee)
+    d->type(row.slice)
+    for field in m.field_run(row.fields) {
+        d->type(field.type)
+    }
+    let variants: ?checked::Run<checked::Variant> = row.variants
+    if variants != null {
+        for variant in m.variant_run(variants) {
+            for field in m.field_run(variant.fields) {
+                d->type(field.type)
+            }
+        }
+    }
+    d->function(row.format)
+    d->function(row.drop)
+}
+
+fn publish_release_library(
+    image: mut checker::PackageImage,
+    library: checker::Prefix,
+    objects: seam::Fixture,
+    functions: Set<u32>,
+) !checker::RowError {
+    var d = ReleaseDemands{ .. }
+    for row in image.module.prefix_type_rows() {
+        d.known_types->add(row.slot)
+    }
+    for row in image.module.prefix_function_rows() {
+        d.known_functions->add(row.slot)
+    }
+    for slot in functions.items() {
+        d->function(slot)
+    }
+    for row in image.module.prefix_type_rows() {
+        d->layout(image.module, row.row)
+    }
+    let function_limit: u32 = u32(try library.count(std_assets::PrefixSection.Stubs))
+    var type_at: usize = 0
+    var fn_at: usize = 0
+    for {
+        for type_at < d.types.len() {
+            let slot: u32 = d.types[type_at]
+            type_at += 1
+            if slot >= library.type_count() {
+                continue
+            }
+            let row: checked::TypeDecl = try read_library_layout(
+                mut image.module,
+                library,
+                objects,
+                slot,
+            )
+            d->layout(image.module, row)
+            image.module->add_prefix_type(checked::PrefixType{ slot: slot, row: row })
+        }
+        if fn_at == d.functions.len() {
+            return
+        }
+        let slot: u32 = d.functions[fn_at]
+        fn_at += 1
+        if slot >= function_limit {
+            continue
+        }
+        let template: []u8 = try library.row(
+            std_assets::PrefixSection.Templates,
+            usize(slot),
+            checker::row_kind("?checker.std_prefix.Template"),
+        )
+        let row: ?seam::PrefixRead = try read_boundary(
+            mut image.module,
+            library,
+            objects,
+            slot,
+            template,
+        )
+        if row == null || row.function.generic || row.function.dispatch {
+            continue
+        }
+        var f: checked::Function = row.function
+        let body: checked::Body = image.module.bodies.body(f.body)
+        if body.calls_c || (body.facts == null && f.runtime == null) {
+            continue
+        }
+        f.reached = true
+        d->type(f.ret)
+        let held: checker::StdBodyDemands = image.std_body_demands(f.body)
+        for ty in held.types {
+            d->type(ty)
+        }
+        for callee in held.functions.items() {
+            d->function(callee)
+        }
+        image.module->add_prefix_function(checked::PrefixFunction{ slot: slot, function: f })
+    }
+}
