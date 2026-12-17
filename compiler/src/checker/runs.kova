@@ -311,113 +311,6 @@ fn (p: Prefix).list_constructor(owner: u32, name: String) ?ListConstructor!RowEr
     return ListConstructor{ slot: slot, param: param, result: try cursor->type(bytes) }
 }
 
-// `from` takes arrays, snapshots plain slices, and never takes a List that
-// already has the desired shape. In a rejected conversion nothing moves.
-fn (w: mut BodyWorkspace)->list_argument(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    arena: ast::Arena,
-    input: BodyInput,
-    call: PendingCall,
-    param: checked::Type,
-    value: checked::ExprId,
-    diags: mut diag::DiagnosticList,
-) checked::ExprId!BodyError {
-    let arg: checked::Expr = out.expr(value)
-    let item: ?checked::Type = input.types.slice_item(param)
-    let written: ast::ExprRef = call.operand(arena, 0)
-    let at: u32 = arena.expr(written).start
-    let mark: ?ast::ExprRef = own_mark(arena, written)
-    let operand: ast::ExprRef = past_own(arena, written)
-    let x: String = expr_text(src, arena, operand)
-    let name: String = input.call_name(src, arena, call.node, call.target)
-    if arg.type == item {
-        var given: String = expr_text(src, arena, written)
-        if mark == null && input.types.moves(arg.type) && reference_place(out, value) != null {
-            given = "own ${given}"
-        }
-        let fixed: String = in_call(src, arena.expr(call.node), arena.expr(written), "[${given}]")
-        diags->add(
-            src,
-            at,
-            "type-mismatch",
-            "`${name}` takes the items of an array, a list or a slice for `items`, and `${x}` is one `${input.types.type_name(arg.type)}`",
-            "give it in an array: `${fixed}`",
-        )
-        return w->err(mut out)
-    }
-    if arg.type.depth() == 0 && input.types.list_item(arg.type) != null {
-        let fix: String
-        match arena.expr(written.strip_parens(arena)).kind {
-            ast::ExprKind.Name => {
-                if try w->clone_blocker(input.types, arg.type) == null {
-                    fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`; to copy it, `${x}.clone()`"
-                } else {
-                    fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`"
-                }
-            }
-            _ => fix = "write `${x}` in place of `${source_of(src, arena, call.node)}`"
-        }
-        diags->add(
-            src,
-            at,
-            "list-from",
-            "`${x}` is ${diag::an(input.types.type_name(arg.type))} already, and `${name}` makes a list of the items of an array",
-            own fix,
-        )
-        return w->err(mut out)
-    }
-    if arg.type == param {
-        if item != null && input.types.moves(item) {
-            let local: ?usize = w.read_of(out, value)
-            if local != null && w.decls[local].param == ParamMode.Own {
-                w.refused = "forwarding an owning run parameter to `List.from`"
-                return BodyError.OutsideSlice
-            }
-            if try w->clone_blocker(input.types, item) != null {
-                w.refused = "the replacement for a run of items that cannot be cloned"
-                return BodyError.OutsideSlice
-            }
-            diags->add(
-                src,
-                at,
-                "own-view",
-                "`${x}` is a view of `${input.types.type_name(item)}`s, and `${name}` takes its items with `own`: a view can't give away items another value owns",
-                "write `${x}.clone()`, a list of a clone of each item, in place of `${source_of(src, arena, call.node)}`",
-            )
-            return w->err(mut out)
-        }
-        list_view_mark(src, arena, mark, mut diags)
-        return value
-    }
-    if arg.type == checked::STRING && item == checked::TYPE_U8 {
-        list_view_mark(src, arena, mark, mut diags)
-        return out->add_expr(string_byte_view(value, param))
-    }
-    if item != null && arg.type.depth() == 0 && input.types.array_item(arg.type) == item {
-        let node: ast::Expr = arena.expr(call.node)
-        let take = Taken{
-            written: written,
-            into: Sink.ListFrom,
-            to: To.Argument,
-            span: checked::Span{ start: node.start, end: node.end },
-            errors: call.arg_errors,
-            ..
-        }
-        try w->move_out(mut out, src, arena, input, take, value, mut diags)
-        return out->add_expr(
-            checked::Expr{
-                type: param,
-                kind: checked::ExprKind.OwnItems{ operand: value },
-                intent: checked::Intent{ items: checked::ItemsIntent.Array, .. },
-                ..
-            },
-        )
-    }
-    w.refused = "a mismatched List item run outside the scalar constructor diagnostics"
-    return BodyError.OutsideSlice
-}
-
 fn plain_take_mark(
     src: diag::Source,
     arena: ast::Arena,
@@ -466,6 +359,12 @@ fn (s: mut Seal)->run_argument(
     input: checked::OccId,
     arg: checked::Expr,
 ) checked::ItemAdaptation {
+    if (
+        arg.intent.items == checked::ItemsIntent.List
+        || arg.intent.items == checked::ItemsIntent.Forward
+    ) {
+        return s->own_run_argument(mut out, call, input, arg.intent.items)
+    }
     match arg.kind {
         checked::ExprKind.OwnItems => {
             let source = checked::OccId{ index: input.index + 1 }

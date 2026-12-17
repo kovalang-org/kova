@@ -1,0 +1,443 @@
+//! Items taken with `own []T`. A function with such a parameter owns the
+//! items: it reads them, passes them on whole where `own []T` takes them
+//! again, and drops what it keeps. A caller gives an array's or a `List`'s
+//! items, which moves them, or a slice of plain items, which are copied;
+//! `List<T>.from` takes them the same way.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// An owning slice formal whose items have checked storage.
+fn (input: BodyInput).own_items_formal(t: checked::Type) bool {
+    let item: ?checked::Type = input.types.slice_item(t)
+    return item != null && input.list_item_storage(item)
+}
+
+// The item type an argument for `p` gives, when `p` takes items with `own`.
+fn (input: BodyInput).own_items_of(p: Formal) ?checked::Type {
+    if !p.owned || !input.own_items_formal(p.type) {
+        return null
+    }
+    return input.types.slice_item(p.type)
+}
+
+// The body's own `own []T` parameter that `v` reads, if any.
+fn (w: BodyWorkspace).own_items_local(
+    out: checked::Bodies,
+    input: BodyInput,
+    v: checked::ExprId,
+) ?usize {
+    let local: ?usize = w.read_of(out, v)
+    if (
+        local == null
+        || w.decls[local].param != ParamMode.Own
+        || !input.types.is_slice(w.decls[local].type)
+    ) {
+        return null
+    }
+    return local
+}
+
+// The argument `value` of `call` for `param`, an `own []T`: an array or a
+// `List`, whose items move; a slice of plain items, copied; or the body's
+// own items, passed on whole. Anything else has its error here. In a
+// rejected argument nothing moves.
+fn (w: mut BodyWorkspace)->own_items_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    param: checked::Type,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let arg: checked::Expr = out.expr(value)
+    let item: ?checked::Type = input.types.slice_item(param)
+    let from: bool = call.target.item_argument() != null
+    let written: ast::ExprRef = call_args(arena, call.node)[usize(call.next)]
+    let at: u32 = arena.expr(written).start
+    let mark: ?ast::ExprRef = own_mark(arena, written)
+    let operand: ast::ExprRef = past_own(arena, written)
+    let x: String = expr_text(src, arena, operand)
+    let node: ast::Expr = arena.expr(call.node)
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    // A function of a generic type is named as it is declared, `List<T>.append`.
+    var name: String = input.call_name(src, arena, call.node, call.target)
+    if !from && callee != null && callee.owner != null {
+        name = "${input.type_text(checked::Type.of_named(callee.owner))}.${callee.short}"
+    }
+    if !from && (callee == null || !callee.access.src.in_std()) && arg.type == item {
+        // The error names the parameter, which a user function's own
+        // signature spells.
+        w.refused = "one item given to a user function's `own []T` parameter"
+        return BodyError.OutsideSlice
+    }
+    if arg.type == item {
+        var given: String = expr_text(src, arena, written)
+        if mark == null && input.types.moves(arg.type) && reference_place(out, value) != null {
+            given = "own ${given}"
+        }
+        let fix: String
+        match node.kind {
+            ast::ExprKind.MethodCall => {
+                if node.kind.name.text(src) == "append" {
+                    fix = "one item is added with `push`: `${source_of(src, arena, node.kind.object)}->push(${given})`"
+                } else {
+                    fix = "give it in an array: `${in_call(src, node, arena.expr(written), "[${given}]")}`"
+                }
+            }
+            _ => {
+                fix = "give it in an array: `${in_call(src, node, arena.expr(written), "[${given}]")}`"
+            }
+        }
+        diags->add(
+            src,
+            at,
+            "type-mismatch",
+            "`${name}` takes the items of an array, a list or a slice for `items`, and `${x}` is one `${input.types.type_name(arg.type)}`",
+            own fix,
+        )
+        return w->err(mut out)
+    }
+    let into: Sink
+    if from {
+        into = Sink.ListFrom
+    } else {
+        let owner: ?u32
+        if callee == null {
+            owner = null
+        } else {
+            owner = callee.owner
+        }
+        match node.kind {
+            ast::ExprKind.Call => into = Sink.Call{ name: node.kind.callee.spelling, owner: owner }
+            ast::ExprKind.MethodCall => {
+                into = Sink.Call{ name: node.kind.name.spelling, owner: owner }
+            }
+            _ => {
+                w.refused = "items given with `own` to a call through a value"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    let take = Taken{
+        written: written,
+        into: into,
+        to: To.Argument,
+        span: checked::Span{ start: node.start, end: node.end },
+        errors: call.arg_errors,
+        items: true,
+        ..
+    }
+    if arg.type.depth() == 0 && input.types.list_item(arg.type) != null {
+        if from {
+            let fix: String
+            match arena.expr(written.strip_parens(arena)).kind {
+                ast::ExprKind.Name => {
+                    if try w->clone_blocker(input.types, arg.type) == null {
+                        fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`; to copy it, `${x}.clone()`"
+                    } else {
+                        fix = "to move it, `let ys: ${input.type_text(arg.type)} = own ${x}`"
+                    }
+                }
+                _ => fix = "write `${x}` in place of `${source_of(src, arena, call.node)}`"
+            }
+            diags->add(
+                src,
+                at,
+                "list-from",
+                "`${x}` is ${diag::an(input.types.type_name(arg.type))} already, and `${name}` makes a list of the items of an array",
+                own fix,
+            )
+            return w->err(mut out)
+        }
+        if input.types.list_item(arg.type) != item {
+            w.refused = "a List of other items given to `own []T`"
+            return BodyError.OutsideSlice
+        }
+        return try w->own_items_moved(
+            mut out,
+            src,
+            arena,
+            input,
+            take,
+            value,
+            param,
+            checked::ItemsIntent.List,
+            mut diags,
+        )
+    }
+    if arg.type == param {
+        if w.own_items_local(out, input, value) != null {
+            // The body's own items, passed on whole.
+            try w->move_out(mut out, src, arena, input, take, value, mut diags)
+            var row: checked::Expr = out.expr(value)
+            row.intent.items = checked::ItemsIntent.Forward
+            out->set_expr(value, row)
+            return value
+        }
+        if item != null && input.types.moves(item) {
+            if mark != null {
+                w.refused = "`own` before a view of items that move"
+                return BodyError.OutsideSlice
+            }
+            if try w->clone_blocker(input.types, item) != null {
+                w.refused = "the replacement for a run of items that cannot be cloned"
+                return BodyError.OutsideSlice
+            }
+            let fix: String
+            if from {
+                fix = "write `${x}.clone()`, a list of a clone of each item, in place of `${source_of(src, arena, call.node)}`"
+            } else {
+                fix = "give clones: `${in_call(src, node, arena.expr(written), "${x}.clone()")}`"
+            }
+            diags->add(
+                src,
+                at,
+                "own-view",
+                "`${x}` is a view of `${input.types.type_name(item)}`s, and `${name}` takes its items with `own`: a view can't give away items another value owns",
+                own fix,
+            )
+            return w->err(mut out)
+        }
+        // Plain items are copied: nothing is given up.
+        list_view_mark(src, arena, mark, mut diags)
+        return value
+    }
+    if arg.type == checked::STRING && item == checked::TYPE_U8 {
+        list_view_mark(src, arena, mark, mut diags)
+        return out->add_expr(string_byte_view(value, param))
+    }
+    if item != null && arg.type.depth() == 0 && input.types.array_item(arg.type) == item {
+        return try w->own_items_moved(
+            mut out,
+            src,
+            arena,
+            input,
+            take,
+            value,
+            param,
+            checked::ItemsIntent.Array,
+            mut diags,
+        )
+    }
+    w.refused = "a mismatched run given to `own []T`"
+    return BodyError.OutsideSlice
+}
+
+// The items of an array or a `List` the argument `value` gives up whole.
+fn (w: mut BodyWorkspace)->own_items_moved(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    take: Taken,
+    value: checked::ExprId,
+    param: checked::Type,
+    intent: checked::ItemsIntent,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    try w->move_out(mut out, src, arena, input, take, value, mut diags)
+    return out->add_expr(
+        checked::Expr{
+            type: param,
+            kind: checked::ExprKind.OwnItems{ operand: value },
+            intent: checked::Intent{ items: intent, .. },
+            ..
+        },
+    )
+}
+
+// A move of the body's own `own []T` parameter `decl` somewhere other than
+// where `own []T` takes items: they go on whole or not at all.
+fn (w: mut BodyWorkspace)->own_items_kept(
+    src: diag::Source,
+    input: BodyInput,
+    take: Taken,
+    decl: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let l: LocalDecl = w.decls[decl]
+    let item: ?checked::Type = input.types.slice_item(l.type)
+    let fn_name: ?String = w.own_items_owner(src)
+    if item == null || fn_name == null {
+        w.refused = "moving an `own []T` parameter of an attached function"
+        return BodyError.OutsideSlice
+    }
+    let name: String = local_name(src, l)
+    diags->add(
+        src,
+        at,
+        "own-items",
+        "`${name}` holds the items `${fn_name}` takes with `own`, which go on whole only where `own []T` takes them, so they can't be moved ${into_text(src, input, take.into)}",
+        "read them where they lie, as `${name}[i]` or `for x in ${name}`; to keep them, move them into a list: `List<${input.type_text(item)}>.from(${name})`",
+    )
+}
+
+// The name of the function being checked, for a free function only.
+fn (w: BodyWorkspace).own_items_owner(src: diag::Source) ?String {
+    let text: []u8 = src.text
+    let start = usize(w.name_at)
+    if w.receiver_method != null || start == 0 || text[start - 1] == '.' {
+        return null
+    }
+    var end: usize = start
+    for end < text.len() && name_byte(text[end]) {
+        end += 1
+    }
+    return String.over(text[start..<end]).clone()
+}
+
+// A move of the body's own items `v` reads, the local `decl`: whole into
+// `own []T`, with `own` before it, and nowhere else.
+fn (w: mut BodyWorkspace)->move_own_items(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    t: Taken,
+    v: checked::ExprId,
+    decl: usize,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let inner: ast::ExprRef = past_own(arena, t.written).strip_parens(arena)
+    let e: ast::Expr = arena.expr(inner)
+    if !t.items {
+        try w->own_items_kept(src, input, t, decl, e.start, mut diags)
+        return
+    }
+    w.decls[decl].own_items_taken = true
+    // A later use is fixed by passing a clone, a list of the same items.
+    let item: ?checked::Type = input.types.slice_item(w.decls[decl].type)
+    let copyable: bool = item != null && try w->clone_blocker(input.types, item) == null
+    var move = Move{ at: e.start, end: e.end, into: t.into, .. }
+    if copyable {
+        move.copy_call = t.span
+    }
+    w->take(mut out, src, input, move, v, mut diags)
+    if diags.items.len() == t.errors && own_mark(arena, t.written) == null && !t.marked {
+        unmarked_take(src, arena, input, inner, t, copyable, mut diags)
+    }
+}
+
+// A `List`'s items or the body's own items, given to `own []T`. The
+// List's owner is held until the call takes it; its backing lives through
+// the call. Forwarded items are a pending run the call takes whole.
+fn (s: mut Seal)->own_run_argument(
+    out: mut checked::Bodies,
+    call: checked::OccId,
+    input: checked::OccId,
+    intent: checked::ItemsIntent,
+) checked::ItemAdaptation {
+    let site: checked::OccId
+    if intent == checked::ItemsIntent.List {
+        site = checked::OccId{ index: input.index + 1 }
+    } else {
+        site = input
+    }
+    let owner: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Synthetic{
+                synthetic: checked::Synthetic{
+                    value: site,
+                    role: checked::SyntheticRole.PendingOwner,
+                },
+            },
+        )
+    )
+    out->fact_rows()->push_temporary_home(checked::TemporaryHome{ site: site.index, place: owner })
+    let acquisition: checked::Acquisition
+    let pending: checked::ActionKind
+    if intent == checked::ItemsIntent.List {
+        acquisition = checked::Acquisition.OwnedValue{ site: site }
+        pending = checked::ActionKind.Drop
+    } else {
+        acquisition = checked::Acquisition.ItemRun{ site: site }
+        pending = checked::ActionKind.DropRemainder
+    }
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: owner,
+            begin: checked::Point{ site: site, role: checked::PointRole.Acquisition, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: acquisition,
+        },
+    )
+    let target = checked::Target.Temporary{ site: site }
+    s->keep(mut out, checked::Action{ target: target, kind: pending, .. })
+    s.call_transfers->push(
+        checked::Action{ target: target, kind: checked::ActionKind.Transfer, .. },
+    )
+    if intent != checked::ItemsIntent.List {
+        return checked::ItemAdaptation.Forward{ place: owner }
+    }
+    let backing: checked::PlaceId = (
+        out
+        ->fact_rows()
+        ->add_place(
+            s.mark,
+            s.locals.count,
+            checked::Place.Synthetic{
+                synthetic: checked::Synthetic{
+                    value: input,
+                    role: checked::SyntheticRole.ItemBacking,
+                },
+            },
+        )
+    )
+    out->fact_rows()->add_storage(
+        checked::Storage{
+            place: backing,
+            begin: checked::Point{ site: call, role: checked::PointRole.CallInvoke, ordinal: 0 },
+            extent: checked::Extent.Expression,
+            acquisition: checked::Acquisition.ListBacking{ place: owner },
+        },
+    )
+    let release = checked::Action{
+        target: checked::Target.Storage{ place: backing },
+        kind: checked::ActionKind.ReleaseStorage,
+        ..
+    }
+    let before: ?checked::TailId = s.tail
+    s->keep(mut out, release)
+    s.tail = before
+    s.point(mut out, call, checked::PointRole.CallReturn, 0, [release], s.tail)
+    return checked::ItemAdaptation.List{
+        items: checked::ListItems{ owner: owner, backing: backing, .. },
+    }
+}
+
+// An `own []T` parameter the body never passes on: its caller gives the
+// items away for nothing, unless dropping them runs a `cleanup`. Only
+// `String` items, whose drop frees memory alone, are judged here.
+fn (w: mut BodyWorkspace)->own_items_unused(
+    src: diag::Source,
+    input: BodyInput,
+    decl: usize,
+) !BodyError {
+    let l: LocalDecl = w.decls[decl]
+    let item: ?checked::Type = input.types.slice_item(l.type)
+    if item == null || l.own_items_taken || l.writes > 0 || input.fixed_by != null {
+        return
+    }
+    if item != checked::STRING || w.c_mark != null {
+        w.refused = "an `own []T` parameter never passed on, whose items may run a cleanup"
+        return BodyError.OutsideSlice
+    }
+    let name: String = local_name(src, l)
+    let t: String = input.type_text(l.type)
+    w->warn(
+        src,
+        l.start,
+        "unused-own",
+        "`${name}` is taken with `own`, but the function never moves it, assigns it or passes it with `mut` or `->`, so the caller gives it away for nothing",
+        "borrow it: `${name}: ${t}`, and drop the `own` its callers write before it",
+    )
+}
