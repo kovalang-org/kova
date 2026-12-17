@@ -271,6 +271,10 @@ enum LowerFrame {
     Result {
         turn: ResultTurn,
     },
+    PointerFree,
+    PointerMemory {
+        turn: PointerMemory,
+    },
     PointerOffset {
         turn: PointerOffset,
     },
@@ -343,6 +347,7 @@ enum LowerFrame {
         next: u32,
         /// Where this call's operands start on the operand stack.
         base: u32,
+        address: bool,
     },
     /// A value computed and dropped.
     Discard,
@@ -821,6 +826,13 @@ fn (w: mut BodyLowering)->resume(
     let b: checked::Bodies = m.bodies
     match frame {
         LowerFrame.Result => return try w->finish_result(m, body, mut cursor, plan, frame.turn, v)
+        LowerFrame.PointerFree => {
+            let pointer: ValueId = try w->lane_of(Lane.Ptr, v)
+            w->runtime_value(null, runtime("free"), [pointer])
+        }
+        LowerFrame.PointerMemory => {
+            return try w->pointer_memory_next(m, body, mut cursor, plan, frame.turn, v)
+        }
         LowerFrame.PointerOffset, LowerFrame.PointerRead => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
@@ -1013,6 +1025,7 @@ fn (w: mut BodyLowering)->resume(
                 frame.next - 1,
                 v,
                 plan,
+                frame.address,
             )
             w.operands->push(operand)
             return try w->call_turn(m, body, mut cursor, frame.call, frame.next, frame.base, plan)
@@ -1128,6 +1141,18 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.Ok, checked::ExprKind.Fail => {
             return try w->result_turn(m, body, mut cursor, plan, at, fact, node.kind)
         }
+        checked::ExprKind.PtrResize => {
+            try w->pointer_memory_start(
+                m,
+                body,
+                cursor,
+                at,
+                PointerMemoryKind.Resize{ loc: node.kind.loc },
+                node.kind.ptr,
+                node.kind.count,
+            )
+            return null
+        }
         checked::ExprKind.PtrNull,
         checked::ExprKind.PtrAdd,
         checked::ExprKind.PtrAt,
@@ -1221,6 +1246,28 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(LowerFrame.TakePart{ occurrence: at })
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: false })
             return null
+        }
+        checked::ExprKind.Ref => {
+            if (
+                node.kind.path.count != 0
+                || node.kind.copied
+                || fact.mode != checked::Mode.WritePlace
+            ) {
+                return Form.CallOperand.unsupported()
+            }
+            let binding: u32 = try binding_of(m, body, fact)
+            if binding >= body.bindings || binding != node.kind.local {
+                return LowerFault.BadFacts
+            }
+            let address: ValueId = try w->selected(binding)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                at,
+                plan,
+                Repr.Place{ address: address },
+            )
         }
         checked::ExprKind.Field => {
             if layout == null {
@@ -1546,6 +1593,33 @@ fn (w: mut BodyLowering)->statement(
 ) !LowerFault {
     let b: checked::Bodies = m.bodies
     match stmt {
+        checked::Stmt.PtrFree => {
+            w.frames->push(LowerFrame.PointerFree)
+            w.frames->push(LowerFrame.Expr{ expr: stmt.ptr, place: false })
+        }
+        checked::Stmt.PtrCopy => {
+            try w->pointer_memory_start(
+                m,
+                body,
+                cursor,
+                at,
+                PointerMemoryKind.Move{ count: stmt.count },
+                stmt.to,
+                stmt.from,
+            )
+        }
+        checked::Stmt.PtrWrite => {
+            try w->pointer_memory_start(
+                m,
+                body,
+                cursor,
+                at,
+                PointerMemoryKind.Write{ loc: b.expr(stmt.ptr).origin },
+                stmt.ptr,
+                stmt.value,
+            )
+        }
+        checked::Stmt.AdoptRun => try w->adopt_run(m, body, plan, at, stmt.destination, stmt.run)
         checked::Stmt.Call => try w->call(m, body, mut cursor, null, stmt.call, plan, targets)
         checked::Stmt.Eval => {
             w.frames->push(LowerFrame.Discard)

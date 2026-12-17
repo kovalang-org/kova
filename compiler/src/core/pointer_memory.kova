@@ -1,0 +1,292 @@
+//! Operations on the backing allocation and initialized items of a raw run.
+//! The operations move bytes; the checked points move the cleanup duty.
+
+import kova_selfhost::checked
+import kova_selfhost::target
+
+enum PointerMemoryKind {
+    Resize {
+        loc: checked::Loc,
+    },
+    Move {
+        count: checked::ExprId,
+    },
+    Write {
+        loc: ?checked::LocId,
+    },
+}
+
+struct PointerMemory {
+    kind: PointerMemoryKind,
+    site: checked::OccId,
+    item: checked::Type,
+    next: checked::ExprId,
+    first: ?ValueId = null,
+    second: ?ValueId = null,
+}
+
+fn pointer_item(m: checked::Module, body: Lowered, index: u32) checked::Type!LowerFault {
+    let input: checked::ValueRow = try value_of(m.bodies, body, checked::OccId{ index: index })
+    let pointer: ?checked::TypeDecl = declaration(m, input.source)
+    if input.source.is_optional() || pointer == null || pointer.pointee == null {
+        return Form.Layout.unsupported()
+    }
+    return pointer.pointee
+}
+
+fn (w: mut BodyLowering)->pointer_memory_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: Cursor,
+    site: checked::OccId,
+    kind: PointerMemoryKind,
+    first: checked::ExprId,
+    next: checked::ExprId,
+) !LowerFault {
+    let item: checked::Type = try pointer_item(m, body, cursor.next)
+    w.frames->push(
+        LowerFrame.PointerMemory{
+            turn: PointerMemory{ kind: kind, site: site, item: item, next: next, .. },
+        },
+    )
+    w.frames->push(LowerFrame.Expr{ expr: first, place: false })
+}
+
+fn (w: mut BodyLowering)->pointer_memory_next(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    turn: PointerMemory,
+    value: Repr,
+) ?Repr!LowerFault {
+    let first: ?ValueId = turn.first
+    if first == null {
+        var next: PointerMemory = turn
+        next.first = try w->lane_of(Lane.Ptr, value)
+        w.frames->push(LowerFrame.PointerMemory{ turn: next })
+        w.frames->push(LowerFrame.Expr{ expr: turn.next, place: false })
+        return null
+    }
+    let kind: PointerMemoryKind = turn.kind
+    let ty = checked::ValueType{ source: turn.item, .. }
+    match kind {
+        PointerMemoryKind.Resize => {
+            let n: ValueId = try w->lane_of(WORD, value)
+            let at: ValueId = w->pointer_site(m.bodies, plan, kind.loc)
+            let extent: Extent = try w->pointer_extent(m, ty)
+            let stride: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(extent.size) })
+            let changed: ?ValueId
+            if extent.alignment <= u32(target::HEAP_ALIGNMENT) {
+                changed = w->runtime_value(Lane.Ptr, runtime("resize"), [first, n, stride, at])
+            } else {
+                let alignment: ValueId = w.graph->emit(
+                    WORD,
+                    Op.Iconst{ bits: u64(extent.alignment) },
+                )
+                changed = w->runtime_value(
+                    Lane.Ptr,
+                    runtime("resize_aligned"),
+                    [first, n, stride, at, alignment],
+                )
+            }
+            if changed == null {
+                return LowerFault.BadPlan
+            }
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                turn.site,
+                plan,
+                Repr.Lane{ value: changed },
+            )
+        }
+        PointerMemoryKind.Move => {
+            let second: ?ValueId = turn.second
+            if second == null {
+                var next: PointerMemory = turn
+                next.second = try w->lane_of(Lane.Ptr, value)
+                w.frames->push(LowerFrame.PointerMemory{ turn: next })
+                w.frames->push(LowerFrame.Expr{ expr: kind.count, place: false })
+                return null
+            }
+            let n: ValueId = try w->lane_of(WORD, value)
+            let extent: Extent = try w->pointer_extent(m, ty)
+            let bytes: ValueId = w->pointer_bytes(n, extent.size)
+            w->move_bytes(first, second, bytes)
+        }
+        PointerMemoryKind.Write => {
+            let layout: ?Layout = w->value_layout(m, plan, turn.item, checked::Mode.Value)
+            if layout == null {
+                return Form.Layout.unsupported()
+            }
+            w->pointer_access(m.bodies, plan, kind.loc)
+            try w->install(m, ty, layout, first, value)
+            try w->actions(m, body, turn.site, checked::PointRole.Install, plan, null)
+        }
+    }
+    return null
+}
+
+fn (w: mut BodyLowering)->pointer_extent(
+    m: checked::Module,
+    ty: checked::ValueType,
+) Extent!LowerFault {
+    let named: ?u32 = ty.source.base().named_index()
+    if named != null {
+        w.types.plan->realize(m, named)
+    }
+    let bytes: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, ty)
+    if bytes.error != null || bytes == null {
+        return Form.Layout.unsupported()
+    }
+    let extent: checked::Layout = bytes.extent()
+    return Extent{ size: u32(extent.size), alignment: u32(extent.align) }
+}
+
+fn (w: mut BodyLowering)->pointer_site(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    at: checked::Loc,
+) ValueId {
+    if at.in_std {
+        return ValueId{ index: u32(plan.inputs.len() - 1) }
+    }
+    let file: String = String.over(b.text(at.file))
+    let text: String = "${file}:${at.line}:${at.col}"
+    let data: Run<u8> = w.payloads->add_data(text)
+    return w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: data })
+}
+
+fn (w: mut BodyLowering)->pointer_bytes(n: ValueId, stride: u32) ValueId {
+    let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(stride) })
+    return w->arithmetic(WORD, Arithmetic.Mul, [n, size])
+}
+
+/// Use memmove even for overlapping runs, but never pass empty runs' pointers
+/// to it: neither pointer has to designate storage if there are no bytes.
+fn (w: mut BodyLowering)->move_bytes(to: ValueId, from: ValueId, bytes: ValueId) {
+    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let empty: ValueId = w.graph->compare(Comparison.Eq, bytes, zero)
+    let work: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: empty, yes: done, no: work })
+    w.graph->begin(work)
+    w->runtime_value(null, RUNTIME_MEMMOVE, [to, from, bytes])
+    w.graph->close(done)
+}
+
+fn (w: mut BodyLowering)->adopt_run(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    destination: u32,
+    source: u32,
+) !LowerFault {
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    for effect in rows.run_effect_rows(rows.template(body.facts.template)) {
+        if effect.point.site != site {
+            continue
+        }
+        let kind: checked::RunEffectKind = effect.effect
+        match kind {
+            checked::RunEffectKind.Adopt => {
+                if (
+                    kind.binding.index != destination
+                    || effect.run.index != source
+                    || destination >= body.bindings
+                    || source >= body.bindings
+                ) {
+                    return LowerFault.BadFacts
+                }
+            }
+            _ => return LowerFault.BadFacts
+        }
+        let dst: checked::ValueType = w.cells[usize(destination)].stored
+        let src: checked::ValueType = w.cells[usize(source)].stored
+        let to: ?RunLayout!PlanFault = w.types.plan.run_layout(m, dst)
+        let from: ?RunLayout!PlanFault = w.types.plan.run_layout(m, src)
+        if (
+            to.error != null
+            || to == null
+            || from.error != null
+            || from == null
+            || to.inline_count != null
+            || from.inline_count != null
+            || to.item.source != from.item.source
+            || dst.mode != checked::Mode.WritePlace
+            || src.mode != checked::Mode.ItemRun
+        ) {
+            return Form.Layout.unsupported()
+        }
+        let stride: ?u32 = to.stride
+        if stride == null {
+            return Form.Layout.unsupported()
+        }
+        let out: ValueId = try w->selected(destination)
+        let input: ValueId = try w->selected(source)
+        let old_count: ValueId = w->item_address(out, to.count_offset)
+        let count: ValueId = w->read(WORD, old_count)
+        let added: ValueId = w->run_count(from, input)
+        let start: ValueId = w->run_items(to, out)
+        let items: ValueId = w->run_items(from, input)
+        let bytes: ValueId = w->pointer_bytes(added, stride)
+        let tail: ValueId = w->offset_item(start, count, stride)
+        w->move_bytes(tail, items, bytes)
+        w->write(old_count, w->arithmetic(WORD, Arithmetic.Add, [count, added]))
+        // Transfer and clear-live retire item ownership, not the caller's backing.
+        try w->actions_at(m, body, site, effect.point.role, effect.point.ordinal, plan, null)
+        return
+    }
+    return LowerFault.BadFacts
+}
+
+fn (w: mut BodyLowering)->pointer_access(b: checked::Bodies, plan: BodyPlan, loc: ?checked::LocId) {
+    if plan.raw_access_lines && plan.trace && loc != null {
+        let at: checked::Loc = b.loc(loc)
+        if !at.in_std {
+            let inst = InstId{ index: u32(w.graph.live_insts) }
+            let site: SiteId = w->site(b, at)
+            w.graph->add_access(AccessLine{ inst: inst, site: site })
+        }
+    }
+}
+
+/// An unadopted owning slice drops just the items, not the caller's allocation.
+fn (w: mut BodyLowering)->drop_run_remainder(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    action: checked::Action,
+    at: ?checked::Loc,
+) !LowerFault {
+    let target: checked::Target = action.target
+    match target {
+        checked::Target.Binding => {
+            let i: u32 = target.binding.index
+            if i >= body.bindings {
+                return LowerFault.BadFacts
+            }
+            let cell: Cell = w.cells[usize(i)]
+            let ty: checked::ValueType = cell.stored
+            if ty.mode != checked::Mode.ItemRun || !w.image_planned {
+                return Form.Cleanup.unsupported()
+            }
+            if !try w.owning_drop_type(m, ty) {
+                return
+            }
+            let address: ?ValueId = cell.address
+            if address == null {
+                return LowerFault.BadFacts
+            }
+            let done: ?BlockId = try w->guard_drop(action.guard, cell.flag)
+            try w->drop_home(m, plan, ty, address, at)
+            if done != null {
+                w.graph->close(done)
+            }
+        }
+        _ => return Form.Cleanup.unsupported()
+    }
+}

@@ -67,7 +67,7 @@ fn (w: mut BodyLowering)->call(
         loc: c.loc,
         home: home,
     }
-    w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: base })
+    w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: base, address: false })
 }
 
 /// The next turn of a call: lower operand `next`, or, with every operand on
@@ -103,8 +103,9 @@ fn (w: mut BodyLowering)->call_turn(
         ) {
             return Form.CallOperand.unsupported()
         }
-        w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base })
-        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: false })
+        let place: bool = try w->address_argument(m, body, row, plan)
+        w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base, address: place })
+        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
         return null
     }
     try w->actions(m, body, c.site, checked::PointRole.CallInvoke, plan, null)
@@ -149,6 +150,31 @@ fn (w: mut BodyLowering)->call_turn(
     return try w->finish_expression(m, body, mut cursor, value, plan, out ?? Repr.Unit)
 }
 
+/// An addressed formal can take an existing place without making a copy.
+/// The call turn excludes write-back and escaping borrows before this test.
+fn (w: mut BodyLowering)->address_argument(
+    m: checked::Module,
+    body: Lowered,
+    row: checked::Boundary,
+    plan: BodyPlan,
+) bool!LowerFault {
+    let dest: checked::Destination = row.destination
+    match dest {
+        checked::Destination.Mode => {
+            if row.adjustment != checked::Adjustment.Borrow || row.materialize_argument {
+                return false
+            }
+            let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+            let layout: ?Layout = w->value_layout(m, plan, input.source, dest.mode)
+            if layout == Layout.Address{ stored: input.source } {
+                return try w->place_read(m, body, plan, row.input)
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
 /// A plain by-value operand travels in a lane or in the caller's copy. A
 /// detached read already made that copy; literals and call results did not.
 fn (w: mut BodyLowering)->call_operand(
@@ -158,6 +184,7 @@ fn (w: mut BodyLowering)->call_operand(
     ordinal: u32,
     v: Repr,
     plan: BodyPlan,
+    address: bool,
 ) ValueId!LowerFault {
     let rows: []checked::Boundary = m.bodies.fact_rows().boundaries_at(body.facts, site)
     let row: checked::Boundary = rows[usize(ordinal)]
@@ -167,6 +194,12 @@ fn (w: mut BodyLowering)->call_operand(
     match dest {
         checked::Destination.Mode => mode = dest.mode
         _ => return Form.CallOperand.unsupported()
+    }
+    if address {
+        match v {
+            Repr.Place => return v.address
+            _ => return LowerFault.BadFacts
+        }
     }
     if (
         row.adjustment != checked::Adjustment.Pass
