@@ -26,6 +26,13 @@ enum DirectSite {
     },
 }
 
+fn (site: DirectSite).key() u64 {
+    match site {
+        DirectSite.Expression => return u64(site.id.index) * 2
+        DirectSite.Statement => return u64(site.id.index) * 2 + 1
+    }
+}
+
 /// Only the edges that affect the local witness walk.
 enum WitnessDemand {
     Call {
@@ -65,6 +72,8 @@ pub struct WitnessInstance {
     pub reached: bool,
     pub selections: checked::Range = checked::Range{ .. },
     pub body: ?checked::BodyId = null,
+    pub gap: ?InstanceGap = null,
+    pub result: ?checked::Type = null,
     calls: checked::Range = checked::Range{ .. },
 }
 
@@ -117,6 +126,7 @@ pub fn (w: WitnessReplay).reached(signature: usize) bool {
 fn (w: mut WitnessReplay)->reach(signature: usize) {
     if !w.rows[signature].reached {
         w.rows[signature].reached = true
+        w.rows[signature].visited = false
         w.later->push(signature)
     }
 }
@@ -304,6 +314,7 @@ pub fn (w: mut WitnessReplay)->resolve(
         w->visit(mut out, sigs, i)
         w->visit_instances(mut out, mut types, sigs)
     }
+    w->close_publications()
     // Keep the demand tape's template slots for publication and replay.
     // Rewrite the checked tree only after every target can publish.
     for i, row in w.rows {
@@ -318,7 +329,7 @@ pub fn (w: mut WitnessReplay)->resolve(
 
 fn (w: WitnessReplay).resolve_direct_sites(out: mut checked::Bodies, row: VisitRow) {
     let body: ?checked::BodyId = row.body
-    if body == null || out.body(body).facts == null {
+    if !row.reached || body == null || out.body(body).facts == null {
         return
     }
     let run: checked::Range = row.demands
@@ -330,12 +341,7 @@ fn (w: WitnessReplay).resolve_direct_sites(out: mut checked::Bodies, row: VisitR
                 let args: []checked::Type = w.arguments(d.call.type_args)
                 if args.len() != 0 {
                     let target: ?usize = w.instance_index(d.call.slot, args)
-                    if (
-                        !row.reached
-                        || target == null
-                        || d.site == null
-                        || w.instances[target].body == null
-                    ) {
+                    if target == null || d.site == null || w.instances[target].body == null {
                         out->refuse_facts(
                             body,
                             "a generic call target without a sealed concrete body",
@@ -547,6 +553,10 @@ fn (w: mut WitnessReplay)->admit_call(
     let key: [2]u64 = instance_hash(slot, args)
     let found: ?usize = w.find_instance(key, args)
     if found != null {
+        if live && !w.instances[found].reached {
+            w.instances[found].reached = true
+            w.pending->push(found)
+        }
         return w.instance_slot(found)
     }
     let i: usize = w.instances.len()
@@ -579,6 +589,9 @@ fn (w: mut WitnessReplay)->visit_instances(
             return
         }
         let f: WitnessInstance = w.instances[next]
+        if f.body != null || f.gap != null {
+            continue
+        }
         let sig: PublishedSignature = sigs[f.signature]
         let ret: ?checked::Type = sig.ret
         if f.reached && ret != null {
@@ -587,11 +600,14 @@ fn (w: mut WitnessReplay)->visit_instances(
                 sig.type_params,
                 w.arguments(f.type_args),
             )
+            w.instances[next].result = concrete
             w->hold_type(concrete)
         }
         let start: u32 = u32(w.selections.len())
         let calls: u32 = u32(w.resolved_calls.len())
         let run: checked::Range = w.rows[f.signature].demands
+        var targets = Map<u64, u32>.new()
+        var unresolved: bool = false
         for k in run.start..<(run.start + run.len) {
             let d: WitnessDemand = w.demands[usize(k)]
             match d {
@@ -602,8 +618,21 @@ fn (w: mut WitnessReplay)->visit_instances(
                         f,
                         d.call,
                     )
-                    if f.reached && target.loc != null {
-                        w.resolved_calls->push(target)
+                    if f.reached {
+                        let slot: ?u32 = target.slot
+                        // A location is needed for a diagnostic comparison, not for
+                        // withholding a caller whose concrete dependency was refused.
+                        if (
+                            target.loc != null || (slot != null && w.instance_at_slot(slot) != null)
+                        ) {
+                            w.resolved_calls->push(target)
+                        }
+                        let site: ?DirectSite = d.site
+                        if slot == null {
+                            unresolved = true
+                        } else if site != null && (d.call.type_args.len != 0 || target.constraint) {
+                            targets->put(site.key(), slot)
+                        }
                     }
                 }
                 WitnessDemand.Borrow => {
@@ -635,25 +664,86 @@ fn (w: mut WitnessReplay)->visit_instances(
             start: start,
             len: u32(w.selections.len()) - start,
         }
+        if !f.reached {
+            continue
+        }
         let body: ?checked::BodyId = w.rows[f.signature].body
-        if (
-            body != null
-            && f.reached
-            && types.scalar_arguments(sig.type_params, w.arguments(f.type_args))
-        ) {
-            let instance: ?checked::BodyId = publish_scalar_leaf(
+        let args: []checked::Type = w.arguments(f.type_args)
+        if body == null {
+            w.instances[next].gap = InstanceGap.TemplateAbsent
+        } else if unresolved {
+            w.instances[next].gap = InstanceGap.CallTarget
+        } else if !types.scalar_arguments(sig.type_params, args) {
+            w.instances[next].gap = InstanceGap.TypeArguments
+        } else {
+            var copy = ScalarCopy.new(sig.type_params, args, own targets)
+            let instance: checked::BodyId!InstanceGap = copy->publish(
                 mut out,
                 body,
                 sig,
-                w.arguments(f.type_args),
                 w.instance_slot(next),
             )
-            w.instances[next].body = instance
-            if instance != null {
+            if instance.error != null {
+                w.instances[next].gap = instance.error
+            } else {
+                w.instances[next].body = instance
                 w.published->push(next)
             }
         }
     }
+}
+
+/// Calls can name a slot before its copy is visited, including recursive
+/// calls. Propagate refusals back to callers without imposing a topological
+/// order on the publication tape or mistaking a cycle for a refusal.
+fn (w: mut WitnessReplay)->close_publications() {
+    var refused = List<usize>.new()
+    for i, f in w.instances {
+        if f.body == null {
+            refused->push(i)
+        }
+    }
+    if refused.len() == 0 || w.published.len() == 0 {
+        return
+    }
+    var callers = List<List<usize>>.new()
+    for _ in w.instances {
+        callers->push(List<usize>.new())
+    }
+    for i in w.published {
+        let f: WitnessInstance = w.instances[i]
+        for call in w.resolved_call_rows(f) {
+            let slot: ?u32 = call.slot
+            if slot != null {
+                let child: ?usize = w.instance_at_slot(slot)
+                if child != null {
+                    callers[child]->push(i)
+                }
+            }
+        }
+    }
+    for {
+        let next: ?usize = refused->pop()
+        if next == null {
+            break
+        }
+        for i in callers[next] {
+            if w.instances[i].body != null {
+                w.instances[i].body = null
+                w.instances[i].gap = InstanceGap.CallTarget
+                refused->push(i)
+            }
+        }
+    }
+    var kept: usize = 0
+    for i in 0..<w.published.len() {
+        let at: usize = w.published[i]
+        if w.instances[at].body != null {
+            w.published[kept] = at
+            kept += 1
+        }
+    }
+    w.published->keep_first(kept)
 }
 
 /// Resolve a symbolic constraint slot to a local nongeneric implementation.
@@ -764,6 +854,46 @@ pub fn (w: WitnessReplay).instance_at_slot(slot: u32) ?usize {
         return null
     }
     return usize(slot - first)
+}
+
+/// Append the instance suffix to the declarations of the same check. A
+/// refused or diagnostic-only slot stays reserved but has no executable key.
+/// Plan reads the concrete rows through the usual function table.
+pub fn (w: WitnessReplay).append_instances(m: mut checked::Module, origins: []?checked::BodyKey) {
+    if m.function_rows().len() != w.rows.len() || origins.len() != w.rows.len() {
+        panic("specialization needs the declaration table it checked")
+    }
+    for instance in w.instances {
+        var row: checked::Function = m.function_rows()[instance.signature]
+        let body: ?checked::BodyId = instance.body
+        row.reached = body != null
+        if body == null {
+            row.identity = null
+            row.key = null
+            row.generic = true
+        } else {
+            let source: ?checked::BodyKey = origins[instance.signature]
+            let parent: ?checked::Text = row.identity
+            if source == null || parent == null {
+                panic("a published instance without its declaration origin")
+            }
+            let args: String = scalar_argument_key(w.arguments(instance.type_args))
+            var key: checked::BodyKey = source
+            let origin: String = String.over(m.text(key.text))
+            let ordinary: String = String.over(m.text(parent))
+            let identity: String = "I${ordinary.len()}:${ordinary}${args}"
+            let concrete: String = checked::concrete_body_key(origin, args)
+            key.text = m->intern(concrete)
+            key.arguments = m->intern(args)
+            key.template = false
+            row.identity = m->intern(identity)
+            row.key = key
+            row.body = body
+            row.generic = false
+            row.ret = instance.result
+        }
+        m->add_function(row)
+    }
 }
 
 pub fn (w: WitnessReplay).published_instances() []usize in w {
@@ -1081,7 +1211,7 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, id: checked::StmtId, l
         checked::Stmt.Eval => w->expr_edge(s.value)
         checked::Stmt.Call => {
             let site: ?DirectSite
-            if local && s.call.type_args.count != 0 {
+            if local {
                 site = DirectSite.Statement{ id: id }
             } else {
                 site = null
@@ -1193,7 +1323,7 @@ fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId, l
         }
         checked::ExprKind.Call => {
             let site: ?DirectSite
-            if local && k.call.type_args.count != 0 {
+            if local {
                 site = DirectSite.Expression{ id: id }
             } else {
                 site = null

@@ -1,0 +1,1 @@
+`select_value<bool>` is checked, but the copier cannot materialize its branch. Its concrete caller `forward<bool>` and the ordinary entry must not expose a sealed call to that slot. Compare the call targets and the refused concrete bodies by key.

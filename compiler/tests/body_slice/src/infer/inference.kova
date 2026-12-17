@@ -10,18 +10,6 @@ import kova_selfhost::diag
 import kova_selfhost::seam
 import body_slice::common
 
-pub fn scalar_arguments(args: []checked::Type) String {
-    var key: String = "${args.len()}:"
-    for t in args {
-        let name: ?String = checker::builtin_name(t)
-        if name == null || !(t.is_int() || t == checked::BOOL) {
-            panic("not a scalar instance argument")
-        }
-        key->append("B${name.len()}:${name}")
-    }
-    return key
-}
-
 /// The full caller row rejects a changed slot or a missing optional injection.
 pub fn require_caller_control(
     bodies: mut checked::Bodies,
@@ -228,7 +216,7 @@ pub fn scalar_instance_order(
     }
     var failures: u32 = try same_tape(mine_slots, want_slots, "instance slots and keys", dir, io)
     let events: String = try common::load("${dir}/bodies.tsv", io)
-    let publications: List<String> = concrete_publications(events)
+    let publications: List<String> = concrete_events(events, "publish", "published")
     failures += try same_tape(published, publications, "publication order", dir, io)
     let row: ?usize = common::function_row_for_key(image, entry_key)
     if row == null {
@@ -264,9 +252,9 @@ pub fn scalar_instance_order(
     return failures
 }
 
-pub fn compare_scalar_leaf(
+pub fn compare_scalar_instance(
     bodies: checked::Bodies,
-    id: checked::BodyId,
+    instance: checker::WitnessInstance,
     template: common::Checked,
     arguments: []checked::Type,
     fixture: seam::Fixture,
@@ -276,6 +264,10 @@ pub fn compare_scalar_leaf(
     dir: String,
     io: std::Io,
 ) bool!std::IoError {
+    let id: ?checked::BodyId = instance.body
+    if id == null {
+        panic("missing scalar instance body")
+    }
     let body: checked::Body = bodies.body(id)
     let end: ?checked::Loc = body.end
     if end == null || body.facts == null {
@@ -290,12 +282,12 @@ pub fn compare_scalar_leaf(
         span: template.span,
         role: template.role,
         formals: u32(template.params.len()),
-        result: template.result,
-        arguments: scalar_arguments(arguments),
+        result: instance.result,
+        arguments: checker::scalar_argument_key(arguments),
         ..
     }
     let kind: u64 = seam::section_row_kind(seam::SECTION_FUNCTIONS)
-    let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+    var mine: seam::Encoded = seam::encode_function(bodies, id, decl)
     let compared: seam::Comparison!seam::WireError = mine.compare_row(
         fixture,
         seam::SECTION_FUNCTIONS,
@@ -305,8 +297,8 @@ pub fn compare_scalar_leaf(
     if compared.error != null {
         panic("invalid concrete function row")
     }
-    if compared.opaque != 0 {
-        panic("a scalar instance compared with opaque objects")
+    if compared.opaque != 0 || compared.projected_calls != 0 {
+        panic("a scalar instance compared with opaque objects or projected call targets")
     }
     let first: ?seam::Departure = compared.first
     if first != null {
@@ -324,6 +316,26 @@ pub fn compare_scalar_leaf(
         return false
     }
     try stdout::print("${dir}: ${key} concrete row and facts equal (${compared.bytes} bytes)\n", io)
+    let facts: ?checked::FactsId = bodies.body(id).facts
+    if facts != null && bodies.fact_rows().facts(facts).type_edits.count != 0 {
+        let packet: u64 = checker::row_kind("facts.Body")
+        for obj in mine.objects {
+            if obj.kind == packet {
+                // Skip the template reference, edit count and value ID.
+                mine.bytes[usize(obj.start) + 12] ^= 1
+                let changed: seam::Comparison!seam::WireError = mine.compare_row(
+                    fixture,
+                    seam::SECTION_FUNCTIONS,
+                    kind,
+                    row,
+                )
+                if changed.error != null || changed.first == null || changed.first.kind != packet {
+                    panic("a changed concrete type overlay passed the byte comparison")
+                }
+                break
+            }
+        }
+    }
     var wrong: List<checked::Type> = arguments.clone()
     if arguments.len() > 1 && arguments[0] != arguments[1] {
         wrong[0] = arguments[1]
@@ -333,7 +345,7 @@ pub fn compare_scalar_leaf(
     } else {
         wrong[0] = checked::BOOL
     }
-    decl.arguments = scalar_arguments(wrong)
+    decl.arguments = checker::scalar_argument_key(wrong)
     let control: seam::Encoded = seam::encode_function(bodies, id, decl)
     let rejected: seam::Comparison!seam::WireError = control.compare_row(
         fixture,
@@ -365,7 +377,7 @@ fn checked_entry(fns: []common::Checked) common::Checked in fns {
     panic("scalar instance fixture has no entry")
 }
 
-fn concrete_publications(tsv: String) List<String> {
+fn concrete_events(tsv: String, action: String, status: String) List<String> {
     var out = List<String>.new()
     for line in tsv.lines() {
         if !line.starts_with("event\t0\t") {
@@ -378,8 +390,8 @@ fn concrete_publications(tsv: String) List<String> {
         if (
             fields.len() == 12
             && fields[8].starts_with("concrete")
-            && fields[9] == "publish"
-            && fields[10] == "published"
+            && fields[9] == action
+            && fields[10] == status
         ) {
             out->push(
                 "${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}",
