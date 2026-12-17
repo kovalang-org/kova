@@ -21,6 +21,13 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
                     public: d.value.public,
                     in_test_file: is_test_file(units[job.unit].src.name),
                 }
+                if !d.value.public && d.value.owner == null && d.value.exported == null {
+                    let src: diag::Source = units[job.unit].src
+                    input.private_function_lines->put(
+                        job.slot,
+                        src.line_col(d.value.name.start).line,
+                    )
+                }
                 input.qualified->put(u64(job.slot), own callee)
             }
             _ => panic("a package call signature without a function declaration")
@@ -429,10 +436,19 @@ fn (w: mut BodyWorkspace)->path_call(
                     return BodyError.OutsideSlice
                 }
                 if line && name == "copy" {
-                    try w->pointer_copy(mut out, src, arena, input, node, mut diags)
+                    try w->pointer_copy(mut out, src, arena, mut input, node, mut diags)
                     return null
                 }
-                return try w->pointer_call(mut out, src, arena, base, input, node, line, mut diags)
+                return try w->pointer_call(
+                    mut out,
+                    src,
+                    arena,
+                    base,
+                    mut input,
+                    node,
+                    line,
+                    mut diags,
+                )
             }
             let stream: ?u32 = try w->stream_target(mut input, src, arena, node)
             let start: CallStart
@@ -856,6 +872,36 @@ fn (w: mut BodyWorkspace)->module_call(
     }
     let callee: ?Callee = input.qualified.get(key)
     if callee == null || !input.reaches_member(src, callee.access) {
+        let def_line: ?u32 = input.private_function_lines.get(slot)
+        if (
+            callee != null
+            && def_line != null
+            && callee.access.visible_from(src)
+            && can_import(src, input.modules, m, input.packages)
+        ) {
+            let origin: SourceRef = callee.access.src
+            match origin {
+                SourceRef.File => {
+                    let file: String = input.source_files[usize(origin.index)]
+                    let module: String = input.source_modules[usize(origin.index)]
+                    let kind: String
+                    if callee.iterator_ {
+                        kind = "iterator"
+                    } else {
+                        kind = "fn"
+                    }
+                    let d: diag::Diagnostic = habit_error(
+                        src,
+                        qualifier.start,
+                        "private",
+                        "`${name}` has no `pub`, so only its own module, `${module}`, can call it",
+                        "write `pub` before its declaration, at ${file}:${def_line}: `pub ${kind} ${name}(…)`",
+                    )
+                    return try w->habit_after_args(arena, node, args, line, own d, mut diags)
+                }
+                _ => {}
+            }
+        }
         w.refused = "a qualified call of an inaccessible function"
         return BodyError.OutsideSlice
     }
