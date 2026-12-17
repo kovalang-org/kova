@@ -825,6 +825,8 @@ fn c_items_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
     return reference_place(out, c_item_storage(out, value))
 }
 
+/// Follow every range to the original storage; an inner slice does not
+/// partition the backing place for either same-call or later-write checks.
 fn c_item_storage(out: checked::Bodies, value: checked::ExprId) checked::ExprId {
     var expr: checked::ExprId = value
     for {
@@ -1207,7 +1209,19 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
     place: ast::ExprRef,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
-    let whole: ast::ExprRef = c_buffer_base(arena, place)
+    // Only the immediate head must be writable. A range head is a value;
+    // leave its evaluation and the temporary diagnostic to the slice frame.
+    var whole: ast::ExprRef = place.strip_parens(arena)
+    let operand: ast::ExprKind = arena.expr(whole).kind
+    match operand {
+        ast::ExprKind.Slice => whole = operand.object.strip_parens(arena)
+        _ => {}
+    }
+    let inner: ast::Expr = arena.expr(whole)
+    match inner.kind {
+        ast::ExprKind.Slice => return false
+        _ => {}
+    }
     let root: ast::Expr = arena.expr(field_root(arena, whole))
     let decl: ?usize
     match root.kind {
@@ -1220,7 +1234,6 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
     }
     let l: LocalDecl = w.decls[decl]
     let t: checked::Type = l.type
-    let inner: ast::Expr = arena.expr(whole)
     match inner.kind {
         ast::ExprKind.Name => {
             if !input.types.c_direct_value(t) && input.types.buffer_item(t) == null {
@@ -1517,9 +1530,24 @@ fn (w: mut BodyWorkspace)->c_missing_mut(
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
     let arg: ast::Expr = arena.expr(a)
     let x: String = source_of(src, arena, a)
-    let want: String = in_call(src, arena.expr(call.node), arg, "mut ${x}")
     let what: String = "its ${nth_word(usize(call.next))} value"
     let message: String = "`c::${p.name}` takes `${h.text(ptr.c_type)}` for ${what}, which C may write through, so the call borrows it with `mut`"
+    // A range doesn't name a place, even though its items have a backing place.
+    match arena.expr(a.strip_parens(arena)).kind {
+        ast::ExprKind.Slice => {
+            let y: String = w.fresh_name(src, input, "y")
+            let t: String = input.type_text(out.expr(v).type)
+            diags->add(
+                src,
+                arg.start,
+                "missing-mut",
+                own message,
+                "with `mut`, C borrows a place: hold the value in a `var` first, as in `var ${y}: ${t} = ${x}`, and pass `mut ${y}`",
+            )
+            return
+        }
+        _ => {}
+    }
     let place: ?ReferencePlace = c_items_place(out, v)
     if place == null {
         w.refused = "a writable C argument that would need a new local"
@@ -1532,7 +1560,7 @@ fn (w: mut BodyWorkspace)->c_missing_mut(
         arg.start,
         arg.start,
         own message,
-        want,
+        in_call(src, arena.expr(call.node), arg, "mut ${x}"),
         mut diags,
     )
 }

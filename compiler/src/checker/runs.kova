@@ -543,13 +543,30 @@ fn (w: mut BodyWorkspace)->start_run_slice(
     let form: ast::ExprKind = arena.expr(node).kind
     match form {
         ast::ExprKind.Slice => {
-            let head: ast::ExprKind = arena.expr(form.object.strip_parens(arena)).kind
+            let object: ast::ExprRef = form.object.strip_parens(arena)
+            let head: ast::ExprKind = arena.expr(object).kind
+            var nested = false
+            var check_bounds = true
             match head {
                 ast::ExprKind.Name => {}
                 ast::ExprKind.Field => {
                     if !foreign {
                         w.refused = "a scalar slice not taken from a named run"
                         return BodyError.OutsideSlice
+                    }
+                }
+                ast::ExprKind.Slice => {
+                    if !foreign {
+                        w.refused = "a loop slice not taken from a named run"
+                        return BodyError.OutsideSlice
+                    }
+                    nested = true
+                    // The inner slice is a value, not a writable place.
+                    // For `mut`, diagnose its own errors before the borrow,
+                    // and leave the outer bounds unevaluated.
+                    match use {
+                        RunSliceUse.ForeignWrite => check_bounds = false
+                        _ => {}
                     }
                 }
                 _ => {
@@ -560,7 +577,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
             // Bounds in this slice cannot write the head place. Checking
             // calls which can write it needs the full place-hold rules.
             for edge in [form.start, form.end] {
-                if edge != null {
+                if check_bounds && edge != null {
                     let e: ast::ExprKind = arena.expr(edge.strip_parens(arena)).kind
                     match e {
                         ast::ExprKind.Int, ast::ExprKind.Name => {}
@@ -574,7 +591,11 @@ fn (w: mut BodyWorkspace)->start_run_slice(
                 }
             }
             w.frames->push(CheckFrame.SliceRun{ run: SliceRun{ node: node, use: use, .. } })
-            w.frames->push(CheckFrame.Expr{ node: form.object, hint: null, cond: false })
+            if nested {
+                w.frames->push(CheckFrame.RunSlice{ node: object, use: RunSliceUse.Foreign })
+            } else {
+                w.frames->push(CheckFrame.Expr{ node: form.object, hint: null, cond: false })
+            }
         }
         _ => panic("slice turn on another expression")
     }
@@ -620,9 +641,26 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
                 let t: checked::Type = out.expr(v).type
                 match run.use {
                     RunSliceUse.ForeignWrite => {
+                        if t == checked::ERR {
+                            return w->err(mut out)
+                        }
+                        match arena.expr(form.object.strip_parens(arena)).kind {
+                            ast::ExprKind.Slice => {
+                                w.borrow_temporary(
+                                    src,
+                                    arena,
+                                    input,
+                                    form.object,
+                                    out.expr(v),
+                                    null,
+                                    mut diags,
+                                )
+                                return w->err(mut out)
+                            }
+                            _ => {}
+                        }
                         if (
-                            t == checked::ERR
-                            || !try w->c_range_fits(
+                            !try w->c_range_fits(
                                 src,
                                 arena,
                                 mut input,
