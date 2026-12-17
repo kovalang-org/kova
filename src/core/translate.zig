@@ -3302,15 +3302,16 @@ const Translate = struct {
                 break :blk (try V.readStored(&t.g, t.p.module.typeDecls(), fact, item, addr)).repr;
             },
             .ptr_read => |ptr| blk: {
-                const pointer = try t.expr(ptr);
-                t.located[@backingInt(id)] = pointer.repr.lane;
+                const pointer = try V.atTurn(&t.g, types, try t.expr(ptr), false);
+                const addr = pointer.repr.lane;
+                t.located[@backingInt(id)] = addr;
                 const item = V.pointee(types, pointer.type).?;
                 try t.checkRunTake(id, x.origin);
                 try t.accessLine(x.location());
                 const value = if (layout.? == .lane and layout.?.lane == .bool_)
-                    V.fromFacts(fact, .{ .lane = try V.readCBool(&t.g, pointer.repr.lane) })
+                    V.fromFacts(fact, .{ .lane = try V.readCBool(&t.g, addr) })
                 else
-                    try V.readStored(&t.g, types, fact, item, pointer.repr.lane);
+                    try V.readStored(&t.g, types, fact, item, addr);
                 try t.actions(id, .take);
                 break :blk value.repr;
             },
