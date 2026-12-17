@@ -68,6 +68,8 @@ pub struct BodyInput {
     /// row plus one in the upper word.
     pub installed_callees: Map<u32, Callee> = Map<u32, Callee>.new(),
     pub qualified: Map<u64, Callee> = Map<u64, Callee>.new(),
+    /// Cache entries to discard if the current body job is abandoned.
+    pub qualified_added: List<u64> = List<u64>.new(),
     /// The file's functions attached to its records, in declaration order.
     pub attached: List<Callee> = List<Callee>.new(),
     /// Module identities in the package source table's order.
@@ -98,6 +100,21 @@ pub struct BodyInput {
     pub import_paths: List<String> = List<String>.new(),
     /// The names the checked file scope binds for imports.
     pub file_bindings: List<String> = List<String>.new(),
+}
+
+/// Add a signature on a cache miss. Even with a published receiver, binding
+/// the signature can intern new types in the current body job.
+fn (input: mut BodyInput)->cache_qualified(key: u64, callee: own Callee) {
+    input.qualified->put(key, own callee)
+    input.qualified_added->push(key)
+}
+
+fn (input: mut BodyInput)->abort_body_types(mark: JobMark) {
+    for key in input.qualified_added {
+        input.qualified->remove(key)
+    }
+    input.qualified_added->clear()
+    input.types->abort(mark)
 }
 
 /// Whether the file imports the module `path`, as `std::fs`.
@@ -1029,7 +1046,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     )
     let prefix_damaged: bool = input.types.prefix_status().error != null
     if walked.error != null || prefix_damaged {
-        input.types->abort(types)
+        input->abort_body_types(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         if prefix_damaged {
             return BodyError.PrefixDamage
@@ -1045,11 +1062,12 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         mut diagnostics,
     )
     if warned.error != null {
-        input.types->abort(types)
+        input->abort_body_types(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         return warned.error
     }
     input.types->publish(types)
+    input.qualified_added->clear()
     let locals: checked::Run<checked::Local> = out.locals_since(mark)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag
