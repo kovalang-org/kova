@@ -717,14 +717,6 @@ fn (w: mut BodyWorkspace)->call_target(
         }
         if p.writable {
             writable_args = true
-            if (
-                (callee != null && callee.view != null && !place_call)
-                || !input.writable_formal_storage(p.type)
-                || (w.open_groups.len() != 0 && !task)
-            ) {
-                w.refused = "a mutable call argument outside the fixed scalar, pointer, local record or scalar buffer signature slice"
-                return BodyError.OutsideSlice
-            }
         } else if p.owned {
             // An interface formal takes what its argument's type allows.
             if (
@@ -752,50 +744,17 @@ fn (w: mut BodyWorkspace)->call_target(
             }
             owning_args = true
         } else if (
-            !input.passes(p.type, true)
-            && !(
-                !task
-                && (callee == null || callee.view == null)
-                && input.fixed_read_parameter(p.type)
-            )
-            && input.types.capability(p.type) == null
-            && !(!generic && !task && input.stored_value_transport(p.type))
-            && !(
-                task && (input.plain_type(p.type) || p.type.is_float() || p.type == checked::STRING)
-            )
-            && !(w.open_groups.len() == 0 && !task && input.fixed_plain_value(callee, p.type))
-            && !(
-                callee != null
-                && callee.view == null
-                && !generic
-                && (
-                    (
-                        (w.open_groups.len() == 0 || task)
-                        && (
-                            input.owner_type(p.type) || (!task && input.part_record(p.type) != null)
-                        )
-                    )
-                    || (!task && input.types.mutex_info(p.type) != null)
-                )
-            )
+            callee != null
+            && callee.view != null
+            && !input.passes(p.type, true)
             && p.type != checked::STRING
-            && !(
-                !generic
-                && !task
-                && w.open_groups.len() == 0
-                && (callee == null || callee.view == null)
-            )
+            && input.types.capability(p.type) == null
+            && !input.stored_value_transport(p.type)
+            && !input.fixed_plain_value(callee, p.type)
         ) {
-            if (
-                generic
-                || task
-                || callee == null
-                || callee.view != null
-                || !(input.call_read_run(p.type) || input.installed_run_len(callee, p.type))
-            ) {
-                w.refused = "a call of a function with a read-only parameter outside the slice"
-                return BodyError.OutsideSlice
-            }
+            // What a view result lies in is tracked through these alone.
+            w.refused = "a read-only argument of a call returning a view outside the scalar, String and stored value slice"
+            return BodyError.OutsideSlice
         }
     }
     var missing: ?checked::Type = null
@@ -1329,23 +1288,6 @@ fn first_call_number(arena: ast::Arena, args: []ast::ExprRef) ?ast::Expr {
         }
     }
     return null
-}
-
-// Pass plain data or borrow a buffer or a test world. This does not by
-// itself authorize an implicit adaptation.
-fn (input: BodyInput).fixed_read_parameter(t: checked::Type) bool {
-    return (
-        t.depth() == 0
-        && !t.is_union()
-        && input.types.iface_in(t) == null
-        && (
-            input.types.is_plain(t)
-            || input.types.slice_item(t) == checked::STRING
-            || input.copyable_buffer(t)
-            || input.borrowed_owner_run(t)
-            || input.types.test_world_type(t)
-        )
-    )
 }
 
 // A test's world already has a binding to borrow; the call need not own it.
@@ -2110,10 +2052,35 @@ fn (w: mut BodyWorkspace)->call_started(
     }
 }
 
+// Whether the run `v`, the argument written as `written`, can be borrowed
+// for a call where it lies: a place or an item of one, a written array or
+// a constant's, or a value of plain data, which needs no drop. A temporary
+// owner the statement drops after the call isn't ported.
+fn run_in_place(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    types: TypeStore,
+    v: checked::ExprId,
+) bool {
+    let storage: checked::ExprId = run_storage(out, v)
+    let value: checked::Expr = out.expr(storage)
+    if types.is_plain(value.type) || value.constant_array {
+        return true
+    }
+    if is_array_lit(arena, written) && types.array_item(out.expr(v).type) != null {
+        return true
+    }
+    match value.kind {
+        checked::ExprKind.ListIndex => return reference_place(out, value.kind.object) != null
+        _ => return reference_place(out, storage) != null
+    }
+}
+
 // Mark the literal `v`, or the one an optional wraps, as one whose parts
-// the call borrows. Plain parts copy, so reading them borrowed is reading
-// them owned; a literal of owning parts would keep its parts in their
-// places, which isn't ported. A part that is a literal is borrowed too.
+// the call borrows, and so each part that is a literal. Plain parts copy,
+// so reading them borrowed is reading them owned; a literal of owning parts
+// would keep its parts in their places, which isn't ported.
 fn (w: mut BodyWorkspace)->lend_literal(
     out: mut checked::Bodies,
     input: BodyInput,
@@ -2133,14 +2100,11 @@ fn (w: mut BodyWorkspace)->lend_literal(
     match lit.kind {
         checked::ExprKind.StructLit => {
             fields = lit.kind.fields
-            if plain {
-                lit.kind.borrowed = true
-            }
+            lit.kind.borrowed = plain
         }
         checked::ExprKind.Variant => {
-            // A borrowed variant's checked marks aren't ported.
-            w.refused = "a literal argument whose fields a read-only parameter borrows"
-            return BodyError.OutsideSlice
+            fields = lit.kind.fields
+            lit.kind.borrowed = plain && fields.count != 0
         }
         _ => return
     }
@@ -2148,21 +2112,14 @@ fn (w: mut BodyWorkspace)->lend_literal(
         w.refused = "a literal argument whose fields a read-only parameter borrows"
         return BodyError.OutsideSlice
     }
-    for f in out.item_run(fields) {
-        var part: checked::Expr = out.expr(f)
-        match part.kind {
-            checked::ExprKind.Wrap => part = out.expr(part.kind.operand)
-            _ => {}
-        }
-        match part.kind {
-            checked::ExprKind.StructLit, checked::ExprKind.Variant => {
-                w.refused = "a literal argument with a literal part a read-only parameter borrows"
-                return BodyError.OutsideSlice
-            }
-            _ => {}
-        }
-    }
     out->set_expr(at, lit)
+    var parts = List<checked::ExprId>.new()
+    for f in out.item_run(fields) {
+        parts->push(f)
+    }
+    for f in parts {
+        try w->lend_literal(mut out, input, f)
+    }
 }
 
 // The argument's value, without the call's ownership marks.
@@ -2492,25 +2449,20 @@ fn (w: mut BodyWorkspace)->call_argument(
         && input.types.slice_item(p.type) != null
     ) {
         let item: ?checked::Type = input.types.slice_item(p.type)
-        if (
-            t == checked::STRING
-            && item == checked::TYPE_U8
-            && (operand.intent.static_string || reference_place(out, run_storage(out, v)) != null)
+        let bytes: bool = t == checked::STRING && item == checked::TYPE_U8
+        if !bytes && (item == null || t.depth() != 0 || input.types.buffer_item(t) != item) {
+            rest.ok = false
+            try w->mismatch(src, arena, input, call, p.type, t, mut diags)
+        } else if (
+            !operand.intent.static_string && !run_in_place(out, arena, written, input.types, v)
         ) {
+            w.refused = "a call borrowing a temporary owner as a read-only slice"
+            return BodyError.OutsideSlice
+        } else if bytes {
             arg = out->add_expr(
                 checked::Expr{ type: p.type, kind: checked::ExprKind.StrBytes{ operand: v }, .. },
             )
         } else {
-            let literal: bool = is_array_lit(arena, written) && input.types.array_item(t) != null
-            if (
-                item == null
-                || t.depth() != 0
-                || input.types.buffer_item(t) != item
-                || (!literal && reference_place(out, v) == null)
-            ) {
-                w.refused = "a call borrowing mismatched items or temporary storage as a read-only slice"
-                return BodyError.OutsideSlice
-            }
             arg = run_slice_view(mut out, input.types, v, p.type)
         }
     } else if (
