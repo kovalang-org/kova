@@ -85,6 +85,9 @@ fn iterator_return(
     )
 }
 
+// An iterator called anywhere but after `in` is no value: its call reports
+// once its arguments are checked alone. The fix of one yielding views
+// copies the item it names.
 fn (w: mut BodyWorkspace)->iterator_as_value(
     source: diag::Source,
     arena: ast::Arena,
@@ -107,20 +110,48 @@ fn (w: mut BodyWorkspace)->iterator_as_value(
         }
     }
     let sig: ?Callee = input.callee(source, arena, node, target)
-    if sig == null || sig.view != null || sig.owner != null {
-        w.refused = "a call outside a loop header of an attached or view-yielding iterator"
+    if sig == null {
+        w.refused = "a call outside a loop header of an iterator with no signature"
         return BodyError.OutsideSlice
     }
-    let name: String = input.call_name(source, arena, node, target)
+    let generic: ?String = input.generic_iterator_name(sig)
+    let name: String
+    if generic != null {
+        name = generic.clone()
+    } else {
+        name = input.call_name(source, arena, node, target)
+    }
+    if sig.owner == null && name.ends_with("code_points") {
+        w.refused = "a call outside a loop header of an iterator with a habit"
+        return BodyError.OutsideSlice
+    }
     let item: String = w.fresh_name(source, input, "x")
-    let text: String = source_of(source, arena, node)
+    let text: String = read_call_text(source, arena, node, sig.twin)
+    let ret: ?checked::Type = sig.types.ret
+    let keep: String
+    if sig.view == null || ret == null {
+        keep = "; to keep its items, push each onto a list in the loop's body"
+    } else if !input.types.moves(ret) {
+        keep = "; to keep an item, push `${item}` onto a list in the loop's body"
+    } else if try w->item_no_copy(input.types, input.types.template_of(ret)) {
+        keep = ""
+    } else {
+        keep = "; to keep an item, push `${item}.clone()` onto a list in the loop's body"
+    }
+    // A method call reports at its name.
+    let call: ast::Expr = arena.expr(node)
+    var at: u32 = call.start
+    match call.kind {
+        ast::ExprKind.MethodCall => at = call.kind.name.start
+        _ => {}
+    }
     var one = diag::DiagnosticList{ .. }
     one->add(
         source,
-        arena.expr(node).start,
+        at,
         "iterator-call",
         "`${name}` is an iterator: it gives its items to a `for` loop, written after `in`, and is no value to keep, pass or call alone",
-        "loop over it: `for ${item} in ${text} {`; to keep its items, push each onto a list in the loop's body",
+        "loop over it: `for ${item} in ${text} {`${keep}",
     )
     return try w->habit_after_args(
         arena,
@@ -130,6 +161,67 @@ fn (w: mut BodyWorkspace)->iterator_as_value(
         one.items[0].clone(),
         mut diagnostics,
     )
+}
+
+// An attached iterator is named by its declaration, generic or not.
+fn (input: BodyInput).generic_iterator_name(sig: Callee) ?String {
+    if !sig.on_value || sig.types.params.len() == 0 {
+        return null
+    }
+    let i: ?u32 = sig.types.params[0].type.base().named_index()
+    if i == null {
+        return null
+    }
+    let generic: ?u32 = input.types.row(i).generic
+    if generic == null {
+        return null
+    }
+    return "${input.types.type_name(checked::Type.of_named(generic))}.${sig.short}"
+}
+
+// Zig reads an installed iterator's declared signature: the item of a
+// generic owner's iterator is its template, as `MapEntry<K, V>`.
+fn (types: TypeStore).template_of(t: checked::Type) checked::Type {
+    let i: ?u32 = t.base().named_index()
+    if i == null {
+        return t
+    }
+    let generic: ?u32 = types.row(i).generic
+    if generic == null {
+        return t
+    }
+    return checked::Type.of_named(generic)
+}
+
+// Zig's clone blocker counts a slice or interface field as no copy.
+fn (w: mut BodyWorkspace)->item_no_copy(types: TypeStore, t: checked::Type) bool!BodyError {
+    let found: ?u32!BodyError = w->clone_blocker(types, t)
+    if found.error != null {
+        if w.refused != "a clone whose field is a slice or interface" {
+            return BodyError.OutsideSlice
+        }
+        w.refused = ""
+        return true
+    }
+    return found != null
+}
+
+// An iterator reads its receiver: a call written with `->` is shown with `.`.
+fn read_call_text(source: diag::Source, arena: ast::Arena, node: ast::ExprRef, twin: bool) String {
+    let e: ast::Expr = arena.expr(node)
+    let text: String = source_of(source, arena, node)
+    match e.kind {
+        ast::ExprKind.MethodCall => {
+            if e.kind.arrow && !twin {
+                let object: ast::Expr = arena.expr(e.kind.object)
+                let head: String = source.text[usize(e.start)..<usize(object.end)]
+                let rest: String = source.text[usize(e.kind.name.start)..<usize(e.end)]
+                return "${head}.${rest}"
+            }
+        }
+        _ => {}
+    }
+    return text
 }
 
 fn (w: mut BodyWorkspace)->start_iterator(
@@ -207,7 +299,16 @@ fn (w: mut BodyWorkspace)->iterator_ready(
         LoopItem{ list: header, role: ItemRole.Yielded, other: other, .. },
         mut diagnostics,
     )
-    try w->iterator_item_origin(mut out, arena, input, header, call, item, expr.type)
+    try w->iterator_item_origin(
+        mut out,
+        arena,
+        input,
+        state.node.start,
+        header,
+        call,
+        item,
+        expr.type,
+    )
     let idx: ?u32
     if position != null {
         idx = try w->loop_name(
@@ -254,15 +355,14 @@ fn (w: mut BodyWorkspace)->end_iterator(
         w.refused = "an iterator pass using a checked form outside the capture walk"
         return BodyError.OutsideSlice
     }
-    // Scalar arguments read a value, but the loop still holds a named
-    // argument to its end. The captured writes tell whether we need that
-    // diagnostic, which also needs the source place of the write.
+    // The loop holds its arguments: a write had its error where it was
+    // made. A move of one needs the frozen check of moves.
     for operand in out.item_run(pass.call.args) {
         let arg: checked::ExprKind = out.expr(operand).kind
         match arg {
             checked::ExprKind.Local => {
                 for capture in found {
-                    if capture.local == arg.local && (capture.uses.write || capture.uses.move) {
+                    if capture.local == arg.local && capture.uses.move {
                         w.refused = "an iterator pass changing a place held by its header"
                         return BodyError.OutsideSlice
                     }
@@ -280,4 +380,86 @@ fn (w: mut BodyWorkspace)->end_iterator(
     }
     w.outline = pass.occurrence + 1
     return sealed
+}
+
+fn (w: mut BodyWorkspace)->iterator_item_type(
+    input: BodyInput,
+    callee: Callee,
+    t: checked::Type,
+) !BodyError {
+    if callee.twin || callee.place != checked::ResultPlace.None {
+        w.refused = "a loop over an iterator giving writable places"
+        return BodyError.OutsideSlice
+    }
+    if callee.view == null && input.types.loop_item_view(t) {
+        w.refused = "a loop over an iterator yielding owned items"
+        return BodyError.OutsideSlice
+    }
+    if (callee.view != null && callee.view != 0) || !input.loop_item(t) {
+        w.refused = "a loop over an iterator with unsupported item storage or view origin"
+        return BodyError.OutsideSlice
+    }
+    for formal in callee.types.params {
+        if formal.writable || formal.owned || (callee.view == null && !scalar(formal.type)) {
+            w.refused = "a loop over an iterator with an unsupported formal"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+// The receiver and the arguments are worked out once and held to the
+// loop's end, as Zig's frozen paths: a place an argument names, and what
+// a view argument lies in. A view item lies where its receiver does.
+fn (w: mut BodyWorkspace)->iterator_item_origin(
+    out: mut checked::Bodies,
+    arena: ast::Arena,
+    input: BodyInput,
+    loop_at: u32,
+    header: ast::ExprRef,
+    call: checked::Call,
+    item: ?u32,
+    t: checked::Type,
+) !BodyError {
+    let written: ast::Expr = arena.expr(header)
+    for k in 0..<call.args.count {
+        let value: checked::ExprId = out.item_run(call.args)[usize(k)]
+        let place: ?ReferencePlace = reference_place(out, value)
+        if place != null {
+            w->hold_run(
+                mut out,
+                LoopHold{
+                    local: place.local,
+                    path: out->add_steps(place.path),
+                    at: loop_at,
+                    header: checked::Span{ start: written.start, end: written.end },
+                    backing: null,
+                    writable: false,
+                    iterated: true,
+                },
+            )
+            continue
+        }
+        let term: checked::Expr = out.expr(value)
+        match term.kind {
+            checked::ExprKind.Int, checked::ExprKind.Bool, checked::ExprKind.String => continue
+            _ => {}
+        }
+        if !scalar(term.type) {
+            w.refused = "an iterator argument computed into storage the loop must hold"
+            return BodyError.OutsideSlice
+        }
+    }
+    if (
+        item != null
+        && w.seal.call_result_mode(call) == checked::Mode.ReadView
+        && input.types.loop_item_view(t)
+    ) {
+        let origin: ast::ExprRef
+        let form: ast::ExprKind = written.kind
+        match form {
+            ast::ExprKind.MethodCall => origin = form.object
+            _ => origin = call_args(arena, header)[0]
+        }
+        w->item_view(mut out, arena, origin, item, out.item_run(call.args)[0], null, false)
+    }
 }
