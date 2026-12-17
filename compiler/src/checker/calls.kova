@@ -446,9 +446,15 @@ fn (input: BodyInput).passes(t: checked::Type, param: bool) bool {
     )
 }
 
-/// Read-only record operands are whole locals or local field paths. They
-/// use the ordinary expression check and the existing read-view call edge.
-fn (input: BodyInput).plain_record_argument(callee: ?Callee, t: checked::Type) bool {
+/// Shapes with a checked copy path and no ownership to transport. An
+/// optional record, nested optional or fallible result is a separate shape.
+fn (input: BodyInput).plain_call_value(t: checked::Type) bool {
+    return input.plain_tagged(t) || (input.record_row(t) != null && input.plain_type(t))
+}
+
+/// Fixed, non-iterator signatures with no result borrow use the ordinary
+/// value path for these call results and their read-only arguments.
+fn (input: BodyInput).fixed_plain_value(callee: ?Callee, t: checked::Type) bool {
     return (
         callee != null
         && callee.kind == SignatureKind.Declared
@@ -456,9 +462,38 @@ fn (input: BodyInput).plain_record_argument(callee: ?Callee, t: checked::Type) b
         && callee.view == null
         && callee.place == checked::ResultPlace.None
         && !callee.iterator_
-        && input.record_row(t) != null
-        && input.plain_type(t)
+        && input.plain_call_value(t)
     )
+}
+
+/// Recognize a fresh named call without relying on sealing having succeeded
+/// earlier in this body. A call through a local has no named signature here.
+fn (input: BodyInput).plain_named_result(
+    src: diag::Source,
+    arena: ast::Arena,
+    written: ast::ExprRef,
+    value: checked::Expr,
+) bool {
+    let node: ast::ExprRef = written.strip_parens(arena)
+    match arena.expr(node).kind {
+        ast::ExprKind.Call => {
+            match value.kind {
+                checked::ExprKind.Call => {
+                    let call: checked::Call = value.kind.call
+                    let callee: ?Callee = input.callee(src, arena, node, CallRef.Named)
+                    return (
+                        call.through == null
+                        && callee != null
+                        && call.func == callee.slot
+                        && input.fixed_plain_value(callee, value.type)
+                    )
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return false
 }
 
 /// Resolve the call `node`, by a name, and report what is wrong before its
@@ -668,7 +703,7 @@ fn (w: mut BodyWorkspace)->call_target(
             !input.passes(p.type, true)
             && input.types.capability(p.type) == null
             && !(task && (input.plain_type(p.type) || p.type == checked::STRING))
-            && !(w.open_groups.len() == 0 && !task && input.plain_record_argument(callee, p.type))
+            && !(w.open_groups.len() == 0 && !task && input.fixed_plain_value(callee, p.type))
             && !(
                 callee != null
                 && callee.view == null
@@ -779,6 +814,7 @@ fn (w: mut BodyWorkspace)->call_target(
             )
             && !record_result
             && !mutex_result
+            && !(!task && input.fixed_plain_value(callee, result))
             && !(task && input.types.capability(result) != null)
             && !target.stream_result(line, result)
         ) {
@@ -1919,10 +1955,12 @@ fn (w: mut BodyWorkspace)->call_argument(
     } else if (
         w.open_groups.len() == 0
         && !w.is_task(call.node)
-        && input.plain_record_argument(callee, p.type)
+        && !input.passes(p.type, true)
+        && input.fixed_plain_value(callee, p.type)
         && reference_place(out, v) == null
+        && !input.plain_named_result(src, arena, past_own(arena, written), operand)
     ) {
-        w.refused = "a read-only plain record argument other than a local or its field"
+        w.refused = "a read-only aggregate argument other than a local, its field or a plain call result"
         return BodyError.OutsideSlice
     }
     rest.ok = rest.ok && call_operand_ok(diags, call.arg_errors)
@@ -2310,7 +2348,8 @@ fn (w: mut BodyWorkspace)->mismatch(
     let plain_records: bool = (
         !p.owned
         && !p.writable
-        && input.plain_record_argument(callee, expected)
+        && record != null
+        && input.fixed_plain_value(callee, expected)
         && input.record_row(t) != null
         && input.plain_type(t)
     )

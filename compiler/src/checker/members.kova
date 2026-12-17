@@ -7,105 +7,57 @@
 //! attached functions as the fix.
 //!
 //! The records this slice reads members of are the package's plain data
-//! that implements no interface but the file's, with fields that are
-//! integers, `bool`s, fixed scalar arrays or such records. A field read is an index into its
-//! record's fields; a call on a value passes the value first. A value of an
-//! interface of the file has the functions of its table and no field.
+//! that implements no interface but the file's, with supported scalar,
+//! tagged, fixed scalar array or record fields. A field read is an index
+//! into its record's fields; a call on a value passes the value first.
+//! A value of an interface of the file has the functions of its table and no field.
 
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
 /// The record of the package a value of `t` is, when this slice reads its
-/// members: its row's index.
+/// members. A checked member is a field ordinal; it needs no byte offset.
 fn (input: BodyInput).member_index(t: checked::Type) ?u32 {
-    if input.member_layout(t) == null {
+    let root: ?u32 = t.named_index()
+    if root == null {
         return null
     }
-    return t.named_index()
-}
-
-/// A record on the path of a layout walk: its fields before `next` are laid
-/// out in `at`.
-struct LayoutStep {
-    row: u32,
-    next: usize,
-    at: checked::Layout,
-}
-
-/// The layout of `t` when it is a record this slice reads members of: plain
-/// data with scalar fields, fixed scalar arrays or nested records of the
-/// same shape; null for other types. A record is laid out after the records
-/// its fields hold, on a worklist, as records nest as deep as the source
-/// writes them. One held in itself, an error of its declaration, is none.
-fn (input: BodyInput).member_layout(t: checked::Type) ?checked::Layout {
     let c: ?ForeignLayout = input.types.record_layout(t)
     if c != null {
-        return c.layout
+        if c.layout == null {
+            return null
+        }
+        return root
     }
+    // The ownership check already refuses indirect fields and by-value cycles.
     if !input.plain_type(t) {
         return null
     }
-    let root: ?u32 = t.named_index()
-    if root == null {
-        panic("a record with no row")
-    }
-    var done = Map<u32, checked::Layout>.new()
-    var path = List<LayoutStep>.from([LayoutStep{ row: root, next: 0, at: EMPTY }])
-    for path.len() > 0 {
-        let k: usize = path.len() - 1
-        let step: LayoutStep = path[k]
-        let fields: []Field = input.types.row(step.row).fields
-        if step.next == fields.len() {
-            path->pop()
-            let laid: checked::Layout = padded(step.at)
-            if path.len() == 0 {
-                return laid
+    var seen = Set<u32>.new()
+    var pending = List<u32>.from([root])
+    for let row = pending->pop() {
+        if seen.contains(row) {
+            continue
+        }
+        seen->add(row)
+        for field in input.types.row(row).fields {
+            let ty: checked::Type = field.type
+            if (scalar(ty) && scalar_layout(ty) != null) || input.plain_tagged(ty) {
+                continue
             }
-            done->put(step.row, laid)
-            path[k - 1].at = then(path[k - 1].at, laid)
-            path[k - 1].next += 1
-            continue
-        }
-        let field: checked::Type = fields[step.next].type
-        let number: ?checked::Layout = scalar_layout(field)
-        if scalar(field) && number != null {
-            path[k].at = then(step.at, number)
-            path[k].next += 1
-            continue
-        }
-        if input.types.scalar_array(field) {
-            let row: TypeRow = input.types.row(field.named_index() ?? 0)
-            let count: u64 = row.array ?? 0
-            let item: ?checked::Layout = scalar_layout(row.args[0])
-            if item == null || fields[step.next].is_indirect {
+            let item: ?checked::Type = input.types.array_item(ty)
+            if item != null && scalar(item) && scalar_layout(item) != null {
+                continue
+            }
+            let inner: ?u32 = ty.named_index()
+            if inner == null || !input.plain_type(ty) {
                 return null
             }
-            path[k].at = then(step.at, array_layout(count, item))
-            path[k].next += 1
-            continue
+            pending->push(inner)
         }
-        if !input.plain_type(field) {
-            return null
-        }
-        let inner: ?u32 = field.named_index()
-        if inner == null {
-            panic("a record with no row")
-        }
-        let known: ?checked::Layout = done.get(inner)
-        if known != null {
-            path[k].at = then(step.at, known)
-            path[k].next += 1
-            continue
-        }
-        for on in path {
-            if on.row == inner {
-                return null
-            }
-        }
-        path->push(LayoutStep{ row: inner, next: 0, at: EMPTY })
     }
-    panic("a layout walk ran past its path")
+    return root
 }
 
 /// The function type row `t` is; null for any other type.
@@ -409,8 +361,12 @@ fn (w: mut BodyWorkspace)->field_read(
                     }
                     _ => ordinary_call = false
                 }
-                if ordinary_call && w.place_calls.get(v.index) == null {
-                    w.refused = "a member of a call result other than a fixed writable place"
+                if (
+                    ordinary_call
+                    && w.place_calls.get(v.index) == null
+                    && !input.plain_named_result(src, arena, e.kind.object, out.expr(v))
+                ) {
+                    w.refused = "a member of a call result other than a fixed writable place or a fresh plain record"
                     return BodyError.OutsideSlice
                 }
             }
@@ -671,7 +627,7 @@ fn (w: mut BodyWorkspace)->member_field(
         }
     }
     if s == null {
-        w.refused = "a field of a value other than a record of plain data whose fields are integers, `bool`s or such records"
+        w.refused = "a field of a record outside the supported plain data or owning-part slice"
         return BodyError.OutsideSlice
     }
     let c: ?ForeignLayout = input.types.record_layout(t)
