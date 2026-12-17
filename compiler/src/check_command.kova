@@ -1,0 +1,523 @@
+//! Command boundary for a cold check. The installed declarations image is a
+//! bootstrap input; no check runs the compiler that produced it.
+
+import std
+import std::env
+import std::fs
+import std::mem
+import std::path
+import std::stderr
+import std::stdout
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::lexer
+import kova_selfhost::package
+import kova_selfhost::parser
+import kova_selfhost::std_assets
+import kova_selfhost::store
+
+/// Distinct from a diagnostic (1) and a usage error (2).
+const UNPORTED: u8 = 3
+
+pub fn check_command(args: []String, io: std::Io) u8 {
+    var target = CheckTarget{ .. }
+    var given: ?String = null
+    for arg in args {
+        if arg == "--release" {
+            target.release = true
+        } else if arg == "--fixes" {
+            target.fixes = true
+        } else if arg == "--no-cache" {
+            continue
+        } else if arg.starts_with("-") {
+            return refuse("check option `${arg}`", "command line", io)
+        } else if given != null {
+            stderr::print("usage: kova check [--release] [--no-cache] [path]\n", io)
+            return 2
+        } else {
+            given = arg.clone()
+        }
+    }
+    let input: String = own given ?? "."
+    let status: u8!std::IoError = target->resolve_and_check(input, io)
+    if status.error != null {
+        let failure: host::FileFailure = host::FileFailure.at(
+            host::Doing.ReadPackage{ path: input.clone() },
+            status.error,
+        )
+        stderr::print("${failure.message("check")}\n", io)
+        return 1
+    }
+    return status
+}
+
+struct CheckTarget {
+    release: bool = false,
+    fixes: bool = false,
+    dir: String = "",
+    stem: ?String = null,
+    banner: bool = false,
+}
+
+fn refuse(reason: String, site: String, io: std::Io) u8 {
+    stderr::print("unported: ${reason} at ${site}\n", io)
+    return UNPORTED
+}
+
+fn (t: mut CheckTarget)->resolve_and_check(input: String, io: std::Io) u8!std::IoError {
+    let info: ?fs::Stat = try fs::stat(input, io)
+    if info == null {
+        return std::IoError.NotFound
+    }
+    let folder: bool = info.kind == fs::Kind.Dir
+    let filename: String = path::basename(input)
+    if !folder && (info.kind != fs::Kind.File || !filename.ends_with(".kova")) {
+        stderr::print(
+            "error: `${input}` is not a `.kova` source file; select a `.kova` file or the package directory\n",
+            io,
+        )
+        return 1
+    }
+    let from: String = input_dir(input, folder)
+    let absolute: ?String = try fs::realpath(from, io)
+    if absolute == null {
+        return std::IoError.NotFound
+    }
+    let nearest: ?String = try nearest_manifest(absolute, io)
+    if path_in_fixture(absolute) || path_in_fixture(input) {
+        return refuse("testdata target routing", input, io)
+    }
+    if nearest != null {
+        let relative: String = absolute[nearest.len()..].trim_prefix("/")
+        if (
+            (folder && relative != "")
+            || relative == "src"
+            || relative.starts_with("src/")
+            || relative == "cmd"
+            || relative.starts_with("cmd/")
+        ) {
+            return refuse("focused package target", input, io)
+        }
+        if folder {
+            let cwd: ?String = try fs::realpath(".", io)
+            t.banner = cwd != nearest
+        }
+    }
+    t.dir = from.clone()
+    if !folder {
+        let suffix: String
+        if filename.ends_with(".test.kova") {
+            suffix = ".test.kova"
+        } else {
+            suffix = ".kova"
+        }
+        let stem: String = filename[..<(filename.len() - suffix.len())]
+        if stem == "" || stem == "." || stem == ".." {
+            stderr::print(
+                "error: `${input}` needs a file name before `${suffix}`, as in `hello${suffix}`\n",
+                io,
+            )
+            return 1
+        }
+        t.stem = stem.clone()
+    } else if nearest == null {
+        stderr::print(
+            "error: no `kova.toml` at or above `${input}`; name a file (for example `kova check hello.kova`) or run `kova init`\n",
+            io,
+        )
+        return 1
+    }
+    return try t.check(input, absolute, io)
+}
+
+fn input_dir(input: String, folder: bool) String in input {
+    if folder {
+        return input
+    }
+    let dir: String = path::dirname(input)
+    if dir == "" {
+        return "."
+    }
+    return dir
+}
+
+fn nearest_manifest(absolute: String, io: std::Io) ?String!std::IoError {
+    var dir: String = absolute.clone()
+    for {
+        if try fs::stat(package::join(dir, "kova.toml"), io) != null {
+            return dir
+        }
+        let above: String = path::dirname(dir)
+        if above == dir || above == "" {
+            return null
+        }
+        dir = above.clone()
+    }
+}
+
+fn path_in_fixture(p: String) bool {
+    return (
+        p.contains("/testdata/")
+        || p.starts_with("testdata/")
+        || p.ends_with("/testdata")
+        || p == "testdata"
+    )
+}
+
+fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::IoError {
+    var selection = diag::DiagnosticList.capturing_lines()
+    let local: package::Local
+    let stem: ?String = t.stem
+    if stem != null {
+        let files: List<package::File> = try package::standalone_files(t.dir, stem, io)
+        for f in files {
+            let resolved: ?String = try fs::realpath(package::join(t.dir, f.path), io)
+            if resolved != null && path_in_fixture(path::dirname(resolved)) {
+                return refuse("testdata target routing", f.path, io)
+            }
+        }
+        local = package::Local{ files: own files, .. }
+    } else {
+        var layout = package::Layout.new()
+        local = try package::local_files(
+            t.dir,
+            package::Programs.All,
+            mut layout,
+            mut selection,
+            io,
+        )
+    }
+    let manifest: ?package::Manifest = local.manifest
+    if local.files.len() == 0 {
+        if selection.items.len() != 0 {
+            t.announce(manifest, absolute, io)
+            var shown = ""
+            selection->render_captured(mut shown)
+            try stdout::print(shown, io)
+            return 1
+        }
+        return refuse("empty package reporting", input, io)
+    }
+    if selection.items.len() != 0 {
+        return refuse("combined package layout and source diagnostics", input, io)
+    }
+    if manifest != null {
+        if manifest.requires.len() != 0 {
+            return refuse("package dependency checking", "kova.toml:1:1", io)
+        }
+        if manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0 {
+            return refuse("C manifest inputs", "kova.toml:1:1", io)
+        }
+    }
+    var trial = CheckTrial{
+        input: CheckInput{
+            dir: t.dir.clone(),
+            local: own local,
+            release: t.release,
+            report_format: t.release,
+            inputs: SourceInputs.new(),
+        },
+        ..
+    }
+    let checked_: CheckAttempt = trial.input.run(io)
+    match checked_ {
+        CheckAttempt.ReadFailed => return checked_.cause
+        CheckAttempt.Refused => return show_gap(checked_.gap, io)
+        CheckAttempt.Checked => {
+            var snapshot: FixSnapshot = own checked_.snapshot
+            for d in snapshot.diags {
+                if d.verify_edit == diag::VerifyEdit.NumericCast && d.edit.len() != 0 {
+                    return refuse(
+                        "numeric cast fix verification",
+                        "${d.file}:${d.line}:${d.col}",
+                        io,
+                    )
+                }
+            }
+            for change in checked_.rewrites {
+                if (
+                    trial.input.inputs->record_rewrite(change.name, change.text.clone()).error
+                    != null
+                ) {
+                    panic("initial rewrites recorded on a second check")
+                }
+            }
+            let replay: String!FixError = snapshot->check_fixes(
+                mut trial,
+                FixOptions{ report: t.fixes, release: t.release },
+                io,
+            )
+            let gap: ?checker::CheckGap = trial.gap
+            if gap != null {
+                return show_gap(gap, io)
+            }
+            if replay.error != null {
+                return refuse("isolated fix replay", input, io)
+            }
+            if t.release {
+                for d in mut snapshot.diags {
+                    d.warning = false
+                }
+            }
+            t.announce(trial.input.local.manifest, absolute, io)
+            let rewrites: []SourceRewrite = checked_.rewrites
+            let written: !host::FileFailure = write_sources(t.dir, rewrites, std::Stop.new(), io)
+            if written.error != null {
+                stderr::print("${written.error.message("check")}\n", io)
+                return 1
+            }
+            var output = ""
+            for change in rewrites {
+                output->append("formatted  ${change.name}\n")
+            }
+            diag::render(mut output, mut snapshot.diags, snapshot.sources)
+            output->append(replay)
+            try stdout::print(output, io)
+            return u8(checker::has_error(snapshot.diags))
+        }
+    }
+}
+
+fn (t: CheckTarget).announce(manifest: ?package::Manifest, absolute: String, io: std::Io) {
+    if t.banner && manifest != null {
+        stderr::print("package ${manifest.name} at ${absolute}\n", io)
+    }
+}
+
+fn show_gap(gap: checker::CheckGap, io: std::Io) u8 {
+    return refuse(gap.reason, "${gap.file}:${gap.at.line}:${gap.at.col}", io)
+}
+
+struct CheckTrial implements EditRechecker {
+    input: CheckInput,
+    gap: ?checker::CheckGap = null,
+}
+
+fn (trial: mut CheckTrial)->recheck(
+    inputs: SourceInputs,
+    io: std::Io,
+) ?FixSnapshot!host::FileFailure {
+    trial.input.report_format = true
+    trial.input.inputs.replaced = inputs.replaced.clone()
+    let tried: CheckAttempt = trial.input.run(io)
+    match tried {
+        CheckAttempt.Checked => return tried.snapshot
+        CheckAttempt.Refused => {
+            trial.gap = tried.gap.clone()
+            return null
+        }
+        CheckAttempt.ReadFailed => {
+            return host::FileFailure.at(
+                host::Doing.ReadPackage{ path: trial.input.dir.clone() },
+                tried.cause,
+            )
+        }
+    }
+}
+
+struct CheckInput {
+    dir: String,
+    local: package::Local,
+    release: bool,
+    report_format: bool,
+    inputs: SourceInputs,
+}
+
+enum CheckAttempt {
+    Checked {
+        snapshot: FixSnapshot,
+        rewrites: List<SourceRewrite>,
+    },
+    Refused {
+        gap: checker::CheckGap,
+    },
+    ReadFailed {
+        cause: std::IoError,
+    },
+}
+
+fn check_refusal(file: String, reason: own String) CheckAttempt {
+    return CheckAttempt.Refused{
+        gap: checker::CheckGap{
+            reason: own reason,
+            file: file.clone(),
+            at: diag::LineCol{ line: 1, col: 1 },
+        },
+    }
+}
+
+fn (input: CheckInput).run(io: std::Io) CheckAttempt {
+    let attempt: CheckAttempt!checker::RowError = check_with_library(
+        installed_std(io),
+        input,
+        CheckInput.attempt,
+        io,
+    )
+    if attempt.error != null {
+        return check_refusal(input.dir, "std library reading")
+    }
+    return attempt
+}
+
+fn (input: CheckInput).attempt(
+    stdlib: own ?checker::Prefix,
+    io: std::Io,
+) CheckAttempt!checker::RowError {
+    if stdlib == null {
+        return check_refusal(
+            input.dir,
+            "source std library; supply a matching installed std prefix and KOVA_SELFHOST_STD_SOURCE",
+        )
+    }
+    let read: Read!std::IoError = read_sources_with(
+        input.dir,
+        input.local.files,
+        input.local,
+        [],
+        false,
+        input.inputs,
+        io,
+    )
+    if read.error != null {
+        return CheckAttempt.ReadFailed{ cause: read.error }
+    }
+    var sources: List<diag::Source> = own read.sources
+    for i in 0..<sources.len() {
+        sources[i].source_index = i
+    }
+    var reports = diag::DiagnosticList{ .. }
+    let parsed: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources,
+        checker::Reading{ .. },
+        mut reports,
+        io,
+    )
+    if parsed.error != null {
+        return check_refusal(input.dir, "front end could not retain a source tree")
+    }
+    var units: List<checker::Unit> = own parsed
+    var rewrites = List<SourceRewrite>.new()
+    var formatter = parser::FormatWorkspace.new()
+    for u in mut units {
+        if u.src.is_program() {
+            return check_refusal(u.src.name, "cmd program admission")
+        }
+        if diagnosed(reports.items, u.src.name) {
+            continue
+        }
+        var lexed: lexer::Lexed = lexer::tokenize(u.src.text)
+        let formatted: parser::Outcome = formatter->checked(mut u.src, u.file, mut lexed, io)
+        match formatted {
+            parser::Outcome.Unchanged => {}
+            parser::Outcome.Changed => {
+                if input.report_format {
+                    report_unformatted(u.src, formatted.src.text, mut reports)
+                } else {
+                    let name: String = u.src.name
+                    rewrites->push(
+                        SourceRewrite{
+                            sub_path: name.clone(),
+                            name: name.clone(),
+                            text: formatted.src.text.clone(),
+                        },
+                    )
+                    // Only text and its dependent spans change; package metadata
+                    // still belongs to the selected unit.
+                    var updated: diag::Source = own formatted.src
+                    updated.root = u.src.root
+                    updated.package = u.src.package
+                    u.src = own updated
+                    u.file = own formatted.file
+                }
+            }
+            parser::Outcome.Bug => return check_refusal(u.src.name, "formatter guard")
+        }
+    }
+    let request = checker::Request{
+        purpose: checker::Purpose.Errors,
+        std_modules: stdlib.std_files().modules().clone(),
+        packages: own read.packages,
+        ..
+    }
+    let gap: ?checker::CheckGap = try checker::check_package(
+        mut units,
+        request,
+        input.release,
+        own stdlib,
+        mut reports,
+        io,
+    )
+    if gap != null {
+        return CheckAttempt.Refused{ gap: gap.clone() }
+    }
+    for i in 0..<units.len() {
+        sources[i] = mem::replace(mut units[i].src, diag::Source.empty())
+    }
+    diag::sort(mut reports.items)
+    diag::drop_hidden(mut reports.items)
+    return CheckAttempt.Checked{
+        snapshot: FixSnapshot{ diags: own reports.items, sources: own sources, .. },
+        rewrites: own rewrites,
+    }
+}
+
+fn diagnosed(items: []diag::Diagnostic, file: String) bool {
+    for d in items {
+        if d.file == file {
+            return true
+        }
+    }
+    return false
+}
+
+/// The bootstrap install supplies the trusted Zig-built image and the exact
+/// std source list it used to number files and header slots. Reading its own
+/// stamp is not a substitute for computing the build identity once self-host
+/// can produce the library. The usual sidecar location is the default.
+fn installed_std(io: std::Io) ?checker::Prefix {
+    if env::get("KOVA_INTERNAL_NO_STD_PREFIX_IMAGE", io) != null {
+        return null
+    }
+    let dir: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    if dir == null {
+        return null
+    }
+    var file: ?String = env::get("KOVA_SELFHOST_STD_PREFIX", io)
+    if file == null {
+        file = std_assets::installed_path(std_assets::PREFIX_IMAGE, io)
+    }
+    if file == null {
+        return null
+    }
+    let file_bytes: String!std::IoError = package::read_file(file, io)
+    if file_bytes.error != null {
+        return null
+    }
+    let bytes: String = own file_bytes
+    let stamp: ?store::Key = std_assets::recorded_stamp(bytes)
+    if stamp == null {
+        return null
+    }
+    let entries: fs::Walk!std::IoError = fs::Walk.open(dir, io)
+    if entries.error != null {
+        return null
+    }
+    var walk: fs::Walk = own entries
+    var paths = List<String>.new()
+    for {
+        let e: ?fs::WalkEntry!std::IoError = walk->next(io)
+        if e.error != null {
+            return null
+        }
+        if e == null {
+            break
+        }
+        paths->push(e.path.trim_prefix("${dir.trim_suffix("/")}/").clone())
+    }
+    let opened: checker::Prefix!checker::RowError = checker::Prefix.read(own bytes, stamp, paths)
+    if opened.error != null {
+        return null
+    }
+    return opened
+}

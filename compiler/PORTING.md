@@ -1,6 +1,6 @@
 # Porting Kova's compiler
 
-The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds the `kova_format` command, not the full compiler. It uses the repository's [licence](../LICENSE).
+The lexer, syntax tree, parser, document printer and formatter mirror the Zig front end at `666185402`, with the omissions below. This package builds `kova_format` and a cold `kova check`, not the full compiler. It uses the repository's [licence](../LICENSE).
 
 From the repository root:
 
@@ -16,6 +16,23 @@ zig-out/bin/kova test compiler/
 ```
 
 Run `compiler/kova-out/dev/kova_format <source>` to write formatted bytes to stdout without changing the file. Use `--std` before the source path for standard-library syntax.
+
+## Cold `check`
+
+Build just the command and give it the installed declarations image and the matching std source directory:
+
+```sh
+zig-out/bin/kova build compiler/cmd/kova
+export KOVA_SELFHOST_STD_PREFIX="$PWD/zig-out/bin/kova-runtime/std-prefix.image"
+export KOVA_SELFHOST_STD_SOURCE="$PWD/lib/std"
+compiler/kova-out/dev/kova check tests/cases/native/dev_core_overflow/main.kova
+```
+
+The command line is `kova check [--release] [--fixes] [path]`. `--out-dir=DIR` on the build puts the executable at `DIR/kova`. Without `KOVA_SELFHOST_STD_PREFIX`, it looks in `kova-runtime/` next to itself. Use the Zig-built image for this host and its matching std sources: the image is a trusted bootstrap input, not a self-hosted check of the library. `--no-cache` is accepted; this path is always cold.
+
+The command reads standalone files and whole manifest packages. It parses their sources, checks imports and admitted declarations, and visits every admitted body, even if not called. It renders diagnostics and runs supported fixes on in-memory overlays; it commits formatting writes only after the attempt is supported. On an unported form or route it prints `unported: … at …` to stderr and returns 3, not the status of a successful or diagnosed check. It discards the attempt on prefix row damage and refuses the source-std route until a source library producer is available.
+
+The cold path admits ordinary scalar signatures, parameterless tests and single-file constants. It refuses open declaration forms, unported bodies and fact forms, focused targets, dependency and C checking, unresolved name fixes and usage analysis, local type insertion and numeric-cast fix verification. In development it refuses errors in non-entry functions until it can determine whether the function is reached and the error should be a warning. It does not implement `--apply`, batch checks or caches.
 
 The changes since `8847a3f42` are:
 

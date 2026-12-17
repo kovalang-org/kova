@@ -1,0 +1,495 @@
+//! Cold check of a package against an installed library. Refusals describe
+//! boundaries that the command cannot check yet, not errors in the program.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::std_assets
+
+pub struct CheckGap {
+    pub reason: String,
+    pub file: String,
+    pub at: diag::LineCol,
+}
+
+pub fn CheckGap.of(src: diag::Source, offset: u32, reason: own String) CheckGap {
+    return CheckGap{ reason: own reason, file: src.name.clone(), at: src.line_col(offset) }
+}
+
+struct PackageJob {
+    unit: usize,
+    decl: usize,
+    span: checked::Span,
+    is_main: bool = false,
+    test_: bool = false,
+    slot: u32,
+    callee: ?Callee = null,
+}
+
+/// Checks every admitted body, including bodies not reached by `main`. The
+/// library and type store have one owner throughout. A caller publishes no
+/// diagnostics if the attempt encounters an unported form or damaged image.
+pub fn check_package(
+    units: mut List<Unit>,
+    request: Request,
+    release: bool,
+    prefix: own Prefix,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) ?CheckGap!RowError {
+    var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
+    let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
+    var types = TypeStore.new(own prefix)
+    var jobs = List<PackageJob>.new()
+    var function_names = Names.over(std_assets::PrefixSection.ByName)
+    var module_id = Map<String, usize>.new()
+    var by_module = List<List<usize>>.new()
+    var test_ordinal: u32 = 0
+    var usage_gap: ?CheckGap = null
+    var constants = Set<String>.new()
+    var test_names = Set<String>.new()
+    // The declarations needed by bodies are collected before any body is
+    // checked. Until full admission lands, don't construct partial rows for
+    // declarations whose rules aren't applied here.
+    for k, u in units {
+        for imp in u.file.imports {
+            if imp.path == "c" {
+                return CheckGap.of(u.src, imp.start, "C header checking")
+            }
+            if usage_gap == null {
+                usage_gap = CheckGap.of(u.src, imp.start, "unused import analysis")
+            }
+        }
+        for i, d in u.file.decls {
+            match d {
+                ast::Decl.Func => {
+                    let f: ast::Fn = d.value
+                    let reason: ?String = function_gap(u.src, f)
+                    if reason != null {
+                        return CheckGap.of(u.src, f.start, reason.clone())
+                    }
+                    let short: String = f.name.text(u.src)
+                    let main_: bool = short == "main" && (u.src.root || u.src.is_program())
+                    let slot: u32 = first_slot + u32(jobs.len())
+                    let previous: ?u32 = try function_names->claim(
+                        types.installed(),
+                        key_of(u.src.prefix(), short),
+                        slot,
+                    )
+                    if previous != null {
+                        return CheckGap.of(u.src, f.name.start, "duplicate function declarations")
+                    }
+                    let sig: SignatureTypes = signature_types(
+                        f,
+                        u.src,
+                        u32(k),
+                        [],
+                        mut declared,
+                        main_,
+                        mut types,
+                        mut diags,
+                    )
+                    try types.prefix_status()
+                    let known: ?usize = module_id.get(u.src.module)
+                    let m: usize = known ?? by_module.len()
+                    if known == null {
+                        module_id->put(u.src.module.clone(), m)
+                        by_module->push(List<usize>.new())
+                    }
+                    by_module[m]->push(jobs.len())
+                    jobs->push(
+                        PackageJob{
+                            unit: k,
+                            decl: i,
+                            span: checked::Span{ start: f.start, end: f.end + 1 },
+                            is_main: main_,
+                            slot: slot,
+                            callee: Callee{ slot: slot, types: own sig, short: short.clone(), .. },
+                            ..
+                        },
+                    )
+                }
+                ast::Decl.Test => {
+                    let t: ast::Test = d.value
+                    let key: String = "${u.src.module}\x00${t.name}"
+                    if !is_test_file(u.src.name) || test_names.contains(key) {
+                        return CheckGap.of(
+                            u.src,
+                            t.start,
+                            "misplaced or duplicate test declaration",
+                        )
+                    }
+                    test_names->add(own key)
+                    jobs->push(
+                        PackageJob{
+                            unit: k,
+                            decl: i,
+                            span: checked::Span{ start: t.start, end: t.end + 1 },
+                            test_: true,
+                            slot: test_ordinal,
+                            ..
+                        },
+                    )
+                    test_ordinal += 1
+                }
+                ast::Decl.Struct => {
+                    return CheckGap.of(u.src, d.value.start, "struct declaration admission")
+                }
+                ast::Decl.Enum => {
+                    return CheckGap.of(u.src, d.value.start, "enum declaration admission")
+                }
+                ast::Decl.Interface => {
+                    return CheckGap.of(u.src, d.value.start, "interface declaration admission")
+                }
+                ast::Decl.Alias => return CheckGap.of(u.src, d.value.start, "type alias admission")
+                ast::Decl.Const => {
+                    let c: ast::Const = d.value
+                    let name: String = c.name.text(u.src)
+                    if (
+                        units.len() != 1
+                        || c.exported != null
+                        || !ast::is_constant_name(name)
+                        || constants.contains(name)
+                    ) {
+                        return CheckGap.of(
+                            u.src,
+                            c.start,
+                            "multi-file, exported or conflicting constant declarations",
+                        )
+                    }
+                    constants->add(name.clone())
+                    if !c.public && usage_gap == null {
+                        usage_gap = CheckGap.of(u.src, c.name.start, "unused constant analysis")
+                    }
+                }
+                ast::Decl.Builtin => {
+                    return CheckGap.of(u.src, d.value.start, "builtin declarations")
+                }
+            }
+        }
+    }
+    var input = BodyInput{
+        span: checked::Span{ start: 0, end: 0 },
+        fact_key: checked::FactKey{ ordinal: 0, .. },
+        name: "",
+        params: List<checked::Type>.new(),
+        result: null,
+        types: own types,
+        modules: own declared.modules,
+        packages: request.packages.clone(),
+        function_names: own function_names,
+        type_names: own declared.types,
+        ..
+    }
+    for u in units {
+        input.source_modules->push(u.src.module.clone())
+    }
+    var workspace = BodyWorkspace.new()
+    if constants.len() != 0 {
+        let u: Unit = units[0]
+        var scratch = checked::Bodies.new()
+        let skipped: List<String> = workspace->check_constants(
+            mut scratch,
+            u.src,
+            u.file,
+            mut input,
+            mut diags,
+        )
+        try input.types.prefix_status()
+        if skipped.len() != 0 {
+            for c in workspace.constants.rows {
+                if c.state == ConstState.Refused {
+                    return CheckGap.of(u.src, c.name.start, skipped[0].clone())
+                }
+            }
+        }
+    }
+    var used = Set<u32>.new()
+    var module: ?String = null
+    var unit: ?usize = null
+    var typing_gap: ?CheckGap = null
+    for job in jobs {
+        let k: usize = job.unit
+        let scope: FileScope = declared.files[k]
+        if unit != k {
+            unit = k
+            let u: Unit = units[k]
+            if module != u.src.module {
+                module = u.src.module.clone()
+                input.callees = Map<String, Callee>.new()
+                input.functions = Map<String, u32>.new()
+                let m: ?usize = module_id.get(u.src.module)
+                if m != null {
+                    for j in by_module[m] {
+                        let f: PackageJob = jobs[j]
+                        let c: ?Callee = f.callee
+                        if c != null {
+                            input.callees->put(c.short.clone(), c.clone())
+                            let src: diag::Source = units[f.unit].src
+                            let d: ast::Decl = units[f.unit].file.decls[f.decl]
+                            match d {
+                                ast::Decl.Func => {
+                                    input.functions->put(
+                                        c.short.clone(),
+                                        src.line_col(d.value.name.start).line,
+                                    )
+                                }
+                                _ => panic("a function job has a function declaration")
+                            }
+                        }
+                    }
+                }
+            }
+            input.scope = scope.clone()
+            input.source_ref = SourceRef.File{ index: u32(k) }
+            input.ptr_bound = null
+            input.file_bindings->clear()
+            input.import_paths->clear()
+            for m, bind in scope.binds {
+                if bind != null {
+                    input.file_bindings->push(bind.clone())
+                    if m == usize(PTR_MODULE) {
+                        input.ptr_bound = bind.clone()
+                    }
+                }
+            }
+            for imp in u.file.imports {
+                input.import_paths->push(imp.path.clone())
+            }
+        }
+        input.span = job.span
+        input.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
+        input.is_main = job.is_main
+        input.params->clear()
+        input.result = null
+        input.name = ""
+        let callee: ?Callee = job.callee
+        if callee != null {
+            input.name = callee.short.clone()
+            for p in callee.types.params {
+                input.params->push(p.type)
+            }
+            input.result = callee.types.ret
+        } else {
+            let d: ast::Decl = units[k].file.decls[job.decl]
+            match d {
+                ast::Decl.Test => input.name = d.value.name.clone()
+                _ => panic("a test job has a test declaration")
+            }
+        }
+        let before: usize = diags.items.len()
+        var bodies = checked::Bodies.new()
+        let r: BodyOutcome!BodyError = workspace->check_deferred(
+            mut bodies,
+            mut units[k].src,
+            mut units[k].file,
+            job.decl,
+            mut input,
+            mut diags,
+            io,
+        )
+        let src: diag::Source = units[k].src
+        if r.error != null {
+            match r.error {
+                BodyError.PrefixDamage => return RowError.Malformed
+                BodyError.OutsideSlice => {
+                    let reason: String = workspace.refused
+                    if reason == "" {
+                        return CheckGap.of(src, job.span.start, "body form outside the checker")
+                    }
+                    return CheckGap.of(src, job.span.start, reason.clone())
+                }
+                BodyError.WrongDeclaration => {
+                    return CheckGap.of(src, job.span.start, "body declaration shape")
+                }
+            }
+        }
+        let outcome: BodyOutcome = r
+        match outcome {
+            BodyOutcome.Published => {
+                for d in diags.items[before..] {
+                    // Name failures can require habit rules and import fixes
+                    // that the body checker does not yet consult here.
+                    if d.name == "unknown-name" || d.name == "unknown-function" {
+                        return diagnostic_gap(d, "unresolved name and its fixes")
+                    }
+                    // In development only a reached body's errors are hard
+                    // errors. The package does not yet compute reachability.
+                    if !release && !job.is_main && !job.test_ && !d.warning {
+                        return diagnostic_gap(d, "development reachability of a body error")
+                    }
+                }
+                let gap: ?String = workspace.fact_gap
+                if gap != null {
+                    return CheckGap.of(src, job.span.start, gap.clone())
+                }
+                if typing_gap == null && workspace.typed_locals().len() != 0 {
+                    typing_gap = CheckGap.of(
+                        src,
+                        workspace.typed_locals()[0].start,
+                        "inserting inferred local types",
+                    )
+                }
+            }
+            BodyOutcome.Unparsed => {
+                // A syntax error may leave an eager body incomplete. A
+                // deferred read must have reported its error on this read.
+                if diags.items.len() == before && !has_file_error(diags.items, src.name) {
+                    return CheckGap.of(
+                        src,
+                        job.span.start,
+                        "incomplete body without a parser diagnostic",
+                    )
+                }
+            }
+        }
+        mark_calls(bodies, job, mut used)
+    }
+    try input.types.prefix_status()
+    if !has_check_error(diags.items) {
+        if usage_gap != null {
+            return usage_gap
+        }
+        for job in jobs {
+            if job.test_ || job.is_main || used.contains(job.slot) {
+                continue
+            }
+            let u: Unit = units[job.unit]
+            let decl: ast::Decl = u.file.decls[job.decl]
+            match decl {
+                ast::Decl.Func => {
+                    if !decl.value.public {
+                        return CheckGap.of(u.src, decl.value.name.start, "unused function analysis")
+                    }
+                }
+                _ => {}
+            }
+        }
+        return typing_gap
+    }
+    return null
+}
+
+// Cross-body edges establish that a private declaration is used. The full
+// usage pass must also account for stand-alone function values and recursion.
+fn mark_calls(bodies: checked::Bodies, job: PackageJob, used: mut Set<u32>) {
+    for i in 0..<bodies.expr_count() {
+        let e: checked::ExprKind = bodies.expr(checked::ExprId{ index: i }).kind
+        match e {
+            checked::ExprKind.Call => mark_call(e.call, job, mut used)
+            _ => {}
+        }
+    }
+    for i in 0..<bodies.stmt_count() {
+        let s: checked::Stmt = bodies.stmt(checked::StmtId{ index: i })
+        match s {
+            checked::Stmt.Call => mark_call(s.call, job, mut used)
+            checked::Stmt.Spawn => mark_call(s.spawn_.call, job, mut used)
+            _ => {}
+        }
+    }
+}
+
+fn mark_call(call: checked::Call, job: PackageJob, used: mut Set<u32>) {
+    if call.through == null && (job.test_ || job.slot != call.func) {
+        used->add(call.func)
+    }
+}
+
+fn diagnostic_gap(d: diag::Diagnostic, reason: own String) CheckGap {
+    return CheckGap{
+        reason: own reason,
+        file: d.file.clone(),
+        at: diag::LineCol{ line: d.line, col: d.col },
+    }
+}
+
+fn has_check_error(items: []diag::Diagnostic) bool {
+    for d in items {
+        if !d.warning && d.name != "format" {
+            return true
+        }
+    }
+    return false
+}
+
+pub fn has_error(items: []diag::Diagnostic) bool {
+    for d in items {
+        if !d.warning {
+            return true
+        }
+    }
+    return false
+}
+
+fn has_file_error(items: []diag::Diagnostic, file: String) bool {
+    for d in items {
+        if !d.warning && d.file == file {
+            return true
+        }
+    }
+    return false
+}
+
+fn function_gap(src: diag::Source, f: ast::Fn) ?String {
+    if f.type_params.len() != 0 {
+        return "generic function admission"
+    }
+    if f.owner != null || f.operator != null || f.iterator_ || f.view != null || f.place != null {
+        return "attached, operator, iterator or view signature admission"
+    }
+    if f.exported != null || f.bodyless || f.local != null || f.marks.len() != 0 {
+        return "exported, marked, local or bodyless function admission"
+    }
+    let name: String = f.name.text(src)
+    if (
+        !ast::is_snake_case(name)
+        || checked::Type.from_name(name) != null
+        || ast::capability_word(name) != null
+    ) {
+        return "function name validation"
+    }
+    if is_test_file(src.name) {
+        return "helper function declarations in test files"
+    }
+    let ret: ?ast::Name = f.ret
+    if name == "main" {
+        if !src.root && !src.is_program() {
+            return "entry point placement validation"
+        }
+        if f.params.len() != 0 || (ret != null && ret.text(src) != "u8") || f.public {
+            return "entry point signature validation"
+        }
+    }
+    var params = Set<String>.new()
+    for p in f.params {
+        let param: String = p.name.text(src)
+        if (
+            param != "_"
+            && (
+                !ast::is_snake_case(param)
+                || checked::Type.from_name(param) != null
+                || ast::capability_word(param) != null
+                || params.contains(param)
+            )
+        ) {
+            return "parameter name validation"
+        }
+        if param != "_" {
+            params->add(param.clone())
+        }
+        if p.mode != null || !scalar_signature(p.type_name.text(src)) {
+            return "parameter mode or non-scalar signature validation"
+        }
+    }
+    if ret != null && !scalar_signature(ret.text(src)) && ret.text(src) != "void" {
+        return "non-scalar result signature validation"
+    }
+    return null
+}
+
+fn scalar_signature(text: String) bool {
+    let t: ?checked::Type = checked::Type.from_name(text)
+    return t != null && (t.is_int() || t.is_float() || t == checked::BOOL)
+}
