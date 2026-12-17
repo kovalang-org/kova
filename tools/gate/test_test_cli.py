@@ -281,6 +281,7 @@ class Fast(unittest.TestCase):
                                                      str(t.ROOT / 'tools/selfhost/receipts.py')])
                 self.assertEqual(receipts.argv[6:8], [str(t.RELEASE_PREFIX / 'bin/kova'), package])
                 self.assertIn(f'-L{t.RELEASE_PREFIX / "lib"}', receipts.env['CC'])
+                self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '0')
         for path in ('compiler/cmd/kova_format/main.kova', 'compiler/PORTING.md',
                      'tools/selfhost/oracle.py', 'src/checker/body.zig'):
             with self.subTest(path=path):
@@ -295,6 +296,7 @@ class Fast(unittest.TestCase):
             receipts = steps(changed, only=only)[0]['compiler-receipts']
             self.assertEqual(receipts.argv[6], str(t.ROOT / 'zig-out/bin/kova'))
             self.assertEqual(receipts.argv[10:], ['--fit-memory'])
+            self.assertEqual(receipts.env['KOVA_SLICE_TRACE_LINES'], '1')
         planned, notes = steps(Diff(('compiler/src/checker/expr.kova',)), only='compiler-receipts')
         self.assertEqual(set(planned), {'release-build', 'compiler-build', 'compiler-receipts'})
         self.assertEqual(planned['compiler-receipts'].argv[10:], ['--fit-memory'])

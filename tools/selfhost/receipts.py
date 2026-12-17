@@ -5,7 +5,9 @@
 
 KOVA is an installed compiler (`bin/kova`, its C reader archive in `lib/` and header in `include/`) built from this
 tree's Zig sources; PACKAGE is a copy of compiler/; drivers build into OUT and recordings go under SCRATCH. CC and
-CPATH name the install's and kstash's archives and headers, as for building compiler/.
+CPATH name the install's and kstash's archives and headers, as for building compiler/. For a Debug compiler
+or one built with -Dverify-lowered, set KOVA_SLICE_TRACE_LINES=1 so the native pipeline checks trace lines
+under the same policy as KOVA. The fast check sets this for its chosen install.
 
 Every selected driver under PACKAGE/tests with a `receipt.toml` is built (all drivers by default), its programs are recorded by KOVA
 (`seam_fixtures.py`, about a tenth of a second each with an optimised compiler), and its receipt runs over them; a

@@ -872,7 +872,8 @@ def fast_plan(changed, *, filters=(), only=None, scratch=Path('<scratch>'), snap
                     [*heavy, sys.executable, '-B', str(ROOT / 'tools/selfhost/receipts.py'), binary, str(package),
                      str(COMPILER_SCRATCH / 'receipts'), str(scratch / 'receipts'), '--fit-memory', *drivers],
                     after=('compiler-build',),
-                    env=compiler_env)
+                    # Use the recording compiler's verifier policy, independently of the recorded bytes.
+                    env=dict(compiler_env, KOVA_SLICE_TRACE_LINES='0' if release else '1'))
     if 'std-check' in extra:
         # The compiler checks all of std together, including users of changed modules.
         add('std-check', extra['std-check'],
