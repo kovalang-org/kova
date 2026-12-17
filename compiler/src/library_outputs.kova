@@ -5,7 +5,6 @@ import std::fs
 import kova_selfhost::c_build
 import kova_selfhost::c_table
 import kova_selfhost::checked
-import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
 import kova_selfhost::link
@@ -39,6 +38,9 @@ pub enum LibraryAssembly {
 
 pub enum LibraryBuildError implements std::Error {
     Unsupported,
+    Preflight {
+        why: c_build::SystemLinkError,
+    },
     File {
         why: std::IoError,
     },
@@ -80,6 +82,148 @@ pub fn library_roots(p: image::Packet<image::Image>, names: link::ObjectNames) L
     return roots
 }
 
+/// Cold Linux library composition from checked headers, package slots and
+/// emitted (unaliased) fragments. The install supplies the thread runtime.
+/// This entry has no std C, checked-heap, cross or sanitizer route.
+pub fn (outputs: BuildOutputs).stage_c_library(
+    name: String,
+    machine: target::Target,
+    flags: c_build::Flags,
+    selected: own c_build::LinkOrigins,
+    module: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    bin: String,
+    batch: mut c_build::Objects,
+    io: std::Io,
+) LibraryAssembly!LibraryBuildError {
+    try outputs.check_library(name, module)
+    let route: !c_build::SystemLinkError = c_build::check_native_c_route(machine, flags, true)
+    if route.error != null || selected.side_headers.len() != 0 {
+        return LibraryBuildError.Unsupported
+    }
+    // Std C has a separate closure and installed header selection; don't
+    // treat a std header as a package's generated side input.
+    if c_build::std_c_imports(fragments).len() != 0 {
+        return LibraryBuildError.Unsupported
+    }
+    for h in module.header_rows() {
+        if h.in_std || usize(h.table) >= tables.len() {
+            return LibraryBuildError.Unsupported
+        }
+    }
+    var origins: c_build::LinkOrigins = own selected
+    let sources: c_build::BatchResult!c_build::CompileError = compile_c_sources(
+        origins.c,
+        origins.packages,
+        flags,
+        mut batch,
+        io,
+    )
+    if sources.error != null {
+        return LibraryBuildError.Preflight{ why: sources.error.link_error() }
+    }
+    var paths = List<String>.new()
+    match sources {
+        c_build::BatchResult.Made => {
+            for obj in sources.objects {
+                paths->push(obj.path.clone())
+            }
+        }
+        c_build::BatchResult.Rejected => {
+            return LibraryBuildError.Preflight{
+                why: c_build::SystemLinkError.Diagnostic{ text: own sources.text },
+            }
+        }
+    }
+    let namespaces: link::ObjectNames!c_build::SystemLinkError = batch->compile_sides(
+        flags,
+        module,
+        tables,
+        mut paths,
+        mut origins,
+        io,
+    )
+    if namespaces.error != null {
+        return LibraryBuildError.Preflight{ why: own namespaces.error }
+    }
+    var names: link::ObjectNames = own namespaces
+    let mode: host::Runtime
+    if flags.release {
+        mode = host::Runtime.Release
+    } else {
+        mode = host::Runtime.Dev
+    }
+    let installed: String = host::gnu_runtime(
+        machine.arch,
+        mode,
+        host::IoBackend.Threads,
+        host::Variant.Library,
+    )
+    let build = c_build::LinkObjects{
+        runtime: "${bin}/${installed}",
+        package_objects: own paths,
+        std_objects: List<c_build::StdObject>.new(),
+    }
+    let object: List<u8>!c_build::SystemLinkError = build.library_object(
+        origins,
+        module,
+        tables,
+        machine,
+        flags,
+        fragments,
+        mut names,
+        io,
+    )
+    if object.error != null {
+        return LibraryBuildError.Preflight{ why: own object.error }
+    }
+    let roots: List<String> = library_roots(fragments, names)
+    if roots.len() == 0 {
+        return LibraryBuildError.Unsupported
+    }
+    let own_path = "${batch.dir}/${name}.o"
+    let wrote: !std::IoError = c_build::write_link_input(own_path, object, io)
+    if wrote.error != null {
+        return LibraryBuildError.File{ why: wrote.error }
+    }
+    var libraries = List<String>.new()
+    for lib in origins.c.libs {
+        libraries->push(lib.name.clone())
+    }
+    let inputs = LibraryInputs{
+        kova_object: own own_path,
+        runtime: own build.runtime,
+        std_objects: own build.std_objects,
+        package_objects: own build.package_objects,
+        libraries: own libraries,
+        private_heap: true,
+    }
+    return try outputs.stage_native_library(
+        name,
+        machine,
+        flags,
+        inputs,
+        roots,
+        module,
+        batch.dir,
+        batch.env,
+        io,
+    )
+}
+
+fn (outputs: BuildOutputs).check_library(name: String, module: checked::Module) !LibraryBuildError {
+    if (
+        module.image == null
+        || outputs.members.len() != 3
+        || outputs.members[0].name != "lib${name}.a"
+        || outputs.members[1].name != "lib${name}.so"
+        || outputs.members[2].name != "${name}.h"
+    ) {
+        return LibraryBuildError.Unsupported
+    }
+}
+
 /// Assemble a cold native Linux x86-64 library. `scratch` is fresh and private;
 /// the output slots must be archive, shared library, header. Publish only on
 /// `Staged`, and always finish the output set and discard scratch.
@@ -95,27 +239,11 @@ pub fn (outputs: BuildOutputs).stage_native_library(
     env: List<String>,
     io: std::Io,
 ) LibraryAssembly!LibraryBuildError {
-    let here: c_table::Target = c_build::host_target()
     let shared = "lib${name}.so"
-    if (
-        machine != target::LINUX_X86_64
-        || here.os != c_table::Os.Linux
-        || here.arch != c_table::Arch.X8664
-        || !flags.library
-        || flags.machine.len() != 0
-        || flags.cc.len() == 0
-        || roots.len() == 0
-        || module.image == null
-        || outputs.members.len() != 3
-        || outputs.members[0].name != "lib${name}.a"
-        || outputs.members[1].name != shared
-        || outputs.members[2].name != "${name}.h"
-    ) {
+    try outputs.check_library(name, module)
+    let route: !c_build::SystemLinkError = c_build::check_native_c_route(machine, flags, true)
+    if route.error != null || roots.len() == 0 {
         return LibraryBuildError.Unsupported
-    }
-    match flags.sanitizer {
-        core::Sanitizer.None => {}
-        _ => return LibraryBuildError.Unsupported
     }
 
     // The first join prunes known support sections to what the exports reach.

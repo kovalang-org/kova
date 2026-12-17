@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from generate_library import record_libraries
 
 
 def checked_env(work):
@@ -437,3 +438,5 @@ if sys.platform == 'linux' and platform.machine() == 'x86_64':
     record_origins(kova, repo / 'tests/cases/c-abi', root, cc)
 
     record_failed_links(kova, repo / 'tests/cases/c-abi', root, cc)
+
+    record_libraries(kova, root)

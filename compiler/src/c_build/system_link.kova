@@ -15,12 +15,17 @@ import kova_selfhost::target
 pub struct SystemProgram {
     pub output: String,
     pub kova_object: String,
+    pub inputs: LinkObjects,
+    pub libraries: List<String>,
+}
+
+/// The objects inspected by both program and library link preflight.
+pub struct LinkObjects {
     pub runtime: String,
     /// Package sources, then any generated side objects, in build order.
     pub package_objects: List<String>,
     /// Joined objects in std module-slot order.
     pub std_objects: List<StdObject>,
-    pub libraries: List<String>,
 }
 
 pub enum SystemLinkError implements std::Error {
@@ -49,7 +54,7 @@ pub fn (program: SystemProgram).system_link(
     env: List<String>,
     io: std::Io,
 ) host::RunResult!SystemLinkError {
-    try check_system_route(machine, flags)
+    try check_native_c_route(machine, flags, false)
     let object: List<u8> = try system_object(machine, fragments, names)
     return try program.link_system_object(flags, fragments, object, env, io)
 }
@@ -67,10 +72,10 @@ pub fn (program: SystemProgram).link_plain_package(
     env: List<String>,
     io: std::Io,
 ) host::RunResult!SystemLinkError {
-    try check_system_route(machine, flags)
+    try check_native_c_route(machine, flags, false)
     if (
         manifest.requires.len() != 0
-        || manifest.c.sources.len() != program.package_objects.len()
+        || manifest.c.sources.len() != program.inputs.package_objects.len()
         || manifest.c.libs.len() != program.libraries.len()
     ) {
         return SystemLinkError.Unsupported
@@ -134,17 +139,81 @@ pub fn (program: SystemProgram).link_package(
     env: List<String>,
     io: std::Io,
 ) host::RunResult!SystemLinkError {
-    try check_system_route(machine, flags)
-    if (
-        origins.c.sources.len() + origins.side_headers.len() != program.package_objects.len()
-        || origins.c.libs.len() != program.libraries.len()
-    ) {
+    try check_native_c_route(machine, flags, false)
+    if origins.c.libs.len() != program.libraries.len() {
         return SystemLinkError.Unsupported
     }
     for i, lib in origins.c.libs {
         if lib.name != program.libraries[i] {
             return SystemLinkError.Unsupported
         }
+    }
+    var definitions = Map<String, Definitions>.new()
+    let object: List<u8> = try program.inputs.preflight_object(
+        origins,
+        module,
+        tables,
+        machine,
+        flags,
+        fragments,
+        mut names,
+        mut definitions,
+        io,
+    )
+    let ran: host::RunResult = try program.link_system_object(flags, fragments, object, env, io)
+    if ran.term != host::Term.Exited{ code: 0 } {
+        return program.inputs.link_failure(
+            origins,
+            module,
+            tables,
+            env,
+            ran,
+            object,
+            mut definitions,
+        )
+    }
+    return ran
+}
+
+/// The library needs neither a program output path nor its post-link report.
+pub fn (inputs: LinkObjects).library_object(
+    origins: LinkOrigins,
+    module: checked::Module,
+    tables: []c_table::Table,
+    machine: target::Target,
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    names: mut link::ObjectNames,
+    io: std::Io,
+) List<u8>!SystemLinkError {
+    try check_native_c_route(machine, flags, true)
+    var definitions = Map<String, Definitions>.new()
+    return try inputs.preflight_object(
+        origins,
+        module,
+        tables,
+        machine,
+        flags,
+        fragments,
+        mut names,
+        mut definitions,
+        io,
+    )
+}
+
+fn (inputs: LinkObjects).preflight_object(
+    origins: LinkOrigins,
+    module: checked::Module,
+    tables: []c_table::Table,
+    machine: target::Target,
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    names: mut link::ObjectNames,
+    definitions: mut Map<String, Definitions>,
+    io: std::Io,
+) List<u8>!SystemLinkError {
+    if origins.c.sources.len() + origins.side_headers.len() != inputs.package_objects.len() {
+        return SystemLinkError.Unsupported
     }
     for h in module.header_rows() {
         if usize(h.table) >= tables.len() {
@@ -156,30 +225,29 @@ pub fn (program: SystemProgram).link_package(
             return SystemLinkError.Unsupported
         }
     }
-    var definitions: Map<String, Definitions> = try program.check_runtime_names(
+    try inputs.check_runtime_names(
         origins,
         module,
         tables,
         machine,
+        flags.library,
         mut names,
+        mut definitions,
         io,
     )
     let object: List<u8> = try system_object(machine, fragments, names)
-    try program.check_duplicates(origins, module, tables, fragments, object, mut definitions, io)
-    let ran: host::RunResult = try program.link_system_object(flags, fragments, object, env, io)
-    if ran.term != host::Term.Exited{ code: 0 } {
-        return program.link_failure(origins, module, tables, env, ran, object, mut definitions)
-    }
-    return ran
+    try inputs.check_duplicates(origins, module, tables, fragments, object, mut definitions, io)
+    return object
 }
 
-fn check_system_route(machine: target::Target, flags: Flags) !SystemLinkError {
+pub fn check_native_c_route(machine: target::Target, flags: Flags, library: bool) !SystemLinkError {
     let here: c_table::Target = host_target()
     if (
         machine != target::LINUX_X86_64
         || here.os != c_table::Os.Linux
         || here.arch != c_table::Arch.X8664
-        || flags.library
+        || flags.library != library
+        || flags.cc.len() == 0
         || flags.machine.len() != 0
     ) {
         return SystemLinkError.Unsupported
@@ -255,10 +323,10 @@ fn (program: SystemProgram).system_words(
         "-o",
         program.output.clone(),
         program.kova_object.clone(),
-        program.runtime.clone(),
+        program.inputs.runtime.clone(),
     ])
-    target::append_c_flags(mut argv, program.package_objects)
-    for object in program.std_objects {
+    target::append_c_flags(mut argv, program.inputs.package_objects)
+    for object in program.inputs.std_objects {
         argv->push(object.path.clone())
     }
     for library in program.libraries {
@@ -268,7 +336,7 @@ fn (program: SystemProgram).system_words(
     return argv
 }
 
-fn write_link_input(path: String, bytes: []u8, io: std::Io) !std::IoError {
+pub fn write_link_input(path: String, bytes: []u8, io: std::Io) !std::IoError {
     var file = try fs::FileWriter.open(path, fs::IfExists.Fail, io)
     try file->write(bytes, io)
 }

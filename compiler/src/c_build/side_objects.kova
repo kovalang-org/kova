@@ -1,0 +1,320 @@
+//! Build the cold side files after package sources, using one private namespace
+//! for the side wrappers, the system object and the link's roots.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::link
+import kova_selfhost::package
+
+/// Append only the side objects that define wrappers. The other side files
+/// still compile: their assertions verify the reader against the system C driver.
+pub fn (batch: mut Objects)->compile_sides(
+    flags: Flags,
+    m: checked::Module,
+    tables: []c_table::Table,
+    paths: mut List<String>,
+    origins: mut LinkOrigins,
+    io: std::Io,
+) link::ObjectNames!SystemLinkError {
+    let headers: []checked::HeaderUse = m.header_rows()
+    var reserved: Reserved = Reserved.of(m, headers, tables)
+    for file in paths {
+        let bytes: String = try link_read(file, io)
+        let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(bytes)
+        if symbols.error == null {
+            for symbol in symbols {
+                reserved->add(symbol.name(bytes))
+            }
+        }
+    }
+    let words: List<String> = flags.object_words(Flavor.Side)
+    var files = List<String>.new()
+    for h in headers {
+        let directory: String
+        if h.dep == null {
+            directory = origins.c.dir.clone()
+        } else {
+            let owner: ?package::Package = origins.packages.get(h.dep)
+            if owner == null {
+                return SystemLinkError.Unsupported
+            }
+            directory = owner.dir.clone()
+        }
+        let file: ?String!std::IoError = fs::realpath(package::join(directory, "c.h"), io)
+        if file.error != null {
+            return SystemLinkError.File{ why: file.error }
+        }
+        if file == null {
+            return SystemLinkError.File{ why: std::IoError.NotFound }
+        }
+        files->push(own file)
+    }
+    for i, h in headers {
+        let t: c_table::Table = tables[usize(h.table)]
+        if !has_wrappers(m, h, t) {
+            continue
+        }
+        let name: String = side_file_name(m.text(h.shown))
+        var prologue = ""
+        write_prologue(mut prologue, t, files[i])
+        try put_side("${batch.dir}/${name}", prologue, io)
+        var argv: List<String> = words.clone()
+        argv->append(["-w", "-E", "-dD", name.clone()])
+        let ran: host::RunResult!host::RunError = host::run_tool(
+            argv,
+            host::RunOptions{ cwd: batch.dir.clone(), env: batch.env.clone(), .. },
+            io,
+        )
+        if ran.error != null {
+            return SystemLinkError.Tool{ why: ran.error }
+        }
+        // The full compile below reports preprocessing errors at this header.
+        if ran.term == host::Term.Exited{ code: 0 } {
+            reserved->add_preprocessed(ran.stdout)
+        }
+    }
+    let ns: Namespace = (own reserved).finish()
+    try origins.check_header_definitions(m, tables)
+    var report = ""
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    for i, h in headers {
+        let t: c_table::Table = tables[usize(h.table)]
+        let file: String = files[i]
+        let shown: []u8 = m.text(h.shown)
+        let name: String = side_file_name(shown)
+        let directory: String = path::dirname(file)
+        let linked: !std::IoError = fs::symlink(directory, "${batch.dir}/${name}.include", io)
+        if linked.error != null {
+            return SystemLinkError.File{ why: linked.error }
+        }
+        let include: String = side_include(shown, file)
+        let side: Side = Side.of(m, h, t, include, ns)
+        try put_side("${batch.dir}/${name}", side.text, io)
+        let job = SourceJob{ dir: batch.dir.clone(), path: name.clone(), generated: true, .. }
+        let made: CompileResult!CompileError = batch->one(words, job, io)
+        if made.error != null {
+            return made.error.link_error()
+        }
+        match made {
+            CompileResult.Made => {
+                if side.wraps {
+                    paths->push(own made.object.path)
+                    origins.side_headers->push(u32(i))
+                }
+            }
+            CompileResult.Rejected => {
+                let before: usize = diags.items.len()
+                origins.side_error(m, h, t, side, name, file, made.text, mut report, mut diags)
+                let tail: mut []diag::Diagnostic = mut diags.items[before..]
+                diag::sort(mut tail)
+                let lines: ?List<String> = diags.captured_lines
+                if lines == null {
+                    panic("C side diagnostic without captured lines")
+                }
+                for d in tail {
+                    diag::render_one(mut report, d, lines[d.source_index])
+                    report->append("\n")
+                }
+            }
+        }
+    }
+    if diags.items.len() != 0 {
+        diag::count(mut report, diags.items)
+        return SystemLinkError.Diagnostic{ text: own report }
+    }
+    return ns.object_names()
+}
+
+pub fn (error: CompileError).link_error() SystemLinkError {
+    match error {
+        CompileError.File => return SystemLinkError.File{ why: error.why }
+        CompileError.Tool => return SystemLinkError.Tool{ why: error.why }
+        CompileError.Unsupported => return SystemLinkError.Unsupported
+    }
+}
+
+fn put_side(path: String, text: String, io: std::Io) !SystemLinkError {
+    let wrote: !std::IoError = write_side_file(path, text, io)
+    if wrote.error != null {
+        return SystemLinkError.File{ why: wrote.error }
+    }
+}
+
+fn write_side_file(path: String, text: String, io: std::Io) !std::IoError {
+    var w = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try w->write(text, io)
+}
+
+fn (ns: Namespace).object_names() link::ObjectNames {
+    var names = link::ObjectNames.new()
+    for spelling in ns.names.items() {
+        names->alias(spelling.clone(), ns.private(spelling))
+    }
+    return names
+}
+
+fn (origins: LinkOrigins).side_error(
+    m: checked::Module,
+    h: checked::HeaderUse,
+    t: c_table::Table,
+    side: Side,
+    name: String,
+    header: String,
+    text: String,
+    report: mut String,
+    diags: mut diag::DiagnosticList,
+) {
+    let shown = String.over(m.text(h.shown))
+    let fix = "the two read a header alike unless it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__` (kova's reader, Aro), so give both the same C; if it doesn't, the two disagree, and ${host::BUG_REPORT}, with `${shown}`"
+    let before: usize = diags.items.len()
+    for line in text.split("\n") {
+        if !line.contains("static assertion failed") {
+            continue
+        }
+        for a in side.asserts {
+            if !line.contains(a.message) {
+                continue
+            }
+            match a.at {
+                Declared.Table => {
+                    table_diagnostic(
+                        mut diags,
+                        m,
+                        h,
+                        t,
+                        a.at.at,
+                        "c-disagree",
+                        a.message.clone(),
+                        fix.clone(),
+                        null,
+                    )
+                }
+                Declared.Module => {
+                    let at: checked::Where = a.at.at
+                    capture(
+                        mut diags,
+                        "c-disagree",
+                        shown_file(header, shown, String.over(m.text(at.file))),
+                        at.line,
+                        at.col,
+                        String.over(m.text(at.text)),
+                        a.message.clone(),
+                        fix.clone(),
+                        null,
+                    )
+                }
+            }
+        }
+    }
+    if diags.items.len() != before {
+        return
+    }
+    let base: String = shown[..<(shown.len() - "c.h".len())]
+    let include = "${name}.include/"
+    let relative: String = text.replace_all("./${include}", include)
+    let stable: String = relative.replace_all(include, base)
+    report->append(stable.replace_all("${path::dirname(header)}/", base))
+    let at: checked::Where = h.asked
+    capture(
+        mut diags,
+        "c-header",
+        String.over(m.text(at.file)).clone(),
+        at.line,
+        at.col,
+        String.over(m.text(at.text)),
+        "the C compiler fails on `${shown}` with the `c::` names the program uses, and kova's reader read it with no error: the C compiler's errors are above",
+        origins.header_fix(
+            h,
+            shown,
+            "correct the C at the lines above: kova's reader, Aro, reads it with no error where it tests the compiler, as `#ifdef __clang__`, `__GNUC__` or `__ARO_EMULATE__`, or holds what only the C compiler acts on, as `#pragma GCC poison`; if it does neither, kova's reader misses an error, and ${host::BUG_REPORT}, with `c.h`",
+        ),
+        null,
+    )
+}
+
+// Weak definitions in separate side objects would silently bind to the first
+// header's copy. Diagnose the declarations before compiling any side object.
+fn (origins: LinkOrigins).check_header_definitions(
+    m: checked::Module,
+    tables: []c_table::Table,
+) !SystemLinkError {
+    var first = Map<String, usize>.new()
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let headers: []checked::HeaderUse = m.header_rows()
+    for i, h in headers {
+        let t: c_table::Table = tables[usize(h.table)]
+        for s in t.symbols() {
+            let name = String.over(t.bytes(s))
+            let previous: ?usize = first.get(name)
+            if previous == null {
+                first->put(name.clone(), i)
+                continue
+            }
+            let other: checked::HeaderUse = headers[previous]
+            if h.dep != null && other.dep == null {
+                origins.header_definition_clash(m, tables, other, h, name, mut diags)
+            } else {
+                origins.header_definition_clash(m, tables, h, other, name, mut diags)
+            }
+        }
+    }
+    if diags.items.len() != 0 {
+        return link_diagnostics(mut diags)
+    }
+}
+
+fn (origins: LinkOrigins).header_definition_clash(
+    m: checked::Module,
+    tables: []c_table::Table,
+    h: checked::HeaderUse,
+    other: checked::HeaderUse,
+    name: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let t: c_table::Table = tables[usize(h.table)]
+    let u: c_table::Table = tables[usize(other.table)]
+    let at: c_table::Location = definition_at(t, name)
+    let there: c_table::Location = definition_at(u, name)
+    let shown = String.over(m.text(h.shown))
+    let also = String.over(m.text(other.shown))
+    let file: String = shown_file(
+        String.over(m.text(other.path)),
+        also,
+        String.from(u.path_bytes(there.file)),
+    )
+    let dep: ?package::Package = origins.packages.get(h.dep)
+    let fix: String
+    if dep == null {
+        fix = "define `${name}` `static` in `${shown}` (`static inline` for a function), or give it another name"
+    } else {
+        fix = "`${shown}` and `${also}` are their authors' C: ${dep.another_version()}, or ask its author to define `${name}` `static`"
+    }
+    table_diagnostic(
+        mut diags,
+        m,
+        h,
+        t,
+        at,
+        "c-link",
+        "`${shown}` defines `${name}`, not `static`, and so does `${file}:${there.line}`: a program holds one `${name}`, so one package's C would call the other's",
+        own fix,
+        null,
+    )
+}
+
+fn definition_at(t: c_table::Table, name: String) c_table::Location {
+    let f: ?usize = function_named(t, name)
+    if f != null {
+        return t.functions()[f].value.at
+    }
+    let g: ?usize = named(t.globals(), t, name)
+    if g == null {
+        panic("C definition without a declaration")
+    }
+    return t.globals()[g].value.at
+}

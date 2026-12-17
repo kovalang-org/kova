@@ -1,0 +1,267 @@
+//! Compose a C library from checked inputs, not from reference objects.
+
+import std
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::seam
+import kova_selfhost::target
+
+const LIBRARY: String = "bridge_witness"
+const LIBRARY_PRODUCTS: [3]String = [
+    "libbridge_witness.a",
+    "libbridge_witness.so",
+    "bridge_witness.h",
+]
+
+fn library_composition(root: String, bin: String, io: std::Io) !std::IoError {
+    let here: c_table::Target = c_build::host_target()
+    for key in [
+        "library-bridge",
+        "library-runtime-name",
+        "library-duplicates",
+        "library-header-clash",
+        "library-side-error",
+    ] {
+        if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
+            try stdout::print(
+                "skip ${key}: cold library composition needs a Linux x86-64 host\n",
+                io,
+            )
+            continue
+        }
+        try library_case(key, "${root}/${key}", bin, io)
+    }
+}
+
+fn library_case(key: String, work: String, bin: String, io: std::Io) !std::IoError {
+    let pkg = "${work}/package"
+    let dest = "${work}/products"
+    let scratch = "${work}/port-out"
+    let origins: c_build::LinkOrigins = try select_c_inputs(pkg, io)
+    if origins.packages.dependencies.len() != 1 || origins.c.sources.len() != 2 {
+        panic("${key}: missing root and dependency source inputs")
+    }
+    let opened: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+        try load("${work}/seam/core-0.ksc", io),
+    )
+    if opened.error != null || opened.module.header_rows().len() != 2 {
+        panic("${key}: missing root and dependency checked headers")
+    }
+    let tables: List<c_table::Table> = origin_tables(opened.module, opened.passed[1])
+    let wire: String = try load("${work}/seam/fragments-0.kfr", io)
+    let fragments: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
+        List<u8>.from(wire),
+        4,
+    )
+    if !wire.starts_with("KFR\x01") || fragments.error != null {
+        panic("${key}: missing input fragments")
+    }
+    let settings: String = try load("${work}/environment", io)
+    var env = List<String>.new()
+    for entry in settings.split("\0") {
+        env->push(entry.clone())
+    }
+    let cc: List<String> = try host::c_command(env, false, false, false, io)
+    let flags = c_build::Flags{ cc: own cc, release: false, library: true, .. }
+    var batch = c_build::Objects.new(scratch.clone(), own env)
+    let stop = std::Stop.new()
+    let machine: target::Target = target::LINUX_X86_64
+    let prepared: kova_selfhost::BuildOutputs!host::FileFailure = kova_selfhost::BuildOutputs.prepare(
+        pkg,
+        dest,
+        machine,
+        machine,
+        false,
+        core::Sanitizer.None,
+        LIBRARY_PRODUCTS,
+        stop,
+        io,
+    )
+    if prepared.error != null {
+        panic("${key}: private output setup failed: ${prepared.error}")
+    }
+    var outputs: kova_selfhost::BuildOutputs = own prepared
+    var sources = List<String>.new()
+    for source in origins.c.sources {
+        sources->push(path::basename(source.path).clone())
+    }
+    var sides = List<String>.new()
+    for h in opened.module.header_rows() {
+        sides->push(c_build::side_file_name(opened.module.text(h.shown)))
+    }
+    let built: kova_selfhost::LibraryAssembly!kova_selfhost::LibraryBuildError = outputs.stage_c_library(
+        LIBRARY,
+        machine,
+        flags,
+        own origins,
+        opened.module,
+        tables,
+        fragments,
+        bin,
+        mut batch,
+        io,
+    )
+    let made: bool = key == "library-bridge"
+    if made {
+        if built.error != null {
+            match built.error {
+                kova_selfhost::LibraryBuildError.Preflight => {
+                    match built.error.why {
+                        c_build::SystemLinkError.Diagnostic => {
+                            panic("${key}: ${built.error.why.text}")
+                        }
+                        _ => panic("${key}: ${built.error.why}")
+                    }
+                }
+                _ => panic("${key}: ${built.error}")
+            }
+        }
+        match built {
+            kova_selfhost::LibraryAssembly.Staged => {}
+            kova_selfhost::LibraryAssembly.Rejected => {
+                panic("${key}: ${built.step}: ${String.over(built.result.stderr)}")
+            }
+        }
+    }
+    for i, name in LIBRARY_PRODUCTS {
+        if try fs::lstat("${dest}/${name}", io) != null {
+            panic("${key}: ${name} escaped staging")
+        }
+        if (try fs::lstat(outputs.staged(i), io) != null) != made {
+            panic("${key}: unexpected staged slot for ${name}")
+        }
+    }
+    if made {
+        var report = ""
+        let published: !host::FileFailure = outputs->publish(mut report, stop, io)
+        if published.error != null {
+            panic("${key}: publish: ${published.error} ${report}")
+        }
+    } else {
+        let err: ?kova_selfhost::LibraryBuildError = built.error
+        if err == null {
+            panic("${key}: invalid library reached assembly")
+        }
+        match err {
+            kova_selfhost::LibraryBuildError.Preflight => {
+                match err.why {
+                    c_build::SystemLinkError.Diagnostic => {
+                        try compare_diagnostics(
+                            key,
+                            err.why.text,
+                            try load("${work}/expected/stderr", io),
+                            "refused before writing the Kova object or launching assembly",
+                            io,
+                        )
+                    }
+                    _ => panic("${key}: ${err.why}")
+                }
+            }
+            _ => panic("${key}: ${err}")
+        }
+    }
+    (own outputs).finish()
+    let cap = "${work}/capture"
+    if (try fs::lstat("${scratch}/${LIBRARY}.o", io) != null) != made {
+        panic("${key}: unexpected Kova object inventory")
+    }
+    if !made && try fs::lstat("${cap}/reach.argv", io) != null {
+        panic("${key}: preflight launched a library tool")
+    }
+    let ref = "${work}/expected"
+    var rows = LinkRows{ key: key.clone(), .. }
+    try rows->library_same(cap, ref, "steps", "bytes", io)
+    try rows->library_same(cap, ref, "reserve-dep@0.1.0-c.h.check.c.argv", "argv", io)
+    var places = Map<String, String>.new()
+    for source in sources {
+        try rows->library_compile(cap, ref, source, true, mut places, io)
+    }
+    if key != "library-header-clash" {
+        for side in sides {
+            try rows->library_same(cap, ref, "${side}.text", "bytes", io)
+            try rows->library_compile(cap, ref, side, key != "library-side-error", mut places, io)
+        }
+    }
+    if made {
+        for file in [
+            "bridge_witness.o",
+            "bridge_witness-reached.o",
+            "bridge_witness-all.o",
+            "libbridge_witness.a",
+            "libbridge_witness.so",
+        ] {
+            places->put("${scratch}/${file}", "<${file}>")
+        }
+        for stage in ["reach", "join", "archive", "shared"] {
+            let raw: String = try load("${cap}/${stage}.argv", io)
+            rows->equal(
+                "${stage}.argv",
+                logical_argv(raw, places),
+                try load("${ref}/${stage}.argv", io),
+                "argv",
+            )
+        }
+        try rows->library_same(cap, ref, "${LIBRARY}.o", "bytes", io)
+        rows->equal(
+            "member",
+            try load("${scratch}/${LIBRARY}-all.o", io),
+            try load("${ref}/member.o", io),
+            "bytes",
+        )
+        for file in LIBRARY_PRODUCTS {
+            try rows->library_same(dest, "${work}/zig-out", file, "bytes", io)
+        }
+    }
+    var expected: usize = 2 + 2 * sources.len()
+    if key != "library-header-clash" {
+        expected += 2 * sides.len()
+        if key != "library-side-error" {
+            expected += sides.len()
+        }
+    }
+    if made {
+        expected += 6 + LIBRARY_PRODUCTS.len()
+    }
+    if rows.matched != expected {
+        panic("${key}: compared ${rows.matched} library rows, expected ${expected}")
+    }
+    try stdout::print(
+        "${key}: ${expected} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; inputs: checked headers, emitted fragments, installed library runtime\n",
+        io,
+    )
+}
+
+fn (rows: mut LinkRows)->library_same(
+    got: String,
+    want: String,
+    file: String,
+    kind: String,
+    io: std::Io,
+) !std::IoError {
+    rows->equal(file, try load("${got}/${file}", io), try load("${want}/${file}", io), kind)
+}
+
+fn (rows: mut LinkRows)->library_compile(
+    cap: String,
+    ref: String,
+    file: String,
+    produced: bool,
+    places: mut Map<String, String>,
+    io: std::Io,
+) !std::IoError {
+    try rows->library_same(cap, ref, "${file}.argv", "argv", io)
+    if (try fs::lstat("${cap}/${file}.o", io) != null) != produced {
+        panic("${rows.key}: unexpected C object inventory for ${file}")
+    }
+    if produced {
+        try rows->library_same(cap, ref, "${file}.o", "bytes", io)
+        places->put(try load("${cap}/${file}.path", io), "<${file}>")
+    }
+}
