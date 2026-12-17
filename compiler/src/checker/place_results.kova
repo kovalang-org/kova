@@ -1,0 +1,334 @@
+//! A fixed writable result borrows the storage named by its signature.
+//! A caller can read it or write it in place. The assignment binds the call
+//! once, after an effectful RHS, instead of spelling the call into each step.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+struct PlaceCall {
+    target: CallRef,
+    local: u32,
+    path: checked::Run<checked::PathStep>,
+}
+
+fn written_mut(mode: ?ast::Mode) bool {
+    return mode != null && mode.kind == ast::ModeKind.Mut
+}
+
+fn (input: BodyInput).fixed_place_type(t: checked::Type) bool {
+    return scalar(t) || (input.record_row(t) != null && input.plain_type(t))
+}
+
+fn (input: BodyInput).fixed_place_call(callee: Callee) bool {
+    let t: ?checked::Type = callee.types.ret
+    return (
+        callee.place == checked::ResultPlace.Whole
+        && callee.view != null
+        && callee.type_params == 0
+        && !callee.twin
+        && t != null
+        && input.fixed_place_type(t)
+    )
+}
+
+/// A call whose place is used directly or through a checked field.
+fn (w: BodyWorkspace).place_call_under(out: checked::Bodies, v: checked::ExprId) ?PlaceCall {
+    var at: checked::ExprId = v
+    for {
+        let k: checked::ExprKind = out.expr(at).kind
+        match k {
+            checked::ExprKind.Field => at = k.object
+            checked::ExprKind.Call => return w.place_calls.get(at.index)
+            _ => return null
+        }
+    }
+}
+
+/// The result can lie anywhere in its `in` argument. Even a read of one
+/// field of the result can overlap a change to any part of that argument.
+fn (c: PlaceCall).backing(out: checked::Bodies) ReferencePlace {
+    return ReferencePlace{
+        local: c.local,
+        path: List<checked::PathStep>.from(out.step_run(c.path)),
+    }
+}
+
+/// A matching type or a read-only result is not evidence of a writable place.
+fn (w: BodyWorkspace).place_result_root(out: checked::Bodies, v: checked::ExprId) ?u32 {
+    var at: checked::ExprId = v
+    for {
+        let k: checked::ExprKind = out.expr(at).kind
+        match k {
+            checked::ExprKind.Local => return k.local
+            checked::ExprKind.Ref => return k.local
+            checked::ExprKind.Field => at = k.object
+            checked::ExprKind.Call => {
+                let made: ?PlaceCall = w.place_calls.get(at.index)
+                if made == null {
+                    return null
+                }
+                return made.local
+            }
+            _ => return null
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->place_return(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+    origin: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    if out.expr(v).type == checked::ERR {
+        return v
+    }
+    if own_mark(arena, written) != null {
+        w.refused = "`own` before the place a `return` hands out"
+        return BodyError.OutsideSlice
+    }
+    let local: ?u32 = w.place_result_root(out, v)
+    if local == origin {
+        w.decls[usize(origin)].writes += 1
+        return v
+    }
+    let inner: ast::ExprRef = written.strip_parens(arena)
+    let root: ast::ExprRef = field_root(arena, inner)
+    let reason: String
+    if local != null {
+        let l: LocalDecl = w.decls[usize(local)]
+        if l.writable_in != null || l.named || l.item != null || l.lies.count != 0 {
+            w.refused = "a writable result through a named view or loop binding"
+            return BodyError.OutsideSlice
+        }
+        let name: String = local_name(src, l)
+        if call_syntax(arena.expr(root).kind) {
+            if l.param == null {
+                reason = "a place in `${name}`, a value the function holds, which it drops as it returns"
+            } else {
+                reason = "a place in the parameter `${name}`"
+            }
+        } else if l.param != null && l.param != ParamMode.Own {
+            reason = "in the parameter `${name}`"
+        } else {
+            let held: String = "a value the function holds, a copy of a place or a new value, which it drops as it returns"
+            if root == inner {
+                reason = held.clone()
+            } else {
+                reason = "in `${name}`, ${held}"
+            }
+        }
+    } else {
+        let node: ast::Expr = arena.expr(root)
+        match node.kind {
+            ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.Char, ast::ExprKind.Float => {
+                reason = "a literal, which lies in no parameter"
+            }
+            _ => {
+                w.refused = "a writable result not rooted in a local, a fixed place call or a literal"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    let m: String = local_name(src, w.decls[usize(origin)])
+    let t: String = input.type_text(out.expr(v).type)
+    diags->add(
+        src,
+        arena.expr(written).start,
+        "place-return",
+        "`${input.name}` returns `mut ${t} in ${m}`, a place inside `${m}` that the caller changes, and `${source_of(src, arena, inner)}` is ${reason}",
+        "return a place inside `${m}`, a field or an item of it, as `return ${m}.…`; or return a copy: drop the `mut` from the result type, `${t}`",
+    )
+    return w->err(mut out)
+}
+
+struct PlaceStore {
+    assign: ast::Assign,
+    written: ast::ExprRef,
+    root: ast::ExprRef,
+    whole: bool,
+    star: bool,
+}
+
+/// Literals and expressions made only of literals can wait for the place's
+/// type. Everything else is evaluated before the destination call.
+fn order_free(arena: ast::Arena, value: ast::ExprRef) bool {
+    var pending = List<ast::ExprRef>.new()
+    var at: ast::ExprRef = value
+    for {
+        let node: ast::Expr = arena.expr(at.strip_parens(arena))
+        match node.kind {
+            ast::ExprKind.Int,
+            ast::ExprKind.Float,
+            ast::ExprKind.Bool,
+            ast::ExprKind.Char,
+            ast::ExprKind.String,
+            ast::ExprKind.Null => {
+                let later: ?ast::ExprRef = pending->pop()
+                if later == null {
+                    return true
+                }
+                at = later
+            }
+            ast::ExprKind.Unary => at = node.kind.operand
+            ast::ExprKind.Binary => {
+                pending->push(node.kind.rhs)
+                at = node.kind.lhs
+            }
+            _ => return false
+        }
+    }
+}
+
+fn (w: mut BodyWorkspace)->start_place_store(
+    arena: ast::Arena,
+    a: ast::Assign,
+    written: ast::ExprRef,
+    root: ast::ExprRef,
+    through: ?ast::ExprRef,
+    star: ?ast::ExprRef,
+    scope: ScopeState,
+) !BodyError {
+    if (
+        (through != null && written.strip_parens(arena) != root) || own_mark(arena, a.value) != null
+    ) {
+        w.refused = "a whole write through a field or an explicit move into a returned place"
+        return BodyError.OutsideSlice
+    }
+    let store = PlaceStore{
+        assign: a,
+        written: written,
+        root: root,
+        whole: through != null,
+        star: star != null,
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    if order_free(arena, a.value) {
+        w->push_place_store_root(store, null)
+    } else {
+        w.frames->push(CheckFrame.PlaceStoreRhs{ store: store })
+        w.frames->push(CheckFrame.Expr{ node: a.value, hint: null, cond: false })
+    }
+}
+
+fn (w: mut BodyWorkspace)->push_place_store_root(store: PlaceStore, rhs: ?checked::ExprId) {
+    w.frames->push(CheckFrame.PlaceStoreRoot{ store: store, rhs: rhs })
+    w.frames->push(CheckFrame.Expr{ node: store.root, hint: null, cond: false })
+}
+
+fn (w: mut BodyWorkspace)->place_store_root(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    store: PlaceStore,
+    rhs: ?checked::ExprId,
+    call: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let call_type: checked::Type = out.expr(call).type
+    if call_type == checked::ERR || (rhs != null && out.expr(rhs).type == checked::ERR) {
+        return
+    }
+    let made: ?PlaceCall = w.place_calls.get(call.index)
+    if made == null {
+        w.refused = "an assignment to a call that does not hand out a fixed writable place"
+        return BodyError.OutsideSlice
+    }
+    let a: ast::Assign = store.assign
+    let at: u32 = arena.expr(store.written).start
+    let root_at: u32 = arena.expr(store.root).start
+    let decl: u32 = u32(w.decls.len())
+    // The call has already checked the borrow of its backing storage. This
+    // cell holds the address it gives back, and never binds a source name.
+    let local: checked::LocalId = out->add_local(
+        checked::Local{
+            name: out->intern("${decl}place"),
+            type: call_type,
+            mutable: true,
+            by_ref: true,
+            ..
+        },
+    )
+    w.decls->push(
+        LocalDecl{
+            name: null,
+            local: local,
+            type: call_type,
+            start: root_at,
+            line: src.line_col(root_at).line,
+            mutable: true,
+            hidden: true,
+            ..
+        },
+    )
+    var fields = List<ast::ExprRef>.new()
+    place_root(arena, store.written, mut fields)
+    var path = List<checked::PathStep>.new()
+    let t: ?checked::Type = try w->field_steps(
+        src,
+        arena,
+        input,
+        fields,
+        call_type,
+        true,
+        mut path,
+        mut diags,
+    )
+    if t == null {
+        return
+    }
+    let op: ?ast::BinOp = a.op
+    if (
+        !scalar(t)
+        || (op != null && (!t.is_int() || (op != ast::BinOp.AddWrap && op != ast::BinOp.SubWrap)))
+    ) {
+        w.refused = "a returned-place assignment other than `=`, `+%=` or `-%=` to a scalar"
+        return BodyError.OutsideSlice
+    }
+    if fields.len() == 0 && (!store.whole || store.star) {
+        let callee: String = input.call_name(src, arena, store.root, made.target)
+        let name: String = source_of(src, arena, store.root)
+        write_through(
+            src,
+            arena,
+            a,
+            name,
+            "the place `${callee}` hands out",
+            at,
+            store.star,
+            mut diags,
+        )
+    }
+    let projection = AssignedProjection{ path: out->add_steps(path), type: t }
+    let pending = PendingAssign{
+        decl: decl,
+        op: op,
+        at: a.op_start,
+        target: at,
+        place: store.written,
+        value: a.value,
+        errors: diags.items.len(),
+        projection: projection,
+        bind: call,
+    }
+    if rhs != null {
+        try w->field_store(out, src, arena, base, input, pending, projection, rhs, mut diags)
+    } else {
+        let hint: ?checked::Type
+        if parser::needs_context(a.value, arena) {
+            hint = t
+        } else {
+            hint = null
+        }
+        w.frames->push(CheckFrame.Assign{ assign: pending })
+        w.frames->push(CheckFrame.Expr{ node: a.value, hint: hint, cond: false })
+    }
+}

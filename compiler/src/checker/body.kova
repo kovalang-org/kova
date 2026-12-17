@@ -297,6 +297,7 @@ struct PendingAssign {
     value: ast::ExprRef,
     errors: usize,
     projection: ?AssignedProjection = null,
+    bind: ?checked::ExprId = null,
 }
 
 /// Which sides of a binary operator are literal expressions, which take
@@ -326,6 +327,7 @@ enum BinaryTurn {
     Left,
     Right {
         left: checked::ExprId,
+        borrow_mark: ?usize,
     },
     /// Waiting for the right side, which gives the literal left side its type.
     RightFirst,
@@ -428,6 +430,13 @@ enum CheckFrame {
     },
     Assign {
         assign: PendingAssign,
+    },
+    PlaceStoreRhs {
+        store: PlaceStore,
+    },
+    PlaceStoreRoot {
+        store: PlaceStore,
+        rhs: ?checked::ExprId,
     },
     /// A `let _` waiting for its value, which ends at `end`: its error,
     /// `diagnostic`, gets the fix once the value shows no call to keep.
@@ -589,6 +598,7 @@ pub struct BodyWorkspace {
     /// one item run when it ends.
     args: work::Work<checked::ExprId>,
     call_borrows: work::Work<CallBorrow>,
+    /// Calls and comparisons retaining borrow events until their operands finish.
     open_arg_calls: usize = 0,
     /// Pieces of the open interpolations and their body's format demands.
     format_pieces: work::Work<checked::Piece>,
@@ -615,6 +625,8 @@ pub struct BodyWorkspace {
     views: ViewState = ViewState{ .. },
     /// Calls on a path handed out by a writable twin's `return`.
     twin_calls: Map<u32, bool> = Map<u32, bool>.new(),
+    /// Backing place and resolved target, keyed by the call's checked expression.
+    place_calls: Map<u32, PlaceCall> = Map<u32, PlaceCall>.new(),
     /// How each binding holds its value, for the body's facts.
     modes: List<checked::Mode> = List<checked::Mode>.new(),
     fold: FoldWork,
@@ -723,6 +735,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.moves->reset()
     w.views->reset()
     w.twin_calls->clear()
+    w.place_calls->clear()
     w.fold->reset()
     w.constants.list_fields->clear()
     w.dead_arms->clear()
@@ -1032,10 +1045,21 @@ fn (w: mut BodyWorkspace)->walk(
                 return BodyError.OutsideSlice
             }
             if f.place != null {
-                w.refused = "a function returning a writable place"
-                return BodyError.OutsideSlice
+                let origin: ?u32 = input.view
+                let result: ?checked::Type = input.result
+                if (
+                    input.place != checked::ResultPlace.Whole
+                    || origin == null
+                    || result == null
+                    || !input.fixed_place_type(result)
+                    || input.type_parameters.len() != 0
+                    || !written_mut(f.params[usize(origin)].mode)
+                ) {
+                    w.refused = "a writable result other than a whole fixed scalar or plain record in a `mut` parameter"
+                    return BodyError.OutsideSlice
+                }
             }
-            if input.view != null {
+            if input.view != null && f.place == null {
                 let result: ?checked::Type = input.result
                 if input.paired_view {
                     if (
@@ -1691,6 +1715,10 @@ fn (w: mut BodyWorkspace)->statement(
                 written = through
             }
             let target: ast::Expr = arena.expr(written)
+            let place_base: ast::ExprRef = field_root(arena, written)
+            if call_syntax(arena.expr(place_base).kind) {
+                return try w->start_place_store(arena, a, written, place_base, through, star, scope)
+            }
             let name: String
             match target.kind {
                 ast::ExprKind.Name => name = source.spelling(target.kind.text)
@@ -1983,7 +2011,18 @@ fn (w: mut BodyWorkspace)->resume(
                 w.refused = "a returned value whose type does not match the `in` result"
                 return BodyError.OutsideSlice
             }
-            if k != null && (input.paired_view || !scalar(ty)) {
+            if k != null && input.place == checked::ResultPlace.Whole && !input.twin {
+                returned = try w->place_return(
+                    mut out,
+                    source,
+                    arena,
+                    input,
+                    frame.value,
+                    v,
+                    k,
+                    mut diagnostics,
+                )
+            } else if k != null && (input.paired_view || !scalar(ty)) {
                 if own_mark(arena, frame.value) != null {
                     w.refused = "`own` before the value a view's `return` gives"
                     return BodyError.OutsideSlice
@@ -2245,6 +2284,20 @@ fn (w: mut BodyWorkspace)->resume(
             w.decls[k].value = l.value
             let local: checked::LocalId = w.decls[k].local
             w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
+        }
+        CheckFrame.PlaceStoreRhs => w->push_place_store_root(frame.store, v)
+        CheckFrame.PlaceStoreRoot => {
+            try w->place_store_root(
+                mut out,
+                source,
+                arena,
+                base,
+                input,
+                frame.store,
+                frame.rhs,
+                v,
+                mut diagnostics,
+            )
         }
         CheckFrame.Assign => {
             let a: PendingAssign = frame.assign

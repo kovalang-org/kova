@@ -1009,7 +1009,12 @@ fn (w: mut BodyWorkspace)->binary_turn(
                         return BodyError.OutsideSlice
                     }
                 }
-                w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.Right{ left: v } })
+                w.frames->push(
+                    CheckFrame.Binary{
+                        binary: b,
+                        turn: BinaryTurn.Right{ left: v, borrow_mark: null },
+                    },
+                )
                 w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: context, cond: false })
                 return null
             }
@@ -1019,7 +1024,25 @@ fn (w: mut BodyWorkspace)->binary_turn(
             } else {
                 hint = null
             }
-            w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.Right{ left: v } })
+            let borrow_mark: ?usize
+            if (
+                b.op.is_comparison()
+                && input.types.primitive(t)
+                && w.place_call_under(out, v) != null
+            ) {
+                // A comparison can adapt its operands to read-only formals.
+                // Keep the RHS's writes until we know what the left must copy.
+                borrow_mark = w.call_borrows.len()
+                w.open_arg_calls += 1
+            } else {
+                borrow_mark = null
+            }
+            w.frames->push(
+                CheckFrame.Binary{
+                    binary: b,
+                    turn: BinaryTurn.Right{ left: v, borrow_mark: borrow_mark },
+                },
+            )
             w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: hint, cond: false })
             return null
         }
@@ -1044,6 +1067,41 @@ fn (w: mut BodyWorkspace)->binary_turn(
             return null
         }
         BinaryTurn.Right => {
+            let mark: ?usize = turn.borrow_mark
+            if mark != null {
+                let place: ?PlaceCall = w.place_call_under(out, turn.left)
+                if place == null {
+                    panic("a comparison waiting on a missing place result")
+                }
+                let read: ReferencePlace = place.backing(out)
+                let change: ?CallBorrow = w.overlapping_call_borrow(
+                    out,
+                    input.types,
+                    read,
+                    mark,
+                    w.call_borrows.len(),
+                    0,
+                )
+                w.open_arg_calls -= 1
+                if w.open_arg_calls == 0 {
+                    w.call_borrows->cut(0)
+                }
+                let root = usize(place.local)
+                let moved: ?Move
+                if root < w.moves.flows.len() {
+                    moved = w.moves.flows[root].moved
+                } else {
+                    moved = null
+                }
+                if (
+                    !w.moves.dead
+                    && (change != null || (moved != null && moved.at >= arena.expr(b.lhs).end))
+                ) {
+                    var left: checked::Expr = out.expr(turn.left)
+                    left.intent.copied_at_turn = true
+                    out->set_expr(turn.left, left)
+                }
+            }
             return try w->operator(mut out, src, arena, input, b, turn.left, v, mut diags)
         }
         BinaryTurn.LeftAfter => {

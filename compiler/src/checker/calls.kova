@@ -529,6 +529,11 @@ fn (w: mut BodyWorkspace)->call_target(
     } else {
         type_param = null
     }
+    let place_call: bool = callee != null && input.fixed_place_call(callee)
+    if callee != null && callee.place != checked::ResultPlace.None && !callee.twin && !place_call {
+        w.refused = "a call handing out a place outside the fixed whole-place slice"
+        return BodyError.OutsideSlice
+    }
     var infers: bool = false
     var writable_args: bool = false
     var owning_args: bool = false
@@ -554,7 +559,7 @@ fn (w: mut BodyWorkspace)->call_target(
             writable_args = true
             if (
                 type_param != null
-                || (callee != null && callee.view != null)
+                || (callee != null && callee.view != null && !place_call)
                 || !(
                     scalar(p.type)
                     || input.pointee(p.type) != null
@@ -617,7 +622,7 @@ fn (w: mut BodyWorkspace)->call_target(
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
-    if result != null && !input.passes(result, false) {
+    if result != null && !input.passes(result, false) && !place_call {
         let task_result_type: bool = (
             (w.is_task(node) || w.task_probe == node)
             && result.is_union()
@@ -1138,6 +1143,9 @@ fn (w: mut BodyWorkspace)->made_call(
     let items: checked::ExprRun = out->add_items(w.args.items()[usize(base)..])
     w.args->cut(usize(base))
     let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee != null && input.fixed_place_call(callee) {
+        w->note_fact_gap("a call handing out a writable place")
+    }
     if w.fact_gap == null && w.iterator_header != node {
         let gap: ?String = w.seal->call_flow(out, input, callee, target, items)
         if gap != null {
@@ -1176,7 +1184,8 @@ fn (w: mut BodyWorkspace)->call_value(
     want: ?checked::Type,
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
-    let result: ?checked::Type = input.result_of(src, arena, node, target)
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    let result: ?checked::Type = input.resolved_result(callee, target)
     if result == null {
         diags->add(
             src,
@@ -1190,6 +1199,23 @@ fn (w: mut BodyWorkspace)->call_value(
     let value: checked::ExprId = out->add_expr(
         checked::Expr{ type: result, kind: checked::ExprKind.Call{ call: call }, .. },
     )
+    if callee != null && input.fixed_place_call(callee) {
+        let k: ?u32 = callee.view
+        if k == null {
+            panic("a place result without an origin")
+        }
+        let arg: checked::ExprId = out.item_run(call.args)[usize(k)]
+        let origin: checked::ExprKind = out.expr(arg).kind
+        match origin {
+            checked::ExprKind.Ref => {
+                w.place_calls->put(
+                    value.index,
+                    PlaceCall{ target: target, local: origin.local, path: origin.path },
+                )
+            }
+            _ => panic("a writable result without a checked origin place")
+        }
+    }
     try w->fits(out, value, want)
     return value
 }
@@ -1409,6 +1435,13 @@ fn (w: mut BodyWorkspace)->call_argument(
     let iface: ?u32 = input.interface_of(p.type)
     let written: ast::ExprRef = args[k]
     let borrow: ?ast::ExprRef = borrowed_mut(arena, written)
+    if (
+        (p.writable || borrow != null || !input.types.primitive(t))
+        && w.place_call_under(out, v) != null
+    ) {
+        w.refused = "a reborrow of a writable call result"
+        return BodyError.OutsideSlice
+    }
     // Borrow a written literal's parts before adapting the argument. A
     // named constant's checked node may be shared, so leave it alone.
     match operand.kind {
