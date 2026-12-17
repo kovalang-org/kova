@@ -1,0 +1,126 @@
+//! Localize definitions in the one relocatable member of an ELF library.
+
+const KEEP_REL: u32 = 9
+const KEEP_GROUP: u32 = 17
+const KEEP_XINDEX: u32 = 18
+const KEEP_ADDRSIG: u32 = 0x6fff4c03
+
+/// Preserve undefined, common and GNU-unique symbols. COMDAT's unique objects
+/// must not bind locally to a section the final linker could discard.
+/// On error the caller must discard the private object buffer.
+pub fn keep_elf_globals(file: mut []u8, keep: Set<String>) !LinkError {
+    let parsed: Parsed = try parse(file)
+    let table: ?usize = parsed.symtab
+    if table == null {
+        return
+    }
+    let st: Shdr = parsed.headers[table]
+    let count: usize = parsed.symbols.len()
+    let first: usize = usize(st.info)
+    if first > count || count > usize(u32.MAX) {
+        return LinkError.InvalidObject
+    }
+    var local = List<bool>.filled(count - first, false)
+    var moved: usize = 0
+    for i in first..<count {
+        let s: Sym = parsed.symbols[i]
+        if (s.bind == STB_GLOBAL || s.bind == 2) && s.shndx != 0 && s.shndx != 0xfff2 {
+            let end: usize = try string_end(file, parsed.strings, parsed.strings_len, s.name)
+            let name = String.over(file[(parsed.strings + usize(s.name))..<end])
+            if !keep.contains(name) {
+                local[i - first] = true
+                moved += 1
+            }
+        }
+    }
+    if moved == 0 {
+        return
+    }
+
+    // The table keeps its size: old locals, new locals, remaining globals.
+    // Every linked index table must use this same permutation.
+    var permutation = List<u32>.filled(count, 0)
+    var next_local: usize = first
+    var next_global: usize = first + moved
+    for i in 0..<count {
+        if i < first {
+            permutation[i] = u32(i)
+        } else if local[i - first] {
+            permutation[i] = u32(next_local)
+            next_local += 1
+        } else {
+            permutation[i] = u32(next_global)
+            next_global += 1
+        }
+    }
+    let base: usize = usize(st.offset)
+    let size: usize = usize(SYMBOL_SIZE)
+    permute_elf_rows(mut file[base..<(base + usize(st.size))], size, permutation)
+    for i in first..<(first + moved) {
+        file[base + i * size + 4] &= 15
+    }
+    let headers: usize = usize(le64(file, 40))
+    let header_size: usize = usize(SHDR_SIZE)
+    put_keep_index(mut file, headers + table * header_size + 44, u32(first + moved))
+
+    for i, section in parsed.headers {
+        if usize(section.link) != table || i == table {
+            continue
+        }
+        let at: usize = headers + i * header_size
+        match section.kind {
+            SHT_RELA, KEEP_REL => try remap_elf_relocations(mut file, section, permutation)
+            KEEP_GROUP => {
+                if usize(section.info) >= count {
+                    return LinkError.InvalidObject
+                }
+                put_keep_index(mut file, at + 44, permutation[usize(section.info)])
+            }
+            KEEP_XINDEX => {
+                if section.size != u64(count) * 4 {
+                    return LinkError.InvalidObject
+                }
+                let index: usize = try block(file, section.offset, section.size)
+                permute_elf_rows(mut file[index..<(index + usize(section.size))], 4, permutation)
+            }
+            // A linker ignores an address-significance table with no symbol table.
+            KEEP_ADDRSIG => put_keep_index(mut file, at + 40, 0)
+            _ => return LinkError.UnsupportedObject
+        }
+    }
+}
+
+fn permute_elf_rows(rows: mut []u8, width: usize, permutation: []u32) {
+    let old: List<u8> = List<u8>.from(rows)
+    for i, dest in permutation {
+        let from: usize = i * width
+        let to: usize = usize(dest) * width
+        rows[to..<(to + width)] = old[from..<(from + width)]
+    }
+}
+
+fn remap_elf_relocations(file: mut []u8, section: Shdr, permutation: []u32) !LinkError {
+    let width: usize
+    if section.kind == SHT_RELA {
+        width = usize(RELA_SIZE)
+    } else {
+        width = 16
+    }
+    let at: usize = try block(file, section.offset, section.size)
+    if usize(section.size) % width != 0 {
+        return LinkError.InvalidObject
+    }
+    for i in 0..<(usize(section.size) / width) {
+        // r_info stores the index in the high word; don't touch the type.
+        let info: usize = at + i * width + 12
+        let sym: usize = usize(le32(file, info))
+        if sym >= permutation.len() {
+            return LinkError.InvalidObject
+        }
+        put_keep_index(mut file, info, permutation[sym])
+    }
+}
+
+fn put_keep_index(file: mut []u8, at: usize, index: u32) {
+    file[at..<(at + 4)] = u32.to_little_endian(index)
+}

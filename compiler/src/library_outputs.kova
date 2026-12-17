@@ -1,11 +1,53 @@
-//! Stage the static product of a native C library build.
+//! Assemble and stage the three products of a native C library build.
 
 import std
-import std::path
+import std::fs
 import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::core
 import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
 
-pub enum LibraryArchiveError implements std::Error {
+/// Private native inputs, after C namespace checks and object emission. The
+/// runtime precedes std C; package C and side objects join whole, in build order.
+pub struct LibraryInputs {
+    pub kova_object: String,
+    pub runtime: String,
+    pub std_objects: List<c_build::StdObject>,
+    pub package_objects: List<String>,
+    pub libraries: List<String>,
+    pub private_heap: bool,
+}
+
+pub enum LibraryStep implements std::Equality {
+    Reach,
+    Join,
+    Archive,
+    Shared,
+}
+
+pub enum LibraryAssembly {
+    Staged,
+    Rejected {
+        step: LibraryStep,
+        result: host::RunResult,
+    },
+}
+
+pub enum LibraryBuildError implements std::Error {
+    Unsupported,
+    File {
+        why: std::IoError,
+    },
+    Object {
+        why: link::LinkError,
+    },
+    Tool {
+        why: host::RunError,
+    },
     Archive {
         why: c_build::ArchiveError,
     },
@@ -14,32 +56,200 @@ pub enum LibraryArchiveError implements std::Error {
     },
 }
 
-/// The library's archive is slot zero of its output set. The caller supplies
-/// the single joined and localized object and a separate private scratch
-/// directory. Only a successful archiver result stages the product; the
-/// caller still has to stage the shared library and header before publishing.
-pub fn (outputs: BuildOutputs).stage_library_archive(
+/// Root public exports and the private bridges using their actual ELF names,
+/// in image order. Only public, checked exports stay global after the join.
+pub fn library_roots(p: image::Packet<image::Image>, names: link::ObjectNames) List<String> {
+    var roots = List<String>.new()
+    let rows: image::Image = p.rows
+    for frag in rows.fragments() {
+        for symbol in rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Exported => {
+                    let name: image::Name = symbol.linkage.definition.name
+                    let scope = String.over(p.bytes(name.scope))
+                    if scope == "C" {
+                        roots->push(String.over(p.bytes(name.spelling)).clone())
+                    } else if scope == "C bridge" {
+                        roots->push(names.private(p.bytes(name.spelling)))
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return roots
+}
+
+/// Assemble a cold native Linux x86-64 library. `scratch` is fresh and private;
+/// the output slots must be archive, shared library, header. Publish only on
+/// `Staged`, and always finish the output set and discard scratch.
+/// A nonzero tool exit retains its streams for the caller's link diagnostics.
+pub fn (outputs: BuildOutputs).stage_native_library(
+    name: String,
+    machine: target::Target,
+    flags: c_build::Flags,
+    inputs: LibraryInputs,
+    roots: []String,
+    module: checked::Module,
     scratch: String,
-    joined_object: String,
     env: List<String>,
     io: std::Io,
-) host::RunResult!LibraryArchiveError {
-    let name: String = path::basename(outputs.staged(0))
-    let made = "${scratch}/${name}"
-    let result: host::RunResult!c_build::ArchiveError = c_build::write_archive(
-        made,
-        [joined_object],
+) LibraryAssembly!LibraryBuildError {
+    let here: c_table::Target = c_build::host_target()
+    let shared = "lib${name}.so"
+    if (
+        machine != target::LINUX_X86_64
+        || here.os != c_table::Os.Linux
+        || here.arch != c_table::Arch.X8664
+        || !flags.library
+        || flags.machine.len() != 0
+        || flags.cc.len() == 0
+        || roots.len() == 0
+        || module.image == null
+        || outputs.members.len() != 3
+        || outputs.members[0].name != "lib${name}.a"
+        || outputs.members[1].name != shared
+        || outputs.members[2].name != "${name}.h"
+    ) {
+        return LibraryBuildError.Unsupported
+    }
+    match flags.sanitizer {
+        core::Sanitizer.None => {}
+        _ => return LibraryBuildError.Unsupported
+    }
+
+    // The first join prunes known support sections to what the exports reach.
+    let reached = "${scratch}/${name}-reached.o"
+    var reach: List<String> = flags.cc.clone()
+    target::append_c_flags(mut reach, target::C_JOIN)
+    reach->push("-Wl,--gc-sections")
+    for root in roots {
+        reach->push("-Wl,--undefined=${root}")
+    }
+    reach->append(["-o", reached.clone(), inputs.kova_object.clone(), inputs.runtime.clone()])
+    for standard in inputs.std_objects {
+        reach->push(standard.path.clone())
+    }
+    let pruned: host::RunResult = try run_library_tool(reach, env, io)
+    if pruned.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Reach, result: own pruned }
+    }
+
+    // Linker sets and constructors in user C are not roots of `ld -r`. Keep
+    // them whole here and let the final link decide what reaches the product.
+    let object: String
+    if inputs.package_objects.len() == 0 {
+        object = own reached
+    } else {
+        object = "${scratch}/${name}-all.o"
+        var join: List<String> = flags.cc.clone()
+        target::append_c_flags(mut join, target::C_JOIN)
+        join->append(["-o", object.clone(), own reached])
+        target::append_c_flags(mut join, inputs.package_objects)
+        let combined: host::RunResult = try run_library_tool(join, env, io)
+        if combined.term != host::Term.Exited{ code: 0 } {
+            return LibraryAssembly.Rejected{ step: LibraryStep.Join, result: own combined }
+        }
+    }
+    try localize_library(object, module, io)
+
+    let archive_path = "${scratch}/${outputs.members[0].name}"
+    let archived: host::RunResult!c_build::ArchiveError = c_build::write_archive(
+        archive_path,
+        [object],
         env,
         io,
     )
-    if result.error != null {
-        return LibraryArchiveError.Archive{ why: result.error }
+    if archived.error != null {
+        return LibraryBuildError.Archive{ why: archived.error }
     }
-    if result.term == (host::Term.Exited{ code: 0 }) {
-        let staged: !host::FileFailure = outputs.move_product(0, made, io)
+    if archived.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Archive, result: own archived }
+    }
+    let made = "${scratch}/${shared}"
+    var argv: List<String> = flags.cc.clone()
+    argv->append([
+        "-shared",
+        "-pthread",
+        "-Wl,--gc-sections",
+        "-Wl,-z,nostart-stop-gc",
+        "-Wl,-z,text",
+        "-Wl,-z,relro",
+    ])
+    if inputs.private_heap {
+        argv->push("-Wl,-z,nodelete")
+    }
+    argv->append(["-Wl,-z,defs", "-o", made.clone(), own object])
+    for lib in inputs.libraries {
+        argv->push("-l${lib}")
+    }
+    argv->append(["-Wl,--as-needed", "-lm", "-Wl,--no-as-needed"])
+    let linked: host::RunResult = try run_library_tool(argv, env, io)
+    if linked.term != host::Term.Exited{ code: 0 } {
+        return LibraryAssembly.Rejected{ step: LibraryStep.Shared, result: own linked }
+    }
+    for i, product in [archive_path, made] {
+        let staged: !host::FileFailure = outputs.move_product(i, product, io)
         if staged.error != null {
-            return LibraryArchiveError.Stage{ why: own staged.error }
+            return LibraryBuildError.Stage{ why: own staged.error }
         }
     }
+    let header: String = c_build::library_header(module, name, shared, inputs.libraries)
+    let wrote: !host::FileFailure = outputs.write_product(2, header, 0o644, io)
+    if wrote.error != null {
+        return LibraryBuildError.Stage{ why: own wrote.error }
+    }
+    return LibraryAssembly.Staged
+}
+
+fn run_library_tool(
+    argv: []String,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!LibraryBuildError {
+    let result: host::RunResult!host::RunError = host::run_tool(
+        argv,
+        host::RunOptions{ env: env, .. },
+        io,
+    )
+    if result.error != null {
+        return LibraryBuildError.Tool{ why: result.error }
+    }
     return result
+}
+
+fn localize_library(path: String, module: checked::Module, io: std::Io) !LibraryBuildError {
+    var keep = Set<String>.new()
+    for f in module.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x != null && x.header {
+            keep->add(String.over(module.text(f.name)).clone())
+        }
+    }
+    let bytes: List<u8>!std::IoError = read_library_object(path, io)
+    if bytes.error != null {
+        return LibraryBuildError.File{ why: bytes.error }
+    }
+    var object: List<u8> = own bytes
+    let patched: !link::LinkError = link::keep_elf_globals(mut object[0..<object.len()], keep)
+    if patched.error != null {
+        return LibraryBuildError.Object{ why: own patched.error }
+    }
+    let wrote: !std::IoError = write_library_object(path, object, io)
+    if wrote.error != null {
+        return LibraryBuildError.File{ why: wrote.error }
+    }
+}
+
+fn read_library_object(path: String, io: std::Io) List<u8>!std::IoError {
+    let file = try fs::FileReader.open(path, io)
+    let stat: fs::Stat = try file.stat(io)
+    var bytes = List<u8>.filled(usize(stat.size), 0)
+    try file.read_exact_at(0, mut bytes[0..<bytes.len()], io)
+    return bytes
+}
+
+fn write_library_object(path: String, bytes: []u8, io: std::Io) !std::IoError {
+    var file = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)
+    try file->write(bytes, io)
 }
