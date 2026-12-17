@@ -16,7 +16,7 @@ import kova_selfhost::host
 import kova_selfhost::link
 import kova_selfhost::package
 
-pub fn test_command(args: []String, started: Started, io: std::Io) u8 {
+pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
     var given: ?String = null
     var fresh: bool = env::get("KOVA_TEST_FRESH", io) == "1"
     for arg in args {
@@ -35,11 +35,15 @@ pub fn test_command(args: []String, started: Started, io: std::Io) u8 {
         }
     }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = test_standalone(input, fresh, started, io)
+    let result: u8!std::IoError = test_standalone(exe, input, fresh, started, io)
     if result.error != null {
         return print_refusal("test file operation: ${result.error}", input, io)
     }
     return result
+}
+
+fn admitted_test_import(name: String) bool {
+    return name == "std::testing" || name.starts_with("std::testing::")
 }
 
 fn test_decl_gap(src: diag::Source, t: ast::Test, tests: bool) ?checker::CheckGap {
@@ -55,7 +59,13 @@ fn test_decl_gap(src: diag::Source, t: ast::Test, tests: bool) ?checker::CheckGa
     return null
 }
 
-fn test_standalone(input: String, fresh: bool, started: Started, io: std::Io) u8!std::IoError {
+fn test_standalone(
+    exe: String,
+    input: String,
+    fresh: bool,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
     let machine: c_table::Target = c_build::host_target()
     if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
         return print_refusal("test target other than x86-64 Linux", input, io)
@@ -135,7 +145,8 @@ fn test_standalone(input: String, fresh: bool, started: Started, io: std::Io) u8
             if !fresh {
                 return print_refusal("test pass cache; use --no-cache", input, io)
             }
-            return try execute_test_image(m, input, started.program_env, io)
+            let replay = TestReplay{ exe: exe.clone(), dir: absolute.clone() }
+            return try execute_test_image(m, input, replay, started.program_env, io)
         }
     }
 }
@@ -143,6 +154,7 @@ fn test_standalone(input: String, fresh: bool, started: Started, io: std::Io) u8
 fn execute_test_image(
     m: checked::Module,
     site: String,
+    replay: TestReplay,
     program_env: []String,
     io: std::Io,
 ) u8!std::IoError {
@@ -181,7 +193,7 @@ fn execute_test_image(
         return print_refusal("native test link: ${bytes.error}", site, io)
     }
     let temp: host::Temp = try host::Temp.make(program_env, "kova-test", io)
-    let result: u8!std::IoError = test_temporary(m, temp.path, bytes, program_env, io)
+    let result: u8!std::IoError = test_temporary(m, temp.path, bytes, replay, program_env, io)
     (own temp).finish(io)
     if result.error != null {
         return result.error
@@ -193,6 +205,7 @@ fn test_temporary(
     m: checked::Module,
     dir: String,
     bytes: []u8,
+    replay: TestReplay,
     program_env: []String,
     io: std::Io,
 ) u8!std::IoError {
@@ -200,6 +213,7 @@ fn test_temporary(
     try write_temporary(file, bytes, io)
     // Commit the report only after every root yielded a verdict we support.
     var report = ""
+    var passes: usize = 0
     let tests: []checked::Test = m.test_rows()
     for i, row in tests {
         let name: String = String.over(m.text(row.name))
@@ -211,43 +225,52 @@ fn test_temporary(
         let site = "${source}:${at.line}"
         let seed: u64 = test_seed(name)
         let want: ?checked::TestPanics = row.panics
-        let args: [_]String = [file.clone(), "${i}", "${seed}"]
-        var argv: List<String> = args[0..].clone()
         let note = "${dir}/panic-${i}"
-        if want != null {
-            argv->push(note.clone())
+        let writes_note: bool = want != null || m.prefix_function_rows().len() != 0
+        var args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}"])
+        if writes_note {
+            args->push(note.clone())
         }
         let result: host::RunResult!host::RunError = host::run(
-            argv,
+            args,
             host::RunOptions{ env: program_env.clone(), program: true, test_timeout: 60, .. },
         )
         if result.error != null {
             return print_refusal("written test launch: ${result.error}", site, io)
         }
+        let term: host::Term = result.term
+        let success: bool
+        match term {
+            host::Term.Exited => success = term.code == 0
+            _ => success = false
+        }
+        let panic_text: String
+        if writes_note && (want != null || !success) && try fs::stat(note, io) != null {
+            panic_text = try package::read_file(note, io)
+        } else {
+            panic_text = ""
+        }
         let passed: bool
         if want == null {
-            let term: host::Term = result.term
-            match term {
-                host::Term.Exited => passed = term.code == 0
-                _ => passed = false
-            }
+            passed = success
         } else {
-            let exists: ?fs::Stat = try fs::stat(note, io)
-            passed = (
-                exists != null
-                && (try package::read_file(note, io)).starts_with(String.over(m.text(want.text)))
-            )
+            passed = panic_text != "" && panic_text.starts_with(String.over(m.text(want.text)))
         }
-        if !passed {
-            return print_refusal("failed test report", site, io)
-        }
-        report->append("pass  ${source} \"${name}\"\n")
-        // The runtime marks debug output on stderr; Zig shows only those lines.
-        let stderr_text: String = String.over(result.stderr)
-        for line in stderr_text.split("\n") {
-            if line.starts_with("\x1e") {
-                report->append("      ${line[1..]}\n")
+        if passed {
+            passes += 1
+            report->append("pass  ${source} \"${name}\"\n")
+            test_output(mut report, result.stderr, TestOutput.DebugOnly)
+        } else {
+            if want != null || panic_text == "" {
+                return print_refusal("failed test report", site, io)
             }
+            if panic_text == "expect failed" && !plain_expect_panic(m, result.stderr) {
+                return print_refusal("comparison expectation failure report", site, io)
+            }
+            report->append("FAIL  ${source} \"${name}\"\n")
+            test_output(mut report, result.stdout, TestOutput.Stdout)
+            test_output(mut report, result.stderr, TestOutput.Stderr)
+            try replay.write(mut report, source, name, io)
         }
     }
     let suffix: String
@@ -257,9 +280,12 @@ fn test_temporary(
         suffix = "s"
     }
     try stdout::print(
-        "${report}${tests.len()} test${suffix}: ${tests.len()} passed, 0 failed\n",
+        "${report}${tests.len()} test${suffix}: ${passes} passed, ${tests.len() - passes} failed\n",
         io,
     )
+    if passes != tests.len() {
+        return 1
+    }
     return 0
 }
 

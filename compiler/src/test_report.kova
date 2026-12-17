@@ -1,0 +1,111 @@
+//! Render cold test output and replay commands from observed child verdicts.
+
+import std
+import std::ascii
+import std::fs
+import std::path
+import kova_selfhost::checked
+import kova_selfhost::package
+
+struct TestReplay {
+    exe: String,
+    dir: String,
+}
+
+fn (r: TestReplay).write(out: mut String, file: String, name: String, io: std::Io) !std::IoError {
+    let cwd: ?String = try fs::realpath(".", io)
+    if cwd == null {
+        return std::IoError.NotFound
+    }
+    let target: ?String = path::relative(package::join(r.dir, file), cwd)
+    if target == null {
+        return std::IoError.NotFound
+    }
+    let lead: String
+    if target.starts_with("-") {
+        lead = "./"
+    } else {
+        lead = ""
+    }
+    let exe: String = test_shell_word(r.exe, r.exe != "kova" && !r.exe.contains("/"))
+    out->append(
+        "    replay: ${exe} test --name=${test_shell_word(name, true)} ${lead}${test_shell_word(target, false)}\n",
+    )
+}
+
+fn test_shell_word(text: String, quote: bool) String {
+    var bare: bool = text != "" && !quote
+    for byte in text.bytes() {
+        if !(ascii::is_letter(byte) || ascii::is_digit(byte) || "-._/:=".bytes().contains(byte)) {
+            bare = false
+            break
+        }
+    }
+    if bare {
+        return text.clone()
+    }
+    return "'${text.replace_all("'", "'\\''")}'"
+}
+
+enum TestOutput implements std::Equality {
+    Stdout,
+    Stderr,
+    DebugOnly,
+}
+
+fn test_output(out: mut String, bytes: []u8, stream: TestOutput) {
+    let text: String = String.over(bytes)
+    for line in text.split("\n") {
+        if stream != TestOutput.Stdout && line.starts_with("\x1e") {
+            out->append("      ${line[1..]}\n")
+        } else if stream != TestOutput.DebugOnly && line != "" {
+            out->append("      ${line}\n")
+        }
+    }
+}
+
+// A comparison can have a richer report than the boolean entry supplies.
+// Render the plain failure only when its diagnostic identifies a checked
+// call whose argument is itself a direct function call, not a comparison.
+fn plain_expect_panic(m: checked::Module, stderr_bytes: []u8) bool {
+    let output: String = String.over(stderr_bytes)
+    for row in m.prefix_function_rows() {
+        if m.text(row.function.name) != "expect".bytes() {
+            continue
+        }
+        let b: checked::Bodies = m.bodies
+        for i in 0..<b.stmt_count() {
+            let s: checked::Stmt = b.stmt(checked::StmtId{ index: i })
+            match s {
+                checked::Stmt.Call => {
+                    let call: checked::Call = s.call
+                    let where: ?checked::LocId = call.loc
+                    if (
+                        call.func != row.slot
+                        || call.through != null
+                        || where == null
+                        || call.args.count != 1
+                    ) {
+                        continue
+                    }
+                    let at: checked::Loc = b.loc(where)
+                    let file: String = String.over(b.text(at.file))
+                    if (
+                        !output.starts_with(
+                            "panic: expect failed at ${file}:${at.line}:${at.col}\n",
+                        )
+                    ) {
+                        continue
+                    }
+                    let cond: checked::Expr = b.expr(b.item_run(call.args)[0])
+                    match cond.kind {
+                        checked::ExprKind.Call => return cond.kind.call.args.count != 2
+                        _ => return false
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
