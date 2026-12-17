@@ -669,6 +669,7 @@ pub struct BodyWorkspace {
     warnings: diag::DiagnosticList = diag::DiagnosticList{ .. },
     seal: SealWork,
     moves: MoveState,
+    loop_holds: work::Work<LoopHold>,
     views: ViewState = ViewState{ .. },
     /// Calls on a path handed out by a writable twin's `return`.
     twin_calls: Map<u32, bool> = Map<u32, bool>.new(),
@@ -750,6 +751,7 @@ pub fn BodyWorkspace.new() BodyWorkspace {
         format_pieces: work::Work<checked::Piece>.new(),
         seal: SealWork.new(),
         moves: MoveState.new(),
+        loop_holds: work::Work<LoopHold>.new(),
         fold: FoldWork.new(),
         c_args: work::Work<checked::ForeignArg>.new(),
         ..
@@ -783,6 +785,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.formats->clear()
     w.seal->reset()
     w.moves->reset()
+    w.loop_holds->reset(LOOP_HOLD_BYTES, CHECK_KEEP_BYTES)
     w.views->reset()
     w.twin_calls->clear()
     w.place_calls->clear()
@@ -1732,21 +1735,21 @@ fn (w: mut BodyWorkspace)->statement(
                 if ty == null && !l.mutable {
                     ty = w.capability_alias_type(source, arena, input, value, spelled)
                 }
-                if ty == null && !l.mutable {
+                if ty == null {
                     ty = try input->local_array_type(spelled, arena, tree)
-                    if ty == null {
-                        ty = try input.types->local_list_type(spelled)
-                    }
+                }
+                if ty == null && !l.mutable {
+                    ty = try input.types->local_list_type(spelled)
                 }
                 if (
                     ty == null
                     || (
                         !input.local_type(ty)
+                        && !input.types.scalar_array(ty)
                         && (
                             l.mutable
                             || !(
                                 scalar_optional(ty)
-                                || input.types.scalar_array(ty)
                                 || input.types.scalar_list(ty)
                                 || input.types.capability(ty) != null
                             )
@@ -1792,7 +1795,7 @@ fn (w: mut BodyWorkspace)->statement(
                     },
                 },
             )
-            if is_array_lit(arena, tree) && !l.mutable && short == null {
+            if is_array_lit(arena, tree) && short == null {
                 w.frames->push(
                     CheckFrame.RunLiteral{
                         node: tree,
@@ -1908,7 +1911,11 @@ fn (w: mut BodyWorkspace)->statement(
                 return BodyError.OutsideSlice
             } else if local.type == checked::ERR {
                 hint = null
-            } else if !input.local_type(local.type) {
+            }
+            // Check a replacement of the held array at its write site. Other
+            // whole-array destinations aren't part of writable walks.
+            let held_array: bool = op == null && w.held_loop_run(u32(found)) != null
+            if local.type != checked::ERR && !input.local_type(local.type) && !held_array {
                 w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
             }
@@ -1926,6 +1933,9 @@ fn (w: mut BodyWorkspace)->statement(
                         what = "the data of the `lock mut` on line ${local.line}, a place the mutex keeps"
                     } else if backing == null {
                         what = "a parameter taken `mut`, the caller's value"
+                    } else if local.item != null {
+                        let header: String = source_of(source, arena, local.item.list)
+                        what = "an item of `${header}`, which the loop changes in place"
                     } else {
                         let root: String = writable_subject(source, local)
                         what = "a writable view of `${root}`, named on line ${local.line}"
@@ -1979,7 +1989,18 @@ fn (w: mut BodyWorkspace)->statement(
             } else {
                 node = a.value
             }
-            w.frames->push(CheckFrame.Expr{ node: node, hint: hint, cond: false })
+            let tree: ast::ExprRef = node.strip_parens(arena)
+            if held_array && is_array_lit(arena, tree) {
+                w.frames->push(
+                    CheckFrame.RunLiteral{
+                        node: tree,
+                        want: ArrayRunWant.Array{ type: local.type },
+                        borrowed: false,
+                    },
+                )
+            } else {
+                w.frames->push(CheckFrame.Expr{ node: node, hint: hint, cond: false })
+            }
         }
         ast::Stmt.For => {
             try w->for_statement(mut out, source, arena, input, scope, stmt.value, mut diagnostics)
@@ -2462,8 +2483,8 @@ fn (w: mut BodyWorkspace)->resume(
                 )
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 if (
-                    l.mutable
-                    || !(literal_array || fresh_list || (declared != null && scalar_optional(ty)))
+                    !literal_array
+                    && (l.mutable || !(fresh_list || (declared != null && scalar_optional(ty))))
                 ) {
                     w.refused = "a local of a type outside the slice"
                     return BodyError.OutsideSlice
@@ -2616,7 +2637,7 @@ fn (w: mut BodyWorkspace)->resume(
                 ..
             }
             if !w->borrow_met(source, input, access, mut diagnostics) {
-                w->end_views(out, input.types, a.decl, a.target, How.Assigned)
+                w->change_place(out, source, input, access, [], 0, mut diagnostics)
             }
             if a.op == null && l.writable_in == null {
                 // The local holds the new value on this path.
@@ -3354,6 +3375,27 @@ fn (w: mut BodyWorkspace)->warn_unused(
         }
         let backing: ?u32 = l.writable_in
         if backing != null {
+            let item: ?LoopItem = l.item
+            if item != null {
+                if l.writes == 0 {
+                    let other: ?diag::Spelling = item.other
+                    let names: String
+                    if other == null {
+                        names = name
+                    } else {
+                        names = "${source.spelling(other)}, ${name}"
+                    }
+                    let header: String = source_of(source, arena, item.list)
+                    w->warn(
+                        source,
+                        l.start,
+                        "unchanged-mut",
+                        "this loop's `mut` changes no item: the body never assigns `${name}`, nor passes it with `mut` or `->`",
+                        "write `for ${names} in ${header} {`, whose items are read-only",
+                    )
+                }
+                continue
+            }
             if l.writes > 0 {
                 continue
             }

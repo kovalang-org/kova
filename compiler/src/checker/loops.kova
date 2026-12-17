@@ -13,10 +13,11 @@
 //! A loop over items works out the run once, before the first pass, and
 //! binds each item, and with a first name its index, for the pass. A reversed
 //! run binds only the item, and `.chunks(n)` gives successive slice views.
-//! A scalar item is copied; an item of a record that moves is a read view.
+//! A read-only scalar item is copied; an item of a record that moves is a
+//! read view. A named scalar array borrowed with `mut` gives writable items.
 //!
 //! Not in this slice: iterators other than the free scalar slice
-//! (`iterators.kova`); `for x in mut xs`; Go's `range`; `for
+//! (`iterators.kova`); writable chunks and projected runs; Go's `range`; `for
 //! let`; a bound that is a float or of a type parameter.
 
 import std
@@ -315,8 +316,8 @@ fn (w: mut BodyWorkspace)->for_statement(
         }
         ast::ForHeader.Each => {
             let x: ast::Each = header.value
-            if x.mut_ != null || x.go_range != null {
-                w.refused = "`for … in mut` or Go's `range`"
+            if x.go_range != null {
+                w.refused = "Go's `range`"
                 return BodyError.OutsideSlice
             }
             var run = ItemRun{ source: x.items, .. }
@@ -326,6 +327,10 @@ fn (w: mut BodyWorkspace)->for_statement(
                     let node: ast::ExprRef = x.items.strip_parens(arena)
                     let callee: ?Callee = input.callees.get(form.callee.text(source))
                     if callee != null && callee.iterator_ {
+                        if x.mut_ != null {
+                            w.refused = "a writable iterator run"
+                            return BodyError.OutsideSlice
+                        }
                         try w->start_iterator(scope, state, node, callee)
                         return
                     }
@@ -353,6 +358,22 @@ fn (w: mut BodyWorkspace)->for_statement(
                 _ => {}
             }
             let tree: ast::ExprRef = run.source.strip_parens(arena)
+            if x.mut_ != null {
+                match run.order {
+                    RunOrder.Chunks => {
+                        w.refused = "a writable chunk run"
+                        return BodyError.OutsideSlice
+                    }
+                    _ => {}
+                }
+                match arena.expr(tree).kind {
+                    ast::ExprKind.Name => {}
+                    _ => {
+                        w.refused = "a writable run not named by a local or parameter"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            }
             w.frames->push(CheckFrame.Scope{ scope: scope })
             w.frames->push(CheckFrame.Items{ state: state, run: run, width_of: null })
             if list_constructor_object(source, arena, tree) != null {
@@ -570,6 +591,49 @@ fn (w: mut BodyWorkspace)->bind_items(
     var reversed: bool = false
     var at: u32 = arena.expr(run.source).start
     var item_type: checked::Type = found.fields.item
+    let root: ?u32
+    var borrowed: bool = true
+    match run.order {
+        RunOrder.Reverse => {
+            if run.order.arrow {
+                let written: ast::Expr = arena.expr(header)
+                let fix: String = "${source_of(source, arena, run.source)}.reversed()"
+                diagnostics->add_edit(
+                    source,
+                    run.order.name.start,
+                    "extra-arrow",
+                    "walk a run backwards with `.reversed()`; `mut` before the run makes its items writable",
+                    "write `${fix}`",
+                    List<diag::Piece>.from([
+                        diag::Piece{ start: written.start, end: written.end, text: own fix, .. },
+                    ]),
+                )
+            }
+        }
+        _ => {}
+    }
+    if x.mut_ != null {
+        let place: ast::Expr = arena.expr(run.source.strip_parens(arena))
+        let local: ?usize = w.find_local(source, source.text[usize(place.start)..<usize(place.end)])
+        if local == null || !input.types.scalar_array(w.decls[local].type) {
+            w.refused = "a writable run other than a named scalar array"
+            return BodyError.OutsideSlice
+        }
+        root = u32(local)
+        borrowed = try w->borrow_loop_run(out, source, input, root, place, mut diagnostics)
+        w.loop_holds->push(
+            LoopHold{
+                local: root,
+                at: state.node.start,
+                header: checked::Span{
+                    start: arena.expr(header).start,
+                    end: arena.expr(header).end,
+                },
+            },
+        )
+    } else {
+        root = null
+    }
     match run.order {
         RunOrder.Forward => {
             misnamed = w.loop_names(
@@ -585,20 +649,6 @@ fn (w: mut BodyWorkspace)->bind_items(
         }
         RunOrder.Reverse => {
             reversed = true
-            if run.order.arrow {
-                let written: ast::Expr = arena.expr(header)
-                let fix: String = "${source_of(source, arena, run.source)}.reversed()"
-                diagnostics->add_edit(
-                    source,
-                    run.order.name.start,
-                    "extra-arrow",
-                    "walk a run backwards with `.reversed()`; `mut` before the run makes its items writable",
-                    "write `${fix}`",
-                    List<diag::Piece>.from([
-                        diag::Piece{ start: written.start, end: written.end, text: own fix, .. },
-                    ]),
-                )
-            }
             if position != null {
                 diagnostics->add(
                     source,
@@ -657,8 +707,12 @@ fn (w: mut BodyWorkspace)->bind_items(
             mut diagnostics,
         )
         let item: ?u32 = head.item
-        if item != null && !input.types.primitive(item_type) {
-            w->item_view(mut out, arena, run.source, item, found.list, width == null)
+        if item != null {
+            if root != null {
+                w->writable_item(mut out, item, root)
+            } else if !input.types.primitive(item_type) {
+                w->item_view(mut out, arena, run.source, item, found.list, width == null)
+            }
         }
         if width == null && position != null {
             head.index = try w->loop_name(
@@ -673,8 +727,116 @@ fn (w: mut BodyWorkspace)->bind_items(
         }
     }
     var ready: ForState = state
-    ready.each = head
+    if borrowed {
+        ready.each = head
+    }
     w->start_items(input, ready, diagnostics.items.len())
+}
+
+/// The name of a run remains held throughout the pass, even if its item
+/// is discarded. Changes use the written path; the item is a separate
+/// writable name and is allowed to change its own part of the run.
+struct LoopHold {
+    local: u32,
+    at: u32,
+    header: checked::Span,
+}
+
+const LOOP_HOLD_BYTES: usize = 16
+
+fn (w: mut BodyWorkspace)->borrow_loop_run(
+    out: checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    root: u32,
+    place: ast::Expr,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    let l: LocalDecl = w.decls[usize(root)]
+    if l.writable_in != null || l.lies.count != 0 || l.param == ParamMode.Own {
+        w.refused = "a writable run with borrowed or own-formal backing"
+        return BodyError.OutsideSlice
+    }
+    if !l.mutable {
+        let name: String = local_name(source, l)
+        let ty: String = input.type_text(l.type)
+        if l.param == ParamMode.Borrow {
+            diagnostics->add(
+                source,
+                place.start,
+                "borrow-parameter",
+                "`${name}` is a parameter taken read-only, so it can't be changed by a loop's `mut`",
+                "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too; or copy it into a `var` and loop over that: `var ${name}_copy: ${ty} = ${name}`",
+            )
+        } else {
+            diagnostics->add(
+                source,
+                place.start,
+                "borrow-let",
+                "`${name}` is declared with `let`, so it can't be changed by a loop's `mut`: `let` is deeply immutable",
+                "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
+            )
+        }
+        return false
+    }
+    w.decls[usize(root)].writes += 1
+    let access = TaskAccess{ decl: root, at: place.start, how: How.LoopMut, .. }
+    if !w->borrow_met(source, input, access, mut diagnostics) {
+        w->change_place(out, source, input, access, [], 0, mut diagnostics)
+    }
+    return true
+}
+
+fn (w: mut BodyWorkspace)->writable_item(out: mut checked::Bodies, item: u32, root: u32) {
+    let i: usize = usize(item)
+    w.decls[i].mutable = true
+    w.decls[i].writable_in = root
+    // A pass has one item, but its index is not statically known.
+    w.decls[i].writable_exact = false
+    w.views.writable = true
+    let id: checked::LocalId = w.decls[i].local
+    var row: checked::Local = out.local_row(id)
+    row.mutable = true
+    row.by_ref = true
+    out->set_local(id, row)
+}
+
+fn (w: BodyWorkspace).held_loop_run(local: u32) ?LoopHold {
+    for held in w.loop_holds.items() {
+        if held.local == local {
+            return held
+        }
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).changes_loop_run(
+    source: diag::Source,
+    input: BodyInput,
+    access: TaskAccess,
+    end: u32,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    let held: ?LoopHold = w.held_loop_run(access.decl)
+    if held == null {
+        return false
+    }
+    let header: String = source.text[usize(held.header.start)..<usize(held.header.end)]
+    let line: u32 = source.line_col(held.at).line
+    let shown: String
+    if end > access.at {
+        shown = source.text[usize(access.at)..<usize(end)]
+    } else {
+        shown = local_name(source, w.decls[usize(access.decl)])
+    }
+    diagnostics->add(
+        source,
+        access.at,
+        "loop-change",
+        "`${shown}` is ${access.how.text(source, input)} in the loop over `${header}` on line ${line}, which reads its items in place, so the loop can't change it",
+        "count the indices instead, `for i in 0..<${header}.len() {`, which reads the length once; or keep the changes in another list, and make them after the loop",
+    )
+    return true
 }
 
 /// The binding lies in the original run, or in what a chunk of that run
@@ -770,6 +932,12 @@ fn (w: BodyWorkspace).loop_names(
         return false
     }
     let name: String = x.item.text(source)
+    let mark: String
+    if x.mut_ == null {
+        mark = ""
+    } else {
+        mark = "mut "
+    }
     if counted && name == "_" {
         return false
     }
@@ -805,7 +973,7 @@ fn (w: BodyWorkspace).loop_names(
                 "give the item a name that doesn't read as an index, as in `for ${one}, ${w.fresh_name(source, input, "x")} in ${text}`: `${one}` reads as one too",
             )
         } else {
-            let fix: String = "for ${name}, ${one} in ${text}"
+            let fix: String = "for ${name}, ${one} in ${mark}${text}"
             let piece = diag::Piece{ start: f.start, end: end, text: fix.clone(), .. }
             diagnostics->add_edit(
                 source,
@@ -824,7 +992,7 @@ fn (w: BodyWorkspace).loop_names(
             first.start,
             "loop-position",
             "`_` binds no index, so the first name adds nothing",
-            "write `for ${name} in ${text}`",
+            "write `for ${name} in ${mark}${text}`",
         )
         return false
     }
@@ -1047,6 +1215,10 @@ fn (w: mut BodyWorkspace)->end_loop(
         _ => panic("a loop's pass outside its loop")
     }
     w->loop_end(source, input, mut diagnostics)
+    let held: usize = w.loop_holds.len()
+    if held != 0 && w.loop_holds.at(held - 1).at == state.node.start {
+        w.loop_holds->cut(held - 1)
+    }
     for i in usize(state.restore)..<w.decls.len() {
         w.decls[i].hidden = true
     }

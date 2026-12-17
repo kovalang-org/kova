@@ -263,15 +263,7 @@ fn (w: mut BodyWorkspace)->writable_let(
         w.decls[decl].writes += 1
         let access = TaskAccess{ decl: u32(decl), at: p.start, how: How.Named, .. }
         if !w->borrow_met(source, input, access, mut diagnostics) {
-            w->end_place_views(
-                out,
-                input.types,
-                u32(decl),
-                out.step_run(path),
-                p.start,
-                p.end,
-                How.Named,
-            )
+            w->change_place(out, source, input, access, out.step_run(path), p.end, mut diagnostics)
         }
         valid = diagnostics.items.len() == errors
     }
@@ -759,6 +751,7 @@ enum How {
     Named,
     BorrowedMut,
     BorrowedArrow,
+    LoopMut,
     Assigned,
     /// Moved into a sink: a local, by name, or the returned value.
     Moved {
@@ -772,6 +765,7 @@ fn (how: How).text(source: diag::Source, input: BodyInput) String {
         How.Named => return "named by a writable `let`"
         How.BorrowedMut => return "borrowed with `mut`"
         How.BorrowedArrow => return "borrowed with `->`"
+        How.LoopMut => return "changed by the loop's `mut`"
         How.Assigned => return "assigned"
         How.Moved => return "moved ${into_text(source, input, how.into)}"
     }
@@ -978,6 +972,22 @@ fn (w: mut BodyWorkspace)->end_views(
     w->end_place_views(out, types, decl, [], at, 0, how)
 }
 
+/// A write to a run's held place is an error at the write, not when a
+/// later statement uses the item. It doesn't end other borrows of the run.
+fn (w: mut BodyWorkspace)->change_place(
+    out: checked::Bodies,
+    source: diag::Source,
+    input: BodyInput,
+    access: TaskAccess,
+    path: []checked::PathStep,
+    end: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if !w.moves.dead && !w.changes_loop_run(source, input, access, end, mut diagnostics) {
+        w->end_place_views(out, input.types, access.decl, path, access.at, end, access.how)
+    }
+}
+
 /// A write ends overlapping views; a read ends only overlapping writable
 /// names. Access through a name does not end any name it was made from.
 fn (w: mut BodyWorkspace)->end_place_views(
@@ -1001,7 +1011,7 @@ fn (w: mut BodyWorkspace)->end_place_views(
             continue
         }
         if l.writable_in != null {
-            if w.through(decl, u32(i)) {
+            if (read && l.item != null) || w.through(decl, u32(i)) {
                 continue
             }
             if w.held_link(out, types, u32(i), decl, path) == null {
