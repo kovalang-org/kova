@@ -825,7 +825,7 @@ fn (w: mut BodyLowering)->deliver(
             let result: ?Lane = plan.result
             if home != null {
                 let layout: ?Layout = w->value_layout(m, plan, home.source, home.mode)
-                if layout == null || !plain_object(m, plan, home, layout) {
+                if layout == null || !returnable_home(m, plan, home, layout) {
                     return Form.ResultHome.unsupported()
                 }
                 let row: checked::Boundary = try binding_boundary(m, body, site)
@@ -833,7 +833,10 @@ fn (w: mut BodyLowering)->deliver(
                 if from.source != home.source || from.mode != home.mode {
                     return Form.ResultHome.unsupported()
                 }
-                try w->install(m, home, layout, ValueId{ index: 0 }, v)
+                let dest = ValueId{ index: 0 }
+                if v.address() != dest {
+                    try w->install(m, home, layout, dest, v)
+                }
             } else if result != null {
                 lane = try w->lane_of(result, v)
                 if w.graph.lane(lane) != result {
@@ -874,27 +877,13 @@ fn (w: mut BodyLowering)->assign_start(
         return
     }
     let row: checked::Boundary = try binding_boundary(m, body, site)
-    let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
-    try cursor->finish(m.bodies, body, dest)
     let target: checked::Destination = row.destination
-    let place_site: checked::OccId
     match target {
-        checked::Destination.Place => place_site = target.site
+        checked::Destination.Place => {
+            try w->start_store(m, body, mut cursor, plan, site, x, target.site, null)
+        }
         _ => return LowerFault.BadFacts
     }
-    let fact: checked::ValueRow = try value_of(m.bodies, body, place_site)
-    let ty: checked::ValueType = stored_type(fact)
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null {
-        return Form.Layout.unsupported()
-    }
-    if fact.backing != checked::Backing.Place {
-        return LowerFault.BadFacts
-    }
-    let place: Written = try w->written_place(m, body, plan, fact.place)
-    let prior: Repr = try w->snapshot(m, plan, ty, layout, w->written_address(place), true)
-    w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: prior })
-    w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
 }
 
 /// The type a destination's storage holds.
@@ -905,58 +894,263 @@ fn stored_type(fact: checked::ValueRow) checked::ValueType {
     return checked::ValueType{ source: fact.source, mode: fact.mode }
 }
 
+struct StorePrior {
+    root: u32,
+    value: ValueId,
+}
+
+/// With a plain RHS, resolve each projection before moving to the next.
+/// Without one, collect only the indices; the compound read and write
+/// each resolve the entire destination with those same lanes.
+struct StoreTurn {
+    site: checked::OccId,
+    assign: checked::Assign,
+    destination: checked::OccId,
+    root: u32,
+    next: usize = 0,
+    location: ?Written = null,
+    input: ?Repr,
+}
+
 fn (w: mut BodyLowering)->assign_value(
     m: checked::Module,
     body: Lowered,
     cursor: mut Cursor,
     site: checked::OccId,
     x: checked::Assign,
-    prior: ?Repr,
+    prior: ?StorePrior,
     input: Repr,
     plan: BodyPlan,
 ) !LowerFault {
     let row: checked::Boundary = try binding_boundary(m, body, site)
-    if x.op == null {
-        let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
-        try cursor->finish(m.bodies, body, dest)
-    }
     let target: checked::Destination = row.destination
-    let place_site: checked::OccId
     match target {
         checked::Destination.Binding => {
             if x.op != null {
                 return LowerFault.BadFacts
             }
+            let dest: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+            try cursor->finish(m.bodies, body, dest)
             try w->actions(m, body, site, checked::PointRole.BeforeReplace, plan, x.loc)
             try w->define(m, row, target.binding.index, input)
             try w->actions(m, body, site, checked::PointRole.Install, plan, x.loc)
-            return
         }
-        checked::Destination.Place => place_site = target.site
+        checked::Destination.Place => {
+            if prior == null {
+                try w->start_store(m, body, mut cursor, plan, site, x, target.site, input)
+            } else {
+                let place: Written = try w->saved_destination(m, plan, prior.root)
+                let op: ?ast::BinOp = x.op
+                if op == null {
+                    return LowerFault.BadFacts
+                }
+                let right: ValueId = try input.lane()
+                let value: ValueId = try w->binary(m.bodies, op, [prior.value, right], x.loc)
+                try w->store_value(
+                    m,
+                    body,
+                    plan,
+                    site,
+                    x.loc,
+                    target.site,
+                    place,
+                    Repr.Lane{ value: value },
+                )
+            }
+        }
         _ => return LowerFault.BadFacts
     }
-    let fact: checked::ValueRow = try value_of(m.bodies, body, place_site)
+}
+
+fn (w: mut BodyLowering)->start_store(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    site: checked::OccId,
+    x: checked::Assign,
+    target: checked::OccId,
+    input: ?Repr,
+) !LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, target)
     if fact.backing != checked::Backing.Place {
         return LowerFault.BadFacts
     }
-    let ty: checked::ValueType = stored_type(fact)
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
-    if layout == null {
-        return Form.Layout.unsupported()
+    let root: u32 = try w->write_path(m, body, fact.place, x.path)
+    // Field paths can use checked drop and refill actions. Indexed paths
+    // must already hold live, non-owning storage.
+    for step in w.path {
+        match step {
+            StoreStep.Field => continue
+            StoreStep.Item => {}
+        }
+        let rows: checked::FactRows = m.bodies.fact_rows()
+        if needs_drop(m, plan, stored_type(fact)) {
+            return Form.Ownership.unsupported()
+        }
+        if replacement_at(rows, body, site) != null {
+            return Form.Ownership.unsupported()
+        }
+        for point in rows.points_at(body.facts, site) {
+            if (
+                point.point.role == checked::PointRole.BeforeReplace
+                || point.point.role == checked::PointRole.Install
+            ) {
+                if point.actions.len != 0 || point.after.len != 0 || point.head != point.stop {
+                    return Form.Ownership.unsupported()
+                }
+            }
+        }
+        break
     }
-    // The value may have changed the destination's storage: find it anew.
-    let place: Written = try w->written_place(m, body, plan, fact.place)
-    let v: Repr
-    let op: ?ast::BinOp = x.op
-    if op == null {
-        v = input
-    } else {
-        if prior == null {
+    let destination: checked::OccId = try cursor->take(m.bodies, body, checked::Role.Destination)
+    if destination != target {
+        return LowerFault.BadFacts
+    }
+    var turn = StoreTurn{
+        site: site,
+        assign: x,
+        destination: destination,
+        root: root,
+        input: input,
+        ..
+    }
+    w.store_indices->clear()
+    if input != null {
+        turn.location = try w->write_root(root)
+    }
+    try w->store_turn(m, body, cursor, plan, turn, null)
+}
+
+fn (w: mut BodyLowering)->store_turn(
+    m: checked::Module,
+    body: Lowered,
+    cursor: Cursor,
+    plan: BodyPlan,
+    turn: StoreTurn,
+    index: ?Repr,
+) !LowerFault {
+    var state: StoreTurn = turn
+    if index != null {
+        let value: ValueId = try index.lane()
+        let step: StoreStep = w.store_step(state.next)
+        match step {
+            StoreStep.Item => {
+                let place: ?Written = state.location
+                if place != null {
+                    state.location = try w->write_item(m, plan, place, value, step.at.loc)
+                } else {
+                    w.store_indices->push(value)
+                }
+            }
+            _ => return LowerFault.BadFacts
+        }
+        state.next += 1
+    }
+    for k in state.next..<w.path.len() {
+        let step: StoreStep = w.store_step(k)
+        let place: ?Written = state.location
+        match step {
+            StoreStep.Field => {
+                if place != null {
+                    state.location = try w->write_field(m, plan, place, step.index)
+                }
+            }
+            StoreStep.Item => {
+                if cursor.next != step.occurrence.index {
+                    return LowerFault.BadFacts
+                }
+                if place != null && place.boxed {
+                    state.location = Written{
+                        cell: w->read(Lane.Ptr, place.cell),
+                        source: place.source,
+                        ..
+                    }
+                }
+                state.next = k
+                w.frames->push(LowerFrame.StoreIndex{ turn: state })
+                w.frames->push(LowerFrame.Expr{ expr: step.at.index, place: false })
+                return
+            }
+        }
+    }
+    if cursor.next != try end_of(m.bodies, body, turn.destination) {
+        return LowerFault.BadFacts
+    }
+    let input: ?Repr = state.input
+    if input != null {
+        let place: ?Written = state.location
+        if place == null {
             return LowerFault.BadFacts
         }
-        let left: ValueId = try prior.lane()
-        let right: ValueId = try input.lane()
-        v = Repr.Lane{ value: try w->binary(m.bodies, op, [left, right], x.loc) }
+        try w->store_value(
+            m,
+            body,
+            plan,
+            turn.site,
+            turn.assign.loc,
+            turn.destination,
+            place,
+            input,
+        )
+        return
+    }
+    let place: Written = try w->saved_destination(m, plan, turn.root)
+    let fact: checked::ValueRow = try value_of(m.bodies, body, turn.destination)
+    let ty: checked::ValueType = stored_type(fact)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || place.source != ty.source {
+        return Form.PlaceAssignment.unsupported()
+    }
+    let old: Repr = try w->snapshot(
+        m,
+        plan,
+        ty,
+        layout,
+        w->follow_field(place.cell, place.boxed),
+        false,
+    )
+    let prior = StorePrior{ root: turn.root, value: try old.lane() }
+    w.frames->push(LowerFrame.Assign{ site: turn.site, assign: turn.assign, prior: prior })
+    w.frames->push(LowerFrame.Expr{ expr: turn.assign.value, place: false })
+}
+
+fn (w: mut BodyLowering)->saved_destination(
+    m: checked::Module,
+    plan: BodyPlan,
+    root: u32,
+) Written!LowerFault {
+    var place: Written = try w->write_root(root)
+    var next: usize = 0
+    for k in 0..<w.path.len() {
+        let step: StoreStep = w.store_step(k)
+        match step {
+            StoreStep.Field => place = try w->write_field(m, plan, place, step.index)
+            StoreStep.Item => {
+                let value: ValueId = w.store_indices[next]
+                place = try w->write_item(m, plan, place, value, step.at.loc)
+                next += 1
+            }
+        }
+    }
+    return place
+}
+
+fn (w: mut BodyLowering)->store_value(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    loc: checked::Loc,
+    destination: checked::OccId,
+    place: Written,
+    v: Repr,
+) !LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, destination)
+    let ty: checked::ValueType = stored_type(fact)
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null || place.source != ty.source {
+        return Form.Layout.unsupported()
     }
     let replacement: ?checked::PartialReplacement = replacement_at(m.bodies.fact_rows(), body, site)
     try w->action_point(
@@ -966,7 +1160,7 @@ fn (w: mut BodyLowering)->assign_value(
         DropPoint{
             site: site,
             role: checked::PointRole.BeforeReplace,
-            at: x.loc,
+            at: loc,
             replacement: DropDestination{
                 place: place,
                 type: checked::ValueType{ source: fact.source, .. },
@@ -976,16 +1170,17 @@ fn (w: mut BodyLowering)->assign_value(
         },
     )
     if replacement != null && replacement.rebuild_indirect {
-        try w->rebuild_box(m.bodies, replacement, place, layout, x.loc, plan)
+        try w->rebuild_box(m.bodies, replacement, place, layout, loc, plan)
     }
     let store: ?Lane = place.store
     let lane: ?Lane = scalar_lane(ty.source)
     if store != null && lane != null {
         let value: ValueId = try w->lane_of(lane, v)
         let bits: ValueId = w->widen(value, lane, store)
-        w->write(place.address, bits)
+        w->write(place.cell, bits)
     } else {
-        try w->install(m, ty, layout, w->written_address(place), v)
+        let address: ValueId = w->follow_field(place.cell, place.boxed)
+        try w->install(m, ty, layout, address, v)
     }
-    try w->actions(m, body, site, checked::PointRole.Install, plan, x.loc)
+    try w->actions(m, body, site, checked::PointRole.Install, plan, loc)
 }

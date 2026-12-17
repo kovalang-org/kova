@@ -1,0 +1,3 @@
+`input/display_leaves.kova` requires a named enum, raw pointer, booleans, signed and unsigned integers, both float widths and strings, plus the surrounding record and optional recipes. It also checks the enum display that copies its tag into a written formatter's formal; release transports that formal in a lane.
+
+`input/display_parts.kova` requires the generated graphs for a padded and an empty record, a payload enum, a nullable addressed record with an indirect field, optional tags and niches, empty and nonempty inline arrays, a slice and a list. `input/display_result.kova` requires both child recipes and the result's tag dispatch through development's `debug_print`. Paired deletion uses the `core display/…` witness names from `receipt.toml`.

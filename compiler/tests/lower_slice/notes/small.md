@@ -1,0 +1,23 @@
+`input/optionals.kova` requires five Plan-admitted graph matches in each mode: tagged scalar defaults, narrowing, optional inequality, string presence, and checked conversion. `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness input/optionals.kova conversion OPTIONALS_DEV_ONE OPTIONALS_RELEASE_ONE` deletes the named row and its frame together; both receipts must still refuse the missing witness.
+
+`input/string_compare.kova` requires graph matches in development and release for dynamic string equality, inequality and order, empty and short literal comparison, and `match` dispatch. The match covers an empty pattern, multiple keys in one arm, the same byte length across arms, overlapping inline loads, a long tail compared by the runtime, and a wildcard. Development also requires comparing a borrowed `String` installed by a slice loop; that witness's release signature passes a home in lanes. `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness input/string_compare.kova NAME CAPTURE...` removes the witness's TSV row and binary frame together; the receipt must still refuse.
+
+`input/slice_count.kova` requires the instantiated `Slice<u16>.len` body in development and release. `input/transport.kova` requires rewriting a two-lane result (`make`), a two-lane input (`total`), and calls to both without changing the caller's own ABI (`relay`). `input/transport_display.kova` requires rewriting a generated display's call to a written formatter. Run the paired deletion control on each witness:
+
+```sh
+controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness lib/std/slice.kova len COUNT_DEV_ONE COUNT_RELEASE_ONE
+for name in make total relay; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness compiler/tests/lower_slice/input/transport.kova "$name" TRANSPORT_RELEASE_ONE
+done
+controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - 'core display/text.value.20:NA0:11:WindowError0:' TRANSPORT_DISPLAY_RELEASE_ONE
+```
+
+`input/projections.kova` requires six graph matches in development and release: a read and an action-free store through a box, a borrowed literal that installs non-owning `String` items, a nested indexed store into a padded record, a compound update that rechecks its destination without reevaluating its indices, and a descriptor-backed slice store. Box allocation and projected replacements requiring drop or rebuild are not lowered here. Remove each witness's TSV row and binary frame together; each capture must refuse:
+
+```sh
+for name in boxed_read boxed_write borrowed_literal indexed_store indexed_update slice_store; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness input/projections.kova "$name" PROJECTIONS_DEV_ONE PROJECTIONS_RELEASE_ONE
+done
+```
+
+`input/slices.kova` requires graph matches for `List<u16>` slices with dynamic inclusive bounds, an omitted start and an omitted end, each followed by a checked item read. `python3 compiler/tests/lower_slice/slice_runtime.py CAPTURE/plain/product-0 ...` exercises the Zig-built fixtures: the three item values, a reversed range, an inclusive end at the length, and the out-of-range panic winning when both checks would fail.

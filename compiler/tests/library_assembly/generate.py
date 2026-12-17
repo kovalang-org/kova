@@ -17,7 +17,7 @@ for tool in ('gcc', 'ar'):
 
 for key in ('plain', 'mixed'):
     work = root / key
-    for folder in ('package/src/api', 'inputs', 'fixtures', 'tmp', 'ref', 'actual', 'port-tmp',
+    for folder in ('package/src/api', 'inputs', 'fixtures', 'tmp', 'zig', 'actual', 'port-tmp',
                    'refused-archive', 'refused-archive-tmp', 'refused-shared', 'refused-shared-tmp'):
         (work / folder).mkdir(parents=True)
     pkg = work / 'package'
@@ -41,14 +41,14 @@ int unused_whole_section(void) { return count; }
     fixtures = work / 'fixtures'
     env = dict(PATH=f'{tools}:/usr/bin:/bin', CC=f'{tools}/gcc -pipe', HOME=str(work),
                TMPDIR=str(work / 'tmp'), LC_ALL='C', OBSERVE_LIBRARY=str(work),
-               OBSERVE_ROWS=str(work / 'ref'), OBSERVE_INPUTS='1',
+               OBSERVE_ROWS=str(work / 'zig'), OBSERVE_INPUTS='1',
                KOVA_INTERNAL_NO_STD_PACK='1', KOVA_INTERNAL_SEAM_FIXTURES=str(fixtures),
                KOVA_INTERNAL_CHECKED_BODIES=str(fixtures / 'bodies.tsv'),
                KOVA_INTERNAL_CORE_GRAPHS=str(fixtures / 'graphs.tsv'),
                KOVA_INTERNAL_CORE_GRAPH_ROWS=str(fixtures / 'graphs.rows'))
-    built = subprocess.run([kova, 'build', *flags, f'--out-dir={work / "ref"}', pkg],
+    built = subprocess.run([kova, 'build', *flags, f'--out-dir={work / "zig"}', pkg],
                            env=env, capture_output=True)
     if built.returncode or not (work / 'fixtures/core-0.ksc').is_file():
         raise SystemExit(f'{key}: no reference library/checked input: {built}')
-    archive = work / 'ref/libassembly_witness.a'
-    (work / 'ref/member.o').write_bytes(subprocess.check_output(['/usr/bin/ar', 'p', archive]))
+    archive = work / 'zig/libassembly_witness.a'
+    (work / 'zig/member.o').write_bytes(subprocess.check_output(['/usr/bin/ar', 'p', archive]))

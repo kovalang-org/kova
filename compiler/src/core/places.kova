@@ -315,8 +315,29 @@ fn (w: mut BodyLowering)->copy_lane(dest: ValueId, source: ValueId, offset: u32,
     w->write(to, value)
 }
 
-/// Copy an object of type `ty`: an enum's payload bytes and then its tag, a
-/// record's bytes whole.
+enum Padding {
+    Preserve,
+    Clear,
+}
+
+fn (w: mut BodyLowering)->copy_tag(
+    dest: ValueId,
+    source: ValueId,
+    offset: u32,
+    extent: Extent,
+    lane: Lane,
+    padding: Padding,
+) {
+    match padding {
+        Padding.Preserve => w->copy_lane(dest, source, offset, lane)
+        Padding.Clear => {
+            let from: ValueId = w->item_address(source, offset)
+            let tag: ValueId = w->read(lane, from)
+            w->write_zero_padded_lane(dest, offset, extent.size, extent.alignment, tag, lane)
+        }
+    }
+}
+
 fn (w: mut BodyLowering)->copy_object(
     m: checked::Module,
     dest: ValueId,
@@ -324,11 +345,24 @@ fn (w: mut BodyLowering)->copy_object(
     ty: checked::Type,
     extent: Extent,
 ) !LowerFault {
+    try w->copy_object_with_padding(m, dest, source, ty, extent, Padding.Preserve)
+}
+
+/// Small sums copy their shared payload bytes and the typed tag, not the
+/// inactive padding beside the tag. Fresh homes must also clear that gap.
+fn (w: mut BodyLowering)->copy_object_with_padding(
+    m: checked::Module,
+    dest: ValueId,
+    source: ValueId,
+    ty: checked::Type,
+    extent: Extent,
+    padding: Padding,
+) !LowerFault {
     if ty.is_optional() {
         let lane: ?Lane = scalar_lane(ty.item())
         if lane != null {
             w->copy_lane(dest, source, 0, lane)
-            w->copy_lane(dest, source, u32(lane.bytes()), Lane.Bool)
+            w->copy_tag(dest, source, u32(lane.bytes()), extent, Lane.Bool, padding)
         } else if ty.item() == checked::STRING {
             w->copy_bytes(dest, source, extent)
         } else {
@@ -338,6 +372,13 @@ fn (w: mut BodyLowering)->copy_object(
     }
     if extent.size > INLINE_BYTES {
         w->copy_bytes(dest, source, extent)
+        return
+    }
+    if ty.is_union() {
+        let offset: u32 = extent.tag_offset()
+        let lane: Lane = w.result_tag_lane()
+        w->copy_bytes(dest, source, Extent{ size: offset, alignment: extent.alignment })
+        w->copy_tag(dest, source, offset, extent, lane, padding)
         return
     }
     let decl: ?checked::TypeDecl = declaration(m, ty)
@@ -353,14 +394,14 @@ fn (w: mut BodyLowering)->copy_object(
     if decl != null && decl.variants != null {
         let offset: u32 = extent.tag_offset()
         w->copy_bytes(dest, source, Extent{ size: offset, alignment: extent.alignment })
-        w->copy_lane(dest, source, offset, ENUM_TAG)
+        w->copy_tag(dest, source, offset, extent, ENUM_TAG, padding)
         return
     }
     if w.graph.compact_copies || decl == null || !field_wise(m, decl) {
         w->copy_bytes(dest, source, extent)
         return
     }
-    try w->copy_record(m, dest, source, ty, extent)
+    try w->copy_record(m, dest, source, ty, extent, padding)
 }
 
 /// A release copy of a record: each field read at its own width and
@@ -373,6 +414,7 @@ fn (w: mut BodyLowering)->copy_record(
     source: ValueId,
     ty: checked::Type,
     extent: Extent,
+    padding: Padding,
 ) !LowerFault {
     // Where a lane starts or ends, and which bytes a lane covers.
     var bounds = [65]bool.filled(false)
@@ -461,6 +503,14 @@ fn (w: mut BodyLowering)->copy_record(
             let value: ValueId = w->read(lane, from)
             at += w->write_widened_lane(dest, at, gap, extent.alignment, value, lane)
             continue
+        }
+        match padding {
+            Padding.Preserve => {}
+            Padding.Clear => {
+                let to: ValueId = w->item_address(dest, at)
+                let zero: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 0 })
+                w->write(to, zero)
+            }
         }
         at += width
     }
@@ -743,7 +793,7 @@ fn (w: mut BodyLowering)->field_read(
     if member == null {
         member = w.types->aggregate_field(m, record.source, arm, index)
     }
-    if member == null || member.boxed || member.type != fact.source {
+    if member == null || member.type != fact.source {
         return Form.Aggregate.unsupported()
     }
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
@@ -757,10 +807,11 @@ fn (w: mut BodyLowering)->field_read(
     }
     let v: Repr
     if addressed {
-        let at: ValueId = w->field_address(base, member.offset, index, arm)
-        v = Repr.Place{ address: at }
+        let cell: ValueId = w->field_address(base, member.offset, index, arm)
+        v = Repr.Place{ address: w->follow_field(cell, member.boxed) }
     } else {
-        let at: ValueId = w->item_address(base, member.offset)
+        let cell: ValueId = w->item_address(base, member.offset)
+        let at: ValueId = w->follow_field(cell, member.boxed)
         let stored = checked::ValueType{ source: member.type, mode: checked::Mode.Value }
         let stored_layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
         if stored_layout != layout {
@@ -773,6 +824,7 @@ fn (w: mut BodyLowering)->field_read(
             layout,
             at,
             arm == null
+            && !member.boxed
             && fact.backing == checked::Backing.Place
             && inline_place(m.bodies.fact_rows(), body.facts, fact.place),
         )
@@ -835,12 +887,19 @@ fn (w: mut BodyLowering)->record_field(
         Layout.Object => {}
         _ => return Form.Aggregate.unsupported()
     }
-    let home: ValueId = w->reserve(ty, layout)
+    let output: ?ValueId = w.result_arm_target(occurrence)
+    let home: ValueId = output ?? w->reserve(ty, layout)
     let extent: Extent = layout.extent()
     // A release record writes each byte once: zero padding between its
     // fields, and each scalar widened over the padding after it, so a word
     // is one store.
-    let split: bool = arm == null && plan.split_record_init
+    let split: bool = output != null || (arm == null && plan.split_record_init)
+    let padding: Padding
+    if output == null {
+        padding = Padding.Preserve
+    } else {
+        padding = Padding.Clear
+    }
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
     let wide_record: bool = (
         arm == null && !plan.compact_copies && decl != null && field_wise(m, decl)
@@ -892,20 +951,38 @@ fn (w: mut BodyLowering)->record_field(
             continue
         }
         let cell: ValueId = w->item_address(home, member.offset)
-        try w->install(m, checked::ValueType{ source: member.type, .. }, field_layout, cell, input)
+        try w->install_with_padding(
+            m,
+            checked::ValueType{ source: member.type, .. },
+            field_layout,
+            cell,
+            input,
+            padding,
+        )
     }
     if split {
-        w->zero_padding(home, cleared, extent.size, extent.alignment)
+        let end: u32
+        if arm == null {
+            end = extent.size
+        } else {
+            end = extent.tag_offset()
+        }
+        w->zero_padding(home, cleared, end, extent.alignment)
     }
     if arm != null {
         let tag: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(arm) })
-        let address: ValueId = w->item_address(home, extent.tag_offset())
-        w->write(address, tag)
+        let offset: u32 = extent.tag_offset()
+        if split {
+            w->write_zero_padded_lane(home, offset, extent.size, extent.alignment, tag, ENUM_TAG)
+        } else {
+            let address: ValueId = w->item_address(home, offset)
+            w->write(address, tag)
+        }
     }
     w.fields->keep_first(usize(base))
     let v = Repr.Object{
         address: home,
-        reusable: plain_object(m, plan, ty, layout),
+        reusable: output == null && plain_object(m, plan, ty, layout),
         snapshot: false,
     }
     return try w->finish_expression(m, body, mut cursor, occurrence, plan, v)
@@ -1040,6 +1117,17 @@ fn (w: mut BodyLowering)->install(
     home: ValueId,
     v: Repr,
 ) !LowerFault {
+    try w->install_with_padding(m, ty, layout, home, v, Padding.Preserve)
+}
+
+fn (w: mut BodyLowering)->install_with_padding(
+    m: checked::Module,
+    ty: checked::ValueType,
+    layout: Layout,
+    home: ValueId,
+    v: Repr,
+    padding: Padding,
+) !LowerFault {
     match layout {
         Layout.Unit => {}
         Layout.Lane => {
@@ -1080,7 +1168,14 @@ fn (w: mut BodyLowering)->install(
                 let capacity: ValueId = w->item_address(home, STRING_CAP_OFFSET)
                 w->write(capacity, zero)
             } else {
-                try w->copy_object(m, home, source, ty.source, layout.extent())
+                try w->copy_object_with_padding(
+                    m,
+                    home,
+                    source,
+                    ty.source,
+                    layout.extent(),
+                    padding,
+                )
             }
         }
     }
@@ -1165,95 +1260,145 @@ fn binding_boundary(
 /// Where an assignment writes, and the lane a release build stores a
 /// record's scalar field as when it widens it over the padding after it.
 struct Written {
-    address: ValueId,
+    cell: ValueId,
+    source: checked::Type,
     boxed: bool = false,
     store: ?Lane = null,
 }
 
-fn (w: mut BodyLowering)->written_address(place: Written) ValueId {
-    if place.boxed {
-        return w->read(Lane.Ptr, place.address)
+fn (w: mut BodyLowering)->follow_field(cell: ValueId, boxed: bool) ValueId {
+    if boxed {
+        return w->read(Lane.Ptr, cell)
     }
-    return place.address
+    return cell
 }
 
-/// The place an assignment writes: its binding's storage, through fields.
-fn (w: mut BodyLowering)->written_place(
+enum StoreStep {
+    Field {
+        index: u32,
+    },
+    Item {
+        at: checked::Index,
+        occurrence: checked::OccId,
+    },
+}
+
+/// Collect a destination's checked path in reverse, without emitting code.
+/// Bindings, fields and checked indices describe the supported stores.
+fn (w: mut BodyLowering)->write_path(
     m: checked::Module,
     body: Lowered,
-    plan: BodyPlan,
     target: checked::PlaceId,
-) Written!LowerFault {
+    path: checked::Run<checked::PathStep>,
+) u32!LowerFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
+    let steps: []checked::PathStep = m.bodies.step_run(path)
     w.path->clear()
     var at: checked::PlaceId = target
-    var root: u32 = 0
     for {
         let place: checked::Place = rows.place(body.facts, at)
+        let root: u32
         match place {
-            checked::Place.Binding => {
-                root = place.binding.index
-                break
-            }
-            checked::Place.Selection => {
-                root = place.binding.index
-                break
-            }
+            checked::Place.Binding => root = place.binding.index
+            checked::Place.Selection => root = place.binding.index
             checked::Place.Projected => {
                 let p: checked::Projection = place.projection
-                let step: checked::Step = p.step
                 let from: checked::ProjectionBase = p.base
-                match step {
-                    checked::Step.Field => w.path->push(step.field)
+                if w.path.len() >= steps.len() {
+                    return Form.PlaceAssignment.unsupported()
+                }
+                let step: checked::PathStep = steps[steps.len() - 1 - w.path.len()]
+                let part: checked::Step = p.step
+                match part {
+                    checked::Step.Field => {
+                        match step {
+                            checked::PathStep.Field => {
+                                if step.field != part.field {
+                                    return LowerFault.BadFacts
+                                }
+                                w.path->push(StoreStep.Field{ index: part.field })
+                            }
+                            _ => return LowerFault.BadFacts
+                        }
+                    }
+                    checked::Step.Item => {
+                        match step {
+                            checked::PathStep.Item => {
+                                w.path->push(StoreStep.Item{ at: step.at, occurrence: part.index })
+                            }
+                            _ => return LowerFault.BadFacts
+                        }
+                    }
                     _ => return Form.PlaceAssignment.unsupported()
                 }
                 match from {
                     checked::ProjectionBase.Place => at = from.place
                     _ => return Form.PlaceAssignment.unsupported()
                 }
+                continue
             }
             _ => return Form.PlaceAssignment.unsupported()
         }
+        if root >= body.bindings || w.path.len() != steps.len() {
+            return LowerFault.BadFacts
+        }
+        return root
     }
-    if root >= body.bindings {
-        return LowerFault.BadFacts
+}
+
+fn (w: BodyLowering).store_step(index: usize) StoreStep {
+    return w.path[w.path.len() - 1 - index]
+}
+
+fn (w: mut BodyLowering)->write_root(root: u32) Written!LowerFault {
+    return Written{ cell: try w->selected(root), source: w.cells[usize(root)].stored.source, .. }
+}
+
+fn (w: mut BodyLowering)->write_field(
+    m: checked::Module,
+    plan: BodyPlan,
+    base: Written,
+    index: u32,
+) Written!LowerFault {
+    let member: ?Member = w.types->field(m, base.source, index)
+    if member == null {
+        return Form.Aggregate.unsupported()
     }
-    var address: ValueId = try w->selected(root)
-    var record: checked::Type = w.cells[usize(root)].stored.source
+    let address: ValueId = w->follow_field(base.cell, base.boxed)
+    let cell: ValueId = w->field_address(address, member.offset, index, null)
     var store: ?Lane = null
-    var boxed: bool = false
-    var k: usize = w.path.len()
-    for k > 0 {
-        k -= 1
-        let index: u32 = w.path[k]
-        let member: ?Member = w.types->field(m, record, index)
-        if member == null {
-            return Form.Aggregate.unsupported()
-        }
-        address = w->field_address(address, member.offset, index, null)
-        boxed = member.boxed
-        if boxed && k != 0 {
-            address = w->read(Lane.Ptr, address)
-        }
-        store = null
-        let decl: ?checked::TypeDecl = declaration(m, record)
+    if !member.boxed && !plan.compact_copies {
+        let decl: ?checked::TypeDecl = declaration(m, base.source)
         let lane: ?Lane = scalar_lane(member.type)
-        let extent: ?Extent = w.types->extent(m, record)
-        if (
-            k == 0
-            && !boxed
-            && !plan.compact_copies
-            && decl != null
-            && field_wise(m, decl)
-            && lane != null
-            && extent != null
-        ) {
+        let extent: ?Extent = w.types->extent(m, base.source)
+        if decl != null && field_wise(m, decl) && lane != null && extent != null {
             let stored: Lane = lane.widened(member.offset, member.end, extent.alignment)
             if stored != lane {
                 store = stored
             }
         }
-        record = member.type
     }
-    return Written{ address: address, boxed: boxed, store: store }
+    return Written{ cell: cell, source: member.type, boxed: member.boxed, store: store }
+}
+
+fn (w: mut BodyLowering)->write_item(
+    m: checked::Module,
+    plan: BodyPlan,
+    base: Written,
+    index: ValueId,
+    loc: checked::Loc,
+) Written!LowerFault {
+    let run: ?RunLayout = w.types->lower_run(m, base.source, checked::Mode.Value)
+    if run == null || base.source == checked::STRING {
+        return Form.PlaceAssignment.unsupported()
+    }
+    let layout: ?Layout = w->value_layout(m, plan, run.item.source, checked::Mode.Value)
+    if (
+        layout == null || layout.extent().size != run.stride || run.item.mode != checked::Mode.Value
+    ) {
+        return Form.PlaceAssignment.unsupported()
+    }
+    let address: ValueId = w->follow_field(base.cell, base.boxed)
+    let cell: ValueId = try w->checked_item(m.bodies, run, address, index, loc)
+    return Written{ cell: cell, source: run.item.source, .. }
 }

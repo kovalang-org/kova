@@ -1,0 +1,415 @@
+//! Plain payloads in tagged result homes. The tag shares its word with a
+//! trace ticket in traced builds; copying the result preserves both.
+
+import std::utf8
+import kova_selfhost::checked
+
+fn (t: mut Types)->tagged_layout(m: checked::Module, ty: checked::ValueType) ?Layout {
+    if ty.mode != checked::Mode.Value && ty.mode != checked::Mode.Copy {
+        return null
+    }
+    let owner: bool!PlanFault = t.plan.owns(m, ty.source)
+    if owner.error != null || owner {
+        return null
+    }
+    // Realize both arms before asking Plan for their shared extent.
+    if (
+        t->layout(m, ty.source.union_value(), ty.mode) == null
+        || t->layout(m, ty.source.union_error(), checked::Mode.Value) == null
+    ) {
+        return null
+    }
+    let layout: ?ValueLayout!PlanFault = t.plan.result_layout(m, ty)
+    if layout.error != null || layout == null {
+        return null
+    }
+    let bytes: checked::Layout = layout.extent()
+    return Layout.Object{ extent: Extent{ size: u32(bytes.size), alignment: u32(bytes.align) } }
+}
+
+/// Called after the layout admits the type. An ordinary record home keeps
+/// its existing ABI; an exact tagged result is not a reusable record cell.
+fn returnable_home(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    layout: Layout,
+) bool {
+    return (
+        (ty.source.is_union() && ty.mode == checked::Mode.Value)
+        || plain_object(m, plan, ty, layout)
+    )
+}
+
+fn (w: BodyLowering).result_tag_lane() Lane {
+    if w.types.plan.settings.trace {
+        return ENUM_TAG
+    }
+    return Lane.Bool
+}
+
+fn (plan: BodyPlan).builds_tagged_home() bool {
+    return plan.tagged_return_home && !plan.compact_copies && plan.sanitizer == 0 && !plan.trace
+}
+
+struct ResultTurn {
+    occurrence: checked::OccId,
+    type: checked::ValueType,
+    failed: bool,
+    loc: ?checked::Loc = null,
+    output: ?ValueId = null,
+    payload: ?ValueId = null,
+    child: ?checked::OccId = null,
+}
+
+fn result_leaf(ty: checked::ValueType, failed: bool) checked::ValueType {
+    if failed {
+        return checked::ValueType{ source: ty.source.union_error(), .. }
+    }
+    return checked::ValueType{ source: ty.source.union_value(), mode: ty.mode }
+}
+
+/// The private ABI's output is disjoint from the inputs. It can be written
+/// early only when neither the expression nor the return edge needs work.
+fn (w: BodyLowering).result_target(
+    b: checked::Bodies,
+    body: Lowered,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    at: checked::OccId,
+) ?ValueId {
+    let dest: ?checked::ValueType = plan.result_home
+    if (
+        !plan.builds_tagged_home()
+        || ty.mode != checked::Mode.Value
+        || dest == null
+        || dest.source != ty.source
+        || dest.mode != ty.mode
+        || w.frames.len() == 0
+    ) {
+        return null
+    }
+    let next: LowerFrame = w.frames.top()
+    match next {
+        LowerFrame.Deliver => {
+            let output: Output = next.output
+            match output {
+                Output.Return => {
+                    if (
+                        result_forwardable(b, body, at)
+                        && !has_result_work(b, body, next.site, checked::PointRole.Returned)
+                    ) {
+                        return ValueId{ index: 0 }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn result_forwardable(b: checked::Bodies, body: Lowered, id: checked::OccId) bool {
+    return (
+        !has_result_work(b, body, id, checked::PointRole.Acquisition)
+        && !has_result_work(b, body, id, checked::PointRole.ExpressionEnd)
+    )
+}
+
+fn has_result_work(
+    b: checked::Bodies,
+    body: Lowered,
+    site: checked::OccId,
+    role: checked::PointRole,
+) bool {
+    let facts: checked::FactRows = b.fact_rows()
+    for row in facts.points_at(body.facts, site) {
+        if row.point.role != role || row.point.ordinal != 0 {
+            continue
+        }
+        if (
+            result_effects(facts.action_run(body.facts, row.actions))
+            || result_effects(facts.action_run(body.facts, row.after))
+        ) {
+            return true
+        }
+        var rest: ?checked::TailId = row.head
+        for rest != row.stop {
+            if rest == null {
+                return true
+            }
+            let link: checked::Tail = facts.tail(body.facts, rest)
+            if result_effects(facts.action_run(body.facts, link.actions)) {
+                return true
+            }
+            rest = link.parent
+        }
+    }
+    return false
+}
+
+fn result_effects(actions: []checked::Action) bool {
+    for action in actions {
+        let kind: checked::ActionKind = action.kind
+        match kind {
+            checked::ActionKind.EndBorrow,
+            checked::ActionKind.Transfer,
+            checked::ActionKind.EndStorage => {}
+            _ => return true
+        }
+    }
+    return false
+}
+
+fn result_object(address: ValueId) Repr {
+    return Repr.Object{ address: address, reusable: false, snapshot: false }
+}
+
+fn (w: mut BodyLowering)->result_turn(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    fact: checked::ValueRow,
+    kind: checked::ExprKind,
+) ?Repr!LowerFault {
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    if !ty.source.is_union() || w->value_layout(m, plan, ty.source, ty.mode) == null {
+        return Form.ResultHome.unsupported()
+    }
+    let operand: ?checked::ExprId
+    let failed: bool
+    match kind {
+        checked::ExprKind.Ok => {
+            operand = kind.operand
+            failed = false
+        }
+        checked::ExprKind.Fail => {
+            operand = kind.operand
+            failed = true
+        }
+        _ => return LowerFault.BadFacts
+    }
+    let b: checked::Bodies = m.bodies
+    var turn = ResultTurn{ occurrence: at, type: ty, failed: failed, .. }
+    let target: ?ValueId = w.result_target(b, body, plan, ty, at)
+    if operand == null {
+        turn.output = target
+        return try w->finish_result(m, body, mut cursor, plan, turn, Repr.Unit)
+    }
+    let id = checked::OccId{ index: cursor.next }
+    let leaf: checked::ValueType = result_leaf(ty, failed)
+    let input: checked::ValueRow = try value_of(b, body, id)
+    if input.source != leaf.source || input.mode != leaf.mode {
+        return Form.ResultHome.unsupported()
+    }
+    if failed && plan.trace {
+        turn.loc = error_operand_loc(b, operand)
+    }
+    if target != null && result_forwardable(b, body, id) {
+        turn.output = target
+        let payload: ?Layout = w->value_layout(m, plan, leaf.source, leaf.mode)
+        if payload == null {
+            return Form.ResultHome.unsupported()
+        }
+        match payload {
+            Layout.Object => {
+                let offset: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+                let address: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [target, offset] })
+                w.graph->add_projection(
+                    ProjectionRow{ value: address, part: Projection.ResultArm{ ok: !failed } },
+                )
+                turn.payload = address
+                turn.child = id
+            }
+            _ => {}
+        }
+    }
+    w.frames->push(LowerFrame.Result{ turn: turn })
+    w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+    return null
+}
+
+/// A literal consumes this destination only at its own turn, not while
+/// constructing its fields (which may themselves contain literals).
+fn (w: BodyLowering).result_arm_target(at: checked::OccId) ?ValueId {
+    if w.frames.len() != 0 {
+        let below: LowerFrame = w.frames.top()
+        match below {
+            LowerFrame.Result => {
+                if below.turn.child == at {
+                    return below.turn.payload
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn error_operand_loc(b: checked::Bodies, id: checked::ExprId) ?checked::Loc {
+    let expr: checked::Expr = b.expr(id)
+    let kind: checked::ExprKind = expr.kind
+    let origin: ?checked::LocId = expr.origin
+    match kind {
+        checked::ExprKind.Variant => {
+            if kind.loc != null {
+                return kind.loc
+            }
+        }
+        checked::ExprKind.StructLit => return kind.loc
+        checked::ExprKind.Call => {
+            let loc: ?checked::LocId = kind.call.loc
+            if loc != null {
+                return b.loc(loc)
+            }
+        }
+        _ => {}
+    }
+    if origin != null {
+        return b.loc(origin)
+    }
+    return null
+}
+
+fn (w: mut BodyLowering)->returned_trace(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    loc: ?checked::Loc,
+) ValueId!LowerFault {
+    var at: ?checked::Loc = loc
+    if at == null {
+        at = plan.entry_loc
+    }
+    let name: ?String = plan.trace_name
+    if at == null || name == null {
+        return LowerFault.BadPlan
+    }
+    let path: String = trace_escape(b.text(at.file))
+    let symbol: String = trace_escape(name)
+    let bytes: Run<u8> = w.payloads->add_data(
+        "  ${path}:${at.line}:${at.col} in ${symbol} (returned)\n",
+    )
+    let site: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: bytes })
+    let from: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: 0 })
+    let step: ?ValueId = w->runtime_value(ENUM_TAG, runtime("error_trace_step"), [from, site])
+    if step == null {
+        return LowerFault.BadPlan
+    }
+    return step
+}
+
+/// One line of trace text: preserve valid UTF-8 except line separators and
+/// the BOM. Invalid bytes are rendered one by one, not replaced.
+fn trace_escape(bytes: []u8) String {
+    var text = ""
+    var i: usize = 0
+    for i < bytes.len() {
+        let b: u8 = bytes[i]
+        match b {
+            '\\' => text->append("\\\\")
+            '"' => text->append("\\\"")
+            '\n' => text->append("\\n")
+            '\r' => text->append("\\r")
+            '\t' => text->append("\\t")
+            0x20..=0x21, 0x23..=0x5b, 0x5d..=0x7e => text->push(b)
+            _ => {
+                let part: ?utf8::Decoded = utf8::get(bytes, i)
+                if b >= 0x80 && part != null {
+                    let cp: u32 = part.code_point
+                    let end: usize = i + part.encoded_length
+                    if cp != 0xfffd || bytes[i..<end] == [0xef, 0xbf, 0xbd] {
+                        if cp == 0x85 || cp == 0x2028 || cp == 0x2029 || cp == 0xfeff {
+                            for byte in bytes[i..<end] {
+                                text->append("\\x${hex([byte])}")
+                            }
+                        } else {
+                            text->append(String.over(bytes[i..<end]))
+                        }
+                        i = end
+                        continue
+                    }
+                }
+                text->append("\\x${hex([b])}")
+            }
+        }
+        i += 1
+    }
+    return text
+}
+
+fn (w: mut BodyLowering)->finish_result(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    turn: ResultTurn,
+    value: Repr,
+) Repr!LowerFault {
+    let trace: ?ValueId
+    if plan.trace && turn.failed {
+        trace = try w->returned_trace(m.bodies, plan, turn.loc)
+    } else {
+        trace = null
+    }
+    let ty: checked::ValueType = turn.type
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    let leaf: checked::ValueType = result_leaf(ty, turn.failed)
+    let payload: ?Layout = w->value_layout(m, plan, leaf.source, leaf.mode)
+    if layout == null || payload == null {
+        return Form.ResultHome.unsupported()
+    }
+    let extent: Extent = layout.extent()
+    let tag: u32 = extent.tag_offset()
+    let out: ValueId = turn.output ?? w->reserve(ty, layout)
+    if turn.output != null || (plan.builds_tagged_home() && extent.size <= INLINE_BYTES) {
+        var written: u32 = payload.extent().size
+        match payload {
+            Layout.Lane => {
+                let lane: ValueId = try w->lane_of(payload.lane, value)
+                written = w->write_widened_lane(out, 0, tag, extent.alignment, lane, payload.lane)
+            }
+            Layout.Object => {
+                if turn.payload == null || turn.payload != value.address() {
+                    try w->install_with_padding(m, leaf, payload, out, value, Padding.Clear)
+                }
+                if (
+                    extent.size <= INLINE_BYTES
+                    && written != 0
+                    && written <= extent.alignment
+                    && payload.extent().alignment < extent.alignment
+                ) {
+                    // The other arm can raise alignment beyond this arm's
+                    // tag. Pack a tag-only enum into the shared payload word.
+                    let decl: ?checked::TypeDecl = declaration(m, leaf.source)
+                    if decl == null || decl.variants == null || written != 4 {
+                        return Form.ResultHome.unsupported()
+                    }
+                    let bits: ValueId = w->read(ENUM_TAG, out)
+                    written = w->write_widened_lane(out, 0, tag, extent.alignment, bits, ENUM_TAG)
+                }
+            }
+            Layout.Unit => {}
+            _ => return Form.ResultHome.unsupported()
+        }
+        w->zero_padding(out, written, tag, extent.alignment)
+        let flag: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(turn.failed) })
+        if turn.output == null || extent.size > INLINE_BYTES {
+            w->write_zero_padded_lane(out, tag, extent.size, extent.alignment, flag, Lane.Bool)
+        } else {
+            let address: ValueId = w->item_address(out, tag)
+            w->write(address, flag)
+        }
+    } else {
+        w->zero_bytes(out, extent)
+        try w->install(m, leaf, payload, out, value)
+        if turn.failed {
+            let address: ValueId = w->item_address(out, tag)
+            let flag: ValueId = trace ?? w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+            w->write(address, flag)
+        }
+    }
+    return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, result_object(out))
+}

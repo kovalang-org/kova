@@ -1,0 +1,3 @@
+Direct calls can receive a result in a caller-provided home for a plain record or a tagged result with non-owning arms. Owning and borrowed result conventions and `try` propagation are not lowered here.
+
+`input/results.kova` requires graph matches for a success lane, a plain record payload, a fresh failure and a tagged call result copied through locals. Development also requires a unit success. `input/result_padding.kova` requires `direct` and `staged` in both modes: a payload-bearing error enum needs zero tag padding in direct release returns and in staged release results. `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness SOURCE NAME CAPTURE...` removes the named TSV row and its binary frame together; the receipt must still refuse.

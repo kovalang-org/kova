@@ -36,8 +36,11 @@ pub struct BodyPlan {
     pub sanitizer: u8 = 0,
     /// Whether the build links the trace.
     pub trace: bool = false,
-    /// The traced name: null for a std body traced without its own lines.
+    /// The written entry name, and its fallback position for failure traces.
     pub trace_name: ?String = null,
+    pub entry_loc: ?checked::Loc = null,
+    pub own_lines: bool = true,
+    pub tagged_return_home: bool = false,
     /// Note raw read sites for the checking heap in unoptimised graphs.
     pub raw_access_lines: bool = false,
     /// A `match` on integers may dispatch through a switch.
@@ -265,6 +268,9 @@ enum LowerFrame {
         expr: checked::ExprId,
         place: bool,
     },
+    Result {
+        turn: ResultTurn,
+    },
     PointerOffset {
         turn: PointerOffset,
     },
@@ -403,7 +409,10 @@ enum LowerFrame {
     Assign {
         site: checked::OccId,
         assign: checked::Assign,
-        prior: ?Repr,
+        prior: ?StorePrior,
+    },
+    StoreIndex {
+        turn: StoreTurn,
     },
     /// A field read waiting for the record it reads.
     Field {
@@ -478,8 +487,10 @@ pub struct BodyLowering {
     types: Types,
     image_planned: bool = false,
     ownership: BodyOwnership = BodyOwnership{ .. },
-    /// An assignment destination's field steps, outermost first.
-    path: List<u32> = List<u32>.new(),
+    /// An assignment destination's steps, leaf first.
+    path: List<StoreStep> = List<StoreStep>.new(),
+    /// Compound assignment indices, evaluated once before the old value.
+    store_indices: List<ValueId> = List<ValueId>.new(),
     loop: ?LoopTarget = null,
     verified: bool = false,
 }
@@ -621,6 +632,8 @@ fn (w: mut BodyLowering)->clear_job() {
     w.operands->clear()
     w.call_homes->clear()
     w.fields->clear()
+    w.path->clear()
+    w.store_indices->clear()
     w.files->clear()
     w.chosen->clear()
     w.matches->clear()
@@ -670,13 +683,14 @@ fn (w: mut BodyLowering)->lower_body(
     w.graph.snapshot_copies = plan.snapshot_copies
     if plan.trace {
         let traced: ?String = plan.trace_name
-        if traced != null {
+        if traced != null && plan.own_lines {
             let name: Run<u8> = w.payloads->add_data(traced)
             w.graph.trace = Trace.Linked{ name: name }
         } else {
             w.graph.trace = Trace.Linked{ name: null }
         }
     }
+    w.types.plan.settings.trace = plan.trace
     try w->reserve_cells(m, body, plan)
     var cursor = Cursor{ next: body.bindings + 1 }
     let base: usize = w.frames.len()
@@ -803,6 +817,7 @@ fn (w: mut BodyLowering)->resume(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.Result => return try w->finish_result(m, body, mut cursor, plan, frame.turn, v)
         LowerFrame.PointerOffset, LowerFrame.PointerRead => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
@@ -1067,6 +1082,7 @@ fn (w: mut BodyLowering)->resume(
         LowerFrame.RangeBounds => try w->range_bounds(m, body, mut cursor, frame, v)
         LowerFrame.MatchSubject => try w->match_subject(m, body, frame.site, frame.state, v, plan)
         LowerFrame.Deliver => try w->deliver(m, body, frame.site, frame.output, frame.at, v, plan)
+        LowerFrame.StoreIndex => try w->store_turn(m, body, cursor, plan, frame.turn, v)
         LowerFrame.Assign => {
             try w->assign_value(m, body, mut cursor, frame.site, frame.assign, frame.prior, v, plan)
         }
@@ -1092,6 +1108,9 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.Ok, checked::ExprKind.Fail => {
+            return try w->result_turn(m, body, mut cursor, plan, at, fact, node.kind)
+        }
         checked::ExprKind.PtrNull,
         checked::ExprKind.PtrAdd,
         checked::ExprKind.PtrAt,
@@ -1222,7 +1241,7 @@ fn (w: mut BodyLowering)->expression(
             w.frames->push(LowerFrame.Expr{ expr: node.kind.object, place: in_place })
             return null
         }
-        checked::ExprKind.ArrayLit => {
+        checked::ExprKind.ArrayLit, checked::ExprKind.BorrowedItems => {
             return try w->array_literal(m, body, mut cursor, plan, at, node, expr, place)
         }
         checked::ExprKind.String => {

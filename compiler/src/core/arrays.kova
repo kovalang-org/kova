@@ -80,8 +80,9 @@ struct ArrayInit {
     items: checked::ExprRun,
     next: u32,
     home: ValueId,
-    run: RunLayout,
+    stride: u32,
     element: Layout,
+    stored: checked::ValueType,
     place: bool,
     reusable: bool,
 }
@@ -99,12 +100,20 @@ fn (w: mut BodyLowering)->array_literal(
     let fact: checked::ValueRow = try value_of(m.bodies, body, at)
     let kind: checked::ExprKind = node.kind
     let items: checked::ExprRun
+    let borrowed: bool
     match kind {
-        checked::ExprKind.ArrayLit => items = kind.items
+        checked::ExprKind.ArrayLit => {
+            items = kind.items
+            borrowed = false
+        }
+        checked::ExprKind.BorrowedItems => {
+            items = kind.items
+            borrowed = true
+        }
         _ => return LowerFault.BadFacts
     }
     let run: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
-    if run == null || run.inline_count == null {
+    if run == null || run.inline_count == null || run.stride == null {
         return Form.Array.unsupported()
     }
     if run.inline_count != u64(items.count) {
@@ -140,11 +149,11 @@ fn (w: mut BodyLowering)->array_literal(
     let home: ValueId
     if addressed {
         let stored: checked::ValueType = value_mode(ty)
-        let bytes: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+        let bytes: ?Extent = w.types->extent(m, ty.source)
         if bytes == null {
             return Form.Array.unsupported()
         }
-        home = w->reserve(stored, bytes)
+        home = w->reserve(stored, Layout.Object{ extent: bytes })
     } else {
         home = w->reserve(ty, layout)
     }
@@ -158,8 +167,9 @@ fn (w: mut BodyLowering)->array_literal(
             items: items,
             next: 0,
             home: home,
-            run: run,
+            stride: run.stride,
             element: element,
+            stored: try w->literal_item(m, plan, run.item, element, borrowed),
             place: addressed,
             reusable: plain_object(m, plan, ty, layout),
         },
@@ -219,13 +229,9 @@ fn (w: mut BodyLowering)->array_next(
     state: ArrayInit,
     value: ?Repr,
 ) ?Repr!LowerFault {
-    let stride: ?u32 = state.run.stride
-    if stride == null {
-        return LowerFault.BadFacts
-    }
     if value != null {
-        let address: ValueId = w->item_address(state.home, (state.next - 1) * stride)
-        try w->install(m, state.run.item, state.element, address, value)
+        let address: ValueId = w->item_address(state.home, (state.next - 1) * state.stride)
+        try w->install(m, state.stored, state.element, address, value)
     }
     if state.next == state.items.count {
         return try w->finish_expression(
@@ -307,6 +313,41 @@ fn (w: mut BodyLowering)->offset_item(base: ValueId, index: ValueId, stride: u32
     return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
 }
 
+/// The address of one checked item, for both reads and assignment destinations.
+fn (w: mut BodyLowering)->checked_item(
+    b: checked::Bodies,
+    run: RunLayout,
+    base: ValueId,
+    index: ValueId,
+    loc: checked::Loc,
+) ValueId!LowerFault {
+    let count: ?u64 = run.inline_count
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return LowerFault.BadFacts
+    }
+    let limit: ValueId = w->run_count(run, base)
+    let guard: ?BlockId = w->check(b, Predicate.Index{ pair: [index, limit] }, loc)
+    let items: ValueId = w->run_items(run, base)
+    let pointer: ValueId = w->offset_item(items, index, stride)
+    if guard != null {
+        let backing: Backing
+        if count != null {
+            backing = Backing.Array{ count: u32(count) }
+        } else {
+            backing = Backing.Descriptor{
+                base: base,
+                count: run.count_offset,
+                items: run.items_offset,
+            }
+        }
+        w.graph->add_item(
+            ItemBounds{ pointer: pointer, guard: guard, stride: stride, backing: backing },
+        )
+    }
+    return pointer
+}
+
 fn (w: mut BodyLowering)->array_item(
     m: checked::Module,
     body: Lowered,
@@ -336,34 +377,13 @@ fn (w: mut BodyLowering)->array_item(
                 return null
             }
             let index: ValueId = try value.lane()
-            let count: ?u64 = frame.run.inline_count
-            let stride: ?u32 = frame.run.stride
-            if stride == null {
-                return LowerFault.BadFacts
-            }
-            let limit: ValueId = w->run_count(frame.run, base)
-            let guard: ?BlockId = w->check(
+            let pointer: ValueId = try w->checked_item(
                 m.bodies,
-                Predicate.Index{ pair: [index, limit] },
+                frame.run,
+                base,
+                index,
                 frame.index.loc,
             )
-            let items: ValueId = w->run_items(frame.run, base)
-            let pointer: ValueId = w->offset_item(items, index, stride)
-            if guard != null {
-                let backing: Backing
-                if count != null {
-                    backing = Backing.Array{ count: u32(count) }
-                } else {
-                    backing = Backing.Descriptor{
-                        base: base,
-                        count: frame.run.count_offset,
-                        items: frame.run.items_offset,
-                    }
-                }
-                w.graph->add_item(
-                    ItemBounds{ pointer: pointer, guard: guard, stride: stride, backing: backing },
-                )
-            }
             let fact: checked::ValueRow = try value_of(m.bodies, body, frame.occurrence)
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
             let v: Repr
