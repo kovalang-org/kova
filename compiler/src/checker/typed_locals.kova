@@ -1,0 +1,134 @@
+//! Typed locals: a `let` or `var` shows its type after its name unless its
+//! value, after `try`, starts with exactly that type, as `Point{…}`,
+//! `u16(x)` or a `bool` literal do. The check writes a missing one itself:
+//! each untyped `let` and `var` whose value doesn't show its type is
+//! recorded with its type as the file writes it, an insertion after the
+//! name. A development build writes them where the whole check found no
+//! error; a release build reports each, `untyped-local`.
+//!
+//! This slice's locals are numbers, `bool`s and records the file declares,
+//! which the file writes by their own names. A file that declares a type
+//! alias leaves an untyped local whose type it would write outside the
+//! slice: the check may spell that type by the alias a value was written
+//! with.
+
+import std::ascii
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// Records the type the check writes after the name of `l`, an untyped
+/// `let` or `var` just declared with type `ty`, where its value doesn't
+/// show it.
+fn (w: mut BodyWorkspace)->type_local(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    l: ast::Local,
+    ty: checked::Type,
+) !BodyError {
+    let value: ?ast::ExprRef = l.value
+    if value == null {
+        return
+    }
+    var inner: ast::ExprRef = value.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(inner).kind
+    match kind {
+        ast::ExprKind.BorrowMut => {
+            w.refused = "an untyped `let` of `&mut`, whose place type the check writes"
+            return BodyError.OutsideSlice
+        }
+        ast::ExprKind.Try => inner = kind.value.strip_parens(arena)
+        _ => {}
+    }
+    // A literal given its type, as `u8(5)`, shows it.
+    if parser::typed_literal(inner, arena, source) != null {
+        return
+    }
+    let shown: ?bool = input.shows_type(source, arena, inner, ty)
+    if shown == null {
+        w.refused = "an untyped local whose value starts with a type name this slice doesn't know"
+        return BodyError.OutsideSlice
+    }
+    if shown {
+        return
+    }
+    if input.declares_alias() {
+        w.refused = "an untyped local in a file that declares a type alias, which the check may write"
+        return BodyError.OutsideSlice
+    }
+    let end: u32 = l.name.start + u32(l.name.text(source).len())
+    w.typed->push(diag::Piece{ start: end, end: end, text: ": ${input.type_text(ty)}", .. })
+}
+
+/// Whether `e`, a value of type `t` after any `try`, shows its type, so a
+/// `let` of it is written without one: a `bool` literal, or a value that
+/// starts with the name of its type before `(`, `.` or `{`, as a conversion
+/// or a struct literal does. Null where it starts with a type's name this
+/// slice can't resolve: another module's, C's, one with type arguments, or
+/// a capitalised name that is no record of the file.
+fn (input: BodyInput).shows_type(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    t: checked::Type,
+) ?bool {
+    match arena.expr(e).kind {
+        ast::ExprKind.Bool => return t == checked::BOOL
+        _ => {}
+    }
+    let text: String = source_of(src, arena, e)
+    // An array's length or a `?` before the name.
+    if text.starts_with("[") || text.starts_with("?") {
+        return null
+    }
+    var k: usize = 0
+    var last: usize = 0
+    for (
+        k < text.len()
+        && (
+            ascii::is_letter(text[k])
+            || ascii::is_digit(text[k])
+            || text[k] == '_'
+            || text[k] == ':'
+        )
+    ) {
+        if text[k] == ':' {
+            last = k + 1
+        }
+        k += 1
+    }
+    if k == 0 || last >= k {
+        return false
+    }
+    if k == text.len() || (text[k] != '.' && text[k] != '{' && text[k] != '(' && text[k] != '<') {
+        return false
+    }
+    let name: String = text[last..<k]
+    if last != 0 || text[k] == '<' {
+        if is_upper(name[0]) || text.starts_with("c::") || text[k] == '<' {
+            return null
+        }
+        return false
+    }
+    if is_upper(name[0]) {
+        let record: ?checked::Type = input.record_named(name)
+        if record == null {
+            return null
+        }
+        return record == t
+    }
+    let named: ?checked::Type = checked::Type.from_name(name)
+    return named != null && named == t
+}
+
+/// Whether the package declares a type alias.
+fn (input: BodyInput).declares_alias() bool {
+    for i in input.types.frozen_len()..<input.types.published_len() {
+        if input.types.row(i).alias != null {
+            return true
+        }
+    }
+    return false
+}

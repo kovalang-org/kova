@@ -54,6 +54,10 @@ struct Job {
     edits: Map<u32, u32> = Map<u32, u32>.new(),
     edited: List<Edited> = List<Edited>.new(),
     c: HeaderUses = HeaderUses{ .. },
+    /// The store's anchors when the job began, which `abort` puts back: a
+    /// row the job appends may set them, and an aborted job leaves nothing.
+    origin: ?SourceRef = null,
+    std_origin: ?SourceRef = null,
 }
 
 /// Row `i` changed in `job`'s journal: its copy there.
@@ -93,8 +97,9 @@ pub struct TypeStore {
     pub ready: bool = false,
     pub spot: ?Spot = null,
     pub blame: ?Blame = null,
-    /// The source of the first row this store appends: the compiler's own
-    /// declarations name it.
+    /// The source of the first row this store appends and keeps (an
+    /// aborted job's rows don't count): the compiler's own declarations
+    /// name it.
     origin: ?SourceRef = null,
     /// The source of the first row of `std`, for the arrays' declarations.
     std_origin: ?SourceRef = null,
@@ -484,7 +489,7 @@ pub fn (s: mut TypeStore)->begin() JobMark {
     if s.filling.len() > 0 {
         panic("a job begins while an instance is being given its fields")
     }
-    s.jobs->push(Job{ start: start, .. })
+    s.jobs->push(Job{ start: start, origin: s.origin, std_origin: s.std_origin, .. })
     return JobMark{ depth: u32(s.jobs.len()), start: start }
 }
 
@@ -497,7 +502,11 @@ fn (s: TypeStore).check_open(mark: JobMark) {
 /// Drops the innermost job: no layer below it changes.
 pub fn (s: mut TypeStore)->abort(mark: JobMark) {
     s.check_open(mark)
-    s.jobs->pop()
+    let job: ?Job = s.jobs->pop()
+    if job != null {
+        s.origin = job.origin
+        s.std_origin = job.std_origin
+    }
 }
 
 /// Moves the innermost job onto the layer below: its rows after that
@@ -784,19 +793,75 @@ pub fn (s: TypeStore).primitive(t: checked::Type) bool {
 /// Whether `own` on a function type's parameter of type `t` means nothing:
 /// `t` is concrete plain data, but no function type, slice or interface.
 /// Plain data that isn't a primitive is known once the fields are
-/// (`ready`). While instances are given their fields, Zig first gives those
-/// `t` holds theirs; that isn't ported, so then `own` stays.
-fn (s: TypeStore).own_means_nothing(t: checked::Type) bool {
+/// (`ready`), so before, `own` stays. While `fill` gives instances their
+/// fields, an instance `t` holds is given its own first; where `t` holds
+/// one being filled, as `Node<u32>` its field `visit: fn(own Node<T>)`,
+/// `own` stays until `fill` gives the fields again (`unsure`).
+fn (s: mut TypeStore)->own_means_nothing(t: checked::Type) bool {
     if t == checked::ERR || s.is_open(t) || s.is_func(t) || s.is_slice(t) || s.iface_in(t) != null {
         return false
     }
     if s.primitive(t) {
         return true
     }
-    if !s.ready || s.filling.len() > 0 {
+    if !s.ready {
         return false
     }
+    if s.filling.len() > 0 {
+        var met = List<u32>.new()
+        if !s->fill_within(t, mut met) {
+            s.unsure = true
+            return false
+        }
+    }
     return s.is_plain(t)
+}
+
+/// Gives each instance `t` holds in place, pending still, its fields
+/// (`fill`); false where `t` holds one being filled, whose fields aren't
+/// known yet. A type the walk `met` before adds nothing: it was walked, or
+/// is on the walk's path, which may meet a type that holds itself in a
+/// module with that error.
+fn (s: mut TypeStore)->fill_within(t: checked::Type, met: mut List<u32>) bool {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return s->fill_within(b.union_value(), mut met) && s->fill_within(b.union_error(), mut met)
+    }
+    let named: ?u32 = b.named_index()
+    if named == null {
+        return true
+    }
+    let i: u32 = named
+    // Settled with all it holds: none is pending or being filled.
+    match s.row(i).held {
+        HeldState.Known => return true
+        _ => {}
+    }
+    if s.filling.contains(i) {
+        return false
+    }
+    if met.contains(i) {
+        return true
+    }
+    met->push(i)
+    if s.row(i).pending {
+        s->fill(i)
+    }
+    var held = List<checked::Type>.new()
+    let r: TypeRow = s.row(i)
+    for k in 0..<r.lists() {
+        for f in r.list(k) {
+            if !f.is_indirect {
+                held->push(f.type)
+            }
+        }
+    }
+    for f in held {
+        if !s->fill_within(f, mut met) {
+            return false
+        }
+    }
+    return true
 }
 
 /// What a walk over the types a value holds in place found.
@@ -1415,7 +1480,7 @@ pub fn (s: mut TypeStore)->function(given: FuncShape, args: []checked::Type) che
     var modes = List<ParamMode>.new()
     for k in 0..<given.modes.len() {
         let m: ParamMode = given.modes[k]
-        if m == ParamMode.Own && s.own_means_nothing(args[k]) {
+        if m == ParamMode.Own && s->own_means_nothing(args[k]) {
             modes->push(ParamMode.Borrow)
         } else {
             modes->push(m)

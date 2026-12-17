@@ -527,6 +527,9 @@ pub struct BodyWorkspace {
     dead_arms: List<u32> = List<u32>.new(),
     /// The statements of the body being checked.
     body_stmts: ast::Stmts = ast::Stmts{ .. },
+    /// The types the last body's check would write after the names of its
+    /// untyped `let`s and `var`s, each an insertion (`type_local`).
+    typed: List<diag::Piece> = List<diag::Piece>.new(),
     /// The `spawn` of the statement being checked, and its task's call once
     /// checked.
     task: ?TaskLine = null,
@@ -545,6 +548,14 @@ pub struct BodyWorkspace {
 /// job publishes.
 pub fn (w: BodyWorkspace).c_uses() []ForeignUse in w {
     return w.c_used
+}
+
+/// The types the last body's check would write, each after the name of an
+/// untyped `let` or `var` whose value doesn't show it, in the order the
+/// locals were checked. A development build writes them where the whole
+/// check found no error; a release build reports each (`untyped-local`).
+pub fn (w: BodyWorkspace).typed_locals() []diag::Piece in w {
+    return w.typed
 }
 
 /// The names of `c.h` the last body's read made literals, in order.
@@ -602,6 +613,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.held->clear()
     w.c_used->clear()
     w.c_literals->clear()
+    w.typed->clear()
     w.c_args->reset(C_ARG_BYTES, CHECK_KEEP_BYTES)
     w.foreign = null
     w.calls_c = false
@@ -1144,13 +1156,8 @@ fn (w: mut BodyWorkspace)->statement(
             let declared: ?checked::Type
             let written: ?ast::Name = l.type_name
             if written == null {
-                // A call doesn't show the type it gives, which the check then
-                // writes after the name: a rewrite this port doesn't make.
-                if l.name.text(source) != "_" && first_call(source, arena, value) != null {
-                    w.refused = "an untyped local whose value runs a call"
-                    return BodyError.OutsideSlice
-                }
-                // Nor does a place a `let` names or a view.
+                // The check writes the type of a place a `let` names, or of a
+                // view: a rewrite this port doesn't make.
                 let x: ast::Expr = arena.expr(value.strip_parens(arena))
                 match x.kind {
                     ast::ExprKind.Name => {
@@ -1544,6 +1551,9 @@ fn (w: mut BodyWorkspace)->resume(
                 }
             }
             try w->declare(mut out, source, input, l.name, ty, l.mutable, false, mut diagnostics)
+            if pending.declared == null && ty != checked::ERR {
+                try w->type_local(source, arena, input, l, ty)
+            }
             let k: usize = w.decls.len() - 1
             if lies != null {
                 w.decls[k].lies = lies

@@ -19,6 +19,8 @@ Not all compared bytes are this port's results. Some come from the recording bec
 
 Skips in the names receipt: built-in types, compound written types (arguments, `?`, `[]`, `!`), type aliases (the written-type resolver follows them), names the signature itself scopes (type parameters, `Self`), erred types, compiler-written parameters, and signatures from sources outside the package.
 
+`tools/test.py fast` runs this receipt (`receipt.toml`) over the three packages below and [`fixtures/fn_own.kova`](fixtures/fn_own.kova), whose generic fields take `own` of an instance: the store gives an instance waiting for its fields its own before it decides whether `own` means anything, and gives a type that holds itself its fields again once it knows.
+
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
 ```sh

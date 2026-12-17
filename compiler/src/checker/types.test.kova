@@ -64,6 +64,20 @@ test "an aborted job publishes no row, key or source location" {
     testing::expect(s.find(key([checked::TYPE_U8])) == 2)
 }
 
+test "an aborted job's rows anchor no type the store makes later" {
+    var s = TypeStore.new(null)
+    let trial: JobMark = s->begin()
+    s->append(TypeRow{ name: "Gone", src: SourceRef.File{ index: 5 }, .. })
+    s->append(TypeRow{ name: "Gone", src: SourceRef.Std{ index: 2 }, .. })
+    s->abort(trial)
+    s->append(TypeRow{ name: "Kept", src: FILE, .. })
+    s->append(TypeRow{ name: "Kept", src: STD, .. })
+    let p: u32 = s->pointer_decl()
+    testing::expect(s.row(p).src == FILE)
+    let a: u32 = s->array_decl(2)
+    testing::expect(s.row(a).src == STD)
+}
+
 test "the first layer to intern a key owns its row" {
     var s: TypeStore = boxed()
     let outer: JobMark = s->begin()
@@ -132,6 +146,81 @@ test "function, pointer and array types are interned once per shape" {
         s->function(FuncShape{ modes: List<ParamMode>.new(), ret: false }, [])
         == checked::Type.of_named(n),
     )
+}
+
+/// A generic declaration of `name` over `t`, at row `at`, with `fields`.
+fn generic_decl(name: String, at: u32, t: checked::Type, held: own List<Field>) TypeRow {
+    var args = List<checked::Type>.new()
+    args->push(t)
+    return TypeRow{
+        name: name.clone(),
+        src: FILE,
+        name_start: at * 10,
+        fields: own held,
+        generic: at,
+        args: own args,
+        open: true,
+        ..
+    }
+}
+
+/// `fn(own T)`.
+fn takes_own() FuncShape {
+    var modes = List<ParamMode>.new()
+    modes->push(ParamMode.Own)
+    return FuncShape{ modes: own modes, ret: false }
+}
+
+test "own on a field's function type goes once what it takes is known plain data" {
+    var s = TypeStore.new(null)
+    let t: checked::Type = s->append(TypeRow{ name: "T", src: FILE, param: true, open: true, .. })
+    var pair_fields = List<Field>.new()
+    pair_fields->push(Field{ name: "a", start: 1, type: t, .. })
+    s->append(generic_decl("Pair", 1, t, own pair_fields))
+    s->append(generic_decl("Box", 2, t, List<Field>.new()))
+    s->append(generic_decl("Node", 3, t, List<Field>.new()))
+    // `struct Box<T> { item: T, use: fn(own Pair<T>) }` and `struct Node<T>
+    // { value: T, visit: fn(own Node<T>) }`: on an open type, `own` stays.
+    let use_pair: checked::Type = s->function(takes_own(), [checked::Type.of_named(1)])
+    let visit_node: checked::Type = s->function(takes_own(), [checked::Type.of_named(3)])
+    testing::expect(s.type_name(use_pair) == "fn(own Pair<T>)")
+    var box: TypeRow = s.row(2).clone()
+    box.fields->push(Field{ name: "item", start: 2, type: t, .. })
+    box.fields->push(Field{ name: "use", start: 3, type: use_pair, .. })
+    s->edit(2, own box)
+    var node: TypeRow = s.row(3).clone()
+    node.fields->push(Field{ name: "value", start: 4, type: t, .. })
+    node.fields->push(Field{ name: "visit", start: 5, type: visit_node, .. })
+    s->edit(3, own node)
+
+    // Instances made before the fields are read wait for `fill_pending`.
+    let first: u32 = s.len()
+    let box_u8: checked::Type = s->instance(2, [checked::TYPE_U8])
+    let pair_u8: checked::Type = s->instance(1, [checked::TYPE_U8])
+    let node_u32: checked::Type = s->instance(3, [checked::TYPE_U32])
+    testing::expect(s.row(pair_u8.named_index() ?? 0).pending)
+    s->fill_pending(first)
+    // `Box<u8>` gives `Pair<u8>`, still pending, its fields first.
+    let filled_box: TypeRow = s.row(box_u8.named_index() ?? 0)
+    testing::expect(s.type_name(filled_box.fields[1].type) == "fn(Pair<u8>)")
+    let filled_pair: TypeRow = s.row(pair_u8.named_index() ?? 0)
+    testing::expect(!filled_pair.pending && filled_pair.settled)
+    testing::expect(filled_pair.fields[0].type == checked::TYPE_U8)
+    // So no `fn(own Pair<u8>)` is ever made.
+    testing::expect(!s.has_type_named("fn(own Pair<u8>)"))
+    // `Node<u32>` holds itself being filled: its fields are given again after.
+    let filled_node: TypeRow = s.row(node_u32.named_index() ?? 0)
+    testing::expect(s.type_name(filled_node.fields[1].type) == "fn(Node<u32>)")
+    testing::expect(s.has_type_named("fn(own Node<u32>)"))
+}
+
+fn (s: TypeStore).has_type_named(text: String) bool {
+    for i in 0..<s.len() {
+        if s.type_name(checked::Type.of_named(i)) == text {
+            return true
+        }
+    }
+    return false
 }
 
 test "C names keep first-use order: new names last, an upgrade in place" {
