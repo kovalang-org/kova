@@ -12,7 +12,12 @@ struct PendingRecord {
     base: usize,
     next: usize = 0,
     cursor: usize = 0,
+    field: ?usize = null,
     failed: bool = false,
+    poisoned: bool = false,
+    hidden: bool = false,
+    out_of_order: bool = false,
+    unavailable: bool = false,
 }
 
 fn (w: mut BodyWorkspace)->record_literal(
@@ -30,35 +35,8 @@ fn (w: mut BodyWorkspace)->record_literal(
         return BodyError.OutsideSlice
     }
     let tag: ?ast::Name = lit.variant
-    var ty: ?checked::Type = try input->visible_nominal(src, name, lit.type_name.start)
-    if (
-        ty == null
-        && tag == null
-        && !name.contains("::")
-        && (name.contains("<") || input.type_names.package.len() == 0)
-    ) {
-        // Reuse a published instance whose constraints were checked before
-        // this body, or a standalone reader's rows without a name index.
-        ty = input.record_named(name)
-    }
-    let row: ?u32
-    if ty == null {
-        row = null
-    } else if tag == null {
-        let own_row: ?u32 = input.record_row(ty)
-        if own_row != null {
-            row = own_row
-        } else {
-            row = input.installed_plain_record(ty)
-        }
-    } else {
-        let i: ?u32 = ty.named_index()
-        if i != null && input.types.row(i).variants != null {
-            row = i
-        } else {
-            row = null
-        }
-    }
+    let ty: ?checked::Type = try input->literal_type(src, lit.type_name)
+    let row: ?u32 = input.literal_row(ty, tag != null)
     if row == null || ty == null {
         if tag != null {
             w.refused = "a variant literal without a supported enum type"
@@ -87,26 +65,19 @@ fn (w: mut BodyWorkspace)->record_literal(
         variant = null
     }
     let fields: []Field = decl.literal_members(variant)
-    let fielded_record: bool = tag == null && fields.len() != 0
     let outside_test: bool = decl.in_test_file && !is_test_file(src.name)
-    var visible: bool = !outside_test && (local || decl.public)
-    if visible && !local && variant == null {
+    if outside_test || (!local && !decl.public) {
+        w.refused = "a literal of a type outside its module or test scope"
+        return BodyError.OutsideSlice
+    }
+    var hidden: bool = false
+    if !local && variant == null {
         for field in fields {
             if !field.public {
-                visible = false
+                hidden = true
                 break
             }
         }
-    }
-    if !visible {
-        if fielded_record {
-            w.refused = "a fielded literal of a record outside its own module or test scope"
-        } else if outside_test {
-            w.refused = "a literal of a type outside its test scope"
-        } else {
-            w.refused = "a literal of a private type outside its module"
-        }
-        return BodyError.OutsideSlice
     }
     if tag != null && fields.len() == 0 {
         if lit.fields.count != 0 || lit.rest != null {
@@ -125,18 +96,85 @@ fn (w: mut BodyWorkspace)->record_literal(
         )
         return w->err(mut out)
     }
-    // Calls and view returns can borrow fields directly out of a literal.
-    // An owning consumer checks the field transfers before constructing it.
-    if (
-        fields.len() != 0
-        && !w.owns_record_literal(arena, node)
+    let unavailable: bool = (
+        !w.owns_record_literal(arena, node)
         && !w.transfers_record_literal(arena, node, input, ty)
-    ) {
-        w.refused = "a fielded literal outside a local initializer or another literal"
-        return BodyError.OutsideSlice
+        && fields.len() != 0
+    )
+    let pending = PendingRecord{
+        row: row,
+        variant: variant,
+        node: node,
+        base: w.args.len(),
+        hidden: hidden,
+        unavailable: unavailable,
+        ..
     }
-    let pending = PendingRecord{ row: row, variant: variant, node: node, base: w.args.len(), .. }
-    return try w->record_next(mut out, src, arena, input.types, pending, mut diags)
+    return try w->record_next(mut out, src, arena, input, pending, mut diags)
+}
+
+fn (input: mut BodyInput)->literal_type(
+    src: diag::Source,
+    written: ast::Name,
+) ?checked::Type!BodyError {
+    let text: String = written.text(src)
+    let t: ?checked::Type = try input->visible_nominal(src, text, written.start)
+    if t != null {
+        return t
+    }
+    if !text.contains("::") && (text.contains("<") || input.type_names.package.len() == 0) {
+        // A published instance had its constraints checked before this body;
+        // the literal's own visibility check follows.
+        let published: ?checked::Type = input.record_named(text)
+        if published != null {
+            return published
+        }
+    }
+    // The fast bare-name lookup doesn't expand an alias. Its target has
+    // already been resolved in the alias's own file.
+    if !text.contains("<") && !text.contains("::") {
+        let alias: ?u32 = try input.written_alias(src, text)
+        if alias != null {
+            let target: ?checked::Type = input.alias_targets.get(alias)
+            if (
+                target != null
+                && input.alias_spelling(src, alias, target) == text
+                && input.visible_type_tree(src, target)
+            ) {
+                return target
+            }
+        }
+    }
+    return null
+}
+
+// A record's identity is independent of its use as local storage. In
+// particular, the installed rows aren't all plain data.
+fn (input: BodyInput).literal_row(ty: ?checked::Type, variant: bool) ?u32 {
+    if ty == null {
+        return null
+    }
+    let i: ?u32 = ty.named_index()
+    if i == null || !input.types.holds(i) {
+        return null
+    }
+    let r: TypeRow = input.types.row(i)
+    if (
+        r.open
+        || r.pending
+        || r.param
+        || r.alias != null
+        || r.func != null
+        || r.pointer
+        || r.array != null
+        || r.iface != null
+        || r.c_record != null
+        || input.types.capability(ty) != null
+        || (r.variants != null) != variant
+    ) {
+        return null
+    }
+    return i
 }
 
 fn (row: TypeRow).record_variant(name: String) ?u32 {
@@ -185,6 +223,9 @@ fn (w: BodyWorkspace).transfers_record_literal(
     let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
     if parent != null {
         match parent {
+            CheckFrame.Call, CheckFrame.Member => {
+                return input.plain_type(ty) || input.value_transport(ty)
+            }
             CheckFrame.Ret => return input.view == null
             CheckFrame.ArrayRun => return !parent.run.borrowed && input.plain_type(ty)
             CheckFrame.Binary => return parent.binary.op.is_comparison()
@@ -198,29 +239,61 @@ fn (w: mut BodyWorkspace)->record_next(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    types: TypeStore,
+    input: BodyInput,
     record: PendingRecord,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
+    let types: TypeStore = input.types
     let lit: ast::StructLit = record_literal(arena, record.node)
     let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
     let decl: TypeRow = types.row(record.row)
     let fields: []Field = decl.literal_members(record.variant)
     if record.next < written.len() {
-        let name: String = written[record.next].name.text(src)
-        var k: usize = record.cursor
-        for k < fields.len() && fields[k].name != name {
-            k += 1
-        }
-        if k == fields.len() {
-            w.refused = "an unknown, repeated or out-of-order field in a record literal"
-            return BodyError.OutsideSlice
-        }
+        let init: ast::FieldInit = written[record.next]
+        let name: String = init.name.text(src)
         var next: PendingRecord = record
         next.next += 1
-        next.cursor = k + 1
-        let arg: ast::ExprRef = past_own(arena, written[record.next].value)
-        let hint: checked::Type = fields[k].type
+        let k: ?usize = literal_field_index(fields, name, record.cursor)
+        var hint: checked::Type = checked::ERR
+        next.field = null
+        if !record.hidden {
+            if k == null {
+                if decl.src.in_std() {
+                    w.refused = "unknown-field diagnostics for an installed record"
+                    return BodyError.OutsideSlice
+                }
+                let display: String = input.literal_display(src, decl, record.variant)
+                diags->add(
+                    src,
+                    init.name.start,
+                    "unknown-field",
+                    "`${display}` has no field `${name}`",
+                    literal_field_list(display, fields),
+                )
+                next.failed = true
+            } else if (
+                k < record.cursor && literal_field_written(src, written[..<record.next], name)
+            ) {
+                diags->add(
+                    src,
+                    init.name.start,
+                    "repeated-field",
+                    "`${name}` is given twice in this literal",
+                    "give each field once: remove one",
+                )
+                next.failed = true
+            } else {
+                if k < record.cursor {
+                    next.out_of_order = true
+                }
+                if k >= record.cursor {
+                    next.cursor = k + 1
+                }
+                next.field = k
+                hint = fields[k].type
+            }
+        }
+        let arg: ast::ExprRef = past_own(arena, init.value)
         w.frames->push(CheckFrame.RecordField{ record: next })
         if types.scalar_array(hint) && is_array_lit(arena, arg) {
             w.frames->push(
@@ -236,14 +309,27 @@ fn (w: mut BodyWorkspace)->record_next(
         return null
     }
     let node: ast::Expr = arena.expr(record.node)
-    if record.variant != null && written.len() != fields.len() {
-        w.refused = "a variant literal not giving all payload fields"
-        return BodyError.OutsideSlice
-    }
-    let ok: bool = record_default_marker(src, arena, node, lit, fields, mut diags)
-    if !ok || record.failed {
+    if record.hidden {
+        try w->private_record(src, input, lit, record.row, mut diags)
         w.args->cut(record.base)
         return w->err(mut out)
+    }
+    if record.failed {
+        w.args->cut(record.base)
+        return w->err(mut out)
+    }
+    if !try w->literal_shape(src, arena, input, record, node, lit, decl, fields, mut diags) {
+        w.args->cut(record.base)
+        return w->err(mut out)
+    }
+    if record.poisoned {
+        w.args->cut(record.base)
+        return w->err(mut out)
+    }
+    let ty: checked::Type = checked::Type.of_named(record.row)
+    if record.unavailable || (!input.value_transport(ty) && input.record_row(ty) == null) {
+        w.refused = "a record literal without by-value storage in this context"
+        return BodyError.OutsideSlice
     }
     let loc: checked::Loc = w.loc(src, node.start)
     let items: checked::ExprRun
@@ -252,11 +338,6 @@ fn (w: mut BodyWorkspace)->record_next(
     } else {
         // Only the explicit fields read source places. The omitted ones are
         // already folded and cannot observe the evaluation of those fields.
-        let prefix: ?Prefix = types.installed()
-        if prefix == null || decl.decl(record.row) >= types.frozen_len() {
-            w.refused = "a literal taking a source-declared field default"
-            return BodyError.OutsideSlice
-        }
         var filled = List<checked::ExprId>.new()
         var j: usize = 0
         for field in fields {
@@ -265,24 +346,12 @@ fn (w: mut BodyWorkspace)->record_next(
                 j += 1
                 continue
             }
-            let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
-                mut out,
-                types,
-                field,
-            )
-            if folded.error != null {
-                return BodyError.PrefixDamage
-            }
-            if folded == null {
-                w.refused = "an installed field default outside the folded plain-value slice"
-                return BodyError.OutsideSlice
-            }
+            let folded: checked::ExprId = try w->literal_default(mut out, input, decl, field)
             filled->push(folded)
         }
         items = out->add_items(filled[0..])
     }
     w.args->cut(record.base)
-    let ty: checked::Type = checked::Type.of_named(record.row)
     let variant: ?u32 = record.variant
     if variant != null {
         return out->add_expr(
@@ -312,13 +381,31 @@ fn (w: mut BodyWorkspace)->record_field(
 ) ?checked::ExprId!BodyError {
     var next: PendingRecord = record
     let value: checked::Expr = out.expr(field)
+    let k: ?usize = record.field
     if value.type == checked::ERR {
-        next.failed = true
-    } else {
+        next.poisoned = true
+    } else if k != null {
         let lit: ast::StructLit = record_literal(arena, record.node)
         let written: ast::FieldInit = arena.field_inits.get(lit.fields)[record.next - 1]
-        let mark: ?ast::ExprRef = own_mark(arena, written.value)
-        if mark != null {
+        let decl: TypeRow = input.types.row(record.row)
+        let member: Field = decl.literal_members(record.variant)[k]
+        if value.type != member.type {
+            if record.variant != null || !scalar(value.type) || !scalar(member.type) {
+                w.refused = "a record field with an unsupported type mismatch"
+                return BodyError.OutsideSlice
+            }
+            constant_field_mismatch(
+                src,
+                arena,
+                input,
+                decl,
+                written,
+                member.type,
+                value.type,
+                mut diags,
+            )
+            next.failed = true
+        } else if own_mark(arena, written.value) != null {
             try w->take_literal_field(
                 mut out,
                 src,
@@ -330,20 +417,75 @@ fn (w: mut BodyWorkspace)->record_field(
                 value,
                 mut diags,
             )
-        } else if !input.types.fresh_literal_field(value) && input.types.moves(value.type) {
+        } else if !w.fresh_literal_field(out, input, field) && input.types.moves(value.type) {
             w.refused = "a literal field taking a value that may need `own` or a view"
             return BodyError.OutsideSlice
         }
     }
     w.args->push(field)
-    return try w->record_next(mut out, src, arena, input.types, next, mut diags)
+    return try w->record_next(mut out, src, arena, input, next, mut diags)
 }
 
-// These checked expressions do not name storage outside the literal.
-fn (types: TypeStore).fresh_literal_field(value: checked::Expr) bool {
-    match value.kind {
-        checked::ExprKind.String, checked::ExprKind.Interp, checked::ExprKind.Clone => return true
-        _ => return owned_aggregate(value, false) || types.fresh_list(value)
+fn literal_field_index(fields: []Field, name: String, cursor: usize) ?usize {
+    for i in cursor..<fields.len() {
+        if fields[i].name == name {
+            return i
+        }
+    }
+    for i in 0..<cursor {
+        if fields[i].name == name {
+            return i
+        }
+    }
+    return null
+}
+
+fn literal_field_written(src: diag::Source, fields: []ast::FieldInit, name: String) bool {
+    for f in fields {
+        if f.name.text(src) == name {
+            return true
+        }
+    }
+    return false
+}
+
+// Completion handles injection; the field turn owns mismatch diagnostics.
+fn (w: BodyWorkspace).literal_field_operand(arena: ast::Arena, node: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node.strip_parens(arena))
+    if parent != null {
+        match parent {
+            CheckFrame.RecordField => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Check the value underneath a present tag, not just its wrapper.
+fn (w: BodyWorkspace).fresh_literal_field(
+    out: checked::Bodies,
+    input: BodyInput,
+    field: checked::ExprId,
+) bool {
+    var v: checked::Expr = out.expr(field)
+    for {
+        match v.kind {
+            checked::ExprKind.Wrap => v = out.expr(v.kind.operand)
+            checked::ExprKind.String,
+            checked::ExprKind.Interp,
+            checked::ExprKind.Clone,
+            checked::ExprKind.Null => return true
+            checked::ExprKind.Call => {
+                return (
+                    input.types.fresh_list(v)
+                    || (
+                        input.value_transport(v.type)
+                        && w.seal.call_result_mode(v.kind.call) == checked::Mode.Value
+                    )
+                )
+            }
+            _ => return owned_aggregate(v, false)
+        }
     }
 }
 
@@ -397,7 +539,7 @@ fn (w: mut BodyWorkspace)->take_literal_field(
         checked::ExprKind.Local => {
             let local: LocalDecl = w.decls[usize(value.kind.local)]
             if (
-                (input.part_owner(value.type) || input.copyable_buffer(value.type))
+                (input.names_owner(value.type) || input.copyable_buffer(value.type))
                 && !local.borrowed_param()
                 && local.lies.count == 0
                 && local.writable_in == null
@@ -492,4 +634,13 @@ fn flags_variant(
         ]),
     )
     return true
+}
+
+fn (input: BodyInput).literal_present(hint: checked::Type, value: checked::Expr) bool {
+    return (
+        hint.is_optional()
+        && value.type == hint.item()
+        && owned_aggregate(value, false)
+        && input.value_transport(hint)
+    )
 }

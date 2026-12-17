@@ -1987,6 +1987,42 @@ fn (w: mut BodyWorkspace)->call_started(
     }
 }
 
+// Mark the literal `v`, or the one an optional wraps, as one whose parts
+// the call borrows. Borrowed fields aren't ported: their checked row and
+// facts differ from an owned literal's.
+fn (w: mut BodyWorkspace)->lend_literal(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    v: checked::ExprId,
+) !BodyError {
+    var at: checked::ExprId = v
+    var lit: checked::Expr = out.expr(at)
+    match lit.kind {
+        checked::ExprKind.Wrap => {
+            at = lit.kind.operand
+            lit = out.expr(at)
+        }
+        _ => {}
+    }
+    match lit.kind {
+        checked::ExprKind.StructLit => {
+            if lit.kind.fields.count != 0 {
+                w.refused = "a literal argument whose fields a read-only parameter borrows"
+                return BodyError.OutsideSlice
+            }
+            if input.types.is_plain(lit.type) {
+                lit.kind.borrowed = true
+                out->set_expr(at, lit)
+            }
+        }
+        checked::ExprKind.Variant => {
+            w.refused = "a literal argument whose fields a read-only parameter borrows"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+}
+
 // The argument's value, without the call's ownership marks.
 fn alone_operand(arena: ast::Arena, arg: ast::ExprRef) ast::ExprRef {
     return borrowed_mut(arena, arg) ?? past_own(arena, arg)
@@ -2205,24 +2241,15 @@ fn (w: mut BodyWorkspace)->call_argument(
         w.refused = "a reborrow of a writable call result"
         return BodyError.OutsideSlice
     }
-    // Borrow a written literal's parts before adapting the argument. A
-    // named constant's checked node may be shared, so leave it alone.
-    match operand.kind {
-        checked::ExprKind.StructLit => {
-            if (
-                operand.kind.fields.count == 0
-                && !p.writable
-                && !p.owned
-                && !w.is_task(call.node)
-                && input.types.is_plain(t)
-            ) {
-                match arena.expr(written.strip_parens(arena)).kind {
-                    ast::ExprKind.StructLit => {
-                        operand.kind.borrowed = true
-                        out->set_expr(v, operand)
-                    }
-                    _ => {}
-                }
+    // Borrow a written literal's parts before adapting the argument, as a
+    // read-only parameter does (also under an optional's wrap). Parts that
+    // aren't plain data would be views of the literal, which isn't ported.
+    // A named constant's checked node may be shared, so leave it alone.
+    match arena.expr(written.strip_parens(arena)).kind {
+        ast::ExprKind.StructLit => {
+            if !p.writable && !p.owned && !w.is_task(call.node) {
+                try w->lend_literal(mut out, input, v)
+                operand = out.expr(v)
             }
         }
         _ => {}
@@ -2343,6 +2370,7 @@ fn (w: mut BodyWorkspace)->call_argument(
         && input.fixed_plain_value(callee, p.type)
         && reference_place(out, v) == null
         && !input.plain_named_result(src, arena, past_own(arena, written), operand)
+        && !owned_aggregate(operand, false)
     ) {
         w.refused = "a read-only aggregate argument other than a local, its field or a plain call result"
         return BodyError.OutsideSlice

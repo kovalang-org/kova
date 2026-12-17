@@ -1,0 +1,143 @@
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).literal_display(src: diag::Source, row: TypeRow, variant: ?u32) String {
+    let base: String
+    if !row.src.in_std() && input.sees_module(src, row.src) {
+        base = row.name.trim_prefix("${last_name(src.module)}::").clone()
+    } else {
+        base = row.name.clone()
+    }
+    let variants: ?List<Variant> = row.variants
+    if variants != null && variant != null {
+        return "${base}.${variants[usize(variant)].name.text}"
+    }
+    return base
+}
+
+fn literal_field_list(display: String, fields: []Field) String {
+    if fields.len() == 0 {
+        return "`${display}` has no fields"
+    }
+    var names = List<String>.new()
+    for f in fields {
+        names->push(f.name.clone())
+    }
+    if names.len() == 1 {
+        return "the field of `${display}` is ${names_list(names)}"
+    }
+    return "the fields of `${display}` are ${names_list(names)}"
+}
+
+fn (w: mut BodyWorkspace)->literal_shape(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    record: PendingRecord,
+    node: ast::Expr,
+    lit: ast::StructLit,
+    decl: TypeRow,
+    fields: []Field,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    if record.out_of_order && written.len() != fields.len() {
+        w.refused = "an out-of-order record literal omitting fields"
+        return BodyError.OutsideSlice
+    }
+    if (
+        !record_default_marker(
+            src,
+            arena,
+            node,
+            lit,
+            fields,
+            input.literal_display(src, decl, record.variant),
+            mut diags,
+        )
+    ) {
+        return false
+    }
+    if !record.out_of_order {
+        return true
+    }
+    // A repair must not discard comments or reorder a computation. Start
+    // with literals that can each be evaluated independently.
+    if src.text[usize(node.start)..<usize(node.end)].contains("//") {
+        w.refused = "a field-order repair preserving comments"
+        return BodyError.OutsideSlice
+    }
+    var at: u32 = node.start
+    var misplaced: bool = false
+    for i, f in written {
+        if !independent_record_field(arena, f.value) {
+            w.refused = "a field-order repair preserving evaluation order"
+            return BodyError.OutsideSlice
+        }
+        if !misplaced && fields[i].name != f.name.text(src) {
+            at = f.name.start
+            misplaced = true
+        }
+    }
+    var text: String = lit.type_name.text(src).clone()
+    let variant: ?ast::Name = lit.variant
+    let what: String
+    if variant != null {
+        text->append(".${variant.text(src)}")
+        what = "a variant's literal"
+    } else {
+        what = "a struct literal"
+    }
+    text->append("{ ")
+    for i, f in fields {
+        if i != 0 {
+            text->append(", ")
+        }
+        for init in written {
+            if init.name.text(src) == f.name {
+                text->append("${f.name}: ${source_of(src, arena, init.value)}")
+                break
+            }
+        }
+    }
+    text->append(" }")
+    diags->add_edit(
+        src,
+        at,
+        "field-order",
+        "the fields of ${what} are written in the order of the declaration, because they are evaluated in the order written",
+        "write `${text}`",
+        List<diag::Piece>.from([
+            diag::Piece{ start: node.start, end: node.end, text: own text, .. },
+        ]),
+    )
+    return false
+}
+
+fn independent_record_field(arena: ast::Arena, e: ast::ExprRef) bool {
+    match arena.expr(e.strip_parens(arena)).kind {
+        ast::ExprKind.Int, ast::ExprKind.Char, ast::ExprKind.Bool, ast::ExprKind.Null => return true
+        _ => return false
+    }
+}
+
+// A record with an admitted whole-value representation can supply a copy
+// of an inline scalar without a partial-move or borrowed-field path.
+fn (input: BodyInput).record_scalar_read(
+    src: diag::Source,
+    t: checked::Type,
+    row: u32,
+    name: String,
+) bool {
+    let field: ?usize = input.field_on(row, name)
+    if field == null {
+        return false
+    }
+    let decl: TypeRow = input.types.row(row)
+    return (
+        scalar(decl.fields[field].type)
+        && (decl.fields[field].public || input.sees_module(src, decl.src))
+        && input.whole_record_transport(t)
+    )
+}

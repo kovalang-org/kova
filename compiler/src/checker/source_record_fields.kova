@@ -1,0 +1,247 @@
+// Preserve the declaration's field sites and constant leaves without keeping
+// its arena in the body checker. Defaults always come from the defining file.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+pub struct RecordFieldSource {
+    line: u32,
+    leaf: ?RecordDefault = null,
+}
+
+enum RecordDefault {
+    Integer {
+        value: Exact,
+    },
+    Boolean {
+        value: bool,
+    },
+    Null,
+    Text {
+        value: String,
+    },
+}
+
+fn record_field_key(file: u32, at: u32) u64 {
+    return (u64(file) << 32) | u64(at)
+}
+
+fn record_field_sources(units: []Unit, types: TypeStore) Map<u64, RecordFieldSource> {
+    var out = Map<u64, RecordFieldSource>.new()
+    for i in types.frozen_len()..<types.published_len() {
+        let row: TypeRow = types.row(i)
+        let src: SourceRef = row.src
+        if !row.is_decl(i) || src.in_std() {
+            continue
+        }
+        match src {
+            SourceRef.File => {
+                let u: Unit = units[usize(src.index)]
+                for f in row.fields {
+                    if f.default == null && (!row.public || f.public) {
+                        continue
+                    }
+                    let value: ?ObjectRef = f.default
+                    var site = RecordFieldSource{ line: u.src.line_col(f.start).line, .. }
+                    if value != null && !f.is_indirect {
+                        site.leaf = source_default(
+                            u.src,
+                            u.file.arena,
+                            ast::ExprRef{ index: value.id },
+                            f.type,
+                        )
+                    }
+                    out->put(record_field_key(src.index, f.start), own site)
+                }
+            }
+            _ => {}
+        }
+    }
+    return out
+}
+
+fn source_default(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    t: checked::Type,
+) ?RecordDefault {
+    let value: ast::ExprRef = node.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(value).kind
+    if t.is_optional() {
+        match kind {
+            ast::ExprKind.Null => return RecordDefault.Null
+            _ => {}
+        }
+        if t.depth() != 1 {
+            return null
+        }
+    }
+    let item: checked::Type = t.base()
+    match kind {
+        ast::ExprKind.Bool => {
+            if item == checked::BOOL {
+                return RecordDefault.Boolean{ value: kind.value }
+            }
+        }
+        ast::ExprKind.String => {
+            if item == checked::STRING {
+                return RecordDefault.Text{ value: src.spelling(kind.bytes).clone() }
+            }
+        }
+        ast::ExprKind.Char => {
+            if item == checked::TYPE_U8 {
+                return RecordDefault.Integer{ value: Exact.of_u64(u64(kind.value)) }
+            }
+        }
+        ast::ExprKind.Int => {
+            if item.is_int() && kind.c == null {
+                let v: Exact = Exact.literal(kind.magnitude, kind.negative)
+                if v.fits(item) {
+                    return RecordDefault.Integer{ value: v }
+                }
+            }
+        }
+        ast::ExprKind.Binary, ast::ExprKind.Unary => {
+            if item.is_int() && literal_only(arena, value) {
+                var fold = FoldWork.new()
+                let v: ?Exact = fold->literal(arena, value, Range.of(item))
+                if v != null && fold.over == null {
+                    return RecordDefault.Integer{ value: v }
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (value: RecordDefault).make(out: mut checked::Bodies, t: checked::Type) checked::ExprId {
+    let kind: checked::ExprKind
+    var static_text: bool = false
+    match value {
+        RecordDefault.Integer => kind = checked::ExprKind.Int{ value: value.value.bits() }
+        RecordDefault.Boolean => kind = checked::ExprKind.Bool{ value: value.value }
+        RecordDefault.Null => kind = checked::ExprKind.Null
+        RecordDefault.Text => {
+            static_text = true
+            kind = checked::ExprKind.String{ text: out->intern(value.value) }
+        }
+    }
+    var maybe: bool = t.is_optional()
+    match kind {
+        checked::ExprKind.Null => maybe = false
+        _ => {}
+    }
+    let item: checked::Type
+    if maybe {
+        item = t.item()
+    } else {
+        item = t
+    }
+    let id: checked::ExprId = out->add_expr(
+        checked::Expr{
+            type: item,
+            kind: kind,
+            intent: checked::Intent{ static_string: static_text, .. },
+            ..
+        },
+    )
+    if maybe {
+        return out->add_expr(
+            checked::Expr{ type: t, kind: checked::ExprKind.Wrap{ operand: id }, .. },
+        )
+    }
+    return id
+}
+
+fn (input: BodyInput).record_field_source(
+    src: SourceRef,
+    field: Field,
+) ?RecordFieldSource in input {
+    match src {
+        SourceRef.File => return input.record_sources.get(record_field_key(src.index, field.start))
+        _ => return null
+    }
+}
+
+fn (w: mut BodyWorkspace)->literal_default(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    decl: TypeRow,
+    field: Field,
+) checked::ExprId!BodyError {
+    if decl.src.in_std() {
+        let prefix: ?Prefix = input.types.installed()
+        if prefix == null {
+            return BodyError.PrefixDamage
+        }
+        let folded: ?checked::ExprId!RowError = prefix.folded_field_default(
+            mut out,
+            input.types,
+            field,
+        )
+        if folded.error != null {
+            return BodyError.PrefixDamage
+        }
+        if folded != null {
+            return folded
+        }
+        w.refused = "an installed field default outside the folded plain-value slice"
+        return BodyError.OutsideSlice
+    }
+    let site: ?RecordFieldSource = input.record_field_source(decl.src, field)
+    if site != null {
+        let leaf: ?RecordDefault = site.leaf
+        if leaf != null {
+            return leaf.make(mut out, field.type)
+        }
+    }
+    w.refused = "a literal taking a source-declared field default"
+    return BodyError.OutsideSlice
+}
+
+fn (w: mut BodyWorkspace)->private_record(
+    src: diag::Source,
+    input: BodyInput,
+    lit: ast::StructLit,
+    row: u32,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let decl: TypeRow = input.types.row(row)
+    let name: String = input.types.type_name(checked::Type.of_named(row))
+    let from: SourceRef = decl.src
+    match from {
+        SourceRef.File => {
+            let file_no: usize = usize(from.index)
+            if file_no >= input.source_files.len() {
+                w.refused = "a private literal without its declaration's file"
+                return BodyError.OutsideSlice
+            }
+            let module: String = input.source_modules[file_no]
+            for f in decl.fields {
+                if f.public {
+                    continue
+                }
+                let site: ?RecordFieldSource = input.record_field_source(from, f)
+                if site == null {
+                    break
+                }
+                let message: String = "`${name}` has a field with no `pub`, `${f.name}`, which only its own module, `${module}`, sees, so a literal of it compiles only there"
+                let publish: String = "write `pub` before `${f.name}`, at ${input.source_files[file_no]}:${site.line}"
+                let new_: ?u32 = input.attached_on(decl.decl(row), "new")
+                let fix: String
+                if new_ != null && input.reaches_member(src, input.attached[usize(new_)].access) {
+                    fix = "make it with `${name}.new(…)`; or ${publish}"
+                } else {
+                    fix = "${publish}; or make it with a function of `${name}`"
+                }
+                diags->add(src, lit.type_name.start, "private-field", own message, own fix)
+                return
+            }
+        }
+        _ => {}
+    }
+    w.refused = "a private literal without a supported construction diagnostic"
+    return BodyError.OutsideSlice
+}
