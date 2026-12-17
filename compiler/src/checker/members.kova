@@ -536,6 +536,19 @@ fn (w: mut BodyWorkspace)->field_read(
     if enum_type != null {
         return try w->variant_field(mut out, src, arena, input, e, v, enum_type, mut diags)
     }
+    let object_type: checked::Type = out.expr(v).type
+    let variant: ?checked::ExprId = try w->unnarrowed_variant_field(
+        mut out,
+        src,
+        arena,
+        input,
+        e,
+        object_type,
+        mut diags,
+    )
+    if variant != null {
+        return variant
+    }
     let end: ?MemberField = w.channel_projection(src, arena, input, node, out, v)
     if end != null {
         let pair: ?usize = w.read_of(out, v)
@@ -614,6 +627,13 @@ fn (w: mut BodyWorkspace)->variant_field(
         _ => panic("a variant member that is not a field")
     }
     let local: ?usize = w.match_proof_local(src, arena, object)
+    if (local == null || w.decls[local].param != ParamMode.Borrow) && !w.inside_match() {
+        let t: checked::Type = out.expr(value).type
+        return (
+            try w->unnarrowed_variant_field(mut out, src, arena, input, e, t, mut diags)
+            ?? w->err(mut out)
+        )
+    }
     if local == null || w.decls[local].param != ParamMode.Borrow {
         w.refused = "a variant member outside an immutable enum formal"
         return BodyError.OutsideSlice
@@ -776,7 +796,7 @@ fn (w: mut BodyWorkspace)->member_field(
         return null
     }
     let write: bool
-    let s: ?u32
+    let slice_row: ?u32
     var borrowed_record: bool = false
     match use {
         FieldUse.Read, FieldUse.Borrowed => {
@@ -818,7 +838,7 @@ fn (w: mut BodyWorkspace)->member_field(
                     || (input.types.row(record).generic != null && input.types.is_open(t))
                 )
             ) {
-                s = record
+                slice_row = record
             } else {
                 let held: ?u32 = input.field_holder(t)
                 match use {
@@ -828,22 +848,23 @@ fn (w: mut BodyWorkspace)->member_field(
                 // The caller still owns the root. Reading an inline field
                 // does not need the record's whole-value move or drop path.
                 if borrowed_record {
-                    s = record
+                    slice_row = record
                 } else {
-                    s = held
+                    slice_row = held
                 }
             }
             write = false
         }
         FieldUse.Write => {
-            s = input.field_holder(t)
+            slice_row = input.field_holder(t)
             write = true
         }
         FieldUse.ForeignPointer => {
-            s = use.holder
+            slice_row = use.holder
             write = false
         }
     }
+    var s: ?u32 = slice_row
     if s == null {
         // Resolving a missing field does not need the receiver's storage layout.
         let record: ?u32 = input.record_row(t)
@@ -871,7 +892,13 @@ fn (w: mut BodyWorkspace)->member_field(
                 return null
             }
         }
-        w.refused = "a field of a record outside the supported plain data or owning-part slice"
+        if input.no_struct(src, arena, object, written, t, mut diags) {
+            return null
+        }
+        s = input.field_record(t)
+    }
+    if s == null {
+        w.refused = input.field_gap(t)
         return BodyError.OutsideSlice
     }
     let c: ?ForeignLayout = input.types.record_layout(t)
@@ -905,6 +932,10 @@ fn (w: mut BodyWorkspace)->member_field(
         return null
     }
     let row: TypeRow = input.types.row(s)
+    if slice_row == null && row.fields[k].is_indirect {
+        w.refused = "a record field reached through indirect storage"
+        return BodyError.OutsideSlice
+    }
     if borrowed_record && row.fields[k].is_indirect {
         w.refused = "a borrowed record field reached through indirect storage"
         return BodyError.OutsideSlice
@@ -917,11 +948,7 @@ fn (w: mut BodyWorkspace)->member_field(
         w.refused = "access to a private field of a generic record in another module"
         return BodyError.OutsideSlice
     }
-    if (
-        input.installed_plain_record(t) != null
-        && !row.fields[k].public
-        && !input.sees_module(src, row.src)
-    ) {
+    if row.decl(s) < input.types.frozen_len() && input.hidden_field(src, s, k) {
         w.refused = "access to a private field of an installed record"
         return BodyError.OutsideSlice
     }
