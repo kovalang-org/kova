@@ -297,7 +297,11 @@ fn (w: mut BodyWorkspace)->field_start(
             match object {
                 ast::ExprKind.MethodCall => {
                     if !input.c_type_receiver(src, arena, object.object) {
-                        try w->member_object(src, arena, kind.object)
+                        let receiver: ast::ExprRef = past_own(arena, kind.object)
+                        match arena.expr(receiver.strip_parens(arena)).kind {
+                            ast::ExprKind.StructLit, ast::ExprKind.Call => {}
+                            _ => try w->member_object(src, arena, receiver)
+                        }
                     }
                 }
                 _ => try w->member_object(src, arena, kind.object)
@@ -550,14 +554,18 @@ fn (w: mut BodyWorkspace)->method_form(
     match kind {
         ast::ExprKind.MethodCall => {
             if kind.type_args != null {
-                w.refused = "a call with type arguments or an explicit `->` outside a twin's return path"
+                w.refused = "a method call with type arguments"
                 return BodyError.OutsideSlice
             }
             if copy_word(kind.name.text(src)) {
                 w.refused = "a call of `copy` or `clone`"
                 return BodyError.OutsideSlice
             }
-            try w->member_object(src, arena, kind.object)
+            let receiver: ast::ExprRef = past_own(arena, kind.object)
+            match arena.expr(receiver.strip_parens(arena)).kind {
+                ast::ExprKind.StructLit, ast::ExprKind.Call => {}
+                _ => try w->member_object(src, arena, receiver)
+            }
         }
         _ => panic("a call on a value that is no such call")
     }
@@ -581,7 +589,9 @@ fn (w: mut BodyWorkspace)->method_call(
 ) !BodyError {
     try w->method_form(src, arena, node)
     w.frames->push(CheckFrame.Receiver{ node: node, want: want, line: false })
-    w.frames->push(CheckFrame.Expr{ node: receiver_of(arena, node), hint: null, cond: false })
+    w.frames->push(
+        CheckFrame.Expr{ node: past_own(arena, receiver_of(arena, node)), hint: null, cond: false },
+    )
 }
 
 /// `x.name(args)` on a line of its own, in the block `scope`.
@@ -594,7 +604,9 @@ fn (w: mut BodyWorkspace)->method_statement(
     try w->method_form(src, arena, node)
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.frames->push(CheckFrame.Receiver{ node: node, want: null, line: true })
-    w.frames->push(CheckFrame.Expr{ node: receiver_of(arena, node), hint: null, cond: false })
+    w.frames->push(
+        CheckFrame.Expr{ node: past_own(arena, receiver_of(arena, node)), hint: null, cond: false },
+    )
 }
 
 /// The call `node` on the value `v`, checked: the function attached to the
@@ -681,14 +693,12 @@ fn (w: mut BodyWorkspace)->method_on(
         w.refused = "a call of an inaccessible method with no habit fix"
         return BodyError.OutsideSlice
     }
-    match e.kind {
-        ast::ExprKind.MethodCall => {
-            if e.kind.arrow && w.twin_calls.get(node.index) == null {
-                w.refused = "a call with type arguments or an explicit `->` outside a twin's return path"
-                return BodyError.OutsideSlice
-            }
-        }
-        _ => panic("a call on a value that is no such call")
+    if (
+        k == null
+        && (receiver_arrow(arena, node) || own_mark(arena, receiver_of(arena, node)) != null)
+    ) {
+        w.refused = "a mode mark on an unresolved receiver"
+        return BodyError.OutsideSlice
     }
     // A call on an interface's value calls through the table of the value
     // it borrows: the interface's function of that name, which takes it.
@@ -696,6 +706,8 @@ fn (w: mut BodyWorkspace)->method_on(
     let s: ?u32
     if iface != null {
         s = iface
+    } else if k != null && input.owner_type(t) {
+        s = nominal
     } else {
         s = input.member_index(t)
     }
@@ -768,11 +780,6 @@ fn (w: mut BodyWorkspace)->method_on(
     let callee: Callee = input.attached[usize(chosen)]
     if !callee.on_value || callee.short == "cleanup" {
         w.refused = "a call on a value of a function declared on the type, or of `cleanup`"
-        return BodyError.OutsideSlice
-    }
-    let first: ParamType = callee.types.params[0]
-    if first.owned || (first.writable && !callee.twin) {
-        w.refused = "a call on a value of a function that takes it `mut` or `own`"
         return BodyError.OutsideSlice
     }
     // The value it is called on is the call's first argument. A writable

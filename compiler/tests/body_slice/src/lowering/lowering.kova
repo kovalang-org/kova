@@ -69,10 +69,23 @@ pub fn graphs(
     options: seam::OptionsRow,
     assisted: bool,
     instance_keys: []String,
+    startup: bool,
+    source_gaps: bool,
     dir: String,
     receipt: bool,
     io: std::Io,
 ) u32!std::IoError {
+    var refusals = Map<String, String>.new()
+    for key in instance_keys {
+        refusals->put("${key}\tbase", "generic instance body and facts are not materialized")
+    }
+    for f in fns {
+        let why: ?String = graph_body_gap(module.bodies, f)
+        if why != null {
+            refusals->put(graph_body_key(src, f), why.clone())
+        }
+    }
+    var generated_refusals: Map<String, String> = ownership::generated_gaps(fns, types, startup)
     let graph_index: String = try common::load("${dir}/graphs.tsv", io)
     let rows: String = try common::load("${dir}/graphs.rows", io)
     let owners: List<core::EmptyOwnerLayout> = ownership::cleanup_bindings(types, graph_index)
@@ -102,78 +115,47 @@ pub fn graphs(
             } else if duplicate {
                 unmatched += 1
                 try stdout::print("${site} UNMATCHED: duplicate ordinal\n", io)
-            } else if frame.package == package && root_keys.contains(frame.key) {
+            } else if (
+                (frame.package == package || (source_gaps && frame.package == "-"))
+                && root_keys.contains(frame.key)
+            ) {
                 unmatched += 1
                 try stdout::print("${site} UNMATCHED: duplicate body and variant\n", io)
             } else {
-                if frame.package == package {
+                if frame.package == package || (source_gaps && frame.package == "-") {
                     root_keys->add(frame.key.clone())
                 }
                 frames->push(own frame)
             }
         }
     }
-    var refusals = Map<String, String>.new()
-    for key in instance_keys {
-        refusals->put("${key}\tbase", "generic instance body and facts are not materialized")
-    }
     var mine_unmatched: u32 = 0
     var claimed = Set<u32>.new()
     for f in fns {
-        let key: String = "${seam::ordinary_body_key("root", src.name, f.span, f.role)}\tbase"
+        let key: String = graph_body_key(src, f)
         let fate: common::Fate = f.fate
+        if !f.reached || refusals.get(key) != null {
+            continue
+        }
         let id: checked::BodyId
         match fate {
             common::Fate.Published => id = fate.body
-            common::Fate.Skipped => {
-                if fate.by_checker {
-                    refusals->put(own key, "${f.name}: checker refused (${fate.why})")
-                }
-                continue
-            }
-        }
-        if !f.reached {
-            continue  // not admitted to lowering
-        }
-        let body: checked::Body = module.bodies.body(id)
-        if body.facts == null {
-            let gap: ?checked::Text = body.fact_gap
-            if gap != null {
-                let reason: String = String.over(module.bodies.text(gap))
-                refusals->put(own key, "${f.name}: fact sealing refused (${reason})")
-            } else {
-                refusals->put(own key, "${f.name}: checked body has errors")
-            }
-            continue
+            common::Fate.Skipped => continue
         }
         let result: ?checked::Type = f.result
         var lanes = List<core::Lane>.new()
-        var why: ?String = null
-        let locals: []checked::Local = module.bodies.local_run(body.locals)
-        for i, param in f.params {
+        for param in f.params {
             let lane: ?core::Lane = core::scalar_lane(param)
-            if locals[i].by_ref {
-                why = "parameter passed by address"
-                break
-            }
             if lane == null {
-                why = "non-scalar parameter"
-                break
+                panic("graph admission took a non-scalar parameter")
             }
             lanes->push(lane)
         }
         let result_lane: ?core::Lane
         if result != null {
             result_lane = core::scalar_lane(result)
-            if why == null && result_lane == null {
-                why = "non-scalar result"
-            }
         } else {
             result_lane = null
-        }
-        if why != null {
-            refusals->put(own key, "${f.name}: lowering refused (${why})")
-            continue
         }
         // The ordinary convention passes the caller's site after the formals.
         lanes->push(core::Lane.Ptr)
@@ -289,18 +271,34 @@ pub fn graphs(
             continue
         }
         let site: String = "${dir}: pre-opt graph frame 0:${frame.ordinal} [${frame.key}]"
-        if frame.package == "-" {
+        let generated_why: ?String = generated_refusals.get(frame.key)
+        if generated_why != null {
             generated += 1
-            try stdout::print("${site} skipped: generated graph has no deferred source body\n", io)
-        } else if frame.package != package {
+            try stdout::print(
+                "${site} skipped: ${generated_why}; this driver lowers source bodies only\n",
+                io,
+            )
+            generated_refusals->remove(frame.key)
+        } else if frame.package == "-" {
+            if source_gaps {
+                unmatched += 1
+                try stdout::print("${site} UNMATCHED: no source-backed generated entry\n", io)
+            } else {
+                generated += 1
+                try stdout::print(
+                    "${site} skipped: generated entry identified only by the recording\n",
+                    io,
+                )
+            }
+        } else if frame.package != package && !source_gaps {
             elsewhere += 1
         } else {
             let why: ?String = refusals.get(frame.key)
             let by_variant: ?String = frame.generated
-            if by_variant != null {
+            if by_variant != null && !source_gaps {
                 generated += 1
                 try stdout::print("${site} skipped: ${by_variant}\n", io)
-            } else if frame.test_body {
+            } else if frame.test_body && !source_gaps {
                 not_lowered += 1
                 try stdout::print(
                     "${site} skipped: test entry and test body lowering are not built here\n",
@@ -315,11 +313,63 @@ pub fn graphs(
             }
         }
     }
+    if source_gaps {
+        for missing in generated_refusals.entries() {
+            mine_unmatched += 1
+            try stdout::print(
+                "${dir}: generated graph UNMATCHED [${missing.key}]: ${missing.value}\n",
+                io,
+            )
+        }
+    }
     try stdout::print(
         "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${recorded_inputs} matched with recorded inputs, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
         io,
     )
     return differ + unmatched + mine_unmatched
+}
+
+fn graph_body_key(src: diag::Source, f: common::Checked) String {
+    return "${seam::ordinary_body_key("root", src.name, f.span, f.role)}\tbase"
+}
+
+fn graph_body_gap(bodies: checked::Bodies, f: common::Checked) ?String {
+    let id: checked::BodyId
+    match f.fate {
+        common::Fate.Published => id = f.fate.body
+        common::Fate.Skipped => {
+            if f.fate.by_checker {
+                return "${f.name}: checker refused (${f.fate.why})"
+            }
+            return null
+        }
+    }
+    if !f.reached {
+        return null
+    }
+    let body: checked::Body = bodies.body(id)
+    if body.facts == null {
+        let gap: ?checked::Text = body.fact_gap
+        if gap == null {
+            return "${f.name}: checked body has errors"
+        }
+        let reason: String = String.over(bodies.text(gap))
+        return "${f.name}: fact sealing refused (${reason})"
+    }
+    let locals: []checked::Local = bodies.local_run(body.locals)
+    for i, param in f.params {
+        if locals[i].by_ref {
+            return "${f.name}: lowering refused (parameter passed by address)"
+        }
+        if core::scalar_lane(param) == null {
+            return "${f.name}: lowering refused (non-scalar parameter)"
+        }
+    }
+    let result: ?checked::Type = f.result
+    if result != null && core::scalar_lane(result) == null {
+        return "${f.name}: lowering refused (non-scalar result)"
+    }
+    return null
 }
 
 /// A lane-0 pre-optimisation `graph` row of `graphs.tsv`. The key holds

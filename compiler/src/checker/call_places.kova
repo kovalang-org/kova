@@ -28,6 +28,7 @@ fn (w: mut BodyWorkspace)->push_call_arg(
     arena: ast::Arena,
     input: BodyInput,
     call: PendingCall,
+    diags: mut diag::DiagnosticList,
 ) !BodyError {
     let k = usize(call.next)
     let written: ast::ExprRef = call_args(arena, call.node)[k]
@@ -38,11 +39,22 @@ fn (w: mut BodyWorkspace)->push_call_arg(
         w.refused = "an argument marked `mut` or `own` at a generic call or in a taskgroup"
         return BodyError.OutsideSlice
     }
-    if !param.writable && own_mark(arena, written) != null {
-        w.refused = "an explicit `own` argument outside the moving call slice"
-        return BodyError.OutsideSlice
+    var pending: PendingCall = call
+    pending.arg_errors = diags.items.len()
+    let mark: ?ast::ExprRef = own_mark(arena, written)
+    if mark != null && !param.writable && !param.owned {
+        let callee: String = input.call_name(src, arena, call.node, call.target)
+        let x: String = owned_text(src, arena, mark)
+        diags->add_edit(
+            src,
+            arena.expr(mark).start,
+            "own-param",
+            "`${callee}` borrows `${x}`, so `${x}` is not given away: `own` stands only where a value is taken",
+            "remove `own`: `${x}`",
+            drop_own(src, arena, mark),
+        )
     }
-    w.frames->push(CheckFrame.Call{ call: call })
+    w.frames->push(CheckFrame.Call{ call: pending })
     if place != null && param.writable {
         w.frames->push(CheckFrame.CallPlace{ call: call, param: param, place: place })
     } else {
@@ -66,6 +78,7 @@ fn (w: mut BodyWorkspace)->call_place(
     call: PendingCall,
     param: Formal,
     place: ast::ExprRef,
+    receiver: bool,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     var fields = List<ast::ExprRef>.new()
@@ -93,37 +106,56 @@ fn (w: mut BodyWorkspace)->call_place(
     let at: u32 = arena.expr(inner).start
     let name: String = local_name(src, l)
     let ty: String = input.type_text(l.type)
+    let word: String
+    if receiver {
+        word = "`->`"
+    } else {
+        word = "`mut`"
+    }
     if !l.mutable {
         if l.param == ParamMode.Borrow {
             if (
-                !(scalar(l.type) || input.plain_type(l.type) || input.pointee(l.type) != null)
+                !(
+                    scalar(l.type)
+                    || input.plain_type(l.type)
+                    || input.owner_type(l.type)
+                    || input.pointee(l.type) != null
+                )
                 || (decl == 0 && w.receiver_method != null)
             ) {
                 w.refused = "a call borrow of a read-only owner parameter or receiver"
                 return BodyError.OutsideSlice
             }
+            var fix: String = "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too"
+            if !input.owner_type(l.type) {
+                fix->append(
+                    "; or copy it into a `var` and pass that: `var ${name}_copy: ${ty} = ${name}`",
+                )
+            }
             diags->add(
                 src,
                 at,
                 "borrow-parameter",
-                "`${name}` is a parameter taken read-only, so it can't be borrowed with `mut`",
-                "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too; or copy it into a `var` and pass that: `var ${name}_copy: ${ty} = ${name}`",
+                "`${name}` is a parameter taken read-only, so it can't be borrowed with ${word}",
+                own fix,
             )
         } else {
             diags->add(
                 src,
                 at,
                 "borrow-let",
-                "`${name}` is declared with `let`, so it can't be borrowed with `mut`: `let` is deeply immutable",
+                "`${name}` is declared with `let`, so it can't be borrowed with ${word}: `let` is deeply immutable",
                 "declare it with `var` on line ${l.line}: `var ${name}: ${ty} = …`",
             )
         }
         return w->err(mut out)
     }
     let errors: usize = diags.items.len()
-    w.decls[decl].reads += 1
-    w->use_local(src, input, decl, root.start, mut diags)
-    w->read_view(src, input, decl, root.start, mut diags)
+    if !receiver {
+        w.decls[decl].reads += 1
+        w->use_local(src, input, decl, root.start, mut diags)
+        w->read_view(src, input, decl, root.start, mut diags)
+    }
     var steps = List<checked::PathStep>.new()
     let t: ?checked::Type = try w->field_steps(
         src,
@@ -173,35 +205,248 @@ fn (w: mut BodyWorkspace)->call_place(
     )
 }
 
-/// The call spelled with the signature's `mut` marks.
-fn (input: BodyInput).fixed_mut_call(
+/// The call spelled with the signature's mode marks.
+fn (w: BodyWorkspace).fixed_mode_call(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     call: PendingCall,
 ) String {
     let node: ast::Expr = arena.expr(call.node)
-    let end: u32
+    let skip: usize = call.target.skipped()
+    let count: usize = input.formal_count(src, arena, call.node, call.target)
+    var text: String = ""
     match node.kind {
-        ast::ExprKind.Call => end = node.kind.callee.start + u32(node.kind.callee.text(src).len())
-        ast::ExprKind.MethodCall => end = node.kind.name.start + u32(node.kind.name.text(src).len())
+        ast::ExprKind.Call => text = node.kind.callee.text(src).clone()
+        ast::ExprKind.MethodCall => {
+            let p: Formal = input.formal(src, arena, call.node, call.target, 0)
+            let object: String = source_of(src, arena, node.kind.object)
+            if p.owned && w.needs_own(src, arena, input, node.kind.object) {
+                text = "(own ${object})"
+            } else {
+                text = object.clone()
+            }
+            text->append(method_join(p.writable))
+            text->append(node.kind.name.text(src))
+        }
         _ => panic("a call fix on something not a call")
     }
-    var text: String = src.text[usize(node.start)..<usize(end)].clone()
     text->append("(")
     for k, arg in call_args(arena, call.node) {
         if k != 0 {
             text->append(", ")
         }
         let operand: ast::ExprRef = borrowed_mut(arena, arg) ?? arg
-        if input.formal(src, arena, call.node, call.target, k + call.target.skipped()).writable {
+        if k + skip >= count {
+            text->append(source_of(src, arena, operand))
+            continue
+        }
+        let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
+        if p.writable {
             text->append("mut ")
             text->append(source_of(src, arena, past_own(arena, operand)))
         } else {
+            if p.owned && w.needs_own(src, arena, input, operand) {
+                text->append("own ")
+            }
             text->append(source_of(src, arena, operand))
         }
     }
     text->append(")")
     return text
+}
+
+fn (w: BodyWorkspace).needs_own(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    operand: ast::ExprRef,
+) bool {
+    let kind: ast::ExprKind = arena.expr(operand.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let decl: ?usize = w.find_local(src, src.spelling(kind.text))
+            return decl != null && input.owner_type(w.decls[decl].type)
+        }
+        _ => return false
+    }
+}
+
+fn method_join(writable: bool) String {
+    if writable {
+        return "->"
+    }
+    return "."
+}
+
+fn receiver_arrow(arena: ast::Arena, node: ast::ExprRef) bool {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => return kind.arrow
+        _ => return false
+    }
+}
+
+/// Resolve the mark and (for a writable receiver) make its reference. The
+/// receiver is evaluated already; it is not read a second time to borrow it.
+fn (w: mut BodyWorkspace)->prepare_receiver(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    callee: Callee,
+    id: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let node: ast::ExprRef = call.node
+    let first: ParamType = callee.types.params[0]
+    let arrow: bool = receiver_arrow(arena, node)
+    let object: ast::ExprRef = receiver_of(arena, node)
+    let mark: ?ast::ExprRef = own_mark(arena, object)
+    if !arrow && !first.writable && !first.owned && mark == null {
+        return null
+    }
+    if (
+        callee.view != null
+        || callee.type_params != 0
+        || callee.iterator_
+        || w.open_groups != 0
+        || input.record_row(first.type) == null
+        || (first.owned && !input.owner_type(first.type))
+    ) {
+        w.refused = "a receiver mode outside the fixed local-record call slice"
+        return BodyError.OutsideSlice
+    }
+    if first.writable && mark != null {
+        w.refused = "an `own` mark on a writable receiver"
+        return BodyError.OutsideSlice
+    }
+    if arrow != first.writable {
+        let name: String = input.call_name(src, arena, node, call.target)
+        let ty: String = input.type_text(first.type)
+        let written: ast::ExprKind = arena.expr(node).kind
+        let at: u32
+        match written {
+            ast::ExprKind.MethodCall => at = written.name.start
+            _ => panic("receiver mode on a bare call")
+        }
+        let etc: String
+        if callee.types.params.len() > 1 {
+            etc = "…"
+        } else {
+            etc = ""
+        }
+        let join: String = method_join(first.writable)
+        let fixed: String = w.fixed_mode_call(src, arena, input, call)
+        if first.writable {
+            let x: String = source_of(src, arena, object)
+            let decl: ?ReferencePlace = reference_place(out, id)
+            var fix: String = "write `${fixed}`"
+            if decl != null {
+                let l: LocalDecl = w.decls[usize(decl.local)]
+                let local: String = local_name(src, l)
+                if l.param == ParamMode.Borrow {
+                    fix->append(
+                        ", and take `${local}` as `mut`: `${local}: mut ${input.type_text(l.type)}`",
+                    )
+                } else if !l.mutable {
+                    fix->append(", and declare `${local}` with `var` on line ${l.line}")
+                }
+            }
+            diags->add(
+                src,
+                at,
+                "missing-arrow",
+                "`${name}` is declared on a `mut` value, `fn (${first.name}: mut ${ty})${join}${callee.short}(${etc})`, so it is called with `->`, which shows that the call may change `${x}`",
+                own fix,
+            )
+        } else if first.owned {
+            diags->add(
+                src,
+                at,
+                "extra-arrow",
+                "`${name}` is declared on an `own` value, `fn (${first.name}: own ${ty}).${callee.short}(${etc})`, which the call gives away, so it is called with `.`: `->` marks a call that borrows the value it is called on, to change it",
+                "write `${fixed}`",
+            )
+        } else {
+            diags->add(
+                src,
+                at,
+                "extra-arrow",
+                "`${name}` is declared on a read-only value, `fn (${first.name}: ${ty}).${callee.short}(${etc})`, so it is called with `.`: `->` marks a call that may change the value it is called on",
+                "write `${fixed}`",
+            )
+        }
+        return null
+    }
+    if !first.writable {
+        return null
+    }
+    let param = Formal{ type: first.type, writable: true, owned: false }
+    let place: ?checked::ExprId = try w->call_place(
+        mut out,
+        src,
+        arena,
+        input,
+        call,
+        param,
+        object,
+        true,
+        mut diags,
+    )
+    if place == null {
+        w.borrow_temporary(src, arena, input, object, out.expr(id), callee.short, mut diags)
+        return null
+    }
+    if out.expr(place).type == checked::ERR {
+        return null
+    }
+    return place
+}
+
+fn (w: mut BodyWorkspace)->take_receiver(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let object: ast::ExprRef = receiver_of(arena, call.node)
+    let p: Formal = input.formal(src, arena, call.node, call.target, 0)
+    if p.owned {
+        let value: checked::ExprId = w.args.at(usize(call.base))
+        try w->call_take(
+            mut out,
+            src,
+            arena,
+            input,
+            call,
+            object,
+            value,
+            true,
+            diags.items.len(),
+            mut diags,
+        )
+    } else if !p.writable {
+        let mark: ?ast::ExprRef = own_mark(arena, object)
+        if mark != null {
+            let name: String = input.call_name(src, arena, call.node, call.target)
+            let x: String = owned_text(src, arena, mark)
+            let e: ast::Expr = arena.expr(object)
+            diags->add_edit(
+                src,
+                arena.expr(mark).start,
+                "own-param",
+                "`${name}` borrows the value it is called on, so `${x}` is not given away: `own` stands only where a value is taken",
+                "remove `own` and the parentheses: `${x}`",
+                List<diag::Piece>.from([
+                    diag::Piece{ start: e.start, end: e.end, text: x.clone(), .. },
+                ]),
+            )
+        }
+    }
 }
 
 /// A place with the wrong mark, or a correctly marked temporary. The
@@ -221,51 +466,24 @@ fn (w: mut BodyWorkspace)->call_mut_word(
     let callee: String = input.call_name(src, arena, call.node, call.target)
     let param: String = input.param_text(src, arena, call, usize(call.next) + call.target.skipped())
     if !p.writable {
+        let message: String
+        if p.owned {
+            message = "`${callee}` takes ${param} with `own`, so it is passed without `mut`: the value moves to the function, which with `mut` would only borrow it"
+        } else {
+            message = "`${callee}` takes ${param} read-only, so it is passed without `mut`: `mut` marks a value the call may change"
+        }
         diags->add(
             src,
             e.start,
             "extra-mut",
-            "`${callee}` takes ${param} read-only, so it is passed without `mut`: `mut` marks a value the call may change",
-            "write `${input.fixed_mut_call(src, arena, call)}`",
+            own message,
+            "write `${w.fixed_mode_call(src, arena, input, call)}`",
         )
         return
     }
     let operand: ast::ExprRef = (place ?? past_own(arena, written)).strip_parens(arena)
-    let x: String = source_of(src, arena, operand)
     if place != null {
-        let inner: ast::Expr = arena.expr(operand)
-        let y: String = w.fresh_name(src, input, "y")
-        let called: bool = call_syntax(inner.kind)
-        let what: String
-        if called {
-            what = "the result of a call"
-        } else if (
-            parser::needs_context(operand, arena)
-            || (value.type == checked::BOOL && (x == "true" || x == "false"))
-        ) {
-            what = "a literal"
-        } else {
-            what = "a value worked out here"
-        }
-        // Spell the loaded type even though `ptr::read` is written as a call.
-        let omit_type: bool
-        match value.kind {
-            checked::ExprKind.PtrRead => omit_type = false
-            _ => omit_type = called
-        }
-        let binding: String
-        if omit_type {
-            binding = "var ${y} = ${x}"
-        } else {
-            binding = "var ${y}: ${input.type_text(value.type)} = ${x}"
-        }
-        diags->add(
-            src,
-            inner.start,
-            "borrow-value",
-            "`mut` is followed by a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost",
-            "hold it in a `var` first, as in `${binding}`, then pass `mut ${y}`",
-        )
+        w.borrow_temporary(src, arena, input, operand, value, null, mut diags)
         return
     }
     let message: String = "`${callee}` takes ${param} as `mut`, so it may change it, and the call says so: the value is borrowed with `mut`"
@@ -292,7 +510,7 @@ fn (w: mut BodyWorkspace)->call_mut_word(
         return BodyError.OutsideSlice
     }
     let name: String = local_name(src, l)
-    var fix: String = "write `${input.fixed_mut_call(src, arena, call)}`"
+    var fix: String = "write `${w.fixed_mode_call(src, arena, input, call)}`"
     var pieces = List<diag::Piece>.from([
         diag::Piece{
             start: e.start,
@@ -318,6 +536,69 @@ fn (w: mut BodyWorkspace)->call_mut_word(
         pieces->push(diag::Piece{ start: l.start - 4, end: l.start - 1, text: "var", .. })
     }
     diags->add_edit(src, e.start, "missing-mut", own message, own fix, own pieces)
+}
+
+fn (w: BodyWorkspace).borrow_temporary(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    written: ast::ExprRef,
+    value: checked::Expr,
+    short: ?String,
+    diags: mut diag::DiagnosticList,
+) {
+    let operand: ast::ExprRef = written.strip_parens(arena)
+    let inner: ast::Expr = arena.expr(operand)
+    let x: String = source_of(src, arena, operand)
+    let y: String = w.fresh_name(src, input, "y")
+    let called: bool = call_syntax(inner.kind)
+    let literal: bool
+    match inner.kind {
+        ast::ExprKind.StructLit => literal = true
+        _ => {
+            literal = (
+                parser::needs_context(operand, arena)
+                || (value.type == checked::BOOL && (x == "true" || x == "false"))
+            )
+        }
+    }
+    let what: String
+    if called {
+        what = "the result of a call"
+    } else if literal {
+        what = "a literal"
+    } else {
+        what = "a value worked out here"
+    }
+    // Spell the loaded type even though `ptr::read` is written as a call.
+    let omit_type: bool
+    match value.kind {
+        checked::ExprKind.PtrRead => omit_type = false
+        _ => omit_type = called
+    }
+    let binding: String
+    if omit_type {
+        binding = "var ${y} = ${x}"
+    } else {
+        binding = "var ${y}: ${input.type_text(value.type)} = ${x}"
+    }
+    if short != null {
+        diags->add(
+            src,
+            inner.start,
+            "borrow-value",
+            "with `->`, the call borrows the value it is called on to change it, which must be a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost",
+            "hold it in a `var` first, as in `${binding}`, then write `${y}->${short}(…)`",
+        )
+    } else {
+        diags->add(
+            src,
+            inner.start,
+            "borrow-value",
+            "`mut` is followed by a place the caller can name: a `var`, a `mut` parameter or a field of one; `${x}` is ${what}, so a change to it would be lost",
+            "hold it in a `var` first, as in `${binding}`, then pass `mut ${y}`",
+        )
+    }
 }
 
 /// One path is a prefix of the other, with a C union's fields sharing
@@ -407,6 +688,12 @@ struct WrittenField {
     index: ?u32,
 }
 
+enum CallHold implements std::Equality {
+    Read,
+    Write,
+    Take,
+}
+
 /// A syntactically named argument, even if a field has not resolved.
 struct WrittenCallPlace {
     arg: ast::ExprRef,
@@ -415,7 +702,7 @@ struct WrittenCallPlace {
     start: usize,
     count: usize,
     type: checked::Type,
-    writes: bool,
+    held: CallHold,
 }
 
 fn (w: BodyWorkspace).written_call_place(
@@ -423,14 +710,12 @@ fn (w: BodyWorkspace).written_call_place(
     arena: ast::Arena,
     input: BodyInput,
     arg: ast::ExprRef,
-    param: Formal,
+    held: CallHold,
     names: mut List<WrittenField>,
 ) ?WrittenCallPlace {
-    let marked: ?ast::ExprRef = borrowed_mut(arena, arg)
-    if (param.writable != (marked != null)) || param.owned {
-        return null
-    }
-    let operand: ast::ExprRef = (marked ?? arg).strip_parens(arena)
+    let operand: ast::ExprRef = (borrowed_mut(arena, arg) ?? past_own(arena, arg)).strip_parens(
+        arena,
+    )
     var path = List<ast::ExprRef>.new()
     let root: ast::Expr = arena.expr(place_root(arena, operand, mut path))
     let decl: ?usize
@@ -439,6 +724,9 @@ fn (w: BodyWorkspace).written_call_place(
         _ => return null
     }
     if decl == null {
+        return null
+    }
+    if held == CallHold.Take && (path.len() != 0 || !input.owner_type(w.decls[decl].type)) {
         return null
     }
     let start: usize = names.len()
@@ -479,7 +767,7 @@ fn (w: BodyWorkspace).written_call_place(
         start: start,
         count: path.len(),
         type: t,
-        writes: param.writable,
+        held: held,
     }
 }
 
@@ -524,98 +812,346 @@ fn (input: BodyInput).call_hold_label(
     call: PendingCall,
     k: usize,
 ) String {
+    if k < call.target.skipped() {
+        return "as the value it is called on"
+    }
     let name: String = input.formal_name(src, arena, call.node, call.target, k)
     if name != "_" {
         return "for `${name}`"
     }
-    return "for its ${nth_word(k)} value"
+    return "for its ${nth_word(k - call.target.skipped())} value"
 }
 
-/// The preflight sees written paths, not checked operands. An overlap error
-/// takes priority over either operand's permission or type error.
-fn (w: mut BodyWorkspace)->duplicate_mut_args(
+/// Give an ownership conflict first, then conflicting writes, in argument
+/// order. Either kind precedes permission and type errors on the operands.
+fn (w: mut BodyWorkspace)->duplicate_place_args(
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
     call: PendingCall,
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
-    let args: []ast::ExprRef = call_args(arena, call.node)
+    let count: usize = input.formal_count(src, arena, call.node, call.target)
+    let skip: usize = call.target.skipped()
     var paths = List<?WrittenCallPlace>.new()
     var names = List<WrittenField>.new()
-    for i, arg in args {
-        paths->push(
-            w.written_call_place(
+    for i in 0..<count {
+        let arg: ast::ExprRef = call.operand(arena, i)
+        let p: Formal = input.formal(src, arena, call.node, call.target, i)
+        let marked: bool
+        if i < skip {
+            marked = call.receiver_write
+        } else {
+            marked = borrowed_mut(arena, arg) != null
+        }
+        if p.writable != marked {
+            paths->push(null)
+        } else {
+            let held: CallHold
+            if p.owned {
+                held = CallHold.Take
+            } else if p.writable {
+                held = CallHold.Write
+            } else {
+                held = CallHold.Read
+            }
+            let place: ?WrittenCallPlace = w.written_call_place(
                 src,
                 arena,
                 input,
                 arg,
-                input.formal(src, arena, call.node, call.target, i),
+                held,
                 mut names,
-            ),
-        )
-    }
-    for i, a in paths {
-        if a == null || !a.writes {
-            continue
-        }
-        for j, b in paths {
-            if i == j || b == null || (b.writes && j < i) {
-                continue
-            }
-            let meeting: PlaceMeeting = a.meeting(b, src, input.types, names)
-            if meeting == PlaceMeeting.Separate {
-                continue
-            }
-            if !b.writes && b.type != checked::ERR && input.types.primitive(b.type) {
-                continue
-            }
-            let x: String = source_of(src, arena, a.operand)
-            let y: String = source_of(src, arena, b.operand)
-            let pa: String = input.call_hold_label(src, arena, call, i)
-            let pb: String = input.call_hold_label(src, arena, call, j)
-            let name: String = input.call_name(src, arena, call.node, call.target)
-            let at: u32 = math::max(arena.expr(a.arg).start, arena.expr(b.arg).start)
-            if b.writes && meeting == PlaceMeeting.Union {
-                diags->add(
-                    src,
-                    at,
-                    "same-place",
-                    "`${name}` borrows `${x}` with `mut` ${pa}, and borrows `${y}` with `mut` ${pb} in the same call: they are fields of one C union, which share their bytes, so the call would change one place through two names",
-                    "pass one field of the union per call, and another place ${pb}",
-                )
-            } else if b.writes {
-                let outer: ast::ExprRef
-                if a.count <= b.count {
-                    outer = a.operand
-                } else {
-                    outer = b.operand
-                }
-                diags->add(
-                    src,
-                    at,
-                    "same-place",
-                    "`${name}` borrows `${x}` with `mut` ${pa}, and borrows `${y}` with `mut` ${pb} in the same call: the call would change one place through two names",
-                    "pass `${source_of(src, arena, outer)}` once, and another place ${pb}",
-                )
-            } else {
-                if !(input.plain_type(b.type) || input.pointee(b.type) != null) {
-                    w.refused = "an overlapping call read whose copy fix is outside the slice"
+            )
+            if place != null {
+                let local: LocalDecl = w.decls[place.local]
+                if (
+                    local.named
+                    || local.lies.count != 0
+                    || local.item != null
+                    || local.writable_in != null
+                ) {
+                    w.refused = "a mode overlap through a named view or item binding"
                     return BodyError.OutsideSlice
                 }
-                let copy: String = w.fresh_name(src, input, "y")
-                let fixed: String = in_call(src, arena.expr(call.node), arena.expr(b.arg), copy)
-                let ty: String = input.type_text(b.type)
-                diags->add(
-                    src,
-                    at,
-                    "same-value",
-                    "`${name}` borrows `${x}` with `mut` ${pa}, and borrows `${y}` read-only ${pb}, in the same call: the call would read a value while it changes it",
-                    "bind a copy on a line before the call, `let ${copy}: ${ty} = ${y}`, and pass that: `${fixed}`",
-                )
             }
-            return true
+            paths->push(place)
         }
+    }
+    for held in [CallHold.Take, CallHold.Write] {
+        for i, a in paths {
+            if a == null || a.held != held {
+                continue
+            }
+            for j, b in paths {
+                if (
+                    i == j
+                    || b == null
+                    || (b.held == held && j < i)
+                    || (held == CallHold.Write && b.held == CallHold.Take)
+                ) {
+                    continue
+                }
+                let meeting: PlaceMeeting = a.meeting(b, src, input.types, names)
+                if meeting == PlaceMeeting.Separate {
+                    continue
+                }
+                if (
+                    b.held == CallHold.Read
+                    && b.type != checked::ERR
+                    && input.types.primitive(b.type)
+                ) {
+                    continue
+                }
+                try w->overlap_error(src, arena, input, call, a, b, i, j, meeting, mut diags)
+                return true
+            }
+        }
+    }
+    return false
+}
+
+fn call_write_text(place: String, label: String, receiver: bool) String {
+    if receiver {
+        return "borrows `${place}` with `->`"
+    }
+    return "borrows `${place}` with `mut` ${label}"
+}
+
+fn (w: mut BodyWorkspace)->overlap_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    a: WrittenCallPlace,
+    b: WrittenCallPlace,
+    i: usize,
+    j: usize,
+    meeting: PlaceMeeting,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let x: String = source_of(src, arena, a.operand)
+    let y: String = source_of(src, arena, b.operand)
+    let pa: String = input.call_hold_label(src, arena, call, i)
+    let pb: String = input.call_hold_label(src, arena, call, j)
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let at: u32 = math::max(arena.expr(a.arg).start, arena.expr(b.arg).start)
+    let a_borrow: String = call_write_text(x, pa, i < call.target.skipped())
+    if a.held == CallHold.Take {
+        let also: String
+        match b.held {
+            CallHold.Take => also = "takes `${y}` ${pb} too: a value is given away once"
+            CallHold.Write => {
+                let borrows: String = call_write_text(y, pb, j < call.target.skipped())
+                also = "${borrows} in the same call: the call would change a value it had given away"
+            }
+            CallHold.Read => {
+                also = "borrows `${y}` read-only ${pb}, in the same call: the call would read a value it had given away"
+            }
+        }
+        let ty: String = input.type_text(a.type)
+        diags->add(
+            src,
+            at,
+            "same-value",
+            "`${name}` takes `${x}` with `own` ${pa}, and ${also}",
+            "${diag::an(ty)} has no copy: the call is given another value, or none, there",
+        )
+    } else if b.held == CallHold.Write && meeting == PlaceMeeting.Union {
+        diags->add(
+            src,
+            at,
+            "same-place",
+            "`${name}` ${a_borrow}, and borrows `${y}` with `mut` ${pb} in the same call: they are fields of one C union, which share their bytes, so the call would change one place through two names",
+            "pass one field of the union per call, and another place ${pb}",
+        )
+    } else if b.held == CallHold.Write {
+        let outer: ast::ExprRef
+        if a.count <= b.count {
+            outer = a.operand
+        } else {
+            outer = b.operand
+        }
+        diags->add(
+            src,
+            at,
+            "same-place",
+            "`${name}` ${a_borrow}, and borrows `${y}` with `mut` ${pb} in the same call: the call would change one place through two names",
+            "pass `${source_of(src, arena, outer)}` once, and another place ${pb}",
+        )
+    } else {
+        let ty: String = input.type_text(b.type)
+        let fix: String
+        if input.owner_type(b.type) {
+            fix = "${diag::an(ty)} has no copy: the call is given another value, or none, there"
+        } else if (
+            (input.plain_type(b.type) || input.pointee(b.type) != null)
+            && j >= call.target.skipped()
+        ) {
+            let copy: String = w.fresh_name(src, input, "y")
+            let fixed: String = in_call(src, arena.expr(call.node), arena.expr(b.arg), copy)
+            fix = "bind a copy on a line before the call, `let ${copy}: ${ty} = ${y}`, and pass that: `${fixed}`"
+        } else {
+            w.refused = "an overlapping call read whose copy fix is outside the slice"
+            return BodyError.OutsideSlice
+        }
+        diags->add(
+            src,
+            at,
+            "same-value",
+            "`${name}` ${a_borrow}, and borrows `${y}` read-only ${pb}, in the same call: the call would read a value while it changes it",
+            own fix,
+        )
+    }
+}
+
+/// Move an argument of the exact formal type. A rejected conversion must
+/// not take its source local; that case never gets here.
+fn (w: mut BodyWorkspace)->call_take(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+    receiver: bool,
+    errors: usize,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let node: ast::Expr = arena.expr(call.node)
+    let name: diag::Spelling
+    match node.kind {
+        ast::ExprKind.Call => name = node.kind.callee.spelling
+        ast::ExprKind.MethodCall => name = node.kind.name.spelling
+        _ => panic("an owning argument outside a fixed call")
+    }
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    let holder: ?u32
+    if callee == null {
+        holder = null
+    } else {
+        holder = callee.owner
+    }
+    match out.expr(v).kind {
+        checked::ExprKind.Field => {
+            w.refused = "moving a field into an owning argument, which needs part flow"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    let take = Taken{
+        written: written,
+        into: Sink.Call{ name: name, owner: holder },
+        to: To.Argument,
+        span: checked::Span{ start: node.start, end: node.end },
+        errors: errors,
+        receiver: receiver,
+        marked: receiver && receiver_arrow(arena, call.node),
+        ..
+    }
+    try w->move_out(mut out, src, arena, input, take, v, mut diags)
+}
+
+/// A borrow starts after all operands run. An earlier read of a whole
+/// owner (including the receiver) cannot survive a take in a later operand.
+fn (w: mut BodyWorkspace)->later_call_move(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    if w.moves.dead || w.moves.takes == call.take_mark {
+        return false
+    }
+    let end: u32 = arena.expr(call.node).end
+    for i in 0..<(usize(call.next) + call.target.skipped()) {
+        let written: ast::ExprRef = call.operand(arena, i)
+        let id: checked::ExprId = w.args.at(usize(call.base) + i)
+        var v: checked::Expr = out.expr(id)
+        let arg: ast::Expr = arena.expr(written)
+        let lies: ?Lies = w.view_of(out, id)
+        if lies != null {
+            for place in w.views.at(lies) {
+                match place {
+                    Within.Place => {
+                        let root: usize = usize(place.local)
+                        if root < w.moves.flows.len() {
+                            let m: ?Move = w.moves.flows[root].moved
+                            if m != null && m.at >= arg.end && m.at < end {
+                                w.refused = "a later call moves the root of an earlier argument's view"
+                                return BodyError.OutsideSlice
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let local: usize
+        match v.kind {
+            checked::ExprKind.Ref => local = usize(v.kind.local)
+            checked::ExprKind.Local => local = usize(v.kind.local)
+            _ => {
+                let read: ?ReferencePlace = reference_place(out, id)
+                if read == null {
+                    continue
+                }
+                local = usize(read.local)
+            }
+        }
+        if local >= w.moves.flows.len() {
+            continue
+        }
+        let taken: ?Move = w.moves.flows[local].moved
+        if taken == null || taken.at < arg.end || taken.at >= end {
+            continue
+        }
+        let borrows: String
+        match v.kind {
+            checked::ExprKind.Ref => {
+                if i < call.target.skipped() {
+                    borrows = " with `->`"
+                } else {
+                    borrows = " with `mut`"
+                }
+            }
+            _ => {
+                if input.types.primitive(v.type) {
+                    v.intent.copied_at_turn = true
+                    out->set_expr(id, v)
+                    continue
+                }
+                borrows = ""
+            }
+        }
+        let l: LocalDecl = w.decls[local]
+        let name: String = local_name(src, l)
+        let ty: String = input.type_text(l.type)
+        let p: ast::ExprRef = borrowed_mut(arena, written) ?? written
+        let place: String = expr_text(src, arena, p)
+        let what: String
+        if place == name {
+            what = "it"
+        } else {
+            what = "`${place}`"
+        }
+        let how: String = into_text(src, input, taken.into)
+        let last: u32 = src.line_col(taken.at).line
+        let fix: String = "${diag::an(ty)} has no copy: pass `${name}` on line ${last} instead, or move it after its last use"
+        used_after_take(src, taken, ty, mut diags)
+        diags->add(
+            src,
+            arg.start,
+            "moved",
+            "`${name}` is moved ${how} by a later argument, so the call can't borrow ${what}${borrows}: a call borrows its arguments only once all of them have been evaluated",
+            own fix,
+        )
+        diags.items[diags.items.len() - 1].cause = taken.at
+        w.moves.reported->push((u64(local) << 32) | u64(taken.at))
+        return true
     }
     return false
 }
@@ -660,11 +1196,21 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
     input: BodyInput,
     call: PendingCall,
 ) !BodyError {
-    let args: []ast::ExprRef = call_args(arena, call.node)
-    let base: usize = usize(call.base) + call.target.skipped()
+    let skip: usize = call.target.skipped()
     let nested: usize = w.call_borrows.len()
-    for i, written in args {
-        let place: ?ast::ExprRef = borrowed_mut(arena, written)
+    let count: usize = usize(call.next) + skip
+    let base: usize = usize(call.base)
+    for i in 0..<count {
+        let written: ast::ExprRef = call.operand(arena, i)
+        let place: ?ast::ExprRef
+        let how: How
+        if i < skip && call.receiver_write {
+            place = written
+            how = How.BorrowedArrow
+        } else {
+            place = borrowed_mut(arena, written)
+            how = How.BorrowedMut
+        }
         if place == null {
             continue
         }
@@ -672,7 +1218,7 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         match kind {
             checked::ExprKind.Ref => {
                 let at: u32 = arena.expr(place.strip_parens(arena)).start
-                w->end_views(usize(kind.local), at, How.BorrowedMut)
+                w->end_views(usize(kind.local), at, how)
                 w.call_borrows->push(CallBorrow{ local: kind.local, path: kind.path, at: at })
             }
             _ => {}
@@ -682,8 +1228,9 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         return
     }
     let callee: ?Callee = input.callee(src, arena, call.node, call.target)
-    for i, written in args {
-        if borrowed_mut(arena, written) != null {
+    for i in 0..<count {
+        let written: ast::ExprRef = call.operand(arena, i)
+        if (i < skip && call.receiver_write) || borrowed_mut(arena, written) != null {
             continue
         }
         let id: checked::ExprId = w.args.at(base + i)
@@ -715,10 +1262,7 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         if !changed_later && !also_borrowed {
             continue
         }
-        if (
-            !input.types.primitive(value.type)
-            || (callee != null && callee.view == u32(i + call.target.skipped()))
-        ) {
+        if !input.types.primitive(value.type) || (callee != null && callee.view == u32(i)) {
             w.refused = "a call argument that stays borrowed through a nested change"
             return BodyError.OutsideSlice
         }

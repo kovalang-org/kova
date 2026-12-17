@@ -13,6 +13,7 @@ checks, and optionally a `fixture.toml`:
   body_targets = ["func"] # function rows that must compare equal in the checked image
   fact_targets = ["func"] # the same, but also require a fully compared facts packet
   independent = true     # no recorded body inputs, reach flags or fact ordinals
+  source_graph_gaps = true # every unlowered graph key must have a source-backed refusal
   parse_refusal = true   # compare parser diagnostics only, with no body replay
   [fact_refusals]         # first fact gap required for named checked bodies
   unsealed = "a reason"
@@ -73,7 +74,7 @@ def main():
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
         unknown = set(spec) - {
             'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals',
-            'independent', 'parse_refusal', 'std_skips',
+            'independent', 'parse_refusal', 'std_skips', 'source_graph_gaps',
         }
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
@@ -116,6 +117,10 @@ def main():
             ''.join(f'{marker}{body}\n' for body, marker in targets.items()), encoding='utf-8')
         if spec.get('independent', False):
             (config / 'independent').touch()
+        if spec.get('source_graph_gaps', False):
+            if not spec.get('independent', False):
+                sys.exit(f'{declared}: source_graph_gaps requires independent checking')
+            (config / 'source_graph_gaps').touch()
         flags = spec.get('flags', [])
         if spec.get('parse_refusal', False):
             if '--invalid' not in flags or package.is_dir() or any(spec.get(key) for key in (

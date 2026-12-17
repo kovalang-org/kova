@@ -72,7 +72,10 @@ struct PendingCall {
     base: u32,
     want: ?checked::Type,
     writable_args: bool,
+    receiver_write: bool = false,
     borrow_mark: usize,
+    take_mark: usize = 0,
+    arg_errors: usize = 0,
     /// No argument has failed or mismatched so far.
     ok: bool,
     /// On a line of its own: the finished call is a statement with no value.
@@ -165,6 +168,15 @@ fn call_args(arena: ast::Arena, node: ast::ExprRef) []ast::ExprRef in arena {
         ast::ExprKind.PathCall => return arena.operands.get(kind.args)
         _ => panic("a call turn on something not a call")
     }
+}
+
+/// The operand of formal `k`; an attached call's receiver occupies slot zero.
+fn (call: PendingCall).operand(arena: ast::Arena, k: usize) ast::ExprRef {
+    let skip: usize = call.target.skipped()
+    if k < skip {
+        return receiver_of(arena, call.node)
+    }
+    return call_args(arena, call.node)[k - skip]
 }
 
 /// The declared function `target` names in the call `node`; null for a
@@ -494,6 +506,7 @@ fn (w: mut BodyWorkspace)->call_target(
     }
     var infers: bool = false
     var writable_args: bool = false
+    var owning_args: bool = false
     for k in skip..<count {
         let p: Formal = input.formal(src, arena, node, target, k)
         if p.type == type_param && !p.writable && !p.owned {
@@ -507,8 +520,7 @@ fn (w: mut BodyWorkspace)->call_target(
         if p.writable {
             writable_args = true
             if (
-                target.skipped() != 0
-                || type_param != null
+                type_param != null
                 || (callee != null && callee.view != null)
                 || !(
                     scalar(p.type)
@@ -521,9 +533,26 @@ fn (w: mut BodyWorkspace)->call_target(
                 return BodyError.OutsideSlice
             }
         } else if p.owned {
-            w.refused = "a call of a function that takes an `own` parameter"
-            return BodyError.OutsideSlice
-        } else if !input.passes(p.type, true) {
+            if (
+                type_param != null
+                || !input.owner_type(p.type)
+                || w.open_groups != 0
+                || (callee != null && callee.view != null)
+            ) {
+                w.refused = "an owning argument outside the fixed local-record signature slice"
+                return BodyError.OutsideSlice
+            }
+            owning_args = true
+        } else if (
+            !input.passes(p.type, true)
+            && !(
+                callee != null
+                && callee.view == null
+                && type_param == null
+                && w.open_groups == 0
+                && input.owner_type(p.type)
+            )
+        ) {
             w.refused = "a call of a function with a read-only parameter outside the slice"
             return BodyError.OutsideSlice
         }
@@ -573,6 +602,41 @@ fn (w: mut BodyWorkspace)->call_target(
         _ => {}
     }
     let base: u32 = u32(w.args.len()) - u32(skip)
+    var pending = PendingCall{
+        node: node,
+        target: target,
+        next: 0,
+        base: base,
+        want: want,
+        writable_args: writable_args,
+        borrow_mark: w.call_borrows.len(),
+        take_mark: w.moves.takes,
+        ok: true,
+        line: line,
+        type_param: type_param,
+        type_arg: written,
+        ..
+    }
+    if callee != null && skip != 0 && !callee.twin {
+        let before: usize = diags.items.len()
+        let id: checked::ExprId = w.args.at(usize(base))
+        let place: ?checked::ExprId = try w->prepare_receiver(
+            mut out,
+            src,
+            arena,
+            input,
+            pending,
+            callee,
+            id,
+            mut diags,
+        )
+        pending.ok = diags.items.len() == before
+        if place != null {
+            w.args->cut(usize(base))
+            w.args->push(place)
+            pending.receiver_write = true
+        }
+    }
     if args.len() + skip > count && count > skip {
         let callback: ?u32 = input.function_type(
             input.formal(src, arena, node, target, count - 1).type,
@@ -612,29 +676,42 @@ fn (w: mut BodyWorkspace)->call_target(
             }
         }
     }
-    if args.len() == 0 {
-        return CallStart.Done{
-            call: w->made_call(mut out, src, arena, input, node, target, base, e.start, null),
-            target: target,
-        }
+    if (writable_args || owning_args) && callee != null && callee.iterator_ {
+        w.refused = "a fixed mode call in an iterator header"
+        return BodyError.OutsideSlice
     }
-    let pending = PendingCall{
-        node: node,
-        target: target,
-        next: 0,
-        base: base,
-        want: want,
-        writable_args: writable_args,
-        borrow_mark: w.call_borrows.len(),
-        ok: true,
-        line: line,
-        type_param: type_param,
-        type_arg: written,
-    }
-    if writable_args && try w->duplicate_mut_args(src, arena, input, pending, mut diags) {
+    let own_receiver: bool = skip != 0 && input.formal(src, arena, node, target, 0).owned
+    if (
+        (owning_args || own_receiver || writable_args || pending.receiver_write)
+        && try w->duplicate_place_args(src, arena, input, pending, mut diags)
+    ) {
+        w.args->cut(usize(base))
         return CallStart.Alone{
             alone: AloneArgs{ node: node, next: 0, line: line, then: AloneThen.ModeConflict, .. },
             first: args[0],
+        }
+    }
+    if skip != 0 {
+        let errors: usize = diags.items.len()
+        try w->take_receiver(mut out, src, arena, input, pending, mut diags)
+        // Receiver mode diagnostics, unlike argument failures, still leave the
+        // arguments to check normally, against their formals.
+        pending.ok = pending.ok && diags.items.len() == errors
+    }
+    if args.len() == 0 {
+        if pending.receiver_write {
+            try w->finish_mut_args(mut out, src, arena, input, pending)
+            if w.open_arg_calls == 0 {
+                w.call_borrows->cut(0)
+            }
+        }
+        if !pending.ok {
+            w.args->cut(usize(base))
+            return CallStart.Failed
+        }
+        return CallStart.Done{
+            call: w->made_call(mut out, src, arena, input, node, target, base, e.start, null),
+            target: target,
         }
     }
     return CallStart.Args{ pending: pending }
@@ -687,8 +764,11 @@ fn (input: BodyInput).call_count(
             example->append(", ")
         }
         let p: String = input.formal_name(src, arena, node, target, k)
-        if input.formal(src, arena, node, target, k).writable {
+        let formal: Formal = input.formal(src, arena, node, target, k)
+        if formal.writable {
             example->append("mut ")
+        } else if formal.owned {
+            example->append("own ")
         }
         if p == "_" {
             example->append("…")
@@ -716,7 +796,8 @@ fn (input: BodyInput).call_count(
             }
             let on: checked::Type = input.formal(src, arena, node, target, 0).type
             message = "`${name}` takes ${takes} besides the `${input.types.type_name(on)}` it is called on, but is given ${args.len()}"
-            head = "${source_of(src, arena, e.kind.object)}.${e.kind.name.text(src)}"
+            let join: String = method_join(input.formal(src, arena, node, target, 0).writable)
+            head = "${source_of(src, arena, e.kind.object)}${join}${e.kind.name.text(src)}"
         }
         ast::ExprKind.Call => {
             message = "`${name}` takes ${n} ${values}, but is given ${args.len()}"
@@ -1060,7 +1141,7 @@ fn (w: mut BodyWorkspace)->call_started(
         }
         CallStart.Args => {
             w.open_arg_calls += 1
-            try w->push_call_arg(src, arena, input, start.pending)
+            try w->push_call_arg(src, arena, input, start.pending, mut diags)
         }
         CallStart.Beside => {
             let args: []ast::ExprRef = call_args(arena, start.probe.node)
@@ -1244,14 +1325,31 @@ fn (w: mut BodyWorkspace)->call_argument(
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, p.type, t, mut diags)
+    } else if p.owned {
+        try w->call_take(
+            mut out,
+            src,
+            arena,
+            input,
+            call,
+            written,
+            v,
+            false,
+            call.arg_errors,
+            mut diags,
+        )
     }
+    rest.ok = rest.ok && diags.items.len() == call.arg_errors
     w.args->push(arg)
     rest.next += 1
     if usize(rest.next) < args.len() {
-        try w->push_call_arg(src, arena, input, rest)
+        try w->push_call_arg(src, arena, input, rest, mut diags)
         return
     }
-    if rest.writable_args || rest.borrow_mark != w.call_borrows.len() {
+    if rest.ok && try w->later_call_move(mut out, src, arena, input, rest, mut diags) {
+        rest.ok = false
+    }
+    if rest.receiver_write || rest.writable_args || rest.borrow_mark != w.call_borrows.len() {
         try w->finish_mut_args(mut out, src, arena, input, rest)
     }
     w.open_arg_calls -= 1
@@ -1458,7 +1556,7 @@ fn (w: mut BodyWorkspace)->mismatch(
     let arg: ast::Expr = arena.expr(args[k])
     let x: String = src.text[usize(arg.start)..<usize(arg.end)]
     let record: ?u32 = input.record_row(expected)
-    if (!scalar(expected) || !scalar(t)) && !(inferred && record != null) {
+    if (!scalar(expected) || !scalar(t)) && !((inferred || p.owned) && record != null) {
         w.refused = "a mismatched argument whose type is outside the slice"
         return BodyError.OutsideSlice
     }

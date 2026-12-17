@@ -1,8 +1,10 @@
 //! Recorded cleanup bindings for held values in graph comparisons.
 
+import std::hex
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
+import body_slice::common
 
 /// The package's records with no field whose drop runs a `cleanup`.
 pub fn cleanup_bindings(
@@ -14,15 +16,11 @@ pub fn cleanup_bindings(
     var owners = List<core::EmptyOwnerLayout>.new()
     for i in types.frozen_len()..<types.published_len() {
         let r: checker::TypeRow = types.row(i)
-        if !r.drops || r.fields.len() != 0 || !r.is_decl(i) {
+        let symbol: ?String = empty_owner_step(r, i)
+        if symbol == null {
             continue
         }
-        let held_name: String = r.name
-        let type_id: String = "NA0:${held_name.len()}:${held_name}0:"
-        let step: ?u32 = binding(
-            graph_index,
-            "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
-        )
+        let step: ?u32 = binding(graph_index, "(\"${core::CLEANUP_SCOPE}\",\"${symbol}\")")
         if runner != null && step != null {
             owners->push(
                 core::EmptyOwnerLayout{
@@ -54,4 +52,52 @@ fn binding(index: String, name: String) ?u32 {
         }
     }
     return null
+}
+
+/// The drop symbol for an empty, package-local owner with a cleanup hook.
+fn empty_owner_step(r: checker::TypeRow, index: u32) ?String {
+    if !r.drops || r.fields.len() != 0 || !r.is_decl(index) {
+        return null
+    }
+    let name: String = r.name
+    let type_id: String = "NA0:${name.len()}:${name}0:"
+    return "drop.value.${type_id.len()}:${type_id}"
+}
+
+fn generated_key(scope: String, symbol: String) String {
+    return "-\t-\t0\t0\tgenerated\tordinary\t${hex::encode(scope)}:${hex::encode(symbol)}"
+}
+
+/// These generated entries have no body job. Predict their identities from
+/// the startup root and the reached cleanup hooks, not from graph symbols.
+pub fn generated_gaps(
+    fns: []common::Checked,
+    types: checker::TypeStore,
+    startup: bool,
+) Map<String, String> {
+    var gaps = Map<String, String>.new()
+    if startup {
+        gaps->put(generated_key("C", "main"), "the selected main needs a startup wrapper")
+    }
+    for i in types.frozen_len()..<types.published_len() {
+        let row: checker::TypeRow = types.row(i)
+        let step: ?String = empty_owner_step(row, i)
+        if step == null {
+            continue
+        }
+        for f in fns {
+            if f.reached && f.on_value && f.name == "cleanup" && f.owner == row.name {
+                gaps->put(
+                    generated_key(core::CLEANUP_SCOPE, "run"),
+                    "reached cleanup hooks need a runner",
+                )
+                gaps->put(
+                    generated_key(core::CLEANUP_SCOPE, step),
+                    "`${row.name}` needs a drop step for its reached `cleanup`",
+                )
+                break
+            }
+        }
+    }
+    return gaps
 }

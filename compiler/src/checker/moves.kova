@@ -34,7 +34,7 @@
 //! an assignment to it ends the views that lie in it (`views.kova`). Not in
 //! this slice, and left to the body's other steps: a part moved out of a
 //! local (a field or a variant's binding), anonymous functions' captures,
-//! calls with `mut` or `own` arguments, a `let` given a borrowed parameter with
+//! owning items or parts passed to calls, a `let` given a borrowed parameter with
 //! `own` (whose fix makes the `let` a view where no later statement breaks
 //! one), a move of a parameter of a function declared on a value, exported,
 //! an iterator or an operator, `own` where nothing is taken (each such `own`
@@ -68,6 +68,11 @@ enum Sink {
     /// The local a `let`, a `var` or an assignment gives it to, by name.
     Local {
         name: diag::Spelling,
+    },
+    /// The function or function value an argument goes into, by its written name.
+    Call {
+        name: diag::Spelling,
+        owner: ?u32,
     },
     /// The value a `return` hands back.
     Returned,
@@ -162,6 +167,8 @@ const MOVE_KEEP_BYTES: usize = 16384
 pub struct MoveState {
     /// Each local's flow, by its declaration index.
     flows: List<Flow> = List<Flow>.new(),
+    /// Changes only on a new whole-local move; a call can skip its late use check otherwise.
+    takes: usize = 0,
     /// The point being checked can't be reached: after a `return`, or after
     /// an `if` every block of which leaves.
     dead: bool = false,
@@ -201,6 +208,7 @@ fn (m: mut MoveState)->reset() {
     m.changes->reset()
     m.reported->clear()
     m.dead = false
+    m.takes = 0
 }
 
 /// Give each local declared since the last call its flow: a local starts
@@ -555,6 +563,8 @@ struct Taken {
     /// The statement that takes the value, for a fix that rewrites it.
     span: checked::Span,
     errors: usize,
+    receiver: bool = false,
+    marked: bool = false,
     /// For an untyped `var`, where a fix that turns it into a `let` writes its type.
     type_at: ?u32 = null,
 }
@@ -578,6 +588,7 @@ enum To implements std::Equality {
     Var,
     Assign,
     Returned,
+    Argument,
 }
 
 /// The declaration row of `t` when it is a record the package declares:
@@ -735,9 +746,16 @@ fn (input: BodyInput).moves_type(t: checked::Type) bool!BodyError {
 }
 
 /// The words for where a moved value went.
-fn into_text(source: diag::Source, into: Sink) String {
+fn into_text(source: diag::Source, input: BodyInput, into: Sink) String {
     match into {
         Sink.Local => return "into `${source.spelling(into.name)}`"
+        Sink.Call => {
+            let name: String = source.spelling(into.name)
+            if into.owner != null {
+                return "into `${input.type_text(checked::Type.of_named(into.owner))}.${name}`"
+            }
+            return "into `${name}`"
+        }
         Sink.Returned => return "into the returned value"
     }
 }
@@ -787,6 +805,10 @@ fn (w: mut BodyWorkspace)->move_out(
     // it gives nothing up.
     let lies: ?Lies = w.view_of(out, v)
     if lies != null {
+        if t.to == To.Argument {
+            w.refused = "an owning argument that is a view, whose fix can give its backing place instead"
+            return BodyError.OutsideSlice
+        }
         try w.view_moved(out, source, arena, input, t, v, lies, mut diagnostics)
         if diagnostics.items.len() > t.errors || mark == null {
             return
@@ -851,8 +873,8 @@ fn (w: mut BodyWorkspace)->move_out(
         _ => {}
     }
     if taken {
-        if mark == null {
-            unmarked_take(source, arena, inner, t.into, mut diagnostics)
+        if mark == null && !t.marked {
+            unmarked_take(source, arena, input, inner, t, mut diagnostics)
         }
         return
     }
@@ -888,19 +910,25 @@ fn drop_own(source: diag::Source, arena: ast::Arena, mark: ast::ExprRef) List<di
 fn unmarked_take(
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     inner: ast::ExprRef,
-    into: Sink,
+    take: Taken,
     diagnostics: mut diag::DiagnosticList,
 ) {
     let x: ast::Expr = arena.expr(inner)
     let text: String = source.text[usize(x.start)..<usize(x.end)]
-    let written: String = "own ${text}"
+    let written: String
+    if take.receiver {
+        written = "(own ${text})"
+    } else {
+        written = "own ${text}"
+    }
     let piece = diag::Piece{ start: x.start, end: x.end, text: written.clone(), .. }
     diagnostics->add_edit(
         source,
         x.start,
         "own-missing",
-        "`${text}` is given away ${into_text(source, into)} here, and can't be used after: a value is taken only where `own` stands before it",
+        "`${text}` is given away ${into_text(source, input, take.into)} here, and can't be used after: a value is taken only where `own` stands before it",
         "write `${written}`, which gives up `${text}`; this does not copy it",
         List<diag::Piece>.from([own piece]),
     )
@@ -935,6 +963,7 @@ fn (w: mut BodyWorkspace)->take(
         return
     }
     w.moves.flows[decl].moved = Move{ at: x.start, end: x.end, into: into, .. }
+    w.moves.takes += 1
 }
 
 /// A borrowed parameter can't move: the caller still owns its value. A
@@ -961,7 +990,7 @@ fn (w: mut BodyWorkspace)->move_parameter(
     }
     let x: String = local_name(source, l)
     let record: String = input.types.type_name(l.type)
-    let into: String = into_text(source, t.into)
+    let into: String = into_text(source, input, t.into)
     let message: String
     let fix: String
     if l.param == ParamMode.Mut {
@@ -1070,7 +1099,7 @@ fn (w: mut BodyWorkspace)->report_moved(
     } else {
         where = "on line ${line}"
     }
-    let into: String = into_text(source, m.into)
+    let into: String = into_text(source, input, m.into)
     let said: String
     if !earlier {
         said = "`${x}` was moved ${into} ${where}, so it can't be used here"

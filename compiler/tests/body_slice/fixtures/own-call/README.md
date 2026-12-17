@@ -1,0 +1,3 @@
+# Fixed calls with owner arguments and receivers
+
+An `own` operand moves a local or owning formal. A fresh owner passes without a marker. The checked trees distinguish these operands, a mutable receiver's reference, and the owning argument of a call on a separate read-only receiver. The receipt derives reach from the checked bodies and rejects a target row with a flipped reach bit. Eight trees hit an owning argument or a writable receiver with unported storage before facts can seal. The other five rows require sealed facts. Graph refusals come from those eight fact gaps, two by-address and three non-scalar signatures, and three generated entries derived from the startup root and `Token`'s reachable cleanup hook.
