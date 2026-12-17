@@ -367,9 +367,9 @@ fn (w: mut BodyWorkspace)->for_statement(
                     _ => {}
                 }
                 match arena.expr(tree).kind {
-                    ast::ExprKind.Name => {}
+                    ast::ExprKind.Name, ast::ExprKind.Field, ast::ExprKind.Slice => {}
                     _ => {
-                        w.refused = "a writable run not named by a local or parameter"
+                        w.refused = "a writable run not taken from a local, parameter or field"
                         return BodyError.OutsideSlice
                     }
                 }
@@ -381,11 +381,16 @@ fn (w: mut BodyWorkspace)->for_statement(
                 return
             }
             match arena.expr(tree).kind {
-                ast::ExprKind.Name => {
+                ast::ExprKind.Name, ast::ExprKind.Field => {
                     w.frames->push(CheckFrame.Expr{ node: run.source, hint: null, cond: false })
                 }
                 ast::ExprKind.Slice => {
-                    w.frames->push(CheckFrame.RunSlice{ node: tree, use: RunSliceUse.ReadRun })
+                    w.frames->push(
+                        CheckFrame.RunSlice{
+                            node: tree,
+                            use: RunSliceUse.Held{ writable: x.mut_ != null },
+                        },
+                    )
                 }
                 ast::ExprKind.ArrayLit => {
                     match run.order {
@@ -444,6 +449,10 @@ fn (w: mut BodyWorkspace)->items_ready(
     if t != checked::ERR {
         let fields: ?RunItems = input.types.run_items(t)
         if fields != null {
+            if x.mut_ != null && !scalar(fields.item) {
+                w.refused = "a writable run of non-scalar items"
+                return BodyError.OutsideSlice
+            }
             if !input.loop_item(fields.item) {
                 w.refused = "a loop over items whose copy or view is outside the slice"
                 return BodyError.OutsideSlice
@@ -591,7 +600,9 @@ fn (w: mut BodyWorkspace)->bind_items(
     var reversed: bool = false
     var at: u32 = arena.expr(run.source).start
     var item_type: checked::Type = found.fields.item
-    let root: ?u32
+    let base: ast::ExprRef = run_base(arena, run.source)
+    let place: ?ReferencePlace = reference_place(out, run_storage(out, found.list))
+    let writable: bool = x.mut_ != null
     var borrowed: bool = true
     match run.order {
         RunOrder.Reverse => {
@@ -612,28 +623,45 @@ fn (w: mut BodyWorkspace)->bind_items(
         }
         _ => {}
     }
-    if x.mut_ != null {
-        let place: ast::Expr = arena.expr(run.source.strip_parens(arena))
-        let local: ?usize = w.find_local(source, source.text[usize(place.start)..<usize(place.end)])
-        if local == null || !input.types.scalar_array(w.decls[local].type) {
-            w.refused = "a writable run other than a named scalar array"
+    let path: checked::Run<checked::PathStep>
+    if place == null {
+        if writable {
+            w.refused = "a writable run with no checked backing place"
             return BodyError.OutsideSlice
         }
-        root = u32(local)
-        borrowed = try w->borrow_loop_run(out, source, input, root, place, mut diagnostics)
-        w.loop_holds->push(
+        path = checked::Run<checked::PathStep>{ .. }
+    } else {
+        path = out->add_steps(place.path)
+        if writable {
+            borrowed = try w->borrow_loop_run(
+                out,
+                source,
+                input,
+                place.local,
+                place.path,
+                arena.expr(base),
+                mut diagnostics,
+            )
+        }
+        let written: ast::Expr = arena.expr(header)
+        let backing: ast::Expr = arena.expr(base)
+        let backing_name: ?diag::Spelling
+        if base != run.source.strip_parens(arena) {
+            backing_name = diag::Spelling.span(backing.start, backing.end)
+        } else {
+            backing_name = null
+        }
+        w->hold_run(
+            mut out,
             LoopHold{
-                local: root,
-                kind: LoopHoldKind.Writable,
+                local: place.local,
+                path: path,
                 at: state.node.start,
-                header: checked::Span{
-                    start: arena.expr(header).start,
-                    end: arena.expr(header).end,
-                },
+                header: checked::Span{ start: written.start, end: written.end },
+                backing: backing_name,
+                writable: writable,
             },
         )
-    } else {
-        root = null
     }
     match run.order {
         RunOrder.Forward => {
@@ -709,8 +737,8 @@ fn (w: mut BodyWorkspace)->bind_items(
         )
         let item: ?u32 = head.item
         if item != null {
-            if root != null {
-                w->writable_item(mut out, item, root)
+            if writable && place != null {
+                w->bind_writable_item(mut out, item, place.local, path, arena.expr(base))
             } else if !input.types.primitive(item_type) {
                 w->item_view(mut out, arena, run.source, item, found.list, width == null)
             }
@@ -732,81 +760,142 @@ fn (w: mut BodyWorkspace)->bind_items(
         ready.each = head
     }
     w->start_items(input, ready, diagnostics.items.len())
-    if x.mut_ == null {
-        let storage: checked::ExprId = run_storage(out, found.list)
-        let place: ?ReferencePlace = reference_place(out, storage)
-        if place != null || w.place_call_under(out, storage) != null {
-            let backing: ?u32
-            let kind: LoopHoldKind
-            if place != null && place.path.len() == 0 {
-                backing = w.named_run_root(input, place.local)
-                if (
-                    run.source.strip_parens(arena) != run_base(arena, run.source)
-                    || backing != place.local
-                ) {
-                    kind = LoopHoldKind.View
-                } else {
-                    kind = LoopHoldKind.ReadOnly
-                }
-            } else {
-                backing = null
-                kind = LoopHoldKind.ReadOnly
-            }
-            w.loop_holds->push(
-                LoopHold{
-                    local: backing,
-                    kind: kind,
-                    at: state.node.start,
-                    header: checked::Span{
-                        start: arena.expr(header).start,
-                        end: arena.expr(header).end,
-                    },
-                },
-            )
-        }
+    if place == null && w.place_call_under(out, run_storage(out, found.list)) != null {
+        // A C write still needs a tracked backing place for this run.
+        let written: ast::Expr = arena.expr(header)
+        w.loop_holds->push(
+            LoopHold{
+                local: null,
+                path: checked::Run<checked::PathStep>{ .. },
+                at: state.node.start,
+                header: checked::Span{ start: written.start, end: written.end },
+                backing: null,
+                writable: false,
+            },
+        )
     }
 }
 
-/// The run holds its backing throughout the pass, even if no item is used.
-/// Ordinary writes currently check writable walks only; C also checks read-only walks.
-enum LoopHoldKind implements std::Equality {
-    Writable,
-    ReadOnly,
-    View,
-}
-
+/// A walk holds its written place and any storage the header views.
+/// A writable item uses a separate name, not the held path.
 struct LoopHold {
     local: ?u32,
-    kind: LoopHoldKind,
+    path: checked::Run<checked::PathStep>,
     at: u32,
     header: checked::Span,
+    backing: ?diag::Spelling,
+    writable: bool,
 }
 
-const LOOP_HOLD_BYTES: usize = 24
+const LOOP_HOLD_BYTES: usize = 48
+
+fn (w: mut BodyWorkspace)->hold_run(out: mut checked::Bodies, entry: LoopHold) {
+    let written: ?u32 = entry.local
+    if written == null {
+        panic("a written hold without a local")
+    }
+    if entry.backing != null && w.decls[usize(written)].writable_in != null {
+        // Unlike a whole writable name, a range holds just the projected
+        // storage it reads through the name. The diagnostic names its backing.
+        let storage: ReferencePlace = w.storage_place(out, written, out.step_run(entry.path))
+        var link: u32 = written
+        for {
+            let l: LocalDecl = w.decls[usize(link)]
+            let parent: ?u32 = l.writable_in
+            if parent == null {
+                panic("a writable run path without its origin")
+            }
+            if parent == storage.local {
+                var held: LoopHold = entry
+                held.local = storage.local
+                held.path = out->add_steps(storage.path)
+                held.backing = diag::Spelling.span(l.writable_at, l.writable_end)
+                w.loop_holds->push(held)
+                return
+            }
+            link = parent
+        }
+    }
+    w.loop_holds->push(entry)
+    var link: u32 = written
+    for {
+        let l: LocalDecl = w.decls[usize(link)]
+        let parent: ?u32 = l.writable_in
+        if parent == null {
+            for within in w.views.at(l.lies) {
+                var backing: LoopHold = entry
+                backing.path = checked::Run<checked::PathStep>{ .. }
+                match within {
+                    Within.Place => {
+                        backing.local = within.local
+                        let projection: ?ProjectedView = l.projected_view
+                        if projection != null {
+                            let field: ?u32 = projection.field
+                            if field != null {
+                                backing.path = out->add_steps([
+                                    checked::PathStep.Field{ field: field },
+                                ])
+                            }
+                            backing.backing = diag::Spelling.span(
+                                projection.span.start,
+                                projection.span.end,
+                            )
+                        } else {
+                            backing.backing = w.decls[usize(within.local)].name
+                        }
+                    }
+                    Within.Temp => backing.local = null
+                }
+                w.loop_holds->push(backing)
+            }
+            return
+        }
+        var backing: LoopHold = entry
+        backing.local = parent
+        backing.path = l.writable_path
+        backing.backing = diag::Spelling.span(l.writable_at, l.writable_end)
+        w.loop_holds->push(backing)
+        link = parent
+    }
+}
 
 fn (w: mut BodyWorkspace)->borrow_loop_run(
     out: checked::Bodies,
     source: diag::Source,
     input: BodyInput,
     root: u32,
+    path: []checked::PathStep,
     place: ast::Expr,
     diagnostics: mut diag::DiagnosticList,
 ) bool!BodyError {
     let l: LocalDecl = w.decls[usize(root)]
-    if l.writable_in != null || l.lies.count != 0 || l.param == ParamMode.Own {
-        w.refused = "a writable run with borrowed or own-formal backing"
+    if (
+        l.lies.count != 0
+        || l.param == ParamMode.Own
+        || l.locked != null
+        || (path.len() != 0 && input.c != null)
+        || (!l.mutable && path.len() != 0)
+    ) {
+        w.refused = "a writable run requiring borrowed-view, non-array permission or C alignment checks"
         return BodyError.OutsideSlice
     }
     if !l.mutable {
         let name: String = local_name(source, l)
         let ty: String = input.type_text(l.type)
         if l.param == ParamMode.Borrow {
+            let copy: String
+            let item: ?checked::Type = input.types.slice_item(l.type)
+            if item != null {
+                copy = "var ${name}_copy: List<${input.type_text(item)}> = ${name}.clone()"
+            } else {
+                copy = "var ${name}_copy: ${ty} = ${name}"
+            }
             diagnostics->add(
                 source,
                 place.start,
                 "borrow-parameter",
                 "`${name}` is a parameter taken read-only, so it can't be changed by a loop's `mut`",
-                "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too; or copy it into a `var` and loop over that: `var ${name}_copy: ${ty} = ${name}`",
+                "take it as `mut`, `${name}: mut ${ty}`, so its callers pass it with `mut` too; or copy it into a `var` and loop over that: `${copy}`",
             )
         } else {
             diagnostics->add(
@@ -822,15 +911,30 @@ fn (w: mut BodyWorkspace)->borrow_loop_run(
     w.decls[usize(root)].writes += 1
     let access = TaskAccess{ decl: root, at: place.start, how: How.LoopMut, .. }
     if !w->borrow_met(source, input, access, mut diagnostics) {
-        w->change_place(out, source, input, access, [], 0, mut diagnostics)
+        w->change_place(out, source, input, access, path, place.end, mut diagnostics)
     }
     return true
 }
 
-fn (w: mut BodyWorkspace)->writable_item(out: mut checked::Bodies, item: u32, root: u32) {
+/// The run is held for the walk; a writable item names the scalar
+/// place the body may change in this pass.
+fn (l: LocalDecl).writable_item() bool {
+    return l.item != null && l.mutable && l.writable_in != null && scalar(l.type)
+}
+
+fn (w: mut BodyWorkspace)->bind_writable_item(
+    out: mut checked::Bodies,
+    item: u32,
+    root: u32,
+    path: checked::Run<checked::PathStep>,
+    storage: ast::Expr,
+) {
     let i: usize = usize(item)
     w.decls[i].mutable = true
     w.decls[i].writable_in = root
+    w.decls[i].writable_path = path
+    w.decls[i].writable_at = storage.start
+    w.decls[i].writable_end = storage.end
     // A pass has one item, but its index is not statically known.
     w.decls[i].writable_exact = false
     w.views.writable = true
@@ -843,21 +947,59 @@ fn (w: mut BodyWorkspace)->writable_item(out: mut checked::Bodies, item: u32, ro
 
 fn (w: BodyWorkspace).held_loop_run(local: u32) ?LoopHold {
     for held in w.loop_holds.items() {
-        if held.kind == LoopHoldKind.Writable && held.local == local {
+        if held.local == local && held.path.count == 0 {
             return held
         }
     }
     return null
 }
 
+/// The first affected hold in outer-to-inner order. A C write also
+/// stops at a run whose backing cannot be established here.
+fn (w: BodyWorkspace).meeting_run(
+    out: checked::Bodies,
+    types: TypeStore,
+    local: u32,
+    path: []checked::PathStep,
+    check_unknown: bool,
+) ?LoopHold {
+    let decl: LocalDecl = w.decls[usize(local)]
+    for held in w.loop_holds.items() {
+        let root: ?u32 = held.local
+        if root == null {
+            if check_unknown {
+                return held
+            }
+            continue
+        }
+        let fields: []checked::PathStep = out.step_run(held.path)
+        if root == local && types.shared_fields(decl.type, fields, path) {
+            return held
+        }
+        if !held.writable && decl.start < held.at && decl.writable_in != null {
+            let access: ReferencePlace = w.storage_place(out, local, path)
+            let run: ReferencePlace = w.storage_place(out, root, fields)
+            if (
+                access.local == run.local
+                && types.shared_fields(w.decls[usize(run.local)].type, run.path, access.path)
+            ) {
+                return held
+            }
+        }
+    }
+    return null
+}
+
 fn (w: BodyWorkspace).changes_loop_run(
+    out: checked::Bodies,
     source: diag::Source,
     input: BodyInput,
     access: TaskAccess,
+    path: []checked::PathStep,
     end: u32,
     diagnostics: mut diag::DiagnosticList,
 ) bool {
-    let held: ?LoopHold = w.held_loop_run(access.decl)
+    let held: ?LoopHold = w.meeting_run(out, input.types, access.decl, path, false)
     if held == null {
         return false
     }
@@ -865,32 +1007,28 @@ fn (w: BodyWorkspace).changes_loop_run(
     return true
 }
 
-/// A C borrow also checks read-only runs, in outer-to-inner order.
 fn (w: mut BodyWorkspace)->c_changes_run(
+    out: checked::Bodies,
     source: diag::Source,
     input: BodyInput,
     access: TaskAccess,
+    path: []checked::PathStep,
     end: u32,
     diagnostics: mut diag::DiagnosticList,
 ) bool!BodyError {
     if w.moves.dead {
         return false
     }
-    let backing: ?u32 = w.decls[usize(access.decl)].writable_in
-    for held in w.loop_holds.items() {
-        if held.local == null {
-            w.refused = "a C write inside a loop over a run whose backing storage is not tracked"
-            return BodyError.OutsideSlice
-        }
-        if (
-            held.local == access.decl
-            || (held.kind != LoopHoldKind.Writable && held.local == backing)
-        ) {
-            w.report_loop_run_change(source, input, held, access, end, mut diagnostics)
-            return true
-        }
+    let held: ?LoopHold = w.meeting_run(out, input.types, access.decl, path, true)
+    if held == null {
+        return false
     }
-    return false
+    if held.local == null {
+        w.refused = "a C write inside a loop over a run whose backing storage is not tracked"
+        return BodyError.OutsideSlice
+    }
+    w.report_loop_run_change(source, input, held, access, end, mut diagnostics)
+    return true
 }
 
 fn (w: BodyWorkspace).report_loop_run_change(
@@ -911,9 +1049,10 @@ fn (w: BodyWorkspace).report_loop_run_change(
     }
     let reads: String
     let fix: String
-    if held.kind == LoopHoldKind.View {
-        let name: String = local_name(source, w.decls[usize(held.local ?? access.decl)])
-        reads = "whose items lie in `${name}`"
+    let parent: ?diag::Spelling = held.backing
+    if parent != null {
+        let backing: String = source.spelling(parent)
+        reads = "whose items lie in `${backing}`"
         fix = "keep the changes in a list, and make them after the loop"
     } else {
         reads = "which reads its items in place"
@@ -1296,9 +1435,11 @@ fn (w: mut BodyWorkspace)->end_loop(
     }
     w->loop_end(source, input, mut diagnostics)
     let held: usize = w.loop_holds.len()
-    if held != 0 && w.loop_holds.at(held - 1).at == state.node.start {
-        w.loop_holds->cut(held - 1)
+    var keep: usize = held
+    for keep != 0 && w.loop_holds.at(keep - 1).at == state.node.start {
+        keep -= 1
     }
+    w.loop_holds->cut(keep)
     for i in usize(state.restore)..<w.decls.len() {
         w.decls[i].hidden = true
     }

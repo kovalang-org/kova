@@ -1,0 +1,1 @@
+A read-only walk holds a projected range and the backing of a writable name, but leaves sibling fields writable. A writable slice walk also holds its backing against a competing `mut` call. On a reversed header the arrow edit precedes the refused borrow and then the loop-position diagnostic.

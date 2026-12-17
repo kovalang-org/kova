@@ -411,6 +411,10 @@ enum CheckFrame {
     RecordField {
         record: PendingRecord,
     },
+    /// Check the remaining scalar argument of a call refused on its receiver.
+    HeldRunArg {
+        type: checked::Type,
+    },
     /// Read constant `k` at `node` once its value is worked out.
     ConstRead {
         node: ast::ExprRef,
@@ -1780,7 +1784,7 @@ fn (w: mut BodyWorkspace)->statement(
                 if ty == null {
                     ty = try input->local_array_type(spelled, arena, tree)
                 }
-                if ty == null && !l.mutable {
+                if ty == null {
                     ty = try input.types->local_list_type(spelled)
                     if ty == null && spelled.starts_with("[]") {
                         let item: ?checked::Type = checked::Type.from_name(spelled[2..])
@@ -1797,12 +1801,12 @@ fn (w: mut BodyWorkspace)->statement(
                     || (
                         !input.local_type(ty)
                         && !input.types.scalar_array(ty)
+                        && !input.types.scalar_list(ty)
                         && (
                             l.mutable
                             || !(
                                 scalar_optional(ty)
                                 || input.scalar_result(ty)
-                                || input.types.scalar_list(ty)
                                 || input.scalar_slice(ty)
                                 || input.types.capability(ty) != null
                             )
@@ -1980,7 +1984,11 @@ fn (w: mut BodyWorkspace)->statement(
             }
             // Check a replacement of the held array at its write site. Other
             // whole-array destinations aren't part of writable walks.
-            let held_array: bool = op == null && w.held_loop_run(u32(found)) != null
+            let held_array: bool = (
+                op == null
+                && input.types.scalar_array(local.type)
+                && w.held_loop_run(u32(found)) != null
+            )
             if local.type != checked::ERR && !input.local_type(local.type) && !held_array {
                 w.refused = "an assignment to a local of a type outside the slice"
                 return BodyError.OutsideSlice
@@ -2274,6 +2282,13 @@ fn (w: mut BodyWorkspace)->resume(
             w.release(frame.report, mut diagnostics)
             if frame.result {
                 value.* = w->err(mut out)
+            }
+        }
+        CheckFrame.HeldRunArg => {
+            let t: checked::Type = out.expr(v).type
+            if t != checked::ERR && t != frame.type {
+                w.refused = "a held run mutator with an argument needing conversion or a type diagnostic"
+                return BodyError.OutsideSlice
             }
         }
         CheckFrame.Member => {
@@ -2638,11 +2653,11 @@ fn (w: mut BodyWorkspace)->resume(
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 if (
                     !literal_array
+                    && !fresh_list
                     && (
                         l.mutable
                         || !(
-                            fresh_list
-                            || (declared != null && scalar_optional(ty))
+                            (declared != null && scalar_optional(ty))
                             || (input.scalar_result(ty) && out.expr(v).type == ty)
                         )
                     )

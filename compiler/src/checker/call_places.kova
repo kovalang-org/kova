@@ -229,7 +229,7 @@ fn (w: mut BodyWorkspace)->call_borrow_allowed(
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let l: LocalDecl = w.decls[decl]
-    if l.counter != null || l.item != null || l.named || l.lies.count != 0 {
+    if l.counter != null || l.named || l.lies.count != 0 || (l.item != null && !l.writable_item()) {
         w.refused = "a call borrow through a named view or loop binding"
         return BodyError.OutsideSlice
     }
@@ -824,6 +824,7 @@ struct WrittenCallPlace {
     count: usize,
     type: checked::Type,
     held: CallHold,
+    view_of: ?ast::ExprRef = null,
     /// A terminal index adds a written step, but cannot separate array items.
     indexed: bool = false,
 }
@@ -842,11 +843,37 @@ fn (w: BodyWorkspace).written_call_place(
     input: BodyInput,
     arg: ast::ExprRef,
     held: CallHold,
+    formal: checked::Type,
     names: mut List<WrittenField>,
 ) ?WrittenCallPlace {
     let operand: ast::ExprRef = (borrowed_mut(arena, arg) ?? past_own(arena, arg)).strip_parens(
         arena,
     )
+    if held == CallHold.Read {
+        let item: ?checked::Type = input.types.slice_item(formal)
+        let base: ast::ExprRef = run_base(arena, operand)
+        if item != null && scalar(item) && base != operand {
+            let mark: usize = names.len()
+            var view: ?WrittenCallPlace = w.written_place(
+                out,
+                src,
+                arena,
+                input,
+                arg,
+                base,
+                held,
+                mut names,
+            )
+            if view != null && input.types.buffer_item(view.type) == item {
+                view.type = formal
+                view.operand = operand
+                view.view_of = base
+                return view
+            }
+            names->keep_first(mark)
+            return null
+        }
+    }
     return w.written_place(out, src, arena, input, arg, operand, held, mut names)
 }
 
@@ -1033,15 +1060,19 @@ fn (w: mut BodyWorkspace)->duplicate_place_args(
                 input,
                 arg,
                 held,
+                p.type,
                 mut names,
             )
-            if place != null {
+            if place != null && place.view_of == null {
                 let local: LocalDecl = w.decls[place.written_local]
-                if !local.writable_exact {
+                // A scalar item has no fields to distinguish inside its
+                // run. Compare the name and its run like other held places.
+                let item: bool = local.writable_item()
+                if !local.writable_exact && !item {
                     w.refused = "a call operand through a named writable result"
                     return BodyError.OutsideSlice
                 }
-                if local.named || local.lies.count != 0 || local.item != null {
+                if local.named || local.lies.count != 0 || (local.item != null && !item) {
                     w.refused = "a mode overlap through a named view or item binding"
                     return BodyError.OutsideSlice
                 }
@@ -1143,6 +1174,7 @@ fn (w: BodyWorkspace).call_overlap(
                 || b == null
                 || (b.held == held && j < i)
                 || (held == CallHold.Write && b.held == CallHold.Take)
+                || (b.view_of != null && !w.decls[a.written_local].writable_item())
             ) {
                 continue
             }
@@ -1239,7 +1271,18 @@ fn (w: mut BodyWorkspace)->overlap_error(
     } else {
         let ty: String = input.type_text(b.type)
         let fix: String
-        if input.owner_type(b.type) {
+        if (
+            left.writable_item()
+            && (input.types.is_slice(b.type) || input.types.scalar_list(b.type))
+        ) {
+            let fixed: String = in_call(
+                src,
+                arena.expr(call.node),
+                arena.expr(b.arg),
+                "${y}.clone()",
+            )
+            fix = "pass a copy ${pb}, which only reads it: `${fixed}`"
+        } else if input.owner_type(b.type) {
             fix = "${diag::an(ty)} has no copy: the call is given another value, or none, there"
         } else if (
             (input.plain_type(b.type) || input.pointee(b.type) != null)
@@ -1252,11 +1295,19 @@ fn (w: mut BodyWorkspace)->overlap_error(
             w.refused = "an overlapping call read whose copy fix is outside the slice"
             return BodyError.OutsideSlice
         }
+        let view: ?ast::ExprRef = b.view_of
+        let read: String
+        if view == null {
+            read = "`${y}`"
+        } else {
+            let base: String = source_of(src, arena, view)
+            read = "`${y}`, a view of `${base}`,"
+        }
         diags->add(
             src,
             at,
             "same-value",
-            "`${name}` ${a_borrow}, and borrows `${y}` read-only ${pb}, in the same call: the call would read a value while it changes it",
+            "`${name}` ${a_borrow}, and borrows ${read} read-only ${pb}, in the same call: the call would read a value while it changes it",
             own fix,
         )
     }

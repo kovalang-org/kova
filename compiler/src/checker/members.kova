@@ -8,7 +8,7 @@
 //!
 //! The records this slice reads members of are the package's plain data
 //! that implements no interface but the file's, with fields that are
-//! integers, `bool`s or such records. A field read is an index into its
+//! integers, `bool`s, fixed scalar arrays or such records. A field read is an index into its
 //! record's fields; a call on a value passes the value first. A value of an
 //! interface of the file has the functions of its table and no field.
 
@@ -34,8 +34,8 @@ struct LayoutStep {
 }
 
 /// The layout of `t` when it is a record this slice reads members of: plain
-/// data that implements no interface but the file's, each field an integer, a `bool` or such a
-/// record; null for any other type. A record is laid out after the records
+/// data with scalar fields, fixed scalar arrays or nested records of the
+/// same shape; null for other types. A record is laid out after the records
 /// its fields hold, on a worklist, as records nest as deep as the source
 /// writes them. One held in itself, an error of its declaration, is none.
 fn (input: BodyInput).member_layout(t: checked::Type) ?checked::Layout {
@@ -71,6 +71,17 @@ fn (input: BodyInput).member_layout(t: checked::Type) ?checked::Layout {
         let number: ?checked::Layout = scalar_layout(field)
         if scalar(field) && number != null {
             path[k].at = then(step.at, number)
+            path[k].next += 1
+            continue
+        }
+        if input.types.scalar_array(field) {
+            let row: TypeRow = input.types.row(field.named_index() ?? 0)
+            let count: u64 = row.array ?? 0
+            let item: ?checked::Layout = scalar_layout(row.args[0])
+            if item == null || fields[step.next].is_indirect {
+                return null
+            }
+            path[k].at = then(step.at, array_layout(count, item))
             path[k].next += 1
             continue
         }
@@ -281,6 +292,13 @@ fn (w: BodyWorkspace).deferred_place_read() bool {
         match top {
             CheckFrame.Done => continue
             CheckFrame.Member => return true
+            CheckFrame.Items => return top.width_of == null && top.state.items_header().mut_ != null
+            CheckFrame.SliceRun => {
+                match top.run.use {
+                    RunSliceUse.Held => return top.run.object == null && top.run.use.writable
+                    _ => return false
+                }
+            }
             CheckFrame.Receiver => return top.borrow
             _ => return false
         }
@@ -1211,6 +1229,11 @@ fn (w: mut BodyWorkspace)->method_on(
         return BodyError.OutsideSlice
     }
     if installed != null {
+        if (
+            line && reachable && try w->held_list_method(out, src, arena, input, node, v, mut diags)
+        ) {
+            return
+        }
         w.refused = "a call of an installed std method, including methods inherited from a slice"
         return BodyError.OutsideSlice
     }

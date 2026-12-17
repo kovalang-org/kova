@@ -512,6 +512,9 @@ fn (w: mut BodyWorkspace)->array_item_ready(
 
 enum RunSliceUse {
     ReadRun,
+    Held {
+        writable: bool,
+    },
     Foreign,
     ForeignWrite {
         call: PendingForeign,
@@ -537,7 +540,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
 ) !BodyError {
     var foreign = true
     match use {
-        RunSliceUse.ReadRun => foreign = false
+        RunSliceUse.ReadRun, RunSliceUse.Held => foreign = false
         _ => {}
     }
     let form: ast::ExprKind = arena.expr(node).kind
@@ -550,9 +553,12 @@ fn (w: mut BodyWorkspace)->start_run_slice(
             match head {
                 ast::ExprKind.Name => {}
                 ast::ExprKind.Field => {
-                    if !foreign {
-                        w.refused = "a scalar slice not taken from a named run"
-                        return BodyError.OutsideSlice
+                    match use {
+                        RunSliceUse.ReadRun => {
+                            w.refused = "a scalar slice not taken from a named run"
+                            return BodyError.OutsideSlice
+                        }
+                        _ => {}
                     }
                 }
                 ast::ExprKind.Slice => {
@@ -923,4 +929,143 @@ fn (input: mut BodyInput)->local_array_type(
         return BodyError.PrefixDamage
     }
     return t
+}
+
+/// A mutator of a held List is refused before checking its ordinary
+/// arguments. Resolve its signature even though no call is emitted.
+fn (w: mut BodyWorkspace)->held_list_method(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    receiver: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let t: checked::Type = out.expr(receiver).type
+    if (
+        w.loop_holds.len() == 0
+        || w.moves.dead
+        || w.open_groups.len() != 0
+        || !input.types.scalar_list(t)
+    ) {
+        return false
+    }
+    let place: ?ReferencePlace = reference_place(out, receiver)
+    if place == null || place.path.len() != 0 || !w.decls[usize(place.local)].mutable {
+        return false
+    }
+    let k: ast::ExprKind = arena.expr(node).kind
+    match k {
+        ast::ExprKind.MethodCall => {
+            let name: String = k.name.text(src)
+            let args: []ast::ExprRef = call_args(arena, node)
+            if (
+                !k.arrow
+                || args.len() > 1
+                || own_mark(arena, k.object) != null
+                || !parser::is_one_of(name, ["push", "reserve", "clear"])
+            ) {
+                return false
+            }
+            let row: ?TypeRow = input.types.at(t)
+            let prefix: ?Prefix = input.types.installed()
+            if row == null || row.generic == null || prefix == null {
+                return false
+            }
+            let signature: ?ListMutator!RowError = prefix.list_mutator(
+                row.generic,
+                name,
+                args.len(),
+                row.args[0],
+            )
+            if signature.error != null {
+                return BodyError.PrefixDamage
+            }
+            if signature == null {
+                return false
+            }
+            let at: ast::Expr = arena.expr(k.object.strip_parens(arena))
+            let access = TaskAccess{ decl: place.local, at: at.start, how: How.BorrowedArrow, .. }
+            if !w.changes_loop_run(out, src, input, access, place.path, at.end, mut diags) {
+                return false
+            }
+            w.decls[usize(place.local)].writes += 1
+            let formal: ?checked::Type = signature.arg
+            if formal != null {
+                let arg: ast::ExprRef = args[0]
+                w.frames->push(CheckFrame.HeldRunArg{ type: formal })
+                w.frames->push(
+                    CheckFrame.Expr{ node: arg, hint: arg_hint(arena, arg, formal), cond: false },
+                )
+            }
+            return true
+        }
+        _ => panic("a held List method turn on something other than a call")
+    }
+}
+
+struct ListMutator {
+    arg: ?checked::Type,
+}
+
+/// The refused call needs only a writable receiver, no result, and at
+/// most one scalar argument (the item's type or a concrete scalar).
+fn (p: Prefix).list_mutator(
+    owner: u32,
+    name: String,
+    args: usize,
+    item: checked::Type,
+) ?ListMutator!RowError {
+    let slot: ?u32 = try p.attached_slot(owner, name)
+    if slot == null {
+        return null
+    }
+    let bytes: []u8 = try p.signature_bytes(slot)
+    var cursor = In{ form: RefForm.Image, .. }
+    let header: AttachedHeader = try cursor->attached_header(bytes, owner, name)
+    if (
+        header.static_
+        || !header.access.public
+        || !header.access.src.in_std()
+        || try cursor->count(bytes) != args + 1
+    ) {
+        return null
+    }
+    try cursor->bytes(bytes)  // receiver name
+    let receiver: checked::Type = try cursor->type(bytes)
+    let writable: bool = try cursor->flag(bytes)
+    let owned: bool = try cursor->flag(bytes)
+    try cursor->maybe_word(bytes)  // start
+    if !writable || owned || receiver.named_index() == null {
+        return null
+    }
+    let open: TypeRow = try p.type_row(receiver.named_index() ?? 0)
+    if open.generic != owner || open.args.len() != 1 {
+        return null
+    }
+    let arg: ?checked::Type
+    if args == 1 {
+        try cursor->bytes(bytes)  // argument name
+        let t: checked::Type = try cursor->type(bytes)
+        let mut_arg: bool = try cursor->flag(bytes)
+        try cursor->flag(bytes)  // ownership is irrelevant for a scalar copy
+        try cursor->maybe_word(bytes)  // start
+        if mut_arg {
+            return null
+        }
+        if t == open.args[0] {
+            arg = item
+        } else if scalar(t) {
+            arg = t
+        } else {
+            return null
+        }
+    } else {
+        arg = null
+    }
+    if try cursor->flag(bytes) {  // has result
+        return null
+    }
+    return ListMutator{ arg: arg }
 }

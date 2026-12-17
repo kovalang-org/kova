@@ -609,6 +609,7 @@ fn (w: mut BodyWorkspace)->call_target(
     }
     var writable_args: bool = false
     var owning_args: bool = false
+    var unsupported_read_run: bool = false
     let applied: bool
     match target {
         CallRef.Applied => applied = true
@@ -684,8 +685,21 @@ fn (w: mut BodyWorkspace)->call_target(
             )
             && p.type != checked::STRING
         ) {
-            w.refused = "a call of a function with a read-only parameter outside the slice"
-            return BodyError.OutsideSlice
+            let item: ?checked::Type = input.types.buffer_item(p.type)
+            if (
+                generic
+                || task
+                || callee == null
+                || callee.view != null
+                || item == null
+                || !scalar(item)
+            ) {
+                w.refused = "a call of a function with a read-only parameter outside the slice"
+                return BodyError.OutsideSlice
+            }
+            // A call can be refused for giving an item and its run to
+            // different formals without admitting calls that read a run.
+            unsupported_read_run = true
         }
     }
     var missing: ?checked::Type = null
@@ -928,6 +942,10 @@ fn (w: mut BodyWorkspace)->call_target(
             alone: AloneArgs{ node: node, next: 0, line: line, then: AloneThen.ModeConflict, .. },
             first: args[0],
         }
+    }
+    if unsupported_read_run {
+        w.refused = "a call of a function with a read-only parameter outside the slice"
+        return BodyError.OutsideSlice
     }
     if skip != 0 {
         let errors: usize = diags.items.len()
@@ -1613,6 +1631,18 @@ fn (w: mut BodyWorkspace)->push_alone(arena: ast::Arena, alone: AloneArgs, first
         }
     }
     match alone.then {
+        AloneThen.ModeConflict => {
+            let node: ast::ExprRef = operand.strip_parens(arena)
+            match arena.expr(node).kind {
+                ast::ExprKind.Slice => {
+                    w.frames->push(
+                        CheckFrame.RunSlice{ node: node, use: RunSliceUse.Held{ writable: false } },
+                    )
+                    return
+                }
+                _ => {}
+            }
+        }
         AloneThen.Foreign => {
             let node: ast::ExprRef = operand.strip_parens(arena)
             match arena.expr(node).kind {
