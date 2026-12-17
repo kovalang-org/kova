@@ -209,6 +209,8 @@ fn (w: mut BodyWorkspace)->null_compare(
             ..
         },
     )
+    let node: ast::Expr = arena.expr(b.node)
+    w.presence.test_spans->put(id.index, (u64(node.start) << 32) | u64(node.end))
     let p: ?ReferencePlace = w.presence_place(out, value)
     if p != null {
         w.decls[usize(p.local)].noted = true
@@ -523,6 +525,7 @@ fn (w: mut BodyWorkspace)->presence_edge(
     at: u32,
     until: u32,
 ) {
+    w->enter_notes(w.note_tests(out, condition), holds)
     for p in w.edge_presence(out, condition, holds, until) {
         let i = usize(p.local)
         // A match arm's advice doesn't describe a tested result.
@@ -699,7 +702,18 @@ fn (w: mut BodyWorkspace)->presence_local_read(
     // without a hint, then compares it and reports an unproved one itself.
     let c_shaped: bool = input.pointer_data(t) || input.types.c_function(t) != null
     if !test_ && want != t && !c_shaped && !w.is_statement_value(e) && !w.field_prefix() {
-        if w.assigned_optional(src, arena, input, e, local, want, mut diags) {
+        if w.assigned_optional(out, src, arena, input, e, local, want, mut diags) {
+            try w->read_local(mut out, src, input, local, at, mut diags)
+            return w->err(mut out)
+        }
+        // Where only what it holds goes, a note may say why it isn't
+        // narrowed (an assignment's place is judged first, above).
+        if (
+            want == t.item()
+            && !w.assigned_value(arena, e)
+            && w.unnoted_local(src, arena, e) == null
+            && w.local_not_narrowed(out, src, arena, input, e, local, t, mut diags)
+        ) {
             try w->read_local(mut out, src, input, local, at, mut diags)
             return w->err(mut out)
         }
@@ -835,6 +849,14 @@ struct PresenceFlow {
     tests: Map<u32, u32> = Map<u32, u32>.new(),
     roots: Set<u32> = Set<u32>.new(),
     changes: List<PresenceChange> = List<PresenceChange>.new(),
+    // Each null test's span, start and end packed, by its checked value.
+    test_spans: Map<u32, u64> = Map<u32, u64>.new(),
+    // The note serials at the open branches' and loops' starts.
+    note_branches: List<u32> = List<u32>.new(),
+    note_loops: List<u32> = List<u32>.new(),
+    // The change being made is a compound assignment, which keeps what
+    // was narrowed (Zig ends narrowings at `=` only).
+    compound: bool = false,
 }
 
 struct PresenceChange {
@@ -846,6 +868,10 @@ fn (p: mut PresenceFlow)->clear() {
     p.tests->clear()
     p.roots->clear()
     p.changes->clear()
+    p.test_spans->clear()
+    p.note_branches->clear()
+    p.note_loops->clear()
+    p.compound = false
 }
 
 fn (p: PresenceFlow).survives(id: checked::ExprId, proof: ReferencePlace, until: u32) bool {
@@ -873,11 +899,31 @@ fn presence_prefix(written: []checked::PathStep, proved: []checked::PathStep) bo
     return written.len() <= proved.len() && same_presence_path(written, proved[..<written.len()])
 }
 
-fn (w: mut BodyWorkspace)->presence_change(place: ReferencePlace, at: u32, how: How) {
+fn (w: mut BodyWorkspace)->presence_change(place: ReferencePlace, at: u32, end: u32, how: How) {
     if how.read() {
         return
     }
     w.decls[usize(place.local)].noted = true
+    // A compound assignment keeps what was narrowed: it writes a value of
+    // the narrowed type.
+    if w.presence.compound {
+        return
+    }
+    var kind: ?VariantEndKind = null
+    match how {
+        How.Assigned => kind = VariantEndKind.Assigned
+        How.BorrowedMut, How.LoopMut => kind = VariantEndKind.BorrowedMut
+        How.BorrowedArrow => kind = VariantEndKind.BorrowedArrow
+        How.Named => kind = VariantEndKind.Named
+        _ => {}
+    }
+    if kind != null {
+        w.moves->end_notes(
+            usize(place.local),
+            place.path,
+            VariantEnd{ at: at, end: end, kind: kind },
+        )
+    }
     if w.presence.roots.contains(place.local) {
         w.presence.changes->push(PresenceChange{ place: place.clone(), at: at })
     }
@@ -982,6 +1028,19 @@ fn (w: mut BodyWorkspace)->default_payload(
             "remove `??` and what follows it",
         )
         item = checked::ERR
+    } else if !ty.is_optional() && !ty.is_union() && w.payload_narrowing(out, optional) != null {
+        let note: ?FlowNote = w.payload_narrowing(out, optional)
+        if note == null {
+            panic("a narrowing gone")
+        }
+        diags->add(
+            src,
+            b.at,
+            "not-optional",
+            "`${source_of(src, arena, b.lhs)}` is ${diag::an(input.type_text(ty))} here: ${why_narrowed(src, note)}, so `??` has nothing to default",
+            "remove `??` and what follows it",
+        )
+        item = checked::ERR
     } else {
         // Zig moves an owner on the left into the value of `??`. A call's
         // result is a new owner, which nothing else holds.
@@ -995,6 +1054,7 @@ fn (w: mut BodyWorkspace)->default_payload(
     // The fallback may run. Its writes end proofs, but its new proofs
     // cannot reach the continuation unless the present path has them too.
     w.moves->branch_start(w.decls.len())
+    w->notes_branch_start()
     w.moves->arm_start()
     w.frames->push(CheckFrame.DefaultValue{ optional: optional, item: item, at: b.at })
     w.frames->push(CheckFrame.Expr{ node: b.rhs, hint: item, cond: false })
@@ -1012,6 +1072,7 @@ fn (w: mut BodyWorkspace)->finish_default(
             let skipped = Unset{ kind: UnsetKind.NoElse, at: frame.at, .. }
             w.moves->arm_end(skipped)
             w.moves->branch_end(skipped, null)
+            w->notes_skip_end()
             if out.expr(alt).type == checked::ERR || frame.item == checked::ERR {
                 return w->err(mut out)
             }
@@ -1054,6 +1115,11 @@ fn (w: mut BodyWorkspace)->given_presence(
         checked::ExprKind.Wrap => {
             w.moves.flows[decl].non_null = NonNull{ at: at, kind: kind }
             w.decls[decl].noted = true
+            if kind == NonNullKind.Declared {
+                w->given_note(decl, at, at, NoteBy.Declared)
+            } else {
+                w->given_note(decl, at, at, NoteBy.Assigned)
+            }
         }
         _ => {}
     }
@@ -1261,13 +1327,25 @@ fn (w: mut BodyWorkspace)->optional_member(
     return null
 }
 
-fn (input: BodyInput).presence_argument_hint(
+fn (w: BodyWorkspace).presence_argument_hint(
+    src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     arg: ast::ExprRef,
     param: checked::Type,
 ) ?checked::Type {
     if input.copy_optional(param) {
         return param
+    }
+    // An optional local given where what it holds goes: read proved, it
+    // is that; else the read reports why no test narrows it (Zig's
+    // `notNarrowed`).
+    let local: ?usize = w.note_local(src, arena, arg)
+    if local != null {
+        let t: checked::Type = w.decls[local].type
+        if t.is_optional() && t.item() == param {
+            return param
+        }
     }
     return arg_hint(arena, arg, param)
 }
@@ -1300,6 +1378,24 @@ fn (w: mut BodyWorkspace)->unproved_member(
         _ => read = false
     }
     let local: ?usize = w.unnoted_local(src, arena, object)
+    if read && local == null && t.is_optional() {
+        let noted: ?usize = w.note_local(src, arena, object)
+        if noted != null {
+            let p = ReferencePlace{ local: u32(noted), path: List<checked::PathStep>.new() }
+            match w.not_narrowed(
+                src,
+                arena,
+                input,
+                object,
+                w.note_outside_operands(p),
+                t,
+                mut diags,
+            ) {
+                NoteFound.Note => return null
+                _ => {}
+            }
+        }
+    }
     if !read || local == null || !(t.is_optional() || t.is_union()) {
         w.refused = input.field_gap(t)
         return BodyError.OutsideSlice
@@ -1386,7 +1482,19 @@ fn (w: BodyWorkspace).unnoted_local(
 // isn't narrowed. Only where Zig's earlier checks of the place pass:
 // a `var` that takes the value or a number, and no type spelled through
 // an alias.
+fn (w: BodyWorkspace).assigned_value(arena: ast::Arena, e: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
+    if parent != null {
+        match parent {
+            CheckFrame.Assign => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
 fn (w: BodyWorkspace).assigned_optional(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -1418,9 +1526,11 @@ fn (w: BodyWorkspace).assigned_optional(
         || d.writable_in != null
         || d.type != t.item()
         || (op != null && (!t.item().is_number() || input.operators.len() != 0))
-        || w.unnoted_local(src, arena, e) == null
     ) {
         return false
+    }
+    if w.unnoted_local(src, arena, e) == null {
+        return w.local_not_narrowed(out, src, arena, input, e, local, t, mut diags)
     }
     let place: String = source_of(src, arena, a.place)
     let symbol: String
@@ -1444,6 +1554,7 @@ fn (w: BodyWorkspace).assigned_optional(
 // `!=`, `&&` and `||`: an optional that may be null, with no test to
 // explain why it isn't narrowed here.
 fn (w: BodyWorkspace).optional_operand(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -1458,9 +1569,14 @@ fn (w: BodyWorkspace).optional_operand(
         || op == ast::BinOp.Ne
         || op == ast::BinOp.And
         || op == ast::BinOp.Or
-        || w.unnoted_local(src, arena, side) == null
     ) {
         return false
+    }
+    if w.unnoted_local(src, arena, side) == null {
+        let local: ?usize = w.note_local(src, arena, side)
+        return (
+            local != null && w.local_not_narrowed(out, src, arena, input, side, local, t, mut diags)
+        )
     }
     let x: String = source_of(src, arena, side)
     let sym: String = op.symbol()

@@ -1,0 +1,1117 @@
+// Flow notes (Zig's `flow.Note` and `notNarrowed`): what the code being
+// checked knows of an optional that a test, a match arm, a starting value
+// or an assignment narrowed, or why none does, for the error at a use
+// where only what it holds can go. The proofs themselves stay on
+// `Flow.non_null` and `present_fields`; notes only explain. Each local's
+// notes are a chain on its flow, newest first, which branch snapshots
+// share. Where paths meet their chains join, and the end of the `if` or
+// `match` resolves the join as Zig's `branchesEnd` does. A loop's flow,
+// which Zig walks until it settles, is not followed: what a loop changed
+// is an unknown note, and a use it reaches is refused.
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+enum NoteKind implements std::Equality {
+    // Not null here.
+    Narrowed,
+    // After an `if` or a `match` that narrows it on some paths only.
+    Partial,
+    // After an `if` that narrows it in a block.
+    AfterBlock,
+    // After `&&` or `||`, which narrows it on the right.
+    AfterOperand,
+    // Where the test shows it is null.
+    NullHere,
+    // Where the test doesn't show whether it is null.
+    MaybeNull,
+    // Paths that met here, `prev` and `right`, before their branch ends.
+    Join,
+    // A flow the port doesn't follow, as a loop's: no older note holds.
+    Unknown,
+}
+
+enum NoteBy implements std::Equality {
+    Tested,
+    Assigned,
+    Declared,
+    Matched,
+}
+
+enum AfterKind implements std::Equality {
+    If,
+    Match,
+}
+
+// The `if` or `match` after which a note holds, by the offset of its
+// keyword.
+struct NoteAfter {
+    at: u32,
+    kind: AfterKind,
+}
+
+struct FlowNote {
+    serial: u32,
+    kind: NoteKind,
+    by: NoteBy = NoteBy.Tested,
+    // The place from the local: empty for the local itself.
+    path: List<checked::PathStep> = List<checked::PathStep>.new(),
+    // The test, the place assigned or the starting value, by its span.
+    start: u32 = 0,
+    end: u32 = 0,
+    // The test is `x == null`.
+    eq: bool = false,
+    ended: ?VariantEnd = null,
+    after: ?NoteAfter = null,
+    prev: ?u32 = null,
+    right: ?u32 = null,
+}
+
+// A place tested for null, and the test.
+struct NoteTested {
+    place: ReferencePlace,
+    start: u32,
+    end: u32,
+    eq: bool,
+    by: NoteBy = NoteBy.Tested,
+}
+
+// What a condition shows of the places it tests, where it holds and where
+// it fails (Zig's `Tests`).
+struct NoteTests {
+    some_true: List<NoteTested> = List<NoteTested>.new(),
+    some_false: List<NoteTested> = List<NoteTested>.new(),
+    none_true: List<NoteTested> = List<NoteTested>.new(),
+    none_false: List<NoteTested> = List<NoteTested>.new(),
+    all: List<NoteTested> = List<NoteTested>.new(),
+}
+
+// What the newest note on a place says at a use.
+enum NoteFound {
+    // No note: Zig's plain diagnostic applies.
+    Nothing,
+    // A narrowing holds here; the use is not of a null.
+    Live,
+    // A flow this port doesn't follow.
+    Unknown,
+    Note {
+        note: FlowNote,
+    },
+}
+
+fn (m: mut MoveState)->push_note(local: usize, note: own FlowNote) {
+    var n: FlowNote = own note
+    n.serial = m.note_serial
+    m.note_serial += 1
+    n.prev = m.flows[local].note
+    m.flows[local].note = u32(m.notes.len())
+    m.notes->push(own n)
+}
+
+// Where two paths meet.
+fn (m: mut MoveState)->join_notes(a: ?u32, b: ?u32) ?u32 {
+    if a == b {
+        return a
+    }
+    let id = u32(m.notes.len())
+    m.notes->push(FlowNote{ serial: m.note_serial, kind: NoteKind.Join, prev: a, right: b, .. })
+    m.note_serial += 1
+    return id
+}
+
+fn contains_tested(list: []NoteTested, p: ReferencePlace) bool {
+    for x in list {
+        if x.place.same_presence(p) {
+            return true
+        }
+    }
+    return false
+}
+
+fn unite_tested(a: []NoteTested, b: []NoteTested) List<NoteTested> {
+    var out: List<NoteTested> = a.clone()
+    for x in b {
+        if !contains_tested(a, x.place) {
+            out->push(x.clone())
+        }
+    }
+    return out
+}
+
+fn intersect_tested(a: []NoteTested, b: []NoteTested) List<NoteTested> {
+    var out = List<NoteTested>.new()
+    for x in a {
+        if contains_tested(b, x.place) {
+            out->push(x.clone())
+        }
+    }
+    return out
+}
+
+// What the checked condition `id` shows (Zig's `testIn`, `notOf` and
+// `logicAfter`). A test of a value that isn't a place narrows nothing.
+fn (w: BodyWorkspace).note_tests(out: checked::Bodies, id: checked::ExprId) NoteTests {
+    let kind: checked::ExprKind = out.expr(id).kind
+    match kind {
+        checked::ExprKind.Not => {
+            let t: NoteTests = w.note_tests(out, kind.operand)
+            return NoteTests{
+                some_true: t.some_false.clone(),
+                some_false: t.some_true.clone(),
+                none_true: t.none_false.clone(),
+                none_false: t.none_true.clone(),
+                all: t.all.clone(),
+            }
+        }
+        checked::ExprKind.Binary => {
+            if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
+                let a: NoteTests = w.note_tests(out, kind.lhs)
+                let b: NoteTests = w.note_tests(out, kind.rhs)
+                if kind.op == ast::BinOp.And {
+                    return NoteTests{
+                        some_true: unite_tested(a.some_true, b.some_true),
+                        some_false: intersect_tested(a.some_false, b.some_false),
+                        none_true: unite_tested(a.none_true, b.none_true),
+                        none_false: intersect_tested(a.none_false, b.none_false),
+                        all: unite_tested(a.all, b.all),
+                    }
+                }
+                return NoteTests{
+                    some_true: intersect_tested(a.some_true, b.some_true),
+                    some_false: unite_tested(a.some_false, b.some_false),
+                    none_true: intersect_tested(a.none_true, b.none_true),
+                    none_false: unite_tested(a.none_false, b.none_false),
+                    all: unite_tested(a.all, b.all),
+                }
+            }
+        }
+        _ => {}
+    }
+    let span: ?u64 = w.presence.test_spans.get(id.index)
+    let t: ?PresenceTest = presence_test(out, id)
+    if span == null || t == null {
+        return NoteTests{ .. }
+    }
+    let p: ?ReferencePlace = w.presence_place(out, t.value)
+    if p == null {
+        return NoteTests{ .. }
+    }
+    let start = u32(span >> 32)
+    let end = u32(span & 0xffffffff)
+    let eq: bool = !t.present_when
+    let one = NoteTested{ place: p.clone(), start: start, end: end, eq: eq, .. }
+    if p.error_of() {
+        // `x.error`: where it is null, `x` is the value.
+        let x = NoteTested{
+            place: ReferencePlace{ local: p.local, path: List<checked::PathStep>.new() },
+            start: start,
+            end: end,
+            eq: eq,
+            ..
+        }
+        let err = List<NoteTested>.from([one.clone()])
+        let value = List<NoteTested>.from([x.clone()])
+        let both = List<NoteTested>.from([one.clone(), x.clone()])
+        if !eq {
+            return NoteTests{
+                some_true: err.clone(),
+                some_false: value.clone(),
+                none_true: value.clone(),
+                none_false: err.clone(),
+                all: own both,
+            }
+        }
+        return NoteTests{
+            some_true: value.clone(),
+            some_false: err.clone(),
+            none_true: err.clone(),
+            none_false: value.clone(),
+            all: own both,
+        }
+    }
+    let list = List<NoteTested>.from([own one])
+    if !eq {
+        return NoteTests{ some_true: list.clone(), none_false: list.clone(), all: list.clone(), .. }
+    }
+    return NoteTests{ some_false: list.clone(), none_true: list.clone(), all: list.clone(), .. }
+}
+
+fn (t: NoteTests).some(holds: bool) List<NoteTested> {
+    if holds {
+        return t.some_true.clone()
+    }
+    return t.some_false.clone()
+}
+
+fn (t: NoteTests).none(holds: bool) List<NoteTested> {
+    if holds {
+        return t.none_true.clone()
+    }
+    return t.none_false.clone()
+}
+
+fn (x: NoteTested).tested_note(kind: NoteKind) FlowNote {
+    return FlowNote{
+        serial: 0,
+        kind: kind,
+        by: x.by,
+        path: x.place.path.clone(),
+        start: x.start,
+        end: x.end,
+        eq: x.eq,
+        ..
+    }
+}
+
+// Zig's `enter`: the notes for the code where `t` holds (`holds`) or fails.
+fn (w: mut BodyWorkspace)->enter_notes(t: NoteTests, holds: bool) {
+    let some: List<NoteTested> = t.some(holds)
+    let none: List<NoteTested> = t.none(holds)
+    w.moves->declared(w.decls.len())
+    for x in t.all {
+        if !contains_tested(some, x.place) && !contains_tested(none, x.place) {
+            w.moves->push_note(usize(x.place.local), x.tested_note(NoteKind.MaybeNull))
+        }
+    }
+    for x in none {
+        w.moves->push_note(usize(x.place.local), x.tested_note(NoteKind.NullHere))
+    }
+    for x in some {
+        w.moves->push_note(usize(x.place.local), x.tested_note(NoteKind.Narrowed))
+    }
+}
+
+// Ends each note on what `written`, a place of the local `local`, holds:
+// an assignment, or a borrow with `mut` or `->` (Zig's `endNarrowing`).
+// The chain is copied from its newest note down to the oldest it ends,
+// since branch snapshots share it.
+fn (m: mut MoveState)->end_notes(local: usize, written: []checked::PathStep, end: VariantEnd) {
+    var ids = List<u32>.new()
+    var link: ?u32 = m.flows[local].note
+    var deepest: ?usize = null
+    for link != null {
+        let n: FlowNote = m.notes[usize(link)]
+        if n.kind == NoteKind.Join || n.kind == NoteKind.Unknown {
+            break
+        }
+        ids->push(link)
+        if (
+            (n.kind == NoteKind.Narrowed || n.kind == NoteKind.NullHere)
+            && n.ended == null
+            && presence_prefix(written, n.path)
+        ) {
+            deepest = ids.len()
+        }
+        link = n.prev
+    }
+    if deepest == null {
+        return
+    }
+    var below: ?u32 = m.notes[usize(ids[deepest - 1])].prev
+    var k: usize = deepest
+    for k > 0 {
+        k -= 1
+        var n: FlowNote = m.notes[usize(ids[k])].clone()
+        if (
+            (n.kind == NoteKind.Narrowed || n.kind == NoteKind.NullHere)
+            && n.ended == null
+            && presence_prefix(written, n.path)
+        ) {
+            n.ended = end
+        }
+        n.prev = below
+        below = u32(m.notes.len())
+        m.notes->push(own n)
+    }
+    m.flows[local].note = below
+}
+
+// The notes of a path through a branch, oldest first: the chain from `head`.
+fn (m: MoveState).chain(head: ?u32) List<u32> {
+    var ids = List<u32>.new()
+    var link: ?u32 = head
+    for link != null {
+        ids->push(link)
+        link = m.notes[usize(link)].prev
+    }
+    ids->reverse()
+    return ids
+}
+
+// The heads of the paths a join met, in the order they arrived.
+fn (m: MoveState).leaves(head: ?u32) List<?u32> {
+    var out = List<?u32>.new()
+    var todo = List<?u32>.from([head])
+    for let next = todo->pop() {
+        if next != null && m.notes[usize(next)].kind == NoteKind.Join {
+            todo->push(m.notes[usize(next)].right)
+            todo->push(m.notes[usize(next)].prev)
+            continue
+        }
+        out->push(next)
+    }
+    return out
+}
+
+fn (m: MoveState).live_count(ids: []u32, path: []checked::PathStep) u32 {
+    var n: u32 = 0
+    for id in ids {
+        let x: FlowNote = m.notes[usize(id)]
+        if x.kind == NoteKind.Narrowed && x.ended == null && same_presence_path(x.path, path) {
+            n += 1
+        }
+    }
+    return n
+}
+
+// The serial, at the start of an `if` or `match`, from which its notes are
+// new.
+fn (w: mut BodyWorkspace)->notes_branch_start() {
+    w.presence.note_branches->push(w.moves.note_serial)
+}
+
+// Zig's `branchesEnd` for each local, after `branch_end` joined the paths:
+// `narrowed` is what the conditions narrowed in the blocks they guard,
+// `pending` what the last one narrowed where it fails, and `falls` whether
+// that path reaches the code after.
+fn (w: mut BodyWorkspace)->notes_branch_end(
+    after: NoteAfter,
+    narrowed: []NoteTested,
+    pending: []NoteTested,
+    falls: bool,
+) {
+    let start: ?u32 = w.presence.note_branches->pop()
+    if start == null {
+        panic("a branch end without its start")
+    }
+    w.moves->declared(w.decls.len())
+    for i in 0..<w.moves.flows.len() {
+        w->resolve_notes(i, start, after, narrowed, pending, falls)
+    }
+}
+
+fn (w: mut BodyWorkspace)->resolve_notes(
+    i: usize,
+    start: u32,
+    after: NoteAfter,
+    narrowed: []NoteTested,
+    pending: []NoteTested,
+    falls: bool,
+) {
+    let head: ?u32 = w.moves.flows[i].note
+    var mine = false
+    for x in narrowed {
+        mine = mine || usize(x.place.local) == i
+    }
+    for x in pending {
+        mine = mine || usize(x.place.local) == i
+    }
+    if (head == null || w.moves.notes[usize(head)].serial < start) && !mine {
+        return
+    }
+    let leaves: List<?u32> = w.moves.leaves(head)
+    var paths = List<List<u32>>.new()
+    for leaf in leaves {
+        paths->push(w.moves.chain(leaf))
+    }
+    // A path through code whose flow isn't followed leaves nothing known.
+    for p in paths {
+        for id in p {
+            if (
+                w.moves.notes[usize(id)].kind == NoteKind.Unknown
+                && w.moves.notes[usize(id)].serial >= start
+            ) {
+                w.moves.flows[i].note = null
+                w.moves->push_note(i, FlowNote{ serial: 0, kind: NoteKind.Unknown, .. })
+                return
+            }
+        }
+    }
+    // The notes from before, with what any path ended ended.
+    var below: ?u32 = null
+    if paths.len() != 0 {
+        for id in paths[0] {
+            var n: FlowNote = w.moves.notes[usize(id)].clone()
+            if n.serial >= start {
+                break
+            }
+            if n.ended == null {
+                for p in paths {
+                    for other in p {
+                        let o: FlowNote = w.moves.notes[usize(other)]
+                        if o.serial == n.serial && o.ended != null && n.ended == null {
+                            n.ended = o.ended
+                        }
+                    }
+                }
+            }
+            n.prev = below
+            below = u32(w.moves.notes.len())
+            w.moves.notes->push(own n)
+        }
+    }
+    w.moves.flows[i].note = below
+    for x in narrowed {
+        if usize(x.place.local) == i {
+            w.moves->push_note(i, x.tested_note(NoteKind.AfterBlock))
+        }
+    }
+    if paths.len() == 1 && falls {
+        for id in paths[0] {
+            let n: FlowNote = w.moves.notes[usize(id)].clone()
+            if n.serial >= start && n.kind != NoteKind.Narrowed {
+                w.moves->push_note(i, own n)
+            }
+        }
+    } else if falls {
+        for x in pending {
+            if usize(x.place.local) == i {
+                w.moves->push_note(i, x.tested_note(NoteKind.MaybeNull))
+            }
+        }
+    }
+    // Each place a path narrows, as far as every path narrows it.
+    var seen = List<List<checked::PathStep>>.new()
+    for p in paths {
+        for id in p {
+            let n: FlowNote = w.moves.notes[usize(id)]
+            if n.serial < start || n.kind != NoteKind.Narrowed {
+                continue
+            }
+            var known = false
+            for s in seen {
+                known = known || same_presence_path(s, n.path)
+            }
+            if !known {
+                seen->push(n.path.clone())
+                w->narrow_after(i, start, after, paths, n.path.clone())
+            }
+        }
+    }
+}
+
+// Zig's `narrowAfter`, outside loops.
+fn (w: mut BodyWorkspace)->narrow_after(
+    i: usize,
+    start: u32,
+    after: NoteAfter,
+    paths: []List<u32>,
+    path: []checked::PathStep,
+) {
+    let have: u32 = w.moves.live_count(w.moves.chain(w.moves.flows[i].note), path)
+    var least: ?u32 = null
+    var any: ?u32 = null
+    var ended: ?u32 = null
+    var bare = false
+    var inside = false
+    var assigned = false
+    for p in paths {
+        let live: u32 = w.moves.live_count(p, path)
+        var last: ?u32 = null
+        for id in p {
+            let n: FlowNote = w.moves.notes[usize(id)]
+            if (
+                n.serial >= start && n.kind == NoteKind.Narrowed && same_presence_path(n.path, path)
+            ) {
+                last = id
+            }
+        }
+        if least == null || live < least {
+            least = live
+        }
+        if last != null {
+            let l: FlowNote = w.moves.notes[usize(last)]
+            any = last
+            if l.after != null || l.by != NoteBy.Tested {
+                inside = true
+            }
+            if l.by != NoteBy.Tested && l.by != NoteBy.Matched && l.ended == null {
+                assigned = true
+            }
+        }
+        if live > have {
+            continue
+        }
+        if last != null && w.moves.notes[usize(last)].ended != null {
+            ended = last
+        } else {
+            bare = true
+        }
+    }
+    if any == null || least == null {
+        return
+    }
+    let from: FlowNote = w.moves.notes[usize(any)].clone()
+    let by: NoteBy
+    if assigned {
+        by = NoteBy.Assigned
+    } else {
+        by = NoteBy.Tested
+    }
+    if least > have {
+        for _ in have..<least {
+            w.moves->push_note(
+                i,
+                FlowNote{
+                    serial: 0,
+                    kind: NoteKind.Narrowed,
+                    by: by,
+                    path: List<checked::PathStep>.from(path),
+                    start: from.start,
+                    end: from.end,
+                    eq: from.eq,
+                    after: after,
+                    ..
+                },
+            )
+        }
+    } else if !bare && ended != null {
+        let n: FlowNote = w.moves.notes[usize(ended)].clone()
+        w.moves->push_note(i, own n)
+    } else if inside {
+        w.moves->push_note(
+            i,
+            FlowNote{
+                serial: 0,
+                kind: NoteKind.Partial,
+                by: by,
+                path: List<checked::PathStep>.from(path),
+                start: from.start,
+                end: from.end,
+                eq: from.eq,
+                after: after,
+                ..
+            },
+        )
+    }
+}
+
+// The end of an `if`: what its conditions narrow in their blocks, and
+// where the last one fails.
+fn (w: mut BodyWorkspace)->notes_if_end(
+    out: checked::Bodies,
+    conds: []checked::ExprId,
+    has_else: bool,
+    at: u32,
+) {
+    var narrowed = List<NoteTested>.new()
+    var pending = List<NoteTested>.new()
+    for c in conds {
+        for x in pending {
+            narrowed->push(x.clone())
+        }
+        let t: NoteTests = w.note_tests(out, c)
+        for x in t.some_true {
+            narrowed->push(x.clone())
+        }
+        pending = t.some_false.clone()
+    }
+    if has_else {
+        for x in pending {
+            narrowed->push(x.clone())
+        }
+        pending = List<NoteTested>.new()
+    }
+    w->notes_branch_end(NoteAfter{ at: at, kind: AfterKind.If }, narrowed, pending, !has_else)
+}
+
+fn (w: mut BodyWorkspace)->notes_match_end(at: u32) {
+    w->notes_branch_end(NoteAfter{ at: at, kind: AfterKind.Match }, [], [], false)
+}
+
+// An arm of a `match` on the optional local `local` that takes only its
+// values narrows it; one that takes only `null` shows it null.
+fn (w: mut BodyWorkspace)->match_arm_notes(local: usize, at: u32, values: bool, null_: bool) {
+    if values == null_ {
+        return
+    }
+    let kind: NoteKind
+    if values {
+        kind = NoteKind.Narrowed
+    } else {
+        kind = NoteKind.NullHere
+    }
+    w.moves->declared(w.decls.len())
+    w.moves->push_note(
+        local,
+        FlowNote{ serial: 0, kind: kind, by: NoteBy.Matched, start: at, end: at, .. },
+    )
+}
+
+// After `l && r` or `l || r`, what `l` narrowed on the right only.
+fn (w: mut BodyWorkspace)->notes_after_operand(
+    out: checked::Bodies,
+    left: checked::ExprId,
+    and_: bool,
+) {
+    let t: NoteTests = w.note_tests(out, left)
+    w.moves->declared(w.decls.len())
+    for x in t.some(and_) {
+        w.moves->push_note(usize(x.place.local), x.tested_note(NoteKind.AfterOperand))
+    }
+}
+
+// A starting value or an assignment that isn't null narrows the local.
+fn (w: mut BodyWorkspace)->given_note(decl: usize, start: u32, end: u32, by: NoteBy) {
+    w.moves->push_note(
+        decl,
+        FlowNote{ serial: 0, kind: NoteKind.Narrowed, by: by, start: start, end: end, .. },
+    )
+}
+
+// The end of the right side of `??`, which may not run: a path that met
+// another is not followed.
+fn (w: mut BodyWorkspace)->notes_skip_end() {
+    let start: ?u32 = w.presence.note_branches->pop()
+    if start == null {
+        panic("a branch end without its start")
+    }
+    for i in 0..<w.moves.flows.len() {
+        let head: ?u32 = w.moves.flows[i].note
+        if head != null && w.moves.notes[usize(head)].kind == NoteKind.Join {
+            w.moves->push_note(i, FlowNote{ serial: 0, kind: NoteKind.Unknown, .. })
+        }
+    }
+}
+
+// A loop starts: what it changes is not followed.
+fn (w: mut BodyWorkspace)->notes_loop_start() {
+    w.presence.note_loops->push(w.moves.note_serial)
+}
+
+fn (w: mut BodyWorkspace)->notes_loop_end() {
+    let start: ?u32 = w.presence.note_loops->pop()
+    if start == null {
+        panic("a loop end without its start")
+    }
+    for i in 0..<w.moves.flows.len() {
+        let head: ?u32 = w.moves.flows[i].note
+        if head != null && w.moves.notes[usize(head)].serial >= start {
+            w.moves->push_note(i, FlowNote{ serial: 0, kind: NoteKind.Unknown, .. })
+        }
+    }
+}
+
+// Zig's search in `notNarrowed`: the newest note on the place `p` here,
+// counting what the left side of an open `&&` or `||` shows its right.
+fn (w: BodyWorkspace).note_on(out: checked::Bodies, p: ReferencePlace) NoteFound {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Binary => {
+                match frame.turn {
+                    BinaryTurn.LogicRight => {
+                        let t: NoteTests = w.note_tests(out, frame.turn.left)
+                        let holds: bool = frame.binary.op == ast::BinOp.And
+                        for x in t.some(holds) {
+                            if x.place.same_presence(p) {
+                                return NoteFound.Live
+                            }
+                        }
+                        for x in t.none(holds) {
+                            if x.place.same_presence(p) {
+                                return NoteFound.Note{ note: x.tested_note(NoteKind.NullHere) }
+                            }
+                        }
+                        for x in t.all {
+                            if x.place.same_presence(p) {
+                                return NoteFound.Note{ note: x.tested_note(NoteKind.MaybeNull) }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            CheckFrame.Scope => break
+            _ => {}
+        }
+    }
+    return w.note_in_flow(p)
+}
+
+// `note_on` where no checked operand is at hand: an open `&&` or `||`
+// would need its left side's tests.
+fn (w: BodyWorkspace).note_outside_operands(p: ReferencePlace) NoteFound {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Binary => {
+                match frame.turn {
+                    BinaryTurn.LogicRight => return NoteFound.Unknown
+                    _ => {}
+                }
+            }
+            CheckFrame.Scope => break
+            _ => {}
+        }
+    }
+    return w.note_in_flow(p)
+}
+
+fn (w: BodyWorkspace).note_in_flow(p: ReferencePlace) NoteFound {
+    let i = usize(p.local)
+    if i >= w.moves.flows.len() {
+        return NoteFound.Nothing
+    }
+    var link: ?u32 = w.moves.flows[i].note
+    for link != null {
+        let n: FlowNote = w.moves.notes[usize(link)]
+        if n.kind == NoteKind.Join || n.kind == NoteKind.Unknown {
+            return NoteFound.Unknown
+        }
+        link = n.prev
+        if !same_presence_path(n.path, p.path) {
+            continue
+        }
+        if n.kind == NoteKind.Narrowed && n.ended == null {
+            return NoteFound.Live
+        }
+        if n.kind == NoteKind.NullHere && n.ended != null {
+            continue
+        }
+        return NoteFound.Note{ note: n.clone() }
+    }
+    return NoteFound.Nothing
+}
+
+// The live narrowing of `p` here, for why it is never null (Zig's
+// `narrowedBy`).
+fn (w: BodyWorkspace).narrowed_by(p: ReferencePlace) ?FlowNote {
+    let i = usize(p.local)
+    if i >= w.moves.flows.len() {
+        return null
+    }
+    var link: ?u32 = w.moves.flows[i].note
+    for link != null {
+        let n: FlowNote = w.moves.notes[usize(link)]
+        if n.kind == NoteKind.Join || n.kind == NoteKind.Unknown {
+            return null
+        }
+        link = n.prev
+        if n.kind == NoteKind.Narrowed && n.ended == null && same_presence_path(n.path, p.path) {
+            return n.clone()
+        }
+    }
+    return null
+}
+
+fn (a: NoteAfter).word() String {
+    match a.kind {
+        AfterKind.If => return "`if`"
+        AfterKind.Match => return "`match`"
+    }
+}
+
+// Why the narrowing `n` holds, for a message (Zig's `whyNarrowed`).
+fn why_narrowed(src: diag::Source, n: FlowNote) String {
+    let line: u32 = src.line_col(n.start).line
+    let after: ?NoteAfter = n.after
+    if after != null {
+        let at: u32 = src.line_col(after.at).line
+        if n.by == NoteBy.Assigned {
+            return "every path through the ${after.word()} on line ${at} that reaches this line leaves it with a value"
+        }
+        return "the ${after.word()} on line ${at} leaves when it is null"
+    }
+    match n.by {
+        NoteBy.Tested => return "`${note_test_text(src, n)}` on line ${line} narrowed it"
+        NoteBy.Matched => {
+            return "this arm of the `match` on line ${line} takes it only where it isn't null"
+        }
+        NoteBy.Assigned => return "the assignment on line ${line} gave it a value"
+        NoteBy.Declared => return "it is declared with a value on line ${line}"
+    }
+}
+
+// The narrowing `n`, for a message (Zig's `narrowingText`); `x` is the
+// place's text.
+fn narrowing_text(src: diag::Source, n: FlowNote, x: String) String {
+    let line: u32 = src.line_col(n.start).line
+    let after: ?NoteAfter = n.after
+    if after != null {
+        let at: u32 = src.line_col(after.at).line
+        if n.by == NoteBy.Assigned {
+            return "the narrowing after the ${after.word()} on line ${at}, which leaves `${x}` with a value on every path that reaches the code after"
+        }
+        return "the narrowing after the ${after.word()} on line ${at}, which leaves when `${x}` is null"
+    }
+    match n.by {
+        NoteBy.Tested => return "the narrowing by `${note_test_text(src, n)}` on line ${line}"
+        NoteBy.Matched => return "the narrowing by the arm of the `match` on line ${line}"
+        NoteBy.Assigned => return "the narrowing by the assignment on line ${line}"
+        NoteBy.Declared => return "the narrowing by the value it is declared with on line ${line}"
+    }
+}
+
+fn note_test_text(src: diag::Source, n: FlowNote) String {
+    return src.text[usize(n.start)..<usize(n.end)].clone()
+}
+
+// Zig's `notNarrowed` for the optional `e`, of type `t`, read at the place
+// `p` where only what it holds goes: the error that names why no test
+// narrows it here. `Nothing` leaves the plain diagnostic to the caller;
+// `Live` and `Unknown` leave the use to the caller's refusal.
+fn (w: BodyWorkspace).not_narrowed(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    found: NoteFound,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) NoteFound {
+    if !t.is_optional() {
+        return NoteFound.Unknown
+    }
+    let note: FlowNote
+    match found {
+        NoteFound.Note => note = found.note.clone()
+        _ => return found.clone()
+    }
+    let x: String = source_of(src, arena, e)
+    let at: u32 = arena.expr(e.strip_parens(arena)).start
+    let ty: String = input.type_text(t)
+    let guard: String = "if ${x} == null { ${w.guard_leave(input, x, "is null", "unexpected null")} }"
+    let line: u32 = src.line_col(note.start).line
+    let elsewhere: String = "test it where it is used, as in `if ${x} != null { … }`, or leave first: `${guard}`, then use `${x}`"
+    let how: String
+    if note.eq {
+        how = "holds"
+    } else {
+        how = "fails"
+    }
+    match note.kind {
+        NoteKind.Narrowed => {
+            let end: ?VariantEnd = note.ended
+            if end == null {
+                return NoteFound.Unknown
+            }
+            // The fix binds a copy of the value while it is narrowed.
+            let item: checked::Type = t.item()
+            if (
+                !input.types.is_plain(t)
+                || input.alias_targets.len() != 0
+                || !(item.is_number() || item == checked::BOOL)
+            ) {
+                return NoteFound.Unknown
+            }
+            let y: String = w.fresh_name(src, input, "y")
+            let m: u32 = src.line_col(end.at).line
+            diags->add(
+                src,
+                at,
+                "narrowing-ended",
+                "`${x}` may be null again here: ${variant_end_text(src, end)} ended ${narrowing_text(src, note, x)}",
+                "test it here, as in `${guard}`, then use `${x}`; or, to use its value from before line ${m}, bind it on an earlier line, while it is narrowed: `let ${y}: ${input.type_text(item)} = ${x}`",
+            )
+        }
+        NoteKind.Partial => {
+            let after: ?NoteAfter = note.after
+            if after == null {
+                return NoteFound.Unknown
+            }
+            let word: String = after.word()
+            let fix: String
+            if note.by == NoteBy.Assigned {
+                fix = "test it here, as in `${guard}`, then use `${x}`; or give it a value on every path through that ${word} that doesn't leave"
+            } else {
+                fix = "test it here, as in `${guard}`, then use `${x}`; or make every path through that ${word} that doesn't leave narrow it"
+            }
+            diags->add(
+                src,
+                at,
+                "maybe-null",
+                "`${x}` may be null here: some paths through the ${word} on line ${src.line_col(after.at).line} narrow it, but not every path that reaches this line",
+                own fix,
+            )
+        }
+        NoteKind.AfterBlock => {
+            diags->add(
+                src,
+                at,
+                "narrowing-scope",
+                "`${x}` is ${diag::an(ty)} here: `${note_test_text(src, note)}` on line ${line} narrows it only inside its `if`",
+                "use it inside that `if`, or test it here: `${guard}`, then use `${x}`",
+            )
+        }
+        NoteKind.AfterOperand => {
+            let op: String
+            if note.eq {
+                op = "||"
+            } else {
+                op = "&&"
+            }
+            diags->add(
+                src,
+                at,
+                "narrowing-scope",
+                "`${x}` is ${diag::an(ty)} here: `${note_test_text(src, note)}` on line ${line} narrows it only to the right of its `${op}`",
+                own elsewhere,
+            )
+        }
+        NoteKind.NullHere => {
+            if note.by == NoteBy.Matched {
+                diags->add(
+                    src,
+                    at,
+                    "null-here",
+                    "`${x}` is null here: this is the `null` arm of the `match` on line ${line}",
+                    "use it in an arm that takes its values, or where a test shows it isn't null, as inside `if ${x} != null { … }`",
+                )
+            } else {
+                diags->add(
+                    src,
+                    at,
+                    "null-here",
+                    "`${x}` is null here: this code runs only where `${note_test_text(src, note)}` on line ${line} ${how}",
+                    "use it where a test shows it isn't null: inside `if ${x} != null { … }`, or to the right of `${x} != null &&`",
+                )
+            }
+        }
+        NoteKind.MaybeNull => {
+            diags->add(
+                src,
+                at,
+                "maybe-null",
+                "`${x}` may be null here: this code also runs where `${note_test_text(src, note)}` on line ${line} ${how}",
+                own elsewhere,
+            )
+        }
+        _ => return NoteFound.Unknown
+    }
+    return found.clone()
+}
+
+// The local `e` names, when a note can be on it: a path of its own.
+fn (w: BodyWorkspace).note_local(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?usize {
+    let kind: ast::ExprKind = arena.expr(e.strip_parens(arena)).kind
+    let local: ?usize
+    match kind {
+        ast::ExprKind.Name => local = w.find_local(src, src.spelling(kind.text))
+        _ => return null
+    }
+    if local == null {
+        return null
+    }
+    let d: LocalDecl = w.decls[local]
+    if d.writable_in != null || d.alias != null || d.pull || d.locked != null {
+        return null
+    }
+    return local
+}
+
+// Zig's `notNarrowed` at a use of `e`, an optional of type `t` that a
+// place takes only what it holds of: whether a note explained it.
+fn (w: BodyWorkspace).use_not_narrowed(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    value: checked::ExprId,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let p: ?ReferencePlace = w.presence_place(out, value)
+    if p == null || !t.is_optional() {
+        return false
+    }
+    match w.not_narrowed(src, arena, input, e, w.note_on(out, p), t, mut diags) {
+        NoteFound.Note => return true
+        _ => return false
+    }
+}
+
+// As `use_not_narrowed`, for a use of the local `local`.
+fn (w: BodyWorkspace).local_not_narrowed(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    local: usize,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let p = ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() }
+    match w.not_narrowed(src, arena, input, e, w.note_on(out, p), t, mut diags) {
+        NoteFound.Note => return true
+        _ => return false
+    }
+}
+
+// The live narrowing that made `v`, a read of what a proved place holds,
+// for why it is never null.
+fn (w: BodyWorkspace).payload_narrowing(out: checked::Bodies, v: checked::ExprId) ?FlowNote {
+    var base: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = out.expr(base).kind
+        match kind {
+            checked::ExprKind.Payload => base = kind.operand
+            _ => break
+        }
+    }
+    let p: ?ReferencePlace = w.presence_place(out, base)
+    if p == null {
+        return null
+    }
+    return w.narrowed_by(p)
+}
+
+// Zig's compound assignment to an optional local no test narrows here:
+// it keeps a narrowing but can't make one. Only for a number literal
+// value, which has no diagnostics of its own to come first.
+fn (w: BodyWorkspace).compound_optional(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    a: ast::Assign,
+    local: usize,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let op: ?ast::BinOp = a.op
+    let t: checked::Type = w.decls[local].type
+    if op == null || !t.is_optional() || w.proved(out, local, a.op_start) {
+        return false
+    }
+    match arena.expr(a.value.strip_parens(arena)).kind {
+        ast::ExprKind.Int => {}
+        _ => return false
+    }
+    let target: ast::ExprRef = a.target
+    let found: NoteFound
+    if w.unnoted_local(src, arena, target) == null {
+        found = w.note_on(
+            out,
+            ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
+        )
+    } else {
+        found = NoteFound.Nothing
+    }
+    match found {
+        NoteFound.Nothing => {}
+        NoteFound.Note => {
+            match w.not_narrowed(src, arena, input, target, found, t, mut diags) {
+                NoteFound.Note => return true
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    let place: String = source_of(src, arena, target)
+    let symbol: String = "${op.symbol()}="
+    let need: String
+    if op.is_integer_only() {
+        need = "an integer"
+    } else {
+        need = "a number"
+    }
+    diags->add(
+        src,
+        a.op_start,
+        "operand-type",
+        "`${symbol}` needs ${need}, but `${place}` is ${diag::an(input.type_text(t))}",
+        "test it for null first, as in `if ${place} == null { ${w.guard_leave(input, place, "is null", "unexpected null")} }`, then write `${place} ${symbol} ${source_of(src, arena, a.value)}`, which keeps it narrowed",
+    )
+    return true
+}
