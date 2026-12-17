@@ -44,6 +44,7 @@ def record(kova, source, work, cc, std, *, release=False, refused=False, mixed=F
     reference = work / 'reference'
     capture.rename(reference)
     capture.mkdir()
+
     # Only the request, image and aliases are inputs. Keep later sections out
     # of the file that the port opens before it runs.
     ksx = (work / 'seam/system-0.ksx').read_bytes()
@@ -160,6 +161,109 @@ def record_diagnostics(kova, root, cc):
         (work / 'stderr').write_bytes(run.stderr)
 
 
+def append(path, text):
+    with path.open('a') as f:
+        f.write(text)
+
+
+def record_origins(kova, cases, root, cc):
+    def prepare(key, original):
+        work = root / key
+        pkg = work / 'package'
+        shutil.copytree(cases / original, pkg, ignore=shutil.ignore_patterns('expected.txt', '*.test.kova', 'tests.txt'))
+        return work, pkg
+
+    def build(work, pkg, *, diagnoses, extra=''):
+        for folder in ('capture', 'seam', 'port-out', 'tmp'):
+            (work / folder).mkdir()
+        capture = work / 'capture'
+        env = dict(PATH='/usr/bin:/bin', CC=f'{cc}{extra}', HOME=str(work), TMPDIR=str(work / 'tmp'),
+                   RECORD_C_TOOL=str(capture), LC_ALL='C', KOVA_INTERNAL_NO_STD_PACK='1',
+                   KOVA_INTERNAL_SEAM_FIXTURES=str(work / 'seam'),
+                   KOVA_INTERNAL_CHECKED_BODIES=str(work / 'seam/bodies.tsv'),
+                   KOVA_INTERNAL_CORE_GRAPHS=str(work / 'seam/graphs.tsv'),
+                   KOVA_INTERNAL_CORE_GRAPH_ROWS=str(work / 'seam/graphs.rows'))
+        (work / 'environment').write_bytes(b'\0'.join(os.fsencode(f'{k}={v}') for k, v in env.items()))
+        ran = subprocess.run([kova, 'build', f'--out-dir={work / "zig-out"}', '.'], cwd=pkg,
+                             env=env, capture_output=True)
+        if (ran.returncode != 1 or ran.stdout or (capture / 'link.argv').exists()
+                or not (work / 'seam/core-0.ksc').is_file()
+                or any(marker.encode() not in ran.stderr for marker in diagnoses)):
+            raise SystemExit(f'{work.name}: expected pre-link diagnostics {diagnoses}: {ran}')
+        capture.rename(work / 'objects')
+        capture.mkdir()
+        (work / 'stderr').write_bytes(ran.stderr)
+
+    work, pkg = prepare('runtime-origins', 'err_c_name_runtime')
+    append(pkg / 'c.h', '''
+#ifdef LINK_NAMES_WITNESS
+void kova_free_alloc(void);
+void kova_panic(const char *, const char *);
+static inline int wrapped(void) {
+    kova_free_alloc();
+    kova_panic("side", "c.h");
+    return 4;
+}
+#else
+static inline int wrapped(void) { return 4; }
+#endif
+''')
+    names = pkg / 'src/names.kova'
+    names.write_text(names.read_text().replace('import c\n', 'import c\nimport dep\n'))
+    append(names, '''
+#c(never_blocks)
+fn main() {
+    foreign_name()
+    c::wrapped()
+    dep::value()
+}
+''')
+    append(pkg / 'kova.toml', '\n[deps]\ndep = { path = "local/dep" }\n')
+    dep = pkg / 'local/dep'
+    (dep / 'src').mkdir(parents=True)
+    (dep / 'kova.toml').write_text('name = "dep"\nversion = "0.1.0"\n\n[c]\nsources = ["dep.c"]\n')
+    (dep / 'c.h').write_text('int dep_value(void);\nvoid named_in_dep(void) __asm__("kova_load_fail");\n')
+    (dep / 'dep.c').write_text('void kova_inline_panic(void);\n'
+                               'int dep_value(void) { kova_inline_panic(); return 1; }\n')
+    (dep / 'src/value.kova').write_text('import c\n\n#c(never_blocks)\n'
+                                      'pub fn value() i32 {\n    return c::dep_value()\n}\n')
+    append(pkg / 'names.c', 'void competing_export(void) __asm__("kova_alloc");\n'
+           '__attribute__((weak)) void competing_export(void) {}\nint duplicate = 1;\n')
+    append(pkg / 'uses.c', 'void kova_copy_run_fail(void);\n'
+           'void use_declared_runtime(void) { kova_copy_run_fail(); }\n'
+           'int duplicate = 2;\n')
+    build(work, pkg, extra=' -DLINK_NAMES_WITNESS', diagnoses=(
+        'the C name of this export', 'the symbol `c.h` gives `counted`',
+        'the C kova compiles to call `c.h`', 'the C source `names.c` defines',
+        'the C source `uses.c` uses', 'the symbol `dep@0.1.0/c.h` gives `named_in_dep`',
+        'the C source `dep.c` uses'))
+
+    work, pkg = prepare('header-definitions', 'err_c_link_twice')
+    append(pkg / 'src/twice.kova', '\nfn main() {\n    doubled_bump()\n}\n')
+    append(pkg / 'c.h', '\nextern int declared_only;\n')
+    for name in ('a.c', 'b.c'):
+        append(pkg / 'vendor' / name, '\nint declared_only;\n')
+    build(work, pkg, diagnoses=('`c.h` defines `doubled` with a symbol',
+          '`c.h` defines `counter` with a symbol', '`c.h` declares it',
+          "the C file kova compiles to call `c.h`'s inline functions"))
+
+    work, pkg = prepare('export-dependencies', 'err_c_export_std_name')
+    angles = pkg / 'src/angles.kova'
+    angles.write_text('import c\n' + angles.read_text())
+    append(angles, '\n#c(never_blocks)\nfn main() {\n    call_dep()\n    c::keep_header()\n}\n')
+    append(pkg / 'kova.toml', '\n[c]\nsources = ["mine.c"]\n')
+    (pkg / 'c.h').write_text('int call_dep(void) { return 9; }\n'
+                             'static inline int keep_header(void) { return 1; }\n')
+    (pkg / 'mine.c').write_text('#include "c.h"\nint shared_count;\n')
+    dep = pkg / 'local/dep'
+    append(dep / 'kova.toml', '\n[c]\nsources = ["dep_a.c", "dep_b.c"]\n')
+    (dep / 'dep_a.c').write_text('int shared_count, dependency_count;\n')
+    (dep / 'dep_b.c').write_text('int dependency_count;\n')
+    build(work, pkg, diagnoses=('the C of `std::math`', 'the definition in `mine.c`',
+          'would reach this export', 'fix the local package at `local/dep`',
+          '`mine.c` defines `shared_count`'))
+
+
 root, kova, repo = map(Path, sys.argv[1:])
 if sys.platform == 'linux' and platform.machine() == 'x86_64':
     root.mkdir(parents=True)
@@ -176,3 +280,4 @@ if sys.platform == 'linux' and platform.machine() == 'x86_64':
     plain_package(plain, {'z.c': '__attribute__((weak)) int entry = 1;\n', 'a.c': 'int entry = 2;\n'})
     record(kova, plain, root / 'c-plain', cc, std)
     record_diagnostics(kova, root, cc)
+    record_origins(kova, repo / 'tests/cases/c-abi', root, cc)

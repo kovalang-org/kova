@@ -4,6 +4,7 @@
 import std
 import std::fs
 import kova_selfhost::c_table
+import kova_selfhost::checked
 import kova_selfhost::core
 import kova_selfhost::host
 import kova_selfhost::image
@@ -99,13 +100,73 @@ pub fn (program: SystemProgram).link_plain_package(
             }
         }
     }
-    var definitions: Map<String, List<usize>> = try program.plain_source_definitions(
-        manifest,
+    var packages = package::Packages{ .. }
+    let root: package::Package = manifest.package(false)
+    let c: package::Cbuild = package::c_build([root], manifest.dir, io)
+    packages->intern(own root)
+    let origins = LinkOrigins{ packages: own packages, c: own c, .. }
+    var aliases: link::ObjectNames = names.clone()
+    return try program.link_package(
+        origins,
+        checked::Module.new(),
+        [],
         machine,
+        flags,
+        fragments,
+        mut aliases,
+        env,
+        io,
+    )
+}
+
+/// Link with pre-link diagnostics. Package objects follow the source slots
+/// of `origins.c`, then the linked side slots of `origins.side_headers`.
+/// Header rows index `tables`; each source owner indexes `origins.packages`.
+/// `names` is the prepared namespace; the installed runtime keeps its names.
+/// Driver failures after these checks are still returned as raw tool results.
+pub fn (program: SystemProgram).link_package(
+    origins: LinkOrigins,
+    module: checked::Module,
+    tables: []c_table::Table,
+    machine: target::Target,
+    flags: Flags,
+    fragments: image::Packet<image::Image>,
+    names: mut link::ObjectNames,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!SystemLinkError {
+    try check_system_route(machine, flags)
+    if (
+        origins.c.sources.len() + origins.side_headers.len() != program.package_objects.len()
+        || origins.c.libs.len() != program.libraries.len()
+    ) {
+        return SystemLinkError.Unsupported
+    }
+    for i, lib in origins.c.libs {
+        if lib.name != program.libraries[i] {
+            return SystemLinkError.Unsupported
+        }
+    }
+    for h in module.header_rows() {
+        if usize(h.table) >= tables.len() {
+            return SystemLinkError.Unsupported
+        }
+    }
+    for h in origins.side_headers {
+        if usize(h) >= module.header_rows().len() {
+            return SystemLinkError.Unsupported
+        }
+    }
+    var definitions: Map<String, Definitions> = try program.check_runtime_names(
+        origins,
+        module,
+        tables,
+        machine,
+        mut names,
         io,
     )
     let object: List<u8> = try system_object(machine, fragments, names)
-    try program.check_plain_duplicates(manifest, object, mut definitions, io)
+    try program.check_duplicates(origins, module, tables, fragments, object, mut definitions, io)
     return try program.link_system_object(flags, fragments, object, env, io)
 }
 

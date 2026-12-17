@@ -1,126 +1,649 @@
-//! Pre-link C diagnostics for the single-package Linux system link.
+//! Pre-link C diagnostics. The object order is package sources, linked side
+//! files, reached std C modules, and finally the program's own object.
 
 import std
+import kova_selfhost::c_table
+import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::image
 import kova_selfhost::link
 import kova_selfhost::package
 import kova_selfhost::target
 
-// A runtime collision aborts before the image is written as an object.
-fn (program: SystemProgram).plain_source_definitions(
-    manifest: package::Manifest,
+/// The package and header rows behind the prepared link inputs. Source
+/// slots are those of `c`, and each side slot names a checked header row.
+pub struct LinkOrigins {
+    pub packages: package::Packages,
+    pub c: package::Cbuild,
+    pub side_headers: List<u32> = List<u32>.new(),
+}
+
+const RUNTIME_PREFIX: String = "the C names of kova's runtime all start with `kova_`, and one without that prefix never clashes with them"
+const STD_PREFIX: String = "the C names of `std`'s C all start with `kova_`, and one without that prefix never clashes with them"
+
+// Most names have a single definition. Allocate the tail only for a clash.
+struct Definitions {
+    first: usize,
+    others: List<usize> = List<usize>.new(),
+}
+
+struct RuntimeSites {
+    defines: Map<String, usize> = Map<String, usize>.new(),
+    uses: Map<String, usize> = Map<String, usize>.new(),
+    sides: Map<String, usize> = Map<String, usize>.new(),
+}
+
+// Read each package object once. Rows retain the name and the object slot,
+// not the object's bytes. An unreadable foreign object is the linker's error.
+fn (program: SystemProgram).check_runtime_names(
+    origins: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
     machine: target::Target,
+    names: mut link::ObjectNames,
     io: std::Io,
-) Map<String, List<usize>>!SystemLinkError {
-    let kept: Set<String> = try runtime_c_names(program.runtime, machine, io)
-    var defines = Map<String, usize>.new()
-    var uses = Map<String, usize>.new()
-    var definitions = Map<String, List<usize>>.new()
+) Map<String, Definitions>!SystemLinkError {
+    var kept: Set<String> = try runtime_c_names(program.runtime, machine, io)
+    var sites = RuntimeSites{ .. }
+    var definitions = Map<String, Definitions>.new()
+    let first_side: usize = origins.c.sources.len()
     for i, path in program.package_objects {
         let file: String = try link_read(path, io)
         let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(file)
-        // A compiler can produce an object only its linker understands. Leave
-        // that input to the linker rather than guessing what it defines.
         if symbols.error != null {
             continue
         }
         for sym in symbols {
             let name = String.over(sym.name(file))
-            if kept.contains(name) {
-                if sym.kind == link::ExternalSymbolKind.Undefined {
-                    if !uses.contains(name) {
-                        uses->put(name.clone(), i)
-                    }
-                } else if !defines.contains(name) {
-                    defines->put(name.clone(), i)
-                }
+            add_definition(mut definitions, name, sym.kind, i, true)
+            if !kept.contains(name) {
                 continue
             }
-            add_definition(mut definitions, name, sym.kind, i, true)
+            if i >= first_side {
+                remember(mut sites.sides, name, i - first_side)
+            } else if sym.kind == link::ExternalSymbolKind.Undefined {
+                remember(mut sites.uses, name, i)
+            } else {
+                remember(mut sites.defines, name, i)
+            }
         }
     }
     var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
-    // The first definition wins over even an earlier reference to this name.
-    for site in defines.entries() {
-        runtime_clash(mut diags, manifest, site.key, site.value, true)
+    // Claim each spelling once, before rendering or sorting diagnostics.
+    // A definition takes precedence over even an earlier C reference.
+    let why: String = "is one kova's runtime has too, and a program links the runtime with its names as they are, so the link can't tell the two apart"
+    for f in m.function_rows() {
+        let x: ?checked::Export = f.exported
+        let name = String.over(m.text(f.name))
+        if x != null && x.header && kept->remove(name) != null {
+            export_diagnostic(
+                mut diags,
+                m,
+                x,
+                "c-name",
+                "`${name}`, the C name of this export, ${why}",
+                "rename the function: ${RUNTIME_PREFIX}",
+            )
+        }
     }
-    for site in uses.entries() {
-        if !defines.contains(site.key) {
-            runtime_clash(mut diags, manifest, site.key, site.value, false)
+    origins.source_clashes(mut diags, mut kept, sites.defines, true, why)
+    for h in m.header_rows() {
+        let t: c_table::Table = tables[usize(h.table)]
+        for f in t.functions() {
+            let symbol = String.over(t.bytes(f.value.symbol))
+            let name = String.over(t.bytes(f.name))
+            if kept.contains(symbol) && (!f.value.defined || header_symbol(t, name)) {
+                kept->remove(symbol)
+                origins.header_name_clash(mut diags, m, h, t, f.value.at, symbol, name, why)
+            }
+        }
+        for g in t.globals() {
+            let sym: ?c_table::Span = g.value.symbol
+            if sym != null {
+                let symbol = String.over(t.bytes(sym))
+                if kept->remove(symbol) != null {
+                    origins.header_name_clash(
+                        mut diags,
+                        m,
+                        h,
+                        t,
+                        g.value.at,
+                        symbol,
+                        String.over(t.bytes(g.name)),
+                        why,
+                    )
+                }
+            }
+        }
+    }
+    origins.source_clashes(mut diags, mut kept, sites.uses, false, why)
+    for site in sites.sides.entries() {
+        if kept->remove(site.key) != null {
+            let h: checked::HeaderUse = m.header_rows()[usize(origins.side_headers[site.value])]
+            let a: checked::Where = h.asked
+            let shown = String.over(m.text(h.shown))
+            let fix: String = origins.header_fix(
+                h,
+                shown,
+                "rename it in `${shown}` and in the C that defines it: ${RUNTIME_PREFIX}",
+            )
+            capture(
+                mut diags,
+                "c-name",
+                String.over(m.text(a.file)).clone(),
+                a.line,
+                a.col,
+                String.over(m.text(a.text)),
+                "`${site.key}`, a C name the C kova compiles to call `${shown}`'s inline functions links, ${why}",
+                own fix,
+            )
         }
     }
     if diags.items.len() != 0 {
         return link_diagnostics(mut diags)
     }
+    names->keep_runtime_names(kept)
     return definitions
 }
 
-fn (program: SystemProgram).check_plain_duplicates(
-    manifest: package::Manifest,
-    object: []u8,
-    definitions: mut Map<String, List<usize>>,
-    io: std::Io,
-) !SystemLinkError {
-    if definitions.len() == 0 {
-        return
+fn remember(sites: mut Map<String, usize>, name: String, slot: usize) {
+    if !sites.contains(name) {
+        sites->put(name.clone(), slot)
     }
-    let first_std: usize = program.package_objects.len()
-    let own_object: usize = first_std + program.std_objects.len()
-    // Only entries with a package definition can be diagnosed at a source
-    // slot. An unrelated std or Kova global never enters the map.
-    for i, standard in program.std_objects {
-        let file: String = try link_read(standard.path, io)
-        add_other_definitions(mut definitions, file, first_std + i)
-    }
-    add_other_definitions(mut definitions, object, own_object)
-    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
-    for entry in definitions.entries() {
-        let locations: List<usize> = entry.value
-        if locations.len() < 2 {
+}
+
+fn (o: LinkOrigins).source_clashes(
+    diags: mut diag::DiagnosticList,
+    kept: mut Set<String>,
+    sites: Map<String, usize>,
+    defines: bool,
+    why: String,
+) {
+    for site in sites.entries() {
+        if kept->remove(site.key) == null {
             continue
         }
-        let source: package::Citem = manifest.c.sources[locations[0]]
-        let shown = "`${source.value}`"
-        var others = ""
-        var in_std = false
-        for i, at in locations[1..] {
-            if i != 0 {
-                if i == locations.len() - 2 {
-                    others->append(" and ")
-                } else {
-                    others->append(", ")
-                }
-            }
-            if at < first_std {
-                others->append("`${manifest.c.sources[at].value}`")
-            } else if at < own_object {
-                let module: String = program.std_objects[at - first_std].module
-                others->append("the C of `std::${module.replace_all("/", "::")}`")
-                in_std = true
-            } else {
-                others->append("the program's Kova code")
-            }
-        }
-        let name: String = entry.key
+        let s: package::Csource = o.c.sources[site.value]
+        let p: package::Package = o.source_owner(s)
+        let role: String
         let fix: String
-        if in_std {
-            fix = "rename `${name}` in ${shown}, or make it `static` there: the C names of `std`'s C all start with `kova_`, and one without that prefix never clashes with them"
-        } else if locations[locations.len() - 1] == own_object {
-            fix = "rename `${name}` in ${shown}, or make it `static` there"
+        if defines {
+            role = "defines"
         } else {
-            fix = "make it `static` in ${shown}, or rename it there; for C files to share one `${name}`, define it in one alone and declare it `extern` in the others"
+            role = "uses"
+        }
+        if p.dep {
+            fix = "`${s.path}` is its author's C: ${p.another_version()}"
+        } else if defines {
+            fix = "rename it in `${s.path}`, and in `c.h` where it declares it: ${RUNTIME_PREFIX}"
+        } else {
+            fix = "rename it in `${s.path}` and in the C that defines it: ${RUNTIME_PREFIX}"
         }
         diags->add(
-            manifest.src,
-            source.at,
-            "c-link",
-            "${shown} defines `${name}`, and so does ${others}: a program holds one `${name}`",
+            source_manifest(p),
+            s.at,
+            "c-name",
+            "`${site.key}`, a C name the C source `${s.path}` ${role}, ${why}",
             own fix,
         )
     }
+}
+
+fn (o: LinkOrigins).header_name_clash(
+    diags: mut diag::DiagnosticList,
+    m: checked::Module,
+    h: checked::HeaderUse,
+    t: c_table::Table,
+    at: c_table::Location,
+    symbol: String,
+    name: String,
+    why: String,
+) {
+    let shown = String.over(m.text(h.shown))
+    let message: String
+    if name == symbol {
+        message = "`${name}`, a C name `${shown}` declares, ${why}"
+    } else {
+        message = "`${symbol}`, the symbol `${shown}` gives `${name}` by an asm label, ${why}"
+    }
+    table_diagnostic(
+        mut diags,
+        m,
+        h,
+        t,
+        at,
+        "c-name",
+        own message,
+        o.header_fix(
+            h,
+            shown,
+            "rename it in `${shown}` and in the C that defines it: ${RUNTIME_PREFIX}",
+        ),
+    )
+}
+
+fn (program: SystemProgram).check_duplicates(
+    origins: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    object: []u8,
+    definitions: mut Map<String, Definitions>,
+    io: std::Io,
+) !SystemLinkError {
+    let first_std: usize = program.package_objects.len()
+    let kova: usize = first_std + program.std_objects.len()
+    for i, standard in program.std_objects {
+        let file: String = try link_read(standard.path, io)
+        add_object_definitions(mut definitions, file, first_std + i, true)
+    }
+    add_object_definitions(mut definitions, object, kova, false)
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    for entry in definitions.entries() {
+        if entry.value.others.len() != 0 {
+            var slots = List<usize>.from([entry.value.first])
+            slots->append(entry.value.others[0..])
+            program.duplicate(mut diags, origins, m, tables, entry.key, slots, kova)
+        }
+    }
+    origins.check_io_exports(mut diags, m, tables, fragments, definitions)
     if diags.items.len() != 0 {
         return link_diagnostics(mut diags)
     }
+}
+
+fn (program: SystemProgram).duplicate(
+    diags: mut diag::DiagnosticList,
+    o: LinkOrigins,
+    m: checked::Module,
+    tables: []c_table::Table,
+    name: String,
+    defs: []usize,
+    kova: usize,
+) {
+    let also_kova: bool = defs[defs.len() - 1] == kova
+    var standard: ?usize = null
+    var source: ?usize = null
+    for d in defs {
+        if standard == null && d >= program.package_objects.len() && d < kova {
+            standard = d
+        }
+        if (
+            d < o.c.sources.len()
+            && (
+                source == null
+                || (o.source_owner(o.c.sources[source]).dep && !o.source_owner(o.c.sources[d]).dep)
+            )
+        ) {
+            source = d
+        }
+    }
+    if also_kova {
+        for f in m.function_rows() {
+            let x: ?checked::Export = f.exported
+            if x != null && x.header && m.text(f.name) == name.bytes() {
+                let first: String = program.shown_object(o, m, defs[0], kova)
+                let fix: String
+                if standard != null {
+                    fix = "rename the function: ${STD_PREFIX}"
+                } else {
+                    fix = "rename the function, or the definition in ${first}; for C to call this function, only declare `${name}` there"
+                }
+                export_diagnostic(
+                    mut diags,
+                    m,
+                    x,
+                    "c-link",
+                    "`${name}`, the C name of this export, is defined by ${first} too: a program holds one `${name}`",
+                    own fix,
+                )
+                return
+            }
+        }
+    }
+    let header: ?HeaderDefinition = header_definition(m, tables, name)
+    if header != null {
+        let h: checked::HeaderUse = m.header_rows()[header.header]
+        let shown = String.over(m.text(h.shown))
+        let t: c_table::Table = tables[usize(h.table)]
+        let spelling = String.over(t.bytes(header.name))
+        let message: String
+        let fix: String
+        if standard != null {
+            let std_file: String = program.shown_object(o, m, standard, kova)
+            message = "`${shown}` defines `${spelling}` with a symbol, and so does ${std_file}: a program holds one `${spelling}`"
+            fix = "rename it in `${shown}`: ${STD_PREFIX}"
+        } else {
+            let all: String = program.shown_objects(o, m, defs, kova, null)
+            message = "`${shown}` defines `${spelling}` with a symbol, so each C file that includes it defines `${spelling}` too: ${all} do, and a program holds one `${spelling}`"
+            if header.function {
+                fix = "define it `static inline` in `${shown}`; or define it in one source of `[c] sources` alone, and only declare it in `${shown}`"
+            } else {
+                fix = "define it in one source of `[c] sources` alone, and in `${shown}` only declare it, with `extern` before it"
+            }
+        }
+        table_diagnostic(
+            mut diags,
+            m,
+            h,
+            t,
+            header.at,
+            "c-link",
+            own message,
+            o.header_fix(h, shown, own fix),
+        )
+        return
+    }
+    if source == null {
+        return
+    }
+    let s: package::Csource = o.c.sources[source]
+    let p: package::Package = o.source_owner(s)
+    let shown: String = program.shown_object(o, m, source, kova)
+    let others: String = program.shown_objects(o, m, defs, kova, source)
+    let fix: String
+    if p.dep {
+        fix = "${shown} is its author's C: ${p.another_version()}"
+    } else if standard != null {
+        fix = "rename `${name}` in ${shown}, or make it `static` there: ${STD_PREFIX}"
+    } else if also_kova {
+        fix = "rename `${name}` in ${shown}, or make it `static` there"
+    } else {
+        let declared: ?checked::Text = declaring_header(m, tables, name)
+        if declared != null {
+            let all: String = program.shown_objects(o, m, defs, kova, null)
+            fix = "define it in one of ${all} alone: `${String.over(m.text(declared))}` declares it, so the program calls one `${name}`"
+        } else {
+            fix = "make it `static` in ${shown}, or rename it there; for C files to share one `${name}`, define it in one alone and declare it `extern` in the others"
+        }
+    }
+    diags->add(
+        source_manifest(p),
+        s.at,
+        "c-link",
+        "${shown} defines `${name}`, and so does ${others}: a program holds one `${name}`",
+        own fix,
+    )
+}
+
+struct HeaderDefinition {
+    header: usize,
+    name: c_table::Span,
+    at: c_table::Location,
+    function: bool,
+}
+
+// On a duplicate only. The last declaration defining this symbol wins;
+// each header's functions precede its externally defined globals.
+fn header_definition(m: checked::Module, tables: []c_table::Table, name: String) ?HeaderDefinition {
+    var found: ?HeaderDefinition = null
+    for i, h in m.header_rows() {
+        let t: c_table::Table = tables[usize(h.table)]
+        for f in t.functions() {
+            if f.value.defined && t.bytes(f.value.symbol) == name.bytes() {
+                found = HeaderDefinition{ header: i, name: f.name, at: f.value.at, function: true }
+            }
+        }
+        if header_symbol(t, name) {
+            let g: ?usize = named(t.globals(), t, name)
+            if g != null {
+                let row: c_table::Named<c_table::Global> = t.globals()[g]
+                found = HeaderDefinition{
+                    header: i,
+                    name: row.name,
+                    at: row.value.at,
+                    function: false,
+                }
+            }
+        }
+    }
+    return found
+}
+
+fn declaring_header(m: checked::Module, tables: []c_table::Table, name: String) ?checked::Text {
+    for h in m.header_rows() {
+        let t: c_table::Table = tables[usize(h.table)]
+        for f in t.functions() {
+            if t.bytes(f.value.symbol) == name.bytes() {
+                return h.shown
+            }
+        }
+        if named(t.globals(), t, name) != null {
+            return h.shown
+        }
+    }
+    return null
+}
+
+fn header_symbol(t: c_table::Table, name: String) bool {
+    for s in t.symbols() {
+        if t.bytes(s) == name.bytes() {
+            return true
+        }
+    }
+    return false
+}
+
+// A dependency's header can declare, rather than define, an export's name.
+// A foreign import in the reached image could then grant it the real Io.
+fn (o: LinkOrigins).check_io_exports(
+    diags: mut diag::DiagnosticList,
+    m: checked::Module,
+    tables: []c_table::Table,
+    fragments: image::Packet<image::Image>,
+    definitions: Map<String, Definitions>,
+) {
+    for f in m.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x == null || !x.header || !x.io {
+            continue
+        }
+        let name = String.over(m.text(f.name))
+        let defs: ?Definitions = definitions.get(name)
+        if defs != null && defs.others.len() != 0 {
+            continue
+        }
+        for h in m.header_rows() {
+            let dep: ?package::Package = o.packages.get(h.dep)
+            if dep == null {
+                continue
+            }
+            let t: c_table::Table = tables[usize(h.table)]
+            for n in m.bodies.text_run(h.names) {
+                let used = String.over(m.text(n))
+                let at: ?usize = function_named(t, used)
+                if at == null {
+                    continue
+                }
+                let decl: c_table::Function = t.functions()[at].value
+                if !decl.defined && t.bytes(decl.symbol) == name.bytes() {
+                    if imports_c(fragments, name) {
+                        export_diagnostic(
+                            mut diags,
+                            m,
+                            x,
+                            "c-link",
+                            "`c::${used}` in dependency `${dep.name}` would reach this export by its C name `${name}`, giving it the real `io` that only C's own call may get",
+                            "rename the export so `${name}` names only the C function `${dep.name}` expects",
+                        )
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn imports_c(fragments: image::Packet<image::Image>, name: String) bool {
+    for frag in fragments.rows.fragments() {
+        for symbol in fragments.rows.symbols(frag) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let n: image::Name = symbol.linkage.name
+                    if (
+                        fragments.bytes(n.scope) == image::FOREIGN_SCOPE.bytes()
+                        && fragments.bytes(n.spelling) == name.bytes()
+                    ) {
+                        return true
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    return false
+}
+
+fn (program: SystemProgram).shown_objects(
+    o: LinkOrigins,
+    m: checked::Module,
+    defs: []usize,
+    kova: usize,
+    except: ?usize,
+) String {
+    var out = ""
+    let len: usize
+    if except == null {
+        len = defs.len()
+    } else {
+        len = defs.len() - 1
+    }
+    var count: usize = 0
+    for d in defs {
+        if d == except {
+            continue
+        }
+        if count == len - 1 && count != 0 {
+            out->append(" and ")
+        } else if count != 0 {
+            out->append(", ")
+        }
+        out->append(program.shown_object(o, m, d, kova))
+        count += 1
+    }
+    return out
+}
+
+fn (program: SystemProgram).shown_object(
+    o: LinkOrigins,
+    m: checked::Module,
+    slot: usize,
+    kova: usize,
+) String {
+    if slot < o.c.sources.len() {
+        let s: package::Csource = o.c.sources[slot]
+        let p: package::Package = o.source_owner(s)
+        if p.dep {
+            return "`${p.name}@${p.version}/${s.path}`"
+        }
+        return "`${s.path}`"
+    }
+    if slot < program.package_objects.len() {
+        let h: checked::HeaderUse = m.header_rows()[usize(o.side_headers[slot - o.c.sources.len()])]
+        return "the C file kova compiles to call `${String.over(m.text(h.shown))}`'s inline functions"
+    }
+    if slot == kova {
+        return "the program's Kova code"
+    }
+    let module: String = program.std_objects[slot - program.package_objects.len()].module
+    return "the C of `std::${module.replace_all("/", "::")}`"
+}
+
+fn (o: LinkOrigins).source_owner(s: package::Csource) package::Package in o {
+    let p: ?package::Package = o.packages.get(u32(s.owner))
+    if p == null {
+        panic("C source without a package row")
+    }
+    return p
+}
+
+fn source_manifest(p: package::Package) diag::Source in p {
+    let src: ?diag::Source = p.c_src
+    if src == null {
+        panic("C source without a manifest")
+    }
+    return src
+}
+
+fn (o: LinkOrigins).header_fix(h: checked::HeaderUse, shown: String, local: own String) String {
+    let dep: ?package::Package = o.packages.get(h.dep)
+    if dep != null {
+        return "`${shown}` is its author's C: ${dep.another_version()}"
+    }
+    return local
+}
+
+fn export_diagnostic(
+    diags: mut diag::DiagnosticList,
+    m: checked::Module,
+    x: checked::Export,
+    name: own String,
+    message: own String,
+    fix: own String,
+) {
+    capture(
+        mut diags,
+        own name,
+        String.over(m.text(x.at.file)).clone(),
+        x.at.line,
+        x.at.col,
+        String.over(m.text(x.line_text)),
+        own message,
+        own fix,
+    )
+}
+
+fn table_diagnostic(
+    diags: mut diag::DiagnosticList,
+    m: checked::Module,
+    h: checked::HeaderUse,
+    t: c_table::Table,
+    at: c_table::Location,
+    name: own String,
+    message: own String,
+    fix: own String,
+) {
+    let file = String.from(t.path_bytes(at.file))
+    let shown: String = shown_file(String.over(m.text(h.path)), String.over(m.text(h.shown)), file)
+    capture(
+        mut diags,
+        own name,
+        own shown,
+        at.line,
+        at.col,
+        String.over(t.bytes(at.text)),
+        own message,
+        own fix,
+    )
+}
+
+fn capture(
+    diags: mut diag::DiagnosticList,
+    name: own String,
+    file: own String,
+    line: u32,
+    col: u32,
+    text: String,
+    message: own String,
+    fix: own String,
+) {
+    if diags.captured_lines == null {
+        panic("C link diagnostic without captured lines")
+    }
+    let slot: usize = diags.captured_lines.len()
+    diags.captured_lines->push(text.clone())
+    diags.items->push(
+        diag::Diagnostic{
+            name: own name,
+            file: own file,
+            line: line,
+            col: col,
+            source_index: slot,
+            message: own message,
+            fix: own fix,
+            ..
+        },
+    )
 }
 
 fn runtime_c_names(path: String, machine: target::Target, io: std::Io) Set<String>!SystemLinkError {
@@ -143,47 +666,26 @@ fn runtime_c_names(path: String, machine: target::Target, io: std::Io) Set<Strin
     return kept
 }
 
-fn runtime_clash(
-    diags: mut diag::DiagnosticList,
-    manifest: package::Manifest,
-    name: String,
-    slot: usize,
-    defines: bool,
+fn add_object_definitions(
+    definitions: mut Map<String, Definitions>,
+    bytes: []u8,
+    i: usize,
+    foreign: bool,
 ) {
-    let source: package::Citem = manifest.c.sources[slot]
-    let role: String
-    let rename: String
-    if defines {
-        role = "defines"
-        rename = "rename it in `${source.value}`, and in `c.h` where it declares it"
-    } else {
-        role = "uses"
-        rename = "rename it in `${source.value}` and in the C that defines it"
-    }
-    diags->add(
-        manifest.src,
-        source.at,
-        "c-name",
-        "`${name}`, a C name the C source `${source.value}` ${role}, is one kova's runtime has too, and a program links the runtime with its names as they are, so the link can't tell the two apart",
-        "${rename}: the C names of kova's runtime all start with `kova_`, and one without that prefix never clashes with them",
-    )
-}
-
-fn add_other_definitions(definitions: mut Map<String, List<usize>>, bytes: []u8, i: usize) {
     let symbols: List<link::ExternalSymbol>!link::LinkError = link::object_symbols(bytes)
     if symbols.error == null {
         for sym in symbols {
-            add_definition(mut definitions, String.over(sym.name(bytes)), sym.kind, i, false)
+            add_definition(mut definitions, String.over(sym.name(bytes)), sym.kind, i, foreign)
         }
     }
 }
 
 fn add_definition(
-    definitions: mut Map<String, List<usize>>,
+    definitions: mut Map<String, Definitions>,
     name: String,
     kind: link::ExternalSymbolKind,
     object: usize,
-    from_source: bool,
+    foreign: bool,
 ) {
     if kind == link::ExternalSymbolKind.Undefined || kind == link::ExternalSymbolKind.Weak {
         return
@@ -192,13 +694,14 @@ fn add_definition(
     if b.len() >= 2 && b[0] == '_' && (b[1] == '_' || (b[1] >= 'A' && b[1] <= 'Z')) {
         return
     }
-    let defs: ?mut List<usize> = mut definitions->get(name)
+    let defs: ?mut Definitions = mut definitions->get(name)
     if defs != null {
-        if defs[defs.len() - 1] != object {
-            defs->push(object)
+        let len: usize = defs.others.len()
+        if (len == 0 && defs.first != object) || (len != 0 && defs.others[len - 1] != object) {
+            defs.others->push(object)
         }
-    } else if from_source {
-        definitions->put(name.clone(), List<usize>.from([object]))
+    } else if foreign {
+        definitions->put(name.clone(), Definitions{ first: object, .. })
     }
 }
 

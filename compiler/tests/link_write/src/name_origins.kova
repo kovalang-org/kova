@@ -1,0 +1,266 @@
+//! Pre-link errors from the complete source, header, side and export inputs.
+
+import std
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost::abi
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::seam
+import kova_selfhost::target
+
+fn origin_refusals(root: String, std_root: String, bin: String, io: std::Io) !std::IoError {
+    let here: c_table::Target = c_build::host_target()
+    for key in ["runtime-origins", "header-definitions", "export-dependencies"] {
+        if here.os != c_table::Os.Linux || here.arch != c_table::Arch.X8664 {
+            try stdout::print(
+                "skip ${key}: these C objects and installed runtime require Linux x86-64\n",
+                io,
+            )
+            continue
+        }
+        try origin_refusal(key, root, std_root, bin, io)
+    }
+}
+
+fn origin_refusal(
+    key: String,
+    root: String,
+    std_root: String,
+    bin: String,
+    io: std::Io,
+) !std::IoError {
+    let work = "${root}/${key}"
+    let dir = "${work}/package"
+    let opened: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+        try load("${work}/seam/core-0.ksc", io),
+    )
+    if opened.error != null {
+        panic("invalid checked input for ${key}")
+    }
+    let m: checked::Module = opened.module
+    let tables: List<c_table::Table> = origin_tables(m, opened.passed[1])
+    var pins = package::Pins.new()
+    var diags: diag::DiagnosticList = diag::DiagnosticList.capturing_lines()
+    let selected: package::Local = try package::selected_files(
+        dir,
+        package::Programs.None,
+        mut pins,
+        mut diags,
+        io,
+    )
+    (own pins).finish(io)
+    if diags.items.len() != 0 || selected.package == null {
+        panic("invalid package selection for ${key}")
+    }
+    var pkgs = List<package::Package>.from([selected.package.clone()])
+    var packages = package::Packages{ .. }
+    packages->intern(selected.package.clone())
+    for dep in selected.found {
+        pkgs->push(dep.package.clone())
+        packages->intern(dep.package.clone())
+    }
+    let c: package::Cbuild = package::c_build(pkgs, dir, io)
+
+    // These are the already compiled inputs to the diagnostic boundary, in
+    // the order derived from the manifest and the checked headers, not the
+    // observer's directory order. None is an expected output of this driver.
+    var paths = List<String>.new()
+    for source in c.sources {
+        paths->push("${work}/objects/${path::basename(source.path)}.o")
+    }
+    var sides = List<u32>.new()
+    for i, h in m.header_rows() {
+        if !h.in_std && c_build::has_wrappers(m, h, tables[usize(h.table)]) {
+            let name: String = c_build::side_file_name(m.text(h.shown))
+            paths->push("${work}/objects/${name}.o")
+            sides->push(u32(i))
+        }
+    }
+    let origins = c_build::LinkOrigins{ packages: own packages, c: own c, side_headers: own sides }
+
+    let fragments: image::Packet<image::Image>!image::WireError = origin_image(key)
+    if fragments.error != null {
+        panic("couldn't build the input image for ${key}: ${fragments.error}")
+    }
+    var names = link::ObjectNames.new()
+    let scratch = "${work}/port-out"
+    let settings: String = try load("${work}/environment", io)
+    var env = List<String>.new()
+    for entry in settings.split("\0") {
+        env->push(entry.clone())
+    }
+    let cc: List<String> = try host::c_command(env, false, false, false, io)
+    let flags = c_build::Flags{ cc: own cc, release: false, .. }
+    let std_objects: List<c_build::StdObject>
+    if key == "export-dependencies" {
+        var batch = c_build::Objects.new(scratch.clone(), env.clone())
+        let built: c_build::StdBuild!c_build::CompileError = batch->std_c(
+            std_root,
+            ["math"],
+            flags,
+            io,
+        )
+        if built.error != null {
+            panic("couldn't build math for ${key}: ${built.error}")
+        }
+        match built {
+            c_build::StdBuild.Made => std_objects = own built.objects
+            c_build::StdBuild.Rejected => panic("${built.text}")
+        }
+    } else {
+        std_objects = List<c_build::StdObject>.new()
+    }
+    let runtime: String = host::gnu_runtime(
+        target::Arch.X8664,
+        host::Runtime.Dev,
+        host::IoBackend.Auto,
+        host::Variant.Program,
+    )
+    let program = c_build::SystemProgram{
+        output: "${scratch}/program",
+        kova_object: "${scratch}/kova-code.o",
+        runtime: "${bin}/${runtime}",
+        package_objects: own paths,
+        std_objects: own std_objects,
+        libraries: List<String>.new(),
+    }
+    let ran: host::RunResult!c_build::SystemLinkError = program.link_package(
+        origins,
+        m,
+        tables,
+        target::LINUX_X86_64,
+        flags,
+        fragments,
+        mut names,
+        env,
+        io,
+    )
+    match ran.error {
+        c_build::SystemLinkError.Diagnostic => {
+            if (
+                try fs::lstat(program.kova_object, io) != null
+                || try fs::lstat(program.output, io) != null
+                || try fs::lstat("${work}/capture/link.argv", io) != null
+            ) {
+                panic("${key}: a link input or product was written, or the linker ran")
+            }
+            try compare_diagnostics(key, ran.error.text, try load("${work}/stderr", io), io)
+        }
+        null, _ => panic("${key}: expected a pre-link diagnostic, got ${ran.error}")
+    }
+}
+
+// A linkage-only image for the pre-link boundary, not machine code of the
+// source program. No captured image or symbol table determines these rows.
+fn origin_image(key: String) image::Packet<image::Image>!image::WireError {
+    var p = image::Packet<image::Image>.new(image::Image.new())
+    if key != "export-dependencies" {
+        return p
+    }
+    let bytes: image::Span = try p->append_bytes("\xc3\xc3\xc3\xe8\x00\x00\x00\x00\xc3")
+    let sections = [image::Section{ permissions: image::Permissions.Code, bytes: bytes, .. }]
+    var symbols = List<image::Symbol>.new()
+    for i, spelling in ["kova_math_sin", "query", "lookup", "call_dep"] {
+        let name: image::Name = try p->name("C", spelling)
+        let size: u64
+        if spelling == "call_dep" {
+            size = 6
+        } else {
+            size = 1
+        }
+        symbols->push(
+            image::Symbol{
+                linkage: image::Linkage.Exported{
+                    definition: image::Definition{
+                        name: name,
+                        range: image::Range{ section: 0, offset: u64(i), size: size },
+                    },
+                },
+                ..
+            },
+        )
+    }
+    // call_dep reaches query; there is deliberately no import of lookup.
+    let query: image::Name = try p->foreign("query", null)
+    let imported: u32 = u32(symbols.len())
+    symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: query }, .. })
+    let fixups = [
+        image::Fixup{
+            section: 0,
+            offset: 4,
+            symbol: imported,
+            kind: abi::X86Fixup.Plt32.tag(),
+            addend: -4,
+        },
+    ]
+    try p.rows->append_fragment(sections, symbols, fixups, [], false)
+    return p
+}
+
+fn origin_tables(m: checked::Module, section: String) List<c_table::Table> {
+    var out = List<c_table::Table>.new()
+    for h in m.header_rows() {
+        if usize(h.table) != out.len() {
+            panic("checked headers must index their tables in order")
+        }
+        let row: []u8!seam::WireError = seam::section_row(
+            section,
+            checker::row_kind("[]const u8"),
+            usize(h.table),
+        )
+        if row.error != null {
+            panic("invalid C table row")
+        }
+        var cursor = seam::Cursor{ .. }
+        let blob: []u8!seam::WireError = cursor->text(row)
+        if blob.error != null {
+            panic("invalid C table blob")
+        }
+        // The checked image writes the display path in place of the absolute
+        // header path. Rebase its file spans against the same directory.
+        let dir: String = path::dirname(String.over(m.text(h.path))).clone()
+        let table: c_table::Table!c_table::ReadError = c_table::decode(
+            own dir,
+            c_build::host_target(),
+            List<u8>.from(blob),
+            blob.len(),
+        )
+        if table.error != null || table.errors().len() != 0 {
+            panic("couldn't read diagnostic input ${String.over(m.text(h.path))}: ${table.error}")
+        }
+        out->push(own table)
+    }
+    return out
+}
+
+fn compare_diagnostics(key: String, got: String, want: String, io: std::Io) !std::IoError {
+    var rows = LinkRows{ key: key.clone(), .. }
+    var expected = List<String>.new()
+    for block in want.split("\n\n") {
+        expected->push(block.clone())
+    }
+    var at: usize = 0
+    for block in got.split("\n\n") {
+        if at >= expected.len() || first_difference(expected[at], block) != null {
+            panic("${key}/diagnostic ${at}: expected:\n${want}\ngot:\n${got}")
+        }
+        rows->equal("diagnostic ${at}", block, expected[at], "bytes")
+        at += 1
+    }
+    if at != expected.len() || rows.matched < 2 {
+        panic("${key}: expected ${expected.len()} diagnostic blocks, matched ${rows.matched}\n${got}")
+    }
+    try stdout::print(
+        "${key}: ${expected.len()} expected, ${rows.matched} matched, 0 skipped, 0 unmatched; ${rows.matched} tamper controls; no link launch on either side\n",
+        io,
+    )
+}
