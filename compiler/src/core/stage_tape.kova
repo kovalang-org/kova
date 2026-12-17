@@ -30,6 +30,11 @@ pub struct TapeStage {
     /// The plan entry the body is, from the lane's `entry` rows; null for a
     /// body Plan lists no entry for.
     pub entry: ?u32,
+    /// Whether the body returns through a hidden home in its physical shape.
+    pub result_home: bool,
+    /// The body kind and variant, as registered by Plan or lowering.
+    pub role: String,
+    pub variant: String,
     /// The body and variant in words, for messages.
     pub name: String,
     pub stage: String,
@@ -42,8 +47,8 @@ pub struct TapeStage {
     input: u32,
 }
 
-/// A capture's graph rows, read in order. Rows of a body with no pre-opt
-/// frame are passed over.
+/// A capture's graph rows, read in order. Rows without a preceding pre-opt
+/// row are returned as Other, not as replayable stages.
 pub struct StageTape {
     /// The capture, for messages.
     label: String,
@@ -59,6 +64,10 @@ pub struct StageTape {
     latest: ?u32,
     /// Plan's entries by the key of their body.
     entries: Map<String, u32>,
+    result_homes: Map<u64, bool>,
+    copies: Map<u64, TapeCopy>,
+    targets: Map<u64, TapeTarget>,
+    verify_each: Map<u32, bool>,
 }
 
 /// A `graphs.tsv` row: a recorded optimiser stage, or another row, its
@@ -111,6 +120,10 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
         bodies: List<TapeBody>.new(),
         latest: null,
         entries: Map<String, u32>.new(),
+        result_homes: Map<u64, bool>.new(),
+        copies: Map<u64, TapeCopy>.new(),
+        targets: Map<u64, TapeTarget>.new(),
+        verify_each: Map<u32, bool>.new(),
     }
 }
 
@@ -145,16 +158,21 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
             t.latest = null
         }
         if fields.len() == 4 && fields[0] == "copy-created" {
-            note_copy(fields[3], mut replay)
+            let copy: ?TapeCopy = read_copy(fields[3])
+            if copy != null {
+                replay->note_copy(copy.original, copy.entry)
+                let lane: u32 = u32.parse(fields[1]) ?? 0
+                t.copies->put(frame_key(lane, copy.variant), copy)
+            }
             return TapeRow.Other{ fields: own fields }
         }
         if fields.len() >= 11 && fields[0] == "entry" {
             let number: ?u32 = u32.parse(fields[3])
             if number != null {
-                t.entries->put(
-                    "${fields[1]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}\t${fields[10]}",
-                    number,
-                )
+                let lane: u32 = u32.parse(fields[1]) ?? 0
+                let ordinal: u32 = u32.parse(fields[2]) ?? 0
+                t.result_homes->put(frame_key(lane, number), t.entry_home(lane, ordinal))
+                t.entries->put(tape_body_key(fields, 4), number)
             }
         }
         if fields.len() < 12 || fields[0] != "graph" {
@@ -163,12 +181,12 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         let lane: u32 = u32.parse(fields[1]) ?? 0
         let ordinal: u32 = u32.parse(fields[2]) ?? 0
         let config: Config = t->config(lane)
-        let key = "${fields[1]}\t${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}"
+        let key: String = tape_body_key(fields, 3)
         let stage: String = fields[10]
         let status: String = fields[11]
         if stage == "pre-opt" {
             let part: ?FramePart = t.frames.get(frame_key(lane, ordinal))
-            if part != null {
+            if part != null && part.kind == 0 && part.start < part.end {
                 replay->note_pre_opt(t.rows[part.start..<part.end])
             }
             let body = u32(t.bodies.len())
@@ -179,15 +197,39 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         }
         let body: ?u32 = t.keys.get(key)
         if body == null {
-            continue
+            return TapeRow.Other{ fields: own fields }
         }
         t.latest = body
         let known: TapeBody = t.bodies[usize(body)]
+        let entry: ?u32 = t.entries.get(key)
+        let home: bool
+        if entry != null {
+            home = t.result_homes.get(frame_key(lane, entry)) ?? false
+        } else if fields[9].starts_with("specialised:") {
+            let variant: ?u32 = u32.parse(fields[9].trim_prefix("specialised:"))
+            if variant == null {
+                panic("specialised body has no variant ordinal")
+            }
+            let copied: ?TapeCopy = t.copies.get(frame_key(lane, variant))
+            if copied == null {
+                panic("specialised body has no copy record")
+            }
+            let original: ?bool = t.result_homes.get(frame_key(lane, copied.original))
+            if original == null {
+                panic("specialised copy has no original plan entry")
+            }
+            home = original
+        } else {
+            home = false
+        }
         let out = TapeStage{
             lane: lane,
             ordinal: ordinal,
             body: body,
-            entry: t.entries.get(key),
+            entry: entry,
+            result_home: home,
+            role: fields[7].clone(),
+            variant: fields[9].clone(),
             name: "${fields[3]} ${fields[4]} ${fields[5]}..${fields[6]} ${fields[7]} ${fields[8]} ${fields[9]}",
             stage: stage.clone(),
             status: status.clone(),
@@ -199,7 +241,10 @@ pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
         // leading guard, recorded `verified`, is a graph of its own built
         // from the body's: the body's late `unroll` reads the body's.
         if status == "edited" {
-            t.bodies[usize(body)].last = ordinal
+            let frame: ?[]u8 = t.pass_frame(lane, ordinal)
+            if frame != null && frame.len() != 0 {
+                t.bodies[usize(body)].last = ordinal
+            }
         }
         return TapeRow.Stage{ stage: own out }
     }
@@ -223,27 +268,177 @@ fn (t: mut StageTape)->fields() ?List<String> {
     return out
 }
 
-/// `(entry:ORIGINAL,(…),COPY,N)`: a specialised copy of a private entry
-/// has its shape.
-fn note_copy(value: String, replay: mut StageReplay) {
-    let open: ?std::Cut = value.cut("(entry:")
+struct TapeCopy {
+    original: u32,
+    entry: u32,
+    variant: u32,
+}
+
+/// `(TARGET,(ORIGINAL,FORMAL,CODE),COPY,VARIANT)`.
+fn read_copy(value: String) ?TapeCopy {
+    let open: ?std::Cut = value.cut(",(")
     if open == null {
-        return
+        return null
     }
     let original: ?std::Cut = open.after.cut(",")
     let tail: ?std::Cut = value.cut_last("),")
     if original == null || tail == null {
-        return
+        return null
     }
-    let copy: ?std::Cut = tail.after.cut(",")
+    let copy: ?std::Cut = tail.after.trim_suffix(")").cut(",")
     let from: ?u32 = u32.parse(original.before)
     if copy == null || from == null {
-        return
+        return null
     }
     let to: ?u32 = u32.parse(copy.before)
-    if to != null {
-        replay->note_copy(from, to)
+    let variant: ?u32 = u32.parse(copy.after)
+    if to == null || variant == null {
+        return null
     }
+    return TapeCopy{ original: from, entry: to, variant: variant }
+}
+
+/// Demand's target variants share their numeric IDs with Plan and the
+/// copy-created records, not with checked body roles or outline sites.
+enum TapeTarget {
+    Entry {
+        id: u32,
+    },
+    Closure {
+        id: u32,
+    },
+    Outline {
+        id: u32,
+    },
+}
+
+fn read_target(row: String) ?TapeTarget {
+    // A demand variant ends with (...,(TARGET,INSTS,BLOCKS,...)).
+    // An operator variant has no typed target.
+    let costs: ?std::Cut = row.cut_last(",(")
+    if costs == null {
+        return null
+    }
+    let target: ?std::Cut = costs.after.cut(",")
+    if target == null {
+        return null
+    }
+    let tagged: ?std::Cut = target.before.cut(":")
+    if tagged == null {
+        return null
+    }
+    let id: ?u32 = u32.parse(tagged.after)
+    if id == null {
+        return null
+    }
+    if tagged.before == "entry" {
+        return TapeTarget.Entry{ id: id }
+    }
+    if tagged.before == "closure" {
+        return TapeTarget.Closure{ id: id }
+    }
+    if tagged.before == "outline" {
+        return TapeTarget.Outline{ id: id }
+    }
+    return null
+}
+
+fn tape_body_key(fields: List<String>, first: usize) String {
+    return "${fields[1]}\t${fields[first]}\t${fields[first + 1]}\t${fields[first + 2]}\t${fields[first + 3]}\t${fields[first + 4]}\t${fields[first + 5]}\t${fields[first + 6]}"
+}
+
+/// Index demand's typed variant records before replaying the passes that
+/// precede them. Demand records its variant after its last graph row;
+/// callees may have intervened earlier, so join that row back to pre-opt.
+/// Also read the verifier mode from the lane's translation observations.
+pub fn (t: mut StageTape)->index_targets() {
+    var pre = Map<String, u32>.new()
+    var latest: ?u32 = null
+    for let fields = t->fields() {
+        if fields.len() < 3 {
+            continue
+        }
+        let lane: u32 = u32.parse(fields[1]) ?? 0
+        if fields[0] == "lane" {
+            pre->clear()
+            latest = null
+        } else if fields[0] == "graph" && fields.len() >= 12 {
+            let key: String = tape_body_key(fields, 3)
+            if fields[10] == "pre-opt" {
+                pre->put(key.clone(), u32.parse(fields[2]) ?? 0)
+            } else if fields[10] == "translated" {
+                let each: bool = fields[11] == "verified"
+                let known: ?bool = t.verify_each.get(lane)
+                if (fields[11] != "unchecked" && !each) || (known != null && known != each) {
+                    panic("${t.label}: inconsistent translation verification in lane ${lane}")
+                }
+                t.verify_each->put(lane, each)
+            }
+            latest = pre.get(key)
+        } else if fields[0] == "variant" && fields.len() == 4 && latest != null {
+            let target: ?TapeTarget = read_target(fields[3])
+            if target != null {
+                t.targets->put(frame_key(lane, latest), target)
+            }
+        }
+    }
+    t.at = 0
+}
+
+/// Was this pre-opt body built by demand? An entry must match its Plan
+/// row or its copy record. Closures and outlines carry their Plan IDs in
+/// the variant record, including adapters with no source key.
+pub fn (t: StageTape).demanded(s: TapeStage) bool {
+    let target: ?TapeTarget = t.targets.get(frame_key(s.lane, s.pre))
+    match target {
+        null => return false
+        TapeTarget.Entry => {
+            if s.entry == target.id {
+                return true
+            }
+            let variant: ?u32 = u32.parse(s.variant.trim_prefix("specialised:"))
+            if !s.variant.starts_with("specialised:") || variant == null {
+                panic("${t.label}: demand entry has no matching Plan entry")
+            }
+            let copy: ?TapeCopy = t.copies.get(frame_key(s.lane, variant))
+            if copy == null || copy.entry != target.id {
+                panic("${t.label}: demand entry has no matching copy record")
+            }
+            return true
+        }
+        TapeTarget.Closure, TapeTarget.Outline => return true
+    }
+}
+
+/// The receipt uses ReleaseFast for lanes with no translation witness.
+pub fn (t: StageTape).verifies_each(lane: u32) bool {
+    return t.verify_each.get(lane) ?? false
+}
+
+/// Does this stage have both a verified pre-opt frame and a graph input?
+pub fn (t: StageTape).has_input(s: TapeStage) bool {
+    let pre: ?FramePart = t.frames.get(frame_key(s.lane, s.pre))
+    let input: ?FramePart = t.frames.get(frame_key(s.lane, s.input))
+    return (
+        pre != null
+        && pre.kind == 0
+        && pre.start < pre.end
+        && input != null
+        && input.kind <= 1
+        && input.start < input.end
+    )
+}
+
+/// Load the verified pre-opt graph, before any pipeline-wide screen.
+pub fn (t: StageTape).load_pre_opt(replay: mut StageReplay, s: TapeStage) StageOutcome {
+    let pre: []u8 = t.recorded_part(s.lane, s.pre)
+    replay->begin_body(pre)
+    return replay->load(pre, true)
+}
+
+fn (t: StageTape).recorded_part(lane: u32, ordinal: u32) []u8 in t {
+    let part: FramePart = t.part(lane, ordinal)
+    return t.rows[part.start..<part.end]
 }
 
 /// The optimiser configuration of `lane`, from its header frame.
@@ -288,10 +483,19 @@ pub fn (t: StageTape).frame(lane: u32, ordinal: u32) ?[]u8 in t {
     return t.rows[part.start..<part.end]
 }
 
+/// A pipeline or late-pass frame, including an empty graph part. A missing
+/// frame or a different kind is not an empty pass result.
+pub fn (t: StageTape).pass_frame(lane: u32, ordinal: u32) ?[]u8 in t {
+    let part: ?FramePart = t.frames.get(frame_key(lane, ordinal))
+    if part == null || part.kind != 1 {
+        return null
+    }
+    return t.rows[part.start..<part.end]
+}
+
 /// The stage's recorded rows: empty when it left its input unchanged.
 pub fn (t: StageTape).recorded(s: TapeStage) []u8 in t {
-    let part: FramePart = t.part(s.lane, s.ordinal)
-    return t.rows[part.start..<part.end]
+    return t.recorded_part(s.lane, s.ordinal)
 }
 
 /// Run `pass` on the stage's input, as `StageReplay.run`.

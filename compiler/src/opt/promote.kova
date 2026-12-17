@@ -1,0 +1,1609 @@
+//! Promote closed frame cells to SSA. Discover disjoint byte cells, place
+//! live parameters at iterated dominance frontiers, then rename in dominator
+//! preorder. Planning is bounded and makes no changes to the input graph.
+
+import std
+import std::math
+import std::mem
+import kova_selfhost::core
+
+const PROMOTE_LIMIT: usize = 256 * 1024
+const PROMOTE_NONE: u32 = u32.MAX
+
+pub struct PromoteCounts {
+    pub cells: u32 = 0,
+    pub params: u32 = 0,
+    pub mixed_slots: u32 = 0,
+    pub pressure_cells: u32 = 0,
+    pub bounded: u32 = 0,
+    pub receipts: u32 = 0,
+}
+
+/// The checked layout question needed when lifting a receipt from an
+/// addressed slice to its SSA lanes. Slot size alone is not a type proof.
+pub interface SliceLayouts {
+    fn (l: Self).slice_layout(slot: core::SlotRow) bool
+}
+
+struct CellSpan implements std::Equality {
+    start: u32,
+    size: u32,
+}
+
+fn (a: CellSpan).overlaps(b: CellSpan) bool {
+    return a.start < b.start + b.size && b.start < a.start + a.size
+}
+
+fn (a: CellSpan).covers(b: CellSpan) bool {
+    return a.start <= b.start && b.start + b.size <= a.start + a.size
+}
+
+struct Cell {
+    slot: u32,
+    span: CellSpan,
+    lane: Lane,
+    kept: bool = false,
+    zero: bool = false,
+    reaching: ?ValueId = null,
+}
+
+struct CellSource implements std::Equality {
+    home: ValueId,
+    delta: u32,
+}
+
+struct CellWord implements std::Equality {
+    source: CellSource,
+    offset: u32,
+}
+
+enum CellAccess implements std::Equality {
+    Load,
+    Store,
+    Literal {
+        bits: u64,
+    },
+    Fill {
+        byte: u8,
+    },
+    CopyIn {
+        source: ValueId,
+    },
+    Bulk,
+    Marker,
+    Input {
+        word: CellWord,
+    },
+    Widened {
+        value: ValueId,
+    },
+}
+
+fn (x: CellAccess).widened_store() bool {
+    match x {
+        CellAccess.Widened => return true
+        _ => return false
+    }
+}
+
+fn (x: CellAccess).copy_into_cell() bool {
+    match x {
+        CellAccess.CopyIn => return true
+        _ => return false
+    }
+}
+
+fn (x: CellAccess).input_word() bool {
+    match x {
+        CellAccess.Input => return true
+        _ => return false
+    }
+}
+
+struct AccessRow {
+    block: BlockId,
+    slot: u32,
+    span: CellSpan,
+    kind: CellAccess,
+    lane: ?Lane = null,
+    next: u32 = PROMOTE_NONE,
+}
+
+fn (x: AccessRow).narrow() CellSpan {
+    return CellSpan{ start: x.span.start, size: (x.lane ?? Lane.Bool).bytes() }
+}
+
+fn (x: AccessRow).cell_bits(cell: Cell) u64 {
+    let kind: CellAccess = x.kind
+    match kind {
+        CellAccess.Literal => {
+            return (kind.bits >> u64((cell.span.start - x.span.start) * 8)) & cell.lane.mask()
+        }
+        CellAccess.Fill => return (u64(kind.byte) * 0x0101_0101_0101_0101) & cell.lane.mask()
+        _ => panic("not a constant write")
+    }
+}
+
+struct SlotCells {
+    first: u32 = PROMOTE_NONE,
+    last: u32 = PROMOTE_NONE,
+    cells: core::Run<Cell> = core::Run<Cell>{ .. },
+    blocked: bool = false,
+    widened: bool = false,
+}
+
+/// Reusable promotion workspace for one active pipeline body at a time.
+pub struct Promotion {
+    left: usize = PROMOTE_LIMIT,
+    slots: List<SlotCells> = List<SlotCells>.new(),
+    at_inst: List<u32> = List<u32>.new(),
+    accesses: List<AccessRow> = List<AccessRow>.new(),
+    cells: List<Cell> = List<Cell>.new(),
+    repoint: RepointCells = RepointCells{ .. },
+    item_lanes: List<?Backing> = List<?Backing>.new(),
+    keep: List<bool> = List<bool>.new(),
+    params: List<CellParams> = List<CellParams>.new(),
+}
+
+enum PromotionLimit implements std::Error {
+    Work,
+}
+
+fn charge(left: mut usize, n: usize) !PromotionLimit {
+    if !core::spend(mut left, n) {
+        return PromotionLimit.Work
+    }
+}
+
+pub fn Promotion.new() Promotion {
+    return Promotion{ .. }
+}
+
+/// At most 128 KiB per column survives, including List's growth slack.
+/// Test the columns before clearing their live lengths.
+fn (s: mut Promotion)->recycle() {
+    core::reset_column(mut s.slots, 32)
+    core::reset_column(mut s.at_inst, 4)
+    core::reset_column(mut s.accesses, 64)
+    core::reset_column(mut s.cells, 64)
+    core::reset_column(mut s.repoint.words, 32)
+    core::reset_column(mut s.repoint.bases, 16)
+    core::reset_column(mut s.repoint.starts, 16)
+    core::reset_column(mut s.item_lanes, 48)
+    core::reset_column(mut s.keep, 1)
+    core::reset_column(mut s.params, 48)
+}
+
+/// The interprocedural lane can also replace typed slice snapshots with
+/// pairs of SSA values, using `layouts` for the slice descriptor types.
+pub fn (s: mut Promotion)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    inputs: u32,
+    slice_values: bool,
+    layouts: SliceLayouts,
+    out: mut core::Graph,
+    total: mut PromoteCounts,
+) bool {
+    let slots: usize = g.slot_rows().len()
+    if slots == 0 {
+        return false
+    }
+    let insts: usize = g.inst_rows().len()
+    s.left = PROMOTE_LIMIT
+    if !core::spend(mut s.left, insts + slots + g.block_rows().len()) {
+        total.bounded += 1
+        return false
+    }
+    ix->analyse(g, p)
+    for i in 0..<slots {
+        if ix.slot_use(u32(i)) != core::SlotUse.Escaping {
+            fill_pass_column(mut s.slots, slots, SlotCells{ .. })
+            fill_pass_column(mut s.at_inst, insts, PROMOTE_NONE)
+            let changed: bool = s->promote_cells(
+                g,
+                mut p,
+                ix,
+                inputs,
+                slice_values,
+                layouts,
+                mut out,
+                mut total,
+            )
+            s->recycle()
+            return changed
+        }
+    }
+    return false
+}
+
+fn (s: mut Promotion)->promote_cells(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    slice_values: bool,
+    layouts: SliceLayouts,
+    out: mut Graph,
+    total: mut PromoteCounts,
+) bool {
+    var counts = PromoteCounts{ .. }
+    let changed: bool!PromotionLimit = s->plan_cells(
+        g,
+        mut p,
+        ix,
+        inputs,
+        slice_values,
+        layouts,
+        mut out,
+        mut counts,
+    )
+    if changed.error != null {
+        total.bounded += 1
+        return false
+    }
+    total.cells += counts.cells
+    total.params += counts.params
+    total.mixed_slots += counts.mixed_slots
+    total.pressure_cells += counts.pressure_cells
+    total.receipts += counts.receipts
+    return changed
+}
+
+fn (s: mut Promotion)->plan_cells(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    slice_values: bool,
+    layouts: SliceLayouts,
+    out: mut Graph,
+    counts: mut PromoteCounts,
+) bool!PromotionLimit {
+    s.repoint->repoint_cells(g, p, ix, inputs)
+    if slice_values {
+        s.repoint.slice_receipts(g, p, ix, layouts, mut s.item_lanes)
+    }
+    s->collect(g, p, ix)
+    if !try s->discover(g.traced(), mut counts) {
+        return false
+    }
+    try s->place(g, ix, mut counts)
+    fill_pass_column(mut s.keep, s.slots.len(), false)
+    var edited: bool = false
+    for i, slot in s.slots {
+        s.keep[i] = ix.slot_use(u32(i)) == core::SlotUse.Escaping || slot.blocked
+        if s.keep[i] || slot.first == PROMOTE_NONE {
+            continue
+        }
+        for k in usize(slot.cells.start)..<slot.cells.end() {
+            if s.cells[k].kept {
+                s.keep[i] = true
+            } else {
+                edited = true
+                counts.cells += 1
+            }
+        }
+        // Write-only literal stores need no SSA definitions.
+        edited = edited || slot.cells.count == 0
+    }
+    if !edited {
+        return false
+    }
+    for base in s.repoint.bases {
+        let root: u32 = ix.slot_root(base.address) ?? PROMOTE_NONE
+        if !s.slots[usize(root)].blocked {
+            counts.receipts += 1
+        }
+    }
+    s->emit_cells(g, mut p, ix, inputs, mut out)
+    return true
+}
+
+/// Linked by slot, in RPO/instruction order, and also indexed by instruction
+/// for emission. A copy's destination (if recorded) takes the latter entry.
+fn (s: mut Promotion)->record(i: usize, row: AccessRow) {
+    let at = usize(row.slot)
+    let k = u32(s.accesses.len())
+    s.accesses->push(row)
+    let prev: u32 = s.slots[at].last
+    if prev == PROMOTE_NONE {
+        s.slots[at].first = k
+    } else {
+        s.accesses[usize(prev)].next = k
+    }
+    s.slots[at].last = k
+    s.slots[at].widened = s.slots[at].widened || row.kind.widened_store()
+    s.at_inst[i] = k
+}
+
+fn (s: mut Promotion)->access(
+    g: Graph,
+    ix: Index,
+    b: BlockId,
+    i: usize,
+    ptr: ValueId,
+    size: u32,
+    lane: ?Lane,
+    kind: CellAccess,
+    pinned: bool,
+) {
+    let root: ?u32 = ix.slot_root(ptr)
+    if root == null || ix.slot_use(root) == core::SlotUse.Escaping {
+        return
+    }
+    let size_of_slot: u64 = u64(g.slot_rows()[usize(root)].size)
+    let offset: ?u64 = ix.slot_offset(g, ptr)
+    if (
+        offset == null
+        || size == 0
+        || offset > size_of_slot
+        || u64(size) > size_of_slot - offset
+        || pinned
+    ) {
+        s.slots[usize(root)].blocked = true
+        return
+    }
+    s->record(
+        i,
+        AccessRow{
+            block: b,
+            slot: root,
+            span: CellSpan{ start: u32(offset), size: size },
+            kind: kind,
+            lane: lane,
+            ..
+        },
+    )
+}
+
+fn (s: mut Promotion)->collect(g: Graph, p: Payloads, ix: Index) {
+    var lifted = List<bool>.new()
+    for lanes in s.item_lanes {
+        lifted->push(lanes != null)
+    }
+    let pinned: List<bool> = ix.shape_uses_after(g, p, [], lifted[0..<lifted.len()])
+    for b in ix.rpo() {
+        let run: core::Run<core::Inst> = g.basic(b).insts
+        for i in usize(run.start)..<run.end() {
+            let inst: core::Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            match op {
+                Op.Load => {
+                    if inst.result == null {
+                        panic("load without a result")
+                    }
+                    let result: ValueId = inst.result
+                    let lane: Lane = g.lane(result)
+                    let word: ?CellWord = s.repoint.word(result)
+                    if word == null {
+                        s->access(
+                            g,
+                            ix,
+                            b,
+                            i,
+                            op.pointer,
+                            lane.bytes(),
+                            lane,
+                            CellAccess.Load,
+                            pinned[usize(result.index)],
+                        )
+                    } else {
+                        s->access(
+                            g,
+                            ix,
+                            b,
+                            i,
+                            op.pointer,
+                            lane.bytes(),
+                            lane,
+                            CellAccess.Input{ word: word },
+                            false,
+                        )
+                    }
+                }
+                Op.Store => {
+                    let lane: Lane = g.lane(op.value)
+                    let bits: ?u64 = cell_literal(g, ix, op.value)
+                    if bits != null {
+                        s->access(
+                            g,
+                            ix,
+                            b,
+                            i,
+                            op.pointer,
+                            lane.bytes(),
+                            lane,
+                            CellAccess.Literal{ bits: bits },
+                            false,
+                        )
+                        continue
+                    }
+                    let source: ?ValueId = widened_cell(g, ix, op.value)
+                    if source != null {
+                        s->access(
+                            g,
+                            ix,
+                            b,
+                            i,
+                            op.pointer,
+                            lane.bytes(),
+                            g.lane(source),
+                            CellAccess.Widened{ value: source },
+                            false,
+                        )
+                    } else {
+                        s->access(
+                            g,
+                            ix,
+                            b,
+                            i,
+                            op.pointer,
+                            lane.bytes(),
+                            lane,
+                            CellAccess.Store,
+                            false,
+                        )
+                    }
+                }
+                Op.MemCopy => {
+                    s->access(g, ix, b, i, op.source, op.bytes, null, CellAccess.Bulk, false)
+                    var kind: CellAccess = CellAccess.CopyIn{ source: op.source }
+                    for home in g.home_rows() {
+                        if home.address == op.source && home.copied {
+                            kind = CellAccess.Bulk
+                            break
+                        }
+                    }
+                    s->access(g, ix, b, i, op.dest, op.bytes, null, kind, false)
+                }
+                Op.MemFill => {
+                    let byte: ?u64 = cell_literal(g, ix, op.byte)
+                    let kind: CellAccess
+                    if byte != null {
+                        kind = CellAccess.Fill{ byte: u8.wrap(byte) }
+                    } else {
+                        kind = CellAccess.Bulk
+                    }
+                    s->access(g, ix, b, i, op.dest, op.bytes, null, kind, false)
+                }
+                Op.Lifetime => {
+                    if ix.slot_use(op.slot.index) != core::SlotUse.Escaping {
+                        s->record(
+                            i,
+                            AccessRow{
+                                block: b,
+                                slot: op.slot.index,
+                                span: CellSpan{
+                                    start: 0,
+                                    size: g.slot_rows()[usize(op.slot.index)].size,
+                                },
+                                kind: CellAccess.Marker,
+                                ..
+                            },
+                        )
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn cell_literal(g: Graph, ix: Index, value: ValueId) ?u64 {
+    let op: ?Op = ix.op(g, value)
+    match op {
+        Op.Iconst => return op.bits
+        Op.Fconst => return op.bits
+        Op.Pnull => return 0
+        null, _ => return null
+    }
+}
+
+fn widened_cell(g: Graph, ix: Index, value: ValueId) ?ValueId {
+    let to: Lane = g.lane(value)
+    if !to.unsigned() || to.bytes() <= 1 {
+        return null
+    }
+    let outer: ?Op = ix.op(g, value)
+    match outer {
+        Op.Convert => {
+            let bits: ValueId = outer.value
+            let from: Lane = g.lane(bits)
+            if from == Lane.Bool {
+                return bits
+            }
+            if !from.unsigned() || from.bytes() >= to.bytes() {
+                return null
+            }
+            let inner: ?Op = ix.op(g, bits)
+            let source: ValueId
+            match inner {
+                Op.Convert => source = inner.value
+                Op.Bitcast => source = inner.value
+                null, _ => return bits
+            }
+            let lane: Lane = g.lane(source)
+            if lane.bytes() == from.bytes() && (lane.is_float() || signed_cell(lane)) {
+                return source
+            }
+            return bits
+        }
+        null, _ => return null
+    }
+}
+
+fn signed_cell(lane: Lane) bool {
+    match lane {
+        Lane.Int => return lane.signed
+        _ => return false
+    }
+}
+
+fn cell_lane(a: Lane, b: Lane, traced: bool) ?Lane {
+    if a == b || (a.is_float() && unsigned_bytes(a.bytes()) == b) {
+        return a
+    }
+    if b.is_float() && unsigned_bytes(b.bytes()) == a {
+        return b
+    }
+    if (a == Lane.Ptr && b == core::WORD) || (b == Lane.Ptr && a == core::WORD) {
+        return Lane.Ptr
+    }
+    match a {
+        Lane.Int => {
+            match b {
+                Lane.Int => {
+                    if traced && a.bits == b.bits {
+                        if a.signed {
+                            return b
+                        }
+                        return a
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (s: mut Promotion)->discover(traced: bool, counts: mut PromoteCounts) bool!PromotionLimit {
+    var edited: bool = false
+    for i in 0..<s.slots.len() {
+        var slot: SlotCells = s.slots[i]
+        if slot.blocked || slot.first == PROMOTE_NONE {
+            continue
+        }
+        slot.cells.start = u32(s.cells.len())
+        var mixed: bool = !try s->exact_cells(mut slot, u32(i), traced)
+        if mixed {
+            s.cells->keep_first(usize(slot.cells.start))
+            slot.cells.count = 0
+            mixed = !try s->merged_cells(mut slot, u32(i), traced)
+        }
+        if !mixed {
+            mixed = !try s->other_writes(mut slot)
+        }
+        if mixed {
+            counts.mixed_slots += 1
+        }
+        if mixed || slot.blocked {
+            slot.blocked = true
+            s.cells->keep_first(usize(slot.cells.start))
+            slot.cells.count = 0
+        } else {
+            edited = true
+        }
+        s.slots[i] = slot
+    }
+    return edited
+}
+
+fn (s: mut Promotion)->fit_cell(
+    slot: mut SlotCells,
+    id: u32,
+    span: CellSpan,
+    lane: Lane,
+    traced: bool,
+) bool!PromotionLimit {
+    try charge(mut s.left, usize(slot.cells.count))
+    for i in usize(slot.cells.start)..<slot.cells.end() {
+        let cell: Cell = s.cells[i]
+        if !span.overlaps(cell.span) {
+            continue
+        }
+        if span == cell.span {
+            let paired: ?Lane = cell_lane(cell.lane, lane, traced)
+            if paired != null {
+                s.cells[i].lane = paired
+                return true
+            }
+        }
+        return false
+    }
+    s.cells->push(Cell{ slot: id, span: span, lane: lane, .. })
+    slot.cells.count += 1
+    return true
+}
+
+fn (s: mut Promotion)->exact_cells(slot: mut SlotCells, id: u32, traced: bool) bool!PromotionLimit {
+    var at: u32 = slot.first
+    for at != PROMOTE_NONE {
+        let x: AccessRow = s.accesses[usize(at)]
+        at = x.next
+        if x.kind != CellAccess.Load && x.kind != CellAccess.Store {
+            continue
+        }
+        if !try s->fit_cell(mut slot, id, x.span, x.lane ?? Lane.Bool, traced) {
+            return false
+        }
+    }
+    at = slot.first
+    for slot.widened && at != PROMOTE_NONE {
+        let k = usize(at)
+        var x: AccessRow = s.accesses[k]
+        at = x.next
+        if !x.kind.widened_store() {
+            continue
+        }
+        for i in usize(slot.cells.start)..<slot.cells.end() {
+            if s.cells[i].span == x.span {
+                x.kind = CellAccess.Store
+                x.lane = unsigned_bytes(x.span.size)
+                s.accesses[k] = x
+                break
+            }
+        }
+        if !try s->fit_cell(mut slot, id, x.narrow(), x.lane ?? Lane.Bool, traced) {
+            return false
+        }
+    }
+    return true
+}
+
+/// One cell per run of overlapping accesses, if an integer lane can hold
+/// the run. Equal starting offsets can be in any order: their union is the
+/// same, and the type walk still uses instruction order.
+fn (s: mut Promotion)->merged_cells(
+    slot: mut SlotCells,
+    id: u32,
+    traced: bool,
+) bool!PromotionLimit {
+    var spans = List<CellSpan>.new()
+    var at: u32 = slot.first
+    for at != PROMOTE_NONE {
+        let k = usize(at)
+        var x: AccessRow = s.accesses[k]
+        at = x.next
+        if x.kind.widened_store() {
+            x.kind = CellAccess.Store
+            x.lane = unsigned_bytes(x.span.size)
+            s.accesses[k] = x
+        }
+        if x.kind == CellAccess.Load || x.kind == CellAccess.Store {
+            spans->push(x.span)
+        }
+    }
+    try charge(mut s.left, spans.len())
+    spans->sort_by(fn(a: CellSpan, b: CellSpan) bool {
+        return a.start < b.start
+    })
+    var group: ?CellSpan = null
+    for span in spans {
+        if group != null {
+            if span.start < group.start + group.size {
+                group = CellSpan{
+                    start: group.start,
+                    size: math::max(group.size, span.start + span.size - group.start),
+                }
+                continue
+            }
+            if !try s->merged_cell(mut slot, id, group, traced) {
+                return false
+            }
+        }
+        group = span
+    }
+    if group != null {
+        return try s->merged_cell(mut slot, id, group, traced)
+    }
+    return true
+}
+
+fn (s: mut Promotion)->merged_cell(
+    slot: mut SlotCells,
+    id: u32,
+    span: CellSpan,
+    traced: bool,
+) bool!PromotionLimit {
+    var lane: ?Lane = null
+    var at: u32 = slot.first
+    for at != PROMOTE_NONE {
+        try charge(mut s.left, 1)
+        let x: AccessRow = s.accesses[usize(at)]
+        at = x.next
+        if (x.kind != CellAccess.Load && x.kind != CellAccess.Store) || !span.covers(x.span) {
+            continue
+        }
+        let ty: Lane = x.lane ?? Lane.Bool
+        if x.span != span {
+            lane = null
+            break
+        }
+        if lane == null {
+            lane = ty
+        } else {
+            lane = cell_lane(lane, ty, traced)
+            if lane == null {
+                break
+            }
+        }
+    }
+    if lane == null {
+        if span.size != 1 && span.size != 2 && span.size != 4 && span.size != 8 {
+            return false
+        }
+        lane = unsigned_bytes(span.size)
+    }
+    s.cells->push(Cell{ slot: id, span: span, lane: lane, .. })
+    slot.cells.count += 1
+    return true
+}
+
+fn (s: mut Promotion)->other_writes(slot: mut SlotCells) bool!PromotionLimit {
+    var at: u32 = slot.first
+    for at != PROMOTE_NONE {
+        let x: AccessRow = s.accesses[usize(at)]
+        at = x.next
+        let kind: CellAccess = x.kind
+        match kind {
+            CellAccess.Load, CellAccess.Store, CellAccess.Input, CellAccess.Marker => continue
+            CellAccess.Bulk => {
+                slot.blocked = true
+                return true
+            }
+            _ => {}
+        }
+        try charge(mut s.left, usize(slot.cells.count) * 2)
+        let cells: []Cell = s.cells[usize(slot.cells.start)..<slot.cells.end()]
+        if kind.copy_into_cell() {
+            var reads: u32 = 0
+            for cell in cells {
+                if x.span.overlaps(cell.span) {
+                    reads += 1
+                }
+            }
+            // Avoid extending the live ranges of many words from one copy.
+            if reads > 4 {
+                slot.blocked = true
+                return true
+            }
+        }
+        for cell in cells {
+            if !x.span.overlaps(cell.span) {
+                continue
+            }
+            let whole: bool = x.span.covers(cell.span)
+            match kind {
+                CellAccess.Widened => {
+                    let narrow: CellSpan = x.narrow()
+                    if narrow != cell.span && (narrow.overlaps(cell.span) || !whole) {
+                        return false
+                    }
+                }
+                CellAccess.CopyIn => {
+                    if !whole {
+                        return false
+                    }
+                }
+                CellAccess.Literal => {
+                    if whole {
+                        if !cell_representable(cell.lane, x.cell_bits(cell)) {
+                            return false
+                        }
+                    } else {
+                        match cell.lane {
+                            Lane.Int => {
+                                if !cell.span.covers(x.span) {
+                                    return false
+                                }
+                            }
+                            _ => return false
+                        }
+                    }
+                }
+                CellAccess.Fill => {
+                    if !whole || !cell_representable(cell.lane, x.cell_bits(cell)) {
+                        return false
+                    }
+                }
+                _ => panic("not a cell write")
+            }
+        }
+    }
+    return true
+}
+
+fn cell_representable(ty: Lane, bits: u64) bool {
+    match ty {
+        Lane.Ptr => return bits == 0
+        Lane.Bool => return bits <= 1
+        _ => return true
+    }
+}
+
+struct CellParams {
+    ids: [8]u32 = [0, 0, 0, 0, 0, 0, 0, 0],
+    len: usize = 0,
+}
+
+struct CellFrontier {
+    block: BlockId,
+    next: u32 = PROMOTE_NONE,
+}
+
+struct Frontiers {
+    head: List<u32>,
+    sizes: List<usize>,
+    links: List<CellFrontier> = List<CellFrontier>.new(),
+}
+
+fn cell_frontiers(g: Graph, ix: Index, left: mut usize) Frontiers!PromotionLimit {
+    let blocks: usize = g.block_rows().len()
+    var out = Frontiers{
+        head: List<u32>.filled(blocks, PROMOTE_NONE),
+        sizes: List<usize>.filled(blocks, 0),
+        ..
+    }
+    var tail = List<u32>.filled(blocks, PROMOTE_NONE)
+    for b in ix.rpo() {
+        let preds: []BlockId = ix.preds(b)
+        if preds.len() < 2 {
+            continue
+        }
+        let parent: BlockId = ix.parent(b)
+        for pred in preds {
+            if !ix.reachable(pred) {
+                continue
+            }
+            var x: BlockId = pred
+            for x != parent {
+                try charge(mut left, 1)
+                let k = usize(x.index)
+                let last: u32 = tail[k]
+                let next = u32(out.links.len())
+                if last == PROMOTE_NONE {
+                    out.head[k] = next
+                } else {
+                    if out.links[usize(last)].block == b {
+                        break
+                    }
+                    out.links[usize(last)].next = next
+                }
+                tail[k] = next
+                out.sizes[k] += 1
+                out.links->push(CellFrontier{ block: b, .. })
+                x = ix.parent(x)
+            }
+        }
+    }
+    return out
+}
+
+struct CellRank {
+    id: u32,
+    weight: u64 = 0,
+}
+
+fn (s: mut Promotion)->priorities(g: Graph, ix: Index) List<CellRank>!PromotionLimit {
+    var order = List<CellRank>.new()
+    for i in 0..<s.cells.len() {
+        order->push(CellRank{ id: u32(i), .. })
+    }
+    var pressure: bool = order.len() > usize(core::MAX_PARAMS)
+    if !pressure {
+        for b in ix.rpo() {
+            if order.len() + usize(g.basic(b).params.count) > usize(core::MAX_PARAMS) {
+                pressure = true
+                break
+            }
+        }
+    }
+    if !pressure {
+        return order
+    }
+    let depths: ?List<u16> = ix.loop_depth(mut s.left)
+    if depths == null {
+        return PromotionLimit.Work
+    }
+    for i, cell in s.cells {
+        var at: u32 = s.slots[usize(cell.slot)].first
+        var weight: u64 = 0
+        for at != PROMOTE_NONE {
+            try charge(mut s.left, 1)
+            let x: AccessRow = s.accesses[usize(at)]
+            at = x.next
+            if x.span.overlaps(cell.span) {
+                let w: u64 = u64(1) << (u64(math::min(depths[usize(x.block.index)], 20)) * 3)
+                weight += math::min(w, u64.MAX - weight)
+            }
+        }
+        order[i].weight = weight
+    }
+    order->sort_by(fn(x: CellRank, y: CellRank) bool {
+        return x.weight > y.weight || (x.weight == y.weight && x.id < y.id)
+    })
+    return order
+}
+
+const CELL_LIVE: u8 = 1
+const CELL_DEF: u8 = 2
+const CELL_JOIN: u8 = 4
+
+struct Placement {
+    marks: List<u8>,
+    touched: List<BlockId> = List<BlockId>.new(),
+    live: List<BlockId> = List<BlockId>.new(),
+    defs: List<BlockId> = List<BlockId>.new(),
+    joins: List<BlockId> = List<BlockId>.new(),
+}
+
+fn (p: mut Placement)->clear() {
+    for b in p.touched {
+        p.marks[usize(b.index)] = 0
+    }
+    p.touched->clear()
+    p.live->clear()
+    p.defs->clear()
+    p.joins->clear()
+}
+
+fn (p: mut Placement)->mark(b: BlockId, flag: u8) {
+    let k = usize(b.index)
+    if p.marks[k] == 0 {
+        p.touched->push(b)
+    }
+    p.marks[k] |= flag
+}
+
+fn (s: mut Promotion)->place(g: Graph, ix: Index, counts: mut PromoteCounts) !PromotionLimit {
+    let blocks: usize = g.block_rows().len()
+    fill_pass_column(mut s.params, blocks, CellParams{ .. })
+    if s.cells.len() == 0 {
+        return
+    }
+    var work = Placement{ marks: List<u8>.filled(blocks, 0), .. }
+    var df: ?Frontiers = null
+    let order: List<CellRank> = try s->priorities(g, ix)
+    for rank in order {
+        work->clear()
+        let k = usize(rank.id)
+        let cell: Cell = s.cells[k]
+        var access: u32 = s.slots[usize(cell.slot)].first
+        for access != PROMOTE_NONE {
+            try charge(mut s.left, 1)
+            let x: AccessRow = s.accesses[usize(access)]
+            access = x.next
+            if x.kind.input_word() || !x.span.overlaps(cell.span) {
+                continue
+            }
+            let mark: u8 = work.marks[usize(x.block.index)]
+            // A partial write reads the rest of the cell before defining it.
+            let write: bool = x.kind != CellAccess.Load
+            if !(write && x.span.covers(cell.span)) && mark == 0 {
+                work->mark(x.block, CELL_LIVE)
+                work.live->push(x.block)
+            }
+            if write && (mark & CELL_DEF) == 0 {
+                work->mark(x.block, CELL_DEF)
+                work.defs->push(x.block)
+            }
+        }
+        if work.live.len() == 0 {
+            continue
+        }
+        for let b = work.live->pop() {
+            let preds: []BlockId = ix.preds(b)
+            try charge(mut s.left, preds.len())
+            for pred in preds {
+                if ix.reachable(pred) && work.marks[usize(pred.index)] == 0 {
+                    work->mark(pred, CELL_LIVE)
+                    work.live->push(pred)
+                }
+            }
+        }
+        s.cells[k].zero = (work.marks[0] & CELL_LIVE) != 0
+        if s.cells[k].zero && (work.marks[0] & CELL_DEF) == 0 {
+            work.defs->push(core::ENTRY)
+        }
+        if df == null {
+            df = try cell_frontiers(g, ix, mut s.left)
+        }
+        let frontier: Frontiers = df
+        if try work->iterated(g, frontier, s.params[0..<s.params.len()], mut s.left) {
+            for b in work.joins {
+                let j = usize(b.index)
+                let len: usize = s.params[j].len
+                s.params[j].ids[len] = rank.id
+                s.params[j].len += 1
+            }
+            counts.params += u32(work.joins.len())
+        } else {
+            s.cells[k].kept = true
+            counts.pressure_cells += 1
+        }
+    }
+}
+
+fn (p: mut Placement)->iterated(
+    g: Graph,
+    df: Frontiers,
+    params: []CellParams,
+    left: mut usize,
+) bool!PromotionLimit {
+    for let from = p.defs->pop() {
+        let source = usize(from.index)
+        // Charge the whole frontier before a possible pressure refusal.
+        try charge(mut left, df.sizes[source])
+        var at: u32 = df.head[source]
+        for at != PROMOTE_NONE {
+            let edge: CellFrontier = df.links[usize(at)]
+            at = edge.next
+            let b: BlockId = edge.block
+            let k = usize(b.index)
+            let mark: u8 = p.marks[k]
+            if (mark & CELL_LIVE) == 0 || (mark & CELL_JOIN) != 0 {
+                continue
+            }
+            if params[k].len + usize(g.basic(b).params.count) == usize(core::MAX_PARAMS) {
+                return false
+            }
+            p->mark(b, CELL_JOIN)
+            p.joins->push(b)
+            if (mark & CELL_DEF) == 0 {
+                p.defs->push(b)
+            }
+        }
+    }
+    return true
+}
+
+struct CellUndo {
+    id: u32,
+    old: ?ValueId,
+}
+
+struct RenameFrame {
+    block: BlockId,
+    start: usize,
+}
+
+fn (s: mut Promotion)->define_cell(undo: mut List<CellUndo>, id: u32, value: ValueId) {
+    let k = usize(id)
+    undo->push(CellUndo{ id: id, old: s.cells[k].reaching })
+    s.cells[k].reaching = value
+}
+
+fn (cell: Cell).read_cell() ValueId {
+    if cell.reaching == null {
+        panic("promoted cell has no reaching definition")
+    }
+    return cell.reaching
+}
+
+fn (s: mut Promotion)->emit_cells(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    inputs: u32,
+    out: mut Graph,
+) {
+    var w: core::Rewriter = core::Rewriter.start(
+        mem::replace(mut out, Graph.new()),
+        g,
+        inputs,
+        s.keep[0..<s.keep.len()],
+    )
+    for b in ix.rpo() {
+        let extra: CellParams = s.params[usize(b.index)]
+        var lanes = [8]Lane.filled(Lane.Bool)
+        for k in 0..<extra.len {
+            lanes[k] = s.cells[usize(extra.ids[k])].lane
+        }
+        w->add_block(g, b, lanes[0..<extra.len])
+    }
+    for k in 0..<s.cells.len() {
+        let cell: Cell = s.cells[k]
+        if cell.zero && !cell.kept {
+            s.cells[k].reaching = w.g->emit(cell.lane, lane_literal(cell.lane, 0))
+        }
+    }
+    for k in 0..<s.repoint.starts.len() {
+        let start: ReceiptStart = s.repoint.starts[k]
+        let base: ValueId = w.m.value(start.source.home)
+        s.repoint.starts[k].value = offset_address(mut w.g, base, start.source.delta)
+    }
+    // Block IDs are issued in RPO, but definitions are emitted in tree
+    // order so the undo stack only tracks cells changed by an ancestor.
+    var order = List<BlockId>.filled(ix.rpo().len(), core::ENTRY)
+    for b in ix.rpo() {
+        order[usize(ix.interval(b).enter - 1)] = b
+    }
+    var stack = List<RenameFrame>.new()
+    var undo = List<CellUndo>.new()
+    var args = List<core::Run<ValueId>>.new()
+    for b in order {
+        for stack.len() != 0 {
+            let frame: RenameFrame = stack[stack.len() - 1]
+            if ix.dominates(frame.block, b) {
+                break
+            }
+            stack->keep_first(stack.len() - 1)
+            for undo.len() > frame.start {
+                let saved: CellUndo = undo[undo.len() - 1]
+                undo->keep_first(undo.len() - 1)
+                s.cells[usize(saved.id)].reaching = saved.old
+            }
+        }
+        stack->push(RenameFrame{ block: b, start: undo.len() })
+        let to: BlockId = w.m.block(b)
+        if b != core::ENTRY {
+            w.g->begin(to)
+        }
+        let basic: core::Basic = g.basic(b)
+        let extra: CellParams = s.params[usize(b.index)]
+        let start: u32 = w.g.basic(to).params.start + basic.params.count
+        for k in 0..<extra.len {
+            s->define_cell(mut undo, extra.ids[k], ValueId{ index: start + u32(k) })
+        }
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: core::Inst = g.inst_rows()[i]
+            if inst.result != null {
+                let root: ?u32 = ix.slot_root(inst.result)
+                if root != null && !s.keep[usize(root)] {
+                    continue
+                }
+            }
+            let at: u32 = s.at_inst[i]
+            if at != PROMOTE_NONE {
+                let access: AccessRow = s.accesses[usize(at)]
+                if !s->rewrite_cell(mut w, mut undo, inst, access) {
+                    continue
+                }
+            }
+            w->write(g, mut p, inst.result, inst.op)
+        }
+        let term: Term = g.term_at(b)
+        args->clear()
+        var last: usize = 0
+        var edge: u32 = 0
+        for let target = p.successor(term, edge) {
+            let spec: CellParams = s.params[usize(target.index)]
+            if spec.len == 0 {
+                args->push(core::Run<ValueId>{ .. })
+            } else {
+                var values = [8]ValueId.filled(ValueId{ index: 0 })
+                for k in 0..<spec.len {
+                    values[k] = s.cells[usize(spec.ids[k])].read_cell()
+                }
+                args->push(p->add_values(values[0..<spec.len]))
+                last = args.len()
+            }
+            edge += 1
+        }
+        w->end(mut p, term, args[0..<last])
+    }
+    for base in s.repoint.bases {
+        let root: u32 = ix.slot_root(base.address) ?? PROMOTE_NONE
+        if !s.slots[usize(root)].blocked {
+            w->bind(base.address, s.repoint.address(w.m, base.source))
+        }
+    }
+    out.* = (own w).finish(g, [], s.item_lanes[0..<s.item_lanes.len()])
+}
+
+/// Update the reaching values; return whether memory still needs the operation.
+fn (s: mut Promotion)->rewrite_cell(
+    w: mut core::Rewriter,
+    undo: mut List<CellUndo>,
+    inst: core::Inst,
+    x: AccessRow,
+) bool {
+    let slot: SlotCells = s.slots[usize(x.slot)]
+    if slot.blocked {
+        return true
+    }
+    let kind: CellAccess = x.kind
+    match kind {
+        CellAccess.Load, CellAccess.Store => {
+            for k in usize(slot.cells.start)..<slot.cells.end() {
+                let cell: Cell = s.cells[k]
+                if !cell.span.covers(x.span) {
+                    continue
+                }
+                if cell.kept {
+                    return true
+                }
+                let lane: Lane = x.lane ?? Lane.Bool
+                let aligned: bool = cell.span == x.span
+                let view: bool = aligned && cell_lane(cell.lane, lane, true) != null
+                let offset: u32 = x.span.start - cell.span.start
+                if kind == CellAccess.Load {
+                    let reaching: ValueId = cell.read_cell()
+                    let result: ValueId
+                    if view {
+                        result = view_cell(mut w.g, reaching, lane)
+                    } else {
+                        result = extract_lane(mut w.g, reaching, cell.lane, offset, lane)
+                    }
+                    w->bind(inst.result ?? reaching, result)
+                } else {
+                    let value: ValueId = committed_store(w.m, inst.op)
+                    let next: ValueId
+                    if view {
+                        next = view_cell(mut w.g, value, cell.lane)
+                    } else if aligned {
+                        next = extract_lane(mut w.g, value, w.g.lane(value), 0, cell.lane)
+                    } else {
+                        next = insert_lane(mut w.g, cell.read_cell(), cell.lane, value, offset)
+                    }
+                    s->define_cell(mut undo, u32(k), next)
+                }
+                return false
+            }
+            panic("unplanned load or store")
+        }
+        CellAccess.Input => {
+            let base: ValueId = s.repoint.address(w.m, kind.word.source)
+            let ptr: ValueId = offset_address(mut w.g, base, kind.word.offset)
+            let value: ValueId = w.g->emit(x.lane ?? Lane.Bool, Op.Load{ pointer: ptr })
+            w->bind(inst.result ?? value, value)
+            return false
+        }
+        _ => {}
+    }
+    var keep: bool = false
+    for k in usize(slot.cells.start)..<slot.cells.end() {
+        let cell: Cell = s.cells[k]
+        if kind.widened_store() {
+            if !x.span.covers(cell.span) {
+                continue
+            }
+        } else if kind != CellAccess.Marker && !x.span.overlaps(cell.span) {
+            continue
+        }
+        if cell.kept {
+            keep = true
+            continue
+        }
+        let value: ValueId
+        match kind {
+            CellAccess.Marker => value = w.g->emit(cell.lane, lane_literal(cell.lane, 0))
+            CellAccess.CopyIn => {
+                let src: ValueId = offset_address(
+                    mut w.g,
+                    w.m.value(kind.source),
+                    cell.span.start - x.span.start,
+                )
+                value = w.g->emit(cell.lane, Op.Load{ pointer: src })
+            }
+            CellAccess.Widened => {
+                if cell.span.start == x.span.start {
+                    value = view_cell(mut w.g, w.m.value(kind.value), cell.lane)
+                } else {
+                    value = w.g->emit(cell.lane, lane_literal(cell.lane, 0))
+                }
+            }
+            CellAccess.Literal, CellAccess.Fill => {
+                if !x.span.covers(cell.span) {
+                    value = insert_lane(
+                        mut w.g,
+                        cell.read_cell(),
+                        cell.lane,
+                        committed_store(w.m, inst.op),
+                        x.span.start - cell.span.start,
+                    )
+                } else if x.lane == cell.lane && x.span.size == cell.span.size {
+                    value = committed_store(w.m, inst.op)
+                } else {
+                    value = w.g->emit(cell.lane, lane_literal(cell.lane, x.cell_bits(cell)))
+                }
+            }
+            _ => panic("unplanned cell write")
+        }
+        s->define_cell(mut undo, u32(k), value)
+    }
+    return keep
+}
+
+fn committed_store(m: core::Remapping, op: Op) ValueId {
+    match op {
+        Op.Store => return m.value(op.value)
+        _ => panic("not a store")
+    }
+}
+
+fn view_cell(g: mut Graph, value: ValueId, lane: Lane) ValueId {
+    let from: Lane = g.lane(value)
+    if from == lane {
+        return value
+    }
+    match lane {
+        Lane.Int => {
+            match from {
+                Lane.Int => return g->emit(lane, Op.Convert{ value: value })
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return g->emit(lane, Op.Bitcast{ value: value })
+}
+
+/// A receipt of a closed snapshot can read the same two words from its
+/// read-only input home instead. Move all of a slot's receipts or none.
+struct ReceiptBase {
+    address: ValueId,
+    source: CellSource,
+}
+
+struct ReceiptStart {
+    source: CellSource,
+    value: ValueId = ValueId{ index: 0 },
+}
+
+struct RepointCells {
+    words: List<?CellWord> = List<?CellWord>.new(),
+    bases: List<ReceiptBase> = List<ReceiptBase>.new(),
+    starts: List<ReceiptStart> = List<ReceiptStart>.new(),
+}
+
+fn (r: RepointCells).word(value: ValueId) ?CellWord {
+    if r.words.len() == 0 {
+        return null
+    }
+    return r.words[usize(value.index)]
+}
+
+fn (r: RepointCells).address(m: core::Remapping, source: CellSource) ValueId {
+    if source.delta == 0 {
+        return m.value(source.home)
+    }
+    for start in r.starts {
+        if start.source == source {
+            return start.value
+        }
+    }
+    panic("unplanned input descriptor address")
+}
+
+fn (r: mut RepointCells)->repoint_cells(g: Graph, p: Payloads, ix: Index, inputs: u32) {
+    var input: bool = false
+    for home in g.home_rows() {
+        if home.slice || home.view {
+            input = true
+            break
+        }
+    }
+    if !input {
+        return
+    }
+    var any: bool = false
+    for item in g.item_rows() {
+        if closed_descriptor(ix, item) != null {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    let memory: core::Memory = core::Memory.inspect(g, p, ix, inputs)
+    fill_pass_column(mut r.words, g.lane_rows().len(), null)
+    var veto = List<bool>.filled(g.slot_rows().len(), false)
+    for item in g.item_rows() {
+        let root: ?u32 = closed_descriptor(ix, item)
+        if root == null {
+            continue
+        }
+        let words: ?[2]ValueId = count_and_items(g, p, ix, item)
+        if words == null {
+            veto[usize(root)] = true
+            continue
+        }
+        let d: Backing = item.backing
+        match d {
+            Backing.Descriptor => {
+                let source: ?CellSource = input_descriptor(
+                    g,
+                    p,
+                    ix,
+                    memory,
+                    root,
+                    words,
+                    [d.count, d.items],
+                )
+                if source == null {
+                    veto[usize(root)] = true
+                    continue
+                }
+                for base in r.bases {
+                    if base.address == d.base && base.source != source {
+                        veto[usize(root)] = true
+                    }
+                }
+                r.words[usize(words[0].index)] = CellWord{ source: source, offset: d.count }
+                r.words[usize(words[1].index)] = CellWord{ source: source, offset: d.items }
+                r.bases->push(ReceiptBase{ address: d.base, source: source })
+            }
+            _ => panic("not a descriptor")
+        }
+    }
+    for item in g.item_rows() {
+        let root: ?u32 = closed_descriptor(ix, item)
+        if root == null || !veto[usize(root)] {
+            continue
+        }
+        let pair: ?[2]ValueId = count_and_items(g, p, ix, item)
+        if pair != null {
+            r.words[usize(pair[0].index)] = null
+            r.words[usize(pair[1].index)] = null
+        }
+    }
+    var keep: usize = 0
+    for i in 0..<r.bases.len() {
+        let base: ReceiptBase = r.bases[i]
+        let root: u32 = ix.slot_root(base.address) ?? PROMOTE_NONE
+        if veto[usize(root)] {
+            continue
+        }
+        r.bases[keep] = base
+        keep += 1
+        if base.source.delta == 0 {
+            continue
+        }
+        var known: bool = false
+        for start in r.starts {
+            if start.source == base.source {
+                known = true
+                break
+            }
+        }
+        if !known {
+            r.starts->push(ReceiptStart{ source: base.source, .. })
+        }
+    }
+    r.bases->keep_first(keep)
+}
+
+fn closed_descriptor(ix: Index, item: core::ItemBounds) ?u32 {
+    let backing: Backing = item.backing
+    match backing {
+        Backing.Descriptor => {
+            let root: ?u32 = ix.slot_root(backing.base)
+            if root != null && ix.slot_use(root) == core::SlotUse.Closed {
+                return root
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn count_and_items(g: Graph, p: Payloads, ix: Index, item: core::ItemBounds) ?[2]ValueId {
+    let term: Term = g.term_at(item.guard)
+    match term {
+        Term.Check => {
+            let pred: Predicate = p.check(term.pred)
+            match pred {
+                Predicate.Index => {
+                    let op: ?Op = ix.op(g, item.pointer)
+                    match op {
+                        Op.PtrAdd => return [pred.pair[1], op.pair[0]]
+                        null, _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn input_descriptor(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    memory: core::Memory,
+    root: u32,
+    words: [2]ValueId,
+    offsets: [2]u32,
+) ?CellSource {
+    var at: ?core::HomeWord = null
+    for i in 0..<2 {
+        let v: ValueId = words[i]
+        let op: ?Op = ix.op(g, v)
+        match op {
+            Op.Load => {
+                if ix.slot_root(op.pointer) != root {
+                    return null
+                }
+            }
+            null, _ => return null
+        }
+        let origin: core::Origin = memory.origin(g, p, ix, v)
+        match origin {
+            core::Origin.Input => {
+                let word: core::HomeWord = origin.word
+                if word.offset < offsets[i] {
+                    return null
+                }
+                let base = core::HomeWord{ home: word.home, offset: word.offset - offsets[i] }
+                if at != null && at != base {
+                    return null
+                }
+                at = base
+            }
+            _ => return null
+        }
+    }
+    if at == null {
+        return null
+    }
+    let home: core::InputHome = g.home_rows()[usize(at.home)]
+    if home.slice && at.offset != 0 {
+        return null
+    }
+    return CellSource{ home: home.address, delta: at.offset }
+}
+
+fn (r: RepointCells).slice_receipts(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    layouts: SliceLayouts,
+    out: mut List<?Backing>,
+) {
+    for k, item in g.item_rows() {
+        let d: Backing = item.backing
+        match d {
+            Backing.Descriptor => {
+                if d.items != 0 || d.count != core::WORD.bytes() {
+                    continue
+                }
+                let op: ?Op = ix.op(g, d.base)
+                match op {
+                    Op.SlotAddr => {
+                        if ix.slot_use(op.slot.index) != core::SlotUse.Closed {
+                            continue
+                        }
+                        let slot: core::SlotRow = g.slot_rows()[usize(op.slot.index)]
+                        if (
+                            slot.source
+                            || slot.exposed
+                            || slot.bounded
+                            || slot.size != 2 * core::WORD.bytes()
+                            || !layouts.slice_layout(slot)
+                        ) {
+                            continue
+                        }
+                        let pair: ?[2]ValueId = count_and_items(g, p, ix, item)
+                        if pair == null || r.word(pair[0]) != null {
+                            continue
+                        }
+                        if out.len() == 0 {
+                            fill_pass_column(mut out, g.item_rows().len(), null)
+                        }
+                        out[k] = Backing.Lanes{ items: pair[1], count: pair[0] }
+                    }
+                    null, _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

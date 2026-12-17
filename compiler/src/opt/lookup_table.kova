@@ -1,0 +1,1076 @@
+//! Evaluate a checked-free dispatch over one unsigned key. Each result
+//! column that varies becomes a separate immutable array so a caller can
+//! splice and use one field without loading the rest of the result.
+
+import std
+import std::math
+import kova_selfhost::core
+
+const TABLE_FUEL: usize = 16 * 1024
+const TABLE_MAX_KEY: u64 = 255
+const TABLE_HOME: u32 = 256
+const TABLE_STORAGE: u32 = TABLE_HOME + 4096
+const TABLE_BYTES: u32 = 8 * 1024
+
+pub fn lookup_candidate(g: core::Graph, foreign: bool) bool {
+    if (
+        foreign
+        || g.sanitizer != core::Sanitizer.None
+        || g.traced()
+        || g.inst_rows().len() > TABLE_FUEL
+    ) {
+        return false
+    }
+    var tests: u32 = 0
+    for block in g.block_rows() {
+        let term: ?Term = block.term
+        match term {
+            Term.Switch => tests += 2
+            Term.Branch => tests += 1
+            Term.Check, Term.Panic => return false
+            null, _ => {}
+        }
+    }
+    if tests < 2 {
+        return false
+    }
+    for inst in g.inst_rows() {
+        match inst.op {
+            Op.Iconst,
+            Op.Fconst,
+            Op.Pnull,
+            Op.SlotAddr,
+            Op.PtrAdd,
+            Op.DataAddr,
+            Op.Load,
+            Op.Store,
+            Op.MemCopy,
+            Op.MemFill,
+            Op.Lifetime,
+            Op.Convert,
+            Op.Bitcast,
+            Op.Arithmetic,
+            Op.Compare,
+            Op.Select => {}
+            _ => return false
+        }
+    }
+    return true
+}
+
+/// Interpreter and sampled rows belong to one active pipeline body.
+pub struct LookupTable {
+    eval: TableEval = TableEval{ .. },
+    rows: TableRows = TableRows{ .. },
+    columns: List<TableLane> = List<TableLane>.new(),
+    cells: List<Datum> = List<Datum>.new(),
+}
+
+pub fn LookupTable.new() LookupTable {
+    return LookupTable{ .. }
+}
+
+/// At most 128 KiB per column survives, including List's growth slack.
+fn (t: mut LookupTable)->recycle() {
+    core::reset_column(mut t.eval.regions, 8)
+    core::reset_column(mut t.eval.values, 24)
+    core::reset_column(mut t.eval.bytes, 16)
+    core::reset_column(mut t.eval.texts, 8)
+    core::reset_column(mut t.eval.written, 16)
+    core::reset_column(mut t.rows.words, 192)
+    core::reset_column(mut t.rows.bytes, 16)
+    core::reset_column(mut t.rows.default_bytes, 16)
+    core::reset_column(mut t.columns, 16)
+    core::reset_column(mut t.cells, 24)
+}
+
+/// `result_home` is Plan's physical result-home flag, not an inference
+/// from a pointer result or parameter.
+pub fn (t: mut LookupTable)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    sig: core::Signature,
+    results: []core::Lane,
+    result_home: bool,
+    out: mut core::Graph,
+) bool {
+    let changed: bool!TableRefusal = tabulate(
+        g,
+        mut p,
+        sig,
+        results,
+        result_home,
+        mut t.eval,
+        mut t.rows,
+        mut t.columns,
+        mut t.cells,
+        mut out,
+    )
+    t->recycle()
+    if changed.error != null {
+        return false
+    }
+    return changed
+}
+
+enum TableRefusal implements std::Error {
+    Ineligible,
+}
+
+enum Datum implements std::Equality {
+    Unset,
+    Bits {
+        bits: u64,
+    },
+    /// A symbolic key on the default path, larger than any compared constant.
+    Key,
+    Text {
+        text: u32,
+    },
+    Address {
+        region: u32,
+        offset: u32,
+    },
+}
+
+/// An unwritten byte, a literal byte, or one byte of a text relocation.
+enum TableByte {
+    Unwritten,
+    Byte {
+        value: u8,
+    },
+    TextByte {
+        text: u32,
+        index: u8,
+    },
+}
+
+struct TableRegion {
+    start: u32,
+    size: u32,
+}
+
+struct TableLane {
+    offset: u32,
+    bytes: u32,
+    lane: ?Lane,
+}
+
+struct TableKey implements std::Equality {
+    param: ValueId,
+    offset: ?u32,
+    lane: Lane,
+}
+
+struct TableEval {
+    inputs: u32 = 0,
+    home: bool = false,
+    regions: List<TableRegion> = List<TableRegion>.new(),
+    values: List<Datum> = List<Datum>.new(),
+    bytes: List<TableByte> = List<TableByte>.new(),
+    texts: List<core::Run<u8>> = List<core::Run<u8>>.new(),
+    written: List<TableLane> = List<TableLane>.new(),
+    outputs: [8]Datum = [
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+    ],
+    fuel: usize = TABLE_FUEL,
+    source: ?TableKey = null,
+    key: ?u64 = null,
+    top: ?u64 = null,
+    wrote_home: bool = false,
+}
+
+fn (e: mut TableEval)->key_value(source: TableKey) Datum!TableRefusal {
+    if !source.lane.unsigned() || e.wrote_home || (e.source != null && e.source != source) {
+        return TableRefusal.Ineligible
+    }
+    e.source = source
+    if e.key != null {
+        return Datum.Bits{ bits: e.key }
+    }
+    return Datum.Key
+}
+
+fn (e: mut TableEval)->datum(g: Graph, value: ValueId) Datum!TableRefusal {
+    if value.index < e.inputs {
+        if e.home && value.index == 0 {
+            return Datum.Address{ region: 0, offset: 0 }
+        }
+        let lane: Lane = g.lane(value)
+        if lane == Lane.Ptr {
+            return Datum.Address{ region: u32(e.regions.len()) + value.index, offset: 0 }
+        }
+        return try e->key_value(TableKey{ param: value, offset: null, lane: lane })
+    }
+    let x: Datum = e.values[usize(value.index)]
+    if x == Datum.Unset {
+        return TableRefusal.Ineligible
+    }
+    return x
+}
+
+fn (e: mut TableEval)->number(g: Graph, value: ValueId) u64!TableRefusal {
+    let x: Datum = try e->datum(g, value)
+    match x {
+        Datum.Bits => return x.bits
+        _ => return TableRefusal.Ineligible
+    }
+}
+
+/// Null is a read from an input, not from tracked storage.
+fn (e: TableEval).byte_start(address: Datum, size: u32) ?usize!TableRefusal {
+    match address {
+        Datum.Address => {
+            if usize(address.region) >= e.regions.len() {
+                return null
+            }
+            let region: TableRegion = e.regions[usize(address.region)]
+            if u64(address.offset) + u64(size) > u64(region.size) {
+                return TableRefusal.Ineligible
+            }
+            return usize(region.start + address.offset)
+        }
+        _ => return TableRefusal.Ineligible
+    }
+}
+
+fn (e: mut TableEval)->write_lane(address: Datum, size: u32, lane: ?Lane) {
+    match address {
+        Datum.Address => {
+            if address.region != 0 {
+                return
+            }
+            e.wrote_home = true
+            for known in e.written {
+                if known.offset == address.offset && known.bytes == size {
+                    return
+                }
+            }
+            e.written->push(TableLane{ offset: address.offset, bytes: size, lane: lane })
+        }
+        _ => panic("not a tracked address")
+    }
+}
+
+fn (e: mut TableEval)->write_bytes(address: Datum, size: u32) {
+    match address {
+        Datum.Address => {
+            if address.region != 0 {
+                return
+            }
+            var k: u32 = 0
+            for k < size {
+                let width: u32 = table_width(address.offset + k, size - k)
+                e->write_lane(
+                    Datum.Address{ region: address.region, offset: address.offset + k },
+                    width,
+                    null,
+                )
+                k += width
+            }
+        }
+        _ => panic("not a tracked address")
+    }
+}
+
+fn (e: mut TableEval)->text_value(p: Payloads, bytes: core::Run<u8>) Datum!TableRefusal {
+    for i, text in e.texts {
+        if p.data(text) == p.data(bytes) {
+            return Datum.Text{ text: u32(i) }
+        }
+    }
+    if e.texts.len() == usize(u16.MAX) {
+        return TableRefusal.Ineligible
+    }
+    let id = u32(e.texts.len())
+    e.texts->push(bytes)
+    return Datum.Text{ text: id }
+}
+
+fn (e: mut TableEval)->tested(k: u64) bool!TableRefusal {
+    if e.key != null {
+        return true
+    }
+    let source: ?TableKey = e.source
+    if source == null {
+        return TableRefusal.Ineligible
+    }
+    if k > source.lane.mask() {
+        return false
+    }
+    if k > TABLE_MAX_KEY {
+        return TableRefusal.Ineligible
+    }
+    e.top = math::max(e.top ?? 0, k)
+    return true
+}
+
+fn (e: mut TableEval)->evaluate(g: Graph, p: Payloads) !TableRefusal {
+    for k in 0..<e.bytes.len() {
+        e.bytes[k] = TableByte.Unwritten
+    }
+    for k in 0..<e.values.len() {
+        e.values[k] = Datum.Unset
+    }
+    e.wrote_home = false
+    var b: BlockId = core::ENTRY
+    for {
+        let block: Basic = g.basic(b)
+        if !core::spend(mut e.fuel, usize(block.insts.count) + 1) {
+            return TableRefusal.Ineligible
+        }
+        for inst in g.inst_rows()[usize(block.insts.start)..<block.insts.end()] {
+            try e->eval_instruction(g, p, inst)
+        }
+        let term: Term = g.term_at(b)
+        match term {
+            Term.Jump => {
+                let params: core::Run<ValueId> = g.basic(term.to).params
+                var args = [8]Datum.filled(Datum.Unset)
+                for i, v in p.values(term.args) {
+                    args[i] = try e->datum(g, v)
+                }
+                for i in 0..<usize(params.count) {
+                    e.values[usize(params.start) + i] = args[i]
+                }
+                b = term.to
+            }
+            Term.Branch => {
+                if try e->number(g, term.cond) != 0 {
+                    b = term.yes
+                } else {
+                    b = term.no
+                }
+            }
+            Term.Switch => {
+                let keys: []u64 = p.switch_keys(term.keys)
+                let targets: []BlockId = p.edges(term.targets)
+                b = targets[targets.len() - 1]
+                let x: Datum = try e->datum(g, term.value)
+                match x {
+                    Datum.Bits => {
+                        for i, k in keys {
+                            if x.bits == k {
+                                b = targets[i]
+                                break
+                            }
+                        }
+                    }
+                    Datum.Key => {
+                        for k in keys {
+                            try e->tested(k)
+                        }
+                    }
+                    _ => return TableRefusal.Ineligible
+                }
+            }
+            Term.Ret => {
+                let value: ?ValueId = term.value
+                if e.home {
+                    if value != null && value.index != 0 {
+                        return TableRefusal.Ineligible
+                    }
+                } else {
+                    if value == null {
+                        return TableRefusal.Ineligible
+                    }
+                    e.outputs[0] = try e->datum(g, value)
+                }
+                return
+            }
+            Term.RetLanes => {
+                for i, v in p.values(term.values) {
+                    e.outputs[i] = try e->datum(g, v)
+                }
+                return
+            }
+            _ => return TableRefusal.Ineligible
+        }
+    }
+}
+
+fn (e: mut TableEval)->eval_instruction(g: Graph, p: Payloads, inst: Inst) !TableRefusal {
+    let op: Op = inst.op
+    match op {
+        Op.Lifetime => {
+            let r: TableRegion = e.regions[usize(op.slot.index) + 1]
+            for i in usize(r.start)..<usize(r.start + r.size) {
+                e.bytes[i] = TableByte.Unwritten
+            }
+            return
+        }
+        Op.Store => {
+            let addr: Datum = try e->datum(g, op.pointer)
+            let lane: Lane = g.lane(op.value)
+            let at: ?usize = try e.byte_start(addr, lane.bytes())
+            if at == null {
+                return TableRefusal.Ineligible
+            }
+            let value: Datum = try e->datum(g, op.value)
+            try table_put(mut e.bytes[at..<(at + usize(lane.bytes()))], value)
+            e->write_lane(addr, lane.bytes(), lane)
+            return
+        }
+        Op.MemCopy => {
+            let src: Datum = try e->datum(g, op.source)
+            let dest: Datum = try e->datum(g, op.dest)
+            let a: ?usize = try e.byte_start(src, op.bytes)
+            let b: ?usize = try e.byte_start(dest, op.bytes)
+            if a == null || b == null {
+                return TableRefusal.Ineligible
+            }
+            for k in 0..<usize(op.bytes) {
+                e.bytes[b + k] = e.bytes[a + k]
+            }
+            e->write_bytes(dest, op.bytes)
+            return
+        }
+        Op.MemFill => {
+            let dest: Datum = try e->datum(g, op.dest)
+            let at: ?usize = try e.byte_start(dest, op.bytes)
+            if at == null {
+                return TableRefusal.Ineligible
+            }
+            let byte = u8.wrap(try e->number(g, op.byte))
+            for k in at..<(at + usize(op.bytes)) {
+                e.bytes[k] = TableByte.Byte{ value: byte }
+            }
+            e->write_bytes(dest, op.bytes)
+            return
+        }
+        _ => {}
+    }
+    let result: ?ValueId = inst.result
+    if result == null {
+        return TableRefusal.Ineligible
+    }
+    let value: Datum = try e->eval_value(g, p, op, g.lane(result))
+    e.values[usize(result.index)] = value
+}
+
+fn (e: mut TableEval)->eval_value(g: Graph, p: Payloads, op: Op, ty: Lane) Datum!TableRefusal {
+    match op {
+        Op.Iconst => return Datum.Bits{ bits: op.bits }
+        Op.Fconst => return Datum.Bits{ bits: op.bits }
+        Op.Pnull => return Datum.Bits{ bits: 0 }
+        Op.SlotAddr => return Datum.Address{ region: 1 + op.slot.index, offset: 0 }
+        Op.DataAddr => return try e->text_value(p, op.bytes)
+        Op.PtrAdd => {
+            let x: Datum = try e->datum(g, op.pair[0])
+            match x {
+                Datum.Address => {
+                    let delta: u64 = try e->number(g, op.pair[1])
+                    if delta > u64(u32.MAX - x.offset) {
+                        return TableRefusal.Ineligible
+                    }
+                    return Datum.Address{ region: x.region, offset: x.offset + u32(delta) }
+                }
+                _ => return TableRefusal.Ineligible
+            }
+        }
+        Op.Load => {
+            let addr: Datum = try e->datum(g, op.pointer)
+            let at: ?usize = try e.byte_start(addr, ty.bytes())
+            if at == null {
+                match addr {
+                    Datum.Address => {
+                        return try e->key_value(
+                            TableKey{
+                                param: ValueId{ index: addr.region - u32(e.regions.len()) },
+                                offset: addr.offset,
+                                lane: ty,
+                            },
+                        )
+                    }
+                    _ => return TableRefusal.Ineligible
+                }
+            }
+            let value: Datum = try table_read(e.bytes[at..<(at + usize(ty.bytes()))])
+            return value.canonical_datum(ty)
+        }
+        Op.Convert => return try (try e->datum(g, op.value)).table_convert(g.lane(op.value), ty)
+        Op.Bitcast => {
+            let value: Datum = try e->datum(g, op.value)
+            match value {
+                Datum.Bits, Datum.Text => return value.canonical_datum(ty)
+                _ => return TableRefusal.Ineligible
+            }
+        }
+        Op.Arithmetic => {
+            let a: u64 = try e->number(g, op.pair[0])
+            let b: u64 = try e->number(g, op.pair[1])
+            return Datum.Bits{ bits: try table_arithmetic(op.kind, a, b, ty) }
+        }
+        Op.Compare => {
+            let a: Datum = try e->datum(g, op.pair[0])
+            let b: Datum = try e->datum(g, op.pair[1])
+            return Datum.Bits{ bits: u64(try e->compare_key(op.kind, a, b, g.lane(op.pair[0]))) }
+        }
+        Op.Select => {
+            if try e->number(g, op.cond) != 0 {
+                return try e->datum(g, op.yes)
+            }
+            return try e->datum(g, op.no)
+        }
+        _ => return TableRefusal.Ineligible
+    }
+}
+
+fn (e: mut TableEval)->compare_key(op: Comparison, a: Datum, b: Datum, ty: Lane) bool!TableRefusal {
+    var cmp: Comparison = op
+    if a == Datum.Key || b == Datum.Key {
+        let other: Datum
+        if a == Datum.Key {
+            other = b
+        } else {
+            other = a
+            match cmp {
+                Comparison.Lt => cmp = Comparison.Gt
+                Comparison.Le => cmp = Comparison.Ge
+                Comparison.Gt => cmp = Comparison.Lt
+                Comparison.Ge => cmp = Comparison.Le
+                _ => {}
+            }
+        }
+        if cmp != Comparison.Eq && cmp != Comparison.Ne && !ty.unsigned() {
+            return TableRefusal.Ineligible
+        }
+        match other {
+            Datum.Bits => {
+                let larger: bool = try e->tested(other.bits)
+                match cmp {
+                    Comparison.Eq => return false
+                    Comparison.Ne => return true
+                    Comparison.Lt, Comparison.Le => return !larger
+                    Comparison.Gt, Comparison.Ge => return larger
+                }
+            }
+            _ => return TableRefusal.Ineligible
+        }
+    }
+    match a {
+        Datum.Bits => {
+            match b {
+                Datum.Bits => {
+                    if !ty.is_float() {
+                        return compare_ints(ty, cmp, a.bits, b.bits)
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return TableRefusal.Ineligible
+}
+
+fn table_put(dest: mut []TableByte, value: Datum) !TableRefusal {
+    match value {
+        Datum.Bits => {
+            for i in 0..<dest.len() {
+                dest[i] = TableByte.Byte{ value: u8.wrap(value.bits >> (u64(i) * 8)) }
+            }
+        }
+        Datum.Text => {
+            if dest.len() != 8 {
+                return TableRefusal.Ineligible
+            }
+            for i in 0..<8 {
+                dest[i] = TableByte.TextByte{ text: value.text, index: u8(i) }
+            }
+        }
+        _ => return TableRefusal.Ineligible
+    }
+}
+
+fn table_read(bytes: []TableByte) Datum!TableRefusal {
+    let first: TableByte = bytes[0]
+    match first {
+        TableByte.TextByte => {
+            if bytes.len() != 8 {
+                return TableRefusal.Ineligible
+            }
+            for i, byte in bytes {
+                match byte {
+                    TableByte.TextByte => {
+                        if byte.text != first.text || usize(byte.index) != i {
+                            return TableRefusal.Ineligible
+                        }
+                    }
+                    _ => return TableRefusal.Ineligible
+                }
+            }
+            return Datum.Text{ text: first.text }
+        }
+        _ => {}
+    }
+    var bits: u64 = 0
+    for i, byte in bytes {
+        match byte {
+            TableByte.Byte => bits |= u64(byte.value) << (u64(i) * 8)
+            TableByte.Unwritten => {}
+            _ => return TableRefusal.Ineligible
+        }
+    }
+    return Datum.Bits{ bits: bits }
+}
+
+fn (x: Datum).table_convert(from: Lane, to: Lane) Datum!TableRefusal {
+    match x {
+        Datum.Bits => {
+            match from {
+                Lane.Int, Lane.Bool => {
+                    return Datum.Bits{ bits: table_bits(to, table_bits(from, x.bits)) }
+                }
+                _ => return TableRefusal.Ineligible
+            }
+        }
+        Datum.Key => {
+            match from {
+                Lane.Int => {
+                    match to {
+                        Lane.Int => {
+                            if (
+                                (to.signed || !from.signed)
+                                && to.bits - u8(to.signed) >= from.bits - u8(from.signed)
+                            ) {
+                                return x
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return TableRefusal.Ineligible
+        }
+        _ => return TableRefusal.Ineligible
+    }
+}
+
+fn table_bits(ty: Lane, bits: u64) u64 {
+    if ty == Lane.Bool {
+        return bits & 1
+    }
+    return ty.extend(bits)
+}
+
+fn (value: Datum).canonical_datum(ty: Lane) Datum {
+    match value {
+        Datum.Bits => return Datum.Bits{ bits: table_bits(ty, value.bits) }
+        _ => return value
+    }
+}
+
+fn table_arithmetic(op: Arithmetic, x: u64, y: u64, ty: Lane) u64!TableRefusal {
+    if ty.is_float() || ty == Lane.Ptr || op == Arithmetic.Div || op == Arithmetic.Rem {
+        return TableRefusal.Ineligible
+    }
+    if ty == Lane.Bool {
+        // A boolean calculation operates in one bit, not a byte.
+        match op {
+            Arithmetic.Shl, Arithmetic.Shr => {
+                if (y & 1) != 0 {
+                    return TableRefusal.Ineligible
+                }
+                return x & 1
+            }
+            Arithmetic.Rotl, Arithmetic.Rotr => return x & 1
+            _ => {}
+        }
+    }
+    let folded: ?Fold = int_arithmetic(ty, op, x, y)
+    match folded {
+        Fold.Rewrite => {
+            let literal: Op = folded.op
+            match literal {
+                Op.Iconst => return table_bits(ty, literal.bits)
+                _ => {}
+            }
+        }
+        null, _ => {}
+    }
+    return TableRefusal.Ineligible
+}
+
+fn table_width(at: u32, left: u32) u32 {
+    var width: u32 = 8
+    for width > left || at % width != 0 {
+        width /= 2
+    }
+    return width
+}
+
+fn tabulate(
+    g: Graph,
+    p: mut Payloads,
+    sig: core::Signature,
+    results: []Lane,
+    home: bool,
+    e: mut TableEval,
+    rows: mut TableRows,
+    columns: mut List<TableLane>,
+    cells: mut List<Datum>,
+    out: mut Graph,
+) bool!TableRefusal {
+    if home {
+        if sig.inputs <= 1 || g.lane(ValueId{ index: 0 }) != Lane.Ptr {
+            return false
+        }
+    } else if sig.result == null {
+        return false
+    }
+    var total: u32 = 0
+    if home {
+        total = TABLE_HOME
+    }
+    e.regions->push(TableRegion{ start: 0, size: total })
+    for slot in g.slot_rows() {
+        if slot.size > TABLE_STORAGE - total {
+            return false
+        }
+        e.regions->push(TableRegion{ start: total, size: slot.size })
+        total += slot.size
+    }
+    e.inputs = sig.inputs
+    e.home = home
+    e.fuel = TABLE_FUEL
+    e.source = null
+    e.key = null
+    e.top = null
+    e.outputs = [8]Datum.filled(Datum.Unset)
+    fill_pass_column(mut e.values, g.lane_rows().len(), Datum.Unset)
+    fill_pass_column(mut e.bytes, usize(total), TableByte.Unwritten)
+    // Find the default path and its largest tested constant. If following
+    // that symbolic path fails for a byte key, try its whole domain instead.
+    let default_run: !TableRefusal = e->evaluate(g, p)
+    let source: ?TableKey = e.source
+    if source == null {
+        return false
+    }
+    let byte_key: bool = source.lane.mask() <= TABLE_MAX_KEY
+    let top: u64
+    if default_run.error != null {
+        if !byte_key {
+            return false
+        }
+        top = source.lane.mask()
+        core::reset_column(mut e.written, 16)
+    } else {
+        if e.top == null {
+            return false
+        }
+        top = e.top
+        rows->sample(e, true)
+    }
+    for k in 0..<(top + 1) {
+        e.key = k
+        try e->evaluate(g, p)
+        rows->sample(e, false)
+    }
+    if home {
+        home_columns(mut e.written, mut columns)
+    } else {
+        let first: Lane = sig.result ?? Lane.Bool
+        columns->push(TableLane{ offset: 0, bytes: first.bytes(), lane: first })
+        for lane in results {
+            columns->push(TableLane{ offset: 0, bytes: lane.bytes(), lane: lane })
+        }
+    }
+    if columns.len() == 0 {
+        return false
+    }
+    let count: usize
+    if byte_key {
+        count = usize(source.lane.mask() + 1)
+    } else {
+        count = usize(top + 2)
+    }
+    try rows.cells(home, count, columns[0..<columns.len()], mut cells)
+    return try emit_table(
+        g,
+        mut p,
+        sig,
+        home,
+        source,
+        e.texts[0..<e.texts.len()],
+        columns[0..<columns.len()],
+        cells[0..<cells.len()],
+        count,
+        byte_key,
+        mut out,
+    )
+}
+
+struct TableRows {
+    words: List<[8]Datum> = List<[8]Datum>.new(),
+    bytes: List<TableByte> = List<TableByte>.new(),
+    default_words: [8]Datum = [
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+        Datum.Unset,
+    ],
+    default_bytes: List<TableByte> = List<TableByte>.new(),
+}
+
+fn (rows: mut TableRows)->sample(e: TableEval, default: bool) {
+    if e.home {
+        let home: []TableByte = e.bytes[0..<usize(TABLE_HOME)]
+        if default {
+            rows.default_bytes->append(home)
+        } else {
+            rows.bytes->append(home)
+        }
+    } else if default {
+        rows.default_words = e.outputs
+    } else {
+        rows.words->push(e.outputs)
+    }
+}
+
+fn (rows: TableRows).cells(
+    home: bool,
+    count: usize,
+    columns: []TableLane,
+    cells: mut List<Datum>,
+) !TableRefusal {
+    for k in 0..<count {
+        if home {
+            let row: []TableByte
+            let width = usize(TABLE_HOME)
+            if k < rows.bytes.len() / width {
+                row = rows.bytes[(k * width)..<((k + 1) * width)]
+            } else {
+                row = rows.default_bytes[0..<rows.default_bytes.len()]
+            }
+            for col in columns {
+                cells->push(try table_read(row[usize(col.offset)..<usize(col.offset + col.bytes)]))
+            }
+        } else {
+            let row: [8]Datum
+            if k < rows.words.len() {
+                row = rows.words[k]
+            } else {
+                row = rows.default_words
+            }
+            cells->append(row[0..<columns.len()])
+        }
+    }
+}
+
+fn home_columns(writes: mut List<TableLane>, out: mut List<TableLane>) {
+    writes->sort_by(fn(a: TableLane, b: TableLane) bool {
+        return a.offset < b.offset || (a.offset == b.offset && a.bytes > b.bytes)
+    })
+    var i: usize = 0
+    for i < writes.len() {
+        let first: TableLane = writes[i]
+        var end: u32 = first.offset + first.bytes
+        var j: usize = i + 1
+        for j < writes.len() && writes[j].offset < end {
+            end = math::max(end, writes[j].offset + writes[j].bytes)
+            j += 1
+        }
+        if j == i + 1 {
+            out->push(first)
+        } else {
+            var at: u32 = first.offset
+            for at < end {
+                let bytes: u32 = table_width(at, end - at)
+                out->push(TableLane{ offset: at, bytes: bytes, lane: null })
+                at += bytes
+            }
+        }
+        i = j
+    }
+}
+
+struct Column {
+    lane: Lane,
+    changes: bool,
+}
+
+fn emit_table(
+    g: Graph,
+    p: mut Payloads,
+    sig: core::Signature,
+    home: bool,
+    key: TableKey,
+    texts: []core::Run<u8>,
+    columns: []TableLane,
+    cells: []Datum,
+    count: usize,
+    byte_key: bool,
+    out: mut Graph,
+) bool!TableRefusal {
+    var kinds = List<Column>.new()
+    var row_bytes: u32 = 0
+    for c, col in columns {
+        let first: Datum = cells[c]
+        var text: bool = false
+        var nonzero: bool = false
+        var changes: bool = false
+        for r in 0..<count {
+            let cell: Datum = cells[r * columns.len() + c]
+            match cell {
+                Datum.Bits => nonzero = nonzero || cell.bits != 0
+                Datum.Text => text = true
+                _ => return false
+            }
+            changes = changes || cell != first
+        }
+        let lane: Lane
+        if text {
+            if col.bytes != 8 || nonzero {
+                return false
+            }
+            lane = Lane.Ptr
+        } else {
+            lane = col.lane ?? unsigned_bytes(col.bytes)
+            if lane == Lane.Ptr && !changes && nonzero {
+                return false
+            }
+        }
+        if lane.bytes() != col.bytes {
+            return false
+        }
+        if changes {
+            row_bytes += col.bytes
+        }
+        kinds->push(Column{ lane: lane, changes: changes })
+    }
+    let clamp: bool = !byte_key || row_bytes > 1
+    let width: usize = columns.len()
+    var rows: usize = count
+    if clamp {
+        let final: []Datum = cells[((count - 1) * width)..<(count * width)]
+        for rows > 1 && cells[((rows - 2) * width)..<((rows - 1) * width)] == final {
+            rows -= 1
+        }
+    }
+    if u64(row_bytes) * u64(rows) > u64(TABLE_BYTES) {
+        return false
+    }
+    out->start(g.lane_rows()[0..<usize(sig.inputs)])
+    out.checked = g.checked
+    out.trace = g.trace
+    out.sanitizer = g.sanitizer
+    out.compact_copies = g.compact_copies
+    for row in g.home_rows() {
+        out->add_home(row)
+    }
+    var values = List<ValueId>.new()
+    let index: ValueId
+    if row_bytes != 0 {
+        index = table_index(mut out, key, rows, clamp)
+    } else {
+        index = ValueId{ index: 0 }
+    }
+    for c, col in columns {
+        let kind: Column = kinds[c]
+        let v: ValueId
+        if kind.changes {
+            let data: core::StaticId = write_column(mut p, texts, cells, width, c, rows, col.bytes)
+            let scaled: ValueId
+            if col.bytes != 1 {
+                let stride: ValueId = out->emit(core::WORD, Op.Iconst{ bits: u64(col.bytes) })
+                scaled = lane_binary(mut out, core::WORD, Arithmetic.Mul, index, stride)
+            } else {
+                scaled = index
+            }
+            let base: ValueId = out->emit(Lane.Ptr, Op.StaticAddr{ data: data })
+            let ptr: ValueId = out->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, scaled] })
+            v = out->emit(kind.lane, Op.Load{ pointer: ptr })
+        } else {
+            let cell: Datum = cells[c]
+            match cell {
+                Datum.Text => v = out->emit(Lane.Ptr, Op.DataAddr{ bytes: texts[usize(cell.text)] })
+                Datum.Bits => {
+                    v = out->emit(
+                        kind.lane,
+                        lane_literal(kind.lane, table_bits(kind.lane, cell.bits)),
+                    )
+                }
+                _ => panic("unplanned table cell")
+            }
+        }
+        values->push(v)
+    }
+    if home {
+        let dst = ValueId{ index: 0 }
+        for c, col in columns {
+            let ptr: ValueId = offset_address(mut out, dst, col.offset)
+            out->effect(Op.Store{ pointer: ptr, value: values[c] })
+        }
+        if sig.result != null {
+            out->end(Term.Ret{ value: dst })
+        } else {
+            out->end(Term.Ret{ value: null })
+        }
+    } else if values.len() == 1 {
+        out->end(Term.Ret{ value: values[0] })
+    } else {
+        out->end(Term.RetLanes{ values: p->add_values(values[0..<values.len()]) })
+    }
+    return true
+}
+
+fn write_column(
+    p: mut Payloads,
+    texts: []core::Run<u8>,
+    cells: []Datum,
+    width: usize,
+    c: usize,
+    rows: usize,
+    bytes: u32,
+) core::StaticId {
+    var data = List<u8>.filled(rows * usize(bytes), 0)
+    var reloc = List<core::StaticText>.new()
+    for r in 0..<rows {
+        let at: usize = r * usize(bytes)
+        let cell: Datum = cells[r * width + c]
+        match cell {
+            Datum.Bits => {
+                for i in 0..<usize(bytes) {
+                    data[at + i] = u8.wrap(cell.bits >> (u64(i) * 8))
+                }
+            }
+            Datum.Text => {
+                reloc->push(core::StaticText{ offset: u32(at), bytes: texts[usize(cell.text)] })
+            }
+            _ => panic("unplanned changing table cell")
+        }
+    }
+    let body: core::Run<u8> = p->add_data(data[0..<data.len()])
+    let fixups: core::Run<core::StaticText> = p->add_texts(reloc[0..<reloc.len()])
+    return p->add_static(core::StaticRow{ bytes: body, alignment: bytes, texts: fixups })
+}
+
+fn table_index(g: mut Graph, source: TableKey, count: usize, clamp: bool) ValueId {
+    var key: ValueId = source.param
+    if source.offset != null {
+        let ptr: ValueId = offset_address(mut g, key, source.offset)
+        key = g->emit(source.lane, Op.Load{ pointer: ptr })
+    }
+    if source.lane != core::WORD {
+        key = g->emit(core::WORD, Op.Convert{ value: key })
+    }
+    if !clamp {
+        return key
+    }
+    let limit: ValueId = g->emit(core::WORD, Op.Iconst{ bits: u64(count - 1) })
+    let inside: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [key, limit] })
+    return g->emit(core::WORD, Op.Select{ cond: inside, yes: key, no: limit })
+}

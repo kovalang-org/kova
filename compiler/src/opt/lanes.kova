@@ -1,0 +1,99 @@
+//! Byte views of a scalar, and read/modify/write of part of an integer lane.
+//! Rotations (unlike shifts) need no check.
+
+import kova_selfhost::core
+
+fn unsigned_bytes(bytes: u32) Lane {
+    return Lane.Int{ bits: u8(bytes * 8), signed: false }
+}
+
+fn lane_to_bits(g: mut Graph, v: ValueId, ty: Lane) ValueId {
+    let to: Lane = unsigned_bytes(ty.bytes())
+    match ty {
+        Lane.Int => {
+            if !ty.signed {
+                return v
+            }
+            return g->emit(to, Op.Convert{ value: v })
+        }
+        Lane.Bool => return g->emit(to, Op.Convert{ value: v })
+        _ => return g->emit(to, Op.Bitcast{ value: v })
+    }
+}
+
+fn lane_from_bits(g: mut Graph, v: ValueId, ty: Lane) ValueId {
+    match ty {
+        Lane.Int => {
+            if !ty.signed {
+                return v
+            }
+            return g->emit(ty, Op.Convert{ value: v })
+        }
+        Lane.Bool => {
+            let zero: ValueId = g->emit(core::STATUS, Op.Iconst{ bits: 0 })
+            return g->emit(ty, Op.Compare{ kind: Comparison.Ne, pair: [v, zero] })
+        }
+        _ => return g->emit(ty, Op.Bitcast{ value: v })
+    }
+}
+
+fn lane_binary(g: mut Graph, ty: Lane, kind: Arithmetic, a: ValueId, b: ValueId) ValueId {
+    return g->emit(
+        ty,
+        Op.Arithmetic{ kind: kind, pair: [a, b], checked_at: null, overflow_at: null },
+    )
+}
+
+fn extract_lane(g: mut Graph, value: ValueId, from: Lane, offset: u32, ty: Lane) ValueId {
+    if offset == 0 && from == ty {
+        return value
+    }
+    let wide: Lane = unsigned_bytes(from.bytes())
+    var bits: ValueId = lane_to_bits(mut g, value, from)
+    if offset != 0 {
+        let shift: ValueId = g->emit(wide, Op.Iconst{ bits: u64(offset) * 8 })
+        bits = lane_binary(mut g, wide, Arithmetic.Rotr, bits, shift)
+    }
+    if ty.bytes() < from.bytes() {
+        bits = g->emit(unsigned_bytes(ty.bytes()), Op.Convert{ value: bits })
+    }
+    return lane_from_bits(mut g, bits, ty)
+}
+
+fn insert_lane(g: mut Graph, cell: ValueId, ty: Lane, value: ValueId, offset: u32) ValueId {
+    let part: Lane = g.lane(value)
+    if offset == 0 && part == ty {
+        return value
+    }
+    let wide: Lane = unsigned_bytes(ty.bytes())
+    var bits: ValueId = lane_to_bits(mut g, value, part)
+    if part.bytes() < ty.bytes() {
+        bits = g->emit(wide, Op.Convert{ value: bits })
+    }
+    let shift: u64 = u64(offset) * 8
+    if shift != 0 {
+        let count: ValueId = g->emit(wide, Op.Iconst{ bits: shift })
+        bits = lane_binary(mut g, wide, Arithmetic.Rotl, bits, count)
+    }
+    let old: ValueId = lane_to_bits(mut g, cell, ty)
+    let keep: ValueId = g->emit(wide, Op.Iconst{ bits: ~(part.mask() << shift) & wide.mask() })
+    let rest: ValueId = lane_binary(mut g, wide, Arithmetic.BitAnd, old, keep)
+    let joined: ValueId = lane_binary(mut g, wide, Arithmetic.BitOr, rest, bits)
+    return lane_from_bits(mut g, joined, ty)
+}
+
+fn lane_literal(ty: Lane, bits: u64) Op {
+    match ty {
+        Lane.Ptr => return Op.Pnull
+        Lane.F32, Lane.F64 => return Op.Fconst{ bits: bits }
+        _ => return Op.Iconst{ bits: ty.extend(bits) }
+    }
+}
+
+fn offset_address(g: mut Graph, base: ValueId, offset: u32) ValueId {
+    if offset == 0 {
+        return base
+    }
+    let value: ValueId = g->emit(core::WORD, Op.Iconst{ bits: u64(offset) })
+    return g->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, value] })
+}

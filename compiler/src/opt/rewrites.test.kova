@@ -1,0 +1,411 @@
+import std
+import std::testing
+import kova_selfhost::core
+
+const TEST_COND: ValueId = ValueId{ index: 0 }
+const TEST_X: ValueId = ValueId{ index: 1 }
+const TEST_Y: ValueId = ValueId{ index: 2 }
+
+fn test_select(g: Graph, p: mut Payloads, sig: core::Signature, expected: u32) ?Graph!core::Fault {
+    var ix = Index.new()
+    try g.verify_local(p, sig, [], mut ix)
+    var pass = Select.new()
+    var out = Graph.new()
+    var count: u32 = 0
+    let changed: bool = pass->run(g, mut p, ix, sig.inputs, true, true, mut out, mut count)
+    testing::expect(count == expected)
+    if changed {
+        try out.verify_local(p, sig, [], mut ix)
+        return out
+    }
+    return null
+}
+
+test "select hoists the two arms of a diamond or one arm of a triangle" {
+    for triangle in [false, true] {
+        var g = Graph.new()
+        var p = Payloads.new()
+        g->start([Lane.Bool, core::WORD, core::WORD, Lane.Ptr])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let join: BlockId = g->block([core::WORD])
+        g->end(Term.Branch{ cond: TEST_COND, yes: yes, no: no })
+        g->begin(yes)
+        let sum: ValueId = lane_binary(mut g, core::WORD, Arithmetic.Add, TEST_X, TEST_Y)
+        g->end(Term.Jump{ to: join, args: p->add_values([sum]) })
+        g->begin(no)
+        let other: ValueId
+        if triangle {
+            other = TEST_Y
+        } else {
+            other = lane_binary(mut g, core::WORD, Arithmetic.Sub, TEST_X, TEST_Y)
+        }
+        g->end(Term.Jump{ to: join, args: p->add_values([other]) })
+        g->begin(join)
+        g->end(Term.Ret{ value: ValueId{ index: g.basic(join).params.start } })
+        let output: ?Graph = try test_select(
+            g,
+            mut p,
+            core::Signature{ inputs: 4, result: core::WORD },
+            1,
+        )
+        if output == null {
+            panic("the diamond did not select")
+        }
+        testing::expect(output.block_rows().len() == 2)
+        let emitted: []Inst = output.inst_rows()
+        let chosen: Inst = emitted[emitted.len() - 1]
+        let select: Op = chosen.op
+        let edge: Term = output.term_at(core::ENTRY)
+        match select {
+            Op.Select => {
+                testing::expect(select.cond == TEST_COND && select.yes == emitted[0].result)
+                if triangle {
+                    testing::expect(select.no == TEST_Y)
+                } else {
+                    testing::expect(select.no == emitted[1].result)
+                }
+            }
+            _ => panic("the diamond's last operation is not a select")
+        }
+        match edge {
+            Term.Jump => testing::expect(p.values(edge.args)[0] == chosen.result)
+            _ => panic("the selected diamond does not jump to its join")
+        }
+    }
+}
+
+test "a short-circuit return keeps control flow but two comparisons select" {
+    for short in [true, false] {
+        var g = Graph.new()
+        var p = Payloads.new()
+        g->start([Lane.Bool, core::WORD, core::WORD, Lane.Ptr])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        g->end(Term.Branch{ cond: TEST_COND, yes: yes, no: no })
+        g->begin(yes)
+        let a: ValueId = g->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [TEST_X, TEST_Y] },
+        )
+        g->end(Term.Ret{ value: a })
+        g->begin(no)
+        let b: ValueId
+        let count: u32
+        if short {
+            b = TEST_COND
+            count = 0
+        } else {
+            b = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [TEST_Y, TEST_X] })
+            count = 1
+        }
+        g->end(Term.Ret{ value: b })
+        let result: ?Graph = try test_select(
+            g,
+            mut p,
+            core::Signature{ inputs: 4, result: Lane.Bool },
+            count,
+        )
+        testing::expect((result == null) == short)
+    }
+}
+
+test "nested private return arms select float lanes in inside-out order" {
+    for lane in [Lane.F32, Lane.F64] {
+        var g = Graph.new()
+        var p = Payloads.new()
+        g->start([Lane.Bool, lane, lane, Lane.Bool, Lane.Ptr])
+        let inner: BlockId = g->block([])
+        let outer_no: BlockId = g->block([])
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        let cond = ValueId{ index: 3 }
+        g->end(Term.Branch{ cond: TEST_COND, yes: inner, no: outer_no })
+        g->begin(inner)
+        g->end(Term.Branch{ cond: cond, yes: yes, no: no })
+        g->begin(yes)
+        g->end(Term.Ret{ value: TEST_X })
+        g->begin(no)
+        g->end(Term.Ret{ value: TEST_Y })
+        g->begin(outer_no)
+        g->end(Term.Ret{ value: TEST_Y })
+        let output: ?Graph = try test_select(
+            g,
+            mut p,
+            core::Signature{ inputs: 5, result: lane },
+            2,
+        )
+        if output == null {
+            panic("the nested returns did not select")
+        }
+        testing::expect(output.block_rows().len() == 1)
+        let a: Inst = output.inst_rows()[0]
+        let b: Inst = output.inst_rows()[1]
+        testing::expect(output.lane(a.result ?? TEST_COND) == lane)
+        let inner_pick: Op = a.op
+        let outer_pick: Op = b.op
+        match inner_pick {
+            Op.Select => testing::expect(inner_pick.cond == cond)
+            _ => panic("missing inner select")
+        }
+        match outer_pick {
+            Op.Select => testing::expect(outer_pick.cond == TEST_COND)
+            _ => panic("missing outer select")
+        }
+    }
+}
+
+enum SelectRefusal implements std::Equality {
+    Load,
+    Store,
+    Div,
+    FloatDiv,
+    FloatRem,
+    FloatCompare,
+    Check,
+    CheckedAdd,
+    Budget,
+}
+
+fn test_check(g: mut Graph, p: mut Payloads, pass: BlockId, pred: Predicate, message: String) {
+    let stop: BlockId = g->block([])
+    g->end(Term.Check{ pred: p->add_check(pred), success: pass, failure: stop, fatal: true })
+    g->begin(stop)
+    let file: core::Run<u8> = p->add_data("rewrite.kova")
+    let site: core::SiteId = p->add_site(
+        core::Site{
+            file: file,
+            line: 1,
+            col: 1,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let text: core::Run<u8> = p->add_data(message)
+    let error_: core::PanicId = p->add_panic(
+        core::PanicRow{ site: site, reason: core::PanicReason.Message{ text: text } },
+    )
+    g->end(Term.Panic{ payload: error_ })
+}
+
+test "speculation leaves memory, trapping and expensive select arms conditional" {
+    let scenarios: [9]SelectRefusal = [
+        SelectRefusal.Load,
+        SelectRefusal.Store,
+        SelectRefusal.Div,
+        SelectRefusal.FloatDiv,
+        SelectRefusal.FloatRem,
+        SelectRefusal.FloatCompare,
+        SelectRefusal.Check,
+        SelectRefusal.CheckedAdd,
+        SelectRefusal.Budget,
+    ]
+    for scenario in scenarios {
+        var g = Graph.new()
+        var p = Payloads.new()
+        let lane: Lane
+        if scenario == SelectRefusal.FloatDiv || scenario == SelectRefusal.FloatRem {
+            lane = Lane.F64
+        } else {
+            lane = core::WORD
+        }
+        let left: Lane
+        let right: Lane
+        match scenario {
+            SelectRefusal.Load, SelectRefusal.Store => {
+                left = Lane.Ptr
+                right = lane
+            }
+            SelectRefusal.FloatCompare => {
+                left = Lane.F64
+                right = Lane.F64
+            }
+            _ => {
+                left = lane
+                right = lane
+            }
+        }
+        g->start([Lane.Bool, left, right, Lane.Ptr])
+        let pair: [2]ValueId = [TEST_X, TEST_Y]
+        let guarded: ?BlockId
+        if scenario == SelectRefusal.Div || scenario == SelectRefusal.CheckedAdd {
+            guarded = core::ENTRY
+            let success: BlockId = g->block([])
+            if scenario == SelectRefusal.Div {
+                test_check(
+                    mut g,
+                    mut p,
+                    success,
+                    Predicate.Nonzero{ value: TEST_Y },
+                    "division by zero",
+                )
+            } else {
+                test_check(
+                    mut g,
+                    mut p,
+                    success,
+                    Predicate.Fits{ kind: Arithmetic.Add, pair: pair },
+                    "integer overflow",
+                )
+            }
+            g->begin(success)
+        } else {
+            guarded = null
+        }
+        let yes: BlockId = g->block([])
+        let no: BlockId = g->block([])
+        g->end(Term.Branch{ cond: TEST_COND, yes: yes, no: no })
+        g->begin(yes)
+        let v: ValueId
+        match scenario {
+            SelectRefusal.Load => v = g->emit(lane, Op.Load{ pointer: TEST_X })
+            SelectRefusal.Store => {
+                g->effect(Op.Store{ pointer: TEST_X, value: TEST_Y })
+                v = TEST_Y
+            }
+            SelectRefusal.FloatCompare => {
+                let cmp: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: pair })
+                v = g->emit(lane, Op.Convert{ value: cmp })
+            }
+            SelectRefusal.Div, SelectRefusal.FloatDiv => {
+                v = g->emit(
+                    lane,
+                    Op.Arithmetic{
+                        kind: Arithmetic.Div,
+                        pair: pair,
+                        checked_at: guarded,
+                        overflow_at: null,
+                    },
+                )
+            }
+            SelectRefusal.FloatRem => {
+                let call: core::CallId = p->add_call(
+                    core::CallRow{ callee: 0, args: p->add_values(pair), .. },
+                )
+                v = g->emit(lane, Op.RuntimeCall{ call: call })
+            }
+            SelectRefusal.Check => {
+                let next: BlockId = g->block([])
+                test_check(
+                    mut g,
+                    mut p,
+                    next,
+                    Predicate.Nonzero{ value: TEST_Y },
+                    "division by zero",
+                )
+                g->begin(next)
+                v = TEST_X
+            }
+            SelectRefusal.CheckedAdd => {
+                v = g->emit(
+                    lane,
+                    Op.Arithmetic{
+                        kind: Arithmetic.Add,
+                        pair: pair,
+                        checked_at: guarded,
+                        overflow_at: null,
+                    },
+                )
+            }
+            SelectRefusal.Budget => {
+                var last: ValueId = TEST_X
+                for _ in 0..<9 {
+                    last = lane_binary(mut g, lane, Arithmetic.Add, last, TEST_Y)
+                }
+                v = last
+            }
+        }
+        g->end(Term.Ret{ value: v })
+        g->begin(no)
+        let other: ValueId
+        if scenario == SelectRefusal.FloatCompare {
+            other = g->emit(lane, Op.Iconst{ bits: 1 })
+        } else {
+            other = TEST_Y
+        }
+        g->end(Term.Ret{ value: other })
+        testing::expect(
+            (try test_select(g, mut p, core::Signature{ inputs: 4, result: lane }, 0)) == null,
+        )
+    }
+}
+
+fn counted_rewrite(ty: Lane, step: u64, p: mut Payloads) Graph {
+    var g = Graph.new()
+    g->start([ty, Lane.Ptr])
+    let zero: ValueId = g->emit(ty, Op.Iconst{ bits: 0 })
+    let header: BlockId = g->block([ty, ty])
+    let body: BlockId = g->block([])
+    let exit: BlockId = g->block([])
+    let seed: core::Run<ValueId> = p->add_values([zero, zero])
+    g->end(Term.Jump{ to: header, args: seed })
+    g->begin(header)
+    let i = ValueId{ index: g.basic(header).params.start }
+    let total = ValueId{ index: i.index + 1 }
+    let more: ValueId = g->emit(Lane.Bool, Op.Compare{ kind: Comparison.Lt, pair: [i, TEST_COND] })
+    g->end(Term.Branch{ cond: more, yes: body, no: exit })
+    g->begin(body)
+    let sum_block: BlockId = g->block([])
+    let pair: [2]ValueId = [total, i]
+    test_check(
+        mut g,
+        mut p,
+        sum_block,
+        Predicate.Fits{ kind: Arithmetic.Add, pair: pair },
+        "integer overflow",
+    )
+    g->begin(sum_block)
+    let sum: ValueId = g->emit(
+        ty,
+        Op.Arithmetic{ kind: Arithmetic.Add, pair: pair, checked_at: body, overflow_at: null },
+    )
+    let by: ValueId = g->emit(ty, Op.Iconst{ bits: step })
+    let next: ValueId = lane_binary(mut g, ty, Arithmetic.Add, i, by)
+    g->end(Term.Jump{ to: header, args: p->add_values([next, sum]) })
+    g->begin(exit)
+    g->end(Term.Ret{ value: total })
+    return g
+}
+
+fn test_unroll(ty: Lane, step: u64) ?Graph!core::Fault {
+    var p = Payloads.new()
+    let g: Graph = counted_rewrite(ty, step, mut p)
+    var ix = Index.new()
+    let sig = core::Signature{ inputs: 2, result: ty }
+    try g.verify_local(p, sig, [], mut ix)
+    if !unroll_candidate(g, p) {
+        return null
+    }
+    var pass = Unroll.new()
+    var out = Graph.new()
+    var count: u32 = 0
+    if !pass->run(g, mut p, mut ix, sig.inputs, mut out, mut count) {
+        return null
+    }
+    testing::expect(count == 1)
+    try out.verify_local(p, sig, [], mut ix)
+    return out
+}
+
+test "an unrolled checked loop has four copied checks and the original slow iteration" {
+    let out: ?Graph = try test_unroll(core::WORD, 1)
+    if out == null {
+        panic("checked counted loop did not unroll")
+    }
+    var checks: u32 = 0
+    var tests: u32 = 0
+    for block in out.block_rows() {
+        match block.term {
+            Term.Check => checks += 1
+            Term.Branch => tests += 1
+            null, _ => {}
+        }
+    }
+    testing::expect(checks == 5 && tests == 2)
+}
+
+test "an unrolled counter must be unsigned and step by one" {
+    testing::expect((try test_unroll(core::WORD, 2)) == null)
+    testing::expect((try test_unroll(Lane.Int{ bits: 64, signed: true }, 1)) == null)
+}
