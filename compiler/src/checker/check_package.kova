@@ -2,6 +2,7 @@
 //! boundaries that the command cannot check yet, not errors in the program.
 
 import std
+import std::mem
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -41,17 +42,19 @@ pub fn check_package(
     var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
     let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
     var types = TypeStore.new(own prefix)
+    let decl_gap: ?CheckGap = try declaration_gap(units, declared, types.installed())
+    if decl_gap != null {
+        return decl_gap
+    }
+    try declared->collect_types(units, mut types, mut diags)
     var jobs = List<PackageJob>.new()
     var function_names = Names.over(std_assets::PrefixSection.ByName)
     var module_id = Map<String, usize>.new()
     var by_module = List<List<usize>>.new()
     var test_ordinal: u32 = 0
     var usage_gap: ?CheckGap = null
-    var constants = Set<String>.new()
     var test_names = Set<String>.new()
-    // The declarations needed by bodies are collected before any body is
-    // checked. Until full admission lands, don't construct partial rows for
-    // declarations whose rules aren't applied here.
+    // Collect every signature before checking constants or bodies.
     for k, u in units {
         for imp in u.file.imports {
             if imp.path == "c" {
@@ -70,7 +73,18 @@ pub fn check_package(
                         return CheckGap.of(u.src, f.start, reason.clone())
                     }
                     let short: String = f.name.text(u.src)
+                    let in_test: bool = is_test_file(u.src.name)
                     let main_: bool = short == "main" && (u.src.root || u.src.is_program())
+                    if short == "main" && (!main_ || in_test || f.public) {
+                        return CheckGap.of(
+                            u.src,
+                            f.name.start,
+                            "entry point placement or visibility",
+                        )
+                    }
+                    if in_test && named_in_other_file(units, k, short, true) {
+                        return CheckGap.of(u.src, f.name.start, "test-only function visibility")
+                    }
                     let slot: u32 = first_slot + u32(jobs.len())
                     let previous: ?u32 = try function_names->claim(
                         types.installed(),
@@ -80,17 +94,45 @@ pub fn check_package(
                     if previous != null {
                         return CheckGap.of(u.src, f.name.start, "duplicate function declarations")
                     }
+                    let before: usize = diags.items.len()
+                    // Do not recover `int!E` as `u8!E`: recovery needs the
+                    // entry diagnostic, which this command cannot emit yet.
                     let sig: SignatureTypes = signature_types(
                         f,
                         u.src,
                         u32(k),
                         [],
                         mut declared,
-                        main_,
+                        false,
                         mut types,
                         mut diags,
                     )
                     try types.prefix_status()
+                    if diags.items.len() != before {
+                        return diagnostic_gap(diags.items[before], "signature type diagnostics")
+                    }
+                    if main_ && !sig.entry_signature(types) {
+                        return CheckGap.of(u.src, f.start, "entry point signature validation")
+                    }
+                    if (
+                        sig.params.len() != 0
+                        && local_receiver(sig.params[0].type, u.src, units, types)
+                    ) {
+                        return CheckGap.of(u.src, f.start, "function attachment validation")
+                    }
+                    if !sig.plain_signature(types) {
+                        return CheckGap.of(
+                            u.src,
+                            f.start,
+                            "capability parameter name or order validation",
+                        )
+                    }
+                    if sig.has_interface_placement(types) {
+                        return CheckGap.of(u.src, f.start, "interface placement in a signature")
+                    }
+                    if f.public && sig.exposes_private_type(types) {
+                        return CheckGap.of(u.src, f.start, "private type in a public signature")
+                    }
                     let known: ?usize = module_id.get(u.src.module)
                     let m: usize = known ?? by_module.len()
                     if known == null {
@@ -105,7 +147,17 @@ pub fn check_package(
                             span: checked::Span{ start: f.start, end: f.end + 1 },
                             is_main: main_,
                             slot: slot,
-                            callee: Callee{ slot: slot, types: own sig, short: short.clone(), .. },
+                            callee: Callee{
+                                slot: slot,
+                                types: own sig,
+                                short: short.clone(),
+                                access: MemberAccess{
+                                    src: SourceRef.File{ index: u32(k) },
+                                    public: f.public,
+                                    in_test_file: in_test,
+                                },
+                                ..
+                            },
                             ..
                         },
                     )
@@ -134,38 +186,25 @@ pub fn check_package(
                     test_ordinal += 1
                 }
                 ast::Decl.Struct => {
-                    return CheckGap.of(u.src, d.value.start, "struct declaration admission")
+                    if !d.value.public && usage_gap == null {
+                        usage_gap = CheckGap.of(u.src, d.value.name.start, "unused type analysis")
+                    }
                 }
                 ast::Decl.Enum => {
-                    return CheckGap.of(u.src, d.value.start, "enum declaration admission")
+                    if !d.value.public && usage_gap == null {
+                        usage_gap = CheckGap.of(u.src, d.value.name.start, "unused type analysis")
+                    }
                 }
-                ast::Decl.Interface => {
-                    return CheckGap.of(u.src, d.value.start, "interface declaration admission")
-                }
-                ast::Decl.Alias => return CheckGap.of(u.src, d.value.start, "type alias admission")
                 ast::Decl.Const => {
-                    let c: ast::Const = d.value
-                    let name: String = c.name.text(u.src)
-                    if (
-                        units.len() != 1
-                        || c.exported != null
-                        || !ast::is_constant_name(name)
-                        || constants.contains(name)
-                    ) {
-                        return CheckGap.of(
+                    if !d.value.public && usage_gap == null {
+                        usage_gap = CheckGap.of(
                             u.src,
-                            c.start,
-                            "multi-file, exported or conflicting constant declarations",
+                            d.value.name.start,
+                            "unused constant analysis",
                         )
                     }
-                    constants->add(name.clone())
-                    if !c.public && usage_gap == null {
-                        usage_gap = CheckGap.of(u.src, c.name.start, "unused constant analysis")
-                    }
                 }
-                ast::Decl.Builtin => {
-                    return CheckGap.of(u.src, d.value.start, "builtin declarations")
-                }
+                _ => {}
             }
         }
     }
@@ -186,8 +225,13 @@ pub fn check_package(
         input.source_modules->push(u.src.module.clone())
     }
     var workspace = BodyWorkspace.new()
-    if constants.len() != 0 {
-        let u: Unit = units[0]
+    var constants = Map<usize, Constants>.new()
+    for k, u in units {
+        if !declares_constants(u.file) {
+            continue
+        }
+        u.file_context(declared.files[k], u32(k), mut input)
+        module_functions(u.src, by_module, module_id, jobs, units, mut input)
         var scratch = checked::Bodies.new()
         let skipped: List<String> = workspace->check_constants(
             mut scratch,
@@ -204,59 +248,28 @@ pub fn check_package(
                 }
             }
         }
+        for c in workspace.constants.rows {
+            if c.public && private_type(c.type, input.types) {
+                return CheckGap.of(u.src, c.name.start, "private type in a public constant")
+            }
+        }
+        constants->put(k, mem::replace(mut workspace.constants, Constants{ .. }))
     }
     var used = Set<u32>.new()
-    var module: ?String = null
     var unit: ?usize = null
+    var function_scope: ?usize = null
     var typing_gap: ?CheckGap = null
     for job in jobs {
         let k: usize = job.unit
-        let scope: FileScope = declared.files[k]
         if unit != k {
             unit = k
             let u: Unit = units[k]
-            if module != u.src.module {
-                module = u.src.module.clone()
-                input.callees = Map<String, Callee>.new()
-                input.functions = Map<String, u32>.new()
-                let m: ?usize = module_id.get(u.src.module)
-                if m != null {
-                    for j in by_module[m] {
-                        let f: PackageJob = jobs[j]
-                        let c: ?Callee = f.callee
-                        if c != null {
-                            input.callees->put(c.short.clone(), c.clone())
-                            let src: diag::Source = units[f.unit].src
-                            let d: ast::Decl = units[f.unit].file.decls[f.decl]
-                            match d {
-                                ast::Decl.Func => {
-                                    input.functions->put(
-                                        c.short.clone(),
-                                        src.line_col(d.value.name.start).line,
-                                    )
-                                }
-                                _ => panic("a function job has a function declaration")
-                            }
-                        }
-                    }
-                }
+            u.file_context(declared.files[k], u32(k), mut input)
+            if function_scope == null || !same_function_scope(u.src, units[function_scope].src) {
+                module_functions(u.src, by_module, module_id, jobs, units, mut input)
+                function_scope = k
             }
-            input.scope = scope.clone()
-            input.source_ref = SourceRef.File{ index: u32(k) }
-            input.ptr_bound = null
-            input.file_bindings->clear()
-            input.import_paths->clear()
-            for m, bind in scope.binds {
-                if bind != null {
-                    input.file_bindings->push(bind.clone())
-                    if m == usize(PTR_MODULE) {
-                        input.ptr_bound = bind.clone()
-                    }
-                }
-            }
-            for imp in u.file.imports {
-                input.import_paths->push(imp.path.clone())
-            }
+            workspace.constants = constants->remove(k) ?? Constants{ .. }
         }
         input.span = job.span
         input.fact_key = checked::FactKey{ ordinal: job.slot, test_: job.test_, .. }
@@ -371,6 +384,222 @@ pub fn check_package(
     return null
 }
 
+fn (u: Unit).file_context(scope: FileScope, file: u32, input: mut BodyInput) {
+    input.scope = scope.clone()
+    input.source_ref = SourceRef.File{ index: file }
+    input.ptr_bound = null
+    input.file_bindings->clear()
+    input.import_paths->clear()
+    for m, bind in scope.binds {
+        if bind != null {
+            input.file_bindings->push(bind.clone())
+            if m == usize(PTR_MODULE) {
+                input.ptr_bound = bind.clone()
+            }
+        }
+    }
+    for imp in u.file.imports {
+        input.import_paths->push(imp.path.clone())
+    }
+}
+
+fn same_function_scope(a: diag::Source, b: diag::Source) bool {
+    return same_module(a, b) && is_test_file(a.name) == is_test_file(b.name)
+}
+
+fn module_functions(
+    src: diag::Source,
+    by_module: []List<usize>,
+    module_id: Map<String, usize>,
+    jobs: []PackageJob,
+    units: []Unit,
+    input: mut BodyInput,
+) {
+    input.callees->clear()
+    input.functions->clear()
+    let m: ?usize = module_id.get(src.module)
+    if m == null {
+        return
+    }
+    for j in by_module[m] {
+        let f: PackageJob = jobs[j]
+        let c: ?Callee = f.callee
+        if c == null || !c.access.visible_from(src) {
+            continue
+        }
+        input.callees->put(c.short.clone(), c.clone())
+        let u: Unit = units[f.unit]
+        let d: ast::Decl = u.file.decls[f.decl]
+        match d {
+            ast::Decl.Func => {
+                input.functions->put(c.short.clone(), u.src.line_col(d.value.name.start).line)
+            }
+            _ => panic("a function job has a function declaration")
+        }
+    }
+}
+
+fn declares_constants(file: ast::File) bool {
+    for d in file.decls {
+        match d {
+            ast::Decl.Const => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// A conservative boundary check, not name resolution: it can refuse a textual
+// mention that isn't a use. The constant evaluator cannot follow a name into
+// another file's arena, and bare calls do not diagnose test-only access yet.
+fn named_in_other_file(units: []Unit, file: usize, name: String, ordinary_only: bool) bool {
+    for k, u in units {
+        if k != file && (!ordinary_only || !is_test_file(u.src.name)) && u.src.text.contains(name) {
+            return true
+        }
+    }
+    return false
+}
+
+// The type pass resolves fields and signatures' written types. Refuse rules
+// it does not check rather than publishing partial declarations.
+fn declaration_gap(units: []Unit, declared: Declared, prefix: ?Prefix) ?CheckGap!RowError {
+    var types = Names.over(std_assets::PrefixSection.TypeByName)
+    let heads: List<TypeHead> = type_heads(units)
+    for h in heads {
+        let src: diag::Source = units[h.unit].src
+        let name: String = h.declared_name
+        if !ast::is_type_name(name) || is_builtin_name(name) || name == "Ptr" || name == "AnyPtr" {
+            return CheckGap.of(src, h.name_start, "type name validation")
+        }
+        let previous: ?u32 = try types->claim(prefix, key_of(src.prefix(), h.declared_name), 0)
+        if previous != null {
+            return CheckGap.of(src, h.name_start, "duplicate type declarations")
+        }
+        if h.in_test_file && named_in_other_file(units, h.unit, name, true) {
+            return CheckGap.of(src, h.name_start, "test-only type visibility")
+        }
+    }
+    for k, u in units {
+        var constants = Set<String>.new()
+        for d in u.file.decls {
+            match d {
+                ast::Decl.Struct => {
+                    let s: ast::Struct = d.value
+                    if (
+                        s.exported != null
+                        || s.marks.len() != 0
+                        || s.params.len() != 0
+                        || s.conditions.len() != 0
+                        || !plain_implements(s.implements_, declared.imported(u32(k), "std"))
+                    ) {
+                        return CheckGap.of(
+                            u.src,
+                            s.start,
+                            "exported, marked, generic or implementing struct declarations",
+                        )
+                    }
+                    if !plain_fields(s.fields, u.src) {
+                        return CheckGap.of(
+                            u.src,
+                            s.start,
+                            "struct field validation beyond plain scalar fields",
+                        )
+                    }
+                }
+                ast::Decl.Enum => {
+                    let e: ast::Enum = d.value
+                    if (
+                        e.marked
+                        || e.params.len() != 0
+                        || e.conditions.len() != 0
+                        || !plain_implements(e.implements_, declared.imported(u32(k), "std"))
+                    ) {
+                        return CheckGap.of(
+                            u.src,
+                            e.start,
+                            "marked, generic or interface-implementing enum declarations",
+                        )
+                    }
+                    if e.variants.len() == 0 {
+                        return CheckGap.of(u.src, e.start, "empty enum validation")
+                    }
+                    var variants = Set<String>.new()
+                    for v in e.variants {
+                        let name: String = v.name.text(u.src)
+                        if (
+                            v.marked
+                            || v.tuple
+                            || !ast::is_type_name(name)
+                            || variants.contains(name)
+                            || !plain_fields(v.fields, u.src)
+                        ) {
+                            return CheckGap.of(
+                                u.src,
+                                v.name.start,
+                                "enum variant validation beyond plain scalar fields",
+                            )
+                        }
+                        variants->add(name.clone())
+                    }
+                }
+                ast::Decl.Interface => {
+                    return CheckGap.of(u.src, d.value.start, "interface declaration admission")
+                }
+                ast::Decl.Alias => return CheckGap.of(u.src, d.value.start, "type alias admission")
+                ast::Decl.Const => {
+                    let c: ast::Const = d.value
+                    let name: String = c.name.text(u.src)
+                    if c.exported != null {
+                        return CheckGap.of(u.src, c.start, "exported constant declarations")
+                    }
+                    if !ast::is_constant_name(name) || constants.contains(name) {
+                        return CheckGap.of(
+                            u.src,
+                            c.name.start,
+                            "invalid or duplicate constant declarations",
+                        )
+                    }
+                    if named_in_other_file(units, k, name, false) {
+                        return CheckGap.of(u.src, c.name.start, "cross-file constant resolution")
+                    }
+                    constants->add(name.clone())
+                }
+                ast::Decl.Builtin => {
+                    return CheckGap.of(u.src, d.value.start, "builtin declarations")
+                }
+                _ => {}
+            }
+        }
+    }
+    return null
+}
+
+fn plain_implements(paths: []ast::Path, imports_std: bool) bool {
+    return paths.len() == 0 || (imports_std && paths.len() == 1 && paths[0].text == "std::Error")
+}
+
+fn plain_fields(fields: []ast::Field, src: diag::Source) bool {
+    var seen = Set<String>.new()
+    for f in fields {
+        let name: String = f.name.text(src)
+        if (
+            f.default != null
+            || f.indirect_
+            || f.marked
+            || name == "error"
+            || checked::Type.from_name(name) != null
+            || !ast::is_snake_case(name)
+            || seen.contains(name)
+            || !scalar_signature(f.type_name.text(src))
+        ) {
+            return false
+        }
+        seen->add(name.clone())
+    }
+    return true
+}
+
 // Cross-body edges establish that a private declaration is used. The full
 // usage pass must also account for stand-alone function values and recursion.
 fn mark_calls(bodies: checked::Bodies, job: PackageJob, used: mut Set<u32>) {
@@ -450,18 +679,6 @@ fn function_gap(src: diag::Source, f: ast::Fn) ?String {
     ) {
         return "function name validation"
     }
-    if is_test_file(src.name) {
-        return "helper function declarations in test files"
-    }
-    let ret: ?ast::Name = f.ret
-    if name == "main" {
-        if !src.root && !src.is_program() {
-            return "entry point placement validation"
-        }
-        if f.params.len() != 0 || (ret != null && ret.text(src) != "u8") || f.public {
-            return "entry point signature validation"
-        }
-    }
     var params = Set<String>.new()
     for p in f.params {
         let param: String = p.name.text(src)
@@ -470,7 +687,6 @@ fn function_gap(src: diag::Source, f: ast::Fn) ?String {
             && (
                 !ast::is_snake_case(param)
                 || checked::Type.from_name(param) != null
-                || ast::capability_word(param) != null
                 || params.contains(param)
             )
         ) {
@@ -479,14 +695,121 @@ fn function_gap(src: diag::Source, f: ast::Fn) ?String {
         if param != "_" {
             params->add(param.clone())
         }
-        if p.mode != null || !scalar_signature(p.type_name.text(src)) {
-            return "parameter mode or non-scalar signature validation"
+        if p.mode != null {
+            return "parameter mode validation"
         }
     }
-    if ret != null && !scalar_signature(ret.text(src)) && ret.text(src) != "void" {
-        return "non-scalar result signature validation"
-    }
     return null
+}
+
+// Only the first formal can require attachment. The nominal declarations
+// admitted here are non-generic structs and enums, not interfaces or aliases.
+fn local_receiver(t: checked::Type, src: diag::Source, units: []Unit, types: TypeStore) bool {
+    let i: ?u32 = t.named_index()
+    if i == null || i < types.frozen_len() {
+        return false
+    }
+    let row: TypeRow = types.row(i)
+    if row.declared_name == null || !row.is_decl(i) {
+        return false
+    }
+    let from: SourceRef = row.src
+    match from {
+        SourceRef.File => return same_module(src, units[usize(from.index)].src)
+        _ => return false
+    }
+}
+
+fn (sig: SignatureTypes).plain_signature(types: TypeStore) bool {
+    for k, p in sig.params {
+        let word: ?String = ast::capability_word(p.name)
+        let cap: ?String = types.capability(p.type)
+        if cap == null {
+            if word != null {
+                return false
+            }
+        } else if (
+            k + 1 != sig.params.len()
+            || (
+                p.name != "_"
+                && !((cap == "std::Io" && word == "io") || (cap == "std::Cpu" && word == "cpu"))
+            )
+        ) {
+            return false
+        }
+    }
+    return true
+}
+
+fn (sig: SignatureTypes).has_interface_placement(types: TypeStore) bool {
+    for p in sig.params {
+        let iface: ?u32 = types.iface_in(p.type)
+        if iface != null && p.type.named_index() != iface {
+            return true
+        }
+    }
+    return sig.ret != null && types.iface_in(sig.ret) != null
+}
+
+fn (sig: SignatureTypes).exposes_private_type(types: TypeStore) bool {
+    for p in sig.params {
+        if private_type(p.type, types) {
+            return true
+        }
+    }
+    return sig.ret != null && private_type(sig.ret, types)
+}
+
+// Check only types named on the declaration, not their fields: a public
+// type can have a private representation.
+fn private_type(t: checked::Type, types: TypeStore) bool {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        return private_type(b.union_value(), types) || private_type(b.union_error(), types)
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = types.row(i)
+    let k: u32 = row.decl(i)
+    let decl: TypeRow = types.row(k)
+    if k >= types.frozen_len() && decl.declared_name != null && !decl.public {
+        return true
+    }
+    if row.generic != i {
+        for arg in row.args {
+            if private_type(arg, types) {
+                return true
+            }
+        }
+    }
+    return false
+}
+
+// Only the canonical startup forms are admitted. The entry-specific errors
+// and fixes are not part of the ordinary signature resolver.
+fn (sig: SignatureTypes).entry_signature(types: TypeStore) bool {
+    for k, p in sig.params {
+        if p.name == "args" && k == 0 && types.slice_item(p.type) == checked::STRING {
+            continue
+        }
+        if (
+            p.name != "io"
+            || types.capability(p.type) != "std::Io"
+            || k > 1
+            || k + 1 != sig.params.len()
+        ) {
+            return false
+        }
+    }
+    let byte: ?checked::Type = checked::Type.from_name("u8")
+    let ret: ?checked::Type = sig.ret
+    return (
+        ret == null
+        || ret == byte
+        || (ret.is_union() && (ret.union_value() == byte || ret.union_value() == checked::VOID))
+    )
 }
 
 fn scalar_signature(text: String) bool {
