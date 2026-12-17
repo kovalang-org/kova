@@ -357,6 +357,7 @@ fn one(
     }
     let closures: ClosureReceipt = closure_index(plan, m)
     let book: Book = planned_book(plan)
+    let dispatches: Map<String, u32> = planned_format_dispatches(m, prefix, plan)
     let owners: List<core::EmptyOwnerLayout> = held_owners(m, plan.cleanup, book.runner)
     for frame in frames {
         tally.frames += 1
@@ -401,10 +402,17 @@ fn one(
             )
             continue
         }
+        let dispatch: ?u32
+        if key == null && frame.scope == "kova" {
+            dispatch = dispatches.get(frame.name)
+        } else {
+            dispatch = null
+        }
         if (
             key == null
             && (
-                frame.scope == core::DISPLAY_SCOPE
+                dispatch != null
+                || frame.scope == core::DISPLAY_SCOPE
                 || (frame.scope == core::WALK_SCOPE && frame.name == "display")
                 || (frame.scope == core::VISIT_SCOPE && frame.name.starts_with("display."))
             )
@@ -415,6 +423,7 @@ fn one(
                 m,
                 plan,
                 targets,
+                dispatch,
                 options,
                 rows,
                 frame,
@@ -562,6 +571,18 @@ fn matched(required: mut Map<String, u32>, name: String) {
     }
 }
 
+/// Named dispatches have checked function slots but no written body key.
+fn planned_format_dispatches(m: checked::Module, prefix: u32, plan: core::Plan) Map<String, u32> {
+    var names = Map<String, u32>.new()
+    for k, entry in plan.entry_rows() {
+        if entry.display_word != null {
+            let f: checked::Function = function_at(m, prefix, entry.function)
+            names->put(String.over(m.text(f.identity ?? f.name)).clone(), u32(k))
+        }
+    }
+    return names
+}
+
 /// Lower a generated display using the recipe Plan discovered.
 fn one_display(
     lower: mut core::BodyLowering,
@@ -569,6 +590,7 @@ fn one_display(
     m: checked::Module,
     plan: core::Plan,
     targets: core::CallTargets,
+    dispatch: ?u32,
     options: seam::OptionsRow,
     rows: String,
     frame: Frame,
@@ -580,7 +602,14 @@ fn one_display(
 ) !std::IoError {
     var calls = core::Prototypes.new()
     let lowered: ?core::Signature!core::LowerFault = lower_display_frame(
-        mut lower, m, plan, targets, options.sanitizer, frame, mut calls,
+        mut lower,
+        m,
+        plan,
+        targets,
+        dispatch,
+        options.sanitizer,
+        frame,
+        mut calls,
     )
     if lowered.error != null {
         match lowered.error {
@@ -602,17 +631,33 @@ fn one_display(
         return
     }
     let equal: bool
-    if frame.scope == core::WALK_SCOPE {
-        // The runner's indirect call passes only pointer/word lanes and
-        // has no transportable entry or call. Its prototype is graph input.
+    if calls.rows.len() != 0 {
+        // Display dispatch and the runner pass only pointer/word lanes.
+        // Their indirect call prototypes come from the lowerer.
         let compared: core::FrameComparison = core::compare_lowered_graph(
-            rows, 0, frame.ordinal, lower.verified_graph(), lowered,
-            lower.payload_rows(), lower.verified_index(), calls, false,
+            rows,
+            0,
+            frame.ordinal,
+            lower.verified_graph(),
+            lowered,
+            lower.payload_rows(),
+            lower.verified_index(),
+            calls,
+            false,
         )
         equal = try tally->compared(compared, what, io)
     } else {
         equal = try compare_body(
-            mut lower, mut physical, plan, null, lowered, rows, frame.ordinal, mut tally, what, io,
+            mut lower,
+            mut physical,
+            plan,
+            null,
+            lowered,
+            rows,
+            frame.ordinal,
+            mut tally,
+            what,
+            io,
         )
     }
     if equal {
@@ -625,10 +670,18 @@ fn lower_display_frame(
     m: checked::Module,
     plan: core::Plan,
     targets: core::CallTargets,
+    dispatch: ?u32,
     sanitizer: u8,
     frame: Frame,
     calls: mut core::Prototypes,
 ) ?core::Signature!core::LowerFault {
+    if dispatch != null {
+        return try lower->lower_format_dispatch(
+            plan.entry_rows()[usize(dispatch)],
+            sanitizer,
+            mut calls,
+        )
+    }
     if frame.scope == core::WALK_SCOPE {
         return try lower->lower_display_runner(plan, sanitizer, mut calls)
     }
@@ -641,7 +694,7 @@ fn lower_display_frame(
         } else if entry.name != frame.name {
             continue
         }
-        return try lower->lower_display(m, plan, entry, targets, sanitizer, visiting)
+        return try lower->lower_display(m, plan, entry, targets, sanitizer, visiting, mut calls)
     }
     return null
 }

@@ -17,6 +17,7 @@ pub fn (w: mut BodyLowering)->lower_display(
     targets: CallTargets,
     sanitizer: u8,
     visiting: bool,
+    calls: mut Prototypes,
 ) Signature!LowerFault {
     w->clear_job()
     if sanitizer != 0 {
@@ -30,7 +31,16 @@ pub fn (w: mut BodyLowering)->lower_display(
         w.graph->start(VISIT_INPUTS[0..])
         let turn: VisitTurn = w.graph->start_visit(plan.visit_base() + visit)
         var path = WalkVisit{ turn: turn, .. }
-        try w->display_body(m, plan, entry, targets, entry_input(1), entry_input(2), mut path)
+        try w->display_body(
+            m,
+            plan,
+            entry,
+            targets,
+            entry_input(1),
+            entry_input(2),
+            mut path,
+            mut calls,
+        )
         w.graph->finish_visit(path, turn)
         let sig = Signature{ inputs: u32(VISIT_INPUTS.len()), .. }
         try w->verify_recipe(sig)
@@ -39,7 +49,16 @@ pub fn (w: mut BodyLowering)->lower_display(
     w.graph->start(DISPLAY_INPUTS[0..])
     if visit == null {
         var path = WalkVisit{ .. }
-        try w->display_body(m, plan, entry, targets, entry_input(0), entry_input(1), mut path)
+        try w->display_body(
+            m,
+            plan,
+            entry,
+            targets,
+            entry_input(0),
+            entry_input(1),
+            mut path,
+            mut calls,
+        )
     } else {
         // Display is the first runner when present.
         w->walk_stub(plan.walk_base(), plan.visit_base() + visit)
@@ -47,6 +66,46 @@ pub fn (w: mut BodyLowering)->lower_display(
     let sig: Signature = display_signature()
     try w->finish_recipe(sig, null)
     return sig
+}
+
+/// Lower the interface method `x.format(mut out)`. The named entry takes
+/// its receiver first, unlike a structural display helper.
+pub fn (w: mut BodyLowering)->lower_format_dispatch(
+    entry: PlanEntry,
+    sanitizer: u8,
+    calls: mut Prototypes,
+) Signature!LowerFault {
+    w->clear_job()
+    if sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    let word: ?u32 = entry.display_word
+    if word == null {
+        return LowerFault.BadPlan
+    }
+    w.graph->start(DISPLAY_INPUTS[0..])
+    w->display_dynamic(entry_input(1), entry_input(0), word, mut calls)
+    let sig: Signature = display_signature()
+    try w->finish_recipe(sig, null)
+    return sig
+}
+
+/// A witness's display receives the output first and the address of the
+/// implementing value's exact stored bytes second, without a copy.
+fn (w: mut BodyLowering)->display_dynamic(
+    out: ValueId,
+    pair: ValueId,
+    word: u32,
+    calls: mut Prototypes,
+) {
+    let proto: u32 = calls->scalar_prototype(DISPLAY_INPUTS[0..<2], null, false)
+    let width: u32 = Lane.Ptr.bytes()
+    let data: ValueId = w->read(Lane.Ptr, pair)
+    let table: ValueId = w.graph->load(Lane.Ptr, pair, width)
+    let code: ValueId = w.graph->load(Lane.Ptr, table, width * word)
+    let args: Run<ValueId> = w.payloads->add_values([out, data])
+    let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: proto, .. })
+    w.graph->effect(Op.CallIndirect{ code: code, call: call })
 }
 
 /// The one runner used by every recursive display. Build the indirect
@@ -79,6 +138,7 @@ fn (w: mut BodyLowering)->display_body(
     out: ValueId,
     input: ValueId,
     path: mut WalkVisit,
+    calls: mut Prototypes,
 ) !LowerFault {
     let step: ?DisplayStep = entry.step
     if step == null {
@@ -114,7 +174,9 @@ fn (w: mut BodyLowering)->display_body(
         DisplayStep.Variants => {
             try w->display_enum(m, plan, entry.ty, out, input, children, mut path)
         }
-        DisplayStep.Run => try w->display_run(plan, step.layout, out, input, children, path.turn)
+        DisplayStep.Run => {
+            try w->display_run(plan, step.layout, step.mask, out, input, children, path.turn)
+        }
         DisplayStep.Custom => {
             let target: ?CallTarget = targets.get(step.function)
             if target == null || target.result != null || target.result_home != null {
@@ -127,7 +189,7 @@ fn (w: mut BodyLowering)->display_body(
             let self: ValueId = try w->display_operand(m, plan, entry.ty, step.formal, input)
             w->display_call(target.entry, self, out)
         }
-        _ => return Form.Display.unsupported()
+        DisplayStep.Dynamic => w->display_dynamic(out, input, step.word, mut calls)
     }
 }
 
@@ -316,11 +378,21 @@ fn (g: mut Graph)->display_present(
     return try g->present(p, m, ty, input)
 }
 
+enum DisplayItem {
+    Child {
+        callee: u32,
+    },
+    Mask {
+        lane: Lane,
+    },
+}
+
 /// The descriptor (or inline array's constant count) is read once. The
 /// loop carries only the index and writes a separator before nonfirst items.
 fn (w: mut BodyLowering)->display_run(
     plan: Plan,
     run: RunLayout,
+    mask: ?Lane,
     out: ValueId,
     input: ValueId,
     children: []u32,
@@ -328,7 +400,7 @@ fn (w: mut BodyLowering)->display_run(
 ) !LowerFault {
     let items: ValueId = w->run_items(run, input)
     let count: ValueId = w->run_count(run, input)
-    if children.len() == 0 {
+    if mask == null && children.len() == 0 {
         w->append_text(out, "[")
         w->append_text(out, "]")
         return
@@ -337,14 +409,21 @@ fn (w: mut BodyLowering)->display_run(
     if stride == null {
         return LowerFault.BadPlan
     }
-    let visit: ?u32 = plan.display.entries[usize(children[0])].visit
-    if turn != null && visit != null {
-        w->display_walk_items(out, items, count, stride, turn, plan.visit_base() + visit)
+    let each: DisplayItem
+    if mask != null {
+        each = DisplayItem.Mask{ lane: mask }
     } else {
-        w->append_text(out, "[")
-        w->display_items(out, items, count, stride, plan.display_base() + children[0])
-        w->append_text(out, "]")
+        let child: u32 = children[0]
+        let visit: ?u32 = plan.display.entries[usize(child)].visit
+        if turn != null && visit != null {
+            w->display_walk_items(out, items, count, stride, turn, plan.visit_base() + visit)
+            return
+        }
+        each = DisplayItem.Child{ callee: plan.display_base() + child }
     }
+    w->append_text(out, "[")
+    w->display_items(out, items, count, stride, each)
+    w->append_text(out, "]")
 }
 
 /// A visit projects the live run again when resumed. Its cursor is the
@@ -389,7 +468,7 @@ fn (w: mut BodyLowering)->display_items(
     items: ValueId,
     count: ValueId,
     stride: u32,
-    child: u32,
+    each: DisplayItem,
 ) {
     let zero: ValueId = w.graph->constant(WORD, 0)
     let one: ValueId = w.graph->constant(WORD, 1)
@@ -411,7 +490,15 @@ fn (w: mut BodyLowering)->display_items(
     w.graph->end(Term.Jump{ to: item, args: Run<ValueId>{ .. } })
     w.graph->begin(item)
     let address: ValueId = w->offset_item(items, index, stride)
-    w->display_call(child, out, address)
+    match each {
+        DisplayItem.Child => w->display_call(each.callee, out, address)
+        DisplayItem.Mask => {
+            let bits: ValueId = w->read(each.lane, address)
+            let clear: ValueId = w.graph->constant(each.lane, 0)
+            let set: ValueId = w.graph->compare(Comparison.Ne, bits, clear)
+            w->runtime_value(null, runtime("text_bool"), [out, set])
+        }
+    }
     w->jump_with(head, w->arithmetic(WORD, Arithmetic.Add, [index, one]))
     w.graph->begin(done)
 }
@@ -443,7 +530,7 @@ fn (w: mut BodyLowering)->display_operand(
             // Equal extents do not make copy views representation-compatible.
             // Reject copies that need field-by-field view normalization.
             let extent = Extent{ size: u32(layout.size), alignment: u32(layout.alignment) }
-            if !display_copy_admitted(m, shown, formal, extent) {
+            if !display_copy_admitted(m, shown, formal) {
                 return Form.Display.unsupported()
             }
             // Unlike a detached argument snapshot, the incoming address
@@ -463,18 +550,13 @@ fn display_copy_admitted(
     m: checked::Module,
     shown: checked::ValueType,
     formal: checked::ValueType,
-    extent: Extent,
 ) bool {
     let decl: ?checked::TypeDecl = declaration(m, formal.source)
     if decl == null || shown.source != formal.source {
         return false
     }
     if decl.variants != null {
-        let only_tag: bool = extent.size == ENUM_TAG.bytes() && extent.alignment == ENUM_TAG.bytes()
-        return (
-            (decl.copies_view && formal.mode == checked::Mode.ReadView)
-            || (!decl.needs_drop && only_tag)
-        )
+        return !decl.needs_drop || (decl.copies_view && formal.mode == checked::Mode.ReadView)
     }
     if decl.needs_drop || !field_wise(m, decl) {
         return false
