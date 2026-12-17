@@ -1,0 +1,672 @@
+//! A null comparison checks the tag of its typed operand. A branch can
+//! then read the same place as its payload wherever the test proves it.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+import kova_selfhost::work
+
+fn (w: mut BodyWorkspace)->null_literal(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let node: ast::Expr = arena.expr(e)
+    if want == checked::ERR {
+        return w->err(mut out)
+    }
+    if want != null && scalar(want) {
+        let t: String = input.type_text(want)
+        let shown: diag::Article = diag::an(t)
+        diags->add(
+            src,
+            node.start,
+            "type-mismatch",
+            "expected ${shown}, found `null`: only an optional can be null",
+            "give ${shown}; to allow null, make the type `?${t}` where it is declared",
+        )
+        return w->err(mut out)
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e)
+    if want == null {
+        if parent != null {
+            match parent {
+                CheckFrame.Local => {
+                    let local: ast::Local = parent.local.decl
+                    let keyword: String = keyword_of(local.mutable)
+                    let name: String = local.name.text(src)
+                    diags->add(
+                        src,
+                        node.start,
+                        "untyped-null",
+                        "`null` needs an optional type from its context",
+                        "write the type, as in `${keyword} ${name}: ?u32 = null`",
+                    )
+                    return w->err(mut out)
+                }
+                _ => {}
+            }
+        }
+        w.refused = "a `null` without context outside a local initializer"
+        return BodyError.OutsideSlice
+    }
+    if want.is_union() && want.union_value().is_optional() && parent != null {
+        match parent {
+            // The return consumer injects the success arm after the null takes its type.
+            CheckFrame.Ret => {
+                return try w->null_literal(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    e,
+                    want.union_value(),
+                    mut diags,
+                )
+            }
+            _ => {}
+        }
+    }
+    if !input.presence_storage(want) {
+        w.refused = "a `null` in a context without a supported optional representation"
+        return BodyError.OutsideSlice
+    }
+    return out->add_expr(checked::Expr{ type: want, kind: checked::ExprKind.Null, .. })
+}
+
+enum NullStart {
+    Other,
+    Pending,
+    Value {
+        value: checked::ExprId,
+    },
+}
+
+fn (w: mut BodyWorkspace)->null_start(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) NullStart!BodyError {
+    let k: ast::ExprKind = arena.expr(e).kind
+    match k {
+        ast::ExprKind.Binary => {
+            if k.op != ast::BinOp.Eq && k.op != ast::BinOp.Ne {
+                return NullStart.Other
+            }
+            let operands: [2]ast::ExprRef = [k.lhs, k.rhs]
+            let absent: ?usize = null_at(arena, operands)
+            if absent == null {
+                return NullStart.Other
+            }
+            let side: ast::ExprRef = operands[1 - absent]
+            if null_at(arena, [side]) != null {
+                diags->add(
+                    src,
+                    arena.expr(e).start,
+                    "untyped-null",
+                    "`null` on both sides compares nothing: `null` always equals `null`",
+                    "compare a value with `null`, as in `x == null`",
+                )
+                return NullStart.Value{ value: w->err(mut out) }
+            }
+            if parser::needs_context(side, arena) {
+                w.refused = "a null test of a number that needs diagnostic edits"
+                return BodyError.OutsideSlice
+            }
+            let b = PendingBinary{
+                node: e,
+                op: k.op,
+                at: k.op_start,
+                want: checked::BOOL,
+                lhs: k.lhs,
+                rhs: k.rhs,
+                side: Sides.Neither,
+                errors: diags.items.len(),
+                ..
+            }
+            w.frames->push(CheckFrame.Binary{ binary: b, turn: BinaryTurn.NullBeside })
+            w.frames->push(CheckFrame.Expr{ node: side, hint: null, cond: false })
+            return NullStart.Pending
+        }
+        _ => panic("null test of a non-binary expression")
+    }
+}
+
+fn (w: mut BodyWorkspace)->null_compare(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    b: PendingBinary,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(value).type
+    if t == checked::ERR {
+        return value
+    }
+    let operands: [2]ast::ExprRef = [b.lhs, b.rhs]
+    let absent: usize = null_at(arena, operands) ?? 1
+    if !t.is_optional() {
+        let side: ast::ExprRef = operands[1 - absent]
+        let e: ast::Expr = arena.expr(b.node)
+        // Result values have their own advice: test the error, not the sum.
+        if t.is_union() && !t.union_value().is_optional() {
+            let x: String = source_of(src, arena, side)
+            let text: String = input.type_text(t)
+            let op: String
+            let lead: String
+            if b.op == ast::BinOp.Eq {
+                op = "!="
+                lead = "to test whether it holds an error, write"
+            } else {
+                op = "=="
+                lead = "to test whether it holds a value, write"
+            }
+            let fix: String = "${x}.error ${op} null"
+            diags->add_edit(
+                src,
+                arena.expr(side).start,
+                "never-null",
+                "`${x}` is ${diag::an(text)}, a value or an error, which is never null",
+                "${lead} `${fix}`",
+                List<diag::Piece>.from([
+                    diag::Piece{ start: e.start, end: e.end, text: own fix, .. },
+                ]),
+            )
+            return w->err(mut out)
+        }
+        w.refused = "a null comparison that needs constant-test or error-first advice"
+        return BodyError.OutsideSlice
+    }
+    let n: checked::ExprId = out->add_expr(
+        checked::Expr{ type: t, kind: checked::ExprKind.Null, .. },
+    )
+    let ordered: [2]checked::ExprId
+    if absent == 0 {
+        ordered = [n, value]
+    } else {
+        ordered = [value, n]
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: checked::BOOL,
+            kind: checked::ExprKind.Binary{
+                op: b.op,
+                lhs: ordered[0],
+                rhs: ordered[1],
+                loc: w.loc(src, b.at),
+            },
+            ..
+        },
+    )
+}
+
+fn (w: BodyWorkspace).testing_tag(arena: ast::Arena, e: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
+    if parent != null {
+        match parent {
+            CheckFrame.Binary => {
+                match parent.turn {
+                    BinaryTurn.NullBeside => return true
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    return false
+}
+
+// A place is compared by its binding and its typed projection path, not
+// by the source spelling. A proof cannot target a call or an indexed read.
+fn same_presence_path(a: []checked::PathStep, b: []checked::PathStep) bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..<a.len() {
+        let x: checked::PathStep = a[i]
+        let y: checked::PathStep = b[i]
+        match x {
+            checked::PathStep.Field => {
+                match y {
+                    checked::PathStep.Field => {
+                        if x.field != y.field {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            checked::PathStep.Payload => {
+                match y {
+                    checked::PathStep.Payload => {}
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+fn (a: ReferencePlace).same_presence(b: ReferencePlace) bool {
+    return a.local == b.local && same_presence_path(a.path, b.path)
+}
+
+fn (w: BodyWorkspace).presence_place(
+    out: checked::Bodies,
+    input: BodyInput,
+    value: checked::ExprId,
+    owner_test: bool,
+) ?ReferencePlace {
+    let place: ?ReferencePlace = inline_place(out, value, true)
+    if place == null {
+        return null
+    }
+    let l: LocalDecl = w.decls[usize(place.local)]
+    if l.param == ParamMode.Mut || l.writable_in != null || l.alias != null {
+        return null
+    }
+    // An owned formal is marked writable even though it is not a view.
+    // Keep partial-move narrowing on its direct positive arm only; the
+    // general place proofs do not yet track invalidation of writable tags.
+    if (
+        l.mutable
+        && !(
+            owner_test
+            && l.param == ParamMode.Own
+            && place.path.len() == 0
+            && input.optional_parts(l.type)
+        )
+    ) {
+        return null
+    }
+    if l.lies.count != 0 || (place.path.len() != 0 && !input.types.is_plain(l.type)) {
+        return null
+    }
+    return place
+}
+
+struct PresenceTest {
+    value: checked::ExprId,
+    present_when: bool,
+}
+
+fn presence_test(out: checked::Bodies, id: checked::ExprId) ?PresenceTest {
+    let node: checked::ExprKind = out.expr(id).kind
+    match node {
+        checked::ExprKind.Binary => {
+            if node.op == ast::BinOp.Eq || node.op == ast::BinOp.Ne {
+                if is_null_value(out, node.rhs) {
+                    return PresenceTest{ value: node.lhs, present_when: node.op == ast::BinOp.Ne }
+                }
+                if is_null_value(out, node.lhs) {
+                    return PresenceTest{ value: node.rhs, present_when: node.op == ast::BinOp.Ne }
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+enum PresenceTurn {
+    Test {
+        id: checked::ExprId,
+        holds: bool,
+    },
+    Join {
+        both: bool,
+    },
+}
+
+// If both operands are required, either one's proof suffices. If either
+// operand could decide the test, only a proof common to both will do.
+fn (w: BodyWorkspace).edge_presence(
+    out: checked::Bodies,
+    input: BodyInput,
+    id: checked::ExprId,
+    holds: bool,
+    branch: bool,
+) List<ReferencePlace> {
+    var todo = List<PresenceTurn>.from([PresenceTurn.Test{ id: id, holds: holds }])
+    var results = work::Work<List<ReferencePlace>>.new()
+    for let turn = todo->pop() {
+        match turn {
+            PresenceTurn.Test => {
+                let kind: checked::ExprKind = out.expr(turn.id).kind
+                match kind {
+                    checked::ExprKind.Not => {
+                        todo->push(PresenceTurn.Test{ id: kind.operand, holds: !turn.holds })
+                        continue
+                    }
+                    checked::ExprKind.Binary => {
+                        if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
+                            todo->push(
+                                PresenceTurn.Join{
+                                    both: (kind.op == ast::BinOp.And) == turn.holds,
+                                },
+                            )
+                            todo->push(PresenceTurn.Test{ id: kind.rhs, holds: turn.holds })
+                            todo->push(PresenceTurn.Test{ id: kind.lhs, holds: turn.holds })
+                            continue
+                        }
+                    }
+                    _ => {}
+                }
+                var proved = List<ReferencePlace>.new()
+                let test_: ?PresenceTest = presence_test(out, turn.id)
+                if test_ != null && test_.present_when == turn.holds {
+                    let place: ?ReferencePlace = w.presence_place(
+                        out,
+                        input,
+                        test_.value,
+                        branch && holds && turn.id == id,
+                    )
+                    if place != null {
+                        proved->push(place.clone())
+                    }
+                }
+                results->push(own proved)
+            }
+            PresenceTurn.Join => {
+                let right: List<ReferencePlace> = results->pop(0)
+                var left: List<ReferencePlace> = results->pop(0)
+                if turn.both {
+                    for p in right {
+                        if !contains_presence(left, p) {
+                            left->push(p.clone())
+                        }
+                    }
+                    results->push(own left)
+                } else {
+                    var common = List<ReferencePlace>.new()
+                    for p in left {
+                        if contains_presence(right, p) {
+                            common->push(p.clone())
+                        }
+                    }
+                    results->push(own common)
+                }
+            }
+        }
+    }
+    return results->pop(0)
+}
+
+fn contains_presence(places: []ReferencePlace, place: ReferencePlace) bool {
+    for p in places {
+        if p.same_presence(place) {
+            return true
+        }
+    }
+    return false
+}
+
+struct PresentField {
+    path: List<checked::PathStep>,
+    next: ?u32,
+}
+
+fn (m: MoveState).field_present(head: ?u32, path: []checked::PathStep) bool {
+    var link: ?u32 = head
+    for link != null {
+        let field: PresentField = m.present_paths[usize(link)]
+        if same_presence_path(field.path, path) {
+            return true
+        }
+        link = field.next
+    }
+    return false
+}
+
+fn (m: mut MoveState)->present_field(path: []checked::PathStep, next: ?u32) u32 {
+    let id = u32(m.present_paths.len())
+    m.present_paths->push(PresentField{ path: List<checked::PathStep>.from(path), next: next })
+    return id
+}
+
+fn (m: mut MoveState)->join_presence(a: ?u32, b: ?u32) ?u32 {
+    if a == b {
+        return a
+    }
+    var link: ?u32 = a
+    var joined: ?u32 = null
+    for link != null && b != null {
+        let i = usize(link)
+        let next: ?u32 = m.present_paths[i].next
+        if m.field_present(b, m.present_paths[i].path) {
+            let path: List<checked::PathStep> = m.present_paths[i].path.clone()
+            joined = m->present_field(path, joined)
+        }
+        link = next
+    }
+    return joined
+}
+
+fn (w: mut BodyWorkspace)->presence_edge(
+    out: checked::Bodies,
+    input: BodyInput,
+    condition: checked::ExprId,
+    holds: bool,
+    at: u32,
+) {
+    for p in w.edge_presence(out, input, condition, holds, true) {
+        let i = usize(p.local)
+        if p.path.len() == 0 {
+            if w.moves.flows[i].non_null == null {
+                w.moves.flows[i].non_null = NonNull{ at: at, kind: NonNullKind.Arm }
+            }
+        } else {
+            let head: ?u32 = w.moves.flows[i].present_fields
+            if !w.moves.field_present(head, p.path) {
+                w.moves.flows[i].present_fields = w.moves->present_field(p.path, head)
+            }
+        }
+    }
+}
+
+// An open right-hand turn carries the proof into that operand only.
+fn (w: BodyWorkspace).short_presence(
+    out: checked::Bodies,
+    input: BodyInput,
+    p: ReferencePlace,
+) bool {
+    for frame in w.frames.items().reversed() {
+        match frame {
+            CheckFrame.Binary => {
+                match frame.turn {
+                    BinaryTurn.LogicRight => {
+                        if contains_presence(
+                            w.edge_presence(
+                                out,
+                                input,
+                                frame.turn.left,
+                                frame.binary.op == ast::BinOp.And,
+                                false,
+                            ),
+                            p,
+                        ) {
+                            return true
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            CheckFrame.Scope => return false
+            _ => {}
+        }
+    }
+    return false
+}
+
+fn (w: BodyWorkspace).narrow_field(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    value: checked::ExprId,
+) checked::ExprId {
+    let e: checked::Expr = out.expr(value)
+    if e.type.is_optional() {
+        match e.kind {
+            checked::ExprKind.Field => {
+                let p: ?ReferencePlace = w.presence_place(out, input, value, false)
+                if p != null {
+                    let i = usize(p.local)
+                    if (
+                        (
+                            i < w.moves.flows.len()
+                            && w.moves.field_present(w.moves.flows[i].present_fields, p.path)
+                        )
+                        || w.short_presence(out, input, p)
+                    ) {
+                        return payload_at(mut out, value, e.type.item())
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return value
+}
+
+fn (w: mut BodyWorkspace)->presence_local_read(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    local: usize,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = w.decls[local].type
+    if !t.is_optional() {
+        return null
+    }
+    let owned: bool = input.optional_parts(t)
+    let borrowed_record: bool = (
+        w.decls[local].param == ParamMode.Borrow
+        && w.field_prefix()
+        && input.whole_record_transport(t.item())
+    )
+    let present: bool = w.moves.non_null(local) != null
+    if (
+        !(
+            owned
+            || borrowed_record
+            || input.match_formal(t)
+            || input.types.c_function(t) != null
+            || (present && input.stored_value_transport(t))
+        )
+    ) {
+        return null
+    }
+    let at: u32 = arena.expr(e).start
+    let test_: bool = w.testing_tag(arena, e)
+    if owned && !test_ && !w.field_prefix() {
+        w.refused = "an owning optional record read outside a field of its proved payload"
+        return BodyError.OutsideSlice
+    }
+    if (
+        present
+        || w.short_presence(
+            out,
+            input,
+            ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
+        )
+    ) {
+        return try w->proved_payload(mut out, src, input, local, at, mut diags)
+    }
+    if !test_ && owned {
+        w.refused = "an owning optional record read outside a field of its proved payload"
+        return BodyError.OutsideSlice
+    }
+    if !test_ && input.match_formal(t) && want != t {
+        w.refused = "an optional read without a proved payload or an optional destination"
+        return BodyError.OutsideSlice
+    }
+    return try w->read_local(mut out, src, input, local, at, mut diags)
+}
+
+// The prior branch snapshot can already include facts from failed tests.
+// Only the joined live paths can establish presence after an `if`.
+fn (m: mut MoveState)->join_local_presence(i: usize, before: ?NonNull, dead: bool, exit: ?NonNull) {
+    let joined: ?NonNull = m.flows[i].non_null
+    if exit != null && exit.kind == NonNullKind.IfExit {
+        if joined != null && joined.at >= exit.at && !dead {
+            m.flows[i].non_null = exit
+        }
+    } else if before != null || dead {
+        m.flows[i].non_null = before
+    } else if joined != null {
+        m.flows[i].non_null = exit
+    }
+}
+
+fn (input: BodyInput).presence_storage(t: checked::Type) bool {
+    return (
+        t.is_optional()
+        && (
+            input.plain_match_optional(t)
+            || input.pointer_data(t)
+            || input.optional_parts(t)
+            || input.types.c_function(t) != null
+            || input.value_transport(t)
+        )
+    )
+}
+
+fn (input: BodyInput).presence_local_type(t: checked::Type) bool {
+    return t.is_optional() && input.whole_record_transport(t.item()) && input.types.is_plain(t)
+}
+
+// A named optional function is an ordinary indirect callee once its tag
+// has been proved. Keep the argument check on the existing call path.
+fn (w: mut BodyWorkspace)->presence_callee(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    local: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let t: checked::Type = w.decls[local].type
+    if (
+        t.is_optional()
+        && input.function_type(t.item()) != null
+        && (
+            w.moves.non_null(local) != null
+            || w.short_presence(
+                out,
+                input,
+                ReferencePlace{ local: u32(local), path: List<checked::PathStep>.new() },
+            )
+        )
+    ) {
+        return try w->proved_payload(mut out, src, input, local, at, mut diags)
+    }
+    return try w->read_local(mut out, src, input, local, at, mut diags)
+}
+
+fn (w: mut BodyWorkspace)->proved_payload(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    input: BodyInput,
+    local: usize,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let base: checked::ExprId = try w->read_local(mut out, src, input, local, at, mut diags)
+    if out.expr(base).type == checked::ERR {
+        return base
+    }
+    return payload_at(mut out, base, w.decls[local].type.item())
+}

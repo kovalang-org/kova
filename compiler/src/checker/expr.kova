@@ -92,17 +92,6 @@ fn (w: mut BodyWorkspace)->expression(
                 }
             }
             ast::ExprKind.Binary => {
-                let presence: ?checked::ExprId = try w->part_presence(
-                    mut out,
-                    src,
-                    arena,
-                    input,
-                    node,
-                    mut diags,
-                )
-                if presence != null {
-                    return presence
-                }
                 if kind.op == ast::BinOp.And || kind.op == ast::BinOp.Or {
                     w->logic(arena, node)
                     return null
@@ -283,52 +272,7 @@ fn (w: mut BodyWorkspace)->expr_of(
             )
         }
         ast::ExprKind.Null => {
-            if want == checked::ERR {
-                return w->err(mut out)
-            }
-            if want != null && scalar(want) {
-                let t: String = input.type_text(want)
-                let shown: diag::Article = diag::an(t)
-                diags->add(
-                    src,
-                    node.start,
-                    "type-mismatch",
-                    "expected ${shown}, found `null`: only an optional can be null",
-                    "give ${shown}; to allow null, make the type `?${t}` where it is declared",
-                )
-                return w->err(mut out)
-            }
-            if want == null {
-                let parent: ?CheckFrame = w.direct_operand_parent(arena, e)
-                if parent != null {
-                    match parent {
-                        CheckFrame.Local => {
-                            let local: ast::Local = parent.local.decl
-                            let keyword: String = keyword_of(local.mutable)
-                            let name: String = local.name.text(src)
-                            diags->add(
-                                src,
-                                node.start,
-                                "untyped-null",
-                                "`null` needs an optional type from its context",
-                                "write the type, as in `${keyword} ${name}: ?u32 = null`",
-                            )
-                            return w->err(mut out)
-                        }
-                        _ => {}
-                    }
-                }
-                w.refused = "a `null` without context outside a local initializer"
-                return BodyError.OutsideSlice
-            }
-            if (
-                !input.plain_match_optional(want)
-                && !(want.is_optional() && input.pointer_data(want))
-            ) {
-                w.refused = "a `null` in a context without a supported optional representation"
-                return BodyError.OutsideSlice
-            }
-            return out->add_expr(checked::Expr{ type: want, kind: checked::ExprKind.Null, .. })
+            return try w->null_literal(mut out, src, arena, input, e, want, mut diags)
         }
         ast::ExprKind.Bool => {
             return out->add_expr(
@@ -458,7 +402,13 @@ fn (w: mut BodyWorkspace)->expr_of(
             if kind.op == ast::BinOp.Default {
                 return try w->default_start(mut out, src, arena, input, e, mut diags)
             }
-            try w->binary_start(src, arena, e, want, diags)
+            let test_: NullStart = try w->null_start(mut out, src, arena, e, mut diags)
+            match test_ {
+                NullStart.Other => {}
+                NullStart.Pending => return null
+                NullStart.Value => return test_.value
+            }
+            try w->binary_start(arena, e, want, diags)
             return null
         }
         ast::ExprKind.Call => {
@@ -775,7 +725,6 @@ fn literal_only(arena: ast::Arena, e: ast::ExprRef) bool {
 
 // Push the turns of the binary operator `e`.
 fn (w: mut BodyWorkspace)->binary_start(
-    src: diag::Source,
     arena: ast::Arena,
     e: ast::ExprRef,
     want: ?checked::Type,
@@ -815,21 +764,6 @@ fn (w: mut BodyWorkspace)->binary_start(
                 side: side,
                 errors: diags.items.len(),
                 ..
-            }
-            if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
-                let operands: [2]ast::ExprRef = [kind.lhs, kind.rhs]
-                let empty: ?usize = null_at(arena, operands)
-                if empty != null && direct_text_search(src, arena, operands[1 - empty]) {
-                    // An unresolved search gets to diagnose the test before
-                    // its null operand needs a type.
-                    w.frames->push(
-                        CheckFrame.Binary{ binary: pending, turn: BinaryTurn.NullBeside },
-                    )
-                    w.frames->push(
-                        CheckFrame.Expr{ node: operands[1 - empty], hint: null, cond: false },
-                    )
-                    return
-                }
             }
             if side == Sides.Left {
                 // The right side gives the literal on the left its type.
@@ -940,7 +874,7 @@ fn (w: mut BodyWorkspace)->done(
     made: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
-    var v: checked::ExprId = made
+    var v: checked::ExprId = w.narrow_field(mut out, input, made)
     if w->int_overflow(out, src, arena, input.types, e, v, mut diags) {
         v = w->err(mut out)
     }
@@ -1316,11 +1250,7 @@ fn (w: mut BodyWorkspace)->binary_turn(
     let t: checked::Type = out.expr(v).type
     match turn {
         BinaryTurn.NullBeside => {
-            if t == checked::ERR {
-                return v
-            }
-            w.refused = "a null comparison outside the supported optional guards"
-            return BodyError.OutsideSlice
+            return try w->null_compare(mut out, src, arena, input, b, v, mut diags)
         }
         BinaryTurn.ForeignNull => {
             if t == checked::ERR {
@@ -2290,31 +2220,18 @@ fn (w: mut BodyWorkspace)->check_name(
             w.refused = "a handle used outside a direct C pointer argument"
             return BodyError.OutsideSlice
         }
-        if input.types.c_function(declared) != null && w.moves.non_null(found) != null {
-            return try w->read_optional_local(mut out, src, input, found, span.start, mut diags)
-        }
-        if input.optional_parts(declared) {
-            if !w.field_prefix() || w.moves.non_null(found) == null {
-                w.refused = "an owning optional record read outside a field of its proved payload"
-                return BodyError.OutsideSlice
-            }
-            return try w->read_optional_local(mut out, src, input, found, span.start, mut diags)
-        }
-        if (
-            declared.is_optional()
-            && w.moves.non_null(found) != null
-            && input.stored_value_transport(declared)
-        ) {
-            return try w->read_optional_local(mut out, src, input, found, span.start, mut diags)
-        }
-        if declared.is_optional() && input.match_formal(declared) {
-            if w.moves.non_null(found) != null {
-                return try w->read_optional_local(mut out, src, input, found, span.start, mut diags)
-            }
-            if want != declared {
-                w.refused = "an optional read without a proved payload or an optional destination"
-                return BodyError.OutsideSlice
-            }
+        let optional: ?checked::ExprId = try w->presence_local_read(
+            mut out,
+            src,
+            arena,
+            input,
+            e,
+            found,
+            want,
+            mut diags,
+        )
+        if optional != null {
+            return optional
         }
         if w.decls[found].callback {
             if w.borrowed_callback_arg(src, arena, input, e, declared) {

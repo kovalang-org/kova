@@ -131,6 +131,7 @@ struct Flow {
     // unchanged since: a use of it is a use each later pass makes too.
     pending: ?u32 = null,
     non_null: ?NonNull = null,
+    present_fields: ?u32 = null,
     // An immutable result holds an error on this path.
     result_error: ?NonNull = null,
     // On a group's synthetic local: borrows of its tasks on paths reaching here.
@@ -178,7 +179,7 @@ struct Branch {
 }
 
 // Approximate stride of a saved flow.
-const FLOW_BYTES: usize = 108
+const FLOW_BYTES: usize = 116
 
 const BRANCH_BYTES: usize = 16
 
@@ -193,6 +194,7 @@ const MOVE_KEEP_BYTES: usize = 16384
 pub struct MoveState {
     // Each local's flow, by its declaration index.
     flows: List<Flow> = List<Flow>.new(),
+    present_paths: List<PresentField> = List<PresentField>.new(),
     // Changes on a new move; a call can skip its late use check otherwise.
     takes: usize = 0,
     fields: work::Work<FieldMove>,
@@ -237,6 +239,7 @@ fn (m: mut MoveState)->reset() {
     } else {
         m.flows->clear()
     }
+    m.present_paths->clear()
     m.saved->reset(FLOW_BYTES, MOVE_KEEP_BYTES)
     m.fields->reset(FIELD_MOVE_BYTES, MOVE_KEEP_BYTES)
     m.fresh->reset(12, MOVE_KEEP_BYTES)
@@ -293,6 +296,7 @@ fn (a: Flow).join(b: Flow, changes: mut ChangeRows) Flow {
 fn (m: mut MoveState)->join_saved(into: usize, b: Flow) {
     let a: Flow = m.saved.at(into)
     var flow: Flow = a.join(b, mut m.changes)
+    flow.present_fields = m->join_presence(a.present_fields, b.present_fields)
     flow.fields = m->join_fields(a.fields, b.fields)
     flow.fresh = m->join_fresh(a.fresh, b.fresh)
     flow.task_borrows = m->join_task_borrows(a.task_borrows, b.task_borrows)
@@ -388,11 +392,7 @@ fn (m: mut MoveState)->branch_end(no_else: ?Unset, exit: ?NonNull) {
         if prior.unset != null && m.flows[i].first_set == prior.first_set {
             m.flows[i].unset = prior.unset
         }
-        if before != null || after {
-            m.flows[i].non_null = before
-        } else if m.flows[i].non_null != null {
-            m.flows[i].non_null = exit
-        }
+        m->join_local_presence(i, before, after, exit)
         if prior.result_error != null || after {
             m.flows[i].result_error = prior.result_error
         } else if m.flows[i].result_error != null {
