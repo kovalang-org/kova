@@ -45,7 +45,12 @@ fn (w: BodyWorkspace).compute_authority_read(
         return false
     }
     match frame {
-        CheckFrame.Receiver => return w.narrows_to_cpu(src, input, arena, frame.node, local)
+        CheckFrame.Receiver => {
+            return (
+                callee_text(src, arena, frame.node) == "cpu"
+                && w.narrows(src, input, arena, frame.node, local)
+            )
+        }
         CheckFrame.ChannelArg => return frame.call.capability
         CheckFrame.Call => {
             let call: PendingCall = frame.call
@@ -63,9 +68,20 @@ fn (w: BodyWorkspace).compute_authority_read(
     }
 }
 
-// A derived Cpu needs a whole immutable initializer and a world that
-// survives it. Temporary narrowings are not yet represented here.
-fn (w: BodyWorkspace).derives_cpu_here(
+// A narrowing derives a capability from one the body holds for its whole
+// run: `io.cpu()`, and `within(d)` or `until(stop)` on `Io`, `until(stop)`
+// on `Cpu`. Its result owns its own stop-chain reference.
+fn narrowing_name(cap: ?String, name: String) bool {
+    return (
+        (cap == "std::Io" && (name == "cpu" || name == "within" || name == "until"))
+        || (cap == "std::Cpu" && name == "until")
+    )
+}
+
+// A narrowing needs a whole immutable initializer. An unnamed step, the
+// receiver of a further narrowing or a capability argument, is a borrowed
+// temporary capability, which checked transport does not carry yet.
+fn (w: BodyWorkspace).narrows_here(
     src: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -78,7 +94,7 @@ fn (w: BodyWorkspace).derives_cpu_here(
             match object {
                 ast::ExprKind.Name => {
                     let i: ?usize = w.find_local(src, src.spelling(object.text))
-                    if i == null || !w.narrows_to_cpu(src, input, arena, node, i) {
+                    if i == null || !w.narrows(src, input, arena, node, i) {
                         return false
                     }
                 }
@@ -107,9 +123,18 @@ fn (w: BodyWorkspace).derives_cpu_here(
     }
 }
 
-// A named Io parameter or a view of the borrowed test world lasts for
-// the body. The derived Cpu owns its stop chain, not that world.
-fn (w: BodyWorkspace).narrows_to_cpu(
+// A borrowed parameter, a view of the borrowed test world and a capability
+// narrowed from either last for the body, so a narrowing needs no origin.
+fn (w: BodyWorkspace).lasting_capability(input: BodyInput, d: LocalDecl) bool {
+    if input.types.capability(d.type) == null {
+        return false
+    }
+    // Only `bind_narrowed` gives a capability owner a written value and no view.
+    let narrowed: bool = d.param == null && d.lies.count == 0 && d.value != null
+    return d.param == ParamMode.Borrow || w.world_io_read(input, d, CallHold.Read) || narrowed
+}
+
+fn (w: BodyWorkspace).narrows(
     src: diag::Source,
     input: BodyInput,
     arena: ast::Arena,
@@ -117,12 +142,18 @@ fn (w: BodyWorkspace).narrows_to_cpu(
     local: usize,
 ) bool {
     let d: LocalDecl = w.decls[local]
+    let name: String = callee_text(src, arena, node)
+    let arity: usize
+    if name == "cpu" {
+        arity = 0
+    } else {
+        arity = 1
+    }
     return (
-        input.types.capability(d.type) == "std::Io"
-        && (d.param == ParamMode.Borrow || w.world_io_read(input, d, CallHold.Read))
-        && callee_text(src, arena, node) == "cpu"
+        w.lasting_capability(input, d)
+        && narrowing_name(input.types.capability(d.type), name)
         && !receiver_arrow(arena, node)
-        && call_args(arena, node).len() == 0
+        && call_args(arena, node).len() == arity
     )
 }
 
@@ -145,7 +176,7 @@ fn (w: BodyWorkspace).capability_method_read(
                     if call.object.strip_parens(arena) != node || call.arrow {
                         return false
                     }
-                    if w.narrows_to_cpu(src, input, arena, parent.node, local) {
+                    if w.narrows(src, input, arena, parent.node, local) {
                         return true
                     }
                     let cap: ?String = input.types.capability(w.decls[local].type)
@@ -165,26 +196,41 @@ fn (w: BodyWorkspace).capability_method_read(
     }
 }
 
-fn (input: BodyInput).derives_cpu(callee: ?Callee, result: checked::Type) bool {
+fn (input: BodyInput).narrows(callee: ?Callee, result: checked::Type) bool {
+    if (
+        callee == null
+        || !callee.access.src.in_std()
+        || !callee.access.public
+        || !callee.on_value
+        || callee.types.ret != result
+        || callee.view != null
+        || callee.types.params.len() == 0
+    ) {
+        return false
+    }
+    let receiver_type: checked::Type = callee.types.params[0].type
+    let cap: ?String = input.types.capability(receiver_type)
+    let arity: usize
+    let made: ?String
+    if callee.short == "cpu" {
+        arity = 1
+        made = "std::Cpu"
+    } else {
+        arity = 2
+        made = cap.clone()
+    }
     return (
-        callee != null
-        && callee.access.src.in_std()
-        && callee.access.public
-        && callee.short == "cpu"
-        && callee.on_value
-        && callee.types.ret == result
-        && callee.view == null
-        && callee.types.params.len() == 1
-        && input.types.capability(callee.types.params[0].type) == "std::Io"
+        narrowing_name(cap, callee.short)
+        && callee.types.params.len() == arity
         && !callee.types.params[0].owned
         && !callee.types.params[0].writable
-        && input.types.capability(result) == "std::Cpu"
+        && input.types.capability(result) == made
     )
 }
 
-// Unlike a capability alias, the derived Cpu holds its own stop-chain
+// Unlike a capability alias, a narrowed capability holds its own stop-chain
 // reference. Bind the call as an owner so the ordinary cleanup drops it.
-fn (w: mut BodyWorkspace)->bind_cpu(
+fn (w: mut BodyWorkspace)->bind_narrowed(
     out: mut checked::Bodies,
     src: diag::Source,
     input: BodyInput,
@@ -194,12 +240,19 @@ fn (w: mut BodyWorkspace)->bind_cpu(
     diags: mut diag::DiagnosticList,
 ) bool!BodyError {
     let value: checked::Expr = out.expr(v)
-    if input.types.capability(value.type) != "std::Cpu" {
+    let cap: ?String = input.types.capability(value.type)
+    if cap == null {
         return false
     }
     match value.kind {
         checked::ExprKind.Call => {
-            if value.kind.call.func != try w->need_channel_slot(input.types, "std::Io", "cpu") {
+            let func: u32 = value.kind.call.func
+            if (
+                func != try w->need_channel_slot(input.types, "std::Io", "cpu")
+                && func != try w->need_channel_slot(input.types, "std::Io", "within")
+                && func != try w->need_channel_slot(input.types, "std::Io", "until")
+                && func != try w->need_channel_slot(input.types, "std::Cpu", "until")
+            ) {
                 return false
             }
         }
@@ -228,7 +281,15 @@ struct PackageAuthority {
 }
 
 fn (a: mut PackageAuthority)->observe(w: BodyWorkspace, input: BodyInput, job: PackageJob) {
-    if job.test_ || job.is_main || job.export_entry || input.twin || input.fixed_by != null {
+    // An error in the body may hide a use, so it gets no warning (Zig's `clean`).
+    if (
+        !w.warned
+        || job.test_
+        || job.is_main
+        || job.export_entry
+        || input.twin
+        || input.fixed_by != null
+    ) {
         return
     }
     for d in w.decls[0..<input.params.len()] {
