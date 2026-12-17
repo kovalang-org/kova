@@ -94,15 +94,15 @@ enum SealFrame {
         outer: ?checked::TailId,
         iterator_call: ?checked::OccId,
     },
-    IteratorArgs {
+    CallArgs {
         site: checked::OccId,
         args: checked::ExprRun,
         next: u32,
     },
-    IteratorArgEnd {
+    ForeignArgs {
         site: checked::OccId,
-        input: checked::OccId,
-        ordinal: u32,
+        args: checked::Run<checked::ForeignArg>,
+        next: u32,
     },
 }
 
@@ -112,10 +112,15 @@ const FRAME_BYTES: usize = 40
 /// Bytes of pending frames kept between bodies.
 const KEEP_BYTES: usize = 16384
 
+struct SealBinding {
+    mode: checked::Mode,
+    drops: bool,
+}
+
 pub struct SealWork {
     frames: work::Work<SealFrame>,
     /// How each binding holds its value, kept between bodies.
-    modes: List<checked::Mode> = List<checked::Mode>.new(),
+    bindings: List<SealBinding> = List<SealBinding>.new(),
 }
 
 fn SealWork.new() SealWork {
@@ -128,8 +133,8 @@ pub fn (w: SealWork).peak() usize {
 
 fn (w: mut SealWork)->reset() {
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
-    if w.modes.len() > KEEP_BYTES {
-        w.modes = List<checked::Mode>.new()
+    if w.bindings.len() > KEEP_BYTES / 2 {
+        w.bindings = List<SealBinding>.new()
     }
 }
 
@@ -137,7 +142,7 @@ struct Seal {
     mark: checked::FactMark,
     locals: checked::Run<checked::Local>,
     /// How each binding holds its value.
-    modes: List<checked::Mode>,
+    bindings: List<SealBinding>,
     /// How the result is handed back: a view marked `in` is borrowed.
     result: checked::Mode,
     tail: ?checked::TailId = null,
@@ -145,7 +150,6 @@ struct Seal {
     /// The path where the innermost loop started, which a `break` or a
     /// `continue` unwinds to.
     loop_base: ?checked::TailId = null,
-    formals: u32,
     capture_count: u32 = 0,
 }
 
@@ -167,35 +171,26 @@ fn (s: mut Seal)->close(out: mut checked::Bodies, id: checked::OccId) {
     s.current = out.fact_rows().open_parent(s.mark, id)
 }
 
-/// Only a record held as a value owns one in the bodies this checker
-/// publishes, which binding `i` drops: a view or a read-only parameter borrows it.
-fn (s: Seal).drops(out: checked::Bodies, i: u32) bool {
-    let local: checked::Local = out.local_run(s.locals)[usize(i)]
-    return (
-        (i >= s.formals || local.own_)
-        && s.modes[usize(i)] == checked::Mode.Value
-        && local.type.named_index() != null
-    )
-}
-
 /// Whether `value` makes a value its destination owns: a new record, or one
 /// moved out of a local. A local read in place borrows, and a scalar is plain
 /// data, which nobody drops.
-fn owns_value(out: checked::Bodies, value: checked::ExprId) bool {
+fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bool {
     let node: checked::Expr = out.expr(value)
-    if node.type.named_index() == null {
+    if node.type.named_index() == null || types.is_plain(node.type) {
         return false
     }
     match node.kind {
-        checked::ExprKind.Local, checked::ExprKind.ArraySlice => return false
+        checked::ExprKind.Local, checked::ExprKind.ArraySlice, checked::ExprKind.Func => {
+            return false
+        }
         checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
         _ => return true
     }
 }
 
 /// The adjustment of a value handed to an owning destination.
-fn handed(out: checked::Bodies, value: checked::ExprId) checked::Adjustment {
-    if owns_value(out, value) {
+fn handed(out: checked::Bodies, types: TypeStore, value: checked::ExprId) checked::Adjustment {
+    if owns_value(out, types, value) {
         return checked::Adjustment.Take
     }
     return checked::Adjustment.Pass
@@ -317,28 +312,32 @@ fn (w: mut SealWork)->body(
     view: ?u32,
     yielding: bool,
     modes: []checked::Mode,
+    types: TypeStore,
     key: checked::FactKey,
 ) checked::FactsId {
     let base: usize = w.frames.len()
     var s = Seal{
         mark: out.fact_rows().mark(),
         locals: locals,
-        modes: mem::replace(mut w.modes, List<checked::Mode>.new()),
+        bindings: mem::replace(mut w.bindings, List<SealBinding>.new()),
         result: result_mode(view, checked::ResultPlace.None, result ?? checked::VOID),
-        formals: formals,
         ..
     }
-    s.modes->clear()
-    for mode in modes {
-        s.modes->push(mode)
-    }
+    s.bindings->clear()
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
         let local: checked::Local = out.local_run(locals)[usize(i)]
         let mode: checked::Mode = modes[usize(i)]
         let value = checked::ValueType{ source: local.type, mode: mode }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
-        if s.drops(out, i) {
+        let drops: bool = (
+            (i >= formals || local.own_)
+            && mode == checked::Mode.Value
+            && local.type.named_index() != null
+            && !types.is_plain(local.type)
+        )
+        s.bindings->push(SealBinding{ mode: mode, drops: drops })
+        if drops {
             out->fact_rows()->add_owner(checked::BindingOwner{ binding: i, mode: mode })
         }
         out->fact_rows()->set_place(s.mark, id, checked::PlaceId{ index: i })
@@ -347,7 +346,7 @@ fn (w: mut SealWork)->body(
     for i in 0..<formals {
         if out.local_run(locals)[usize(i)].own_ {
             s->begin_storage(mut out, root, checked::PointRole.Entry, i, checked::Extent.Scope)
-            if s.drops(out, i) {
+            if s.bindings[usize(i)].drops {
                 s.install(
                     mut out,
                     checked::Point{ site: root, role: checked::PointRole.Entry, ordinal: i },
@@ -376,7 +375,7 @@ fn (w: mut SealWork)->body(
             }
             SealFrame.Stmt => w->statement(mut out, mut s, frame.stmt)
             SealFrame.StmtEnd => {
-                s->end_statement(mut out, frame.stmt, frame.id, frame.input, frame.before)
+                s->end_statement(mut out, types, frame.stmt, frame.id, frame.input, frame.before)
             }
             SealFrame.Block => {
                 let before: ?checked::TailId = s.tail
@@ -431,7 +430,7 @@ fn (w: mut SealWork)->body(
                 }
                 s->close(mut out, frame.id)
             }
-            SealFrame.Destination => s->destination(mut out, frame.stmt, frame.input)
+            SealFrame.Destination => s->destination(mut out, types, frame.stmt, frame.input)
             SealFrame.MatchBlocks => {
                 // A `match` on a number keeps no temporary for its value.
                 w.frames->push(SealFrame.MatchEnd{ site: frame.site, before: s.tail })
@@ -446,38 +445,48 @@ fn (w: mut SealWork)->body(
                 s.point(mut out, frame.site, checked::PointRole.ScopeEnd, 0, [], frame.before)
                 s.tail = frame.before
             }
-            SealFrame.IteratorArgs => {
+            SealFrame.CallArgs => {
                 if frame.next < frame.args.count {
                     let arg: checked::ExprId = out.item_run(frame.args)[usize(frame.next)]
                     w.frames->push(
-                        SealFrame.IteratorArgs{
+                        SealFrame.CallArgs{
                             site: frame.site,
                             args: frame.args,
                             next: frame.next + 1,
                         },
                     )
-                    w.frames->push(
-                        SealFrame.IteratorArgEnd{
-                            site: frame.site,
-                            input: out.fact_rows().next(s.mark),
-                            ordinal: frame.next,
+                    w->argument(
+                        mut out,
+                        s,
+                        frame.site,
+                        frame.next,
+                        SealedArgument{
+                            value: arg,
+                            mode: checked::Mode.Copy,
+                            adjustment: checked::Adjustment.Copy,
+                            ..
                         },
                     )
-                    w.frames->push(SealFrame.Expr{ expr: arg })
                 }
             }
-            SealFrame.IteratorArgEnd => {
-                out->fact_rows()->add_boundary(
-                    checked::Boundary{
-                        ordinal: frame.ordinal,
-                        site: frame.site,
-                        role: checked::BoundaryRole.Argument,
-                        input: frame.input,
-                        destination: checked::Destination.Mode{ mode: checked::Mode.Copy },
-                        adjustment: checked::Adjustment.Copy,
-                        ..
-                    },
-                )
+            SealFrame.ForeignArgs => {
+                if frame.next < frame.args.count {
+                    let arg: checked::ForeignArg = (
+                        out.foreign_arg_run(frame.args)[usize(frame.next)]
+                    )
+                    let sealed: ?SealedArgument = foreign_seal_arg(out, arg)
+                    if sealed == null {
+                        panic("a foreign argument reached sealing without its fact form")
+                    }
+                    w.frames->push(
+                        SealFrame.ForeignArgs{
+                            site: frame.site,
+                            args: frame.args,
+                            next: frame.next + 1,
+                        },
+                    )
+                    w->argument(mut out, s, frame.site, frame.next, sealed)
+                }
             }
             SealFrame.Pass => {
                 let caller: ?checked::TailId = s.tail
@@ -558,7 +567,7 @@ fn (w: mut SealWork)->body(
         in_formal: view,
         ..
     }
-    w.modes = mem::replace(mut s.modes, List<checked::Mode>.new())
+    w.bindings = mem::replace(mut s.bindings, List<SealBinding>.new())
     return out->fact_rows()->seal(s.mark, locals.count, signature, key)
 }
 
@@ -653,12 +662,7 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
         }
         checked::Stmt.Iterate => {
             let pass: checked::Iterate = row.iterate
-            let item: checked::Type = pass.call.facts_result ?? checked::ERR
-            let call: checked::OccId = s->open(
-                mut out,
-                checked::Role.Call,
-                checked::ValueType{ source: item, mode: checked::Mode.Value },
-            )
+            let call: checked::OccId = out.fact_rows().next(s.mark)
             // Iterator counts are installed before their item (built-in
             // walks install their item first).
             w.frames->push(
@@ -670,9 +674,10 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
                     iterator_call: call,
                 },
             )
-            w.frames->push(SealFrame.ExprEnd{ id: call })
-            w.frames->push(SealFrame.IteratorArgs{ site: call, args: pass.call.args, next: 0 })
+            w->call(mut out, mut s, pass.call)
         }
+        checked::Stmt.Call => w->call(mut out, mut s, row.call)
+        checked::Stmt.Eval => w.frames->push(SealFrame.Expr{ expr: row.value })
         checked::Stmt.Yield => w.frames->push(SealFrame.Expr{ expr: row.value })
         checked::Stmt.Break => {}
         checked::Stmt.Continue => {}
@@ -694,6 +699,7 @@ fn (w: mut SealWork)->statement(out: mut checked::Bodies, s: mut Seal, stmt: che
 /// value is plain data: it passes as it is, and its drop is nobody's.
 fn (s: mut Seal)->destination(
     out: mut checked::Bodies,
+    types: TypeStore,
     stmt: checked::StmtId,
     input: checked::OccId,
 ) {
@@ -721,13 +727,13 @@ fn (s: mut Seal)->destination(
                     role: checked::BoundaryRole.Store,
                     input: from,
                     destination: checked::Destination.Place{ site: id },
-                    adjustment: handed(out, row.assign.value),
+                    adjustment: handed(out, types, row.assign.value),
                     ..
                 },
             )
             // The local's old value is dropped, where it still holds one,
             // before the new one is installed.
-            if s.drops(out, local) {
+            if s.bindings[usize(local)].drops {
                 let target = checked::Target.Binding{ binding: checked::BindingId{ index: local } }
                 let drop = checked::Action{
                     target: target,
@@ -739,11 +745,12 @@ fn (s: mut Seal)->destination(
                     mut out,
                     checked::Point{ site: site, role: checked::PointRole.Install, ordinal: 0 },
                     local,
-                    owns_value(out, row.assign.value),
+                    owns_value(out, types, row.assign.value),
                 )
             } else if (
-                s.modes[usize(local)] == checked::Mode.WritePlace
+                s.bindings[usize(local)].mode == checked::Mode.WritePlace
                 && row.assign.type.named_index() != null
+                && !types.is_plain(row.assign.type)
             ) {
                 // This value belongs to the caller. Drop it in place, with
                 // no local live flag to clear or set.
@@ -761,6 +768,7 @@ fn (s: mut Seal)->destination(
 
 fn (s: mut Seal)->end_statement(
     out: mut checked::Bodies,
+    types: TypeStore,
     stmt: checked::StmtId,
     id: checked::OccId,
     input: checked::OccId,
@@ -790,18 +798,18 @@ fn (s: mut Seal)->end_statement(
                 binding,
                 checked::Extent.Scope,
             )
-            if s.drops(out, binding) {
+            if s.bindings[usize(binding)].drops {
                 // Only a value-owning initializer sets the flag.
                 let value: ?checked::ExprId = row.value
                 s.install(
                     mut out,
                     checked::Point{ site: id, role: checked::PointRole.Install, ordinal: 0 },
                     binding,
-                    value != null && owns_value(out, value),
+                    value != null && owns_value(out, types, value),
                 )
                 s->owns(mut out, binding)
             }
-            if s.modes[usize(binding)] == checked::Mode.WritePlace && row.value != null {
+            if s.bindings[usize(binding)].mode == checked::Mode.WritePlace && row.value != null {
                 s->keep(
                     mut out,
                     checked::Action{
@@ -822,7 +830,7 @@ fn (s: mut Seal)->end_statement(
                 if s.result == checked::Mode.ReadView {
                     adjustment = checked::Adjustment.Borrow
                 } else {
-                    adjustment = handed(out, row.value)
+                    adjustment = handed(out, types, row.value)
                 }
                 out->fact_rows()->add_boundary(
                     checked::Boundary{
@@ -844,7 +852,7 @@ fn (s: mut Seal)->end_statement(
                     role: checked::BoundaryRole.Yielded,
                     input: input,
                     destination: checked::Destination.Mode{ mode: s.result },
-                    adjustment: handed(out, row.value),
+                    adjustment: handed(out, types, row.value),
                     ..
                 },
             )
@@ -870,6 +878,119 @@ fn (s: mut Seal)->end_statement(
     s->close(mut out, id)
 }
 
+struct SealedArgument {
+    value: ?checked::ExprId,
+    mode: checked::Mode,
+    adjustment: checked::Adjustment,
+    foreign: ?checked::ForeignOperand = null,
+}
+
+/// A foreign argument's transport controls its edge. A null pointer has
+/// no evaluated operand, and a static string borrows no temporary owner.
+fn foreign_seal_arg(out: checked::Bodies, arg: checked::ForeignArg) ?SealedArgument {
+    match arg {
+        checked::ForeignArg.Value => {
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.Copy,
+                adjustment: checked::Adjustment.Copy,
+                foreign: checked::ForeignOperand.Value,
+            }
+        }
+        checked::ForeignArg.Null => {
+            return SealedArgument{
+                value: null,
+                mode: checked::Mode.Value,
+                adjustment: checked::Adjustment.Pass,
+                foreign: checked::ForeignOperand.NullPointer,
+            }
+        }
+        checked::ForeignArg.Pointer => {
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.Value,
+                adjustment: checked::Adjustment.Pass,
+                foreign: checked::ForeignOperand.Pointer,
+            }
+        }
+        checked::ForeignArg.Read => {
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.ReadPlace,
+                adjustment: checked::Adjustment.Copy,
+                foreign: checked::ForeignOperand.SnapshotAddress,
+            }
+        }
+        checked::ForeignArg.String => {
+            if !out.expr(arg.value).intent.static_string {
+                return null
+            }
+            return SealedArgument{
+                value: arg.value,
+                mode: checked::Mode.ReadView,
+                adjustment: checked::Adjustment.Borrow,
+                foreign: checked::ForeignOperand.String,
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (w: mut SealWork)->argument(
+    out: mut checked::Bodies,
+    s: Seal,
+    site: checked::OccId,
+    ordinal: u32,
+    arg: SealedArgument,
+) {
+    let value: ?checked::ExprId = arg.value
+    let input: checked::OccId
+    if value == null {
+        input = checked::ROOT
+    } else {
+        input = out.fact_rows().next(s.mark)
+        w.frames->push(SealFrame.Expr{ expr: value })
+    }
+    let role: checked::BoundaryRole
+    if arg.foreign == null {
+        role = checked::BoundaryRole.Argument
+    } else {
+        role = checked::BoundaryRole.ForeignArgument
+    }
+    out->fact_rows()->add_boundary(
+        checked::Boundary{
+            ordinal: ordinal,
+            site: site,
+            role: role,
+            input: input,
+            destination: checked::Destination.Mode{ mode: arg.mode },
+            adjustment: arg.adjustment,
+            foreign: arg.foreign,
+            ..
+        },
+    )
+}
+
+/// The call is an occurrence of its own under either a statement or an
+/// expression. Number its written arguments before the indirect callee,
+/// even though execution evaluates the callee first.
+fn (w: mut SealWork)->call(out: mut checked::Bodies, s: mut Seal, call: checked::Call) {
+    let result: ?checked::Type = call.facts_result
+    let value: ?checked::ValueType
+    if result != null {
+        value = checked::ValueType{ source: result, mode: checked::Mode.Value }
+    } else {
+        value = null
+    }
+    let id: checked::OccId = s->open(mut out, checked::Role.Call, value)
+    w.frames->push(SealFrame.ExprEnd{ id: id })
+    let through: ?checked::ExprId = call.through
+    if through != null {
+        w.frames->push(SealFrame.Expr{ expr: through })
+    }
+    w.frames->push(SealFrame.CallArgs{ site: id, args: call.args, next: 0 })
+}
+
 /// The one operand of the expression at `id`.
 fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.ExprEnd{ id: id })
@@ -889,17 +1010,22 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
     match node.kind {
         checked::ExprKind.Ref => mode = checked::Mode.WritePlace
         checked::ExprKind.Local => {
-            let held: checked::Mode = s.modes[usize(node.kind.local)]
-            if held == checked::Mode.ReadPlace || held == checked::Mode.ReadView {
+            let held: checked::Mode = s.bindings[usize(node.kind.local)].mode
+            if (
+                held == checked::Mode.ReadPlace
+                || held == checked::Mode.ReadView
+                || held == checked::Mode.Callback
+            ) {
                 mode = held
             } else if (
-                s.drops(out, node.kind.local)
+                s.bindings[usize(node.kind.local)].drops
                 || (held == checked::Mode.WritePlace && node.type.named_index() != null)
             ) {
                 mode = checked::Mode.ReadView
             }
         }
         checked::ExprKind.ArraySlice => mode = checked::Mode.ReadView
+        checked::ExprKind.String => mode = checked::Mode.Copy
         _ => {}
     }
     if mode == checked::Mode.Value && node.intent.output == checked::OutputIntent.Borrow {
@@ -921,7 +1047,7 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
         }
         checked::ExprKind.Moved => {
             let binding: u32 = node.kind.local
-            if s.drops(out, binding) {
+            if s.bindings[usize(binding)].drops {
                 let clear = checked::Action{
                     target: checked::Target.Binding{
                         binding: checked::BindingId{ index: binding },
@@ -944,6 +1070,14 @@ fn (w: mut SealWork)->expression(out: mut checked::Bodies, s: mut Seal, expr: ch
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
             w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
+        }
+        checked::ExprKind.Call => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w->call(mut out, mut s, node.kind.call)
+        }
+        checked::ExprKind.ForeignCall => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.ForeignArgs{ site: id, args: node.kind.args, next: 0 })
         }
         checked::ExprKind.Neg => w->operand(id, node.kind.operand)
         checked::ExprKind.Not => w->operand(id, node.kind.operand)
@@ -969,7 +1103,7 @@ fn (s: mut Seal)->seal_captures(
     for i in 0..<run.count {
         let capture: checked::IterCapture = out.iter_capture_run(run)[usize(i)]
         let local: checked::Local = out.local_run(s.locals)[usize(capture.local)]
-        let held: checked::Mode = s.modes[usize(capture.local)]
+        let held: checked::Mode = s.bindings[usize(capture.local)].mode
         var mode: checked::Mode = held
         let action: checked::CaptureAction
         if (
@@ -980,7 +1114,7 @@ fn (s: mut Seal)->seal_captures(
             action = checked::CaptureAction.Forward
         } else if (
             local.mutable
-            || s.drops(out, capture.local)
+            || s.bindings[usize(capture.local)].drops
             || capture.uses.write
             || capture.uses.move
             || capture.uses.borrow

@@ -4,6 +4,7 @@
 //! within one row. Each object is compared once, in the port's order.
 
 import std::hex
+import kova_selfhost::checker
 
 /// Where the encodings first part: in the row (`object` null) or in the
 /// port's object `object`, at byte `offset`, with up to 16 bytes of each side.
@@ -53,6 +54,12 @@ pub fn (mine: Encoded).compare_row(
     row: usize,
 ) Comparison!WireError {
     var out = Comparison{ .. }
+    let reach: ?usize
+    if mine.exclude_reach {
+        reach = try function_reach_offset(mine.bytes[..<usize(mine.row_end)])
+    } else {
+        reach = null
+    }
     var theirs = List<?u32>.new()
     for _ in 0..<mine.objects.len() {
         theirs->push(null)
@@ -107,6 +114,10 @@ pub fn (mine: Encoded).compare_row(
                 stop = bytes.len()
             }
             for at < stop {
+                if segment == 0 && at == reach && at < recorded.len() {
+                    at += 1
+                    continue
+                }
                 if at >= recorded.len() || bytes[at] != recorded[at] {
                     out.first = depart(object, key, bytes, recorded, at)
                     return out
@@ -139,10 +150,33 @@ pub fn (mine: Encoded).compare_row(
             return out
         }
         out.bytes += bytes.len()
+        if segment == 0 && reach != null {
+            out.bytes -= 1
+        }
         if segment != 0 {
             out.objects += 1
         }
         segment += 1
     }
     return out
+}
+
+/// A required fact comparison must see the template bytes, not only the
+/// surrounding function or the kind of its packet object.
+pub fn (mine: mut Encoded)->require_fact_control(f: Fixture, section: usize, key: u64, row: usize) {
+    let kind: u64 = checker::row_kind(TEMPLATE)
+    for object in mine.objects {
+        if object.kind == kind {
+            // The first word is a column count, not an object reference.
+            let at: usize = usize(object.start)
+            mine.bytes[at] ^= 1
+            let bad: Comparison!WireError = mine.compare_row(f, section, key, row)
+            mine.bytes[at] ^= 1
+            if bad.error != null || bad.first == null || bad.first.kind != kind {
+                panic("tampered fact template did not produce a template difference")
+            }
+            return
+        }
+    }
+    panic("a required facts comparison has no template")
 }

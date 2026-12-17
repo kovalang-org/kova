@@ -34,6 +34,7 @@ test "two owning edges to a shared computation get separate occurrences" {
         null,
         false,
         [],
+        TypeStore.new(null),
         checked::FactKey{ ordinal: 0, .. },
     )
     let facts: checked::FactRows = rows.fact_rows()
@@ -54,4 +55,66 @@ test "two owning edges to a shared computation get separate occurrences" {
     testing::expect(returned.len() == 1 && returned[0].input.index == 2)
     testing::expect(facts.boundaries_at(packet, checked::OccId{ index: 2 }).len() == 0)
     testing::expect(facts.check_template(template).error == null)
+}
+
+test "deep calls rewalk with body-local occurrences and ordered arguments" {
+    let depth: u32 = 16384
+    var rows = checked::Bodies.new()
+    let mark: checked::BodyMark = rows->mark()
+    let leaf: checked::ExprId = rows->add_expr(
+        checked::Expr{
+            type: checked::TYPE_U64,
+            kind: checked::ExprKind.Int{ value: checked::Int128.of_u64(7) },
+            ..
+        },
+    )
+    var outer: checked::ExprId = leaf
+    for _ in 0..<depth {
+        let args: checked::ExprRun = rows->add_items([outer, leaf])
+        outer = rows->add_expr(
+            checked::Expr{
+                type: checked::TYPE_U64,
+                kind: checked::ExprKind.Call{ call: checked::Call{ func: 0, args: args, .. } },
+                ..
+            },
+        )
+    }
+    let at = checked::Loc{ file: rows->intern("call.kova"), line: 1, col: 1, .. }
+    let stmts: checked::Run<checked::Stmt> = rows->add_stmts([
+        checked::Stmt.Ret{ value: outer, loc: at },
+    ])
+    let locals: checked::Run<checked::Local> = rows.locals_since(mark)
+    let types: TypeStore = TypeStore.new(null)
+    var seal = SealWork.new()
+    for ordinal in 0..<2 {
+        seal->reset()
+        let id: checked::FactsId = seal->body(
+            mut rows,
+            stmts,
+            locals,
+            0,
+            checked::TYPE_U64,
+            null,
+            false,
+            [],
+            types,
+            checked::FactKey{ ordinal: u32(ordinal), .. },
+        )
+        let facts: checked::FactRows = rows.fact_rows()
+        let packet: checked::Facts = facts.facts(id)
+        let t: checked::Template = facts.template(packet.template)
+        testing::expect(facts.check_template(t).error == null)
+        testing::expect(t.occurrences.count == 3 * depth + 3)
+        let call = checked::OccId{ index: 3 }
+        let args: []checked::Boundary = facts.boundaries_at(packet, call)
+        testing::expect(args.len() == 2)
+        testing::expect(args[0].input.index == 4 && args[0].ordinal == 0)
+        testing::expect(args[1].input.index == t.occurrences.count - 1 && args[1].ordinal == 1)
+        let innermost = checked::OccId{ index: 2 * depth + 1 }
+        let leaves: []checked::Boundary = facts.boundaries_at(packet, innermost)
+        testing::expect(leaves.len() == 2)
+        let first: ?checked::Occurrence = facts.occurrence(packet, leaves[0].input)
+        let second: ?checked::Occurrence = facts.occurrence(packet, leaves[1].input)
+        testing::expect(first != null && second != null && first.value != second.value)
+    }
 }

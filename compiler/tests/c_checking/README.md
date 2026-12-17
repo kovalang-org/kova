@@ -8,10 +8,10 @@ Per check it:
 - reads the package's `c.h` from the recorded `KCR` table (`c_table::decode`) into `checker::ForeignHeader`, makes each number of `c.h` the file reads a literal (`file_literals`), checks the file's constants, then each function body with the header (`BodyInput.c`). The names a body's read made literals go to the header directly; those its check used go in a job of the type table, published with the body (`TypeStore.publish_c_uses`).
 - compares, byte for byte:
   - the diagnostics and edits with `front-N.tsv`;
-  - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`). Fact ordinals come from the installed signature count and the declaration signature order, not the checked image. A body with a call has its fact packet omitted from the byte comparison and counted separately; only the packet kind is checked;
+  - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`). Fact ordinals come from the installed signature count and the declaration signature order, not the checked image. Sealed C fact packets are counted separately from sealed non-C packets (the `keep` body). Checked trees without facts compare only the packet kind and are counted separately;
   - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
 
-The only skipped function rows are `accept.main` (the `try` statement) and `pointers.main` (an ordinary Kova call with a nullable pointer parameter). The receipt requires both skips with their stated reasons and rejects other body failures or unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
+The only skipped root function rows are `accept.main` (the `try` statement) and `pointers.main` (an ordinary Kova call with a nullable pointer parameter). Both fixtures also require exactly one std `Slice<u8>` equality row, demanded by stdout printing and skipped by its source-derived body key. The receipt rejects missing skips, duplicates, other body failures and unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
 
 `programs/pointers` gives C's pointer parameters `null`, string literals and a string `#define` for a `const char *`, a `const uint8_t *` and a `const void *`, and numbers and a `bool`, as locals, literals and sums, C reads through a `const` pointer to them or a `const void *`; it calls `printf` with a format and a number, and with string literals (including a C string `#define`) and `null` among the extra arguments, and drops the pointer `name_of` returns on a line of its own. It also returns that pointer as `?Ptr<u8>`, passes it to `const char *` and `void *` (directly and from a parameter), and holds and passes a `?AnyPtr` returned from C, including as a variadic argument.
 
@@ -33,8 +33,11 @@ stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
 compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova-runtime/std-prefix.image" lib/std \
-    "$work/accept/one" "$work/reject/one" "$work/pointers/one" "$work/fresh/one"
+    "$work/accept/one" twice_plus,dropped,wider "$work/reject/one" - \
+    "$work/pointers/one" greeting_length,read_through,defaulted,forwarded "$work/fresh/one" main
 rm -r -- "$work"
 ```
 
 `python3 tools/test.py fast` runs it (`receipt.toml`) on the install it builds `compiler/` with.
+
+Each fixture directory is followed by the comma-separated names of C callers whose sealed fact packets must match, or `-` if none. A checked tree without facts is counted separately, with its body key and refusal. The required packets cover foreign copies, null and raw pointers, scalar snapshots, and static-string borrows, in source argument order. Each required comparison must refuse a tampered fact template.

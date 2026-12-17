@@ -3,7 +3,7 @@
 
   generate.py OUT [--depth N] [--fast]
 
-A fixture directory holds its program, either `NAME.kova` (copied as it is) a `program/` package (only its root file can have bodies), or `NAME.kova.py` (a module whose
+A fixture directory holds its program, a `NAME.kova` file (copied as it is), a `program/` package (only its root file can have bodies), or `NAME.kova.py` (a module whose
 `source(depth)` returns it; modules directly in fixtures/ are shared by such generators), a README.md saying what it
 checks, and optionally a `fixture.toml`:
 
@@ -11,6 +11,9 @@ checks, and optionally a `fixture.toml`:
   fast = false            # leave it out of `tools/test.py fast`'s receipt; default in
 
   body_targets = ["func"] # function rows that must compare equal in the checked image
+  fact_targets = ["func"] # the same, but also require a fully compared facts packet
+  [fact_refusals]         # first fact gap required for named checked bodies
+  unsealed = "a reason"
 
   [diagnostic_exclusions] # bodies whose recorded diagnostics may be skipped, and why
   func = "outside the slice: …"
@@ -27,6 +30,8 @@ import shutil
 from pathlib import Path
 import sys
 import tomllib
+
+import standard_skips
 
 FIXTURES = Path(__file__).resolve().parent / 'fixtures'
 
@@ -50,16 +55,18 @@ def main():
     cli.add_argument('out', type=Path)
     cli.add_argument('--depth', type=int, default=32_768)
     cli.add_argument('--fast', action='store_true')
+    cli.add_argument('--std-dir', type=Path, default=Path(__file__).resolve().parents[3] / 'lib/std')
     args = cli.parse_args()
     if args.depth < 1:
         cli.error('--depth must be positive')
     sys.path.insert(0, str(FIXTURES))
     out = args.out.resolve()
     records = []
+    std_keys = standard_skips.declaration_keys(args.std_dir)
     for fixture in sorted(p for p in FIXTURES.iterdir() if p.is_dir() and p.name != '__pycache__'):
         declared = fixture / 'fixture.toml'
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
-        unknown = set(spec) - {'flags', 'fast', 'body_targets', 'diagnostic_exclusions'}
+        unknown = set(spec) - {'flags', 'fast', 'body_targets', 'fact_targets', 'diagnostic_exclusions', 'fact_refusals'}
         if unknown:
             sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
         if args.fast and not spec.get('fast', True):
@@ -74,21 +81,30 @@ def main():
             name, text = program(fixture, args.depth)
             path = config / name
             path.write_text(text, encoding='utf-8')
-        exclusions = spec.get('diagnostic_exclusions', {})
-        if not isinstance(exclusions, dict) or any(
-            not isinstance(reason, str) or not body or not reason
-            or any(c in body or c in reason for c in '\t\r\n')
-            for body, reason in exclusions.items()
-        ):
-            sys.exit(f'{declared}: diagnostic_exclusions must map body names to single-line reasons')
-        (config / 'exclusions.tsv').write_text(
-            ''.join(f'{body}\t{reason}\n' for body, reason in exclusions.items()), encoding='utf-8')
-        targets = spec.get('body_targets', [])
-        if not isinstance(targets, list) or any(
-            not isinstance(body, str) or not body or any(c in body for c in '\t\r\n') for body in targets
-        ) or len(set(targets)) != len(targets):
-            sys.exit(f'{declared}: body_targets must list distinct single-line body names')
-        (config / 'body_targets.txt').write_text(''.join(f'{body}\n' for body in targets), encoding='utf-8')
+        for field, filename in (('diagnostic_exclusions', 'exclusions.tsv'), ('fact_refusals', 'fact_refusals.tsv')):
+            reasons = spec.get(field, {})
+            if not isinstance(reasons, dict) or any(
+                not isinstance(reason, str) or not body or not reason
+                or any(c in body or c in reason for c in '\t\r\n')
+                for body, reason in reasons.items()
+            ):
+                sys.exit(f'{declared}: {field} must map body names to single-line reasons')
+            (config / filename).write_text(
+                ''.join(f'{body}\t{reason}\n' for body, reason in reasons.items()), encoding='utf-8')
+        (config / 'std_skips.tsv').write_text(
+            ''.join(f'{key}\n' for key in standard_skips.expected_keys(fixture.name, std_keys)), encoding='utf-8')
+        targets = {}
+        for kind, marker in (('body_targets', ''), ('fact_targets', '+')):
+            entries = spec.get(kind, [])
+            if not isinstance(entries, list):
+                sys.exit(f'{declared}: {kind} must be a list')
+            for body in entries:
+                if (not isinstance(body, str) or not body or body.startswith('+')
+                        or any(c in body for c in '\t\r\n') or body in targets):
+                    sys.exit(f'{declared}: body_targets and fact_targets must list distinct single-line body names')
+                targets[body] = marker
+        (config / 'body_targets.txt').write_text(
+            ''.join(f'{marker}{body}\n' for body, marker in targets.items()), encoding='utf-8')
         flags = spec.get('flags', [])
         records.append(f'{json.dumps(fixture.name)} = {{ source = {json.dumps(str(path))}, flags = {json.dumps(flags)} }}\n')
         print(fixture.name, path, *flags)

@@ -8,6 +8,7 @@
 //! receipt compares these bytes with a recorded fixture through `compare`.
 //! Statement nesting is walked on a frame stack, not the native stack.
 
+import std::mem
 import std::hex
 import kova_selfhost::ast
 import kova_selfhost::checked
@@ -82,6 +83,8 @@ pub struct Object {
 pub struct Encoded {
     pub bytes: List<u8> = List<u8>.new(),
     pub row_end: u32 = 0,
+    /// Exclude reach from a function receipt that has not computed it.
+    pub exclude_reach: bool = false,
     pub objects: List<Object> = List<Object>.new(),
     pub refs: List<Ref> = List<Ref>.new(),
 }
@@ -1092,123 +1095,10 @@ fn (e: mut Enc)->call(call: checked::Call) {
     e->flag(call.reversed)
 }
 
-fn mode_tag(m: checked::Mode) u8 {
-    match m {
-        checked::Mode.Value => return 0
-        checked::Mode.Copy => return 1
-        checked::Mode.ReadView => return 2
-        checked::Mode.WriteView => return 3
-        checked::Mode.ReadPlace => return 4
-        checked::Mode.WritePlace => return 5
-        checked::Mode.ReadPlaceLeaf => return 6
-        checked::Mode.WritePlaceLeaf => return 7
-        checked::Mode.WritePlaceSuccess => return 8
-        checked::Mode.Callback => return 9
-        checked::Mode.ItemRun => return 10
-        checked::Mode.GroupHandle => return 11
-    }
-}
-
-fn occurrence_role_tag(r: checked::Role) u8 {
-    match r {
-        checked::Role.Root => return 0
-        checked::Role.Binding => return 1
-        checked::Role.Expression => return 2
-        checked::Role.Statement => return 3
-        checked::Role.Block => return 4
-        checked::Role.Call => return 5
-        checked::Role.Destination => return 6
-    }
-}
-
-fn backing_tag(k: checked::Backing) u8 {
-    match k {
-        checked::Backing.None => return 0
-        checked::Backing.Place => return 1
-        checked::Backing.RawSource => return 2
-    }
-}
-
-fn boundary_role_tag(r: checked::BoundaryRole) u8 {
-    match r {
-        checked::BoundaryRole.Binding => return 0
-        checked::BoundaryRole.Argument => return 1
-        checked::BoundaryRole.ForeignArgument => return 2
-        checked::BoundaryRole.Store => return 3
-        checked::BoundaryRole.Returned => return 4
-        checked::BoundaryRole.Yielded => return 5
-        checked::BoundaryRole.JoinInput => return 6
-        checked::BoundaryRole.Projection => return 7
-        checked::BoundaryRole.NullTest => return 8
-    }
-}
-
-fn adjustment_tag(a: checked::Adjustment) u8 {
-    match a {
-        checked::Adjustment.Pass => return 0
-        checked::Adjustment.Copy => return 1
-        checked::Adjustment.Take => return 2
-        checked::Adjustment.Borrow => return 3
-        checked::Adjustment.AdaptCallback => return 4
-        checked::Adjustment.Unwrap => return 5
-        checked::Adjustment.InjectOptional => return 6
-        checked::Adjustment.InjectSuccess => return 7
-        checked::Adjustment.InjectError => return 8
-        checked::Adjustment.EraseInterface => return 9
-    }
-}
-
-fn extent_tag(x: checked::Extent) u8 {
-    match x {
-        checked::Extent.Caller => return 0
-        checked::Extent.Scope => return 1
-        checked::Extent.Expression => return 2
-        checked::Extent.Call => return 3
-        checked::Extent.IteratorPass => return 4
-        checked::Extent.TaskGroup => return 5
-        checked::Extent.Lock => return 6
-        checked::Extent.Match => return 7
-    }
-}
-
-fn action_kind_tag(k: checked::ActionKind) u8 {
-    match k {
-        checked::ActionKind.Drop => return 0
-        checked::ActionKind.DropRemainder => return 1
-        checked::ActionKind.ReleaseStorage => return 2
-        checked::ActionKind.Transfer => return 3
-        checked::ActionKind.SetLive => return 4
-        checked::ActionKind.ClearLive => return 5
-        checked::ActionKind.AdvanceCursor => return 6
-        checked::ActionKind.EndStorage => return 7
-        checked::ActionKind.EndBorrow => return 8
-        checked::ActionKind.Unlock => return 9
-        checked::ActionKind.Wait => return 10
-        checked::ActionKind.Cancel => return 11
-        checked::ActionKind.Publish => return 12
-        checked::ActionKind.TakeError => return 13
-        checked::ActionKind.Close => return 14
-    }
-}
-
-fn (e: mut Enc)->point(p: checked::Point) {
-    e->word(p.site.index)
-    // The role's rank is its declaration ordinal, as in the recorded enum.
-    e->byte(u8(p.role.rank()))
-    e->word(p.ordinal)
-}
-
-fn (e: mut Enc)->range(r: checked::Range) {
-    e->word(r.start)
-    e->word(r.len)
-}
-
-fn (e: mut Enc)->tail_id(t: ?checked::TailId) {
-    if t == null {
-        e->word(0)
-    } else {
-        e->word(t.index + 1)
-    }
+fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
+    let rows: checked::FactRows = b.fact_rows()
+    let bytes: List<u8> = mem::replace(mut e.out.bytes, List<u8>.new())
+    e.out.bytes = append_fact_template(own bytes, rows, rows.template(packet.template))
 }
 
 fn (e: mut Enc)->maybe_word(v: ?u32) {
@@ -1220,226 +1110,10 @@ fn (e: mut Enc)->maybe_word(v: ?u32) {
     }
 }
 
-fn empty(n: u32) {
-    if n != 0 {
-        panic("a fact column outside this row writer is not empty")
-    }
-}
-
-/// `checked.facts.Template`, column by column.
-fn (e: mut Enc)->template(b: checked::Bodies, packet: checked::Facts) {
-    let rows: checked::FactRows = b.fact_rows()
-    let t: checked::Template = rows.template(packet.template)
-    e->word(t.occurrences.count)
-    for row in rows.occurrence_rows(t) {
-        e->word(row.parent.index)
-        e->word(row.end)
-        e->byte(occurrence_role_tag(row.role))
-        let value: ?checked::ValueId = row.value
-        if value == null {
-            e->word(NO_VALUE)
-        } else {
-            e->word(value.index)
-        }
-    }
-    e->word(t.values.count)
-    for row in rows.value_rows(t) {
-        e->wide(row.source.word())
-        e->byte(mode_tag(row.mode))
-        e->word(row.place.index)
-        e->byte(backing_tag(row.backing))
-    }
-    e->word(t.binding_count)
-    let sig: checked::Signature = t.signature
-    e->range(sig.formals)
-    e->wide(sig.result.source.word())
-    e->byte(mode_tag(sig.result.mode))
-    match sig.result_role {
-        checked::ResultRole.Returned => e->byte(0)
-        checked::ResultRole.Yielded => e->byte(1)
-    }
-    e->maybe_word(sig.in_formal)
-    match sig.convention {
-        checked::Convention.Kova => e->byte(0)
-        _ => panic("a calling convention outside this row writer")
-    }
-    empty(t.tracked_parts.count)
-    e->word(0)
-    empty(t.replacements.count)
-    e->word(0)
-    empty(t.replacement_parts.count)
-    e->word(0)
-    e->word(t.owners.count)
-    for row in rows.owner_rows(t) {
-        e->word(row.binding)
-        e->byte(mode_tag(row.mode))
-    }
-    empty(t.places.count)
-    e->word(0)
-    empty(t.temporary_homes.count)
-    e->word(0)
-    e->word(t.boundaries.count)
-    for row in rows.boundary_rows(t) {
-        e->word(row.ordinal)
-        e->word(row.site.index)
-        e->byte(boundary_role_tag(row.role))
-        e->word(row.input.index)
-        let to: checked::Destination = row.destination
-        match to {
-            checked::Destination.Binding => {
-                e->byte(0)
-                e->word(to.binding.index)
-            }
-            checked::Destination.Place => {
-                e->byte(1)
-                e->word(to.site.index)
-            }
-            checked::Destination.Mode => {
-                e->byte(2)
-                e->byte(mode_tag(to.mode))
-            }
-            checked::Destination.Join => {
-                e->byte(3)
-                e->word(to.site.index)
-            }
-        }
-        e->byte(adjustment_tag(row.adjustment))
-        if row.select != null || row.foreign != null || row.items != null {
-            panic("a boundary adaptation outside this row writer")
-        }
-        e->flag(false)  // select
-        e->flag(row.write_back)
-        e->flag(row.copied_at_turn)
-        e->flag(row.materialize_argument)
-        let group: ?checked::BindingId = row.borrow_group
-        if group == null {
-            e->flag(false)
-        } else {
-            e->flag(true)
-            e->word(group.index)
-        }
-        let result: ?checked::OccId = row.borrow_result
-        if result == null {
-            e->flag(false)
-        } else {
-            e->flag(true)
-            e->word(result.index)
-        }
-        e->flag(false)  // foreign
-        e->flag(false)  // items
-    }
-    e->word(t.storage.count)
-    for row in rows.storage_rows(t) {
-        e->word(row.place.index)
-        e->point(row.begin)
-        e->byte(extent_tag(row.extent))
-        match row.acquisition {
-            checked::Acquisition.Cell => e->byte(0)
-            _ => panic("a storage acquisition outside this row writer")
-        }
-    }
-    empty(t.run_effects.count)
-    e->word(0)
-    empty(t.components.count)
-    e->word(0)
-    e->word(t.capture_sites.count)
-    for site in rows.capture_site_rows(t) {
-        e->word(site.site.index)
-        e->range(site.entries)
-    }
-    empty(t.task_records.count)
-    e->word(0)
-    e->word(t.iterator_passes.count)
-    for pass in rows.iterator_pass_rows(t) {
-        e->word(pass.site.index)
-        e->word(pass.call.index)
-        e->word(pass.scope.index)
-        e->maybe_binding(pass.item)
-        e->maybe_binding(pass.index)
-        e->byte(mode_tag(pass.item_mode))
-        e->tail_id(pass.caller)
-    }
-    e->word(t.captures.count)
-    for capture in rows.capture_rows(t) {
-        match capture.source {
-            checked::CaptureSource.Binding => {
-                e->byte(0)
-                e->word(capture.source.binding.index)
-            }
-            _ => panic("a non-binding capture in an iterator")
-        }
-        match capture.role {
-            checked::CaptureRole.Iterator => e->byte(0)
-            _ => panic("a non-iterator capture")
-        }
-        e->wide(capture.type.source.word())
-        e->byte(mode_tag(capture.type.mode))
-        e->byte(checked::tag_of(checked::CAPTURE_ACTIONS, capture.action))
-        e->uses(capture.uses)
-        e->byte(checked::tag_of(checked::DELIVERIES, capture.delivery))
-    }
-    e->word(t.points.count)
-    for row in rows.point_rows(t) {
-        e->point(row.point)
-        e->range(row.actions)
-        e->tail_id(row.head)
-        e->tail_id(row.stop)
-        e->range(row.after)
-    }
-    e->word(t.point_starts.count)
-    for start in rows.point_start_rows(t) {
-        e->word(start)
-    }
-    e->word(t.tails.count)
-    for row in rows.tail_rows(t) {
-        e->tail_id(row.parent)
-        e->range(row.actions)
-    }
-    e->word(t.actions.count)
-    for action in rows.action_rows(t) {
-        let target: checked::Target = action.target
-        match target {
-            checked::Target.Binding => {
-                e->byte(0)
-                e->word(target.binding.index)
-            }
-            checked::Target.Part => {
-                e->byte(1)
-                e->word(target.part.root.index)
-                e->word(target.part.ordinal)
-            }
-            checked::Target.Temporary => {
-                e->byte(2)
-                e->word(target.site.index)
-            }
-            checked::Target.Projection => {
-                e->byte(3)
-                e->word(target.place.index)
-            }
-            checked::Target.Storage => {
-                e->byte(4)
-                e->word(target.place.index)
-            }
-        }
-        e->byte(action_kind_tag(action.kind))
-        match action.guard {
-            checked::Guard.Always => e->byte(0)
-            checked::Guard.Live => e->byte(1)
-        }
-    }
-}
-
 fn (e: mut Enc)->uses(u: checked::Uses) {
     e->flag(u.read)
     e->flag(u.write)
     e->flag(u.borrow)
     e->flag(u.move)
     e->byte(0)
-}
-
-fn (e: mut Enc)->maybe_binding(id: ?checked::BindingId) {
-    e->flag(id != null)
-    if id != null {
-        e->word(id.index)
-    }
 }

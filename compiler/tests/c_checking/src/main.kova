@@ -27,28 +27,48 @@ fn main(args: []String, io: std::Io) !std::IoError {
     }
 }
 
-/// `c_checking receipt DIR...`: each `DIR` holds one recorded build of a
+/// Each pair names a fixture and its required fact bodies (or `-`). `DIR` holds a recorded build of a
 /// package that imports `c`: `front-N.ksf`, `front-N.ksd` and `front-N.tsv`
 /// for each check the command ran, and `core-0.ksc` when the first was
 /// accepted. A refused build's first check stops at the first body with an
 /// error; its second checks every body. Exits nonzero when a comparison
 /// differs or a row is unmatched.
 fn replay(args: []String, io: std::Io) !std::IoError {
-    if args.len() < 5 || args[1] != "receipt" {
-        panic("usage: c_checking receipt STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
+    if args.len() < 6 || args.len() % 2 != 0 || args[1] != "receipt" {
+        panic("usage: c_checking receipt STD_PREFIX_IMAGE STD_DIR (FIXTURE_DIR FACT_TARGETS)...")
     }
-    let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
+    let image = Installed{
+        bytes: try load(args[2], io),
+        std_paths: try std_paths(args[3], io),
+        byte_equality: byte_equality_key(try load("${args[3]}/slice.kova", io)),
+    }
     var bodies = checked::Bodies.new()
     var workspace = checker::BodyWorkspace.new()
     var total = Tally{ .. }
-    for dir in args[4..] {
+    var next: usize = 4
+    for next < args.len() {
+        let dir: String = args[next]
+        var targets = Set<String>.new()
+        for name in args[next + 1].split(",") {
+            if name != "-" {
+                targets->add(name.clone())
+            }
+        }
+        next += 2
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
-            total->add(try one(mut bodies, mut workspace, image, dir, check, io))
+            total->add(try one(mut bodies, mut workspace, image, dir, check, mut targets, io))
             check += 1
         }
         if check == 0 {
             panic("no recorded check in ${dir}")
+        }
+        for name in targets.items() {
+            total.unmatched += 1
+            try stdout::print(
+                "${dir}: required C caller `${name}` did not match sealed facts\n",
+                io,
+            )
         }
     }
     try stdout::print("total: ${total.line("rows")}\n", io)
@@ -62,6 +82,21 @@ struct Installed {
     bytes: String,
     /// `std`'s files, each relative to `std`'s directory.
     std_paths: List<String>,
+    byte_equality: String,
+}
+
+/// The concrete `Slice<u8>` equality key, using the declaration's source span.
+fn byte_equality_key(source: String) String {
+    let start: ?usize = source.index_of("fn (a: Slice<T: std::Equality>) == (b: Slice<T>) bool {\n")
+    if start == null {
+        panic("cannot find the std slice equality declaration")
+    }
+    let close: ?usize = source[start..].index_of("\n}")
+    if close == null {
+        panic("cannot find the end of the std slice equality declaration")
+    }
+    let end: usize = start + close + 2
+    return "${hex::encode("std")}\t${hex::encode("slice.kova")}\t${start}\t${end}\tfunction\tconcrete${hex::encode("1:B2:u8")}"
 }
 
 fn std_paths(std_dir: String, io: std::Io) List<String>!std::IoError {
@@ -161,11 +196,13 @@ struct Tally {
     matched: usize = 0,
     skipped: usize = 0,
     unmatched: usize = 0,
-    omitted_packets: usize = 0,
+    checked_only: usize = 0,
+    sealed_c: usize = 0,
+    sealed_non_c: usize = 0,
 }
 
 fn (t: Tally).line(what: String) String {
-    return "${what}: ${t.expected} expected, ${t.matched} compared, ${t.skipped} skipped, ${t.unmatched} unmatched; ${t.omitted_packets} fact packets omitted (kind only)"
+    return "${what}: ${t.expected} expected, ${t.matched} compared, ${t.skipped} skipped, ${t.unmatched} unmatched; ${t.checked_only} checked trees only, ${t.sealed_c} sealed C fact packets compared, ${t.sealed_non_c} sealed non-C fact packets compared"
 }
 
 fn (t: mut Tally)->add(o: Tally) {
@@ -173,7 +210,9 @@ fn (t: mut Tally)->add(o: Tally) {
     t.matched += o.matched
     t.skipped += o.skipped
     t.unmatched += o.unmatched
-    t.omitted_packets += o.omitted_packets
+    t.checked_only += o.checked_only
+    t.sealed_c += o.sealed_c
+    t.sealed_non_c += o.sealed_non_c
 }
 
 fn where(object: ?u32) String {
@@ -202,6 +241,7 @@ fn one(
     image: Installed,
     dir: String,
     check: u32,
+    targets: mut Set<String>,
     io: std::Io,
 ) Tally!std::IoError {
     var tally = Tally{ .. }
@@ -414,7 +454,16 @@ fn one(
     if checked_image.error != null {
         panic("invalid seam fixture ${core_path}")
     }
-    tally->add(try function_rows(bodies, fns, core, src, package_name, dir, io))
+    // These two programs print to stdout, which demands byte slice equality in std.
+    let expected_std: ?String
+    if package_name == "accept" || package_name == "pointers" {
+        expected_std = image.byte_equality.clone()
+    } else {
+        expected_std = null
+    }
+    tally->add(
+        try function_rows(bodies, fns, core, src, package_name, expected_std, dir, mut targets, io),
+    )
     let h: ?checker::ForeignHeader = input.c
     if h == null {
         panic("the header left its check")
@@ -617,7 +666,13 @@ fn check_file(
             let text: String = src.spelling(diag::Spelling.span(span.start, span.end))
             let why: String = pinned_skip(package_name, workspace.refused, text)
             skipped = true
-            try stdout::print("${dir}: ${package_name}.${name} skipped: ${why}\n", io)
+            let key: String = seam::ordinary_body_key(
+                "root",
+                src.name,
+                span,
+                checked::BodyRole.Function,
+            )
+            try stdout::print("${dir}: ${package_name}.${name} skipped: ${key} (${why})\n", io)
             input.types->publish_c_uses(number, literals, [])
         } else {
             match outcome {
@@ -764,7 +819,9 @@ fn function_rows(
     f: seam::Fixture,
     src: diag::Source,
     package_name: ?String,
+    expected_std: ?String,
     dir: String,
+    targets: mut Set<String>,
     io: std::Io,
 ) Tally!std::IoError {
     var tally = Tally{ .. }
@@ -791,7 +848,23 @@ fn function_rows(
             tally.skipped += 1
             continue
         }
-        let end: ?checked::Loc = bodies.body(id).end
+        let body: checked::Body = bodies.body(id)
+        let sealed: bool = body.facts != null
+        if !sealed {
+            let gap: ?checked::Text = body.fact_gap
+            if gap == null {
+                panic("an accepted C body without facts or a refusal")
+            }
+            let reason: String = String.over(bodies.text(gap))
+            let key: String = seam::ordinary_body_key(
+                "root",
+                src.name,
+                fn_.span,
+                checked::BodyRole.Function,
+            )
+            try stdout::print("${dir}: facts SKIPPED: ${key} (${reason})\n", io)
+        }
+        let end: ?checked::Loc = body.end
         if end == null {
             panic("a checked body has no end")
         }
@@ -809,7 +882,7 @@ fn function_rows(
             c_call_mark: fn_.mark,
             ..
         }
-        let mine: seam::Encoded = seam::encode_function(bodies, id, decl)
+        var mine: seam::Encoded = seam::encode_function(bodies, id, decl)
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             seam::SECTION_FUNCTIONS,
@@ -826,12 +899,25 @@ fn function_rows(
                 "${dir}: ${fn_.name} checked row DIFFERS in ${where(first.object)} at byte ${first.offset}: mine ${first.mine} recorded ${first.recorded} (${compared.objects} objects matched before)\n",
                 io,
             )
-        } else {
+        } else if sealed {
+            if compared.opaque != 0 {
+                panic("sealed C facts encoded as opaque rows")
+            }
+            if body.calls_c {
+                if targets.contains(fn_.name) {
+                    mine->require_fact_control(f, seam::SECTION_FUNCTIONS, row_key, found)
+                    targets->remove(fn_.name)
+                }
+                tally.sealed_c += 1
+            } else {
+                tally.sealed_non_c += 1
+            }
             tally.matched += 1
-            tally.omitted_packets += usize(compared.opaque)
+        } else {
+            tally.checked_only += 1
         }
     }
-    var elsewhere: usize = 0
+    var skipped_std: bool = false
     for i, c in claimed {
         if c {
             continue
@@ -840,18 +926,25 @@ fn function_rows(
         if row.error != null {
             panic("invalid checked image row ${i}")
         }
-        if !row_names_root(row) {
-            elsewhere += 1
-            continue
+        tally.expected += 1
+        if expected_std != null && !skipped_std && row_has_key(row, expected_std) {
+            skipped_std = true
+            tally.skipped += 1
+            try stdout::print(
+                "${dir}: function SKIPPED: ${expected_std} (stdout demands std Slice<u8> equality, outside the C checking slice)\n",
+                io,
+            )
+        } else {
+            tally.unmatched += 1
+            try stdout::print("${dir}: recorded function row ${i} UNMATCHED\n", io)
         }
+    }
+    if expected_std != null && !skipped_std {
         tally.expected += 1
         tally.unmatched += 1
-        try stdout::print("${dir}: recorded function row ${i} UNMATCHED\n", io)
+        try stdout::print("${dir}: missing std function row ${expected_std}\n", io)
     }
-    try stdout::print(
-        "${dir}: ${tally.line("function rows")}; ${elsewhere} rows of another package's bodies not counted\n",
-        io,
-    )
+    try stdout::print("${dir}: ${tally.line("function rows")}\n", io)
     return tally
 }
 
@@ -941,44 +1034,31 @@ fn header_rows(
     return tally
 }
 
-/// Whether a recorded function row's body key names the package built.
-fn row_names_root(row: []u8) bool {
-    let key: String = "${hex::encode("root")}\t"
-    var at: usize = row.len()
-    for at >= 4 {
-        at -= 1
-        if at + 4 <= row.len() {
-            let n = usize(u32.from_little_endian(row[at..<(at + 4)]))
-            if at + 4 + n == row.len() && n > 0 {
-                return String.over(row[(at + 4)..<row.len()]).starts_with(key)
-            }
-        }
+/// A function row ends with its length-prefixed body key.
+fn row_has_key(row: []u8, key: String) bool {
+    if row.len() < key.len() + 4 {
+        return false
     }
-    return false
+    let at: usize = row.len() - key.len()
+    let text: []u8 = key
+    return row[at..] == text && row[(at - 4)..<at] == u32.to_little_endian(u32(key.len()))
 }
 
 /// The recorded function row whose body key is this file and span.
 fn function_row(f: seam::Fixture, file_name: String, span: checked::Span) ?usize {
-    let key: String = "${hex::encode("root")}\t${hex::encode(file_name)}\t${span.start}\t${span.end}\tfunction\tordinary"
+    let key: String = seam::ordinary_body_key("root", file_name, span, checked::BodyRole.Function)
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
     let count: usize!seam::WireError = f.rows(seam::SECTION_FUNCTIONS)
     if count.error != null {
         panic("invalid checked image")
     }
-    let text: []u8 = key
     for i in 0..<count {
         let row: []u8!seam::WireError = f.row(seam::SECTION_FUNCTIONS, row_key, i)
         if row.error != null {
             panic("invalid checked image row ${i}")
         }
-        if row.len() >= text.len() + 4 {
-            let at: usize = row.len() - text.len()
-            if (
-                row[at..<row.len()] == text
-                && row[(at - 4)..<at] == u32.to_little_endian(u32(text.len()))
-            ) {
-                return i
-            }
+        if row_has_key(row, key) {
+            return i
         }
     }
     return null

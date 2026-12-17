@@ -57,15 +57,24 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     var failures: u32 = 0
     for dir in args[first..] {
         let exclusions: ?Map<String, String>
-        var targets = Set<String>.new()
+        var expect = ReceiptExpect{ .. }
         if receipt {
             let fixture: String = path::basename(path::dirname(dir))
             let config: String = "${args[4]}/${fixture}"
             exclusions = try read_exclusions("${config}/exclusions.tsv", io)
+            expect.fact_refusals = try read_exclusions("${config}/fact_refusals.tsv", io)
+            let skip_rows: String = try load("${config}/std_skips.tsv", io)
+            for key in skip_rows.split("\n") {
+                if key != "" {
+                    expect.std_skips->add(key.clone())
+                }
+            }
             let names: String = try load("${config}/body_targets.txt", io)
             for name in names.split("\n") {
-                if name != "" {
-                    targets->add(name.clone())
+                if name.starts_with("+") {
+                    expect.targets->put(String.over(name.bytes()[1..]).clone(), true)
+                } else if name != "" {
+                    expect.targets->put(name.clone(), false)
                 }
             }
         } else {
@@ -82,7 +91,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
                 check,
                 !try exists("${dir}/front-${check + 1}.ksf", io),
                 exclusions,
-                mut targets,
+                mut expect,
                 io,
             )
             check += 1
@@ -90,14 +99,41 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         if check == 0 {
             panic("no recorded check in ${dir}")
         }
-        for target in targets.items() {
+        for target in expect.targets.entries() {
             failures += 1
-            try stdout::print("${dir}: required body `${target}` did not match a checked row\n", io)
+            if target.value {
+                try stdout::print(
+                    "${dir}: required `${target.key}` did not match sealed facts\n",
+                    io,
+                )
+            } else {
+                try stdout::print(
+                    "${dir}: required body `${target.key}` did not match a checked row\n",
+                    io,
+                )
+            }
+        }
+        for expected in expect.fact_refusals.entries() {
+            failures += 1
+            try stdout::print(
+                "${dir}: required refusal for `${expected.key}` was not observed (${expected.value})\n",
+                io,
+            )
+        }
+        for key in expect.std_skips.items() {
+            failures += 1
+            try stdout::print("${dir}: expected unported std instance missing: ${key}\n", io)
         }
     }
     if failures != 0 {
         panic("receipt differs: ${failures} differing or unmatched")
     }
+}
+
+struct ReceiptExpect {
+    targets: Map<String, bool> = Map<String, bool>.new(),
+    fact_refusals: Map<String, String> = Map<String, String>.new(),
+    std_skips: Set<String> = Set<String>.new(),
 }
 
 /// The installed std prefix the recording was made with.
@@ -314,7 +350,7 @@ fn one(
     check: u32,
     last: bool,
     exclusions: ?Map<String, String>,
-    targets: mut Set<String>,
+    expect: mut ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
     let receipt: bool = exclusions != null
@@ -645,17 +681,8 @@ fn one(
         for param in sig.params {
             params->push(param.type)
         }
-        // Fact packets use the checked image's slot, not the signature's
-        // position in the declaration recording.
-        var slot: u32 = prefix_functions + u32(at)
-        if core_rows != null {
-            let found: ?usize = function_row(core_rows, src.name, span, role)
-            if found != null {
-                slot = prefix_functions + u32(found)
-            }
-        }
         input.span = span
-        input.fact_key = checked::FactKey{ ordinal: slot, .. }
+        input.fact_key = checked::FactKey{ ordinal: prefix_functions + u32(at), .. }
         // Messages name a function attached to a record after the record.
         if sig.twin {
             input.name = sig.name.clone()
@@ -929,7 +956,7 @@ fn one(
             core_rows,
             src,
             dir,
-            mut targets,
+            mut expect,
             io,
         )
     }
@@ -1389,7 +1416,7 @@ fn (f: Checked).empty_plan() core::BodyPlan {
 
 /// Lower each accepted body and compare its verified graph with its frame
 /// in `graphs.rows`. A body whose statements lowering does not take yet, or
-/// whose facts (a call's) are not sealed yet, is skipped, and named. Returns how many frames differ or are unmatched,
+/// whose facts are not sealed yet, is skipped, and named. Returns how many frames differ or are unmatched,
 /// on either side.
 fn graphs(
     module: checked::Module,
@@ -1490,7 +1517,13 @@ fn graphs(
         }
         let body: checked::Body = module.bodies.body(id)
         if body.facts == null {
-            refusals->put(own key, "${f.name}: facts not sealed")
+            let gap: ?checked::Text = body.fact_gap
+            if gap != null {
+                let reason: String = String.over(module.bodies.text(gap))
+                refusals->put(own key, "${f.name}: fact sealing refused (${reason})")
+            } else {
+                refusals->put(own key, "${f.name}: checked body has errors")
+            }
             continue
         }
         let result: ?checked::Type = f.result
@@ -1730,7 +1763,7 @@ fn checked_receipt(
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
-    targets: mut Set<String>,
+    expect: mut ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
     let row_key: u64 = checker::row_kind("driver.core_fixture.Function")
@@ -1744,6 +1777,9 @@ fn checked_receipt(
         claimed->push(false)
     }
     var equal: u32 = 0
+    var reach_excluded: u32 = 0
+    var fact_equal: u32 = 0
+    var facts_excluded: u32 = 0
     var differ: u32 = 0
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
@@ -1832,7 +1868,21 @@ fn checked_receipt(
             try stdout::print("${dir}: ${label} checked row skipped: ${why}\n", io)
             continue
         }
-        let end: ?checked::Loc = module.bodies.body(id).end
+        let body: checked::Body = module.bodies.body(id)
+        let sealed: bool = body.facts != null
+        if !sealed {
+            let gap: ?checked::Text = body.fact_gap
+            if gap == null {
+                panic("an accepted body without facts or a refusal")
+            }
+            let reason: String = String.over(module.bodies.text(gap))
+            let required: ?String = expect.fact_refusals.get(fn_.qualified_name())
+            if required == reason {
+                expect.fact_refusals->remove(fn_.qualified_name())
+            }
+            try stdout::print("${dir}: facts SKIPPED: ${base_key} (${reason})\n", io)
+        }
+        let end: ?checked::Loc = body.end
         if end == null {
             panic("a checked body has no end")
         }
@@ -1857,7 +1907,7 @@ fn checked_receipt(
             span: fn_.span,
             role: fn_.role,
             formals: u32(fn_.params.len()),
-            reached: fn_.reached,
+            reached: witnesses != null && fn_.reached,
             result: fn_.result,
             view: fn_.view,
             place: fn_.place,
@@ -1865,7 +1915,8 @@ fn checked_receipt(
             operands: own operands,
             ..
         }
-        let mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
+        var mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
+        mine.exclude_reach = witnesses == null
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             FUNCTIONS,
@@ -1883,14 +1934,40 @@ fn checked_receipt(
                 io,
             )
         } else {
-            equal += 1
-            if targets.len() != 0 {
-                targets->remove(fn_.qualified_name())
+            if sealed {
+                if compared.opaque != 0 {
+                    panic("sealed facts encoded as opaque rows")
+                }
+                fact_equal += 1
+                if mine.exclude_reach {
+                    reach_excluded += 1
+                } else {
+                    equal += 1
+                }
+            } else {
+                facts_excluded += 1
             }
-            try stdout::print(
-                "${dir}: ${label} checked row equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
-                io,
-            )
+            let target: String = fn_.qualified_name()
+            let needs_facts: ?bool = expect.targets.get(target)
+            if needs_facts == true && sealed {
+                mine->require_fact_control(f, FUNCTIONS, row_key, found)
+            }
+            if needs_facts != null && (!needs_facts || sealed) {
+                expect.targets->remove(target)
+            }
+            if sealed && mine.exclude_reach {
+                try stdout::print(
+                    "${dir}: ${label} facts equal, checked row matched except reach\n",
+                    io,
+                )
+            } else if sealed {
+                try stdout::print(
+                    "${dir}: ${label} checked row and facts equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                    io,
+                )
+            } else {
+                try stdout::print("${dir}: ${label} checked tree matched; facts excluded\n", io)
+            }
         }
     }
     // Dispatch slots have no body key. Join them by their declaration
@@ -1946,12 +2023,7 @@ fn checked_receipt(
             continue
         }
         claimed[found] = true
-        let reached: bool
-        if witnesses != null {
-            reached = witnesses.reached(i)
-        } else {
-            reached = recorded_reach(f, found)
-        }
+        let reached: bool = witnesses != null && witnesses.reached(i)
         let loc = checked::Loc{
             file: module->intern(site.path),
             line: site.line,
@@ -1965,7 +2037,8 @@ fn checked_receipt(
             loc,
             reached,
         )
-        let mine: seam::Encoded = seam::encode_dispatch_function(module, function)
+        var mine: seam::Encoded = seam::encode_dispatch_function(module, function)
+        mine.exclude_reach = witnesses == null
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             FUNCTIONS,
@@ -1977,11 +2050,19 @@ fn checked_receipt(
         }
         let first: ?seam::Departure = compared.first
         if first == null {
-            equal += 1
-            try stdout::print(
-                "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
-                io,
-            )
+            if mine.exclude_reach {
+                reach_excluded += 1
+                try stdout::print(
+                    "${dir}: ${name}.${sig.short} dispatch row matched except reach\n",
+                    io,
+                )
+            } else {
+                equal += 1
+                try stdout::print(
+                    "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
+                    io,
+                )
+            }
         } else {
             differ += 1
             try stdout::print(
@@ -2031,13 +2112,16 @@ fn checked_receipt(
         let row: checked::Function = recorded.module.function_rows()[i]
         let key: ?checked::BodyKey = row.key
         if key != null && std_instance(recorded.module.bodies, key) {
-            elsewhere += 1
             let text: String = String.over(recorded.module.text(key.text))
-            try stdout::print(
-                "${dir}: recorded function row ${i} SKIPPED: ${text} (concrete std instance)\n",
-                io,
-            )
-            continue
+            if expect.std_skips.contains(text) {
+                expect.std_skips->remove(text)
+                elsewhere += 1
+                try stdout::print(
+                    "${dir}: ${text} SKIPPED (unported std demand of this fixture)\n",
+                    io,
+                )
+                continue
+            }
         }
         // An unreached declaration may have a checked row without a body
         // key. Join it to a skipped local declaration by its source site.
@@ -2079,7 +2163,7 @@ fn checked_receipt(
         try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${shown}\n", io)
     }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${equal} equal, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row\n",
+        "${dir}: function rows: ${count} recorded, ${equal} fully equal, ${reach_excluded} matched except reach, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
         io,
     )
     return differ + recorded_unmatched + mine_unmatched
@@ -2362,8 +2446,7 @@ fn where(object: ?u32) String {
     return "object ${object}"
 }
 
-/// This single-file receipt only leaves out concrete std function instances.
-/// The key's text must agree with its decoded origin and arguments.
+/// Check the key against the decoded origin before consuming a declared skip.
 fn std_instance(b: checked::Bodies, key: checked::BodyKey) bool {
     let arguments: ?checked::Text = key.arguments
     if (
