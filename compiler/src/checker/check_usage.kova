@@ -1,0 +1,83 @@
+//! Usage and rewrite gaps after cold package body checking.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Cross-body edges establish that a private declaration is used. The full
+// usage pass must also account for stand-alone function values and recursion.
+fn mark_calls(
+    bodies: checked::Bodies,
+    job: PackageJob,
+    first_expr: u32,
+    first_stmt: u32,
+    used: mut Set<u32>,
+) {
+    for i in first_expr..<bodies.expr_count() {
+        let e: checked::ExprKind = bodies.expr(checked::ExprId{ index: i }).kind
+        match e {
+            checked::ExprKind.Call => mark_call(e.call, job, mut used)
+            _ => {}
+        }
+    }
+    for i in first_stmt..<bodies.stmt_count() {
+        let s: checked::Stmt = bodies.stmt(checked::StmtId{ index: i })
+        match s {
+            checked::Stmt.Call => mark_call(s.call, job, mut used)
+            checked::Stmt.Spawn => mark_call(s.spawn_.call, job, mut used)
+            _ => {}
+        }
+    }
+}
+
+fn mark_call(call: checked::Call, job: PackageJob, used: mut Set<u32>) {
+    if call.through == null && (job.test_ || job.slot != call.func) {
+        used->add(call.func)
+    }
+}
+
+fn package_usage_gap(
+    units: []Unit,
+    jobs: []PackageJob,
+    used: Set<u32>,
+    usage: []CheckGap,
+    typing: []CheckGap,
+    diags: diag::DiagnosticList,
+    inventory: mut CheckInventory,
+) ?CheckGap {
+    if !has_check_error(diags.items) {
+        for gap in usage {
+            if inventory->stop(gap, "") {
+                return gap.clone()
+            }
+        }
+        for job in jobs {
+            if job.test_ || job.is_main || used.contains(job.slot) {
+                continue
+            }
+            let u: Unit = units[job.unit]
+            let decl: ast::Decl = u.file.decls[job.decl]
+            match decl {
+                ast::Decl.Func => {
+                    if !decl.value.public || (job.callee != null && !job.callee.access.public) {
+                        let gap: CheckGap = CheckGap.of(
+                            u.src,
+                            decl.value.name.start,
+                            "unused function analysis",
+                        )
+                        if inventory->stop(gap, "") {
+                            return gap
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for gap in typing {
+            if inventory->stop(gap, "") {
+                return gap.clone()
+            }
+        }
+    }
+    return null
+}
