@@ -1,0 +1,231 @@
+// Zig's `#must_use` (statements.zig `dropsMarked`, `keepFix`, `readPieceUse`):
+// `std` marks some functions, as `http::Client.send` or `std::Reader.read`,
+// whose value is bound, returned or passed, never dropped. A call of one is
+// checked as any other call; only a use that drops its value is reported:
+// the call on a line of its own, under `try` or not, or a field of it read
+// and the rest dropped. A `let _` of one, or a local bound to one and never
+// read, is fixed by keeping the value, never by removing the line.
+// The line call is reported here; the other sites ask in drop_sites.kova.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// A checked call of a marked function: what names it, and what it gives.
+struct MarkedCall {
+    target: CallRef,
+    // The call's result, a `T!E` where it may fail.
+    ret: checked::Type,
+    // `std::Reader.read` or one that implements it: its value is a piece of `buf`.
+    reader: bool,
+}
+
+// The marked calls a body checked, by their call node.
+struct KeptResults {
+    calls: Map<u32, MarkedCall> = Map<u32, MarkedCall>.new(),
+}
+
+// A value that is a marked call, past its parentheses and any `try`.
+struct MarkedUse {
+    call: MarkedCall,
+    node: ast::ExprRef,
+    tried: bool,
+}
+
+fn (k: KeptResults).marked_use(arena: ast::Arena, value: ast::ExprRef) ?MarkedUse {
+    var node: ast::ExprRef = value.strip_parens(arena)
+    var tried: bool = false
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Try => {
+            node = kind.value.strip_parens(arena)
+            tried = true
+        }
+        _ => {}
+    }
+    let call: ?MarkedCall = k.calls.get(node.index)
+    if call == null {
+        return null
+    }
+    return MarkedUse{ call: call, node: node, tried: tried }
+}
+
+// A call of a marked function, checked: noted for the uses that may drop it
+// later, and reported where its own line drops it. True when reported.
+fn (w: mut BodyWorkspace)->marked_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    callee: ?Callee,
+    result: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    if callee == null || !callee.must_use || result == null || result == checked::ERR {
+        return false
+    }
+    if w.is_task(call.node) || w.task_probe == call.node {
+        w.refused = "a task of a call `std` marks `#must_use`"
+        return BodyError.OutsideSlice
+    }
+    w.kept.calls->put(
+        call.node.index,
+        MarkedCall{ target: call.target, ret: result, reader: callee.reader_read },
+    )
+    if !call.line {
+        return false
+    }
+    try w->dropped_marked(src, arena, input, call.node, null, mut diags)
+    return true
+}
+
+// Zig's `dropsMarked` for a marked call: `e` is the line's value, or the
+// object of the field `field` it reads.
+fn (w: mut BodyWorkspace)->dropped_marked(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    field: ?String,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let found: ?MarkedUse = w.kept.marked_use(arena, e)
+    if found == null {
+        panic("a dropped `#must_use` call that was never noted")
+    }
+    let ret: checked::Type = found.call.ret
+    let value: checked::Type
+    if ret.is_union() {
+        value = ret.union_value()
+    } else {
+        value = ret
+    }
+    let name: String = input.call_name(src, arena, found.node, found.call.target)
+    let x: String = source_of(src, arena, e)
+    let how: String
+    let fix: String
+    if field != null {
+        how = "this reads its `${field}` and drops it"
+    } else {
+        how = "this line drops it"
+    }
+    if found.call.reader {
+        fix = w.read_piece_use(src, input, x, ret, found.tried)
+    } else if field != null {
+        let y: String = w.fresh_name(src, input, "y")
+        fix = "bind it: `let ${y}: ${input.type_text(ret)} = ${x}`, then read `${y}.${field}`, and return `${y}` or pass it on"
+    } else {
+        fix = try w->keep_fix(input, x, ret, found.tried)
+    }
+    let message: String = "`${name}` gives ${diag::an(input.type_text(value))}, which can't be dropped: it is bound, returned or passed, and ${how}"
+    diags->add(src, arena.expr(e).start, "dropped-result", own message, own fix)
+}
+
+// A read's value is a view into its buffer, which only the caller's line
+// can keep: it is bound and used where the buffer still lives.
+fn (w: BodyWorkspace).read_piece_use(
+    src: diag::Source,
+    input: BodyInput,
+    x: String,
+    ret: checked::Type,
+    tried: bool,
+) String {
+    let y: String = w.fresh_name(src, input, "y")
+    let bound: checked::Type
+    let tests: String
+    if tried && ret.is_union() {
+        bound = ret.union_value()
+        tests = ""
+    } else {
+        bound = ret
+        tests = "test its error, "
+    }
+    return "bind it: `let ${y}: ${input.type_text(bound)} = ${x}`, ${tests}then use the piece where it isn't null"
+}
+
+// Zig's `keepFix`: the value of `x`, a marked call that gives `ret`, kept
+// nowhere, is returned from a function that gives that type, or the
+// function is declared to give it back.
+fn (w: mut BodyWorkspace)->keep_fix(
+    input: BodyInput,
+    x: String,
+    ret: checked::Type,
+    tried: bool,
+) String!BodyError {
+    let value: checked::Type
+    if ret.is_union() {
+        value = ret.union_value()
+    } else {
+        value = ret
+    }
+    let lead: String
+    if ret.is_union() && !tried {
+        lead = "try "
+    } else {
+        lead = ""
+    }
+    let returned: String = "return ${lead}${x}"
+    if w.test_body {
+        w.refused = "a dropped `#must_use` result in a test, which has no signature to keep it"
+        return BodyError.OutsideSlice
+    }
+    let declared: ?checked::Type = input.result
+    var err: ?checked::Type = null
+    if declared != null {
+        var given: checked::Type = declared
+        if declared.is_union() {
+            given = declared.union_value()
+            err = declared.union_error()
+        }
+        // Zig's `tryApplies`, asked only of a `T!E`.
+        if given == value && (!ret.is_union() || (err != null && err == ret.union_error())) {
+            return "return it: `${returned}`"
+        }
+    }
+    // A header fixed from outside, or an anonymous function's, isn't changed.
+    if w.fixed_signature || input.name.contains(".") {
+        w.refused = "a dropped `#must_use` result in a function whose header may be fixed"
+        return BodyError.OutsideSlice
+    }
+    if ret.is_union() && err != null && err != ret.union_error() {
+        return "return it or pass it on"
+    }
+    var gives: String = input.type_text(value)
+    if ret.is_union() || err != null {
+        let failure: checked::Type
+        if err != null {
+            failure = err
+        } else {
+            failure = ret.union_error()
+        }
+        if value == checked::VOID {
+            gives = "!${input.type_text(failure)}"
+        } else {
+            gives = "${gives}!${input.type_text(failure)}"
+        }
+    }
+    return "give it back to the caller: declare `${input.name}` to return `${gives}`, and `${returned}`"
+}
+
+// The fix for a `let _`, or a local never read, whose value runs a call: a
+// marked call's value is kept (`keepFix`), any other call is kept on a line
+// of its own (`keep_call`).
+fn (w: mut BodyWorkspace)->kept_value(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    start: u32,
+    value: ast::ExprRef,
+) ?KeptCall!BodyError {
+    let found: ?MarkedUse = w.kept.marked_use(arena, value)
+    if found == null {
+        return keep_call(src, arena, start, value)
+    }
+    let x: String = source_of(src, arena, value.strip_parens(arena))
+    let fix: String
+    if found.call.reader {
+        fix = w.read_piece_use(src, input, x, found.call.ret, found.tried)
+    } else {
+        fix = try w->keep_fix(input, x, found.call.ret, found.tried)
+    }
+    return KeptCall{ fix: own fix, edit: null }
+}

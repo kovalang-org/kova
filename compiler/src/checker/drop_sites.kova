@@ -1,0 +1,125 @@
+// Where a statement drops a value, two marks are asked about it, in Zig's
+// order (statements.zig `.try`, `discard`; members.zig 1505): the function's
+// `#must_use` (kept_results.kova), whose value is bound, returned or passed,
+// and the type's `#used_up` (used_up.kova), whose value is ended. Each drop
+// site asks both here, once.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// `try` of a call alone on its line, `node`, whose call `written` gives
+// `value` or `error`: the line drops the value. A `try` that can't pass
+// `error` up has the line's error first (Zig's `failedTry`); then a marked
+// call (`dropsMarked`), then a value that must be ended (`droppedUsedUp`).
+// True when reported.
+fn (w: mut BodyWorkspace)->dropped_try_line(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    written: ast::ExprRef,
+    value: checked::Type,
+    error: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let marked: bool = w.kept.marked_use(arena, node) != null
+    let ended: bool = !w.moves.dead && (try w->used_up(input, value)) != null
+    if !marked && !ended {
+        return false
+    }
+    let ret: ?checked::Type = input.result
+    if !w.test_body && !(ret != null && ret.is_union() && ret.union_error() == error) {
+        w.refused = "a dropped `#must_use` or `#used_up` value where `try` can't pass its error up: no failed-`try` words for it"
+        return BodyError.OutsideSlice
+    }
+    if marked {
+        try w->dropped_marked(src, arena, input, node, null, mut diags)
+    } else {
+        try w->dropped_used_up(src, arena, input, node, written, value, mut diags)
+    }
+    return true
+}
+
+// The field `field` of `object`, checked as `v`, read at `node` and the rest
+// of the value dropped: a value that must be ended (`readUsedUp`), then a
+// marked call (`dropsMarked`). In `testing::expect(f().error == e)`, with
+// `e` an error, the check fails on a value, which is no drop (Zig's
+// `passed`). True when reported.
+fn (w: mut BodyWorkspace)->dropped_field(
+    src: diag::Source,
+    arena: ast::Arena,
+    out: checked::Bodies,
+    input: BodyInput,
+    node: ast::ExprRef,
+    object: ast::ExprRef,
+    field: ast::Name,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let read: checked::Expr = out.expr(v)
+    var call: bool = false
+    match read.kind {
+        checked::ExprKind.Call => call = true
+        _ => {}
+    }
+    let found: ?MarkedUse = w.kept.marked_use(arena, object)
+    let marked: bool = found != null && !found.tried
+    if (!call && !marked) || (read.type.is_union() && expected_error(src, arena, node)) {
+        return false
+    }
+    if call && !w.moves.dead && (try w->used_up(input, read.type)) != null {
+        w.refused = "a field of a call's value its type's `#used_up` mark says must be ended"
+        return BodyError.OutsideSlice
+    }
+    if !marked {
+        return false
+    }
+    let name: String = field.text(src)
+    // Zig's `testing::expect(r.error == none)` drops it after the comparison;
+    // the port has no expect context to report it there.
+    if name == "error" && input.scope.is_test_file {
+        w.refused = "a read of `.error` of a call `std` marks `#must_use` in a test file"
+        return BodyError.OutsideSlice
+    }
+    try w->dropped_marked(src, arena, input, object, name, mut diags)
+    return true
+}
+
+// `let _ = value` (or `var _`), `decl`, checked as `v`, ending at `end`; its
+// `discard` error is at `diagnostic`. A marked call is kept (`keepCall`);
+// else a value that must be ended is bound and ended (`discardedCleanup`);
+// else a call the value runs is kept, and with none the line goes.
+fn (w: mut BodyWorkspace)->discard_fix(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    out: checked::Bodies,
+    decl: ast::Local,
+    end: u32,
+    diagnostic: usize,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let written: ?ast::ExprRef = decl.value
+    if written == null {
+        panic("a `let _` without a value waited for one")
+    }
+    if (
+        w.kept.marked_use(arena, written) == null
+        && try w->discarded_used_up(source, arena, input, out, decl, diagnostic, v, mut diagnostics)
+    ) {
+        return
+    }
+    let kept: ?KeptCall = try w->kept_value(source, arena, input, decl.start, written)
+    if kept != null {
+        diagnostics.items[diagnostic].fix = kept.fix.clone()
+        let edit: ?diag::Piece = kept.edit
+        if edit != null {
+            diagnostics.items[diagnostic].edit = List<diag::Piece>.from([edit.clone()])
+        }
+        return
+    }
+    let piece: diag::Piece = remove_line(source, decl.start, end)
+    diagnostics.items[diagnostic].fix = "remove the line: the value is not kept"
+    diagnostics.items[diagnostic].edit = List<diag::Piece>.from([own piece])
+}
