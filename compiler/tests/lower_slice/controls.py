@@ -2,7 +2,10 @@
 """Negative controls for graph-only equality and required witnesses.
 
 Run with the lower_slice binary and the arrays, c-narrow-args and cleanup
-development capture directories (each ending in /one).
+development capture directories (each ending in /one). To run the paired
+row deletion control on another fixture:
+
+    controls.py LOWER_SLICE --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
 """
 
 from pathlib import Path
@@ -16,7 +19,7 @@ import tempfile
 
 
 resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-program, arrays, fallback, cleanup = map(Path, sys.argv[1:])
+program = Path(sys.argv[1])
 
 
 def base_frame(frames, ordinal):
@@ -35,23 +38,45 @@ def refused(capture, witness):
     return run.stdout
 
 
-source = Path(__file__).with_name("input") / "arrays.kova"
-start = source.read_bytes().index(b"fn projected(")
-tape = (arrays / "graphs.tsv").read_text().splitlines(keepends=True)
-(row,) = [line for line in tape if line.startswith("graph\t0\t") and "\tbase\tpre-opt\t" in line
-          and line.split("\t")[5] == str(start)]
-ordinal = int(row.split("\t")[2])
-frames = (arrays / "graphs.rows").read_bytes()
-at, size = base_frame(frames, ordinal)
+def witness_row(tape, source, witness):
+    start = source.read_bytes().index(f"fn {witness}(".encode())
+    (row,) = [line for line in tape.splitlines(keepends=True)
+              if line.startswith("graph\t0\t") and "\tbase\tpre-opt\t" in line
+              and line.split("\t")[5] == str(start)]
+    return row
 
+
+def delete_witness(changed, source, witness, tape, frames):
+    row = witness_row(tape, source, witness)
+    ordinal = int(row.split("\t")[2])
+    at, size = base_frame(frames, ordinal)
+    (changed / "graphs.tsv").write_text(tape.replace(row, "", 1))
+    (changed / "graphs.rows").write_bytes(frames[:at] + frames[at + size + 4:])
+    refused(changed, witness)
+    return at, ordinal
+
+
+if sys.argv[2] == "--delete-witness":
+    source, witness, *captures = sys.argv[3:]
+    for capture in map(Path, captures):
+        with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
+            changed = Path(scratch)
+            shutil.copyfile(capture / "core-0.ksc", changed / "core-0.ksc")
+            tape = (capture / "graphs.tsv").read_text()
+            frames = (capture / "graphs.rows").read_bytes()
+            delete_witness(changed, Path(source), witness, tape, frames)
+            print(f"{capture}: deleted {witness} refused")
+    sys.exit(0)
+
+arrays, fallback, cleanup = map(Path, sys.argv[2:])
+source = Path(__file__).with_name("input") / "arrays.kova"
+tape = (arrays / "graphs.tsv").read_text()
+frames = (arrays / "graphs.rows").read_bytes()
 with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
     changed = Path(scratch)
     shutil.copyfile(arrays / "core-0.ksc", changed / "core-0.ksc")
-    (changed / "graphs.tsv").write_text("".join(line for line in tape if line != row))
-    (changed / "graphs.rows").write_bytes(frames[:at] + frames[at + size + 4:])
-    refused(changed, "projected")
-
-    (changed / "graphs.tsv").write_text("".join(tape))
+    at, ordinal = delete_witness(changed, source, "projected", tape, frames)
+    (changed / "graphs.tsv").write_text(tape)
     graph = at + 20
     graph_end = graph + struct.unpack_from("<I", frames, at + 16)[0]
     has_result = struct.unpack_from("<I", frames, graph + 4)[0]
@@ -69,9 +94,12 @@ with tempfile.TemporaryDirectory(prefix="lower-slice-") as scratch:
     if run.returncode != 0:
         raise SystemExit(run.stdout + run.stderr)
 
-    # The graph's sanitizer tag is a produced row, so changing it must fail.
+    # The graph's sanitizer tag is a produced row, so changing it must fail
+    # even if the TSV claims transport rewrote this body.
     altered[body] ^= 1
     (changed / "graphs.rows").write_bytes(altered)
+    transport = witness_row(tape, source, "projected").replace("\tpre-opt\t", "\ttransport\t", 1)
+    (changed / "graphs.tsv").write_text(tape + transport)
     out = refused(changed, "projected")
     if f"frame {ordinal} DIFFERS" not in out:
         raise SystemExit("changed graph row was not compared")

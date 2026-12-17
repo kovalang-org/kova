@@ -259,6 +259,30 @@ enum LowerFrame {
         expr: checked::ExprId,
         place: bool,
     },
+    OptionalSome {
+        occurrence: checked::OccId,
+    },
+    OptionalConvert {
+        occurrence: checked::OccId,
+    },
+    OptionalPayload {
+        occurrence: checked::OccId,
+        place: bool,
+    },
+    OptionalTest {
+        turn: OptionalTest,
+    },
+    OptionalDefault {
+        occurrence: checked::OccId,
+        optional: checked::Type,
+        fallback: checked::ExprId,
+    },
+    OptionalJoin {
+        occurrence: checked::OccId,
+        done: BlockId,
+        lane: Lane,
+        home: ?ValueId,
+    },
     /// A binary operator: its left operand, then its right.
     Binary {
         occurrence: checked::OccId,
@@ -720,6 +744,65 @@ fn (w: mut BodyLowering)->resume(
 ) ?Repr!LowerFault {
     let b: checked::Bodies = m.bodies
     match frame {
+        LowerFrame.OptionalSome => {
+            let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
+            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let some: Repr = try w->optional_some(m, plan, ty, v)
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return some
+        }
+        LowerFrame.OptionalConvert => {
+            let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
+            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let opt: Repr = try w->optional_convert(m, plan, ty, try v.lane())
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return opt
+        }
+        LowerFrame.OptionalPayload => {
+            let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
+            let base: ?ValueId = v.address()
+            let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
+            if base == null || layout == null {
+                return Form.Layout.unsupported()
+            }
+            let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+            let value: Repr = try w->project_optional(m, plan, ty, layout, base, frame.place)
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return value
+        }
+        LowerFrame.OptionalTest => {
+            return try w->optional_test(m, body, mut cursor, plan, frame.turn, v)
+        }
+        LowerFrame.OptionalDefault => {
+            try w->optional_default(
+                m,
+                body,
+                plan,
+                frame.occurrence,
+                frame.optional,
+                frame.fallback,
+                v,
+            )
+        }
+        LowerFrame.OptionalJoin => {
+            let lane: ValueId = try w->lane_of(frame.lane, v)
+            let home: ?ValueId = frame.home
+            if home == null {
+                w->jump_with(frame.done, lane)
+            } else {
+                w->write(home, lane)
+                w->jump_if_open(frame.done)
+            }
+            w.graph->begin(frame.done)
+            let value: ValueId
+            if home == null {
+                value = ValueId{ index: w.graph.basic(frame.done).params.start }
+            } else {
+                value = w->read(frame.lane, home)
+            }
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return Repr.Lane{ value: value }
+        }
         LowerFrame.Binary => {
             let lane: ValueId = try v.lane()
             let left: ?ValueId = frame.left
@@ -874,6 +957,63 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.Null => {
+            if layout == null {
+                return Form.Layout.unsupported()
+            }
+            try w->finish_expression(b, body, mut cursor, at, plan)
+            return Repr.Absent
+        }
+        checked::ExprKind.Wrap => {
+            if layout == null {
+                return Form.Layout.unsupported()
+            }
+            w.frames->push(LowerFrame.OptionalSome{ occurrence: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
+        checked::ExprKind.CheckedConvert => {
+            if layout == null {
+                return Form.Layout.unsupported()
+            }
+            w.frames->push(LowerFrame.OptionalConvert{ occurrence: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
+        checked::ExprKind.Payload => {
+            let child: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: cursor.next },
+            )
+            if !child.source.is_optional() || child.source.item() != fact.source {
+                return Form.Expression.unsupported()
+            }
+            w.frames->push(LowerFrame.OptionalPayload{ occurrence: at, place: place })
+            w.frames->push(
+                LowerFrame.Expr{
+                    expr: node.kind.operand,
+                    place: place && child.backing == checked::Backing.Place,
+                },
+            )
+            return null
+        }
+        checked::ExprKind.Default => {
+            let child: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: cursor.next },
+            )
+            w.frames->push(
+                LowerFrame.OptionalDefault{
+                    occurrence: at,
+                    optional: child.source,
+                    fallback: node.kind.alt,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.optional, place: false })
+            return null
+        }
         checked::ExprKind.Call => {
             try w->call(m, body, mut cursor, at, node.kind.call, plan, targets)
             return null
@@ -1078,6 +1218,28 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.Binary => {
             if node.kind.op == ast::BinOp.Default {
                 return Form.Expression.unsupported()
+            }
+            if node.kind.op == ast::BinOp.Eq || node.kind.op == ast::BinOp.Ne {
+                let child: checked::ValueRow = try value_of(
+                    b,
+                    body,
+                    checked::OccId{ index: cursor.next },
+                )
+                if child.source.is_optional() {
+                    w.frames->push(
+                        LowerFrame.OptionalTest{
+                            turn: OptionalTest{
+                                at: at,
+                                type: checked::ValueType{ source: child.source, mode: child.mode },
+                                equal: node.kind.op == ast::BinOp.Eq,
+                                right: node.kind.rhs,
+                                ..
+                            },
+                        },
+                    )
+                    w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
+                    return null
+                }
             }
             w.frames->push(
                 LowerFrame.Binary{

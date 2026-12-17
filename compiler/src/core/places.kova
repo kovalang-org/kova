@@ -56,7 +56,7 @@ fn needs_drop(m: checked::Module, plan: BodyPlan, ty: checked::ValueType) bool {
     if ty.mode != checked::Mode.Value {
         return false
     }
-    if ty.source == checked::STRING {
+    if ty.source.base() == checked::STRING {
         return true
     }
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
@@ -156,7 +156,7 @@ fn (w: mut BodyLowering)->reserve_cells(
         // A read-only formal's bytes don't change during the call.
         let mode: checked::Mode = cell.stored.mode
         let read_only: bool = (
-            mode == checked::Mode.ReadView
+            (mode == checked::Mode.ReadView && !cell.stored.source.is_optional())
             || mode == checked::Mode.ReadPlace
             || mode == checked::Mode.ReadPlaceLeaf
         )
@@ -357,6 +357,18 @@ fn (w: mut BodyLowering)->copy_object(
     ty: checked::Type,
     extent: Extent,
 ) !LowerFault {
+    if ty.is_optional() {
+        let lane: ?Lane = scalar_lane(ty.item())
+        if lane != null {
+            w->copy_lane(dest, source, 0, lane)
+            w->copy_lane(dest, source, u32(lane.bytes()), Lane.Bool)
+        } else if ty.item() == checked::STRING {
+            w->copy_bytes(dest, source, extent)
+        } else {
+            return Form.Layout.unsupported()
+        }
+        return
+    }
     if extent.size > INLINE_BYTES {
         w->copy_bytes(dest, source, extent)
         return
@@ -602,10 +614,13 @@ fn (w: mut BodyLowering)->read_local(
     }
     let source: ValueId = try w->selected(i)
     let stored: checked::ValueType = w.cells[usize(i)].stored
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    if stored.source.is_optional() && stored.source.item() == fact.source {
+        return try w->project_optional(m, plan, ty, layout, source, place)
+    }
     if place {
         return Repr.Place{ address: source }
     }
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
     match layout {
         Layout.Address => {
             // `selected` already follows the cell's address, if it stores
@@ -1042,6 +1057,16 @@ fn (w: mut BodyLowering)->install(
             }
         }
         Layout.Object => {
+            match v {
+                Repr.Absent => {
+                    if !ty.is_optional() {
+                        return LowerFault.BadFacts
+                    }
+                    w->zero_bytes(home, layout.extent())
+                    return
+                }
+                _ => {}
+            }
             let source: ?ValueId = v.address()
             if source == null {
                 return LowerFault.BadFacts
