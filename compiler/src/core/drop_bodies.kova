@@ -1,0 +1,1309 @@
+//! The bodies of the cleanup entries Plan books (`drop.kova`): the runner,
+//! which pops work frames and calls each one's step through its code
+//! address; the push, which grows the runner's stack when it is full; and
+//! one body per step. A step cleans the value at its work's address: what
+//! it can free in place it frees, and it leaves its children's work on the
+//! stack, the next one to run in the stack's spare words. So a cleanup
+//! never recurses on the machine stack, however deep the value.
+
+import std
+import kova_selfhost::checked
+
+/// A work frame: the step's code address, the value's address, an item.
+const WORK_FRAME_BYTES: u32 = 24
+/// Frames the runner keeps in its own storage before its stack moves to
+/// the heap.
+const INLINE_FRAMES: u32 = 16
+// The runner's stack: its frames, their count and capacity, the std frames
+// a list's cleanup counted, and the operands of the next step to run, which
+// a step leaves when it returns that step's code address.
+const STACK_FRAMES: u32 = 0
+const STACK_COUNT: u32 = 8
+const STACK_CAPACITY: u32 = 16
+const STACK_DEPTH: u32 = 24
+const STACK_NEXT_ADDRESS: u32 = 32
+const STACK_NEXT_ITEM: u32 = 40
+const STACK_BYTES: u32 = 48
+/// The runtime's record of a written cleanup's trace frame.
+const TRACE_RUN_BYTES: u32 = 32
+/// A cleanup that frees in place rather than through the runner: one this
+/// deep at most, freeing this many blocks at most.
+const DIRECT_DEPTH: u32 = 4
+const DIRECT_FREES: u32 = 4
+
+/// Which cleanup entry a body is: the runner, the push, or a step.
+const RUNNER_ENTRY: u32 = 0
+const PUSH_ENTRY: u32 = 1
+
+/// One lowering work area for cleanup bodies, reusable after the consumer
+/// is done with its graph. Only a verified graph is observable.
+pub struct CleanupLowering {
+    graph: Graph,
+    payloads: Payloads,
+    index: Index,
+    verified: bool = false,
+    // The step being lowered. The last work it defers stays pending until
+    // a later one pushes it or the path ends: a path's last work runs next,
+    // without a frame.
+    pending: ?Work = null,
+    done: ?BlockId = null,
+    /// A frame of the step's own was pushed.
+    pushed_self: bool = false,
+}
+
+pub fn CleanupLowering.new() CleanupLowering {
+    return CleanupLowering{ graph: Graph.new(), payloads: Payloads.new(), index: Index.new(), .. }
+}
+
+pub fn (w: CleanupLowering).has_graph() bool {
+    return w.verified
+}
+
+pub fn (w: CleanupLowering).verified_graph() Graph in w {
+    if !w.verified {
+        panic("cleanup lowering has no verified graph")
+    }
+    return w.graph
+}
+
+pub fn (w: CleanupLowering).payload_rows() Payloads in w {
+    return w.payloads
+}
+
+#also_mut
+pub fn (w: CleanupLowering).verified_index() Index in w {
+    if !w.verified {
+        panic("cleanup lowering has no verified graph")
+    }
+    return w.index
+}
+
+/// The lanes of cleanup entry `k`: the runner's and a step's (the stack,
+/// the work's address and item), the push's (the stack and a whole work
+/// frame), then the inherited site. A step returns the next step's code
+/// address, or null to have the runner pop.
+pub fn cleanup_signature(k: u32) Signature {
+    if k == RUNNER_ENTRY {
+        return Signature{ inputs: 4, result: null }
+    }
+    if k == PUSH_ENTRY {
+        return Signature{ inputs: 5, result: null }
+    }
+    return Signature{ inputs: 4, result: Lane.Ptr }
+}
+
+/// Lower cleanup entry `k` of `p`'s book: the runner (0), the push (1) or
+/// step `k - 2`. The entries are consecutive from `runner`, the runner's
+/// entry ordinal; `targets` gives the entries of written cleanups.
+pub fn (w: mut CleanupLowering)->lower(
+    p: Plan,
+    m: checked::Module,
+    k: u32,
+    runner: u32,
+    targets: CallTargets,
+) !LowerFault {
+    w.verified = false
+    w.payloads->reset()
+    w.index->reset()
+    let sig: Signature = cleanup_signature(k)
+    if k == RUNNER_ENTRY {
+        w->start([Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
+        w->runner_body()
+    } else if k == PUSH_ENTRY {
+        w->start([Lane.Ptr, Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
+        w->push_body()
+    } else {
+        if usize(k - 2) >= p.cleanup.steps.len() {
+            return LowerFault.BadPlan
+        }
+        w->start([Lane.Ptr, Lane.Ptr, WORD, Lane.Ptr], p.settings)
+        let built: !PlanFault = w->step_body(p, m, k - 2, runner, targets)
+        if built.error != null {
+            w.graph->reset()
+            w.payloads->reset()
+            return LowerFault.BadPlan
+        }
+    }
+    let verification: !Fault = w.graph.verify_local(w.payloads, sig, [], mut w.index)
+    if verification.error != null {
+        w.graph->reset()
+        w.payloads->reset()
+        w.index->reset()
+        return LowerFault.InvalidGraph{ fault: verification.error }
+    }
+    w.verified = true
+}
+
+fn (w: mut CleanupLowering)->start(inputs: []Lane, settings: PlanSettings) {
+    w.graph->start(inputs)
+    match settings.sanitizer {
+        1 => w.graph.sanitizer = Sanitizer.Address
+        2 => w.graph.sanitizer = Sanitizer.Thread
+        _ => w.graph.sanitizer = Sanitizer.None
+    }
+}
+
+fn cleanup_input(k: u32) ValueId {
+    return ValueId{ index: k }
+}
+
+fn (w: CleanupLowering).param(block: BlockId, k: u32) ValueId {
+    return ValueId{ index: w.graph.basic(block).params.start + k }
+}
+
+// The graph's operations, in the forms every cleanup body shares.
+
+fn (w: mut CleanupLowering)->integer(n: u64) ValueId {
+    return w.graph->emit(WORD, Op.Iconst{ bits: n })
+}
+
+fn (w: mut CleanupLowering)->constant(lane: Lane, n: u64) ValueId {
+    return w.graph->emit(lane, Op.Iconst{ bits: n })
+}
+
+fn (w: mut CleanupLowering)->null_address() ValueId {
+    return w.graph->emit(Lane.Ptr, Op.Pnull)
+}
+
+fn (w: mut CleanupLowering)->arith(kind: Arithmetic, lhs: ValueId, rhs: ValueId) ValueId {
+    return w.graph->emit(
+        WORD,
+        Op.Arithmetic{ kind: kind, pair: [lhs, rhs], checked_at: null, overflow_at: null },
+    )
+}
+
+/// A shift by an amount below 64 by construction: its check can't fail,
+/// but the operation names it, as every shift does.
+fn (w: mut CleanupLowering)->shift(kind: Arithmetic, lhs: ValueId, rhs: ValueId) ValueId {
+    let from: ?BlockId = w.graph.current
+    if from == null {
+        panic("a cleanup shift outside a block")
+    }
+    let success: BlockId = w.graph->block([])
+    let failure: BlockId = w.graph->block([])
+    let check: CheckId = w.payloads->add_check(Predicate.UnsignedLimit{ value: rhs, bound: 63 })
+    w.graph->end(Term.Check{ pred: check, success: success, failure: failure, fatal: true })
+    w.graph->begin(failure)
+    let site: SiteId = w.payloads->add_site(
+        Site{
+            file: w.payloads->add_data("cleanup"),
+            line: 0,
+            col: 0,
+            inherited: false,
+            untraced: false,
+            relayed: false,
+        },
+    )
+    let text: Run<u8> = w.payloads->add_data("shift amount out of range")
+    let row: PanicId = w.payloads->add_panic(
+        PanicRow{ site: site, reason: PanicReason.Message{ text: text } },
+    )
+    w.graph->end(Term.Panic{ payload: row })
+    w.graph->begin(success)
+    return w.graph->emit(
+        WORD,
+        Op.Arithmetic{ kind: kind, pair: [lhs, rhs], checked_at: from, overflow_at: null },
+    )
+}
+
+fn (w: mut CleanupLowering)->compare(kind: Comparison, lhs: ValueId, rhs: ValueId) ValueId {
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [lhs, rhs] })
+}
+
+fn (w: mut CleanupLowering)->read(lane: Lane, address: ValueId) ValueId {
+    return w.graph->emit(lane, Op.Load{ pointer: address })
+}
+
+fn (w: mut CleanupLowering)->write(address: ValueId, value: ValueId) {
+    w.graph->effect(Op.Store{ pointer: address, value: value })
+}
+
+/// `base` advanced `bytes`; no address arithmetic for none.
+fn (w: mut CleanupLowering)->item_address(base: ValueId, bytes: u32) ValueId {
+    if bytes == 0 {
+        return base
+    }
+    let offset: ValueId = w->integer(u64(bytes))
+    return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
+}
+
+/// The `lane` value `bytes` past `base`.
+fn (w: mut CleanupLowering)->load(lane: Lane, base: ValueId, bytes: u32) ValueId {
+    return w->read(lane, w->item_address(base, bytes))
+}
+
+/// Item `n` of the run at `base` with items `stride` bytes apart.
+fn (w: mut CleanupLowering)->offset(base: ValueId, n: ValueId, stride: u32) ValueId {
+    let bytes: ValueId = w->arith(Arithmetic.Mul, n, w->integer(u64(stride)))
+    return w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, bytes] })
+}
+
+fn (w: mut CleanupLowering)->runtime_call(result: ?Lane, callee: u32, args: []ValueId) ?ValueId {
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: callee, args: w.payloads->add_values(args), .. },
+    )
+    if result == null {
+        w.graph->effect(Op.RuntimeCall{ call: call })
+        return null
+    }
+    return w.graph->emit(result, Op.RuntimeCall{ call: call })
+}
+
+fn (w: mut CleanupLowering)->free(address: ValueId) {
+    w->runtime_call(null, runtime("free"), [address])
+}
+
+/// The runner's stack's frames moved to a heap block (`heap`, null for
+/// none) with room for `n`.
+fn (w: mut CleanupLowering)->resize_stack(heap: ValueId, n: ValueId, at: ValueId) ValueId {
+    let stride: ValueId = w->integer(u64(WORK_FRAME_BYTES))
+    let moved: ?ValueId = w->runtime_call(
+        Lane.Ptr,
+        runtime("walk_stack_resize"),
+        [heap, n, stride, at],
+    )
+    if moved == null {
+        panic("a runtime call with a result returned none")
+    }
+    return moved
+}
+
+/// A direct call of a private entry; a cleanup entry has no site to
+/// inherit.
+fn (w: mut CleanupLowering)->call(entry: u32, args: []ValueId) {
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: entry, args: w.payloads->add_values(args), .. },
+    )
+    w.graph->effect(Op.Call{ call: call })
+}
+
+fn (w: mut CleanupLowering)->branch(cond: ValueId, yes: BlockId, no: BlockId) {
+    w.graph->end(Term.Branch{ cond: cond, yes: yes, no: no })
+}
+
+fn (w: mut CleanupLowering)->jump(to: BlockId) {
+    w.graph->end(Term.Jump{ to: to, args: Run<ValueId>{ .. } })
+}
+
+fn (w: mut CleanupLowering)->jump_with(to: BlockId, args: []ValueId) {
+    w.graph->end(Term.Jump{ to: to, args: w.payloads->add_values(args) })
+}
+
+/// Continue where `cond` holds; `close` joins the other edge after.
+fn (w: mut CleanupLowering)->when(cond: ValueId) BlockId {
+    let yes: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w->branch(cond, yes, done)
+    w.graph->begin(yes)
+    return done
+}
+
+fn (w: mut CleanupLowering)->close(done: BlockId) {
+    w->jump(done)
+    w.graph->begin(done)
+}
+
+/// The runner: a stack in its own storage, then a loop that runs the
+/// step its caller named and each step a step returns, popping a frame
+/// whenever a step returns null, until none is left.
+fn (w: mut CleanupLowering)->runner_body() {
+    let stack: ValueId = w.graph->storage(STACK_BYTES, 8)
+    let local: ValueId = w.graph->storage(INLINE_FRAMES * WORK_FRAME_BYTES, 8)
+    let zero: ValueId = w->integer(0)
+    w->write(w->item_address(stack, STACK_DEPTH), zero)
+    w->write(stack, local)
+    w->write(w->item_address(stack, STACK_COUNT), zero)
+    let capacity: ValueId = w->item_address(stack, STACK_CAPACITY)
+    w->write(capacity, w->integer(u64(INLINE_FRAMES)))
+    let head: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    let dispatch: BlockId = w.graph->block([Lane.Ptr, Lane.Ptr, WORD])
+    w->jump_with(dispatch, [cleanup_input(0), cleanup_input(1), cleanup_input(2)])
+    w.graph->begin(head)
+    let work: [3]ValueId = w->pop(stack, done, null)
+    w->jump_with(dispatch, work[0..])
+    w.graph->begin(dispatch)
+    let args: Run<ValueId> = w.payloads->add_values([
+        stack,
+        w.param(dispatch, 1),
+        w.param(dispatch, 2),
+    ])
+    // A body's prototypes are its entry's, then those its calls name: the
+    // step's is the only one a runner's call names.
+    let call: CallId = w.payloads->add_call(CallRow{ args: args, prototype: 1, .. })
+    let next: ValueId = w.graph->emit(
+        Lane.Ptr,
+        Op.CallIndirect{ code: w.param(dispatch, 0), call: call },
+    )
+    let child: BlockId = w.graph->block([])
+    w->branch(w->compare(Comparison.Eq, next, w->null_address()), head, child)
+    w.graph->begin(child)
+    let address: ValueId = w->load(Lane.Ptr, stack, STACK_NEXT_ADDRESS)
+    let item: ValueId = w->load(WORD, stack, STACK_NEXT_ITEM)
+    w->jump_with(dispatch, [next, address, item])
+    w.graph->begin(done)
+    let held: ValueId = w->load(Lane.Ptr, stack, STACK_FRAMES)
+    let release: BlockId = w.graph->block([])
+    let leave: BlockId = w.graph->block([])
+    w->branch(w->compare(Comparison.Eq, held, local), leave, release)
+    w.graph->begin(release)
+    w->free(held)
+    w->jump(leave)
+    w.graph->begin(leave)
+    w.graph->end(Term.Ret{ value: null })
+}
+
+/// Pop the stack's last frame: its code, address and item. Where the stack
+/// is empty, or its last frame is not `expected`'s, go to `stop` instead.
+fn (w: mut CleanupLowering)->pop(stack: ValueId, stop: BlockId, expected: ?u32) [3]ValueId {
+    let n: ValueId = w->load(WORD, stack, STACK_COUNT)
+    let peek: BlockId = w.graph->block([])
+    w->branch(w->compare(Comparison.Eq, n, w->integer(0)), stop, peek)
+    w.graph->begin(peek)
+    let tail: ValueId = w->arith(Arithmetic.Sub, n, w->integer(1))
+    let frame: ValueId = w->offset(w->load(Lane.Ptr, stack, STACK_FRAMES), tail, WORK_FRAME_BYTES)
+    let code: ValueId = w->read(Lane.Ptr, frame)
+    if expected != null {
+        let take: BlockId = w.graph->block([])
+        let own_code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: expected })
+        w->branch(w->compare(Comparison.Eq, code, own_code), take, stop)
+        w.graph->begin(take)
+    }
+    w->write(w->item_address(stack, STACK_COUNT), tail)
+    let address: ValueId = w->load(Lane.Ptr, frame, 8)
+    let item: ValueId = w->load(WORD, frame, 16)
+    return [code, address, item]
+}
+
+/// The push: a frame onto a full stack, which doubles it, moving the
+/// runner's own frames to the heap the first time.
+fn (w: mut CleanupLowering)->push_body() {
+    let stack: ValueId = cleanup_input(0)
+    let at: ValueId = cleanup_input(4)
+    let n: ValueId = w->load(WORD, stack, STACK_COUNT)
+    let capacity: ValueId = w->load(WORD, stack, STACK_CAPACITY)
+    let current: ValueId = w->load(Lane.Ptr, stack, STACK_FRAMES)
+    let grow: BlockId = w.graph->block([])
+    let ready: BlockId = w.graph->block([])
+    w->branch(w->compare(Comparison.Eq, n, capacity), grow, ready)
+    w.graph->begin(grow)
+    // The runner's own frames are not a heap block to resize.
+    let first: BlockId = w.graph->block([])
+    let resize: BlockId = w.graph->block([])
+    let next: ValueId = w->arith(Arithmetic.Mul, capacity, w->integer(2))
+    // The runtime refuses a size past the address space; the capacity is
+    // bounded by its last successful allocation.
+    w->write(w->item_address(stack, STACK_CAPACITY), next)
+    let inline: ValueId = w->integer(u64(INLINE_FRAMES))
+    w->branch(w->compare(Comparison.Eq, capacity, inline), first, resize)
+    w.graph->begin(first)
+    let memory: ValueId = w->resize_stack(w->null_address(), next, at)
+    let bytes: ValueId = w->integer(u64(WORK_FRAME_BYTES * INLINE_FRAMES))
+    w->runtime_call(null, RUNTIME_MEMMOVE, [memory, current, bytes])
+    w->write(stack, memory)
+    w->jump(ready)
+    w.graph->begin(resize)
+    w->write(stack, w->resize_stack(current, next, at))
+    w->jump(ready)
+    w.graph->begin(ready)
+    let frame: ValueId = w->offset(w->load(Lane.Ptr, stack, STACK_FRAMES), n, WORK_FRAME_BYTES)
+    w->write(frame, cleanup_input(1))
+    w->write(w->item_address(frame, 8), cleanup_input(2))
+    w->write(w->item_address(frame, 16), cleanup_input(3))
+    let count: ValueId = w->item_address(stack, STACK_COUNT)
+    w->write(count, w->arith(Arithmetic.Add, n, w->integer(1)))
+    w.graph->end(Term.Ret{ value: null })
+}
+
+/// Work a step leaves for later: a step and its operands.
+struct Work {
+    step: u32,
+    address: ValueId,
+    item: ValueId,
+}
+
+/// One step's operands and where its paths go.
+struct StepWalk {
+    step: u32,
+    runner: u32,
+    stack: ValueId,
+    address: ValueId,
+    item: ValueId,
+    zero: ValueId,
+    /// Back to this step's start, with another address and item.
+    repeat: BlockId,
+    /// The std frames' count, in a development build.
+    depth: ?ValueId,
+}
+
+fn (s: StepWalk).entry(step: u32) u32 {
+    return s.runner + 2 + step
+}
+
+/// The two steps every book starts with.
+const RELEASE_STEP: u32 = 0
+const LEAVE_STD_STEP: u32 = 1
+
+/// A part of a cleanup as a step reads it: where its value is, and its job.
+struct DropField {
+    offset: u32,
+    boxed: bool,
+    child: ?u32,
+}
+
+/// Step `index`'s body.
+fn (w: mut CleanupLowering)->step_body(
+    p: Plan,
+    m: checked::Module,
+    index: u32,
+    runner: u32,
+    targets: CallTargets,
+) !PlanFault {
+    let b: DropBook = p.cleanup
+    let stack: ValueId = cleanup_input(0)
+    let zero: ValueId = w->integer(0)
+    let depth: ?ValueId
+    if p.settings.trace {
+        depth = w->item_address(stack, STACK_DEPTH)
+    } else {
+        depth = null
+    }
+    let repeat: BlockId = w.graph->block([Lane.Ptr, WORD])
+    w->jump_with(repeat, [cleanup_input(1), cleanup_input(2)])
+    w.graph->begin(repeat)
+    w.pending = null
+    w.done = null
+    w.pushed_self = false
+    let s = StepWalk{
+        step: index,
+        runner: runner,
+        stack: stack,
+        address: w.param(repeat, 0),
+        item: w.param(repeat, 1),
+        zero: zero,
+        repeat: repeat,
+        depth: depth,
+    }
+    let body: DropStepBody = b.steps[usize(index)].body
+    var boxed = false
+    match body {
+        DropStepBody.Release => w->free(s.address)
+        DropStepBody.LeaveStd => {
+            if depth != null {
+                w->adjust_depth(depth, Arithmetic.Sub, s.item)
+            }
+        }
+        DropStepBody.Boxed => {
+            boxed = true
+            let j: DropJob = b.jobs[usize(body.key)]
+            if j.form == DropForm.Record {
+                try w->fields(p, m, s, j.ty.source, null, j.parts)
+            } else {
+                try w->variants(p, m, s, j, true)
+            }
+            w->free(s.address)
+        }
+        DropStepBody.Drop => try w->drop_job(p, m, s, body.key, targets)
+    }
+    w->finish(s)
+    let done: ?BlockId = w.done
+    if done != null {
+        w.graph->begin(done)
+        // A branching tree would otherwise return and enter this step again
+        // through an indirect call for every sibling it saved.
+        if w.pushed_self && boxed {
+            let leave: BlockId = w.graph->block([])
+            let sibling: [3]ValueId = w->pop(stack, leave, s.entry(index))
+            w->jump_with(repeat, sibling[1..])
+            w.graph->begin(leave)
+        }
+        w.graph->end(Term.Ret{ value: w->null_address() })
+    }
+}
+
+/// A job's own step: its written cleanup first, then its parts.
+fn (w: mut CleanupLowering)->drop_job(
+    p: Plan,
+    m: checked::Module,
+    s: StepWalk,
+    key: u32,
+    targets: CallTargets,
+) !PlanFault {
+    let b: DropBook = p.cleanup
+    let j: DropJob = b.jobs[usize(key)]
+    let hook: ?u32 = j.cleanup
+    if hook != null {
+        let target: ?CallTarget = targets.get(hook)
+        if target == null {
+            return p.bad()
+        }
+        let run: ?ValueId
+        let depth: ?ValueId = s.depth
+        if depth == null {
+            run = null
+        } else {
+            run = w.graph->storage(TRACE_RUN_BYTES, 8)
+            let counted: ValueId = w->read(WORD, depth)
+            w->runtime_call(null, runtime("trace_enter_run"), [run, counted])
+        }
+        w->call(target.entry, [s.address])
+        if run != null {
+            w->runtime_call(null, runtime("trace_leave"), [run])
+        }
+    }
+    let parts: []DropPart = b.part_run(j.parts)
+    match j.form {
+        DropForm.Gap => return p.bad()
+        DropForm.Empty => {}
+        DropForm.Text => {
+            let yes: BlockId = w.graph->block([])
+            let allocated: ValueId = w->has_text(s.address, s.zero)
+            w->branch(allocated, yes, w->exit())
+            w.graph->begin(yes)
+            w->free(w->read(Lane.Ptr, s.address))
+        }
+        DropForm.List, DropForm.HandleSlots, DropForm.Map => {
+            let run: ItemRun = try p.item_run(m, j)
+            try w->run_items(p, m, s, run)
+            if j.form == DropForm.Map {
+                try w->fields(p, m, s, j.ty.source, null, run.fields)
+            }
+        }
+        DropForm.Contiguous => {
+            let child: ?u32 = parts[0].child
+            if child == null {
+                return p.bad()
+            }
+            let run: ?RunLayout = try p.run_layout(m, j.ty)
+            if run == null {
+                return p.bad()
+            }
+            try w->contiguous(p, s, run, child)
+        }
+        DropForm.Record => try w->fields(p, m, s, j.ty.source, null, j.parts)
+        DropForm.Variants => try w->variants(p, m, s, j, false)
+        DropForm.Result => {
+            let tag: ValueId = w->read(Lane.Bool, try w->sum_tag(p, m, j.ty, s.address))
+            for k, part in parts {
+                let child: ?u32 = part.child
+                if child != null {
+                    let other: BlockId = w->arm(tag, Lane.Bool, u64(k))
+                    w->defer(s, b.jobs[usize(child)].step, s.address, s.zero)
+                    w->finish(s)
+                    w.graph->begin(other)
+                }
+            }
+        }
+        DropForm.Optional => {
+            let child: ?u32 = parts[0].child
+            if child != null {
+                let present: ValueId = try w->present(p, m, j.ty, s.address)
+                let yes: BlockId = w.graph->block([])
+                w->branch(present, yes, w->exit())
+                w.graph->begin(yes)
+                w->defer(s, b.jobs[usize(child)].step, s.address, s.zero)
+            }
+        }
+    }
+}
+
+/// Whether the string at `address` owns its bytes: a nonzero capacity.
+fn (w: mut CleanupLowering)->has_text(address: ValueId, zero: ValueId) ValueId {
+    let capacity: ValueId = w->load(WORD, address, TEXT_CAPACITY)
+    return w->compare(Comparison.Ne, capacity, zero)
+}
+
+/// A `String`'s capacity word, after its pointer and byte count.
+const TEXT_CAPACITY: u32 = 16
+
+fn (w: mut CleanupLowering)->adjust_depth(depth: ValueId, kind: Arithmetic, count: ValueId) {
+    let now: ValueId = w->read(WORD, depth)
+    w->write(depth, w->arith(kind, now, count))
+}
+
+/// Leave `work` for later: push what was pending first.
+fn (w: mut CleanupLowering)->defer(s: StepWalk, step: u32, address: ValueId, item: ValueId) {
+    w->flush(s)
+    w.pending = Work{ step: step, address: address, item: item }
+}
+
+/// Push the pending work as a frame, before an edge that leaves its path:
+/// in place where the stack has room, else through the push.
+fn (w: mut CleanupLowering)->flush(s: StepWalk) {
+    let work: ?Work = w.pending
+    if work == null {
+        return
+    }
+    w.pending = null
+    if work.step == s.step {
+        w.pushed_self = true
+    }
+    let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: s.entry(work.step) })
+    let n: ValueId = w->load(WORD, s.stack, STACK_COUNT)
+    let room: BlockId = w.graph->block([])
+    let full: BlockId = w.graph->block([])
+    let join: BlockId = w.graph->block([])
+    let capacity: ValueId = w->load(WORD, s.stack, STACK_CAPACITY)
+    w->branch(w->compare(Comparison.Eq, n, capacity), full, room)
+    w.graph->begin(room)
+    let frame: ValueId = w->offset(w->load(Lane.Ptr, s.stack, STACK_FRAMES), n, WORK_FRAME_BYTES)
+    w->write(frame, code)
+    w->write(w->item_address(frame, 8), work.address)
+    w->write(w->item_address(frame, 16), work.item)
+    let count: ValueId = w->item_address(s.stack, STACK_COUNT)
+    w->write(count, w->arith(Arithmetic.Add, n, w->integer(1)))
+    w->jump(join)
+    w.graph->begin(full)
+    w->call(s.runner + 1, [s.stack, code, work.address, work.item])
+    w->jump(join)
+    w.graph->begin(join)
+}
+
+fn (w: mut CleanupLowering)->exit() BlockId {
+    let done: ?BlockId = w.done
+    if done != null {
+        return done
+    }
+    let made: BlockId = w.graph->block([])
+    w.done = made
+    return made
+}
+
+/// End the current path: run its pending work next (this step again by a
+/// jump, another by returning its code address), or return.
+fn (w: mut CleanupLowering)->finish(s: StepWalk) {
+    let work: ?Work = w.pending
+    if work == null {
+        w->jump(w->exit())
+        return
+    }
+    w.pending = null
+    if work.step == s.step {
+        w->jump_with(s.repeat, [work.address, work.item])
+        return
+    }
+    w->write(w->item_address(s.stack, STACK_NEXT_ADDRESS), work.address)
+    w->write(w->item_address(s.stack, STACK_NEXT_ITEM), work.item)
+    let code: ValueId = w.graph->emit(Lane.Ptr, Op.EntryAddr{ ordinal: s.entry(work.step) })
+    w.graph->end(Term.Ret{ value: code })
+}
+
+/// The parts of a record (`arm` null) or of one variant, from the run
+/// `parts`. A bounded prefix of plain leaves is freed in place; the rest
+/// is scheduled so that it runs in field order, each box released after
+/// its contents, or by them when its contents only hold boxes.
+fn (w: mut CleanupLowering)->fields(
+    p: Plan,
+    m: checked::Module,
+    s: StepWalk,
+    ty: checked::Type,
+    arm: ?u32,
+    parts: Run<DropPart>,
+) !PlanFault {
+    let b: DropBook = p.cleanup
+    var all = List<DropField>.new()
+    for part in b.part_run(parts) {
+        all->push(try p.drop_field(m, ty, arm, part))
+    }
+    var frees: u32 = 0
+    var prefix: usize = 0
+    for f in all {
+        if f.boxed || !b.direct_child(f.child, 0, mut frees) {
+            break
+        }
+        prefix += 1
+    }
+    try w->emit_fields(p, m, s.address, all[0..<prefix])
+    var k: usize = all.len()
+    for k > prefix {
+        k -= 1
+        let f: DropField = all[k]
+        let at: ValueId = w->member_address(s.address, f)
+        let child: ?u32 = f.child
+        if f.boxed && child != null {
+            let detached: ?u32 = b.jobs[usize(child)].boxed
+            if detached != null {
+                w->defer(s, detached, at, s.zero)
+                continue
+            }
+        }
+        if f.boxed {
+            w->defer(s, RELEASE_STEP, at, s.zero)
+        }
+        if child != null {
+            w->defer(s, b.jobs[usize(child)].step, at, s.zero)
+        }
+    }
+}
+
+/// A part's address: its cell, or, for a box, the address the cell holds.
+fn (w: mut CleanupLowering)->member_address(base: ValueId, f: DropField) ValueId {
+    let cell: ValueId = w->item_address(base, f.offset)
+    if f.boxed {
+        return w->read(Lane.Ptr, cell)
+    }
+    return cell
+}
+
+/// The active variant's fields; `release` frees the work's box after
+/// reading them, on every path.
+fn (w: mut CleanupLowering)->variants(
+    p: Plan,
+    m: checked::Module,
+    s: StepWalk,
+    j: DropJob,
+    release: bool,
+) !PlanFault {
+    let tag: ValueId = w->read(ENUM_TAG, try w->sum_tag(p, m, j.ty, s.address))
+    for k, arm in p.cleanup.arm_run(j.arms) {
+        if arm.count == 0 {
+            continue
+        }
+        let other: BlockId = w->arm(tag, ENUM_TAG, u64(k))
+        try w->fields(p, m, s, j.ty.source, u32(k), arm)
+        if release {
+            w->free(s.address)
+        }
+        w->finish(s)
+        w.graph->begin(other)
+    }
+}
+
+/// Continue where `which` is `index`; the other edge's block.
+fn (w: mut CleanupLowering)->arm(which: ValueId, lane: Lane, index: u64) BlockId {
+    let yes: BlockId = w.graph->block([])
+    let no: BlockId = w.graph->block([])
+    let tag: ValueId = w->constant(lane, index)
+    w->branch(w->compare(Comparison.Eq, which, tag), yes, no)
+    w.graph->begin(yes)
+    return no
+}
+
+/// One item of an array or item run, then the rest: their storage is the
+/// holder's, so this releases none.
+fn (w: mut CleanupLowering)->contiguous(
+    p: Plan,
+    s: StepWalk,
+    run: RunLayout,
+    child: u32,
+) !PlanFault {
+    let items: ValueId
+    let count: ValueId
+    let n: ?u64 = run.inline_count
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return p.bad()
+    }
+    if n != null {
+        items = s.address
+        count = w->integer(n)
+    } else {
+        items = w->load(Lane.Ptr, s.address, run.items_offset)
+        count = w->load(WORD, s.address, run.count_offset)
+    }
+    let pass: BlockId = w.graph->block([])
+    w->branch(w->compare(Comparison.Lt, s.item, count), pass, w->exit())
+    w.graph->begin(pass)
+    let next: ValueId = w->arith(Arithmetic.Add, s.item, w->integer(1))
+    w->defer(s, s.step, s.address, next)
+    let bytes: ValueId = w->arith(Arithmetic.Mul, s.item, w->integer(u64(stride)))
+    let item: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [items, bytes] })
+    w->defer(s, p.cleanup.jobs[usize(child)].step, item, s.zero)
+}
+
+/// A list's items from the work's item on, then its backing. Each item
+/// whose cleanup frees in place is cleaned in this step's loop; any other
+/// defers the rest of the run and runs the item's step first. A map skips
+/// its dead entries, a handle map its free slots.
+fn (w: mut CleanupLowering)->run_items(
+    p: Plan,
+    m: checked::Module,
+    s: StepWalk,
+    run: ItemRun,
+) !PlanFault {
+    let b: DropBook = p.cleanup
+    let list: ValueId = w->item_address(s.address, run.list_offset)
+    let items: ValueId = w->load(Lane.Ptr, list, run.list.items)
+    let child: ?u32 = run.child
+    if child != null {
+        let pass: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([])
+        let len: ValueId
+        if run.live == RunLive.HandleSlots {
+            len = w->load(WORD, s.address, run.used)
+        } else {
+            len = w->load(WORD, list, run.list.count)
+        }
+        w->branch(w->compare(Comparison.Lt, s.item, len), pass, done)
+        w.graph->begin(pass)
+        let next: ValueId = w->arith(Arithmetic.Add, s.item, w->integer(1))
+        let item: ValueId = w->offset(items, s.item, run.list.stride)
+        var value: ValueId = item
+        let skip: ?BlockId
+        if run.live == RunLive.All {
+            skip = null
+        } else {
+            skip = w.graph->block([])
+        }
+        if skip != null && run.live == RunLive.Table {
+            let bits: ValueId = w->item_address(s.address, run.dead_offset)
+            let word: ValueId = w->shift(Arithmetic.Shr, s.item, w->integer(6))
+            let len_bits: ValueId = w->load(WORD, bits, run.dead.count)
+            let masked: BlockId = w.graph->block([])
+            let live: BlockId = w.graph->block([])
+            w->branch(w->compare(Comparison.Lt, word, len_bits), masked, live)
+            w.graph->begin(masked)
+            let words: ValueId = w->load(Lane.Ptr, bits, run.dead.items)
+            let flags: ValueId = w->read(WORD, w->offset(words, word, 8))
+            let bit: ValueId = w->arith(Arithmetic.BitAnd, s.item, w->integer(63))
+            let mask: ValueId = w->shift(Arithmetic.Shl, w->integer(1), bit)
+            let hit: ValueId = w->arith(Arithmetic.BitAnd, flags, mask)
+            w->branch(w->compare(Comparison.Eq, hit, s.zero), live, skip)
+            w.graph->begin(live)
+        }
+        if skip != null && run.live == RunLive.HandleSlots {
+            let lane = Lane.Int{ bits: 32, signed: false }
+            let generation: ValueId = w->load(lane, item, run.generation)
+            let one: ValueId = w->constant(lane, 1)
+            let odd: ValueId = w.graph->emit(
+                lane,
+                Op.Arithmetic{
+                    kind: Arithmetic.BitAnd,
+                    pair: [generation, one],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+            let live: BlockId = w.graph->block([])
+            w->branch(w->compare(Comparison.Eq, odd, one), live, skip)
+            w.graph->begin(live)
+            value = w->item_address(item, run.value)
+        }
+        var frees: u32 = 0
+        if b.direct(child, 0, mut frees) {
+            // The same expansion as where a value is dropped, once in the
+            // loop: it calls no written cleanup, so no std frame waits.
+            try w->emit_direct(p, m, child, value)
+            w->jump_with(s.repeat, [s.address, next])
+        } else {
+            w->defer(s, s.step, s.address, next)
+            let depth: ?ValueId = s.depth
+            if depth != null {
+                // A list's written cleanup calls its `clear`, a map's its
+                // entries' drop, which calls `clear` too when it has no
+                // holes, a handle map's its `clear`.
+                let two: ValueId = w->integer(2)
+                var std_frames: ValueId = two
+                if run.live == RunLive.Table {
+                    let holes: ValueId = w->load(WORD, s.address, run.holes_offset)
+                    let dense: ValueId = w->compare(Comparison.Eq, holes, s.zero)
+                    let extra: ValueId = w.graph->emit(WORD, Op.Convert{ value: dense })
+                    std_frames = w->arith(Arithmetic.Add, two, extra)
+                }
+                w->defer(s, LEAVE_STD_STEP, s.address, std_frames)
+                w->adjust_depth(depth, Arithmetic.Add, std_frames)
+            }
+            w->defer(s, b.jobs[usize(child)].step, value, s.zero)
+            w->finish(s)
+        }
+        if skip != null {
+            w.graph->begin(skip)
+            w->jump_with(s.repeat, [s.address, next])
+        }
+        w.graph->begin(done)
+    }
+    w->release_run(list, run.list, items)
+}
+
+/// Free a list's backing: from its front gap, where it has one.
+fn (w: mut CleanupLowering)->release_run(list: ValueId, words: ListWords, items: ValueId) {
+    // A list that never allocated has none, and freeing it would be a call
+    // that does nothing: most of a short-lived record's lists, such as an
+    // empty map's.
+    let done: BlockId = w->when(w->compare(Comparison.Ne, items, w->null_address()))
+    let gap: ValueId = w->load(WORD, list, words.gap)
+    let back: ValueId = w->arith(Arithmetic.Sub, w->integer(0), gap)
+    w->free(w->offset(items, back, words.stride))
+    w->close(done)
+}
+
+/// Clean the value of job `key` at `address` in place, in the runner's
+/// order: fields in source order, each box freed after its contents.
+fn (w: mut CleanupLowering)->emit_direct(
+    p: Plan,
+    m: checked::Module,
+    key: u32,
+    address: ValueId,
+) !PlanFault {
+    let b: DropBook = p.cleanup
+    let j: DropJob = b.jobs[usize(key)]
+    let parts: []DropPart = b.part_run(j.parts)
+    match j.form {
+        DropForm.Empty => {}
+        DropForm.Text => {
+            let done: BlockId = w->when(w->has_text(address, w->integer(0)))
+            w->free(w->read(Lane.Ptr, address))
+            w->close(done)
+        }
+        DropForm.List => {
+            let run: ItemRun = try p.item_run(m, j)
+            let list: ValueId = w->item_address(address, run.list_offset)
+            let items: ValueId = w->load(Lane.Ptr, list, run.list.items)
+            w->release_run(list, run.list, items)
+        }
+        DropForm.Optional => {
+            let child: ?u32 = parts[0].child
+            if child != null {
+                let done: BlockId = w->when(try w->present(p, m, j.ty, address))
+                try w->emit_direct(p, m, child, address)
+                w->close(done)
+            }
+        }
+        DropForm.Result => {
+            let tag: ValueId = w->read(Lane.Bool, try w->sum_tag(p, m, j.ty, address))
+            for k, part in parts {
+                let child: ?u32 = part.child
+                if child != null {
+                    let arm: ValueId = w->constant(Lane.Bool, u64(k))
+                    let done: BlockId = w->when(w->compare(Comparison.Eq, tag, arm))
+                    try w->emit_direct(p, m, child, address)
+                    w->close(done)
+                }
+            }
+        }
+        DropForm.Record => {
+            var all = List<DropField>.new()
+            for part in parts {
+                all->push(try p.drop_field(m, j.ty.source, null, part))
+            }
+            try w->emit_fields(p, m, address, all[0..])
+        }
+        DropForm.Variants => {
+            let tag: ValueId = w->read(ENUM_TAG, try w->sum_tag(p, m, j.ty, address))
+            for k, arm in b.arm_run(j.arms) {
+                if arm.count == 0 {
+                    continue
+                }
+                var all = List<DropField>.new()
+                for part in b.part_run(arm) {
+                    all->push(try p.drop_field(m, j.ty.source, u32(k), part))
+                }
+                let index: ValueId = w->constant(ENUM_TAG, u64(k))
+                let done: BlockId = w->when(w->compare(Comparison.Eq, tag, index))
+                try w->emit_fields(p, m, address, all[0..])
+                w->close(done)
+            }
+        }
+        // Not a cleanup that frees in place (`DropBook.direct`).
+        _ => return p.bad()
+    }
+}
+
+fn (w: mut CleanupLowering)->emit_fields(
+    p: Plan,
+    m: checked::Module,
+    address: ValueId,
+    fields: []DropField,
+) !PlanFault {
+    for f in fields {
+        let at: ValueId = w->member_address(address, f)
+        let child: ?u32 = f.child
+        if child != null {
+            try w->emit_direct(p, m, child, at)
+        }
+        if f.boxed {
+            w->free(at)
+        }
+    }
+}
+
+/// The address of the tag of the enum or result `ty` at `home`: the last
+/// word of its storage, as wide as its alignment.
+fn (w: mut CleanupLowering)->sum_tag(
+    p: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    home: ValueId,
+) ValueId!PlanFault {
+    let extent: checked::Layout = try p.held_extent(m, ty)
+    return w->item_address(home, sum_tag_offset(extent))
+}
+
+/// Whether the optional `ty` at `address` holds its payload.
+fn (w: mut CleanupLowering)->present(
+    p: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    address: ValueId,
+) ValueId!PlanFault {
+    let payload = checked::ValueType{ source: ty.source.item(), mode: ty.mode }
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null || layout == ValueLayout.NullableAddress {
+        // An optional address owns nothing to clean up.
+        return p.bad()
+    }
+    let niche: Niche = try p.niche(m, payload)
+    if niche == Niche.NullPtr {
+        let none: ValueId = w->null_address()
+        let held: ValueId = w->read(Lane.Ptr, address)
+        return w->compare(Comparison.Ne, held, none)
+    }
+    if niche == Niche.ZeroField {
+        let named: ?u32 = payload.source.named_index()
+        if named == null {
+            return p.bad()
+        }
+        let index: ?u32 = (try p.type_row(m, named)).null_field
+        if index == null {
+            return p.bad()
+        }
+        let field: checked::Field = try p.field_row(m, payload.source, null, index)
+        let lane: ?Lane = scalar_lane(field.type)
+        if lane == null {
+            return p.bad()
+        }
+        let f = DropField{
+            offset: try p.member_offset(m, payload.source, null, index),
+            boxed: field.indirect_ && field.c_at == null,
+            child: null,
+        }
+        let bits: ValueId = w->read(lane, w->member_address(address, f))
+        let zero: ValueId = w->constant(lane, 0)
+        return w->compare(Comparison.Ne, bits, zero)
+    }
+    let extent: checked::Layout = try p.held_extent(m, payload)
+    return w->read(Lane.Bool, w->item_address(address, u32(extent.size)))
+}
+
+// The layouts a step reads, from Plan's: where a part lies, a list's words,
+// a run's items.
+
+/// The words of a `List` descriptor, by offset, and its items' stride.
+struct ListWords {
+    items: u32 = 0,
+    count: u32 = 0,
+    /// The front gap's count; the count's own word where there is none.
+    gap: u32 = 0,
+    stride: u32 = 0,
+}
+
+/// Which items of a run are live.
+enum RunLive implements std::Equality {
+    All,
+    /// A map's: those its dead bit set doesn't mark.
+    Table,
+    /// A handle map's: slots of an odd generation.
+    HandleSlots,
+}
+
+/// A run of items a step walks: the list's place in the value, its
+/// words, the items' job, which are live, and the other parts of a map.
+struct ItemRun {
+    list_offset: u32 = 0,
+    list: ListWords = ListWords{ .. },
+    child: ?u32 = null,
+    live: RunLive = RunLive.All,
+    /// A map's dead bit set, by its offset and words, and its hole count.
+    dead_offset: u32 = 0,
+    dead: ListWords = ListWords{ .. },
+    holes_offset: u32 = 0,
+    /// A handle map's live count, and a slot's generation and value.
+    used: u32 = 0,
+    generation: u32 = 0,
+    value: u32 = 0,
+    /// A map's other fields.
+    fields: Run<DropPart> = Run<DropPart>{ .. },
+}
+
+/// A part of a record or variant as a step reads it.
+fn (p: Plan).drop_field(
+    m: checked::Module,
+    ty: checked::Type,
+    arm: ?u32,
+    part: DropPart,
+) DropField!PlanFault {
+    let index: ?u32 = part.field
+    if index == null {
+        return p.bad()
+    }
+    return DropField{
+        offset: try p.member_offset(m, ty, arm, index),
+        boxed: part.boxed,
+        child: part.child,
+    }
+}
+
+/// The descriptor words of the `List` type `t`.
+fn (p: Plan).list_words(m: checked::Module, t: checked::Type) ListWords!PlanFault {
+    let named: ?u32 = t.named_index()
+    if named == null {
+        return p.bad()
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let run: ?RunLayout = try p.run_layout(m, checked::ValueType{ source: t, .. })
+    if run == null || run.inline_count != null {
+        return p.bad()
+    }
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return p.bad()
+    }
+    let gap: u32
+    if decl.fields.count == 4 {
+        gap = try p.member_offset(m, t, null, 3)
+    } else {
+        gap = run.count_offset
+    }
+    return ListWords{ items: run.items_offset, count: run.count_offset, gap: gap, stride: stride }
+}
+
+/// Field `name` of the record `t`: its index and where it lies.
+fn (p: Plan).named_member(m: checked::Module, t: checked::Type, name: String) [2]u32!PlanFault {
+    let named: ?u32 = t.named_index()
+    if named == null {
+        return p.bad()
+    }
+    let index: ?u32 = field_named(m, try p.type_row(m, named), name)
+    if index == null {
+        return p.bad()
+    }
+    return [index, try p.member_offset(m, t, null, index)]
+}
+
+/// The run a list, map or handle map job walks.
+fn (p: Plan).item_run(m: checked::Module, j: DropJob) ItemRun!PlanFault {
+    let b: DropBook = p.cleanup
+    let parts: []DropPart = b.part_run(j.parts)
+    let t: checked::Type = j.ty.source
+    if parts.len() == 0 {
+        return p.bad()
+    }
+    var run = ItemRun{ child: parts[parts.len() - 1].child, .. }
+    if j.form == DropForm.List {
+        run.list = try p.list_words(m, t)
+        return run
+    }
+    if j.form == DropForm.HandleSlots {
+        let slots: [2]u32 = try p.named_member(m, t, "slots")
+        let storage: checked::Type = (try p.field_row(m, t, null, slots[0])).type
+        let shape: ?ListShape = try p.list_shape(m, storage)
+        if shape == null {
+            return p.bad()
+        }
+        let slot: checked::Type = shape.item.source
+        let handle: [2]u32 = try p.named_member(m, slot, "handle")
+        let handle_ty: checked::Type = (try p.field_row(m, slot, null, handle[0])).type
+        let handle_index: ?u32 = handle_ty.named_index()
+        if handle_index == null {
+            return p.bad()
+        }
+        let null_field: ?u32 = (try p.type_row(m, handle_index)).null_field
+        if null_field == null {
+            return p.bad()
+        }
+        run.list_offset = slots[1]
+        run.list = try p.list_words(m, storage)
+        run.live = RunLive.HandleSlots
+        run.used = (try p.named_member(m, t, "used"))[1]
+        run.generation = handle[1] + (try p.member_offset(m, handle_ty, null, null_field))
+        run.value = (try p.named_member(m, slot, "value"))[1]
+        return run
+    }
+    if j.form != DropForm.Map {
+        return p.bad()
+    }
+    let list: [2]u32 = try p.named_member(m, t, "list")
+    let table: [2]u32 = try p.named_member(m, t, "table")
+    let table_ty: checked::Type = (try p.field_row(m, t, null, table[0])).type
+    let dead: [2]u32 = try p.named_member(m, table_ty, "dead")
+    let holes: [2]u32 = try p.named_member(m, table_ty, "holes")
+    run.list_offset = list[1]
+    run.list = try p.list_words(m, (try p.field_row(m, t, null, list[0])).type)
+    run.live = RunLive.Table
+    run.dead_offset = table[1] + dead[1]
+    run.dead = try p.list_words(m, (try p.field_row(m, table_ty, null, dead[0])).type)
+    run.holes_offset = table[1] + holes[1]
+    run.fields = Run<DropPart>{ start: j.parts.start, count: j.parts.count - 1 }
+    return run
+}
+
+// Which cleanups free in place.
+
+/// Whether job `key`'s cleanup frees in place, not through the runner: a
+/// fixed shape of strings, boxes and plain-item backing freeing at most
+/// `DIRECT_FREES` blocks, with no written cleanup and no recursive type
+/// (the depth bound stops a cycle).
+fn (b: DropBook).direct(key: u32, depth: u32, frees: mut u32) bool {
+    if depth > DIRECT_DEPTH {
+        return false
+    }
+    let j: DropJob = b.jobs[usize(key)]
+    if j.cleanup != null {
+        return false
+    }
+    let parts: []DropPart = b.part_run(j.parts)
+    match j.form {
+        DropForm.Empty => return true
+        DropForm.Text => frees.* += 1
+        DropForm.List => {
+            if parts[0].child != null {
+                return false
+            }
+            frees.* += 1
+        }
+        DropForm.Optional => {
+            if !b.direct_child(parts[0].child, depth, mut frees) {
+                return false
+            }
+        }
+        DropForm.Result => {
+            for part in parts {
+                if !b.direct_child(part.child, depth, mut frees) {
+                    return false
+                }
+            }
+        }
+        DropForm.Record => {
+            if !b.direct_fields(parts, depth, mut frees) {
+                return false
+            }
+        }
+        DropForm.Variants => {
+            for arm in b.arm_run(j.arms) {
+                if !b.direct_fields(b.part_run(arm), depth, mut frees) {
+                    return false
+                }
+            }
+        }
+        // Tables, handle maps, arrays and gaps go through the runner.
+        _ => return false
+    }
+    return frees <= DIRECT_FREES
+}
+
+fn (b: DropBook).direct_child(child: ?u32, depth: u32, frees: mut u32) bool {
+    if child == null {
+        return true
+    }
+    return b.direct(child, depth + 1, mut frees)
+}
+
+fn (b: DropBook).direct_fields(parts: []DropPart, depth: u32, frees: mut u32) bool {
+    for part in parts {
+        let child: ?u32 = part.child
+        if part.boxed {
+            // The runner frees a detachable box before its children.
+            if child != null && b.jobs[usize(child)].boxed != null {
+                return false
+            }
+            frees.* += 1
+            if frees > DIRECT_FREES {
+                return false
+            }
+        }
+        if !b.direct_child(child, depth, mut frees) {
+            return false
+        }
+    }
+    return true
+}

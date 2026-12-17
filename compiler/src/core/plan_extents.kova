@@ -1,0 +1,311 @@
+//! Core's extents of an image's named types: a record's fields one after
+//! another, each at its alignment, a box taking a word; an enum's largest
+//! variant, then a tag word as wide as its alignment, at least four bytes;
+//! an array's items. These are the bytes a home of the type takes, which a
+//! C layout (`TypeDecl.layout`) differs from for an enum and what holds
+//! one. Realised once per image, each type after the types its fields hold
+//! by value, on an explicit stack: the nesting comes from the program.
+
+import kova_selfhost::checked
+import kova_selfhost::work
+
+const EXTENT_FRAME_BYTES: usize = 16
+const EXTENT_KEEP_BYTES: usize = 64 * 1024
+
+/// A named type's extent, as far as this port realises it.
+enum Realized {
+    Extent {
+        size: u64,
+        alignment: u64,
+    },
+    /// It has none: past the target's displacements, or a field with none.
+    None,
+    /// A form planning does not lay out, or a type containing one.
+    Unported,
+    /// Waiting for its by-value dependencies.
+    Active,
+}
+
+enum ExtentFrame {
+    Visit {
+        index: u32,
+    },
+    Finish {
+        index: u32,
+    },
+}
+
+/// The realised named types, by index.
+struct Extents {
+    known: Map<u32, Realized> = Map<u32, Realized>.new(),
+    open: work::Work<ExtentFrame>,
+}
+
+fn (p: mut Plan)->realize_extents(m: checked::Module) {
+    p.extents.known->clear()
+    p.extents.open->reset(EXTENT_FRAME_BYTES, EXTENT_KEEP_BYTES)
+    let image: ?checked::Image = m.image
+    if image == null {
+        return
+    }
+    for k in 0..<m.type_rows().len() {
+        p->realize(m, image.prefix_types + u32(k))
+    }
+    for row in m.prefix_type_rows() {
+        p->realize(m, row.slot)
+    }
+}
+
+/// Realise named type `first`, and before it each named type its fields
+/// hold by value.
+fn (p: mut Plan)->realize(m: checked::Module, first: u32) {
+    if p.extents.known.get(first) != null {
+        return
+    }
+    p.extents.open->push(ExtentFrame.Visit{ index: first })
+    for p.extents.open.len() != 0 {
+        let frame: ExtentFrame = p.extents.open->pop(0)
+        match frame {
+            ExtentFrame.Visit => p->visit_extent(m, frame.index)
+            ExtentFrame.Finish => {
+                let state: ?Realized = p.extents.known.get(frame.index)
+                if state != null {
+                    match state {
+                        Realized.Active => {
+                            let extent: Realized = p.named_extent(m, frame.index)
+                            p.extents.known->put(frame.index, extent)
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn (p: mut Plan)->visit_extent(m: checked::Module, index: u32) {
+    let state: ?Realized = p.extents.known.get(index)
+    if state != null {
+        match state {
+            Realized.Active => {
+                // A type that holds itself by value has no extent.
+                p.extents.known->put(index, Realized.None)
+            }
+            _ => {}
+        }
+        return
+    }
+    let decl: checked::TypeDecl!PlanFault = p.type_row(m, index)
+    if decl.error != null || decl.generic || !object_decl(decl) {
+        p.extents.known->put(index, Realized.Unported)
+        return
+    }
+    p.extents.known->put(index, Realized.Active)
+    p.extents.open->push(ExtentFrame.Finish{ index: index })
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null {
+        p->extent_dependencies(m, decl.fields)
+    } else {
+        for arm in m.variant_run(variants) {
+            p->extent_dependencies(m, arm.fields)
+        }
+    }
+}
+
+/// A box is a word, not a by-value dependency. Optionals and results hold
+/// their payloads inline, so both arms of a result are dependencies.
+fn (p: mut Plan)->extent_dependencies(m: checked::Module, fields: checked::Run<checked::Field>) {
+    for f in m.field_run(fields) {
+        if f.indirect_ || f.c_at != null {
+            continue
+        }
+        let t: checked::Type = f.type.base()
+        if t.is_union() {
+            p->visit_named_later(t.union_value().base())
+            p->visit_named_later(t.union_error())
+        } else {
+            p->visit_named_later(t)
+        }
+    }
+}
+
+fn (p: mut Plan)->visit_named_later(t: checked::Type) {
+    let named: ?u32 = t.named_index()
+    if named != null {
+        p.extents.open->push(ExtentFrame.Visit{ index: named })
+    }
+}
+
+/// The extent of named type `index`, its parts realised.
+fn (p: Plan).named_extent(m: checked::Module, index: u32) Realized {
+    let found: checked::TypeDecl!PlanFault = p.type_row(m, index)
+    if found.error != null {
+        return Realized.Unported
+    }
+    let decl: checked::TypeDecl = found
+    let count: ?u64 = decl.array
+    if count != null {
+        if count > u64(u32.MAX) {
+            return Realized.None
+        }
+        if decl.fields.count == 0 {
+            return Realized.Unported
+        }
+        let item: ?checked::Layout!PlanFault = p.field_extent(m, m.field_run(decl.fields)[0])
+        if item.error != null {
+            return Realized.Unported
+        }
+        if item == null || (item.size != 0 && count > MAX_EXTENT / item.size) {
+            return Realized.None
+        }
+        return Realized.Extent{ size: item.size * count, alignment: item.align }
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null {
+        return p.fields_extent(m, decl.fields, 1)
+    }
+    var size: u64 = 0
+    var alignment: u64 = 4
+    for arm in m.variant_run(variants) {
+        let x: Realized = p.fields_extent(m, arm.fields, 1)
+        match x {
+            Realized.Extent => {
+                if x.size > size {
+                    size = x.size
+                }
+                if x.alignment > alignment {
+                    alignment = x.alignment
+                }
+            }
+            _ => return x
+        }
+    }
+    return fit_extent(align_to(size, alignment) + alignment, alignment)
+}
+
+/// Fields laid out one after another, from alignment `least`.
+fn (p: Plan).fields_extent(
+    m: checked::Module,
+    fields: checked::Run<checked::Field>,
+    least: u64,
+) Realized {
+    var size: u64 = 0
+    var alignment: u64 = least
+    for f in m.field_run(fields) {
+        let x: ?checked::Layout!PlanFault = p.field_extent(m, f)
+        if x.error != null {
+            return Realized.Unported
+        }
+        if x == null {
+            return Realized.None
+        }
+        if x.align > alignment {
+            alignment = x.align
+        }
+        size = align_to(size, x.align) + x.size
+        if size > MAX_EXTENT {
+            return Realized.None
+        }
+    }
+    return fit_extent(size, alignment)
+}
+
+/// A core field's bytes: a box's address, or its value's. A C field
+/// uses the foreign record's layout instead.
+fn (p: Plan).field_extent(m: checked::Module, f: checked::Field) ?checked::Layout!PlanFault {
+    if f.c_at != null {
+        return null
+    }
+    if f.indirect_ {
+        return ValueLayout.Address.extent()
+    }
+    let layout: ?ValueLayout = try p.value_layout(m, checked::ValueType{ source: f.type, .. })
+    if layout == null {
+        return null
+    }
+    return layout.extent()
+}
+
+/// The bytes a value of `ty` takes where it is held.
+fn (p: Plan).held_extent(m: checked::Module, ty: checked::ValueType) checked::Layout!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, ty)
+    if layout == null {
+        return p.bad()
+    }
+    return layout.extent()
+}
+
+/// A tag occupies the last alignment unit of a tagged home.
+fn sum_tag_offset(bytes: checked::Layout) u32 {
+    return u32(bytes.size - bytes.align)
+}
+
+fn align_to(n: u64, alignment: u64) u64 {
+    return (n + alignment - 1) / alignment * alignment
+}
+
+fn fit_extent(size: u64, alignment: u64) Realized {
+    let aligned: u64 = align_to(size, alignment)
+    if aligned > MAX_EXTENT {
+        return Realized.None
+    }
+    return Realized.Extent{ size: aligned, alignment: alignment }
+}
+
+/// Field `index` of the record `ty`, or of its variant `arm`.
+fn (p: Plan).field_row(
+    m: checked::Module,
+    ty: checked::Type,
+    arm: ?u32,
+    index: u32,
+) checked::Field!PlanFault {
+    let named: ?u32 = ty.named_index()
+    if named == null {
+        return p.bad()
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let fields: checked::Run<checked::Field>
+    if arm == null {
+        fields = decl.fields
+    } else {
+        let variants: ?checked::Run<checked::Variant> = decl.variants
+        if variants == null || arm >= variants.count {
+            return p.bad()
+        }
+        fields = m.variant_run(variants)[usize(arm)].fields
+    }
+    if index >= fields.count {
+        return p.bad()
+    }
+    return m.field_run(fields)[usize(index)]
+}
+
+/// Where field `index` of the record `ty` (or its variant `arm`) lies:
+/// a C record's at its declared offset, any other after the fields
+/// before it, each at its alignment, a box taking a word.
+fn (p: Plan).member_offset(
+    m: checked::Module,
+    ty: checked::Type,
+    arm: ?u32,
+    index: u32,
+) u32!PlanFault {
+    let at: checked::Field = try p.field_row(m, ty, arm, index)
+    let foreign: ?checked::FieldOffset = at.c_at
+    if arm == null && foreign != null {
+        return u32(foreign.offset)
+    }
+    var end: u64 = 0
+    for k in 0..<(index + 1) {
+        let f: checked::Field = try p.field_row(m, ty, arm, k)
+        let extent: ?checked::Layout = try p.field_extent(m, f)
+        if extent == null {
+            return p.bad()
+        }
+        let offset: u64 = align_to(end, extent.align)
+        if k == index {
+            return u32(offset)
+        }
+        end = offset + extent.size
+    }
+    return p.bad()
+}

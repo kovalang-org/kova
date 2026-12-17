@@ -26,10 +26,11 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     }
     let receipt: bool = args[1] == "receipt"
     var lower = core::BodyLowering.new()
+    var cleanup = Cleanup{ plan: core::Plan.new(), lower: core::CleanupLowering.new() }
     var total = Tally{ .. }
     for dir in args[2..] {
         var tally = Tally{ .. }
-        try one(mut lower, dir, receipt, mut tally, io)
+        try one(mut lower, mut cleanup, dir, receipt, mut tally, io)
         try stdout::print("${dir}: ${tally.line()}\n", io)
         total->add(tally)
     }
@@ -114,12 +115,34 @@ fn (t: mut Tally)->add(other: Tally) {
 }
 
 /// A recorded pre-optimisation frame of lane 0: its receipt ordinal and the
-/// body key it names, with its variant; null for a generated entry.
+/// body key it names, with its variant; null for a generated entry, which
+/// has its internal name instead.
 struct Frame {
     ordinal: u32,
     key: ?String,
     /// The frame lowers the body itself, not a variant of it.
     base: bool,
+    /// A generated entry's scope and name.
+    scope: String = "",
+    name: String = "",
+}
+
+/// A recorded internal name's half: its bytes from hex.
+fn unhex(text: String) String {
+    var out = ""
+    var k: usize = 0
+    for k + 1 < text.len() {
+        out->push(u8(hex_digit(text[k]) * 16 + hex_digit(text[k + 1])))
+        k += 2
+    }
+    return out
+}
+
+fn hex_digit(c: u8) u32 {
+    if c >= 'a' {
+        return u32(c - 'a') + 10
+    }
+    return u32(c - '0')
 }
 
 /// The fields of a `graphs.tsv` row.
@@ -145,6 +168,7 @@ fn key_text(cols: []String, at: usize) String {
 
 fn one(
     lower: mut core::BodyLowering,
+    cleanup: mut Cleanup,
     dir: String,
     receipt: bool,
     tally: mut Tally,
@@ -182,13 +206,31 @@ fn one(
                 if ordinal == null {
                     panic("invalid graph row in ${dir}/graphs.tsv")
                 }
-                let key: ?String
                 if cols[7] == "generated" {
-                    key = null
+                    var scope: String = ""
+                    var name: String = ""
+                    for k, half in cols[9].split(":") {
+                        if k == 0 {
+                            scope = unhex(half)
+                        } else {
+                            name = unhex(half)
+                        }
+                    }
+                    frames->push(
+                        Frame{
+                            ordinal: ordinal,
+                            key: null,
+                            base: true,
+                            scope: own scope,
+                            name: own name,
+                        },
+                    )
                 } else {
-                    key = key_text(cols[0..], 3)
+                    let key: String = key_text(cols[0..], 3)
+                    frames->push(
+                        Frame{ ordinal: ordinal, key: own key, base: cols[9] == "base", .. },
+                    )
                 }
-                frames->push(Frame{ ordinal: ordinal, key: own key, base: cols[9] == "base" })
             }
         }
     }
@@ -203,11 +245,18 @@ fn one(
         add_function(m, row.function, row.slot, entries, mut by_key, mut targets)
     }
     let owners: List<core::EmptyOwnerLayout> = held_owners(m, index)
+    let book: Book = replay_book(mut cleanup.plan, m, options, index)
+    var saw_cleanup = false
     for frame in frames {
         tally.frames += 1
         let key: ?String = frame.key
+        if key == null && frame.scope == core::CLEANUP_SCOPE {
+            saw_cleanup = true
+            try cleanup->one_cleanup(m, book, targets, rows, frame, receipt, mut tally, dir, io)
+            continue
+        }
         if key == null {
-            tally->skip("generated entries (no checked body)")
+            tally->skip("generated entries other than cleanup (no checked body)")
             continue
         }
         if !frame.base {
@@ -305,27 +354,219 @@ fn one(
             lower.payload_rows(),
             lower.verified_index(),
         )
-        if !compared.found {
-            tally.unmatched += 1
-            try stdout::print(
-                "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal} UNMATCHED\n",
-                io,
-            )
-        } else if compared.first != null {
-            tally.differ += 1
-            let out: ?String = env::get("KOVA_SLICE_FRAME", io)
-            if out != null {
-                var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
-                try w->write(compared.written[0..<compared.written.len()], io)
-            }
-            try stdout::print(
-                "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
-                io,
-            )
-        } else {
-            tally.equal += 1
+        let what: String = "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal}"
+        try tally->compared(compared, what, io)
+    }
+    if receipt && !saw_cleanup {
+        if book.failed != null {
+            panic("${dir}: cleanup book: ${book.failed}")
+        }
+        if book.differs != null {
+            panic("${dir}: cleanup book: ${book.differs}")
         }
     }
+}
+
+/// Count a compared frame, naming it as `what` where it isn't equal.
+fn (tally: mut Tally)->compared(
+    compared: core::FrameComparison,
+    what: String,
+    io: std::Io,
+) !std::IoError {
+    if !compared.found {
+        tally.unmatched += 1
+        try stdout::print("${what} UNMATCHED\n", io)
+    } else if compared.first != null {
+        tally.differ += 1
+        let out: ?String = env::get("KOVA_SLICE_FRAME", io)
+        if out != null {
+            var w = try fs::FileWriter.open(out, fs::IfExists.Truncate, io)
+            try w->write(compared.written[0..<compared.written.len()], io)
+        }
+        try stdout::print("${what} DIFFERS at byte ${compared.first} of ${compared.bytes}\n", io)
+    } else {
+        tally.equal += 1
+    }
+}
+
+/// The cleanup entries' work area: the plan that books an image's cleanup
+/// recipes, and the lowering of their bodies.
+struct Cleanup {
+    plan: core::Plan,
+    lower: core::CleanupLowering,
+}
+
+/// An image's cleanup book, replayed from its recorded recipe rows.
+struct Book {
+    /// Why the book couldn't be replayed: its frames failed.
+    failed: ?String = null,
+    /// Where the replayed steps differ from the recorded ones: its frames
+    /// differ.
+    differs: ?String = null,
+    /// The runner's entry ordinal.
+    runner: ?u32 = null,
+    /// The recorded cleanup entries' ordinals, by name.
+    entries: Map<String, u32> = Map<String, u32>.new(),
+}
+
+/// Plan's cleanup book for `m`, from the recorded recipe rows: the type of
+/// each `drop` step not booked yet, in order, is planned as the first use
+/// that needs it, which books its children, and the replayed steps must
+/// equal the recorded ones. The bodies it gives are the port's own; the
+/// order the uses come in is the recording's, since Plan does not plan
+/// every body of these images yet.
+fn replay_book(
+    plan: mut core::Plan,
+    m: checked::Module,
+    options: seam::OptionsRow,
+    index: String,
+) Book {
+    var book = Book{ .. }
+    let scope: String = "(\"core cleanup\",\""
+    var recorded = List<String>.new()
+    for line in index.lines() {
+        if line.starts_with("cleanup-recipe\t0\t") {
+            let cols: List<String> = fields(line)
+            if cols.len() >= 4 && cols[3].starts_with(scope) && cols[3].ends_with("\")") {
+                recorded->push(cols[3][scope.len()..<(cols[3].len() - 2)].clone())
+            }
+        } else if line.starts_with("binding\t0\t") {
+            let cols: List<String> = fields(line)
+            // (ORDINAL,("core cleanup","NAME"),DIGEST)
+            if cols.len() >= 4 {
+                let row: String = cols[3]
+                var comma: usize = 0
+                for comma < row.len() && row[comma] != ',' {
+                    comma += 1
+                }
+                let ordinal: ?u32 = u32.parse(row[1..<comma])
+                let rest: String = row[(comma + 1)..].clone()
+                if ordinal != null && rest.starts_with(scope) {
+                    var end: usize = scope.len()
+                    for end < rest.len() && rest[end] != '"' {
+                        end += 1
+                    }
+                    book.entries->put(rest[scope.len()..<end].clone(), ordinal)
+                }
+            }
+        }
+    }
+    if recorded.len() == 0 {
+        if book.entries.len() != 0 {
+            book.failed = "cleanup bindings without recorded recipes"
+        }
+        return book
+    }
+    let runner: ?u32 = book.entries.get("run")
+    if runner == null {
+        book.failed = "cleanup entries without a recorded runner"
+        return book
+    }
+    var types = List<checked::ValueType>.new()
+    for name in recorded {
+        if !name.starts_with("drop.") {
+            continue
+        }
+        let ty: ?checked::ValueType = core::drop_step_type(m, name)
+        if ty == null {
+            book.failed = "cleanup steps whose type the image doesn't spell"
+            return book
+        }
+        types->push(ty)
+    }
+    let planned: !core::PlanFault = plan->plan_cleanups(m, plan_settings(options), types[0..])
+    if planned.error != null {
+        book.failed = "planning cleanup recipes: ${planned.error}"
+        return book
+    }
+    if book.entries.get("push") != runner + 1 {
+        book.differs = "push does not follow the runner"
+        return book
+    }
+    let steps: []core::DropStep = plan.cleanup.step_rows()
+    for k, name in recorded {
+        if k >= steps.len() || steps[k].name != name {
+            book.differs = "step ${k}: expected ${name}"
+            return book
+        }
+        if book.entries.get(name) != runner + 2 + u32(k) {
+            book.differs = "step ${k}: wrong recorded entry for ${name}"
+            return book
+        }
+    }
+    if steps.len() != recorded.len() {
+        book.differs = "${steps.len()} steps planned, ${recorded.len()} recorded"
+        return book
+    }
+    book.runner = runner
+    return book
+}
+
+/// The planning settings of the recorded options.
+fn plan_settings(o: seam::OptionsRow) core::PlanSettings {
+    return core::PlanSettings{
+        release: o.release,
+        trace: o.trace,
+        checks: o.checks,
+        sanitizer: o.sanitizer,
+        dev_operators: (o.settings & (u32(1) << seam::DEV_OPERATORS)) != 0,
+        transport: (o.settings & (u32(1) << seam::TRANSPORT)) != 0,
+        loop_text: (o.settings & (u32(1) << seam::LOOP_TEXT)) != 0,
+        system_link: o.system_link,
+        ..
+    }
+}
+
+/// A cleanup entry's frame: lowered from the replayed book and compared.
+fn (cleanup: mut Cleanup)->one_cleanup(
+    m: checked::Module,
+    book: Book,
+    targets: core::CallTargets,
+    rows: String,
+    frame: Frame,
+    receipt: bool,
+    tally: mut Tally,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    let what: String = "${dir}: cleanup ${frame.name} frame ${frame.ordinal}"
+    if book.failed != null {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: ${book.failed}\n", io)
+        return
+    }
+    if book.differs != null {
+        tally.differ += 1
+        try stdout::print("${what} DIFFERS: ${book.differs}\n", io)
+        return
+    }
+    let runner: ?u32 = book.runner
+    let ordinal: ?u32 = book.entries.get(frame.name)
+    if runner == null || ordinal == null || ordinal < runner {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: no replayed book or recorded entry\n", io)
+        return
+    }
+    let k: u32 = ordinal - runner
+    let lowered: !core::LowerFault = cleanup.lower->lower(cleanup.plan, m, k, runner, targets)
+    if lowered.error != null {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: ${lowered.error}\n", io)
+        return
+    }
+    if !receipt {
+        return
+    }
+    let compared: core::FrameComparison = core::compare_frame(
+        rows,
+        0,
+        frame.ordinal,
+        cleanup.lower.verified_graph(),
+        core::cleanup_signature(k),
+        cleanup.lower.payload_rows(),
+        cleanup.lower.verified_index(),
+    )
+    try tally->compared(compared, what, io)
 }
 
 /// The image's planning options, read apart so the file's bytes are held

@@ -283,6 +283,8 @@ pub struct Plan {
     output_input: ?checked::OccId = null,
     /// Recipes discovery enumerated without planning them, in order.
     discovery: List<String> = List<String>.new(),
+    /// Core's extents of the image's named types (`plan_extents.kova`).
+    extents: Extents,
     outlines: List<IteratorOutline> = List<IteratorOutline>.new(),
     transport: TransportPlans = TransportPlans{ .. },
     clones: ClonePlans = ClonePlans{ .. },
@@ -290,7 +292,11 @@ pub struct Plan {
 }
 
 pub fn Plan.new() Plan {
-    return Plan{ work: work::Work<ScanFrame>.new(), .. }
+    return Plan{
+        work: work::Work<ScanFrame>.new(),
+        extents: Extents{ open: work::Work<ExtentFrame>.new(), .. },
+        ..
+    }
 }
 
 pub fn (p: Plan).root_functions() []u32 in p {
@@ -476,6 +482,7 @@ fn (p: mut Plan)->reset(m: checked::Module, settings: PlanSettings) {
         p.prefix_types->put(row.slot, u32(i))
     }
     p.work->reset(SCAN_FRAME_BYTES, SCAN_KEEP_BYTES)
+    p->realize_extents(m)
 }
 
 /// The function in `slot`: a local row, or a std row the image carries.
@@ -841,7 +848,7 @@ const INTERFACE_BYTES: u64 = 16
 /// `size` rounded up to `alignment`, as a home; null past the target's
 /// displacements.
 fn fit_home(size: u64, alignment: u64) ?ValueLayout {
-    let aligned: u64 = (size + alignment - 1) / alignment * alignment
+    let aligned: u64 = align_to(size, alignment)
     if aligned > MAX_EXTENT {
         return null
     }
@@ -860,8 +867,8 @@ enum Niche implements std::Equality {
 
 /// The layout of a value of `ty`, null where it has none (too large for the
 /// target). A layout this port does not derive is `PlanForm.Layout`. Each
-/// wrapper (`?`, `!`, a place) recurses once; records take their extent
-/// from the checked declaration.
+/// wrapper (`?`, `!`, a place) recurses once; named homes use the image's
+/// realised core extents.
 fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!PlanFault {
     var mode: checked::Mode = ty.mode
     if mode == checked::Mode.WritePlaceSuccess && !ty.source.is_union() {
@@ -932,11 +939,18 @@ fn (p: Plan).value_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayo
         // A view of a record or array is the address of its storage.
         return try p.stored_address(m, source)
     }
-    let extent: ?checked::Layout = decl.layout
-    if extent == null {
-        return p.bad()
+    let realized: ?Realized = p.extents.known.get(named)
+    if realized != null {
+        match realized {
+            Realized.Extent => {
+                return ValueLayout.Home{ size: realized.size, alignment: realized.alignment }
+            }
+            Realized.None => return null
+            Realized.Active => return p.bad()
+            Realized.Unported => {}
+        }
     }
-    return fit_home(extent.size, extent.align)
+    return p.unported(PlanForm.Layout)
 }
 
 /// The address of a stored `source`: null where the stored value has no
@@ -1087,7 +1101,7 @@ fn (p: Plan).result_layout(m: checked::Module, ty: checked::ValueType) ?ValueLay
     if b.size > size {
         size = b.size
     }
-    return fit_home((size + alignment - 1) / alignment * alignment + alignment, alignment)
+    return fit_home(align_to(size, alignment) + alignment, alignment)
 }
 
 /// The reason a value without a layout gives: a place, else its size,
@@ -1131,9 +1145,12 @@ fn (p: Plan).layout_gap(m: checked::Module, value: checked::ValueType) GapReason
         return p.unported(PlanForm.Layout)
     }
     let decl: checked::TypeDecl = try p.type_row(m, named)
-    let extent: ?checked::Layout = decl.layout
-    if extent != null && extent.size > MAX_EXTENT {
-        return GapReason.ValueLimit
+    let realized: ?Realized = p.extents.known.get(named)
+    if realized != null {
+        match realized {
+            Realized.None => return GapReason.ValueLimit
+            _ => {}
+        }
     }
     if decl.array != null {
         return GapReason.ValueLayoutArray

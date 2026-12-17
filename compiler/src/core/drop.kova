@@ -161,6 +161,22 @@ pub fn (b: DropBook).entry_count() usize {
     return 2 + b.steps.len()
 }
 
+/// Plan, for `m` alone, the cleanup of each of `types` in order, with every
+/// job it reaches: the book a build that first needs them in this order
+/// keeps. A receipt replays a recorded book's order with it.
+pub fn (p: mut Plan)->plan_cleanups(
+    m: checked::Module,
+    settings: PlanSettings,
+    types: []checked::ValueType,
+) !PlanFault {
+    p->reset(m, settings)
+    for ty in types {
+        if !try p->require_drop(m, ty) {
+            return p.bad()
+        }
+    }
+}
+
 /// A use site's cleanup of `ty`: planned, with every job it reaches; false
 /// where one of them has no recipe. A value that owns nothing needs none.
 fn (p: mut Plan)->require_drop(m: checked::Module, ty: checked::ValueType) bool!PlanFault {
@@ -447,16 +463,16 @@ fn (p: mut Plan)->drop_recipe(
 /// An array's or an item run's items: each item's job, unless the run is
 /// empty.
 fn (p: mut Plan)->drop_run(m: checked::Module, ty: checked::ValueType) DropForm!PlanFault {
-    let run: ?RunShape = try p.run_shape(m, ty)
+    let run: ?RunLayout = try p.run_layout(m, ty)
     if run == null {
         return DropForm.Gap
     }
     // An inline array of length zero has no child cleanup to reach. A
     // nonempty array of zero-byte items can still own cleanups.
-    if run.empty {
+    if run.inline_count == 0 {
         return DropForm.Empty
     }
-    if !run.strided || !try p.needs_drop(m, run.item) {
+    if run.stride == null || !try p.needs_drop(m, run.item) {
         return DropForm.Gap
     }
     p->drop_part(DropPart{ ty: run.item, .. })
@@ -613,47 +629,6 @@ fn (p: Plan).list_item(m: checked::Module, decl: checked::TypeDecl) ?checked::Ty
         return null
     }
     return (try p.type_row(m, pointer)).pointee
-}
-
-/// A contiguous run's items: their type, whether they have a stride, and
-/// whether the run is an inline array of none.
-struct RunShape {
-    item: checked::ValueType,
-    strided: bool,
-    empty: bool,
-}
-
-/// The run an array or item run holds, null where it has none.
-fn (p: Plan).run_shape(m: checked::Module, ty: checked::ValueType) ?RunShape!PlanFault {
-    if try p.value_layout(m, ty) == null {
-        return null
-    }
-    if ty.source == checked::STRING {
-        return RunShape{
-            item: checked::ValueType{ source: checked::TYPE_U8, .. },
-            strided: true,
-            empty: false,
-        }
-    }
-    let named: ?u32 = ty.source.named_index()
-    if named == null {
-        return null
-    }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    let count: ?u64 = decl.array
-    if count != null {
-        let item = checked::ValueType{ source: m.field_run(decl.fields)[0].type, .. }
-        return RunShape{ item: item, strided: true, empty: count == 0 }
-    }
-    let list: ?ListShape = try p.list_shape(m, ty.source)
-    if list == null {
-        return null
-    }
-    return RunShape{
-        item: list.item,
-        strided: try p.value_layout(m, list.item) != null,
-        empty: false,
-    }
 }
 
 fn field_named(m: checked::Module, decl: checked::TypeDecl, name: String) ?u32 {
@@ -860,6 +835,113 @@ fn (p: Plan).spell_type(m: checked::Module, out: mut String, t: checked::Type) {
     let bytes: []u8 = m.text(identity)
     out->append("${bytes.len()}:")
     out->append(String.over(bytes))
+}
+
+/// The type a job's step name spells after its role (`drop_name`), or null
+/// where it names no type of `m`: how a receipt reads a recorded book.
+pub fn drop_step_type(m: checked::Module, name: []u8) ?checked::ValueType {
+    var at: usize = 0
+    for at < name.len() && name[at] != '.' {
+        at += 1
+    }
+    let mode_start: usize = at + 1
+    at = mode_start
+    for at < name.len() && name[at] != '.' {
+        at += 1
+    }
+    if at >= name.len() {
+        return null
+    }
+    var mode: ?checked::Mode = null
+    for candidate in checked::MODES {
+        if mode_name(candidate).bytes() == name[mode_start..<at] {
+            mode = candidate
+        }
+    }
+    if mode == null {
+        return null
+    }
+    at += 1
+    let source: ?checked::Type = spelled_type(m, name, mut at)
+    if source == null || at != name.len() {
+        return null
+    }
+    return checked::ValueType{ source: source, mode: mode }
+}
+
+/// The type `spell_type` wrote at `at` in `text`, moving `at` past it.
+fn spelled_type(m: checked::Module, text: []u8, at: mut usize) ?checked::Type {
+    var optionals: u32 = 0
+    for at < text.len() && text[at] == '?' {
+        optionals += 1
+        at.* += 1
+    }
+    let t: ?checked::Type
+    if at < text.len() && text[at] == '!' {
+        at.* += 1
+        let value: ?checked::Type = spelled_type(m, text, mut at)
+        let err: ?checked::Type = spelled_type(m, text, mut at)
+        if value == null || err == null || err.named_index() == null || value.is_union() {
+            return null
+        }
+        t = value.error_union(err)
+    } else {
+        t = spelled_name(m, text, mut at)
+    }
+    if t == null {
+        return null
+    }
+    var out: checked::Type = t
+    for _ in 0..<optionals {
+        out = out.optional()
+    }
+    return out
+}
+
+/// A built-in's (`B`) or a declared type's length-prefixed name.
+fn spelled_name(m: checked::Module, text: []u8, at: mut usize) ?checked::Type {
+    let builtin: bool = at < text.len() && text[at] == 'B'
+    if builtin {
+        at.* += 1
+    }
+    var n: usize = 0
+    var digits: usize = 0
+    for at < text.len() && text[at] >= '0' && text[at] <= '9' {
+        n = n * 10 + usize(text[at] - '0')
+        at.* += 1
+        digits += 1
+    }
+    if digits == 0 || at >= text.len() || text[at] != ':' || text.len() - at - 1 < n {
+        return null
+    }
+    let start: usize = at + 1
+    at.* = start + n
+    let spelled: []u8 = text[start..<(start + n)]
+    if builtin {
+        for k, known in BUILTIN_NAMES {
+            if known.bytes() == spelled {
+                return checked::Type.of_word(u64(k))
+            }
+        }
+        return null
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return null
+    }
+    for k, row in m.type_rows() {
+        let identity: ?checked::Text = row.identity
+        if identity != null && m.text(identity) == spelled {
+            return checked::Type.of_named(image.prefix_types + u32(k))
+        }
+    }
+    for row in m.prefix_type_rows() {
+        let identity: ?checked::Text = row.row.identity
+        if identity != null && m.text(identity) == spelled {
+            return checked::Type.of_named(row.slot)
+        }
+    }
+    return null
 }
 
 /// `t` in a discovery recipe: its identity, else its name.

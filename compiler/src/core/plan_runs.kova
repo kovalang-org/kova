@@ -7,26 +7,61 @@
 import std
 import kova_selfhost::checked
 
-/// A run's items and how they are held.
+/// A contiguous run's item type, stride and backing. A descriptor can
+/// be counted or viewed even when its item's layout is not realised.
 struct RunLayout {
     item: checked::ValueType,
-    strided: bool,
-    /// Items in place in an inline array, rather than behind a descriptor.
-    inline_: bool,
+    stride: ?u32,
+    /// The item count of an inline array, null for a descriptor.
+    inline_count: ?u64 = null,
+    /// Byte offsets in a descriptor.
+    items_offset: u32 = 0,
+    count_offset: u32 = 0,
 }
 
 /// The run a value of `ty` holds; null where it holds none.
 fn (p: Plan).run_layout(m: checked::Module, ty: checked::ValueType) ?RunLayout!PlanFault {
-    if ty.source.is_optional() || ty.source.is_union() {
+    if ty.source.is_optional() || ty.source.is_union() || try p.value_layout(m, ty) == null {
         return null
     }
-    let shape: ?RunShape = try p.run_shape(m, ty)
-    if shape == null {
-        return null
+    if ty.source == checked::STRING {
+        return RunLayout{
+            item: checked::ValueType{ source: checked::TYPE_U8, .. },
+            stride: 1,
+            count_offset: 8,
+            ..
+        }
     }
     let named: ?u32 = ty.source.named_index()
-    let inline_: bool = named != null && (try p.type_row(m, named)).array != null
-    return RunLayout{ item: shape.item, strided: shape.strided, inline_: inline_ }
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let count: ?u64 = decl.array
+    if count != null {
+        let item = checked::ValueType{ source: m.field_run(decl.fields)[0].type, .. }
+        return RunLayout{ item: item, stride: try p.run_stride(m, item), inline_count: count, .. }
+    }
+    let words: ?checked::ListFields = decl.list
+    let list: ?ListShape = try p.list_shape(m, ty.source)
+    if words == null || list == null {
+        return null
+    }
+    return RunLayout{
+        item: list.item,
+        stride: try p.run_stride(m, list.item),
+        items_offset: try p.member_offset(m, ty.source, null, words.items),
+        count_offset: try p.member_offset(m, ty.source, null, words.count),
+        ..
+    }
+}
+
+fn (p: Plan).run_stride(m: checked::Module, item: checked::ValueType) ?u32!PlanFault {
+    let layout: ?ValueLayout = try p.value_layout(m, item)
+    if layout == null {
+        return null
+    }
+    return u32(layout.extent().size)
 }
 
 /// What an expression does with the run it reads.
@@ -69,7 +104,7 @@ fn (p: mut Plan)->run_operand(
         p->gap(s, id, GapReason.ContiguousRunLayout)
         return
     }
-    if !run.strided && (use == RunUse.Index || use == RunUse.Slice) {
+    if run.stride == null && (use == RunUse.Index || use == RunUse.Slice) {
         p->gap(s, id, GapReason.ContiguousRunItemLayout)
     }
     if use != RunUse.Index && use != RunUse.Length {
@@ -83,7 +118,7 @@ fn (p: mut Plan)->run_operand(
         )
         if (
             dest == null
-            || dest.inline_
+            || dest.inline_count != null
             || dest.item.source != run.item.source
             || dest.item.mode != run.item.mode
         ) {
@@ -144,11 +179,11 @@ fn (p: mut Plan)->iteration(
     if run == null {
         p->gap(s, id, GapReason.BuiltInIterationLayout)
     } else {
-        if !run.strided {
+        if run.stride == null {
             p->gap(s, id, GapReason.IterationItemLayout)
         }
         if (
-            run.inline_
+            run.inline_count != null
             && operand.backing == checked::Backing.Place
             && !inline_place(rows, s.facts, operand.place)
             && !try p.place_read(m, s, checked::OccId{ index: c.next }, ReadRoute.Run)
@@ -167,7 +202,7 @@ fn (p: mut Plan)->iteration(
             )
             if (
                 slice == null
-                || slice.inline_
+                || slice.inline_count != null
                 || slice.item.source != run.item.source
                 || slice.item.mode != run.item.mode
             ) {
@@ -249,8 +284,8 @@ fn (p: mut Plan)->run_copy(
     if (
         from == null
         || to == null
-        || !from.strided
-        || !to.strided
+        || from.stride == null
+        || to.stride == null
         || from.item.source != to.item.source
         || from.item.mode != to.item.mode
     ) {
