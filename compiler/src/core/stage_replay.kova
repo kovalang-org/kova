@@ -33,6 +33,10 @@ pub struct StageOutcome {
     /// different one (a specialised copy), and was verified without
     /// Plan's bindings: every rule but a call's binding shape.
     pub local: bool = false,
+    /// A call of the output names a prototype row the input's frame doesn't
+    /// hold, a spliced callee's own, which the replay doesn't translate:
+    /// the output's rows are not written.
+    pub untranslated: bool = false,
 }
 
 /// The owners one body's stage replays reuse: the pre-opt frame, the
@@ -178,6 +182,58 @@ fn (r: mut StageReplay)->bind_calls() {
 /// the pass changes it, its output is verified as a pass's output and its
 /// rows are `rows()`.
 fn (r: mut StageReplay)->run(input: []u8, pre_opt: bool, pass: mut StagePass) StageOutcome {
+    var outcome: StageOutcome = r->load(input, pre_opt)
+    if outcome.fault != null {
+        return outcome
+    }
+    outcome.changed = pass->apply(
+        r.current.g,
+        mut r.current.payloads,
+        mut r.current.ix,
+        r.current.sig.inputs,
+        mut r.out,
+    )
+    return r->check_output(outcome)
+}
+
+/// A pass that also reads the signature and the call prototypes of the
+/// body it rewrites.
+pub interface CallsPass {
+    fn (s: mut Self)->apply(
+        g: Graph,
+        p: mut Payloads,
+        ix: mut Index,
+        sig: Signature,
+        calls: VerifyInputs,
+        out: mut Graph,
+    ) bool
+}
+
+/// `run` for a pass that reads the body's call prototypes.
+fn (r: mut StageReplay)->run_with_calls(
+    input: []u8,
+    pre_opt: bool,
+    pass: mut CallsPass,
+) StageOutcome {
+    var outcome: StageOutcome = r->load(input, pre_opt)
+    if outcome.fault != null {
+        return outcome
+    }
+    outcome.changed = pass->apply(
+        r.current.g,
+        mut r.current.payloads,
+        mut r.current.ix,
+        r.current.sig,
+        r.current.inputs,
+        mut r.out,
+    )
+    return r->check_output(outcome)
+}
+
+/// Read the body's graph at `input` as `run` reads a stage's input, without
+/// running a pass: `graph()` and the readers after it see it. The outcome
+/// holds the input's fault, if any.
+fn (r: mut StageReplay)->load(input: []u8, pre_opt: bool) StageOutcome {
     var outcome = StageOutcome{ .. }
     reset_column(mut r.written.bytes, 1)
     if pre_opt {
@@ -192,25 +248,53 @@ fn (r: mut StageReplay)->run(input: []u8, pre_opt: bool, pass: mut StagePass) St
         )
         if verified.error != null {
             outcome.fault = verified.error
-            return outcome
         }
     } else {
         r.current->read_stage(input, r.pre)
         let bad: ?Fault = r.current.ix->index(r.current.g, r.current.payloads, r.current.sig.inputs)
         if bad != null {
             outcome.fault = bad
-            return outcome
         }
     }
-    outcome.changed = pass->apply(
-        r.current.g,
-        mut r.current.payloads,
-        mut r.current.ix,
-        r.current.sig.inputs,
-        mut r.out,
-    )
-    if !outcome.changed {
-        return outcome
+    return outcome
+}
+
+/// The graph a stage replay or `StageTape.load` read last, and its
+/// payloads, index, signature, later result lanes and verifier inputs.
+pub fn (r: StageReplay).graph() Graph in r {
+    return r.current.g
+}
+
+pub fn (r: StageReplay).payloads() Payloads in r {
+    return r.current.payloads
+}
+
+pub fn (r: StageReplay).index() Index in r {
+    return r.current.ix
+}
+
+pub fn (r: StageReplay).signature() Signature {
+    return r.current.sig
+}
+
+pub fn (r: StageReplay).result_lanes() []Lane in r {
+    return r.current.results[0..<r.current.results.len()]
+}
+
+pub fn (r: StageReplay).calls() VerifyInputs in r {
+    return r.current.inputs
+}
+
+/// The layout answers of the lane's pre-opt frames.
+pub fn (r: StageReplay).lane_layouts() RecordedLayouts in r {
+    return r.layouts
+}
+
+/// Verify a changed output as a pass's output and write its rows.
+fn (r: mut StageReplay)->check_output(outcome: StageOutcome) StageOutcome {
+    var out: StageOutcome = outcome
+    if !out.changed {
+        return out
     }
     r.current.inputs.rules.after_pass = true
     r->bind_calls()
@@ -229,17 +313,33 @@ fn (r: mut StageReplay)->run(input: []u8, pre_opt: bool, pass: mut StagePass) St
             r.current.results[0..<r.current.results.len()],
             mut r.check,
         )
-        outcome.local = true
+        out.local = true
         if local.error != null {
-            outcome.fault = local.error
-            outcome.output_fault = true
+            out.fault = local.error
+            out.output_fault = true
         }
     } else if checked.error != null {
-        outcome.fault = checked.error
-        outcome.output_fault = true
+        out.fault = checked.error
+        out.output_fault = true
+    }
+    for row in r.out.inst_rows() {
+        let op: Op = row.op
+        var call: ?CallId = null
+        match op {
+            Op.CallIndirect => call = op.call
+            Op.ForeignCall => call = op.call
+            _ => {}
+        }
+        if call != null {
+            let prototype: ?u32 = r.current.payloads.call(call).prototype
+            if prototype != null && usize(prototype) >= r.current.prototypes.len() {
+                out.untranslated = true
+                return out
+            }
+        }
     }
     r.written->graph_rows(r.out, r.current.payloads, r.current)
-    return outcome
+    return out
 }
 
 /// The rows of the last changed output, as a later stage's frame part.

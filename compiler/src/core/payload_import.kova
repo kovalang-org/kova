@@ -1,0 +1,193 @@
+//! Copy rows from one body's payload store into another: a retained
+//! variant's compact copy of a finished graph, and a splice of that copy
+//! into a caller. Operands go through a `Remap`; a call keeps its callee and
+//! its prototype index, which names a row of the table the reader supplies.
+
+/// The map that keeps every value and block.
+pub struct SameIds implements Remap {}
+
+pub fn (_: SameIds).value(v: ValueId) ValueId {
+    return v
+}
+
+pub fn (_: SameIds).block(b: BlockId) BlockId {
+    return b
+}
+
+pub fn (p: mut Payloads)->import_data(from: Payloads, run: Run<u8>) Run<u8> {
+    return p->add_data(from.data(run))
+}
+
+pub fn (p: mut Payloads)->import_values(from: Payloads, run: Run<ValueId>, m: Remap) Run<ValueId> {
+    var out = List<ValueId>.new()
+    for v in from.values(run) {
+        out->push(m.value(v))
+    }
+    return p->add_values(out[0..<out.len()])
+}
+
+fn (p: mut Payloads)->import_targets(from: Payloads, run: Run<BlockId>, m: Remap) Run<BlockId> {
+    var out = List<BlockId>.new()
+    for b in from.edges(run) {
+        out->push(m.block(b))
+    }
+    return p->add_targets(out[0..<out.len()])
+}
+
+pub fn (p: mut Payloads)->import_site(from: Payloads, id: SiteId) SiteId {
+    let row: Site = from.site(id)
+    var copy: Site = row
+    copy.file = p->import_data(from, row.file)
+    return p->add_site(copy)
+}
+
+fn (p: mut Payloads)->import_static(from: Payloads, id: StaticId) StaticId {
+    let row: StaticRow = from.static_data(id)
+    let bytes: Run<u8> = p->import_data(from, row.bytes)
+    var texts = List<StaticText>.new()
+    for text in from.static_texts(row.texts) {
+        texts->push(StaticText{ offset: text.offset, bytes: p->import_data(from, text.bytes) })
+    }
+    let run: Run<StaticText> = p->add_texts(texts[0..<texts.len()])
+    return p->add_static(StaticRow{ bytes: bytes, alignment: row.alignment, texts: run })
+}
+
+/// Call row `id` of `from`, its arguments through `m`.
+pub fn (p: mut Payloads)->import_call(from: Payloads, id: CallId, m: Remap) CallId {
+    let row: CallRow = from.call(id)
+    let args: Run<ValueId> = p->import_values(from, row.args, m)
+    let site: ?SiteId = row.site
+    let copied: ?SiteId
+    if site != null {
+        copied = p->import_site(from, site)
+    } else {
+        copied = null
+    }
+    return p->add_call(
+        CallRow{ callee: row.callee, args: args, prototype: row.prototype, site: copied },
+    )
+}
+
+/// `op`, an operation of `from`'s body, with its operands through `m` and
+/// its payloads copied into this store.
+pub fn (p: mut Payloads)->import_op(from: Payloads, op: Op, m: Remap) Op {
+    let inline: Op = op.map_inline(m)
+    match inline {
+        Op.CallIndirect => {
+            return Op.CallIndirect{ code: inline.code, call: p->import_call(from, inline.call, m) }
+        }
+        Op.RuntimeCall => return Op.RuntimeCall{ call: p->import_call(from, inline.call, m) }
+        Op.ForeignCall => return Op.ForeignCall{ call: p->import_call(from, inline.call, m) }
+        Op.Call => return Op.Call{ call: p->import_call(from, inline.call, m) }
+        Op.DataAddr => return Op.DataAddr{ bytes: p->import_data(from, inline.bytes) }
+        Op.StaticAddr => return Op.StaticAddr{ data: p->import_static(from, inline.data) }
+        _ => return inline
+    }
+}
+
+/// Panic row `id` of `from`, its operands through `m`.
+pub fn (p: mut Payloads)->import_panic(from: Payloads, id: PanicId, m: Remap) PanicId {
+    let row: PanicRow = from.panic_payload(id)
+    let site: SiteId = p->import_site(from, row.site)
+    let reason: PanicReason = row.reason
+    var out: PanicReason = reason.mapped(m)
+    match reason {
+        PanicReason.Message => out = PanicReason.Message{ text: p->import_data(from, reason.text) }
+        PanicReason.InlineMessage => {
+            out = PanicReason.InlineMessage{
+                text: p->import_data(from, reason.text),
+                name: p->import_data(from, reason.name),
+                caller: p->import_site(from, reason.caller),
+            }
+        }
+        _ => {}
+    }
+    return p->add_panic(PanicRow{ site: site, reason: out })
+}
+
+/// `term`, a terminator of `from`'s body, with its operands and successors
+/// through `m` and its payloads copied into this store.
+pub fn (p: mut Payloads)->import_term(from: Payloads, term: Term, m: Remap) Term {
+    match term {
+        Term.Jump => {
+            return Term.Jump{ to: m.block(term.to), args: p->import_values(from, term.args, m) }
+        }
+        Term.Branch => {
+            return Term.Branch{
+                cond: m.value(term.cond),
+                yes: m.block(term.yes),
+                no: m.block(term.no),
+            }
+        }
+        Term.Switch => {
+            return Term.Switch{
+                value: m.value(term.value),
+                keys: p->add_keys(from.switch_keys(term.keys)),
+                targets: p->import_targets(from, term.targets, m),
+            }
+        }
+        Term.Check => {
+            return Term.Check{
+                pred: p->add_check(from.check(term.pred).mapped(m)),
+                success: m.block(term.success),
+                failure: m.block(term.failure),
+                fatal: term.fatal,
+            }
+        }
+        Term.Ret => {
+            let value: ?ValueId = term.value
+            if value == null {
+                return term
+            }
+            return Term.Ret{ value: m.value(value) }
+        }
+        Term.RetLanes => return Term.RetLanes{ values: p->import_values(from, term.values, m) }
+        Term.Panic => return Term.Panic{ payload: p->import_panic(from, term.payload, m) }
+    }
+}
+
+/// Write into `out`, with its payloads in `q`, a copy of this graph whose
+/// payloads are in `p`: the same rows and IDs, and only the payloads they
+/// name.
+pub fn (g: Graph).copy_into(p: Payloads, out: mut Graph, q: mut Payloads) {
+    out->reset()
+    q->reset()
+    out.lanes->append(g.lane_rows())
+    for b in g.block_rows() {
+        var row = Basic{ insts: b.insts, params: b.params, .. }
+        let term: ?Term = b.term
+        if term != null {
+            row.term = q->import_term(p, term, SameIds{})
+        }
+        out.blocks->push(row)
+    }
+    out.insts->clear()
+    for inst in g.inst_rows() {
+        out.insts->push(Inst{ result: inst.result, op: q->import_op(p, inst.op, SameIds{}) })
+    }
+    out.live_insts = out.insts.len()
+    out.slots->append(g.slot_rows())
+    out.items->append(g.item_rows())
+    out.homes->append(g.home_rows())
+    out.projections->append(g.projection_rows())
+    for access in g.access_rows() {
+        out.access_lines->push(
+            AccessLine{ inst: access.inst, site: q->import_site(p, access.site) },
+        )
+    }
+    out.sanitizer = g.sanitizer
+    let trace: Trace = g.trace
+    out.trace = trace
+    match trace {
+        Trace.Linked => {
+            let name: ?Run<u8> = trace.name
+            if name != null {
+                out.trace = Trace.Linked{ name: q->import_data(p, name) }
+            }
+        }
+        _ => {}
+    }
+    out.checked = g.checked
+    out.compact_copies = g.compact_copies
+    out.snapshot_copies = g.snapshot_copies
+}

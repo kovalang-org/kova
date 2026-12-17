@@ -27,6 +27,9 @@ pub struct TapeStage {
     /// The body and variant, numbered from 0 in the capture: a new number
     /// at each pre-opt frame, for what a replay keeps per body.
     pub body: u32,
+    /// The plan entry the body is, from the lane's `entry` rows; null for a
+    /// body Plan lists no entry for.
+    pub entry: ?u32,
     /// The body and variant in words, for messages.
     pub name: String,
     pub stage: String,
@@ -53,6 +56,19 @@ pub struct StageTape {
     /// The latest body number of each body and variant's key.
     keys: Map<String, u32>,
     bodies: List<TapeBody>,
+    /// Plan's entries by the key of their body.
+    entries: Map<String, u32>,
+}
+
+/// A `graphs.tsv` row: a recorded optimiser stage, or another row, its
+/// tab-separated fields.
+pub enum TapeRow {
+    Stage {
+        stage: TapeStage,
+    },
+    Other {
+        fields: List<String>,
+    },
 }
 
 fn frame_key(lane: u32, ordinal: u32) u64 {
@@ -92,6 +108,7 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
         configs: Map<u32, Config>.new(),
         keys: Map<String, u32>.new(),
         bodies: List<TapeBody>.new(),
+        entries: Map<String, u32>.new(),
     }
 }
 
@@ -99,6 +116,20 @@ pub fn StageTape.new(label: own String, tsv: own String, rows: own String) Stage
 /// specialised copies on the way are noted in `replay`, which starts the
 /// capture's lane at the first call.
 pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
+    for {
+        let row: ?TapeRow = t->next_row(mut replay)
+        match row {
+            null => return null
+            TapeRow.Stage => return row.stage
+            TapeRow.Other => {}
+        }
+    }
+}
+
+/// The next row that is no pre-opt frame, or null at the end: a recorded
+/// stage, or one of the lane's other rows (plan, resolver, variant and
+/// admission rows), as `next` notes them.
+pub fn (t: mut StageTape)->next_row(replay: mut StageReplay) ?TapeRow {
     if t.at == 0 {
         replay->begin_lane()
     }
@@ -110,10 +141,19 @@ pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
         let fields: List<String> = own read
         if fields.len() == 4 && fields[0] == "copy-created" {
             note_copy(fields[3], mut replay)
-            continue
+            return TapeRow.Other{ fields: own fields }
+        }
+        if fields.len() >= 11 && fields[0] == "entry" {
+            let number: ?u32 = u32.parse(fields[3])
+            if number != null {
+                t.entries->put(
+                    "${fields[1]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}\t${fields[10]}",
+                    number,
+                )
+            }
         }
         if fields.len() < 12 || fields[0] != "graph" {
-            continue
+            return TapeRow.Other{ fields: own fields }
         }
         let lane: u32 = u32.parse(fields[1]) ?? 0
         let ordinal: u32 = u32.parse(fields[2]) ?? 0
@@ -139,6 +179,7 @@ pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
             lane: lane,
             ordinal: ordinal,
             body: body,
+            entry: t.entries.get(key),
             name: "${fields[3]} ${fields[4]} ${fields[5]}..${fields[6]} ${fields[7]} ${fields[8]} ${fields[9]}",
             stage: stage.clone(),
             status: status.clone(),
@@ -152,7 +193,7 @@ pub fn (t: mut StageTape)->next(replay: mut StageReplay) ?TapeStage {
         if status == "edited" {
             t.bodies[usize(body)].last = ordinal
         }
-        return out
+        return TapeRow.Stage{ stage: own out }
     }
 }
 
@@ -229,6 +270,16 @@ fn (t: StageTape).part(lane: u32, ordinal: u32) FramePart {
     return part
 }
 
+/// The part of the frame at `lane` and `ordinal`, if the rows hold one: a
+/// digest row's neutral words.
+pub fn (t: StageTape).frame(lane: u32, ordinal: u32) ?[]u8 in t {
+    let part: ?FramePart = t.frames.get(frame_key(lane, ordinal))
+    if part == null {
+        return null
+    }
+    return t.rows[part.start..<part.end]
+}
+
 /// The stage's recorded rows: empty when it left its input unchanged.
 pub fn (t: StageTape).recorded(s: TapeStage) []u8 in t {
     let part: FramePart = t.part(s.lane, s.ordinal)
@@ -247,12 +298,38 @@ pub fn (t: StageTape).replay(
     return replay->run(t.rows[input.start..<input.end], input.kind == 0, mut pass)
 }
 
+/// `replay` for a pass that reads the body's call prototypes.
+pub fn (t: StageTape).replay_calls(
+    replay: mut StageReplay,
+    s: TapeStage,
+    pass: mut CallsPass,
+) StageOutcome {
+    let pre: FramePart = t.part(s.lane, s.pre)
+    let input: FramePart = t.part(s.lane, s.input)
+    replay->begin_body(t.rows[pre.start..<pre.end])
+    return replay->run_with_calls(t.rows[input.start..<input.end], input.kind == 0, mut pass)
+}
+
+/// Read the latest graph of the body of `s` into `replay`, as the stage
+/// after the last one the tape returned would see it, for its readers
+/// (`StageReplay.graph`). The outcome holds the graph's fault, if any.
+pub fn (t: StageTape).load(replay: mut StageReplay, s: TapeStage) StageOutcome {
+    let known: TapeBody = t.bodies[usize(s.body)]
+    let pre: FramePart = t.part(s.lane, known.pre)
+    let input: FramePart = t.part(s.lane, known.last)
+    replay->begin_body(t.rows[pre.start..<pre.end])
+    return replay->load(t.rows[input.start..<input.end], input.kind == 0)
+}
+
 /// How a replayed stage disagrees with the recording, or empty when it
 /// agrees: its input faulted, or its output differs from the recorded
 /// rows, edits where the recording didn't or fails the verifier.
 pub fn (t: StageTape).mismatch(replay: StageReplay, s: TapeStage, outcome: StageOutcome) String {
     if outcome.fault != null && !outcome.output_fault {
         return "input fault: ${replay.describe(outcome)}"
+    }
+    if outcome.untranslated {
+        return "a call of the output names a prototype row of a spliced callee's frame, which the replay doesn't translate"
     }
     if s.status == "edited" {
         if !outcome.changed {

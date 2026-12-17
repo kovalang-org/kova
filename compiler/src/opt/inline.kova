@@ -1,0 +1,2293 @@
+//! inline: splice retained variants into a release caller. Every call is
+//! priced against the frozen caller, then the cheapest sites draw on the
+//! caller's growth caps first. A claimed call's callee is copied into new
+//! blocks, the call's block continuing in a suffix whose parameters are the
+//! call's results. A spliced body whose actuals reveal code at a call of
+//! its own is planned again inside the splice, from the same caps.
+//!
+//! An `Inline` owns the pass's work lists and reuses them across bodies.
+//! Cuts, call arguments and shapes are rows of its own lists, named by
+//! index; a variant is borrowed from the `Store` only between the
+//! resolver's calls, which may add to it.
+
+import std
+import std::math
+import std::mem
+import kova_selfhost::core
+
+/// A splice inside a splice is planned this deep at most.
+const MAX_DEPTH: u32 = 32
+
+/// A constant native code address: what a call may splice.
+pub enum Code implements std::Equality, std::Hash {
+    Entry {
+        id: u32,
+    },
+    Closure {
+        id: u32,
+    },
+    Outline {
+        id: u32,
+    },
+}
+
+pub fn Code.of(op: core::Op) ?Code {
+    match op {
+        Op.EntryAddr => return Code.Entry{ id: op.ordinal }
+        Op.ClosureAddr => return Code.Closure{ id: op.ordinal }
+        Op.OutlineAddr => return Code.Outline{ id: op.ordinal }
+        _ => return null
+    }
+}
+
+/// The operation that takes this code's address.
+pub fn (c: Code).address() core::Op {
+    match c {
+        Code.Entry => return Op.EntryAddr{ ordinal: c.id }
+        Code.Closure => return Op.ClosureAddr{ ordinal: c.id }
+        Code.Outline => return Op.OutlineAddr{ ordinal: c.id }
+    }
+}
+
+/// `entry:3`, as graph receipts write it.
+pub fn (c: Code).text() String {
+    match c {
+        Code.Entry => return "entry:${c.id}"
+        Code.Closure => return "closure:${c.id}"
+        Code.Outline => return "outline:${c.id}"
+    }
+}
+
+/// A release copy of a callee for one code argument: `lane` of `callee`'s
+/// parameters is known to be `code`.
+pub struct CopyKey implements std::Equality {
+    pub callee: u32,
+    pub lane: core::ValueId,
+    pub code: Code,
+}
+
+/// `(3,1,entry:2)`, as graph receipts write it.
+pub fn (k: CopyKey).text() String {
+    return "(${k.callee},${k.lane.index},${k.code.text()})"
+}
+
+/// What the pass asks of the image being optimised: the variants calls may
+/// splice, the calls' and bodies' facts, and where its decisions go.
+pub interface Resolver {
+    /// The variant of `callee` a call may splice, null if none: it builds
+    /// the callee first when it isn't built. `once`: the call may splice a
+    /// body the program calls only there, at any size.
+    fn (r: mut Self)->resolve(callee: Code, once: bool, store: mut Store) ?VariantId
+    /// One admission decision, in decision order.
+    fn (r: mut Self)->admission(row: Admission)
+    /// The body being optimised.
+    fn (r: Self).target() Code
+    /// The program calls private entry `entry` from one site and reaches it
+    /// no other way.
+    fn (r: Self).called_once(entry: u32) bool
+    /// Whether the body being optimised is an iterator's producer, or a
+    /// copy of one.
+    fn (r: Self).own_producer() bool
+    /// Private entry `entry`'s parameters that take code it calls.
+    fn (r: Self).code_params(entry: u32, out: mut List<core::ValueId>)
+    /// Whether the image makes release copies for known code arguments.
+    fn (r: Self).specialising() bool
+    /// The private entry of the copy `key` names, null if none is made.
+    fn (r: mut Self)->specialise(key: CopyKey, store: mut Store) ?u32
+    /// The key of the copy being optimised, if the body is one.
+    fn (r: Self).copy_key() ?CopyKey
+    /// Record the parameters of the body being optimised that a copy may
+    /// fix (`specialise::eligible`).
+    fn (r: mut Self)->eligible(lanes: []core::ValueId)
+    /// The array storage of the checked type `ty` holds at its address.
+    fn (r: Self).array(ty: core::TypeKey) ?core::ArrayLayout
+}
+
+/// The facts of the body being optimised a splice reads.
+pub struct Caller implements std::Equality {
+    /// Its input values: its formals, then its inherited site.
+    pub inputs: u32,
+    pub formals: u32,
+    pub foreign: bool = false,
+}
+
+/// Placement rules a release build can turn off (`inline.recursive`,
+/// `inline.called-once`). With `recursive`, a body that calls itself
+/// directly also splices a large callee at a call that passes a snapshot's
+/// address: its recursion is its hot loop, and the memory pass can then
+/// read the lanes the callee reads from the snapshot's source.
+pub struct Rules implements std::Equality {
+    pub recursive: bool = false,
+    pub once: bool = false,
+}
+
+pub struct InlineCounts implements std::Equality {
+    pub calls: u32 = 0,
+    pub spliced: u32 = 0,
+    pub placement: u32 = 0,
+    pub growth: u32 = 0,
+    pub blocks_added: u64 = 0,
+    pub insts_added: u64 = 0,
+    pub slot_bytes: u64 = 0,
+}
+
+/// What one caller may still splice.
+pub struct Budget implements std::Equality {
+    pub insts: u64 = 4096,
+    pub blocks: u64 = 512,
+    pub slots: u64 = 4096,
+}
+
+fn (b: Budget).text() String {
+    return "(${b.insts},${b.blocks},${b.slots})"
+}
+
+/// Cheapest class first (a splice that adds no instructions and no frame
+/// bytes, then one in a loop), then the rest, then a large one on a loop's
+/// rare side that must keep its caller's size.
+pub enum Class implements std::Equality {
+    Shrinks,
+    Hot,
+    Cold,
+    Keep,
+}
+
+fn (c: Class).order() u8 {
+    match c {
+        Class.Shrinks => return 0
+        Class.Hot => return 1
+        Class.Cold => return 2
+        Class.Keep => return 3
+    }
+}
+
+fn (c: Class).name() String {
+    match c {
+        Class.Shrinks => return "shrinks"
+        Class.Hot => return "hot"
+        Class.Cold => return "cold"
+        Class.Keep => return "keep"
+    }
+}
+
+/// Where an admission decision was made: a call of the caller, or a call
+/// of a spliced body (`cut`, the caller's call it is spliced at, `depth`
+/// splices deep).
+pub enum Where implements std::Equality {
+    Call {
+        block: core::BlockId,
+        inst: u32,
+    },
+    Nested {
+        cut: u32,
+        depth: u32,
+        block: core::BlockId,
+        inst: u32,
+    },
+}
+
+pub enum Reason implements std::Equality {
+    /// No splicable variant.
+    Candidate,
+    Arguments,
+    Placement,
+    Admitted,
+    Budget,
+}
+
+fn (r: Reason).name() String {
+    match r {
+        Reason.Candidate => return "candidate"
+        Reason.Arguments => return "arguments"
+        Reason.Placement => return "placement"
+        Reason.Admitted => return "admitted"
+        Reason.Budget => return "budget"
+    }
+}
+
+/// An admission's price, in the caller's instructions, and the budget left
+/// after the claim.
+pub enum Cost implements std::Equality {
+    None,
+    Price {
+        insts: i64,
+    },
+    Ranked {
+        class: Class,
+        rank: u32,
+        growth: i64,
+    },
+    Claimed {
+        class: Class,
+        rank: u32,
+        growth: i64,
+        left: Budget,
+    },
+    Nested {
+        insts: i64,
+        left: Budget,
+    },
+}
+
+pub struct Admission implements std::Equality {
+    pub at: Where,
+    pub target: Code,
+    pub variant: ?VariantId,
+    pub reason: Reason,
+    pub cost: Cost,
+}
+
+/// The decision as a graph receipt writes it after the caller's name:
+/// `(3,5),entry:1,0,"admitted",(hot,3,198,(3896,510,4096))`.
+pub fn (a: Admission).text() String {
+    let at: Where = a.at
+    let out: String
+    match at {
+        Where.Call => out = "(${at.block.index},${at.inst})"
+        Where.Nested => out = "(${at.cut},${at.depth},${at.block.index},${at.inst})"
+    }
+    let variant: ?VariantId = a.variant
+    let number: String
+    if variant != null {
+        number = "${variant.index}"
+    } else {
+        number = "null"
+    }
+    let cost: Cost = a.cost
+    let price: String
+    match cost {
+        Cost.None => price = "()"
+        Cost.Price => price = "${cost.insts}"
+        Cost.Ranked => price = "(${cost.class.name()},${cost.rank},${cost.growth})"
+        Cost.Claimed => {
+            price = "(${cost.class.name()},${cost.rank},${cost.growth},${cost.left.text()})"
+        }
+        Cost.Nested => price = "(${cost.insts},${cost.left.text()})"
+    }
+    return "${out},${a.target.text()},${number},\"${a.reason.name()}\",${price}"
+}
+
+/// A call's prototype as admission compares it with a callee's: rows of
+/// `Inline.lanes`.
+struct CallShape {
+    params: core::Run<Lane>,
+    result: ?Lane,
+    results: core::Run<Lane>,
+    foreign: bool,
+}
+
+/// A call a splice may replace. Its arguments are a run of `Inline.args`,
+/// in the IDs of the graph the call is in; its site is in the caller's
+/// payload store.
+struct Call {
+    target: Code,
+    args: core::Run<ValueId>,
+    site: ?core::SiteId,
+    /// An indirect call's prototype, a row of `Inline.shapes`.
+    shape: ?u32,
+}
+
+/// A splice: the call at `inst` of `block` (in the IDs of the graph it is
+/// in) and the variant it splices; then where its blocks begin and its
+/// caller continues, and the splices and redirected calls planned inside
+/// it, runs of `Inline.cuts` and `Inline.redirects`.
+struct Cut {
+    block: BlockId,
+    inst: u32,
+    variant: VariantId,
+    call: Call,
+    entry: BlockId = BlockId{ index: UNSET },
+    suffix: BlockId = BlockId{ index: UNSET },
+    hot: bool = false,
+    children: core::Run<Cut> = core::Run<Cut>{ .. },
+    redirects: core::Run<Redirect> = core::Run<Redirect>{ .. },
+}
+
+struct Redirect {
+    inst: u32,
+    callee: u32,
+}
+
+struct Site {
+    cut: Cut,
+    class: Class,
+    growth: i64,
+    rank: u32,
+}
+
+/// The values of one graph on the splice path: the caller's (level 0), or
+/// a spliced variant's, whose formals are its call's arguments one level
+/// out.
+struct Frame {
+    variant: VariantId,
+    args: core::Run<ValueId>,
+}
+
+/// A level's loop nesting, measured only once a hot band fills.
+struct LoopRank {
+    outer_hot: bool = false,
+    measured: bool = false,
+    depths: List<u16> = List<u16>.new(),
+}
+
+/// What a splice may make private of a caller's slot (`Homes`).
+struct Place implements std::Equality, std::Hash {
+    slot: u32,
+    offset: u32,
+    width: u8,
+}
+
+/// A literal written once to a place, or `many` writes.
+struct Written {
+    value: ?u64,
+}
+
+/// The caller's frame slots: words read and written directly, and how many
+/// other uses (call arguments, stored or returned addresses) each has.
+struct Homes {
+    roots: List<u32> = List<u32>.new(),
+    /// The byte offset into its slot of an address `roots` names, or UNSET.
+    offsets: List<u32> = List<u32>.new(),
+    words: List<u32> = List<u32>.new(),
+    escapes: List<u32> = List<u32>.new(),
+    /// The literal a slot's bytes at an offset and width hold, where the
+    /// caller writes them once, with a literal.
+    literals: Map<Place, Written> = Map<Place, Written>.new(),
+}
+
+/// A splice in a loop and the block its claim is made in.
+struct Heat {
+    level: usize,
+    block: BlockId,
+    hot: bool,
+}
+
+/// A call of a spliced variant that a nested splice may take.
+struct Pending {
+    block: BlockId,
+    inst: u32,
+    hot: bool,
+}
+
+/// The block maps of one splice: a value of the variant to the caller's,
+/// a block to where it begins or, for an instruction's checked block, where
+/// it ends.
+struct SpliceMap implements core::Remap {
+    values: List<ValueId> = List<ValueId>.new(),
+    heads: List<BlockId> = List<BlockId>.new(),
+    tails: List<BlockId> = List<BlockId>.new(),
+    ends: bool = false,
+}
+
+fn (m: SpliceMap).value(v: ValueId) ValueId {
+    let out: ValueId = m.values[usize(v.index)]
+    if out.index == UNSET {
+        panic("a spliced value used before the splice bound it")
+    }
+    return out
+}
+
+fn (m: SpliceMap).block(b: BlockId) BlockId {
+    let out: BlockId
+    if m.ends {
+        out = m.tails[usize(b.index)]
+    } else {
+        out = m.heads[usize(b.index)]
+    }
+    if out.index == UNSET {
+        panic("a spliced block used before the splice placed it")
+    }
+    return out
+}
+
+pub struct Inline {
+    args: List<ValueId> = List<ValueId>.new(),
+    lanes: List<Lane> = List<Lane>.new(),
+    shapes: List<CallShape> = List<CallShape>.new(),
+    sites: List<Site> = List<Site>.new(),
+    doubtful: List<usize> = List<usize>.new(),
+    /// The caller's claimed cuts first, in block rank order, then the
+    /// splices planned inside them.
+    cuts: List<Cut> = List<Cut>.new(),
+    top: usize = 0,
+    redirects: List<Redirect> = List<Redirect>.new(),
+    frames: List<Frame> = List<Frame>.new(),
+    /// The index of each spliced variant on the planning path, by level.
+    indexes: List<Index> = List<Index>.new(),
+    ranks: List<LoopRank> = List<LoopRank>.new(),
+    homes: Homes = Homes{ .. },
+    params: List<ValueId> = List<ValueId>.new(),
+    operands: List<ValueId> = List<ValueId>.new(),
+}
+
+pub fn Inline.new() Inline {
+    return Inline{ .. }
+}
+
+/// Splice what `resolver` admits into `g`, indexed by `ix`, its payloads
+/// in `p` and its calls' prototype rows `calls.prototypes`, writing the
+/// result into `out`. Returns whether a call was spliced.
+pub fn (s: mut Inline)->run(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    caller: Caller,
+    calls: core::VerifyInputs,
+    store: mut Store,
+    resolver: mut Resolver,
+    rules: Rules,
+    out: mut core::Graph,
+    counts: mut InlineCounts,
+) bool {
+    s.args->clear()
+    s.lanes->clear()
+    s.shapes->clear()
+    s.sites->clear()
+    s.doubtful->clear()
+    s.cuts->clear()
+    s.top = 0
+    s.redirects->clear()
+    s.frames->clear()
+    s.ranks->clear()
+    let trace: core::Trace = g.trace
+    match trace {
+        core::Trace.None => {}
+        _ => return false
+    }
+    if caller.foreign || g.sanitizer != core::Sanitizer.None {
+        return false
+    }
+    var any = false
+    for inst in g.inst_rows() {
+        if s->call_at(g, p, ix, calls, inst.op) != null {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return false
+    }
+    s.args->clear()
+    s.lanes->clear()
+    s.shapes->clear()
+    s.frames->push(Frame{ variant: VariantId{ index: UNSET }, args: core::Run<ValueId>{ .. } })
+    s.ranks->push(LoopRank{ .. })
+    let loops: List<bool> = loop_blocks(g, p, ix)
+    let wrapper: bool = within_small(g)
+    var recursion = Recursion{ on: rules.recursive, .. }
+    // A body spliced at its only call grows its caller without bound: only
+    // into a caller no other call splices (one past the large size, or one
+    // called once itself), so a small caller stays small for its callers.
+    var own_once = false
+    let me: Code = resolver.target()
+    match me {
+        Code.Entry => own_once = resolver.called_once(me.id)
+        _ => {}
+    }
+    let single: bool = rules.once && (!within_large(g) || own_once)
+    // An iterator's producer between the small and large sizes keeps its
+    // size for a large splice on a loop's rare side: its consumers splice
+    // it so its loop and their body run as one, and past the large size it
+    // would stay a call.
+    let keeps: bool = within_large(g) && !wrapper && resolver.own_producer()
+    s->find_homes(g, p, ix)
+    for b in ix.rpo() {
+        let hot: bool = loops.len() != 0 && loops[usize(b.index)]
+        let basic: Basic = g.basic(b)
+        for at in usize(basic.insts.start)..<basic.insts.end() {
+            let op: Op = g.inst_rows()[at].op
+            let found: ?Call = s->call_at(g, p, ix, calls, op)
+            if found == null {
+                continue
+            }
+            let call: Call = found
+            counts.calls += 1
+            let here = Where.Call{ block: b, inst: u32(at) }
+            let callee: ?VariantId = s.candidate(
+                call,
+                single && hot,
+                g,
+                ix,
+                mut store,
+                mut resolver,
+            )
+            if callee == null {
+                resolver->admission(
+                    Admission{
+                        at: here,
+                        target: call.target,
+                        variant: null,
+                        reason: Reason.Candidate,
+                        cost: Cost.None,
+                    },
+                )
+                continue
+            }
+            let price: i64 = s.price(call, g, ix, store, callee, true)
+            let v: Variant = store.variant(callee)
+            let is_small: bool = priced_small(price, v)
+            let spliced_once: bool = single && hot && call.splices_once(v, resolver)
+            let class: Class
+            if price <= 0 && v.slot_bytes == 0 {
+                class = Class.Shrinks
+            } else if hot {
+                class = Class.Hot
+            } else {
+                class = Class.Cold
+            }
+            if (
+                !is_small
+                && !spliced_once
+                && !(
+                    priced_large(price, v)
+                    && (
+                        hot
+                        || (wrapper && b == core::ENTRY)
+                        || recursion->admits(g, p, ix, resolver, s.call_args(call))
+                    )
+                )
+            ) {
+                counts.placement += 1
+                resolver->admission(
+                    Admission{
+                        at: here,
+                        target: call.target,
+                        variant: callee,
+                        reason: Reason.Placement,
+                        cost: Cost.Price{ insts: price },
+                    },
+                )
+                continue
+            }
+            if keeps && hot && !is_small && !spliced_once {
+                s.doubtful->push(s.sites.len())
+            }
+            s.sites->push(
+                Site{
+                    cut: Cut{ block: b, inst: u32(at), variant: callee, call: call, hot: hot, .. },
+                    class: class,
+                    growth: price,
+                    rank: rank_of(ix, b),
+                },
+            )
+        }
+    }
+    if s.doubtful.len() != 0 {
+        let rare: List<bool> = rare_blocks(g, p, ix)
+        for k in s.doubtful {
+            if rare[usize(s.sites[k].cut.block.index)] {
+                s.sites[k].class = Class.Keep
+            }
+        }
+    }
+    // Every site is a distinct instruction: the order is total.
+    s.sites->sort_by(fn(x: Site, y: Site) bool {
+        if x.class != y.class {
+            return x.class.order() < y.class.order()
+        }
+        if x.growth != y.growth {
+            return x.growth < y.growth
+        }
+        if x.rank != y.rank {
+            return x.rank < y.rank
+        }
+        return x.cut.inst < y.cut.inst
+    })
+    var budget = Budget{ .. }
+    // The caller's size once the claimed splices are in and the passes
+    // after them have run: its instructions grow by each splice's price,
+    // its blocks by the callee's less the one it continues in.
+    var insts = i64(g.inst_rows().len())
+    var blocks: usize = g.block_rows().len()
+    for k in 0..<s.sites.len() {
+        let site: Site = s.sites[k]
+        let v: Variant = store.variant(site.cut.variant)
+        let grown: usize = blocks + v.blocks() - 1
+        let here = Where.Call{ block: site.cut.block, inst: site.cut.inst }
+        // These come last: a caller the others took past the large size
+        // has nothing to keep.
+        if (
+            site.class == Class.Keep
+            && insts <= i64(LARGE_OPS)
+            && blocks <= LARGE_BLOCKS
+            && (insts + site.growth > i64(LARGE_OPS) || grown > LARGE_BLOCKS)
+        ) {
+            counts.placement += 1
+            resolver->admission(
+                Admission{
+                    at: here,
+                    target: site.cut.call.target,
+                    variant: site.cut.variant,
+                    reason: Reason.Placement,
+                    cost: Cost.Ranked{ class: site.class, rank: site.rank, growth: site.growth },
+                },
+            )
+            continue
+        }
+        let heat = Heat{
+            level: 0,
+            block: site.cut.block,
+            hot: site.cut.hot && site.class != Class.Keep,
+        }
+        let claimed: bool = s->claim(
+            mut budget,
+            site.cut.variant,
+            p,
+            site.cut.call.site,
+            site.growth,
+            heat,
+            g,
+            mut ix,
+            mut store,
+            mut counts,
+        )
+        let reason: Reason
+        if claimed {
+            reason = Reason.Admitted
+        } else {
+            reason = Reason.Budget
+        }
+        resolver->admission(
+            Admission{
+                at: here,
+                target: site.cut.call.target,
+                variant: site.cut.variant,
+                reason: reason,
+                cost: Cost.Claimed{
+                    class: site.class,
+                    rank: site.rank,
+                    growth: site.growth,
+                    left: budget,
+                },
+            },
+        )
+        if !claimed {
+            counts.growth += 1
+            continue
+        }
+        s.cuts->push(site.cut)
+        counts.spliced += 1
+        insts += site.growth
+        blocks = grown
+    }
+    if s.cuts.len() == 0 {
+        return false
+    }
+    s.top = s.cuts.len()
+    var ranked = List<u32>.filled(g.block_rows().len(), UNSET)
+    for b in ix.rpo() {
+        ranked[usize(b.index)] = rank_of(ix, b)
+    }
+    s.cuts->sort_by(fn(x: Cut, y: Cut) bool {
+        if x.block != y.block {
+            return ranked[usize(x.block.index)] < ranked[usize(y.block.index)]
+        }
+        return x.inst < y.inst
+    })
+    if resolver.specialising() {
+        for k in 0..<s.top {
+            s->reconsider(
+                k,
+                0,
+                0,
+                g,
+                mut p,
+                mut ix,
+                mut store,
+                mut resolver,
+                mut budget,
+                mut counts,
+            )
+        }
+    }
+    s->emit(g, mut p, ix, caller, store, mut out)
+    return true
+}
+
+fn (s: Inline).call_args(call: Call) []ValueId in s {
+    return s.args[usize(call.args.start)..<call.args.end()]
+}
+
+/// The call at `op` of the caller, if it may splice anything.
+fn (s: mut Inline)->call_at(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    calls: core::VerifyInputs,
+    op: Op,
+) ?Call {
+    match op {
+        Op.Call => {
+            let row: core::CallRow = p.call(op.call)
+            let args: core::Run<ValueId> = s->keep_args(p.values(row.args))
+            return Call{
+                target: Code.Entry{ id: row.callee },
+                args: args,
+                site: row.site,
+                shape: null,
+            }
+        }
+        Op.CallIndirect => {
+            let row: core::CallRow = p.call(op.call)
+            let prototype: ?u32 = row.prototype
+            if prototype == null {
+                return null
+            }
+            let shape: core::Shape = calls.shapes.shape(calls.prototypes[usize(prototype)])
+            if shape.foreign {
+                return null
+            }
+            let address: ?Op = ix.op(g, op.code)
+            if address == null {
+                return null
+            }
+            let code: ?Code = Code.of(address)
+            if code == null {
+                return null
+            }
+            let args: core::Run<ValueId> = s->keep_args(p.values(row.args))
+            return Call{
+                target: code,
+                args: args,
+                site: row.site,
+                shape: s->keep_shape(calls.shapes, shape),
+            }
+        }
+        _ => return null
+    }
+}
+
+fn (s: mut Inline)->keep_args(values: []ValueId) core::Run<ValueId> {
+    let start = u32(s.args.len())
+    s.args->append(values)
+    return core::Run<ValueId>{ start: start, count: u32(values.len()) }
+}
+
+fn (s: mut Inline)->keep_shape(shapes: core::Prototypes, shape: core::Shape) u32 {
+    let params = u32(s.lanes.len())
+    s.lanes->append(shapes.param_lanes(shape))
+    let results = u32(s.lanes.len())
+    s.lanes->append(shapes.result_lanes(shape))
+    let id = u32(s.shapes.len())
+    s.shapes->push(
+        CallShape{
+            params: core::Run<Lane>{ start: params, count: shape.params.count },
+            result: shape.result,
+            results: core::Run<Lane>{ start: results, count: shape.results.count },
+            foreign: shape.foreign,
+        },
+    )
+    return id
+}
+
+fn (s: Inline).same_shape(id: u32, v: Variant) bool {
+    let shape: CallShape = s.shapes[usize(id)]
+    if shape.foreign || shape.result != v.result {
+        return false
+    }
+    let params: []Lane = s.lanes[usize(shape.params.start)..<shape.params.end()]
+    let results: []Lane = s.lanes[usize(shape.results.start)..<shape.results.end()]
+    return params == v.params[0..<v.params.len()] && results == v.results[0..<v.results.len()]
+}
+
+/// The callee's variant if this call may splice it at all.
+fn (s: Inline).candidate(
+    call: Call,
+    once: bool,
+    g: Graph,
+    ix: Index,
+    store: mut Store,
+    resolver: mut Resolver,
+) ?VariantId {
+    let found: ?VariantId = resolver->resolve(call.target, once, mut store)
+    if found == null {
+        return null
+    }
+    let callee: VariantId = found
+    // A variant on the splice path must not be grafted into itself.
+    for level in 1..<s.frames.len() {
+        if s.frames[level].variant == callee {
+            return null
+        }
+    }
+    let shape: ?u32 = call.shape
+    if shape != null && !s.same_shape(shape, store.variant(callee)) {
+        return null
+    }
+    if !s.fits_arguments(callee, call, g, ix, store, resolver) {
+        return null
+    }
+    return callee
+}
+
+/// Where value `v` of level `level` comes from: a formal of a spliced
+/// variant is its call's argument one level out.
+fn (s: Inline).origin(level: usize, v: ValueId) Source {
+    var at: usize = level
+    var value: ValueId = v
+    for at > 0 && value.index < s.frames[at].args.count {
+        value = s.args[usize(s.frames[at].args.start + value.index)]
+        at -= 1
+    }
+    return Source{ level: at, value: value }
+}
+
+struct Source {
+    level: usize,
+    value: ValueId,
+}
+
+/// The operation defining `v` at its origin.
+fn (s: Inline).defined_at(level: usize, v: ValueId, g: Graph, ix: Index, store: Store) ?Op {
+    let from: Source = s.origin(level, v)
+    if from.level == 0 {
+        return ix.op(g, from.value)
+    }
+    let variant: Variant = store.variant(s.frames[from.level].variant)
+    return s.indexes[from.level - 1].op(variant.g, from.value)
+}
+
+fn (s: Inline).code(level: usize, v: ValueId, g: Graph, ix: Index, store: Store) ?Code {
+    let op: ?Op = s.defined_at(level, v, g, ix, store)
+    if op == null {
+        return null
+    }
+    return Code.of(op)
+}
+
+/// A receipt on an incoming array is checked by its guard and operands.
+/// Spliced onto a caller's slot, it must also match that slot's stored
+/// layout: the slot may hold a record, a wider array or no record at all.
+fn (s: Inline).fits_arguments(
+    callee: VariantId,
+    call: Call,
+    g: Graph,
+    ix: Index,
+    store: Store,
+    resolver: Resolver,
+) bool {
+    let level: usize = s.frames.len() - 1
+    let v: Variant = store.variant(callee)
+    for check in v.arrays {
+        let arg: ValueId = s.args[usize(call.args.start + check.formal)]
+        let from: Source = s.origin(level, arg)
+        let op: ?Op = s.defined_at(level, arg, g, ix, store)
+        match op {
+            Op.SlotAddr => {
+                let slot: core::SlotRow
+                if from.level == 0 {
+                    slot = g.slot_rows()[usize(op.slot.index)]
+                } else {
+                    slot = (
+                        store.variant(s.frames[from.level].variant).g.slot_rows()[usize(
+                            op.slot.index
+                        )]
+                    )
+                }
+                let layout: ?core::ArrayLayout = resolver.array(
+                    core::TypeKey{ source: slot.stored, mode: slot.mode },
+                )
+                if (
+                    layout == null
+                    || layout.count != check.count
+                    || layout.stride != check.stride
+                    || u64(check.count) * u64(check.stride) > u64(slot.size)
+                ) {
+                    return false
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return true
+}
+
+fn priced_small(price: i64, v: Variant) bool {
+    return price <= i64(SMALL_OPS) && v.blocks() <= SMALL_BLOCKS
+}
+
+fn priced_large(price: i64, v: Variant) bool {
+    return price <= i64(LARGE_OPS) && v.blocks() <= LARGE_BLOCKS
+}
+
+/// A direct call to a body past the large size that the program calls
+/// nowhere else: splicing it leaves the program's code the same size, and
+/// closes its homes.
+fn (call: Call).splices_once(v: Variant, resolver: Resolver) bool {
+    if call.shape != null || within_large(v.g) {
+        return false
+    }
+    let target: Code = call.target
+    match target {
+        Code.Entry => return resolver.called_once(target.id)
+        _ => return false
+    }
+}
+
+/// What a splice leaves in the caller once the passes after it have run:
+/// the variant's instructions less the call and its argument moves, and
+/// less the words read and written through each argument or result home
+/// the splice makes private, on both sides of the call. `homes`: price the
+/// caller's own slots (a call of the caller, not of a splice).
+fn (s: Inline).price(
+    call: Call,
+    g: Graph,
+    ix: Index,
+    store: Store,
+    callee: VariantId,
+    homes: bool,
+) i64 {
+    let v: Variant = store.variant(callee)
+    let args: []ValueId = s.call_args(call)
+    var removed = i64(1 + args.len())
+    if homes {
+        let h: Homes = s.homes
+        for i, arg in args {
+            let slot: ?u32 = h.root(arg)
+            if slot == null {
+                continue
+            }
+            if i < v.homes.len() {
+                removed += i64(v.homes[i])
+            }
+            // The caller's own reads and writes go too once this call is
+            // the slot's only other use.
+            if h.escapes[usize(slot)] == 1 {
+                removed += i64(h.words[usize(slot)])
+            }
+        }
+        // Arms a literal actual decides go with their tests.
+        for t in v.tests {
+            if usize(t.formal) >= args.len() {
+                continue
+            }
+            let value: ?u64 = h.literal(g, ix, t, args[usize(t.formal)])
+            if value != null {
+                removed += i64(v.removed(t, value))
+            }
+        }
+    }
+    return i64(v.insts()) - removed
+}
+
+fn (h: Homes).root(v: ValueId) ?u32 {
+    if usize(v.index) >= h.roots.len() || h.roots[usize(v.index)] == UNSET {
+        return null
+    }
+    return h.roots[usize(v.index)]
+}
+
+/// The literal a test's subject holds at this call, if any.
+fn (h: Homes).literal(g: Graph, ix: Index, t: FormalTest, arg: ValueId) ?u64 {
+    let offset: ?u32 = t.offset
+    if offset == null {
+        return ix.constant(g, arg)
+    }
+    let slot: ?u32 = h.root(arg)
+    if slot == null {
+        return null
+    }
+    let base: u32 = h.offsets[usize(arg.index)]
+    if base == UNSET {
+        return null
+    }
+    let at: u64 = u64(base) + u64(offset)
+    if at > u64(u32.MAX) {
+        return null
+    }
+    let written: ?Written = h.literals.get(Place{ slot: slot, offset: u32(at), width: t.width })
+    if written == null {
+        return null
+    }
+    return written.value
+}
+
+/// The caller's slots' direct accesses and other uses (`Homes`).
+fn (s: mut Inline)->find_homes(g: Graph, p: Payloads, ix: Index) {
+    let slots: usize = g.slot_rows().len()
+    s.homes.words = List<u32>.filled(slots, 0)
+    s.homes.escapes = List<u32>.filled(slots, 0)
+    s.homes.literals = Map<Place, Written>.new()
+    if slots == 0 {
+        s.homes.roots->clear()
+        s.homes.offsets->clear()
+        return
+    }
+    let values: usize = g.lane_rows().len()
+    s.homes.roots = List<u32>.filled(values, UNSET)
+    s.homes.offsets = List<u32>.filled(values, UNSET)
+    for b in ix.rpo() {
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: Inst = g.inst_rows()[i]
+            let op: Op = inst.op
+            match op {
+                Op.SlotAddr => {
+                    if inst.result != null {
+                        s.homes.roots[usize(inst.result.index)] = op.slot.index
+                        s.homes.offsets[usize(inst.result.index)] = 0
+                    }
+                }
+                Op.PtrAdd => {
+                    let k: ?u64 = ix.constant(g, op.pair[1])
+                    if k != null && inst.result != null {
+                        let r = usize(inst.result.index)
+                        let base = usize(op.pair[0].index)
+                        s.homes.roots[r] = s.homes.roots[base]
+                        if s.homes.roots[r] != UNSET {
+                            let from: u32 = s.homes.offsets[base]
+                            if from == UNSET || u64(from) + k > u64(u32.MAX) {
+                                s.homes.offsets[r] = UNSET
+                            } else {
+                                s.homes.offsets[r] = u32(u64(from) + k)
+                            }
+                        }
+                    } else if k == null {
+                        s.homes->escape(op.pair[0])
+                    }
+                }
+                Op.Load => s.homes->access(op.pointer, 1)
+                Op.Store => {
+                    s.homes->access(op.pointer, 1)
+                    s.homes->escape(op.value)
+                    s.homes->written(g, ix, op.pointer, op.value)
+                }
+                Op.MemFill => s.homes->access(op.dest, words_of(op.bytes))
+                Op.MemCopy => {
+                    s.homes->access(op.dest, words_of(op.bytes))
+                    s.homes->access(op.source, words_of(op.bytes))
+                }
+                Op.Lifetime => {}
+                _ => {
+                    s.operands->clear()
+                    p.op_uses(op, mut s.operands)
+                    for v in s.operands {
+                        s.homes->escape(v)
+                    }
+                }
+            }
+        }
+        s.operands->clear()
+        p.term_uses(g.term_at(b), mut s.operands)
+        for v in s.operands {
+            s.homes->escape(v)
+        }
+    }
+}
+
+fn (h: mut Homes)->escape(v: ValueId) {
+    let slot: ?u32 = h.root(v)
+    if slot != null {
+        h.escapes[usize(slot)] += 1
+    }
+}
+
+fn (h: mut Homes)->access(pointer: ValueId, count: u32) {
+    let slot: ?u32 = h.root(pointer)
+    if slot != null {
+        h.words[usize(slot)] += count
+    }
+}
+
+/// Note the slot bytes a store writes, with the literal if it is one.
+fn (h: mut Homes)->written(g: Graph, ix: Index, pointer: ValueId, value: ValueId) {
+    let slot: ?u32 = h.root(pointer)
+    if slot == null {
+        return
+    }
+    let offset: u32 = h.offsets[usize(pointer.index)]
+    let lane: Lane = g.lane(value)
+    match lane {
+        Lane.Int => {
+            if offset == UNSET {
+                return
+            }
+            let place = Place{ slot: slot, offset: offset, width: lane.bits / 8 }
+            if h.literals.get(place) != null {
+                h.literals->put(place, Written{ value: null })
+            } else {
+                h.literals->put(place, Written{ value: ix.constant(g, value) })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a directly self-recursive body splices a large callee at this
+/// call: once the body is known to call itself, a call passing a snapshot's
+/// address.
+struct Recursion {
+    on: bool,
+    scanned: bool = false,
+    snapshots: List<u32> = List<u32>.new(),
+}
+
+fn (r: mut Recursion)->admits(
+    g: Graph,
+    p: Payloads,
+    ix: Index,
+    resolver: Resolver,
+    args: []ValueId,
+) bool {
+    if !r.on {
+        return false
+    }
+    if !r.scanned {
+        r.scanned = true
+        r.on = false
+        let me: Code = resolver.target()
+        let entry: u32
+        match me {
+            Code.Entry => entry = me.id
+            _ => return false
+        }
+        for inst in g.inst_rows() {
+            let op: Op = inst.op
+            match op {
+                Op.Call => {
+                    if p.call(op.call).callee == entry {
+                        r.on = true
+                    }
+                }
+                Op.MemCopy => {
+                    if op.snapshot {
+                        let dest: ?Op = ix.op(g, op.dest)
+                        match dest {
+                            Op.SlotAddr => r.snapshots->push(dest.slot.index)
+                            null, _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !r.on {
+            return false
+        }
+    }
+    for arg in args {
+        let op: ?Op = ix.op(g, arg)
+        match op {
+            Op.SlotAddr => {
+                for slot in r.snapshots {
+                    if slot == op.slot.index {
+                        return true
+                    }
+                }
+            }
+            null, _ => {}
+        }
+    }
+    return false
+}
+
+/// Claim a splice of `callee` from the caller's caps. A large variant's
+/// repeated copies are capped per image too: only the sites that return
+/// more can spend past the first band, deeper loops or sites that remove
+/// most of the copy.
+fn (s: mut Inline)->claim(
+    budget: mut Budget,
+    callee: VariantId,
+    p: Payloads,
+    site: ?core::SiteId,
+    growth: i64,
+    heat: Heat,
+    g: Graph,
+    ix: mut Index,
+    store: mut Store,
+    counts: mut InlineCounts,
+) bool {
+    let v: Variant = store.variant(callee)
+    let ops: usize = v.insts()
+    let copied = u32(math::max(ops, v.blocks()))
+    let repeats: bool = !within_small(v.g) && within_large(v.g)
+    if repeats {
+        var credit: u32 = 0
+        if heat.hot {
+            credit += 1
+        }
+        if growth <= i64(ops / 2) {
+            credit += 1
+        }
+        let limit: u64 = u64(SPLICE_INSTS) << u64(credit)
+        let next: u64 = u64(store.repeated(callee)) + u64(copied)
+        if (
+            next > limit
+            && (
+                !heat.hot
+                || next > 2 * limit
+                || !s->nested(heat.level, heat.block, g, p, mut ix, store)
+            )
+        ) {
+            return false
+        }
+    }
+    if !budget->claim(store.variant(callee), p, site, mut counts) {
+        return false
+    }
+    if repeats {
+        store->repeat(callee, copied)
+    }
+    return true
+}
+
+fn explicit(p: Payloads, site: ?core::SiteId) bool {
+    if site == null {
+        return false
+    }
+    let row: core::Site = p.site(site)
+    return !row.inherited && !row.relayed
+}
+
+fn (b: mut Budget)->claim(
+    v: Variant,
+    p: Payloads,
+    site: ?core::SiteId,
+    counts: mut InlineCounts,
+) bool {
+    // The suffix too.
+    let blocks = u64(v.blocks() + 1)
+    var insts = u64(v.insts() + v.activation_homes.len() + v.end_homes.len())
+    if v.site_block != null && explicit(p, site) {
+        insts += 1
+    }
+    if blocks > b.blocks || insts > b.insts || v.slot_bytes > b.slots {
+        return false
+    }
+    b.blocks -= blocks
+    b.insts -= insts
+    b.slots -= v.slot_bytes
+    counts.blocks_added += blocks
+    counts.insts_added += insts
+    counts.slot_bytes += v.slot_bytes
+    return true
+}
+
+/// Whether block `b` of level `level` is nested deep enough to spend past
+/// a hot band: in two loops, or in one inside a hot splice.
+fn (s: mut Inline)->nested(
+    level: usize,
+    b: BlockId,
+    g: Graph,
+    p: Payloads,
+    ix: mut Index,
+    store: Store,
+) bool {
+    let wanted: u16
+    if s.ranks[level].outer_hot {
+        wanted = 1
+    } else {
+        wanted = 2
+    }
+    if !s.ranks[level].measured {
+        s.ranks[level].measured = true
+        let depths: ?List<u16>
+        if level == 0 {
+            depths = measure(g, p, mut ix, wanted)
+        } else {
+            let v: Variant = store.variant(s.frames[level].variant)
+            depths = measure(v.g, v.p, mut s.indexes[level - 1], wanted)
+        }
+        if depths != null {
+            s.ranks[level].depths = own depths
+        } else {
+            s.ranks[level].depths = List<u16>.new()
+        }
+    }
+    let depths: []u16 = s.ranks[level].depths[0..<s.ranks[level].depths.len()]
+    return depths.len() != 0 && depths[usize(b.index)] >= wanted
+}
+
+/// Loop depths of `g`'s blocks, if it has `wanted` loop headers and the
+/// walk stays within its bound.
+fn measure(g: Graph, p: Payloads, ix: mut Index, wanted: u16) ?List<u16> {
+    ix->analyse(g, p)
+    var headers: u32 = 0
+    var edges: usize = 0
+    for i in 0..<g.block_rows().len() {
+        let b = BlockId{ index: u32(i) }
+        edges += ix.preds(b).len()
+        if !ix.reachable(b) {
+            continue
+        }
+        for pred in ix.preds(b) {
+            if ix.reachable(pred) && ix.dominates(b, pred) {
+                headers += 1
+                break
+            }
+        }
+    }
+    if headers < u32(wanted) {
+        return null
+    }
+    var work: usize = 8 * (ix.rpo().len() + edges)
+    return ix.loop_depth(mut work)
+}
+
+/// By block ID, whether a block is in a loop found from its back edges, or
+/// empty: none, or the walk ran past its bound (trading hot placement for
+/// bounded work).
+fn loop_blocks(g: Graph, p: Payloads, ix: Index) List<bool> {
+    var loops = List<bool>.new()
+    var seen = List<BlockId>.new()
+    var work = List<BlockId>.new()
+    let count: usize = g.block_rows().len()
+    var edges: usize = 0
+    for i in 0..<count {
+        edges += ix.preds(BlockId{ index: u32(i) }).len()
+    }
+    var work_left: usize = 8 * (ix.rpo().len() + edges)
+    for tail in ix.rpo() {
+        let term: Term = g.term_at(tail)
+        var e: u32 = 0
+        for let head = p.successor(term, e) {
+            e += 1
+            if !ix.dominates(head, tail) {
+                continue
+            }
+            if loops.len() == 0 {
+                loops = List<bool>.filled(count, false)
+                // The entry can't have a back edge.
+                seen = List<BlockId>.filled(count, core::ENTRY)
+            }
+            seen[usize(head.index)] = head
+            loops[usize(head.index)] = true
+            if seen[usize(tail.index)] == head {
+                continue
+            }
+            seen[usize(tail.index)] = head
+            work->push(tail)
+            for let b = work->pop() {
+                loops[usize(b.index)] = true
+                let preds: []BlockId = ix.preds(b)
+                if preds.len() + 1 > work_left {
+                    return List<bool>.new()
+                }
+                work_left -= preds.len() + 1
+                for pred in preds {
+                    if seen[usize(pred.index)] == head || !ix.dominates(head, pred) {
+                        continue
+                    }
+                    seen[usize(pred.index)] = head
+                    work->push(pred)
+                }
+            }
+        }
+    }
+    return loops
+}
+
+fn has_call(g: Graph, p: Payloads, b: BlockId) bool {
+    let basic: Basic = g.basic(b)
+    for i in usize(basic.insts.start)..<basic.insts.end() {
+        if p.effect_of(g.inst_rows()[i].op) == core::Effect.Call {
+            return true
+        }
+    }
+    return false
+}
+
+/// `b`'s one predecessor, in `b`'s loop, or null.
+fn loop_parent(ix: Index, depth: []u8, b: BlockId) ?BlockId {
+    let preds: []BlockId = ix.preds(b)
+    if preds.len() != 1 || depth[usize(preds[0].index)] != depth[usize(b.index)] {
+        return null
+    }
+    return preds[0]
+}
+
+/// The other side of the two-way branch in its loop that `b` is a side
+/// of, or null (a side that leaves the loop is no side).
+fn other_side(g: Graph, ix: Index, depth: []u8, b: BlockId) ?BlockId {
+    let p: ?BlockId = loop_parent(ix, depth, b)
+    if p == null {
+        return null
+    }
+    let term: Term = g.term_at(p)
+    match term {
+        Term.Branch => {
+            if term.yes == term.no {
+                return null
+            }
+            var o: BlockId = term.yes
+            if term.yes == b {
+                o = term.no
+            }
+            if depth[usize(o.index)] >= depth[usize(b.index)] {
+                return o
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+/// By block ID, whether a block is on a loop's rare side, judged by the
+/// loop's shape alone, as code layout and register assignment judge it: of
+/// a branch's two sides in a loop, the one that calls is rare when the
+/// other doesn't (the path a loop takes on every trip seldom calls), and so
+/// is what only rare blocks lead to, up to the next loop.
+fn rare_blocks(g: Graph, p: Payloads, ix: Index) List<bool> {
+    let count: usize = g.block_rows().len()
+    // Loop depth: each loop's blocks, found from its back edges, count it.
+    var depth = List<u8>.filled(count, 0)
+    // The entry can't have a back edge.
+    var seen = List<BlockId>.filled(count, core::ENTRY)
+    var work = List<BlockId>.new()
+    for head in ix.rpo() {
+        for tail in ix.preds(head) {
+            if !ix.reachable(tail) || !ix.dominates(head, tail) {
+                continue
+            }
+            if seen[usize(head.index)] != head {
+                seen[usize(head.index)] = head
+                if depth[usize(head.index)] < u8.MAX {
+                    depth[usize(head.index)] += 1
+                }
+            }
+            if seen[usize(tail.index)] == head {
+                continue
+            }
+            seen[usize(tail.index)] = head
+            // Each block goes on the list once per loop.
+            work->push(tail)
+            for let b = work->pop() {
+                if depth[usize(b.index)] < u8.MAX {
+                    depth[usize(b.index)] += 1
+                }
+                for pred in ix.preds(b) {
+                    if (
+                        seen[usize(pred.index)] == head
+                        || !ix.reachable(pred)
+                        || !ix.dominates(head, pred)
+                    ) {
+                        continue
+                    }
+                    seen[usize(pred.index)] = head
+                    work->push(pred)
+                }
+            }
+        }
+    }
+    let d: []u8 = depth[0..<depth.len()]
+    // The sides that call: going up from a call through blocks of one
+    // predecessor in its loop, the first side of a branch.
+    var calls = List<bool>.filled(count, false)
+    for b in ix.rpo() {
+        if d[usize(b.index)] == 0 || !has_call(g, p, b) {
+            continue
+        }
+        var at: BlockId = b
+        for {
+            if other_side(g, ix, d, at) != null {
+                calls[usize(at.index)] = true
+                break
+            }
+            let pred: ?BlockId = loop_parent(ix, d, at)
+            if pred == null {
+                break
+            }
+            // No arm of a switch is the rare one.
+            match g.term_at(pred) {
+                Term.Switch => break
+                _ => {}
+            }
+            at = pred
+        }
+    }
+    // Rare: a calling side whose other side doesn't call, a side of a rare
+    // block, or a block every way into which, in its loop, is rare. A
+    // loop's header, and a block after an inner loop, are not.
+    var rare = List<bool>.filled(count, false)
+    for b in ix.rpo() {
+        if d[usize(b.index)] == 0 {
+            continue
+        }
+        let pred: ?BlockId = loop_parent(ix, d, b)
+        if pred != null {
+            let o: ?BlockId = other_side(g, ix, d, b)
+            if o == null {
+                rare[usize(b.index)] = rare[usize(pred.index)]
+            } else {
+                rare[usize(b.index)] = (
+                    rare[usize(pred.index)] || (calls[usize(b.index)] && !calls[usize(o.index)])
+                )
+            }
+        } else {
+            var all = true
+            for q in ix.preds(b) {
+                if (
+                    rank_of(ix, q) >= rank_of(ix, b)
+                    || d[usize(q.index)] != d[usize(b.index)]
+                    || !rare[usize(q.index)]
+                ) {
+                    all = false
+                    break
+                }
+            }
+            rare[usize(b.index)] = all
+        }
+    }
+    return rare
+}
+
+/// The site a spliced call passes: its own when it passes one, else the
+/// call's it is spliced at.
+fn composed(
+    p: mut Payloads,
+    parent: ?core::SiteId,
+    from: Payloads,
+    site: ?core::SiteId,
+) ?core::SiteId {
+    if explicit(from, site) || !explicit(p, parent) {
+        if site == null {
+            return null
+        }
+        return p->import_site(from, site)
+    }
+    return parent
+}
+
+/// Plan newly enabled edits inside the splice of cut `k`, not a second walk
+/// of the expanded caller: a call of the variant whose code an actual
+/// reveals. All draw from the caller's existing growth budget.
+fn (s: mut Inline)->reconsider(
+    k: usize,
+    depth: u32,
+    level: usize,
+    g: Graph,
+    p: mut Payloads,
+    ix: mut Index,
+    store: mut Store,
+    resolver: mut Resolver,
+    budget: mut Budget,
+    counts: mut InlineCounts,
+) {
+    if depth == MAX_DEPTH {
+        return
+    }
+    let cut: Cut = s.cuts[k]
+    var any = false
+    for i in 0..<usize(cut.call.args.count) {
+        let arg: ValueId = s.args[usize(cut.call.args.start) + i]
+        if s.code(level, arg, g, ix, store) != null {
+            any = true
+            break
+        }
+    }
+    if !any {
+        return
+    }
+    let inner: usize = level + 1
+    s.frames->push(Frame{ variant: cut.variant, args: cut.call.args })
+    s.ranks->push(LoopRank{ outer_hot: cut.hot, .. })
+    for s.indexes.len() < inner {
+        s.indexes->push(core::Index.new())
+    }
+    let wrapper: bool = within_small(store.variant(cut.variant).g)
+    var pending = List<Pending>.new()
+    let v: Variant = store.variant(cut.variant)
+    let bad: ?core::Fault = s.indexes[inner - 1]->index(v.g, v.p, v.formals() + 1)
+    if bad != null {
+        panic("a retained variant that doesn't index")
+    }
+    let vix: Index = s.indexes[inner - 1]
+    let loops: List<bool>
+    if !cut.hot {
+        loops = loop_blocks(v.g, v.p, vix)
+    } else {
+        loops = List<bool>.new()
+    }
+    for b in vix.rpo() {
+        let hot: bool = cut.hot || (loops.len() != 0 && loops[usize(b.index)])
+        let basic: Basic = v.g.basic(b)
+        for pos in usize(basic.insts.start)..<basic.insts.end() {
+            match v.g.inst_rows()[pos].op {
+                Op.Call, Op.CallIndirect => {
+                    pending->push(Pending{ block: b, inst: u32(pos), hot: hot })
+                }
+                _ => {}
+            }
+        }
+    }
+    let first_child = u32(s.cuts.len())
+    var children = List<Cut>.new()
+    let first_redirect = u32(s.redirects.len())
+    for item in pending {
+        let found: ?Call = s->nested_call(
+            item,
+            inner,
+            cut.call.site,
+            g,
+            mut p,
+            ix,
+            mut store,
+            mut resolver,
+        )
+        if found == null {
+            continue
+        }
+        let call: Call = found
+        let here = Where.Nested{ cut: cut.inst, depth: depth, block: item.block, inst: item.inst }
+        let heat = Heat{ level: inner, block: item.block, hot: item.hot }
+        let large: bool = item.hot || (wrapper && item.block == core::ENTRY)
+        let callee: ?VariantId = s->admit(
+            call,
+            here,
+            large,
+            heat,
+            g,
+            p,
+            mut ix,
+            mut store,
+            mut resolver,
+            mut budget,
+            mut counts,
+        )
+        if callee == null {
+            continue
+        }
+        children->push(
+            Cut{
+                block: item.block,
+                inst: item.inst,
+                variant: callee,
+                call: call,
+                hot: item.hot,
+                ..
+            },
+        )
+        counts.spliced += 1
+    }
+    let redirects = u32(s.redirects.len()) - first_redirect
+    if children.len() == 0 && redirects == 0 {
+        s.frames->pop()
+        s.ranks->pop()
+        return
+    }
+    let count = u32(children.len())
+    s.cuts->append(own children)
+    s.cuts[k].children = core::Run<Cut>{ start: first_child, count: count }
+    s.cuts[k].redirects = core::Run<Redirect>{ start: first_redirect, count: redirects }
+    for c in 0..<usize(count) {
+        s->reconsider(
+            usize(first_child) + c,
+            depth + 1,
+            inner,
+            g,
+            mut p,
+            mut ix,
+            mut store,
+            mut resolver,
+            mut budget,
+            mut counts,
+        )
+    }
+    s.frames->pop()
+    s.ranks->pop()
+}
+
+/// The call at `item` of the variant at level `level`, if an actual
+/// reveals its code: an indirect call of a formal, or a direct call whose
+/// code parameter a copy fixes (redirected to that copy).
+fn (s: mut Inline)->nested_call(
+    item: Pending,
+    level: usize,
+    parent_site: ?core::SiteId,
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    store: mut Store,
+    resolver: mut Resolver,
+) ?Call {
+    let frame: Frame = s.frames[level]
+    let v: Variant = store.variant(frame.variant)
+    let op: Op = v.g.inst_rows()[usize(item.inst)].op
+    match op {
+        Op.CallIndirect => {
+            let row: core::CallRow = v.p.call(op.call)
+            let prototype: ?u32 = row.prototype
+            if prototype == null {
+                return null
+            }
+            let shape: core::Shape = v.shapes.shape(v.prototypes[usize(prototype)])
+            if shape.foreign || op.code.index >= frame.args.count {
+                return null
+            }
+            let code: ?Code = s.code(level, op.code, g, ix, store)
+            if code == null {
+                return null
+            }
+            let args: core::Run<ValueId> = s->keep_args(v.p.values(row.args))
+            let site: ?core::SiteId = composed(mut p, parent_site, v.p, row.site)
+            let kept: u32 = s->keep_shape(v.shapes, shape)
+            return Call{ target: code, args: args, site: site, shape: kept }
+        }
+        Op.Call => {
+            let row: core::CallRow = v.p.call(op.call)
+            let callee: u32 = row.callee
+            let kept: core::Run<ValueId> = s->keep_args(v.p.values(row.args))
+            let site: ?core::SiteId = composed(mut p, parent_site, v.p, row.site)
+            s.params->clear()
+            resolver.code_params(callee, mut s.params)
+            for k in 0..<s.params.len() {
+                let lane: ValueId = s.params[k]
+                let arg: ValueId = s.args[usize(kept.start + lane.index)]
+                if arg.index >= frame.args.count {
+                    continue
+                }
+                let code: ?Code = s.code(level, arg, g, ix, store)
+                if code == null {
+                    continue
+                }
+                let id: ?u32 = resolver->specialise(
+                    CopyKey{ callee: callee, lane: lane, code: code },
+                    mut store,
+                )
+                if id == null {
+                    continue
+                }
+                s.redirects->push(Redirect{ inst: item.inst, callee: id })
+                return Call{ target: Code.Entry{ id: id }, args: kept, site: site, shape: null }
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+/// Admit a call of a spliced body: within the small size, or the large
+/// size on a hot path, and within the caps.
+fn (s: mut Inline)->admit(
+    call: Call,
+    here: Where,
+    large: bool,
+    heat: Heat,
+    g: Graph,
+    p: Payloads,
+    ix: mut Index,
+    store: mut Store,
+    resolver: mut Resolver,
+    budget: mut Budget,
+    counts: mut InlineCounts,
+) ?VariantId {
+    counts.calls += 1
+    let found: ?VariantId = s.candidate(call, false, g, ix, mut store, mut resolver)
+    if found == null {
+        resolver->admission(
+            Admission{
+                at: here,
+                target: call.target,
+                variant: null,
+                reason: Reason.Candidate,
+                cost: Cost.None,
+            },
+        )
+        return null
+    }
+    let callee: VariantId = found
+    let price: i64 = s.price(call, g, ix, store, callee, false)
+    let v: Variant = store.variant(callee)
+    if !priced_small(price, v) && !(large && priced_large(price, v)) {
+        resolver->admission(
+            Admission{
+                at: here,
+                target: call.target,
+                variant: callee,
+                reason: Reason.Placement,
+                cost: Cost.Price{ insts: price },
+            },
+        )
+        counts.placement += 1
+        return null
+    }
+    let claimed: bool = s->claim(
+        mut budget,
+        callee,
+        p,
+        call.site,
+        price,
+        heat,
+        g,
+        mut ix,
+        mut store,
+        mut counts,
+    )
+    let reason: Reason
+    if claimed {
+        reason = Reason.Admitted
+    } else {
+        reason = Reason.Budget
+    }
+    resolver->admission(
+        Admission{
+            at: here,
+            target: call.target,
+            variant: callee,
+            reason: reason,
+            cost: Cost.Nested{ insts: price, left: budget },
+        },
+    )
+    if !claimed {
+        counts.growth += 1
+        return null
+    }
+    return callee
+}
+
+/// Write the caller with its cuts spliced into `out`.
+fn (s: mut Inline)->emit(
+    g: Graph,
+    p: mut Payloads,
+    ix: Index,
+    caller: Caller,
+    store: Store,
+    out: mut Graph,
+) {
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, caller.inputs, [])
+    let count: usize = g.block_rows().len()
+    var heads = List<BlockId>.filled(count, BlockId{ index: UNSET })
+    var tails = List<BlockId>.filled(count, BlockId{ index: UNSET })
+    var k: usize = 0
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+        let head: BlockId = w.m.block(b)
+        heads[usize(b.index)] = head
+        var tail: BlockId = head
+        for k < s.top && s.cuts[k].block == b {
+            let result: ?ValueId = g.inst_rows()[usize(s.cuts[k].inst)].result
+            let lane: ?Lane
+            if result != null {
+                lane = g.lane(result)
+            } else {
+                lane = null
+            }
+            s->layout_cut(mut w.g, k, lane, store)
+            tail = s.cuts[k].suffix
+            k += 1
+        }
+        tails[usize(b.index)] = tail
+    }
+    // `w` maps an input block to its head; `other` holds where each ends,
+    // which an instruction's checked block names.
+    var other: List<BlockId> = own tails
+    var ends = false
+    // By spliced call, its suffix, whose parameters are the call's result
+    // lanes.
+    var suffixes = Map<ValueId, BlockId>.new()
+    k = 0
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(heads[usize(b.index)])
+        }
+        let basic: Basic = g.basic(b)
+        var i = usize(basic.insts.start)
+        for k < s.top && s.cuts[k].block == b {
+            let cut: Cut = s.cuts[k]
+            if !ends {
+                w->swap_blocks(mut other)
+                ends = true
+            }
+            for j in i..<usize(cut.inst) {
+                let inst: Inst = g.inst_rows()[j]
+                if !bind_lane(mut w, suffixes, inst) {
+                    w->write(g, mut p, inst.result, inst.op)
+                }
+            }
+            var actuals = List<ValueId>.new()
+            for arg in s.call_args(cut.call) {
+                actuals->push(w.m.value(arg))
+            }
+            s->splice(mut w.g, mut p, store, k, actuals[0..<actuals.len()], caller.formals)
+            let result: ?ValueId = g.inst_rows()[usize(cut.inst)].result
+            if result != null {
+                w->bind(result, param(w.g, s.cuts[k].suffix, 0))
+                suffixes->put(result, s.cuts[k].suffix)
+            }
+            i = usize(cut.inst) + 1
+            k += 1
+        }
+        if !ends {
+            w->swap_blocks(mut other)
+            ends = true
+        }
+        for j in i..<basic.insts.end() {
+            let inst: Inst = g.inst_rows()[j]
+            if !bind_lane(mut w, suffixes, inst) {
+                w->write(g, mut p, inst.result, inst.op)
+            }
+        }
+        // Incoming edges go to the input block's head.
+        w->swap_blocks(mut other)
+        ends = false
+        w->end(mut p, g.term_at(b), [])
+    }
+    w->swap_blocks(mut other)
+    out.* = (own w).finish(g, [], [])
+}
+
+fn param(g: Graph, b: BlockId, k: u32) ValueId {
+    return ValueId{ index: g.basic(b).params.start + k }
+}
+
+/// A later result lane of a spliced call: its suffix's parameter.
+fn bind_lane(w: mut core::Rewriter, suffixes: Map<ValueId, BlockId>, inst: Inst) bool {
+    let op: Op = inst.op
+    match op {
+        Op.CallLane => {
+            let suffix: ?BlockId = suffixes.get(op.call)
+            if suffix == null || inst.result == null {
+                return false
+            }
+            w->bind(inst.result, param(w.g, suffix, u32(op.lane)))
+            return true
+        }
+        _ => return false
+    }
+}
+
+/// The blocks of cut `k`'s variant, in its block order, then its suffix,
+/// whose parameters are every result lane of the call, the first the
+/// call's own (`result`, null for none).
+fn (s: mut Inline)->layout_cut(g: mut Graph, k: usize, result: ?Lane, store: Store) {
+    let v: Variant = store.variant(s.cuts[k].variant)
+    s.cuts[k].entry = BlockId{ index: u32(g.block_rows().len()) }
+    for b in v.order {
+        let params: core::Run<ValueId> = v.g.basic(b).params
+        g->block_with(v.g.lane_rows()[usize(params.start)..<params.end()])
+    }
+    var first: ?Lane = result
+    if first == null {
+        first = v.result
+    }
+    if first == null {
+        if v.results.len() != 0 {
+            panic("a variant with later result lanes but no result")
+        }
+        s.cuts[k].suffix = g->block([])
+        return
+    }
+    var lanes = List<Lane>.new()
+    lanes->push(first)
+    lanes->append(v.results[0..<v.results.len()])
+    s.cuts[k].suffix = g->block_with(lanes[0..<lanes.len()])
+}
+
+/// Copy cut `k`'s variant into `g` at the current block, its formals bound
+/// to `actuals`, then continue in its suffix. `formals`: the caller's,
+/// whose inherited site follows them.
+fn (s: mut Inline)->splice(
+    g: mut Graph,
+    p: mut Payloads,
+    store: Store,
+    k: usize,
+    actuals: []ValueId,
+    formals: u32,
+) {
+    let cut: Cut = s.cuts[k]
+    let v: Variant = store.variant(cut.variant)
+    g.checked = g.checked && v.g.checked
+    let site: ?core::SiteId = cut.call.site
+    var m = SpliceMap{ .. }
+    m.values = List<ValueId>.filled(v.g.lane_rows().len(), ValueId{ index: UNSET })
+    for i, actual in actuals {
+        m.values[i] = actual
+    }
+    // The call's site text is made at the head of the block dominating its
+    // uses, so a callee that passes it only on a rare path (a runtime call
+    // that grows) doesn't make it on the common one.
+    var site_text: ?core::Run<u8> = null
+    if v.site_block != null {
+        if site != null && explicit(p, site) {
+            let loc: core::Site = p.site(site)
+            if loc.line == 0 {
+                site_text = loc.file
+            } else {
+                let text: String = "${String.over(p.data(loc.file))}:${loc.line}:${loc.col}"
+                site_text = p->add_data(text)
+            }
+        } else {
+            m.values[usize(v.formals())] = ValueId{ index: formals }
+        }
+    }
+    let blocks: usize = v.blocks()
+    m.heads = List<BlockId>.filled(blocks, BlockId{ index: UNSET })
+    for i, b in v.order {
+        let into = BlockId{ index: cut.entry.index + u32(i) }
+        m.heads[usize(b.index)] = into
+        let params: core::Run<ValueId> = v.g.basic(b).params
+        for j in 0..<params.count {
+            m.values[usize(params.start + j)] = param(g, into, j)
+        }
+    }
+    m.tails = m.heads.clone()
+    for c in usize(cut.children.start)..<cut.children.end() {
+        let child: Cut = s.cuts[c]
+        let result: ?ValueId = v.g.inst_rows()[usize(child.inst)].result
+        let lane: ?Lane
+        if result != null {
+            lane = v.g.lane(result)
+        } else {
+            lane = null
+        }
+        s->layout_cut(mut g, c, lane, store)
+        m.tails[usize(child.block.index)] = s.cuts[c].suffix
+    }
+    let slots = u32(g.slot_rows().len())
+    for i, slot in v.g.slot_rows() {
+        var row: core::SlotRow = slot
+        // The original call bounded these private addresses by its
+        // activation.
+        for h in v.activation_homes {
+            if usize(h) == i {
+                row.bounded = true
+            }
+        }
+        g->add_slot(row)
+    }
+    for h in v.activation_homes {
+        g->effect(Op.Lifetime{ slot: core::SlotId{ index: slots + h }, live: true })
+    }
+    g->end(Term.Jump{ to: cut.entry, args: core::Run<ValueId>{ .. } })
+    var suffixes = Map<ValueId, BlockId>.new()
+    var child_at = usize(cut.children.start)
+    var redirect_at = usize(cut.redirects.start)
+    for b in v.order {
+        g->begin(m.heads[usize(b.index)])
+        if site_text != null && b == v.site_block {
+            m.values[usize(v.formals())] = g->emit(Lane.Ptr, Op.DataAddr{ bytes: site_text })
+        }
+        let basic: Basic = v.g.basic(b)
+        m.ends = true
+        for pos in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: Inst = v.g.inst_rows()[pos]
+            let callee: ?u32
+            if redirect_at < cut.redirects.end() && usize(s.redirects[redirect_at].inst) == pos {
+                callee = s.redirects[redirect_at].callee
+                redirect_at += 1
+            } else {
+                callee = null
+            }
+            if child_at < cut.children.end() && usize(s.cuts[child_at].inst) == pos {
+                let child: usize = child_at
+                child_at += 1
+                var inner = List<ValueId>.new()
+                for arg in s.call_args(s.cuts[child].call) {
+                    inner->push(m.value(arg))
+                }
+                s->splice(mut g, mut p, store, child, inner[0..<inner.len()], formals)
+                if inst.result != null {
+                    m.values[usize(inst.result.index)] = param(g, s.cuts[child].suffix, 0)
+                    suffixes->put(inst.result, s.cuts[child].suffix)
+                }
+                continue
+            }
+            let op: Op = inst.op
+            match op {
+                Op.CallLane => {
+                    let suffix: ?BlockId = suffixes.get(op.call)
+                    if suffix != null && inst.result != null {
+                        m.values[usize(inst.result.index)] = param(g, suffix, u32(op.lane))
+                        continue
+                    }
+                }
+                _ => {}
+            }
+            var row: Op = splice_op(mut p, v, op, m, site, callee, slots)
+            match row {
+                Op.PtrAdd => {
+                    if inst.result != null && v.early_items.len() != 0 {
+                        let base: ?ValueId = v.early_base(inst.result)
+                        if base != null {
+                            row = Op.PtrAdd{
+                                pair: [early_read(mut g, v, m, inst.result), row.pair[1]],
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if inst.result != null {
+                m.values[usize(inst.result.index)] = g->emit(v.g.lane(inst.result), row)
+            } else {
+                g->effect(row)
+            }
+        }
+        m.ends = false
+        let term: Term = p->import_term(v.p, v.g.term_at(b), m)
+        match term {
+            Term.Ret => {
+                let value: ?ValueId = term.value
+                let args: core::Run<ValueId>
+                if value != null {
+                    args = p->add_values([value])
+                } else {
+                    args = core::Run<ValueId>{ .. }
+                }
+                g->end(Term.Jump{ to: cut.suffix, args: args })
+            }
+            Term.RetLanes => g->end(Term.Jump{ to: cut.suffix, args: term.values })
+            Term.Panic => {
+                let row: core::PanicRow = p.panic_payload(term.payload)
+                if p.site(row.site).inherited && explicit(p, site) {
+                    g->end(
+                        Term.Panic{
+                            payload: p->add_panic(
+                                core::PanicRow{ site: site ?? row.site, reason: row.reason },
+                            ),
+                        },
+                    )
+                } else {
+                    g->end(term)
+                }
+            }
+            _ => g->end(term)
+        }
+    }
+    m.ends = true
+    for item in v.g.item_rows() {
+        g->add_item(mapped_item(item, m))
+    }
+    g->begin(cut.suffix)
+    // After every normal return, even if a path skipped an explicit end.
+    for h in v.end_homes {
+        g->effect(Op.Lifetime{ slot: core::SlotId{ index: slots + h }, live: false })
+    }
+}
+
+/// Instruction `op` of variant `v` in the caller: operands through `m`,
+/// payloads copied, slots after the caller's `slots`, a call without a
+/// site of its own passing the spliced call's `site`, and a redirected
+/// call naming `callee`.
+fn splice_op(
+    p: mut Payloads,
+    v: Variant,
+    op: Op,
+    m: SpliceMap,
+    site: ?core::SiteId,
+    callee: ?u32,
+    slots: u32,
+) Op {
+    match op {
+        Op.Call => return Op.Call{ call: splice_call(mut p, v, op.call, m, site, callee) }
+        Op.CallIndirect => {
+            return Op.CallIndirect{
+                code: m.value(op.code),
+                call: splice_call(mut p, v, op.call, m, site, callee),
+            }
+        }
+        Op.ForeignCall => {
+            return Op.ForeignCall{ call: splice_call(mut p, v, op.call, m, site, callee) }
+        }
+        Op.SlotAddr => return Op.SlotAddr{ slot: core::SlotId{ index: slots + op.slot.index } }
+        Op.Lifetime => {
+            return Op.Lifetime{ slot: core::SlotId{ index: slots + op.slot.index }, live: op.live }
+        }
+        _ => return p->import_op(v.p, op, m)
+    }
+}
+
+/// Call row `id` of variant `v` in the caller (`splice_op`).
+fn splice_call(
+    p: mut Payloads,
+    v: Variant,
+    id: core::CallId,
+    m: SpliceMap,
+    site: ?core::SiteId,
+    callee: ?u32,
+) core::CallId {
+    let row: core::CallRow = v.p.call(id)
+    let args: core::Run<ValueId> = p->import_values(v.p, row.args, m)
+    let own_site: ?core::SiteId
+    if !explicit(v.p, row.site) && explicit(p, site) {
+        own_site = site
+    } else if row.site != null {
+        own_site = p->import_site(v.p, row.site)
+    } else {
+        own_site = null
+    }
+    let copied = core::CallRow{
+        callee: callee ?? row.callee,
+        args: args,
+        prototype: row.prototype,
+        site: own_site,
+    }
+    return p->add_call(copied)
+}
+
+/// The descriptor base of an early-read receipt address of `v`, if
+/// `pointer` is one.
+fn (v: Variant).early_base(pointer: ValueId) ?ValueId {
+    var early = false
+    for e in v.early_items {
+        if e == pointer {
+            early = true
+            break
+        }
+    }
+    if !early {
+        return null
+    }
+    for item in v.g.item_rows() {
+        if item.pointer == pointer {
+            let backing: Backing = item.backing
+            match backing {
+                Backing.Descriptor => return backing.base
+                _ => {}
+            }
+        }
+    }
+    panic("an early-read receipt address without its descriptor receipt")
+}
+
+/// A receipt on the callee's read-only input may read its items word
+/// before its check succeeds, as before a loop. The argument home that
+/// input maps to is no input of the caller, so the splice reads the word
+/// again at the item address, on the check's success, as lowering does:
+/// nothing between the callee's reads writes its input.
+fn early_read(g: mut Graph, v: Variant, m: SpliceMap, pointer: ValueId) ValueId {
+    for item in v.g.item_rows() {
+        if item.pointer != pointer {
+            continue
+        }
+        let backing: Backing = item.backing
+        match backing {
+            Backing.Descriptor => {
+                var address: ValueId = m.value(backing.base)
+                if backing.items != 0 {
+                    let offset: ValueId = g->emit(core::WORD, Op.Iconst{ bits: u64(backing.items) })
+                    address = g->emit(Lane.Ptr, Op.PtrAdd{ pair: [address, offset] })
+                }
+                return g->emit(Lane.Ptr, Op.Load{ pointer: address })
+            }
+            _ => {}
+        }
+    }
+    panic("an early-read receipt address without its descriptor receipt")
+}
+
+/// `item` of a variant in the caller's IDs.
+fn mapped_item(item: core::ItemBounds, m: SpliceMap) core::ItemBounds {
+    let backing: Backing = item.backing
+    var out: Backing = backing
+    match backing {
+        Backing.Array => {}
+        Backing.Descriptor => {
+            out = Backing.Descriptor{
+                base: m.value(backing.base),
+                count: backing.count,
+                items: backing.items,
+            }
+        }
+        Backing.Lanes => {
+            out = Backing.Lanes{ items: m.value(backing.items), count: m.value(backing.count) }
+        }
+    }
+    return core::ItemBounds{
+        pointer: m.value(item.pointer),
+        guard: m.block(item.guard),
+        stride: item.stride,
+        backing: out,
+    }
+}

@@ -1,0 +1,226 @@
+//! specialise: in a release image, redirect a call whose code argument is
+//! known to a copy of its callee made for that code, never for context. A
+//! copy's own body takes its key's code as a constant.
+
+import std
+import std::mem
+import kova_selfhost::core
+
+pub struct SpecialiseCounts implements std::Equality {
+    pub redirected: u32 = 0,
+}
+
+/// Of `lanes`, the parameters of `g` whose every use is a call of the code
+/// they hold, as the checked ABI marks forwarding lanes: a load or store,
+/// an edge argument, a receipt, a return, or even an extra use as context
+/// is not a code use.
+pub fn eligible(
+    g: core::Graph,
+    p: core::Payloads,
+    ix: mut core::Index,
+    formals_count: u32,
+    calls: core::VerifyInputs,
+    lanes: []core::ValueId,
+    resolver: Resolver,
+    out: mut List<core::ValueId>,
+) {
+    out->clear()
+    if lanes.len() == 0 {
+        return
+    }
+    ix->analyse(g, p)
+    let formals = usize(formals_count)
+    var approved = List<u32>.filled(formals, 0)
+    var params = List<ValueId>.new()
+    for b in ix.rpo() {
+        let basic: Basic = g.basic(b)
+        for i in usize(basic.insts.start)..<basic.insts.end() {
+            let op: Op = g.inst_rows()[i].op
+            match op {
+                Op.CallIndirect => {
+                    if usize(op.code.index) < formals && !indirect_foreign(p, calls, op.call) {
+                        approved[usize(op.code.index)] += 1
+                    }
+                }
+                Op.Call => {
+                    let row: core::CallRow = p.call(op.call)
+                    params->clear()
+                    resolver.code_params(row.callee, mut params)
+                    let args: []ValueId = p.values(row.args)
+                    for lane in params {
+                        let v: ValueId = args[usize(lane.index)]
+                        if usize(v.index) < formals {
+                            approved[usize(v.index)] += 1
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for lane in lanes {
+        let count: u32 = approved[usize(lane.index)]
+        if count != 0 && count == ix.uses(lane) {
+            out->push(lane)
+        }
+    }
+}
+
+fn indirect_foreign(p: Payloads, calls: core::VerifyInputs, id: core::CallId) bool {
+    let prototype: ?u32 = p.call(id).prototype
+    if prototype == null {
+        return false
+    }
+    return calls.shapes.shape(calls.prototypes[usize(prototype)]).foreign
+}
+
+/// Redirect `g`'s calls with a known code argument to their copies. In a
+/// copy, its key's lane is that code.
+pub fn specialise(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    caller: Caller,
+    calls: core::VerifyInputs,
+    store: mut Store,
+    resolver: mut Resolver,
+    out: mut core::Graph,
+    counts: mut SpecialiseCounts,
+) bool {
+    let trace: core::Trace = g.trace
+    match trace {
+        core::Trace.None => {}
+        _ => return false
+    }
+    if caller.foreign || g.sanitizer != core::Sanitizer.None {
+        return false
+    }
+    let known: ?CopyKey = resolver.copy_key()
+    if known == null {
+        let me: Code = resolver.target()
+        match me {
+            Code.Entry => {
+                var params = List<ValueId>.new()
+                resolver.code_params(me.id, mut params)
+                var lanes = List<ValueId>.new()
+                eligible(
+                    g,
+                    p,
+                    mut ix,
+                    caller.formals,
+                    calls,
+                    params[0..<params.len()],
+                    resolver,
+                    mut lanes,
+                )
+                resolver->eligible(lanes[0..<lanes.len()])
+            }
+            _ => {}
+        }
+    }
+    var edits = List<Redirect>.new()
+    var params = List<ValueId>.new()
+    for b in ix.rpo() {
+        let basic: Basic = g.basic(b)
+        for pos in usize(basic.insts.start)..<basic.insts.end() {
+            let op: Op = g.inst_rows()[pos].op
+            let call: core::CallId
+            match op {
+                Op.Call => call = op.call
+                _ => continue
+            }
+            let row: core::CallRow = p.call(call)
+            let args: []ValueId = p.values(row.args)
+            if known != null {
+                // Prefer the current key over another constant at this
+                // call so recursive forwarding cannot toggle between
+                // copies.
+                if (
+                    row.callee == known.callee
+                    && code_at(g, ix, known, args[usize(known.lane.index)]) == known.code
+                ) {
+                    let own_copy: ?u32 = resolver->specialise(known, mut store)
+                    if own_copy == null {
+                        panic("the copy being optimised has no entry")
+                    }
+                    edits->push(Redirect{ inst: u32(pos), callee: own_copy })
+                    continue
+                }
+            }
+            params->clear()
+            resolver.code_params(row.callee, mut params)
+            for lane in params {
+                let code: ?Code = code_at(g, ix, known, args[usize(lane.index)])
+                if code == null {
+                    continue
+                }
+                let copy: ?u32 = resolver->specialise(
+                    CopyKey{ callee: row.callee, lane: lane, code: code },
+                    mut store,
+                )
+                if copy == null {
+                    continue
+                }
+                edits->push(Redirect{ inst: u32(pos), callee: copy })
+                break
+            }
+        }
+    }
+    if edits.len() == 0 && known == null {
+        return false
+    }
+    counts.redirected += u32(edits.len())
+    let target: Graph = mem::replace(mut out, Graph.new())
+    var w: core::Rewriter = core::Rewriter.start(own target, g, caller.inputs, [])
+    for b in ix.rpo() {
+        w->add_block(g, b, [])
+    }
+    if known != null {
+        w->bind(known.lane, w.g->emit(Lane.Ptr, known.code.address()))
+    }
+    var next: usize = 0
+    for b in ix.rpo() {
+        if b != core::ENTRY {
+            w.g->begin(w.m.block(b))
+        }
+        let basic: Basic = g.basic(b)
+        for pos in usize(basic.insts.start)..<basic.insts.end() {
+            let inst: Inst = g.inst_rows()[pos]
+            if next < edits.len() && usize(edits[next].inst) == pos {
+                let op: Op = inst.op
+                match op {
+                    Op.Call => {
+                        let row: core::CallRow = p.call(op.call)
+                        let redirected: core::CallId = p->add_call(
+                            core::CallRow{
+                                callee: edits[next].callee,
+                                args: row.args,
+                                prototype: row.prototype,
+                                site: row.site,
+                            },
+                        )
+                        w->write(g, mut p, inst.result, Op.Call{ call: redirected })
+                    }
+                    _ => panic("a redirected instruction that is no call")
+                }
+                next += 1
+            } else {
+                w->write(g, mut p, inst.result, inst.op)
+            }
+        }
+        w->end(mut p, g.term_at(b), [])
+    }
+    out.* = (own w).finish(g, [], [])
+    return true
+}
+
+fn code_at(g: Graph, ix: Index, known: ?CopyKey, v: ValueId) ?Code {
+    if known != null && known.lane == v {
+        return known.code
+    }
+    let op: ?Op = ix.op(g, v)
+    if op == null {
+        return null
+    }
+    return Code.of(op)
+}

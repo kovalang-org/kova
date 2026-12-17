@@ -1,0 +1,678 @@
+//! Replays a release capture's retained variants, resolver answers and
+//! splices: each `variant` row is rebuilt from its body's last frame and
+//! must equal the recorded one, and each `inline` and `specialise` stage
+//! runs the Kova pass on its input with a resolver that answers from the
+//! recorded `resolve` and `resolved` rows, in their order. The pass must
+//! ask exactly the recorded questions, make exactly the recorded
+//! admission decisions, and write the recorded frame byte for byte.
+
+import std
+import std::fs
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::opt
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn receipt(args, io)
+    }
+}
+
+fn load(path: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(path, io)
+    return try input->read_all(usize.MAX, io)
+}
+
+/// A recorded `resolve` row and its `resolved` answer.
+struct Resolve {
+    caller: String,
+    callee: String,
+    once: String,
+    /// The recorded variant number, `null` for none; empty until answered.
+    answer: String = "",
+}
+
+/// What a plan's `entry` row's neutral words say about calling it.
+struct EntryFacts {
+    calls: u32,
+    referenced: bool,
+}
+
+/// Answers a stage's resolver questions from the recording.
+struct Recorded implements opt::Resolver {
+    caller: opt::Code = opt::Code.Entry{ id: 0 },
+    /// The recorded resolutions this stage's caller asks, in order.
+    asked: List<Resolve> = List<Resolve>.new(),
+    next: usize = 0,
+    /// The admissions the Kova pass made, as rows after the caller.
+    admissions: List<String> = List<String>.new(),
+    /// The first way the pass's questions differ from the recording.
+    problem: String = "",
+    entries: Map<u32, EntryFacts> = Map<u32, EntryFacts>.new(),
+    copies: bool = false,
+    layouts: core::RecordedLayouts,
+}
+
+fn (r: mut Recorded)->resolve(
+    callee: opt::Code,
+    once: bool,
+    store: mut opt::Store,
+) ?opt::VariantId {
+    if r.next >= r.asked.len() {
+        if r.problem.len() == 0 {
+            r.problem = "resolves ${callee.text()}, which the recording doesn't"
+        }
+        return null
+    }
+    let row: Resolve = r.asked[r.next]
+    r.next += 1
+    let mine = "${callee.text()},${once}"
+    let theirs = "${row.callee},${row.once}"
+    if mine != theirs && r.problem.len() == 0 {
+        r.problem = "resolves (${mine}), recorded (${theirs})"
+    }
+    let number: ?u32 = u32.parse(row.answer)
+    if number == null {
+        return null
+    }
+    if usize(number) >= store.kept && r.problem.len() == 0 {
+        r.problem = "resolved to variant ${number}, which the replay didn't keep"
+        return null
+    }
+    return opt::VariantId{ index: number }
+}
+
+fn (r: mut Recorded)->admission(row: opt::Admission) {
+    r.admissions->push(row.text())
+}
+
+fn (r: Recorded).target() opt::Code {
+    return r.caller
+}
+
+fn (r: Recorded).called_once(entry: u32) bool {
+    let facts: ?EntryFacts = r.entries.get(entry)
+    return facts != null && facts.calls == 1 && !facts.referenced
+}
+
+/// The recording holds no iterator producers' marks; these programs have
+/// none.
+fn (_: Recorded).own_producer() bool {
+    return false
+}
+
+/// The recording holds no code parameters; these programs have none, so
+/// no call is redirected and no `copy-*` row is expected.
+fn (_: Recorded).code_params(_: u32, out: mut List<core::ValueId>) {
+    out->clear()
+}
+
+fn (r: Recorded).specialising() bool {
+    return r.copies
+}
+
+fn (r: mut Recorded)->specialise(key: opt::CopyKey, _: mut opt::Store) ?u32 {
+    if r.problem.len() == 0 {
+        r.problem = "asks for a copy ${key.text()}"
+    }
+    return null
+}
+
+fn (_: Recorded).copy_key() ?opt::CopyKey {
+    return null
+}
+
+fn (_: mut Recorded)->eligible(_: []core::ValueId) {}
+
+fn (r: Recorded).array(ty: core::TypeKey) ?core::ArrayLayout {
+    return r.layouts.array(ty)
+}
+
+enum Which implements std::Equality {
+    Inline,
+    Specialise,
+}
+
+/// The inline or specialise pass on a stage's input, with the store the
+/// replay keeps variants in.
+struct ReleaseStage implements core::CallsPass {
+    which: Which = Which.Inline,
+    inline: opt::Inline,
+    store: opt::Store,
+    resolver: Recorded,
+    rules: opt::Rules = opt::Rules{ .. },
+    counts: opt::InlineCounts = opt::InlineCounts{ .. },
+    specialised: opt::SpecialiseCounts = opt::SpecialiseCounts{ .. },
+}
+
+fn (s: mut ReleaseStage)->apply(
+    g: core::Graph,
+    p: mut core::Payloads,
+    ix: mut core::Index,
+    sig: core::Signature,
+    calls: core::VerifyInputs,
+    out: mut core::Graph,
+) bool {
+    // A frame's prototype zero is its body's own shape.
+    let shape: core::Shape = calls.shapes.shape(calls.prototypes[0])
+    let caller = opt::Caller{
+        inputs: sig.inputs,
+        formals: shape.params.count,
+        foreign: shape.foreign,
+    }
+    match s.which {
+        Which.Inline => {
+            return s.inline->run(
+                g,
+                mut p,
+                mut ix,
+                caller,
+                calls,
+                mut s.store,
+                mut s.resolver,
+                s.rules,
+                mut out,
+                mut s.counts,
+            )
+        }
+        Which.Specialise => {
+            return opt::specialise(
+                g,
+                mut p,
+                mut ix,
+                caller,
+                calls,
+                mut s.store,
+                mut s.resolver,
+                mut out,
+                mut s.specialised,
+            )
+        }
+    }
+}
+
+struct Totals {
+    variants: usize = 0,
+    variants_equal: usize = 0,
+    inline: usize = 0,
+    specialise: usize = 0,
+    edited: usize = 0,
+    unchanged: usize = 0,
+    skipped: usize = 0,
+    resolves: usize = 0,
+    admissions: usize = 0,
+    admitted: usize = 0,
+    budget: usize = 0,
+    unmatched: usize = 0,
+    /// Edited and equal, verified without Plan's bindings of calls the
+    /// recording has no shape for.
+    local: usize = 0,
+}
+
+fn (t: mut Totals)->add(o: Totals) {
+    t.variants += o.variants
+    t.variants_equal += o.variants_equal
+    t.inline += o.inline
+    t.specialise += o.specialise
+    t.edited += o.edited
+    t.unchanged += o.unchanged
+    t.skipped += o.skipped
+    t.resolves += o.resolves
+    t.admissions += o.admissions
+    t.admitted += o.admitted
+    t.budget += o.budget
+    t.unmatched += o.unmatched
+    t.local += o.local
+}
+
+fn (t: Totals).line() String {
+    return "${t.variants} variant rows (${t.variants_equal} equal but for the store's byte count), ${t.inline} inline and ${t.specialise} specialise stages: ${t.edited} edited equal (${t.local} verified without call bindings), ${t.unchanged} unchanged as recorded, ${t.skipped} skipped by the pipeline; ${t.resolves} resolutions and ${t.admissions} admissions in order (${t.admitted} admitted, ${t.budget} budget); ${t.unmatched} unmatched"
+}
+
+/// The text between a value's outer parentheses.
+fn inner(value: String) String {
+    if value.len() < 2 {
+        return ""
+    }
+    return value[1..<(value.len() - 1)].clone()
+}
+
+/// `(A,B,C)` of plain fields: A, B and C.
+fn plain_fields(value: String) List<String> {
+    var out = List<String>.new()
+    for field in inner(value).split(",") {
+        out->push(field.clone())
+    }
+    return out
+}
+
+/// `("scope","spelling")`: its two strings, unquoted.
+fn name_parts(name: String) ?[2]String {
+    let parts: List<String> = plain_fields(name)
+    if parts.len() != 2 || parts[0].len() < 2 || parts[1].len() < 2 {
+        return null
+    }
+    return [inner(parts[0]), inner(parts[1])]
+}
+
+/// The caller name a row `(("scope","spelling"),REST)` names, and REST.
+fn split_name(value: String) ?[2]String {
+    if value.len() < 2 {
+        return null
+    }
+    let body: String = value[0..<(value.len() - 1)]
+    let cut: ?std::Cut = body.cut("),")
+    if cut == null || cut.before.len() < 1 {
+        return null
+    }
+    return ["${cut.before[1..<cut.before.len()]})", cut.after.clone()]
+}
+
+fn word_at(bytes: []u8, at: usize) u32 {
+    return (
+        u32(bytes[at])
+        | (u32(bytes[at + 1]) << 8)
+        | (u32(bytes[at + 2]) << 16)
+        | (u32(bytes[at + 3]) << 24)
+    )
+}
+
+/// `receipt CAPTURE...`: each CAPTURE holds a release capture's
+/// `graphs.tsv`, `graphs.rows` and `core-0.ksc`. One line per capture, then
+/// the totals; fails if a row is unmatched.
+fn receipt(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 3 || args[1] != "receipt" {
+        panic("usage: inline_slice receipt CAPTURE...")
+    }
+    var replay = core::StageReplay.new()
+    var all = Totals{ .. }
+    for k in 2..<args.len() {
+        let dir: String = args[k]
+        var t = Totals{ .. }
+        let opened: seam::Fixture!seam::WireError = seam::Fixture.open(
+            try load("${dir}/core-0.ksc", io),
+            "KSC\x03",
+        )
+        if opened.error != null {
+            panic("${dir}: invalid core-0.ksc")
+        }
+        let options: seam::Fixture = own opened
+        let named: ?[]u8!seam::WireError = options.out_of_line()
+        if named.error != null {
+            panic("${dir}: invalid options row")
+        }
+        var out_of_line = opt::OutOfLine.none()
+        let list: ?[]u8 = named
+        if list != null {
+            out_of_line = opt::OutOfLine.of(list)
+        }
+        var tape = core::StageTape.new(
+            dir.clone(),
+            try load("${dir}/graphs.tsv", io),
+            try load("${dir}/graphs.rows", io),
+        )
+        var stage = ReleaseStage{
+            inline: opt::Inline.new(),
+            store: opt::Store.new(0),
+            resolver: Recorded{ layouts: core::RecordedLayouts.new(), .. },
+            ..
+        }
+        var bodies: usize = 0
+        var store_open = false
+        var names = Map<u32, String>.new()
+        var resolves = List<Resolve>.new()
+        var open = List<usize>.new()
+        var admissions = List<String>.new()
+        // The last stage the tape returned, whose body a `variant` row keeps.
+        var last: ?core::TapeStage = null
+        // Bodies whose graph had a snapshot copy at snapshot forwarding.
+        var snapshots = Map<u32, bool>.new()
+        var shown: usize = 0
+        for {
+            let read: ?core::TapeRow = tape->next_row(mut replay)
+            if read == null {
+                break
+            }
+            let row: core::TapeRow = own read
+            var problem: String = ""
+            let label: String
+            match row {
+                core::TapeRow.Other => {
+                    let fields: List<String> = row.fields
+                    if fields.len() < 4 {
+                        continue
+                    }
+                    let kind: String = fields[0]
+                    let value: String = fields[3]
+                    label = "lane ${fields[1]} ordinal ${fields[2]} ${kind}"
+                    if kind == "entry" || kind == "closure" || kind == "outline" {
+                        bodies += 1
+                    }
+                    if kind == "entry" && fields.len() >= 5 {
+                        let number: ?u32 = u32.parse(fields[3])
+                        let frame: ?[]u8 = tape.frame(
+                            u32.parse(fields[1]) ?? 0,
+                            u32.parse(fields[2]) ?? 0,
+                        )
+                        if number != null && frame != null && frame.len() >= 8 {
+                            // The entry's words end with its call count and
+                            // whether code takes its address.
+                            let end: usize = frame.len()
+                            stage.resolver.entries->put(
+                                number,
+                                EntryFacts{
+                                    calls: word_at(frame, end - 8),
+                                    referenced: word_at(frame, end - 4) != 0,
+                                },
+                            )
+                        }
+                    } else if kind == "binding" {
+                        let body: String = inner(value)
+                        let head: ?std::Cut = body.cut(",")
+                        let tail: ?std::Cut = value.cut_last("),")
+                        if head != null && tail != null {
+                            let number: ?u32 = u32.parse(head.before)
+                            let name: ?std::Cut = head.after.cut_last("),")
+                            if number != null && name != null {
+                                names->put(number, "${name.before})")
+                            }
+                        }
+                    } else if kind == "resolve" {
+                        let parts: List<String> = plain_fields(value)
+                        if parts.len() != 3 {
+                            problem = "unreadable"
+                        } else {
+                            open->push(resolves.len())
+                            resolves->push(
+                                Resolve{
+                                    caller: parts[0].clone(),
+                                    callee: parts[1].clone(),
+                                    once: parts[2].clone(),
+                                    ..
+                                },
+                            )
+                        }
+                    } else if kind == "resolved" {
+                        let parts: List<String> = plain_fields(value)
+                        let at: ?usize = open->pop()
+                        if parts.len() != 3 || at == null {
+                            problem = "a resolution without its question"
+                        } else {
+                            resolves[at].answer = parts[2].clone()
+                        }
+                    } else if kind == "inline-admission" {
+                        admissions->push(value.clone())
+                    } else if kind.starts_with("copy-") {
+                        problem = "a specialised copy, which these programs' recording can't show the code parameters of"
+                    } else if kind == "variant" {
+                        t.variants += 1
+                        if !store_open {
+                            stage.store = opt::Store.new(bodies)
+                            store_open = true
+                        }
+                        let body: ?core::TapeStage = last
+                        if body == null {
+                            problem = "a variant before any stage"
+                        } else {
+                            problem = keep_variant(
+                                value,
+                                body,
+                                tape,
+                                mut replay,
+                                mut stage,
+                                out_of_line,
+                                resolves[0..<resolves.len()],
+                                open[0..<open.len()],
+                            )
+                        }
+                        if problem.len() == 0 {
+                            t.variants_equal += 1
+                        }
+                    }
+                }
+                core::TapeRow.Stage => {
+                    let s: core::TapeStage = row.stage
+                    label = "lane ${s.lane} ordinal ${s.ordinal} ${s.name} ${s.stage}"
+                    last = s.clone()
+                    if s.stage == "forward-snapshots" {
+                        // The pass runs only on a body with a snapshot copy.
+                        snapshots->put(s.body, s.status != "skipped")
+                    }
+                    let which: Which
+                    if s.stage == "inline" {
+                        which = Which.Inline
+                        t.inline += 1
+                    } else if s.stage == "specialise" {
+                        which = Which.Specialise
+                        t.specialise += 1
+                    } else {
+                        continue
+                    }
+                    if s.status == "skipped" {
+                        t.skipped += 1
+                        continue
+                    }
+                    let entry: ?u32 = s.entry
+                    if entry == null {
+                        problem = "the caller is no plan entry"
+                    } else {
+                        if !store_open {
+                            stage.store = opt::Store.new(bodies)
+                            store_open = true
+                        }
+                        let target = opt::Code.Entry{ id: entry }
+                        let caller_text: String = target.text()
+                        stage.which = which
+                        stage.rules = opt::Rules{
+                            recursive: s.config.recursive_large && (snapshots.get(s.body) ?? false),
+                            once: s.config.called_once,
+                        }
+                        stage.resolver.caller = target
+                        stage.resolver.copies = s.config.passes.has(core::Pass.Specialise)
+                        stage.resolver.asked->clear()
+                        stage.resolver.next = 0
+                        stage.resolver.admissions->clear()
+                        stage.resolver.problem = ""
+                        stage.resolver.layouts->reset()
+                        stage.resolver.layouts->absorb(replay.lane_layouts())
+                        // The resolutions this caller asked, answered, in order.
+                        var kept = List<Resolve>.new()
+                        for q in resolves {
+                            if q.caller == caller_text && q.answer.len() != 0 {
+                                stage.resolver.asked->push(q.clone())
+                            } else {
+                                kept->push(q.clone())
+                            }
+                        }
+                        let outcome: core::StageOutcome = tape.replay_calls(
+                            mut replay,
+                            s,
+                            mut stage,
+                        )
+                        problem = tape.mismatch(replay, s, outcome)
+                        if problem.len() == 0 {
+                            problem = stage.resolver.problem.clone()
+                        }
+                        if problem.len() == 0 && stage.resolver.next != stage.resolver.asked.len() {
+                            problem = "resolves ${stage.resolver.next} calls, recorded ${stage.resolver.asked.len()}"
+                        }
+                        // The admissions recorded for this caller, in order.
+                        let name: String = names.get(entry) ?? ""
+                        var theirs = List<String>.new()
+                        var rest = List<String>.new()
+                        for a in admissions {
+                            let split: ?[2]String = split_name(a)
+                            if split != null && split[0] == name {
+                                theirs->push(split[1].clone())
+                            } else {
+                                rest->push(a.clone())
+                            }
+                        }
+                        if problem.len() == 0 {
+                            let mine: []String = (
+                                stage.resolver.admissions[0..<stage.resolver.admissions.len()]
+                            )
+                            for i in 0..<mine.len() {
+                                if i >= theirs.len() || mine[i] != theirs[i] {
+                                    let recorded: String
+                                    if i < theirs.len() {
+                                        recorded = theirs[i].clone()
+                                    } else {
+                                        recorded = "nothing"
+                                    }
+                                    problem = "admission ${i}: ${mine[i]}, recorded ${recorded}"
+                                    break
+                                }
+                            }
+                            if problem.len() == 0 && mine.len() != theirs.len() {
+                                problem = "${mine.len()} admissions, recorded ${theirs.len()}"
+                            }
+                        }
+                        if problem.len() == 0 {
+                            t.resolves += stage.resolver.asked.len()
+                            t.admissions += theirs.len()
+                            for a in theirs {
+                                if a.contains("\"admitted\"") {
+                                    t.admitted += 1
+                                } else if a.contains("\"budget\"") {
+                                    t.budget += 1
+                                }
+                            }
+                            if s.status == "edited" {
+                                t.edited += 1
+                                if outcome.local {
+                                    t.local += 1
+                                }
+                            } else {
+                                t.unchanged += 1
+                            }
+                        }
+                        resolves = own kept
+                        admissions = own rest
+                    }
+                }
+            }
+            if problem.len() != 0 {
+                t.unmatched += 1
+                shown += 1
+                if shown <= 20 {
+                    try stdout::print("  unmatched: ${label}: ${problem}\n", io)
+                }
+            }
+        }
+        // Every recorded resolution and admission belongs to a replayed stage.
+        if resolves.len() != 0 || admissions.len() != 0 {
+            t.unmatched += resolves.len() + admissions.len()
+            try stdout::print(
+                "  unmatched: ${resolves.len()} resolutions and ${admissions.len()} admissions no replayed stage made\n",
+                io,
+            )
+        }
+        try stdout::print("${dir}: ${t.line()}\n", io)
+        all->add(t)
+    }
+    try stdout::print("total: ${all.line()}\n", io)
+    if all.unmatched != 0 {
+        panic("rows unmatched")
+    }
+}
+
+/// Keep, or not, the body of stage `s` as the recorded `variant` row
+/// `value` says its build did, and compare the rows. The variant store's
+/// byte count is the existing compiler's own row layout and is not
+/// compared; its units, the budget's measure, are.
+fn keep_variant(
+    value: String,
+    s: core::TapeStage,
+    tape: core::StageTape,
+    replay: mut core::StageReplay,
+    stage: mut ReleaseStage,
+    out_of_line: opt::OutOfLine,
+    resolves: []Resolve,
+    open: []usize,
+) String {
+    let split: ?[2]String = split_name(value)
+    if split == null {
+        return "unreadable"
+    }
+    let name: String = split[0]
+    let rest: String = split[1]
+    let parts: ?[2]String = name_parts(name)
+    let costs: ?std::Cut = rest.cut(",(")
+    if parts == null || costs == null {
+        return "unreadable"
+    }
+    let head: List<String> = plain_fields("(${costs.before})")
+    let theirs: List<String> = plain_fields("(${costs.after}")
+    if head.len() != 2 || theirs.len() != 7 {
+        return "unreadable"
+    }
+    let callee: String = theirs[0]
+    // The build a resolution asked for, if one is open: its call may
+    // splice a body called only there.
+    var once = false
+    if open.len() != 0 {
+        let q: Resolve = resolves[open[open.len() - 1]]
+        if q.callee == callee && q.once == "true" {
+            let number: ?u32 = u32.parse(callee.trim_prefix("entry:"))
+            once = (
+                callee.starts_with("entry:") && number != null && stage.resolver.called_once(number)
+            )
+        }
+    }
+    let loaded: core::StageOutcome = tape.load(mut replay, s)
+    if loaded.fault != null {
+        return "the body's last frame faults"
+    }
+    let g: core::Graph = replay.graph()
+    let calls: core::VerifyInputs = replay.calls()
+    let shape: core::Shape = calls.shapes.shape(calls.prototypes[0])
+    let kind: String
+    var number: String = "null"
+    if out_of_line.names(parts[0], parts[1]) {
+        kind = "out-of-line"
+    } else {
+        let kept: ?opt::VariantId = stage.store->keep_for_call(
+            g,
+            replay.payloads(),
+            replay.index(),
+            replay.signature(),
+            replay.result_lanes(),
+            shape,
+            calls,
+            once,
+        )
+        if kept != null {
+            kind = "whole"
+            number = "${kept.index}"
+        } else {
+            kind = "declined"
+        }
+    }
+    let mine: [_]String = [
+        callee.clone(),
+        "${g.inst_rows().len()}",
+        "${replay.index().rpo().len()}",
+        "${stage.store.units}",
+        "${stage.store.once_units}",
+        "${stage.store.capped}",
+    ]
+    let recorded: [_]String = [
+        theirs[0].clone(),
+        theirs[1].clone(),
+        theirs[2].clone(),
+        theirs[3].clone(),
+        theirs[5].clone(),
+        theirs[6].clone(),
+    ]
+    let mine_head = "\"${kind}\",${number}"
+    let their_head = "${head[0]},${head[1]}"
+    if mine_head == "\"declined\",null" && their_head.starts_with("\"leading-guard\"") {
+        return "a leading-guard variant, which this replay doesn't keep"
+    }
+    if mine_head != their_head || mine != recorded {
+        return "kept ${mine_head},(${mine[0]},${mine[1]},${mine[2]},${mine[3]},${mine[4]},${mine[5]}), recorded ${their_head},(${recorded[0]},${recorded[1]},${recorded[2]},${recorded[3]},${recorded[4]},${recorded[5]})"
+    }
+    return ""
+}
