@@ -15,13 +15,15 @@ import sys
 import tempfile
 import time
 
-from compare import first_difference
+from compare import difference, first_difference
 import oracle
 import reference_cache
 from routing import command_ratchet
 
 COMMANDS = ('check', 'build', 'run', 'test')
 VERDICTS = ('equal', 'unported', 'differs', 'reference-only skip')
+# Inventories of the files an action leaves: its workspace, private $TMPDIR and build directory.
+FILES = ('workspace/', 'scratch/', 'files/')
 BOOTSTRAP_STD = ('KOVA_SELFHOST_STD_SOURCE', 'KOVA_SELFHOST_STD_PREFIX')
 BOOTSTRAP_PATHS = (*BOOTSTRAP_STD, 'KOVA_SELFHOST_RUNTIME_BIN')
 BOOTSTRAP_ID = 'KOVA_SELFHOST_RUNTIME_ID'
@@ -162,8 +164,17 @@ def compare_cases(paths, artifacts, lane):
         yield from case_rows(prefix, a, b, (window, rw))
 
 
-def workspace(action):
-    return {k: v for k, v in action.fields.items() if k.startswith('workspace/')} if action and action.fields else None
+def files(action, kinds=FILES):
+    return {k: v for k, v in action.fields.items() if k.startswith(kinds)} if action and action.fields else None
+
+
+def streams(action):
+    return {k: v for k, v in action.fields.items() if not k.startswith(FILES)}
+
+
+def changed_files(reference, candidate, windows):
+    return [k for k in dict.fromkeys((*reference, *candidate))
+            if k not in reference or k not in candidate or difference(reference[k], candidate[k], windows)]
 
 
 def case_rows(prefix, a, b, windows):
@@ -171,7 +182,10 @@ def case_rows(prefix, a, b, windows):
     # edit it (`check --apply`). Until both sides' copies agree again, a later action
     # starts from other files: its difference says nothing about the candidate.
     # Likewise a refused action never writes the scratch file a later action reads.
-    drift, refused, candidate_files = '', '', None
+    drift, refused, ran = '', '', None
+    # Files the reference's action wrote where the candidate refused it. A later action
+    # that differs only in such files, while they still differ, repeats that refusal.
+    produced, written = {}, None
     for key in dict.fromkeys((*a, *b)):
         reference, candidate = a.get(key), b.get(key)
         verdict = classify(reference, candidate, windows)
@@ -179,14 +193,25 @@ def case_rows(prefix, a, b, windows):
             verdict = 'unported', '', f'input not written by the refused `{refused}`'
         refused = key[1] if verdict[0] == 'unported' else refused
         # A skipped candidate action ran nothing and kept the files it had.
-        candidate_files = workspace(candidate) if candidate and not candidate.skip else candidate_files
-        reference_files = workspace(reference)
+        ran = candidate if candidate and not candidate.skip else ran
+        candidate_files, reference_files = files(ran, 'workspace/'), files(reference, 'workspace/')
         apart = None if candidate_files is None or reference_files is None else bool(
             first_difference(reference_files, candidate_files)[0])
         if drift and verdict[0] == 'differs' and apart is not False:
             verdict = 'unported', '', f'files edited by the refused `{drift}`'
         if apart is not None:
             drift = (drift or key[1]) if apart and (drift or verdict[0] == 'unported') else ''
+        after = files(reference)
+        # Before its first action, the reference's files are those of a candidate that ran.
+        before, written = written if written is not None else files(ran), after if after is not None else written
+        if verdict[0] == 'unported' and after is not None and before is not None:
+            produced.update((k, key[1]) for k in changed_files(after, before, windows) if k not in produced)
+        if after is not None and files(ran) is not None:
+            changed = changed_files(after, files(ran), windows)
+            if (verdict[0] == 'differs' and candidate is ran and changed and all(k in produced for k in changed)
+                    and not first_difference(streams(reference), streams(candidate), windows)[0]):
+                verdict = 'unported', '', f'files not written by the refused `{produced[changed[0]]}`'
+            produced = {k: v for k, v in produced.items() if k in changed}
         yield (*prefix, *key, *verdict)
 
 

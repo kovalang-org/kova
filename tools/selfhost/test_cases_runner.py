@@ -157,6 +157,36 @@ class CasesRunner(unittest.TestCase):
         # A writer that ran and wrote nothing: the missing input is the candidate's difference.
         self.assertEqual([row[0] for row in rows(Action(run, ok))], ['equal', 'differs'])
 
+    def test_files_a_refused_action_never_wrote_are_not_a_difference(self):
+        ok = {'exit': b'0', 'stdout': b'', 'stderr': b'', 'workspace/main.kova': b'main'}
+        refused = ok | {'exit': b'1', 'stderr': b'a:1:5: error[unported]: map literal\n'}
+        copy = {'scratch/copy.txt': b'a\n'}
+
+        def rows(candidate, reference=None):
+            reference = reference or {('test', 'default', 1): ok, ('run', 'write', 1): ok | copy,
+                                      ('check', 'check', 1): ok | copy}
+            a, b = ({k: Action(['<kova>', k[0]], v) for k, v in side.items()} for side in (reference, candidate))
+            return [row[5:] for row in case_rows(('absent', 'c'), a, b, None)]
+
+        candidate = {('test', 'default', 1): ok, ('run', 'write', 1): refused, ('check', 'check', 1): ok}
+        self.assertEqual(rows(candidate), [('equal', '', ''), ('unported', '', 'map literal'),
+                                           ('unported', '', 'files not written by the refused `write`')])
+        # So does a candidate that ran no action before (`--candidate-commands check`).
+        lacks = {k: Action(['<kova>', k[0]], {}, 'candidate lacks command') for k in candidate if k[0] != 'check'}
+        reference = {k: Action(['<kova>', k[0]], ok | (copy if k[0] != 'test' else {})) for k in candidate}
+        self.assertEqual([row[5:] for row in case_rows(('absent', 'c'), reference, lacks | {
+            ('check', 'check', 1): Action(['<kova>', 'check'], ok)}, None)][2],
+            ('unported', '', 'files not written by the refused `write`'))
+        # Anything else that differs is the candidate's: streams, other files, files that differed before.
+        self.assertEqual(rows(candidate | {('check', 'check', 1): ok | {'exit': b'1'}})[2][:2], ('differs', 'exit'))
+        self.assertEqual(rows(candidate | {('check', 'check', 1): ok | {'workspace/main.kova': b'x'}})[2][0],
+                         'differs')
+        before = {('test', 'default', 1): ok | copy, ('run', 'write', 1): ok | copy, ('check', 'check', 1): ok | copy}
+        self.assertEqual([row[0] for row in rows(candidate, before)], ['differs', 'unported', 'differs'])
+        # A writer that ran and wrote nothing: the missing file is the candidate's difference.
+        self.assertEqual([row[0] for row in rows(candidate | {('run', 'write', 1): ok})],
+                         ['equal', 'differs', 'differs'])
+
     def test_no_crash_requires_completed_checks_and_well_formed_refusals(self):
         fields = {'exit': b'1', 'stdout': b'a:1:1: error[unknown-name]: no such name\n', 'stderr': b''}
         self.assertFalse(check_health(fields))
