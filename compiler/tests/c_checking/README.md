@@ -10,7 +10,7 @@ Per check it:
   - the diagnostics and edits with `front-N.tsv`;
   - for an accepted check, each checked body's function row with the row of `core-0.ksc` that has its body key (`seam::encode_function`). Fact ordinals come from the installed signature count and the declaration signature order, not the checked image. Every compared body must seal its fact packet. Packets from bodies that call C are counted separately from those that do not;
   - C record layout columns and the item or pointee of locally interned member types, at the slots assigned by the checker. The layout comparison includes field and member offsets, alignment and held members, but not reachability or the layout cache;
-  - the header rows the check publishes (`checker::header_rows`: names in first-use order, and an extern for each function called, by its symbol or, for one `c.h` defines, the side file's wrapper) with the image's (`seam::encode_c_header` of both).
+  - the header rows the check publishes (`checker::header_rows`: names and indirect bridges in first-use order, and externs for functions called or addressed, by symbol or, for definitions in `c.h`, the side file's wrappers) with the image's (`seam::encode_c_header` of both).
 
 The only skipped root function rows are `accept.main` (the `try` statement), `pointers.main` (an ordinary Kova call with a nullable pointer parameter) and `handle_ok.main` (a handle constructor with a field initializer). `accept`, `pointers`, `borrow_ok`, `multi_ok` and `buffers_ok` each require exactly one std `Slice<u8>` equality row, skipped by its source-derived body key. The slice comes from stdout printing or a C byte-array argument. The receipt pins these reasons and keys before opening the checked image. It rejects missing skips, duplicates, other body failures and unmatched rows. Header equality cannot detect an omitted repeat use, so the receipt also checks that the skipped declarations contain no `c::` paths except the two literals rewritten before checking `accept.main`.
 
@@ -30,7 +30,9 @@ The only skipped root function rows are `accept.main` (the `try` statement), `po
 
 `programs/handle_ok` compares three bodies passing a handle parameter's direct pointer field in place: a `const uint8_t *` read, a variadic argument, and a call passing the same field to both `const uint8_t *` and `void *` alongside a separate `mut` argument. Each writing body must count its call as a change to the `mut` parameter. `programs/handle_err` compares the read-only parameter and receiver diagnostics, a pointer type mismatch that takes precedence over the change check, and both const and variadic arguments held across a later borrow of the handle. Removing any of these diagnostic rows must break the comparison.
 
-Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), explicit `mut` borrows in variadic calls, indirect writable places reached by indexing or a place-returning call, C pointers borrowed by address, handle pointers reached through nested places or used outside a direct C argument, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/fn_ptr` compares imported function addresses, inferred and typedef-annotated locals, non-null reads inside positive guards, and scalar `ptr::call` statements and expressions. Nested calls through typedef-equivalent signatures share a bridge. Plain `char` and `uint8_t` get separate bridges even though both take a Kova `u8`. The function and sealed facts must match, and deleting a bridge refuses the header comparison. `programs/fn_ptr_errors` compares calls before and after guards, wrong arity or argument type, an unmarked call, and a different calling convention in both an assignment and an indirect call. Deleting a diagnostic for any of these rules breaks equality.
+
+Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), addresses and calls of `export fn` types, explicit `mut` borrows in variadic calls, indirect writable places reached by indexing or a place-returning call, C pointers borrowed by address, handle pointers reached through nested places or used outside a direct C argument, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks, non-scalar or variadic function pointers, typedefs in declaration signatures, other narrowing forms, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -51,6 +53,8 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/buffers_err "$work/buffers_err"
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/handle_ok "$work/handle_ok"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid --release compiler/tests/c_checking/programs/handle_err "$work/handle_err"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/fn_ptr "$work/fn_ptr"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/fn_ptr_errors "$work/fn_ptr_errors"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
@@ -61,7 +65,8 @@ compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova
     "$work/borrow_ok/one" write_one,write_bytes,write_pair,main "$work/borrow_err/one" - \
     "$work/multi_ok/one" scalars,arrays,main "$work/multi_err/one" - \
     "$work/buffers_ok/one" fields,buffers,main "$work/buffers_err/one" - \
-    "$work/handle_ok/one" inspect,change,extra "$work/handle_err/one" -
+    "$work/handle_ok/one" inspect,change,extra "$work/handle_err/one" - \
+    "$work/fn_ptr/one" main "$work/fn_ptr_errors/one" -
 rm -r -- "$work"
 ```
 

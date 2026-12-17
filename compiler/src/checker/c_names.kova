@@ -10,8 +10,9 @@
 //! Each name used is recorded for the header's published row
 //! (`header_rows`), which the side file checks against `c.h`.
 //!
-//! Unported forms leave the body outside the slice: a C function's address,
-//! function pointers, writable borrows and some C record fields.
+//! Function addresses and indirect calls with fixed scalar signatures use
+//! the same argument turns. Other callback shapes and some C record fields
+//! leave the body outside the slice.
 
 import std::ascii
 import std::math
@@ -417,8 +418,9 @@ fn scientific(x: f64) String {
 /// checked arguments before it are on the argument stack from `base`.
 struct PendingForeign {
     node: ast::ExprRef,
-    /// The function's position in its table.
+    /// The function's table position for `c::`, the signature's for `ptr::call`.
     function: u32,
+    through: ?checked::ExprId = null,
     next: u32,
     base: u32,
     borrow_mark: usize,
@@ -430,6 +432,14 @@ struct PendingForeign {
     /// On a line of its own: the finished call is a statement, its result
     /// dropped.
     line: bool,
+}
+
+fn (call: PendingForeign).args(arena: ast::Arena) []ast::ExprRef in arena {
+    let all: []ast::ExprRef = call_args(arena, call.node)
+    if call.through != null {
+        return all[1..]
+    }
+    return all
 }
 
 /// The parts of a `c::` path as written.
@@ -480,6 +490,7 @@ fn (w: mut BodyWorkspace)->c_value(
     arena: ast::Arena,
     input: mut BodyInput,
     node: ast::ExprRef,
+    want: ?checked::Type,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let h: ?ForeignHeader = input.c
@@ -497,8 +508,16 @@ fn (w: mut BodyWorkspace)->c_value(
     let f: ?u32 = h.functions.get(p.name)
     if f != null {
         if p.value {
-            w.refused = "a C function's address"
-            return BodyError.OutsideSlice
+            return try w->c_function_address(
+                mut out,
+                mut input,
+                src,
+                e.start,
+                p,
+                f,
+                want,
+                mut diags,
+            )
         }
         return try w->foreign_call_of(mut out, src, arena, mut input, node, f, false, mut diags)
     }
@@ -681,7 +700,7 @@ fn (w: mut BodyWorkspace)->c_statement(
     }
     // Anything else is a value, which nothing reads.
     w.frames->push(CheckFrame.Dropped{ node: node })
-    let v: ?checked::ExprId = try w->c_value(mut out, src, arena, mut input, node, mut diags)
+    let v: ?checked::ExprId = try w->c_value(mut out, src, arena, mut input, node, null, mut diags)
     if v != null {
         let top: CheckFrame = w.frames->pop(0)
         match top {
@@ -847,9 +866,36 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
             return w->alone(mut out, src, arena, node, null, !line, mut diags)
         }
     }
+    return try w->start_c_arguments(
+        mut out,
+        src,
+        arena,
+        mut input,
+        node,
+        f,
+        null,
+        ret,
+        line,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->start_c_arguments(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    function: u32,
+    through: ?checked::ExprId,
+    ret: checked::Type,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
     let call = PendingForeign{
         node: node,
-        function: f,
+        function: function,
+        through: through,
         next: 0,
         base: u32(w.c_args.len()),
         borrow_mark: w.call_borrows.len(),
@@ -878,7 +924,7 @@ fn (w: mut BodyWorkspace)->c_arguments(
     diags: mut diag::DiagnosticList,
 ) !BodyError {
     var rest: PendingForeign = call
-    let n: usize = c_path(src, arena, call.node).args(arena).len()
+    let n: usize = call.args(arena).len()
     for usize(rest.next) < n {
         if !try w->c_argument_now(mut out, src, arena, mut input, mut rest, mut diags) {
             w.frames->push(CheckFrame.Foreign{ call: rest })
@@ -917,9 +963,8 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
     if h == null {
         panic("a C call in a file without a header")
     }
-    let p: ForeignPath = c_path(src, arena, call.node)
-    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
-    let param: ForeignParam = h.param_of(input.types, call.function, call.next)
+    let a: ast::ExprRef = call.args(arena)[usize(call.next)]
+    let param: ForeignParam = call.param(h, input.types)
     let place: ?ast::ExprRef = borrowed_mut(arena, a)
     if place != null {
         match param {
@@ -991,8 +1036,8 @@ fn (w: mut BodyWorkspace)->c_argument(
     }
     var rest: PendingForeign = call
     let row: checked::Expr = out.expr(v)
-    let kind: ForeignParam = h.param_of(input.types, call.function, call.next)
-    let a: ast::ExprRef = c_path(src, arena, call.node).args(arena)[usize(call.next)]
+    let kind: ForeignParam = call.param(h, input.types)
+    let a: ast::ExprRef = call.args(arena)[usize(call.next)]
     if borrowed_mut(arena, a) != null {
         match kind {
             ForeignParam.Pointer => {
@@ -1065,8 +1110,13 @@ fn (w: mut BodyWorkspace)->c_number_argument(
         return
     }
     call.ok = false
-    let p: ForeignPath = c_path(src, arena, call.node)
-    let a: ast::ExprRef = p.args(arena)[usize(call.next)]
+    let a: ast::ExprRef = call.args(arena)[usize(call.next)]
+    let name: String
+    if call.through == null {
+        name = "c::${c_path(src, arena, call.node).name}"
+    } else {
+        name = pointer_head_text(src, arena, call.node)
+    }
     let wanted: String = try c_type_name(param)
     let actual: String = try c_type_name(t)
     let fix: String
@@ -1079,7 +1129,7 @@ fn (w: mut BodyWorkspace)->c_number_argument(
         src,
         arena.expr(a).start,
         "type-mismatch",
-        "`c::${p.name}` takes ${diag::an(wanted)} for its ${nth_word(usize(call.next))} value, but this is ${diag::an(actual)}",
+        "`${name}` takes ${diag::an(wanted)} for its ${nth_word(usize(call.next))} value, but this is ${diag::an(actual)}",
         own fix,
     )
 }
@@ -1099,24 +1149,24 @@ fn (w: mut BodyWorkspace)->c_called(
     if h == null {
         panic("a C call in a file without a header")
     }
-    let p: ForeignPath = c_path(src, arena, call.node)
     let args: List<checked::ForeignArg> = List<checked::ForeignArg>.from(
         w.c_args.items()[usize(call.base)..],
     )
     w.c_args->cut(usize(call.base))
-    input.types->use_c_name(h.number, p.name, true)
-    let at: u32 = arena.expr(call.node).start
-    w->foreign_call(at, p.name)
     for arg in args {
         if w.seal.foreign_seal_arg(out, arg) == null {
             w->note_fact_gap("a C argument with unported storage transport")
             break
         }
     }
-    let symbol: String = c_table::SymbolRole.Call.internal_symbol([
-        h.prefix.clone(),
-        p.name.clone(),
-    ])
+    if call.through != null {
+        return w->c_pointer_called(mut out, src, arena, mut input, call, args[0..], mut diags)
+    }
+    let p: ForeignPath = c_path(src, arena, call.node)
+    input.types->use_c_name(h.number, p.name, true)
+    let at: u32 = arena.expr(call.node).start
+    w->foreign_call(at, p.name)
+    let symbol: String = h.call_symbol(p.name)
     let made: checked::ExprId = out->add_expr(
         checked::Expr{
             type: call.ret,
@@ -1152,7 +1202,7 @@ fn c_entry_of(name: String) String {
 
 /// Notes the body's call of C at `at`; the first by source order is kept,
 /// as arguments are checked before the call itself.
-fn (w: mut BodyWorkspace)->foreign_call(at: u32, name: String) {
+fn (w: mut BodyWorkspace)->foreign_call(at: u32, name: ?String) {
     let first: ?ForeignAt = w.foreign
     if first != null && first.at <= at {
         return
@@ -1163,7 +1213,7 @@ fn (w: mut BodyWorkspace)->foreign_call(at: u32, name: String) {
 /// The body's first call of C, by source order.
 struct ForeignAt {
     at: u32,
-    name: String,
+    name: ?String,
 }
 
 /// Advice for a fix that adds a call of C.
@@ -1186,11 +1236,17 @@ fn (w: BodyWorkspace).require_c_mark(
         return
     }
     let line: u32 = src.line_col(call.at).line
+    let callee: String
+    if call.name == null {
+        callee = "ptr::call"
+    } else {
+        callee = "c::${call.name}"
+    }
     diags->add(
         src,
         w.name_at,
         "c-call-mark",
-        "`${name}` calls C (`c::${call.name}`, line ${line}) with no `#c(…)` mark",
+        "`${name}` calls C (`${callee}`, line ${line}) with no `#c(…)` mark",
         "add on the line above: ${ast::CHOOSE}",
     )
 }
@@ -1784,7 +1840,8 @@ pub fn header_rows(
     var rows = List<checked::HeaderUse>.new()
     for h in headers {
         let used: []UsedName = store.c_names(h.number)
-        if used.len() == 0 {
+        let bridge_count: u32 = store.c_count(h.number, HeaderList.PointerCalls)
+        if used.len() == 0 && bridge_count == 0 {
             continue
         }
         let table = u32(rows.len())
@@ -1804,10 +1861,7 @@ pub fn header_rows(
             for p in h.table.parameters(fun.params) {
                 params->push(try h.extern_type(p))
             }
-            let x: String = c_table::SymbolRole.Call.internal_symbol([
-                h.prefix.clone(),
-                u.name.clone(),
-            ])
+            let x: String = h.call_symbol(u.name)
             var symbol: String = x.clone()
             var wraps: ?checked::Text = null
             if fun.defined {
@@ -1838,6 +1892,7 @@ pub fn header_rows(
                 },
             )
         }
+        let bridges: List<checked::PointerCall> = try h.pointer_bridges(mut m, store, bridge_count)
         let at: checked::Where = asked[usize(h.number)]
         rows->push(
             checked::HeaderUse{
@@ -1851,7 +1906,7 @@ pub fn header_rows(
                 externs: m->add_externs(externs[0..]),
                 macro_fields: m->add_macro_fields([]),
                 callbacks: m->add_callbacks([]),
-                pointer_calls: m->add_pointer_calls([]),
+                pointer_calls: m->add_pointer_calls(bridges[0..]),
             },
         )
     }
@@ -1864,17 +1919,7 @@ fn (h: ForeignHeader).extern_type(id: c_table::TypeId) checked::ExternType!BodyE
     match ct {
         c_table::Ctype.Pointer => return checked::ExternType.Pointer{ read_only: ct.const_ }
         c_table::Ctype.Record => return BodyError.OutsideSlice
-        c_table::Ctype.Int => {
-            return checked::ExternType.Int{
-                int: checked::ForeignInt{
-                    bits: ct.value.bits,
-                    signed: ct.value.signed,
-                    rank: rank_of(ct.value.rank),
-                    char: ct.value.char,
-                    size: ct.value.size,
-                },
-            }
-        }
+        c_table::Ctype.Int => return checked::ExternType.Int{ int: foreign_int(ct.value) }
         _ => {
             let here: ?checked::Type = h.type_of(id)
             if here != null {
@@ -1892,5 +1937,15 @@ fn rank_of(r: c_table::Rank) checked::ForeignRank {
         c_table::Rank.Int => return checked::ForeignRank.Int
         c_table::Rank.Long => return checked::ForeignRank.Long
         c_table::Rank.LongLong => return checked::ForeignRank.LongLong
+    }
+}
+
+fn foreign_int(i: c_table::IntType) checked::ForeignInt {
+    return checked::ForeignInt{
+        bits: i.bits,
+        signed: i.signed,
+        rank: rank_of(i.rank),
+        char: i.char,
+        size: i.size,
     }
 }

@@ -1,7 +1,9 @@
-//! The head of `ptr::call`: read the address before checking the values
-//! passed to it. The refusal path also checks those values on their own.
+//! Imported C function addresses and fixed scalar `ptr::call` signatures.
+//! Read the head before its arguments. Use the C table's ABI types, not
+//! Kova's scalar names, to identify signatures and publish the side bridge.
 
 import kova_selfhost::ast
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::diag
 
@@ -36,7 +38,7 @@ fn (w: mut BodyWorkspace)->fn_pointer_head(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
-    input: BodyInput,
+    input: mut BodyInput,
     node: ast::ExprRef,
     line: bool,
     value: checked::ExprId,
@@ -47,6 +49,8 @@ fn (w: mut BodyWorkspace)->fn_pointer_head(
     let error: ?diag::Diagnostic
     if t == checked::ERR {
         error = null
+    } else if input.types.c_function(t) != null {
+        return try w->c_pointer_start(mut out, src, arena, mut input, node, line, value, mut diags)
     } else {
         let native: bool = input.function_type(t) != null
         // A pointer to a scalar or another pointer is not callable. Use
@@ -82,4 +86,588 @@ fn (w: mut BodyWorkspace)->fn_pointer_head(
         )
     }
     return w->args_after_value(mut out, src, arena, node, 0, line, true, own error, mut diags)
+}
+
+/// The C function (not a data pointee) that `t` can hold.
+fn (s: TypeStore).c_function(t: checked::Type) ?ForeignLayout in s {
+    if t.depth() > 1 {
+        return null
+    }
+    let to: ?checked::Type = s.pointee(t.base())
+    if to == null {
+        return null
+    }
+    let r: ?ForeignLayout = s.record_layout(to)
+    if r != null && r.signature != null {
+        return r
+    }
+    return null
+}
+
+fn (h: ForeignHeader).call_symbol(name: String) String {
+    return c_table::SymbolRole.Call.internal_symbol([h.prefix.clone(), name.clone()])
+}
+
+fn (h: ForeignHeader).bridge_symbol(i: u32) String {
+    return c_table::SymbolRole.PointerCall.internal_symbol([h.prefix.clone(), "${i}"])
+}
+
+fn (h: ForeignHeader).scalar_signature(ft: c_table::Signature) bool {
+    if ft.variadic || h.type_of(ft.result) == null {
+        return false
+    }
+    for id in h.table.parameters(ft.params) {
+        let t: ?checked::Type = h.type_of(id)
+        if t == null || t == checked::VOID {
+            return false
+        }
+    }
+    return true
+}
+
+/// Top-level C type identity: integer rank and `char` are significant;
+/// a typedef such as `size_t` does not change its underlying identity.
+fn (h: ForeignHeader).scalar_key(id: c_table::TypeId) String {
+    let t: c_table::Ctype = h.table.type_at(id)
+    match t {
+        c_table::Ctype.Void => return "void"
+        c_table::Ctype.Bool => return "bool"
+        c_table::Ctype.Float => return "float:${t.bits}"
+        c_table::Ctype.Int => {
+            for k, rank in checked::FOREIGN_RANKS {
+                if rank == rank_of(t.value.rank) {
+                    return "int:${t.value.bits}:${t.value.signed}:${t.value.char}:${k}"
+                }
+            }
+            panic("an unknown C integer rank")
+        }
+        _ => panic("a non-scalar C type in a scalar signature")
+    }
+}
+
+fn (h: ForeignHeader).signature_key(ft: c_table::Signature) String {
+    var key: String = "(${ft.variadic}:${ft.convention}:${h.scalar_key(ft.result)}"
+    for p in h.table.parameters(ft.params) {
+        key->append(",${h.scalar_key(p)}")
+    }
+    key->append(")")
+    return key
+}
+
+fn (h: ForeignHeader).pointer_spelling(ft: c_table::Signature) String {
+    for row in h.table.typedefs() {
+        let name: []u8 = h.table.bytes(row.name)
+        if name.len() > 0 && name[0] != '_' {
+            let candidate: ?u32 = h.typedef_signature(row.value)
+            if (
+                candidate != null
+                && h.table.bytes(h.table.signature(candidate).spelling)
+                    == h.table.bytes(ft.spelling)
+            ) {
+                return "c::${String.over(name)}"
+            }
+        }
+    }
+    return h.text(ft.spelling)
+}
+
+fn (h: ForeignHeader).typedef_signature(td: c_table::Typedef) ?u32 {
+    let ct: c_table::Ctype = h.table.type_at(td.type_)
+    match ct {
+        c_table::Ctype.Pointer => {
+            let item: c_table::Ctype = h.table.type_at(ct.to)
+            match item {
+                c_table::Ctype.Function => return item.signature
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// A pointer typedef in a local annotation carries nullability itself.
+fn (input: mut BodyInput)->local_c_function(spelling: String) ?checked::Type!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null || !spelling.starts_with("c::") {
+        return null
+    }
+    let name: String = spelling[3..]
+    let td: ?u32 = h.typedefs.get(name)
+    if td == null {
+        return null
+    }
+    let signature: ?u32 = h.typedef_signature(h.table.typedefs()[usize(td)].value)
+    if signature == null || !h.scalar_signature(h.table.signature(signature)) {
+        return null
+    }
+    input.types->use_c_name(h.number, name, true)
+    return try input.types->c_function_pointer(h, input.source_ref, signature)
+}
+
+/// A function's pointee is an opaque C type, never a Kova function value.
+/// The existing C type journal keeps it private until the body publishes.
+fn (s: mut TypeStore)->c_function_pointer(
+    h: ForeignHeader,
+    source: SourceRef,
+    signature: u32,
+) checked::Type!BodyError {
+    let ft: c_table::Signature = h.table.signature(signature)
+    let key = Made.ForeignRecord{ header: h.path.clone(), spelling: h.signature_key(ft) }
+    let found: ?u32 = s->found(key)
+    if s.prefix_status().error != null {
+        return BodyError.PrefixDamage
+    }
+    let i: u32 = found ?? s.len()
+    if found == null {
+        let shown: String = h.pointer_spelling(ft)
+        s->append(
+            TypeRow{
+                name: shown.clone(),
+                src: source,
+                public: true,
+                c_record: ObjectRef{ id: i },
+                ..
+            },
+        )
+        s->intern(own key, i)
+        s->finish_record(
+            i,
+            ForeignLayout{
+                header: h.number,
+                spelling: h.text(ft.spelling),
+                record: null,
+                signature: signature,
+                unbuilt: "`${shown}` is a pointer to a C function, which no value of the program is, and reading through one is",
+                ..
+            },
+            List<Field>.new(),
+        )
+    }
+    return try s->c_pointer(checked::Type.of_named(i))
+}
+
+fn (w: mut BodyWorkspace)->c_function_address(
+    out: mut checked::Bodies,
+    input: mut BodyInput,
+    src: diag::Source,
+    at: u32,
+    path: ForeignPath,
+    function: u32,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let h: ?ForeignHeader = input.c
+    if h == null {
+        panic("a C function without a header")
+    }
+    let f: c_table::Function = h.table.functions()[usize(function)].value
+    if (
+        f.old_style
+        || input.exports(path.name)
+        || !h.scalar_signature(h.table.signature(f.signature))
+    ) {
+        w.refused = "a C function address other than a fixed scalar prototype"
+        return BodyError.OutsideSlice
+    }
+    var t: checked::Type = try input.types->c_function_pointer(h, input.source_ref, f.signature)
+    if want != null && input.types.c_function(want) != null {
+        if t.base() != want.base() {
+            diags->add(
+                src,
+                at,
+                "type-mismatch",
+                "`c::${path.name}` is `${h.text(f.c_type)}`, and `${input.types.type_name(want)}` is taken here",
+                "pass a C function of that type, or an `export fn` declared as C calls it",
+            )
+            return w->err(mut out)
+        }
+        t = want
+    }
+    input.types->use_c_name(h.number, path.name, true)
+    return out->add_expr(
+        checked::Expr{
+            type: t,
+            kind: checked::ExprKind.Prototype{ name: out->intern(h.call_symbol(path.name)) },
+            ..
+        },
+    )
+}
+
+fn pointer_head_text(src: diag::Source, arena: ast::Arena, node: ast::ExprRef) String {
+    return source_of(src, arena, call_args(arena, node)[0].strip_parens(arena)).clone()
+}
+
+fn (w: mut BodyWorkspace)->c_pointer_start(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+    head: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(head).type
+    let c: ?ForeignLayout = input.types.c_function(t)
+    let h: ?ForeignHeader = input.c
+    if c == null || h == null || c.header != h.number || c.signature == null {
+        w.refused = "a call of a function pointer from another C header"
+        return BodyError.OutsideSlice
+    }
+    let ft: c_table::Signature = h.table.signature(c.signature)
+    let first: ast::ExprRef = call_args(arena, node)[0]
+    let count: usize = call_args(arena, node).len() - 1
+    if t.is_optional() {
+        let error: diag::Diagnostic = try w->c_pointer_optional(out, src, arena, input, first, head)
+        return w->args_after_value(mut out, src, arena, node, 0, line, true, own error, mut diags)
+    }
+    if ft.convention {
+        let x: String = pointer_head_text(src, arena, node)
+        let error: diag::Diagnostic = held_error(
+            src,
+            arena.expr(node).start,
+            "not-built",
+            "`${x}` is `${input.types.type_name(t)}`, which C calls by another calling convention, and calling one is not in the first version",
+            "pass it to the C function that calls it; or add to `c.h` a `static inline` function that calls it with the arguments this call passes, and call that",
+        )
+        return w->args_after_value(mut out, src, arena, node, 0, line, true, own error, mut diags)
+    }
+    if count != ft.params.len {
+        let x: String = pointer_head_text(src, arena, node)
+        let words: String
+        if ft.params.len == 1 {
+            words = "value"
+        } else {
+            words = "values"
+        }
+        let error: diag::Diagnostic = held_error(
+            src,
+            arena.expr(node).start,
+            "argument-count",
+            "`${x}` is `${h.text(ft.spelling)}`, which takes ${ft.params.len} ${words}, and is given ${count}",
+            "pass ${ft.params.len} ${words} after `${x}`, as C declares it",
+        )
+        return w->args_after_value(mut out, src, arena, node, 0, line, true, own error, mut diags)
+    }
+    for a in call_args(arena, node)[1..] {
+        if !plain_arg(arena, a) {
+            w.refused = "a non-value argument to a scalar C function pointer"
+            return BodyError.OutsideSlice
+        }
+    }
+    w.calls_c = true
+    let ret: checked::Type = h.type_of(ft.result) ?? checked::ERR
+    return try w->start_c_arguments(
+        mut out,
+        src,
+        arena,
+        mut input,
+        node,
+        c.signature,
+        head,
+        ret,
+        line,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->c_pointer_called(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: PendingForeign,
+    args: []checked::ForeignArg,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId {
+    let h: ?ForeignHeader = input.c
+    let head: ?checked::ExprId = call.through
+    if h == null || head == null {
+        panic("an indirect C call without its head or header")
+    }
+    let at: u32 = arena.expr(call.node).start
+    w->foreign_call(at, null)
+    let i: u32 = input.types->pointer_bridge(h.number, call.function)
+    if !call.line && call.ret == checked::VOID {
+        diags->add(
+            src,
+            at,
+            "no-value",
+            "`${pointer_head_text(src, arena, call.node)}` returns nothing, so its `ptr::call` has no value",
+            "call it on a line of its own",
+        )
+        return w->err(mut out)
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: call.ret,
+            kind: checked::ExprKind.PointerCall{
+                through: head,
+                target: checked::PointerTarget.Side{ symbol: out->intern(h.bridge_symbol(i)) },
+                args: out->add_foreign_args(args),
+            },
+            ..
+        },
+    )
+}
+
+/// `signature` comes from the canonical pointee, not from the address's
+/// prototype or typedef. It is the first signature interned for this C type,
+/// the same object identity that distinguishes Zig's indirect bridges.
+fn (s: mut TypeStore)->pointer_bridge(header: u32, signature: u32) u32 {
+    let list: HeaderList = HeaderList.PointerCalls
+    let count: u32 = s.c_count(header, list)
+    for i in 0..<count {
+        if s.c_entry(header, list, i).id == signature {
+            return i
+        }
+    }
+    return s->add_c(header, list, ObjectRef{ id: signature })
+}
+
+/// Assemble the checked side-file rows in the order calls requested them.
+fn (h: ForeignHeader).pointer_bridges(
+    m: mut checked::Module,
+    store: TypeStore,
+    count: u32,
+) List<checked::PointerCall>!BodyError {
+    var rows = List<checked::PointerCall>.new()
+    for i in 0..<count {
+        let ft: c_table::Signature = h.table.signature(
+            store.c_entry(h.number, HeaderList.PointerCalls, i).id,
+        )
+        var types = List<checked::ForeignType>.new()
+        var abi = List<checked::ExternType>.new()
+        for p in h.table.parameters(ft.params) {
+            types->push(h.checked_c_scalar(p))
+            abi->push(try h.extern_type(p))
+        }
+        var c_params = List<checked::Text>.new()
+        var names = List<checked::Text>.new()
+        for p in ft.c_params {
+            c_params->push(m->intern(h.text(p)))
+        }
+        for n in ft.names {
+            names->push(m->intern(h.text(n)))
+        }
+        let ty: checked::FnTypeId = m->add_fn_type(
+            checked::FnType{
+                params: m->add_foreign_types(types[0..]),
+                result: h.checked_c_scalar(ft.result),
+                c_params: m.bodies->add_text_run(c_params[0..]),
+                c_result: m->intern(h.text(ft.c_result)),
+                names: m.bodies->add_text_run(names[0..]),
+                variadic: ft.variadic,
+                spelling: m->intern(h.text(ft.spelling)),
+                declarator: m->intern(h.text(ft.declarator)),
+                convention: ft.convention,
+                primitive_abi: ft.primitive_abi,
+            },
+        )
+        rows->push(
+            checked::PointerCall{
+                symbol: m->intern(h.bridge_symbol(i)),
+                type: ty,
+                params: m->add_extern_types(abi[0..]),
+                ret: try h.extern_type(ft.result),
+                ..
+            },
+        )
+    }
+    return rows
+}
+
+fn (h: ForeignHeader).checked_c_scalar(id: c_table::TypeId) checked::ForeignType {
+    let t: c_table::Ctype = h.table.type_at(id)
+    match t {
+        c_table::Ctype.Void => return checked::ForeignType.Void
+        c_table::Ctype.Bool => return checked::ForeignType.Bool
+        c_table::Ctype.Float => return checked::ForeignType.Float{ bits: t.bits }
+        c_table::Ctype.Int => return checked::ForeignType.Int{ int: foreign_int(t.value) }
+        _ => panic("a non-scalar C type in a scalar bridge")
+    }
+}
+
+fn (s: TypeStore).c_function_name(t: checked::Type) ?String {
+    if s.c_function(t) == null {
+        return null
+    }
+    let to: ?checked::Type = s.pointee(t.base())
+    if to == null {
+        panic("a C function pointer without a pointee")
+    }
+    let i: ?u32 = to.named_index()
+    if i == null {
+        panic("an unnamed C function pointee")
+    }
+    return s.row(i).name.clone()
+}
+
+/// Check a direct positive `if` guard on an immutable local. Other null
+/// flow must not fall into the ordinary binary or optional-use checkers.
+fn (w: mut BodyWorkspace)->c_pointer_test(
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    node: ast::ExprRef,
+    errors: usize,
+) bool!BodyError {
+    let compare: ast::ExprKind = arena.expr(node).kind
+    match compare {
+        ast::ExprKind.Binary => {
+            if compare.op != ast::BinOp.Ne && compare.op != ast::BinOp.Eq {
+                return false
+            }
+            let rhs: ast::ExprKind = arena.expr(compare.rhs.strip_parens(arena)).kind
+            match rhs {
+                ast::ExprKind.Null => {}
+                _ => return false
+            }
+            let lhs: ast::ExprKind = arena.expr(compare.lhs.strip_parens(arena)).kind
+            match lhs {
+                ast::ExprKind.Name => {
+                    let i: ?usize = w.find_local(src, src.spelling(lhs.text))
+                    if i == null {
+                        return false
+                    }
+                    let l: LocalDecl = w.decls[i]
+                    if types.c_function(l.type) == null {
+                        return false
+                    }
+                    // The current expression's Done frame sits above its consumer.
+                    var direct_if = false
+                    if w.frames.len() >= 2 {
+                        match w.frames.at(w.frames.len() - 2) {
+                            CheckFrame.Cond => direct_if = true
+                            _ => {}
+                        }
+                    }
+                    if (
+                        !direct_if
+                        || compare.op != ast::BinOp.Ne
+                        || l.mutable
+                        || !l.type.is_optional()
+                        || w.moves.non_null(i) != null
+                    ) {
+                        w.refused = "null flow other than a direct positive `if` guard on an immutable C function pointer"
+                        return BodyError.OutsideSlice
+                    }
+                    w.frames->push(
+                        CheckFrame.Binary{
+                            binary: PendingBinary{
+                                node: node,
+                                op: compare.op,
+                                at: compare.op_start,
+                                want: checked::BOOL,
+                                lhs: compare.lhs,
+                                rhs: compare.rhs,
+                                side: Sides.Right,
+                                errors: errors,
+                            },
+                            turn: BinaryTurn.ForeignNull,
+                        },
+                    )
+                    w.frames->push(CheckFrame.Expr{ node: compare.lhs, hint: l.type, cond: false })
+                    return true
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+}
+
+fn guarded_c_local(out: checked::Bodies, types: TypeStore, condition: checked::ExprId) ?u32 {
+    let c: checked::ExprKind = out.expr(condition).kind
+    match c {
+        checked::ExprKind.Binary => {
+            if c.op != ast::BinOp.Ne {
+                return null
+            }
+            let rhs: checked::ExprKind = out.expr(c.rhs).kind
+            match rhs {
+                checked::ExprKind.Null => {}
+                _ => return null
+            }
+            let lhs: checked::Expr = out.expr(c.lhs)
+            match lhs.kind {
+                checked::ExprKind.Local => {
+                    if lhs.type.is_optional() && types.c_function(lhs.type) != null {
+                        return lhs.kind.local
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// Note what a completed guard explains at a later optional use. Alternates
+/// need the full flow join; the simple guard has just one taken path.
+struct EndedPointerGuard {
+    test_: ast::ExprRef,
+    null_here: ?bool,
+}
+
+fn (w: mut BodyWorkspace)->c_pointer_optional(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    first: ast::ExprRef,
+    head: checked::ExprId,
+) diag::Diagnostic!BodyError {
+    let expr: checked::Expr = out.expr(head)
+    let x: String = source_of(src, arena, first.strip_parens(arena)).clone()
+    let at: u32 = arena.expr(first).start
+    let ty: String = input.types.type_name(expr.type)
+    match expr.kind {
+        checked::ExprKind.Local => {
+            let note: ?EndedPointerGuard = w.c_guards.get(expr.kind.local)
+            if note != null {
+                let null_here: ?bool = note.null_here
+                if null_here == null {
+                    w.refused = "a C function pointer's null flow through alternate arms"
+                    return BodyError.OutsideSlice
+                }
+                let test_: String = source_of(src, arena, note.test_)
+                let line: u32 = src.line_col(arena.expr(note.test_).start).line
+                if null_here {
+                    return held_error(
+                        src,
+                        at,
+                        "null-here",
+                        "`${x}` is null here: this code runs only where `${test_}` on line ${line} fails",
+                        "use it where a test shows it isn't null: inside `if ${x} != null { … }`, or to the right of `${x} != null &&`",
+                    )
+                }
+                let leave: String
+                if input.scope.is_test_file {
+                    leave = "panic(\"${x} is null\")"
+                } else if input.result != null && !w.iterator_body {
+                    leave = "return …"
+                } else {
+                    leave = "return"
+                }
+                return held_error(
+                    src,
+                    at,
+                    "narrowing-scope",
+                    "`${x}` is ${diag::an(ty)} here: `${test_}` on line ${line} narrows it only inside its `if`",
+                    "use it inside that `if`, or test it here: `if ${x} == null { ${leave} }`, then use `${x}`",
+                )
+            }
+        }
+        _ => {}
+    }
+    return held_error(
+        src,
+        at,
+        "optional-use",
+        "`${x}` is `${ty}`, which may be null, and `ptr::call` jumps to the address it holds",
+        "test it first, `if ${x} != null { … }`, and call `ptr::call` inside",
+    )
 }

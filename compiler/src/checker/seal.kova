@@ -44,6 +44,10 @@ enum SealFrame {
     ExprEnd {
         id: checked::OccId,
     },
+    NullTestEnd {
+        site: checked::OccId,
+        input: checked::OccId,
+    },
     BorrowEnd {
         input: checked::OccId,
     },
@@ -623,6 +627,18 @@ fn (w: mut SealWork)->body(
                 } else {
                     out->fact_rows()->set_place(s.mark, frame.site, place)
                 }
+                s->close(mut out, frame.site)
+            }
+            SealFrame.NullTestEnd => {
+                out->fact_rows()->add_boundary(
+                    checked::Boundary{
+                        site: frame.site,
+                        role: checked::BoundaryRole.NullTest,
+                        input: frame.input,
+                        destination: checked::Destination.Join{ site: frame.site },
+                        ..
+                    },
+                )
                 s->close(mut out, frame.site)
             }
             SealFrame.PayloadEnd => {
@@ -1805,7 +1821,20 @@ fn (w: mut SealWork)->expression(
                 w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
                 return
             }
-            w.frames->push(SealFrame.ExprEnd{ id: id })
+            let lhs_null: bool = is_null_value(out, node.kind.lhs)
+            let rhs_null: bool = is_null_value(out, node.kind.rhs)
+            if (op == ast::BinOp.Eq || op == ast::BinOp.Ne) && (lhs_null || rhs_null) {
+                let tested: checked::OccId
+                if lhs_null {
+                    // Literal absence has no child occurrences.
+                    tested = checked::OccId{ index: first.index + 1 }
+                } else {
+                    tested = first
+                }
+                w.frames->push(SealFrame.NullTestEnd{ site: id, input: tested })
+            } else {
+                w.frames->push(SealFrame.ExprEnd{ id: id })
+            }
             w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
             w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
         }
@@ -1828,6 +1857,11 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.ForeignCall => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
             w.frames->push(SealFrame.ForeignArgs{ site: id, args: node.kind.args, next: 0 })
+        }
+        checked::ExprKind.PointerCall => {
+            w.frames->push(SealFrame.ExprEnd{ id: id })
+            w.frames->push(SealFrame.ForeignArgs{ site: id, args: node.kind.args, next: 0 })
+            w.frames->push(SealFrame.Expr{ expr: node.kind.through })
         }
         checked::ExprKind.Neg => w->operand(id, node.kind.operand)
         checked::ExprKind.Not => w->operand(id, node.kind.operand)
@@ -1948,4 +1982,11 @@ fn (s: mut Seal)->seal_captures(
         },
     )
     s.capture_count += run.count
+}
+
+fn is_null_value(out: checked::Bodies, id: checked::ExprId) bool {
+    match out.expr(id).kind {
+        checked::ExprKind.Null => return true
+        _ => return false
+    }
 }

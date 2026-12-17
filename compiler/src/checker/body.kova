@@ -335,6 +335,7 @@ enum BinaryTurn {
     },
     /// Waiting for the right side, which gives the literal left side its type.
     RightFirst,
+    ForeignNull,
     LeftAfter {
         right: checked::ExprId,
     },
@@ -656,6 +657,7 @@ pub struct BodyWorkspace {
     /// The checked arguments of the C calls being checked, as C receives
     /// them; each call's from where it began.
     c_args: work::Work<checked::ForeignArg>,
+    c_guards: Map<u32, EndedPointerGuard> = Map<u32, EndedPointerGuard>.new(),
     /// The body calls C: its first call by source order, and any call
     /// attempted.
     foreign: ?ForeignAt = null,
@@ -763,6 +765,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.refused = ""
     w.held->clear()
     w.typed->clear()
+    w.c_guards->clear()
     w.c_args->reset(C_ARG_BYTES, CHECK_KEEP_BYTES)
     w.foreign = null
     w.calls_c = false
@@ -949,7 +952,14 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let foreign_call: ?checked::ForeignCall
     let first_c: ?ForeignAt = w.foreign
     if first_c != null {
-        foreign_call = checked::ForeignCall{ at: first_c.at, name: out->intern(first_c.name) }
+        let n: ?String = first_c.name
+        let name: ?checked::Text
+        if n != null {
+            name = out->intern(n)
+        } else {
+            name = null
+        }
+        foreign_call = checked::ForeignCall{ at: first_c.at, name: name }
     } else {
         foreign_call = null
     }
@@ -1667,6 +1677,9 @@ fn (w: mut BodyWorkspace)->statement(
                 if ty == null {
                     ty = try input.local_named(spelled)
                 }
+                if ty == null {
+                    ty = try input->local_c_function(spelled)
+                }
                 if ty == null && !l.mutable {
                     ty = w.capability_alias_type(source, arena, input, value, spelled)
                 }
@@ -1954,7 +1967,7 @@ fn (w: mut BodyWorkspace)->resume(
                 mut out,
                 source,
                 arena,
-                input,
+                mut input,
                 frame.node,
                 frame.line,
                 v,
@@ -2263,6 +2276,13 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.Cond => {
             // The block starts from the state after its condition.
             w.moves->arm_start()
+            let local: ?u32 = guarded_c_local(out, input.types, v)
+            if local != null {
+                w.moves.flows[usize(local)].non_null = NonNull{
+                    at: frame.block.start,
+                    kind: NonNullKind.Arm,
+                }
+            }
             w->open_scope(frame.block, Completion.Arm{ cond: v }, diagnostics.items.len())
         }
         CheckFrame.Held => {
@@ -2664,6 +2684,22 @@ fn (w: mut BodyWorkspace)->finish(
         Completion.Arm => {
             w.moves->arm_end()
             var state: IfState = w->pop_if(base)
+            let local: ?u32 = guarded_c_local(out, input.types, scope.resume.cond)
+            if local != null {
+                let branches: []ast::Branch = arena.branches.get(state.node.branches)
+                let cond: ast::ExprRef = branches[usize(state.next) - 1].cond.strip_parens(arena)
+                let null_here: ?bool
+                if (
+                    branches.len() == 1
+                    && state.node.else_block == null
+                    && (scope.left == null || w.moves.branches.len() == 1)
+                ) {
+                    null_here = scope.left != null
+                } else {
+                    null_here = null
+                }
+                w.c_guards->put(local, EndedPointerGuard{ test_: cond, null_here: null_here })
+            }
             w.arms->push(Arm{ cond: scope.resume.cond, block: done })
             state->arm_ended(scope)
             let more: bool = (
