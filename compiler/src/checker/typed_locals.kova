@@ -29,10 +29,10 @@ fn (input: BodyInput).local_value_type(t: checked::Type) bool {
     )
 }
 
-// A single absence tag on a value with a checked copy path.
+// Absence tags on values with a checked copy path.
 fn (input: BodyInput).plain_local_optional(t: checked::Type) bool {
     if t.depth() != 1 {
-        return false
+        return t.is_optional() && scalar(t.base())
     }
     let item: checked::Type = t.item()
     return (
@@ -173,7 +173,7 @@ fn (input: mut BodyInput)->written_local_name(
         }
     }
     if bare.starts_with("[_]") {
-        // The length of this type comes from the initializer, not the spelling.
+        // This spelling is resolved with the initializer, not on its own.
         return null
     }
     if (
@@ -237,11 +237,22 @@ fn (input: BodyInput).copy_local_result(t: checked::Type) bool {
 fn (w: mut BodyWorkspace)->local_annotation(
     input: mut BodyInput,
     src: diag::Source,
+    arena: ast::Arena,
+    local: ast::Local,
     written: ast::Name,
+    diags: mut diag::DiagnosticList,
 ) ?checked::Type!BodyError {
     let text: String = written.text(src)
     if !text.starts_with("c::") || input.c == null {
-        return try input->written_local_name(src, text, written.start)
+        let array: ?checked::Type = try w.local_context_array(mut input, src, arena, local, written)
+        if array != null {
+            return array
+        }
+        let ty: ?checked::Type = try input->written_local_name(src, text, written.start)
+        if ty == null {
+            return input.local_type_rename(src, written, mut diags)
+        }
+        return ty
     }
     let callback: ?checked::Type = try input->local_c_function(text)
     if callback != null {
@@ -264,7 +275,7 @@ fn (w: mut BodyWorkspace)->local_annotation(
     }
     // The type method can resolve C spellings, but its diagnostics belong
     // to method receivers, not to declarations.
-    var diags = diag::DiagnosticList{ .. }
+    var c_diags = diag::DiagnosticList{ .. }
     let t: checked::Type = try w->c_method_type(
         mut input,
         src,
@@ -276,12 +287,118 @@ fn (w: mut BodyWorkspace)->local_annotation(
             value: true,
             type_args: false,
         },
-        mut diags,
+        mut c_diags,
     )
-    if t == checked::ERR || diags.items.len() != 0 {
+    if t == checked::ERR || c_diags.items.len() != 0 {
         return null
     }
     return t
+}
+
+// The usual written-type reader handles literal lengths. An outer `_` or
+// constant instead needs information from the local's checking context.
+fn (w: BodyWorkspace).local_context_array(
+    input: mut BodyInput,
+    src: diag::Source,
+    arena: ast::Arena,
+    local: ast::Local,
+    written: ast::Name,
+) ?checked::Type!BodyError {
+    let text: String = written.text(src)
+    if !text.starts_with("[") {
+        return null
+    }
+    let close: ?usize = text.index_of("]")
+    if close == null || close <= 1 {
+        return null
+    }
+    let length: String = text[1..<close]
+    let count: u64
+    if length == "_" {
+        let value: ?ast::ExprRef = local.value
+        if value == null {
+            return null
+        }
+        let literal: ast::ExprRef = value.strip_parens(arena)
+        if !is_array_lit(arena, literal) {
+            return null
+        }
+        count = u64(array_run_items(arena, literal).len())
+    } else {
+        let key: ?u32 = w.constants.find(length)
+        if key == null || w.find_local(src, length) != null {
+            return null
+        }
+        let c: Constant = w.constants.rows[usize(key)]
+        if c.state != ConstState.Checked || !c.type.is_int() || c.value.high != 0 {
+            return null
+        }
+        count = c.value.low
+    }
+    let item: ?checked::Type = try input->call_written_type(
+        src,
+        text[(close + 1)..],
+        written.start + u32(close + 1),
+    )
+    if item == null || !input.array_run_item(item) || !input.visible_type_tree(src, item) {
+        return null
+    }
+    let layout: ?checked::Layout = input.array_run_layout(item)
+    if layout == null || (layout.size != 0 && count > (MAX_SIZE - 1) / layout.size) {
+        return null
+    }
+    let t: checked::Type = input.types->array(count, item)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    return t
+}
+
+// The old flag types name no value. Bind an error local, still checking
+// its initializer and subsequent statements for independent errors.
+fn (input: BodyInput).local_type_rename(
+    src: diag::Source,
+    written: ast::Name,
+    diags: mut diag::DiagnosticList,
+) ?checked::Type {
+    let text: String = written.text(src)
+    let sep: ?usize = text.index_of("::")
+    if sep == null {
+        return null
+    }
+    let head: String = text[..<sep]
+    let module: ?u32 = input.scope.lookup(input.modules, head)
+    if (
+        module == null
+        || input.scope.binding(module) != head
+        || input.modules.path(module) != "std::flags"
+    ) {
+        return null
+    }
+    let name: String = text[(sep + 2)..]
+    let to: String
+    match name {
+        "Error" => to = "FlagError"
+        "FlagSet", "Reader" => to = "Parser"
+        _ => return null
+    }
+    let replacement: String = "${head}::${to}"
+    diags->add_edit(
+        src,
+        written.start,
+        "unknown-type",
+        "`std::flags` has no type `${name}`",
+        "write `${replacement}`",
+        List<diag::Piece>.from([
+            diag::Piece{
+                start: written.start,
+                end: written.start + u32(text.len()),
+                text: own replacement,
+                ..
+            },
+        ]),
+    )
+    return checked::ERR
 }
 
 fn (input: BodyInput).local_list(t: checked::Type) bool {
@@ -290,7 +407,8 @@ fn (input: BodyInput).local_list(t: checked::Type) bool {
 
 fn (input: BodyInput).local_has_binding(arena: ast::Arena, l: ast::Local, t: checked::Type) bool {
     return (
-        input.local_value_type(t)
+        t == checked::ERR
+        || input.local_value_type(t)
         || t == checked::STRING
         || input.local_list(t)
         || (
