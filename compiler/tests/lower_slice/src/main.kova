@@ -225,24 +225,45 @@ fn one(
             tally->skip("iterator bodies (producer entries not ported)")
             continue
         }
-        if f.runtime != null {
-            // Plan gives these an intrinsic, os or checked-math recipe body.
-            tally->skip("runtime-bound std functions (recipe bodies not ported)")
-            continue
+        // A recipe entry's body is Plan's, not its declaration's.
+        let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
+        let lowered: !core::LowerFault
+        let sig: core::Signature
+        if recipe != null {
+            let entry: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
+            if entry == null {
+                tally->skip(
+                    "vector intrinsics and results not in one lane (recipe bodies not ported)",
+                )
+                continue
+            }
+            sig = core::Signature{ inputs: u32(entry.inputs.len()), result: entry.result }
+            lowered = lower->lower_recipe(
+                recipe,
+                entry,
+                core::RecipeSettings{ checked: options.checks, sanitizer: options.sanitizer },
+            )
+        } else {
+            if f.runtime != null {
+                // Plan has no recipe for it: an entry gap, never lowered.
+                tally->skip("runtime-bound std functions without a recipe")
+                continue
+            }
+            let plan: ?core::BodyPlan = body_plan(m, f, options, owners)
+            if plan == null {
+                tally->skip("results that are not one scalar lane")
+                continue
+            }
+            // Lane transport passes a small home in lanes, which this
+            // stand-in does not derive: such an entry's recorded lanes differ.
+            let recorded: ?core::RecordedEntry = core::recorded_entry(rows, 0, frame.ordinal)
+            if recorded != null && recorded.inputs != plan.inputs {
+                tally->skip("entries whose homes travel in lanes")
+                continue
+            }
+            sig = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+            lowered = lower->lower(m, f.body, plan, targets)
         }
-        let plan: ?core::BodyPlan = body_plan(m, f, options, owners)
-        if plan == null {
-            tally->skip("results that are not one scalar lane")
-            continue
-        }
-        // Lane transport passes a small home in lanes, which this
-        // stand-in does not derive: such an entry's recorded lanes differ.
-        let recorded: ?core::RecordedEntry = core::recorded_entry(rows, 0, frame.ordinal)
-        if recorded != null && recorded.inputs != plan.inputs {
-            tally->skip("entries whose homes travel in lanes")
-            continue
-        }
-        let lowered: !core::LowerFault = lower->lower(m, f.body, plan, targets)
         if lowered.error != null {
             match lowered.error {
                 core::LowerFault.Unsupported => {
@@ -275,7 +296,6 @@ fn one(
             continue
         }
         let graph: core::Graph = lower.verified_graph()
-        let sig = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
         let compared: core::FrameComparison = core::compare_frame(
             rows,
             0,

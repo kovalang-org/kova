@@ -1,0 +1,313 @@
+//! The std functions whose bodies are runtime calls: an OS or runtime
+//! binding takes the declaration's lanes as they are, a few recipes pass a
+//! text's bytes and count instead of its address. Checked std bodies keep
+//! status interpretation and owner cleanup; these calls only translate.
+
+import std
+
+/// How a recipe body passes its entry's inputs to the runtime.
+pub enum OsArgs implements std::Equality {
+    /// Every input, then the caller's site.
+    Forward,
+    /// Every input without the site.
+    Bare,
+    /// No operand: a pure read of the run's hash seed.
+    Nothing,
+    /// A text's bytes and count, a byte, then the site.
+    FindByte,
+    /// Two texts' bytes and counts, then the site.
+    Find,
+    /// A text's bytes and count, the other inputs, then the site.
+    RegexSkip,
+    /// A text's bytes and count, without the site: the runtime reads the
+    /// seed itself.
+    HashBytes,
+    /// The first two inputs, the third's bytes and count, then the site.
+    Write,
+    /// A string's append or push: in place where the room it has fits, else
+    /// a runtime call that grows it.
+    Grow,
+}
+
+/// The rows in the order a function's name selects them: the OS bindings,
+/// the channel primitives, then the other runtime recipes. Each row is the
+/// std function's name, the runtime entry it calls, its parameters and its
+/// result, and how it passes them (`OsArgs`, in lower case). Lanes are
+/// spelled one letter each: `p` an address, `w` a word, `b` a byte, `h` a
+/// `u16`, `u` a `u32`, `i` an `i32`, `l` an `i64`, `t` a bool; `-` is none.
+/// The parameters are the entry's inputs before the caller's site.
+const OS_ROWS: [170]String = [
+    "byte_rank byte_rank b b forward",
+    "child_detach child_detach pp - forward",
+    "child_drop child_drop pp - forward",
+    "child_pid child_pid pp u forward",
+    "child_signal child_signal ppb b forward",
+    "child_wait child_wait ppppp b forward",
+    "chmod chmod pu b forward",
+    "clock clock p w forward",
+    "close close pi - forward",
+    "column_prefix column_prefix pwp w forward",
+    "cwd cwd p b forward",
+    "deadline deadline ppw p forward",
+    "draft_drop draft_drop piip - forward",
+    "draft_finish draft_finish iiptup b forward",
+    "draft_open draft_open ptuppp i forward",
+    "env env pp - forward",
+    "env_at env_at pwpp b forward",
+    "open_entry open_entry ppipb i forward",
+    "readdir_entry readdir_entry ip b forward",
+    "edit_entry edit_entry ipb b forward",
+    "link_entry link_entry ipip b forward",
+    "move_entry move_entry ipipt b forward",
+    "lock_entry lock_entry ppipttp b forward",
+    "file_lock file_lock pppup b forward",
+    "file_snapshot file_snapshot pippppppppp b forward",
+    "file_touch_atime file_touch_atime pi b forward",
+    "file_stat file_stat ppippppp b forward",
+    "file_unlock file_unlock pi - forward",
+    "file_write file_write ppp b forward",
+    "fill_entropy fill_entropy pp - forward",
+    "grapheme_end grapheme_end pw w forward",
+    "has_env has_env p t forward",
+    "is_tty is_tty pi t forward",
+    "limited limited p t forward",
+    "map_zeroed map_zeroed w p forward",
+    "mkdir mkdir pu b forward",
+    "mkdtemp mkdtemp p b forward",
+    "net_accept net_accept pppp b forward",
+    "net_connect net_connect pppp b forward",
+    "net_drop net_drop pb - forward",
+    "net_http_idle net_http_idle pt - forward",
+    "net_listen net_listen pppp b forward",
+    "net_port net_port p h forward",
+    "net_read net_read pppp l forward",
+    "net_redirect_address net_redirect_address p t forward",
+    "net_stale net_stale pp t forward",
+    "net_unwatch net_unwatch p - forward",
+    "net_watch net_watch ppp - forward",
+    "net_write net_write pppp b forward",
+    "net_write_counted net_write_counted ppppp b forward",
+    "net_write_unanswered net_write_unanswered ppppp b forward",
+    "open open ppbup i forward",
+    "process_executable process_executable pp b forward",
+    "process_find process_find ppppp b forward",
+    "process_output process_output ppppppp b forward",
+    "process_pid process_pid p u forward",
+    "process_pipe process_pipe ppp b forward",
+    "process_start process_start ppppptptbipiip p forward",
+    "read read ppptp l forward",
+    "read_all read_all ppbwp b forward",
+    "read_exact_at read_exact_at ppiwp b forward",
+    "readdir readdir pp b forward",
+    "readlink readlink pp b forward",
+    "realpath realpath pp b forward",
+    "remove remove p b forward",
+    "remove_tree remove_tree p b forward",
+    "rename rename pp b forward",
+    "same_file same_file ppp b forward",
+    "same_world same_world pp - forward",
+    "set_mtime set_mtime plu b forward",
+    "set_size set_size pppw b forward",
+    "signal_last signal_last - b forward",
+    "signal_number signal_number b b forward",
+    "sim_chmod sim_chmod ppu b forward",
+    "sim_cwd sim_cwd pp - forward",
+    "sim_draft_finish sim_draft_finish piipt b forward",
+    "sim_draft_open sim_draft_open pptupp i forward",
+    "sim_drop sim_drop p - forward",
+    "sim_env sim_env ppp - forward",
+    "sim_has_env sim_has_env pp t forward",
+    "sim_mkdir sim_mkdir ppu b forward",
+    "sim_mkdtemp sim_mkdtemp pp b forward",
+    "sim_new sim_new w p forward",
+    "sim_open sim_open ppbu i forward",
+    "sim_printed sim_printed ppi - forward",
+    "sim_process_arg sim_process_arg pwp t forward",
+    "sim_read_all sim_read_all ppiwp b forward",
+    "sim_readdir sim_readdir ppp b forward",
+    "sim_readlink sim_readlink ppp b forward",
+    "sim_realpath sim_realpath ppp b forward",
+    "sim_remove sim_remove pp b forward",
+    "sim_remove_tree sim_remove_tree pp b forward",
+    "sim_rename sim_rename ppp b forward",
+    "sim_same_file sim_same_file pppp b forward",
+    "sim_set_env sim_set_env ppp - forward",
+    "sim_set_mtime sim_set_mtime pplu b forward",
+    "sim_set_now sim_set_now plu - forward",
+    "sim_set_parallelism sim_set_parallelism pw - forward",
+    "sim_set_program sim_set_program pppp b forward",
+    "sim_set_stdin sim_set_stdin pp - forward",
+    "sim_set_terminal sim_set_terminal phh - forward",
+    "sim_signal sim_signal pb t forward",
+    "sim_stat sim_stat pptppppp b forward",
+    "sim_symlink sim_symlink ppp b forward",
+    "sim_sync_dir sim_sync_dir pp b forward",
+    "sleep sleep ppw b forward",
+    "stat stat ptppppp b forward",
+    "symlink symlink pp b forward",
+    "string_append string_append pp - grow",
+    "string_keep_first string_keep_first pw - forward",
+    "string_push string_push pb - grow",
+    "string_reserve string_reserve pw - forward",
+    "sync sync i b forward",
+    "sync_dir sync_dir p b forward",
+    "teddy_build teddy_build pp t forward",
+    "tty_close tty_close pi - forward",
+    "tty_open tty_open pp b forward",
+    "tty_put_back tty_put_back pip - forward",
+    "tty_raw tty_raw pppp b forward",
+    "tty_read tty_read pppp l forward",
+    "tty_read_line tty_read_line ppptwp b forward",
+    "tty_size tty_size pipp b forward",
+    "tty_write tty_write pip b forward",
+    "unmap unmap pw - forward",
+    "walk_drop walk_drop p - forward",
+    "walk_next walk_next pppppp b forward",
+    "walk_open walk_open pppp b forward",
+    "walk_skip walk_skip p - forward",
+    "wall wall pp u forward",
+    "write_at write_at pppwp b forward",
+    "chan_new chan_new w p forward",
+    "chan_send chan_send ppp w forward",
+    "chan_receive chan_receive ppp w forward",
+    "chan_sent chan_sent ppp t forward",
+    "chan_received chan_received pt - forward",
+    "chan_clone chan_clone pt - forward",
+    "chan_drop chan_drop pt t forward",
+    "chan_queued chan_queued p w forward",
+    "chan_slot chan_slot pw w forward",
+    "chan_free chan_free p - forward",
+    "append_hex_byte append_hex_byte pb - bare",
+    "find_byte find_byte pb w find_byte",
+    "find find pp w find",
+    "find_last find_last pp w find",
+    "hash_seed hash_seed - w nothing",
+    "stopped stopped p b forward",
+    "real os_real p t forward",
+    "print_write print_write ptp b write",
+    "sim_write sim_write pip b write",
+    "stop_new stop_new - p forward",
+    "stop_on stop_on pw p forward",
+    "stop_after stop_after pw p forward",
+    "stop_requested stop_requested p t forward",
+    "stop_request stop_request p - forward",
+    "stop_drop stop_drop p - forward",
+    "next_id next_id - u forward",
+    "stop_hold stop_hold p - forward",
+    "sim_turn sim_turn p - forward",
+    "task_thread task_thread p - forward",
+    "task_pool task_pool p - forward",
+    "sim_start sim_start pp - forward",
+    "parallelism cpu_parallelism p w forward",
+    "mutex_new mutex_new - p forward",
+    "mutex_free mutex_free p - forward",
+    "rwmutex_new rwmutex_new - p forward",
+    "rwmutex_free rwmutex_free p - forward",
+    "hash_bytes hash_bytes p w hash_bytes",
+    "regex_skip regex_skip puwp w regex_skip",
+    "regex_skip_back regex_skip_back puwp w regex_skip",
+    "until until ppp p forward",
+]
+
+/// A row of the table: the recipe of one `std::os` function.
+pub struct OsRow implements std::Equality {
+    at: u32,
+}
+
+/// The row of the `std::os` function named `name`.
+pub fn os_row(name: []u8) ?OsRow {
+    for i, row in OS_ROWS {
+        let words: ?std::Cut = row.cut(" ")
+        if words != null && words.before.bytes() == name {
+            return OsRow{ at: u32(i) }
+        }
+    }
+    return null
+}
+
+/// Column `k` of the row.
+fn (r: OsRow).column(k: usize) String {
+    var n: usize = 0
+    for word in OS_ROWS[usize(r.at)].split(" ") {
+        if n == k {
+            return word.clone()
+        }
+        n += 1
+    }
+    panic("an OS row without its columns")
+}
+
+/// The runtime entry the recipe calls.
+pub fn (r: OsRow).callee() String {
+    return r.column(1)
+}
+
+pub fn (r: OsRow).args() OsArgs {
+    let args: String = r.column(4)
+    for i, name in OS_ARG_NAMES {
+        if name == args {
+            return OS_ARGS[i]
+        }
+    }
+    panic("an OS row passing its inputs in no known way")
+}
+
+const OS_ARG_NAMES: [9]String = [
+    "forward",
+    "bare",
+    "nothing",
+    "find_byte",
+    "find",
+    "regex_skip",
+    "hash_bytes",
+    "write",
+    "grow",
+]
+
+const OS_ARGS: [9]OsArgs = [
+    OsArgs.Forward,
+    OsArgs.Bare,
+    OsArgs.Nothing,
+    OsArgs.FindByte,
+    OsArgs.Find,
+    OsArgs.RegexSkip,
+    OsArgs.HashBytes,
+    OsArgs.Write,
+    OsArgs.Grow,
+]
+
+/// The lane one letter of a row spells.
+fn os_lane(letter: u8) Lane {
+    match letter {
+        'p' => return Lane.Ptr
+        'w' => return WORD
+        'b' => return STATUS
+        'h' => return Lane.Int{ bits: 16, signed: false }
+        'u' => return Lane.Int{ bits: 32, signed: false }
+        'i' => return Lane.Int{ bits: 32, signed: true }
+        'l' => return Lane.Int{ bits: 64, signed: true }
+        't' => return Lane.Bool
+        _ => panic("an OS row lane letter outside the legend")
+    }
+}
+
+/// The entry's inputs: its parameters, then the caller's site.
+pub fn (r: OsRow).inputs() List<Lane> {
+    var out = List<Lane>.new()
+    let params: String = r.column(2)
+    if params != "-" {
+        for letter in params.bytes() {
+            out->push(os_lane(letter))
+        }
+    }
+    out->push(Lane.Ptr)
+    return out
+}
+
+pub fn (r: OsRow).result_lane() ?Lane {
+    let result: String = r.column(3)
+    if result == "-" {
+        return null
+    }
+    return os_lane(result[0])
+}

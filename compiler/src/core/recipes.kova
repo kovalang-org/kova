@@ -1,0 +1,769 @@
+//! Entry bodies Plan supplies in place of a declaration's: the compiler's
+//! intrinsics (scalar math, rotates, slice sums, UTF-8 scans, byte-order
+//! reads and writes), the runtime recipes of `std::os` functions and
+//! channels, and checked integer math. Each body reads only its entry's
+//! inputs.
+
+import std
+import kova_selfhost::checked
+
+/// A `std::math` function the compiler supplies on a scalar.
+pub enum MathOp implements std::Equality {
+    Abs,
+    Sqrt,
+    Floor,
+    Ceil,
+    Round,
+    RoundEven,
+    Trunc,
+    Copysign,
+    Fma,
+    IsNan,
+    IsInf,
+    IsFinite,
+}
+
+const MATH_OPS: [12]MathOp = [
+    MathOp.Abs,
+    MathOp.Sqrt,
+    MathOp.Floor,
+    MathOp.Ceil,
+    MathOp.Round,
+    MathOp.RoundEven,
+    MathOp.Trunc,
+    MathOp.Copysign,
+    MathOp.Fma,
+    MathOp.IsNan,
+    MathOp.IsInf,
+    MathOp.IsFinite,
+]
+
+const MATH_NAMES: [12]String = [
+    "abs",
+    "sqrt",
+    "floor",
+    "ceil",
+    "round",
+    "round_even",
+    "trunc",
+    "copysign",
+    "fma",
+    "is_nan",
+    "is_inf",
+    "is_finite",
+]
+
+fn (op: MathOp).arity() u32 {
+    match op {
+        MathOp.Copysign => return 2
+        MathOp.Fma => return 3
+        _ => return 1
+    }
+}
+
+/// The C library function a float operation calls, by its runtime name
+/// without the `libm_` prefix and the `f` of single precision.
+fn (op: MathOp).libm() ?String {
+    match op {
+        MathOp.Floor => return "floor"
+        MathOp.Ceil => return "ceil"
+        MathOp.Round => return "round"
+        MathOp.RoundEven => return "rint"
+        MathOp.Trunc => return "trunc"
+        MathOp.Fma => return "fma"
+        _ => return null
+    }
+}
+
+/// What a recipe entry's body does.
+pub enum EntryRecipe {
+    Math {
+        op: MathOp,
+        lane: Lane,
+    },
+    /// `math::rotate_left` or `rotate_right` of an integer: one rotate.
+    Rotate {
+        left: bool,
+        lane: Lane,
+    },
+    /// A slice sum or a UTF-8 scan: the runtime takes the run's bytes and
+    /// count; a decode also takes its position.
+    Run {
+        callee: u32,
+        decode: bool,
+    },
+    /// `from_little_endian` and kin: one load or store of the whole
+    /// integer, its bytes swapped for an order the target doesn't have.
+    Endian {
+        read: bool,
+        big: bool,
+        lane: Lane,
+    },
+    Os {
+        row: OsRow,
+    },
+    /// `checked_add` and kin: an optional, absent where the operation fails.
+    CheckedMath {
+        kind: Arithmetic,
+        lane: Lane,
+    },
+    /// A vector or lane-wise intrinsic, which this lowering does not build.
+    Vector,
+}
+
+/// The recipe that replaces `f`'s declaration, in the order Plan tries
+/// them, or null when `f` has its declaration's body.
+pub fn entry_recipe(m: checked::Module, f: checked::Function) ?EntryRecipe {
+    let name: []u8 = m.text(f.name)
+    let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
+    let leaf: ?EntryRecipe = leaf_recipe(m, f, name, locals)
+    if leaf != null {
+        return leaf
+    }
+    if f.runtime == checked::Runtime.Os {
+        let row: ?OsRow = os_row(name)
+        if row != null {
+            if row.args() == OsArgs.Bare {
+                // `append_hex_byte(mut text, byte)`.
+                let written: bool = (
+                    f.ret == null
+                    && f.params == 2
+                    && locals[0].by_ref
+                    && !locals[0].read_only
+                    && locals[0].type == checked::STRING
+                    && locals[1].type == checked::TYPE_U8
+                )
+                if !written {
+                    return null
+                }
+            }
+            return EntryRecipe.Os{ row: row }
+        }
+    }
+    let ret: ?checked::Type = f.ret
+    if f.runtime == checked::Runtime.Math && !f.generic && f.params == 2 && ret != null {
+        if ret.is_optional() && ret.item().is_int() {
+            let kind: ?Arithmetic = checked_kind(name)
+            if kind != null {
+                return EntryRecipe.CheckedMath{ kind: kind, lane: int_lane(ret.item()) }
+            }
+        }
+    }
+    return null
+}
+
+fn checked_kind(name: []u8) ?Arithmetic {
+    if name == "checked_add".bytes() {
+        return Arithmetic.Add
+    }
+    if name == "checked_sub".bytes() {
+        return Arithmetic.Sub
+    }
+    if name == "checked_mul".bytes() {
+        return Arithmetic.Mul
+    }
+    if name == "checked_div".bytes() {
+        return Arithmetic.Div
+    }
+    return null
+}
+
+fn int_lane(ty: checked::Type) Lane {
+    return Lane.Int{ bits: ty.bits(), signed: ty.is_signed() }
+}
+
+/// An intrinsic body: no Kova body, only lanes in and a lane out.
+fn leaf_recipe(
+    m: checked::Module,
+    f: checked::Function,
+    name: []u8,
+    locals: []checked::Local,
+) ?EntryRecipe {
+    if f.generic {
+        return null
+    }
+    let ret: ?checked::Type = f.ret
+    if f.runtime == checked::Runtime.Sum && f.params == 1 {
+        if ret == null {
+            return null
+        }
+        let slice: ?checked::TypeDecl = declaration(m, locals[0].type)
+        if slice == null {
+            return null
+        }
+        let item: ?checked::Type = slice.slice
+        if item == null || item != ret || (!ret.is_int() && !ret.is_float()) {
+            return null
+        }
+        // The sums are numbered as the scalar types are.
+        return EntryRecipe.Run{ callee: u32(ret.word()), decode: false }
+    }
+    let endian: ?EntryRecipe = endian_recipe(m, f, name)
+    if endian != null {
+        return endian
+    }
+    if f.runtime == checked::Runtime.Simd || f.runtime == checked::Runtime.Lanes {
+        return EntryRecipe.Vector
+    }
+    if f.runtime == checked::Runtime.Math {
+        let left: bool = name == "rotate_left".bytes()
+        if left || name == "rotate_right".bytes() {
+            if f.params != 2 {
+                return null
+            }
+            let lane: ?Lane = scalar_lane(locals[0].type)
+            if lane == null || !lane.is_int() {
+                return null
+            }
+            return EntryRecipe.Rotate{ left: left, lane: lane }
+        }
+        for i, spelled in MATH_NAMES {
+            if spelled.bytes() == name {
+                let op: MathOp = MATH_OPS[i]
+                if f.params != op.arity() {
+                    return null
+                }
+                let lane: ?Lane = scalar_lane(locals[0].type)
+                if lane == null {
+                    return null
+                }
+                if lane.is_float() || (op == MathOp.Abs && lane.is_signed_int()) {
+                    return EntryRecipe.Math{ op: op, lane: lane }
+                }
+                return null
+            }
+        }
+    }
+    if f.runtime == checked::Runtime.Os {
+        let decode: bool = name == "utf8_decode".bytes()
+        if decode || name == "utf8_count".bytes() || name == "utf8_first_invalid".bytes() {
+            return EntryRecipe.Run{ callee: runtime(String.over(name)), decode: decode }
+        }
+    }
+    return null
+}
+
+/// `u16.from_little_endian` and kin, which `std/string.kova` declares.
+fn endian_recipe(m: checked::Module, f: checked::Function, name: []u8) ?EntryRecipe {
+    let owner: ?checked::Text = f.owner
+    if !f.in_std || owner == null || m.text(f.file) != "std/string.kova".bytes() {
+        return null
+    }
+    let lane: Lane
+    let integer: []u8 = m.text(owner)
+    if integer == "u16".bytes() {
+        lane = Lane.Int{ bits: 16, signed: false }
+    } else if integer == "u32".bytes() {
+        lane = Lane.Int{ bits: 32, signed: false }
+    } else if integer == "u64".bytes() {
+        lane = WORD
+    } else {
+        return null
+    }
+    if name == "from_little_endian".bytes() {
+        return EntryRecipe.Endian{ read: true, big: false, lane: lane }
+    }
+    if name == "from_big_endian".bytes() {
+        return EntryRecipe.Endian{ read: true, big: true, lane: lane }
+    }
+    if name == "to_little_endian".bytes() {
+        return EntryRecipe.Endian{ read: false, big: false, lane: lane }
+    }
+    if name == "to_big_endian".bytes() {
+        return EntryRecipe.Endian{ read: false, big: true, lane: lane }
+    }
+    return null
+}
+
+fn (lane: Lane).is_int() bool {
+    match lane {
+        Lane.Int => return true
+        _ => return false
+    }
+}
+
+fn (lane: Lane).is_signed_int() bool {
+    match lane {
+        Lane.Int => return lane.signed
+        _ => return false
+    }
+}
+
+/// The lanes of a recipe entry: its inputs, the caller's site last, and its
+/// result. A recipe that writes a result home takes the home's address first.
+pub struct RecipeEntry {
+    pub inputs: List<Lane>,
+    pub result: ?Lane,
+}
+
+/// The entry lanes Plan gives `recipe`: an OS row's own; checked math's
+/// result home and two operands; a byte-order write's result home and
+/// integer; any other intrinsic's, from its declaration, one
+/// lane per scalar formal taken by value and an address for any other. Null for a result
+/// that is not one lane.
+pub fn recipe_entry(m: checked::Module, f: checked::Function, recipe: EntryRecipe) ?RecipeEntry {
+    match recipe {
+        EntryRecipe.Os => {
+            return RecipeEntry{ inputs: recipe.row.inputs(), result: recipe.row.result_lane() }
+        }
+        EntryRecipe.CheckedMath => {
+            var inputs = List<Lane>.new()
+            inputs->append([Lane.Ptr, recipe.lane, recipe.lane, Lane.Ptr])
+            return RecipeEntry{ inputs: own inputs, result: null }
+        }
+        EntryRecipe.Endian => {
+            if !recipe.read {
+                // The bytes' home first, then the integer.
+                var inputs = List<Lane>.new()
+                inputs->append([Lane.Ptr, recipe.lane, Lane.Ptr])
+                return RecipeEntry{ inputs: own inputs, result: null }
+            }
+        }
+        EntryRecipe.Vector => return null
+        _ => {}
+    }
+    var inputs = List<Lane>.new()
+    let locals: []checked::Local = m.bodies.local_run(m.bodies.body(f.body).locals)
+    if usize(f.params) > locals.len() {
+        return null
+    }
+    for local in locals[0..<usize(f.params)] {
+        let lane: ?Lane = scalar_lane(local.type)
+        if lane == null || local.by_ref {
+            inputs->push(Lane.Ptr)
+        } else {
+            inputs->push(lane)
+        }
+    }
+    inputs->push(Lane.Ptr)
+    let ret: ?checked::Type = f.ret
+    if ret == null {
+        return RecipeEntry{ inputs: own inputs, result: null }
+    }
+    let result: ?Lane = scalar_lane(ret)
+    if result == null {
+        return null
+    }
+    return RecipeEntry{ inputs: own inputs, result: result }
+}
+
+/// What a recipe body takes from the build.
+pub struct RecipeSettings {
+    /// Language checks are on.
+    pub checked: bool,
+    /// The sanitizer by its recorded tag: `none` (0), `address` or `thread`.
+    pub sanitizer: u8 = 0,
+}
+
+/// Lower `recipe`'s body for an entry of `entry`'s lanes.
+pub fn (w: mut BodyLowering)->lower_recipe(
+    recipe: EntryRecipe,
+    entry: RecipeEntry,
+    settings: RecipeSettings,
+) !LowerFault {
+    w->clear_job()
+    if settings.sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    match recipe {
+        EntryRecipe.Vector => return Form.Expression.unsupported()
+        _ => {}
+    }
+    w.graph->start(entry.inputs[0..])
+    match recipe {
+        EntryRecipe.Os => {
+            // A channel primitive's body keeps the graph's defaults.
+            if !recipe.row.callee().starts_with("chan_") {
+                w.graph.checked = settings.checked
+            }
+        }
+        _ => w.graph.checked = settings.checked
+    }
+    let site = ValueId{ index: u32(entry.inputs.len()) - 1 }
+    let out: ?ValueId = try w->recipe_body(recipe, entry, site)
+    w.graph->end(Term.Ret{ value: out })
+    let sig = Signature{ inputs: u32(entry.inputs.len()), result: entry.result }
+    let verification: !Fault = w.graph.verify_local(w.payloads, sig, [], mut w.index)
+    if verification.error != null {
+        w->drop_graph()
+        return LowerFault.InvalidGraph{ fault: verification.error }
+    }
+    w.verified = true
+}
+
+/// Input `k` of the entry.
+fn entry_input(k: u32) ValueId {
+    return ValueId{ index: k }
+}
+
+/// The body up to its return; the value it returns.
+fn (w: mut BodyLowering)->recipe_body(
+    recipe: EntryRecipe,
+    entry: RecipeEntry,
+    site: ValueId,
+) ?ValueId!LowerFault {
+    match recipe {
+        EntryRecipe.Math => return w->scalar_math(recipe.op, recipe.lane)
+        EntryRecipe.Rotate => {
+            let kind: Arithmetic
+            if recipe.left {
+                kind = Arithmetic.Rotl
+            } else {
+                kind = Arithmetic.Rotr
+            }
+            return w.graph->emit(
+                recipe.lane,
+                Op.Arithmetic{
+                    kind: kind,
+                    pair: [entry_input(0), entry_input(1)],
+                    checked_at: null,
+                    overflow_at: null,
+                },
+            )
+        }
+        EntryRecipe.Run => {
+            let lanes: [2]ValueId = w->text_lanes(entry_input(0))
+            var args = List<ValueId>.new()
+            args->append(lanes[0..])
+            if recipe.decode {
+                args->push(entry_input(1))
+            }
+            args->push(site)
+            return w->runtime_value(entry.result, recipe.callee, args[0..])
+        }
+        EntryRecipe.Endian => return w->endian(recipe.read, recipe.big, recipe.lane)
+        EntryRecipe.Os => return w->os_body(recipe.row, entry, site)
+        EntryRecipe.CheckedMath => {
+            w->checked_math(recipe.kind, recipe.lane)
+            return null
+        }
+        EntryRecipe.Vector => return Form.Expression.unsupported()
+    }
+}
+
+/// A run's bytes and count, from the address of its descriptor.
+fn (w: mut BodyLowering)->text_lanes(descriptor: ValueId) [2]ValueId {
+    let data: ValueId = w->read(Lane.Ptr, descriptor)
+    let count: ValueId = w->read(WORD, w->item_address(descriptor, 8))
+    return [data, count]
+}
+
+/// A runtime call: its value of `result`, or null when it returns nothing.
+fn (w: mut BodyLowering)->runtime_value(result: ?Lane, callee: u32, args: []ValueId) ?ValueId {
+    let values: Run<ValueId> = w.payloads->add_values(args)
+    let call: CallId = w.payloads->add_call(CallRow{ callee: callee, args: values, .. })
+    if result == null {
+        w.graph->effect(Op.RuntimeCall{ call: call })
+        return null
+    }
+    return w.graph->emit(result, Op.RuntimeCall{ call: call })
+}
+
+fn (w: mut BodyLowering)->arithmetic(lane: Lane, kind: Arithmetic, pair: [2]ValueId) ValueId {
+    return w.graph->emit(
+        lane,
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: null, overflow_at: null },
+    )
+}
+
+/// A check whose failure panics at the inherited site, or null where the
+/// build has checks off.
+fn (w: mut BodyLowering)->inherited_check(pred: Predicate) ?BlockId {
+    if !w.graph.checked {
+        return null
+    }
+    let from: ?BlockId = w.graph.current
+    if from == null {
+        panic("a check outside a block")
+    }
+    let success: BlockId = w.graph->block([])
+    let failure: BlockId = w.graph->block([])
+    let id: CheckId = w.payloads->add_check(pred)
+    w.graph->end(Term.Check{ pred: id, success: success, failure: failure, fatal: true })
+    w.graph->begin(failure)
+    let file: Run<u8> = w.payloads->add_data([])
+    let at: SiteId = w.payloads->add_site(
+        Site{ file: file, line: 0, col: 0, inherited: true, untraced: false, relayed: false },
+    )
+    let reason: PanicReason
+    match pred {
+        Predicate.ByteOrder => {
+            reason = PanicReason.ByteOrder{ count: pred.count, width: pred.width }
+        }
+        Predicate.Fits => {
+            reason = PanicReason.Message{ text: w.payloads->add_data("integer overflow") }
+        }
+        _ => panic("an intrinsic check without its reason")
+    }
+    w.graph->end(Term.Panic{ payload: w.payloads->add_panic(PanicRow{ site: at, reason: reason }) })
+    w.graph->begin(success)
+    return from
+}
+
+/// The scalar `math` operations: a signed integer's checked absolute
+/// value, a float's square root, C's rounding and fused multiply-add, and
+/// the rest on the float's bits, which keeps a NaN's payload.
+fn (w: mut BodyLowering)->scalar_math(op: MathOp, lane: Lane) ValueId {
+    let x: ValueId = entry_input(0)
+    if lane.is_int() {
+        let zero: ValueId = w.graph->emit(lane, Op.Iconst{ bits: 0 })
+        let negative: BlockId = w.graph->block([])
+        let nonnegative: BlockId = w.graph->block([])
+        let done: BlockId = w.graph->block([lane])
+        let below: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Lt, pair: [x, zero] },
+        )
+        w.graph->end(Term.Branch{ cond: below, yes: negative, no: nonnegative })
+        w.graph->begin(negative)
+        let check: ?BlockId = w->inherited_check(
+            Predicate.Fits{ kind: Arithmetic.Sub, pair: [zero, x] },
+        )
+        let abs: ValueId = w.graph->emit(
+            lane,
+            Op.Arithmetic{
+                kind: Arithmetic.Sub,
+                pair: [zero, x],
+                checked_at: check,
+                overflow_at: null,
+            },
+        )
+        w->jump_with(done, abs)
+        w.graph->begin(nonnegative)
+        w->jump_with(done, x)
+        w.graph->begin(done)
+        return ValueId{ index: w.graph.basic(done).params.start }
+    }
+    if op == MathOp.Sqrt {
+        return w.graph->emit(lane, Op.FloatSqrt{ value: x })
+    }
+    let libm: ?String = op.libm()
+    if libm != null {
+        var name: String = "libm_${libm}"
+        if lane == Lane.F32 {
+            name->append("f")
+        }
+        let args: [3]ValueId = [entry_input(0), entry_input(1), entry_input(2)]
+        let called: ?ValueId = w->runtime_value(lane, runtime(name), args[0..<usize(op.arity())])
+        if called == null {
+            panic("a C math call without its value")
+        }
+        return called
+    }
+    let raw: Lane = lane.float_bits()
+    let sign: u64 = u64(1) << u64(lane.bytes() * 8 - 1)
+    let bits: ValueId = w.graph->emit(raw, Op.Bitcast{ value: x })
+    let low: ValueId = w.graph->emit(raw, Op.Iconst{ bits: sign - 1 })
+    let magnitude: ValueId = w->arithmetic(raw, Arithmetic.BitAnd, [bits, low])
+    match op {
+        MathOp.Abs => return w.graph->emit(lane, Op.Bitcast{ value: magnitude })
+        MathOp.Copysign => {
+            let y: ValueId = w.graph->emit(raw, Op.Bitcast{ value: entry_input(1) })
+            let high: ValueId = w.graph->emit(raw, Op.Iconst{ bits: sign })
+            let y_sign: ValueId = w->arithmetic(raw, Arithmetic.BitAnd, [y, high])
+            let both: ValueId = w->arithmetic(raw, Arithmetic.BitOr, [magnitude, y_sign])
+            return w.graph->emit(lane, Op.Bitcast{ value: both })
+        }
+        _ => {}
+    }
+    let infinity_bits: u64
+    if lane == Lane.F32 {
+        infinity_bits = 0x7f80_0000
+    } else {
+        infinity_bits = 0x7ff0_0000_0000_0000
+    }
+    let infinity: ValueId = w.graph->emit(raw, Op.Iconst{ bits: infinity_bits })
+    let kind: Comparison
+    if op == MathOp.IsNan {
+        kind = Comparison.Gt
+    } else if op == MathOp.IsInf {
+        kind = Comparison.Eq
+    } else {
+        kind = Comparison.Lt
+    }
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: kind, pair: [magnitude, infinity] })
+}
+
+/// One load or store of the whole integer; every target this compiler
+/// builds for is little-endian, so a big-endian one swaps its bytes. A read
+/// checks the run holds exactly the integer's bytes.
+fn (w: mut BodyLowering)->endian(read: bool, big: bool, lane: Lane) ?ValueId {
+    if read {
+        let count: ValueId = w->read(WORD, w->item_address(entry_input(0), 8))
+        w->inherited_check(Predicate.ByteOrder{ count: count, width: u8(lane.bytes()) })
+        let bits: ValueId = w->read(lane, w->read(Lane.Ptr, entry_input(0)))
+        if big {
+            return w.graph->emit(lane, Op.ByteSwap{ value: bits })
+        }
+        return bits
+    }
+    var value: ValueId = entry_input(1)
+    if big {
+        value = w.graph->emit(lane, Op.ByteSwap{ value: value })
+    }
+    w->write(entry_input(0), value)
+    return null
+}
+
+/// An OS or runtime recipe: one runtime call, or a string's growth.
+fn (w: mut BodyLowering)->os_body(row: OsRow, entry: RecipeEntry, site: ValueId) ?ValueId {
+    let callee: u32 = runtime(row.callee())
+    if row.args() == OsArgs.Grow {
+        w->string_grow(callee, row.callee() == "string_push", site)
+        return null
+    }
+    var args = List<ValueId>.new()
+    match row.args() {
+        OsArgs.Forward => {
+            for k in 0..<u32(entry.inputs.len()) {
+                args->push(entry_input(k))
+            }
+        }
+        OsArgs.Bare => args->append([entry_input(0), entry_input(1)])
+        OsArgs.Nothing => {}
+        OsArgs.FindByte => {
+            args->append(w->text_lanes(entry_input(0))[0..])
+            args->append([entry_input(1), site])
+        }
+        OsArgs.Find => {
+            args->append(w->text_lanes(entry_input(0))[0..])
+            args->append(w->text_lanes(entry_input(1))[0..])
+            args->push(site)
+        }
+        OsArgs.RegexSkip => {
+            args->append(w->text_lanes(entry_input(0))[0..])
+            args->append([entry_input(1), entry_input(2), entry_input(3), site])
+        }
+        OsArgs.HashBytes => args->append(w->text_lanes(entry_input(0))[0..])
+        OsArgs.Write => {
+            args->append([entry_input(0), entry_input(1)])
+            args->append(w->text_lanes(entry_input(2))[0..])
+            args->push(site)
+        }
+        OsArgs.Grow => {}
+    }
+    return w->runtime_value(entry.result, callee, args[0..])
+}
+
+/// `String.append` and `push` write in place when the bytes and the NUL
+/// after them fit the room an owned string already has, and call the
+/// runtime only to grow it or to copy a literal or a view (capacity 0) to
+/// the heap. Neither length can reach half the address space, so their sum
+/// doesn't wrap, and `end < capacity` is false for capacity 0.
+fn (w: mut BodyLowering)->string_grow(callee: u32, push: bool, site: ValueId) {
+    let s: ValueId = entry_input(0)
+    let arg: ValueId = entry_input(1)
+    let len: ValueId = w->read(WORD, w->item_address(s, 8))
+    let cap: ValueId = w->read(WORD, w->item_address(s, 16))
+    let n: ValueId
+    let from: ValueId
+    if push {
+        n = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+        from = arg
+    } else {
+        // Read beside the length, where a literal's stores reach both.
+        n = w->read(WORD, w->item_address(arg, 8))
+        from = w->read(Lane.Ptr, arg)
+    }
+    let end: ValueId = w->arithmetic(WORD, Arithmetic.Add, [len, n])
+    let fits: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Lt, pair: [end, cap] },
+    )
+    let fast: BlockId = w.graph->block([])
+    let slow: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: fits, yes: fast, no: slow })
+    w.graph->begin(fast)
+    let bytes: ValueId = w->read(Lane.Ptr, s)
+    let at: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [bytes, len] })
+    if push {
+        w->write(at, arg)
+    } else {
+        w->runtime_value(null, RUNTIME_MEMMOVE, [at, from, n])
+    }
+    w->write(w->item_address(s, 8), end)
+    let nul: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [bytes, end] })
+    w->write(nul, w.graph->emit(STATUS, Op.Iconst{ bits: 0 }))
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(slow)
+    if push {
+        w->runtime_value(null, callee, [s, arg, site])
+    } else {
+        w->runtime_value(null, callee, [s, from, n, site])
+    }
+    w.graph->end(Term.Jump{ to: done, args: Run<ValueId>{ .. } })
+    w.graph->begin(done)
+}
+
+/// Checked math into the result home (input 0): an optional of the
+/// operation on inputs 1 and 2, absent where it would overflow or divide by
+/// zero. The optional is built in a home of its own, its payload then its
+/// presence flag, and copied out member by member.
+fn (w: mut BodyLowering)->checked_math(kind: Arithmetic, lane: Lane) {
+    let pair: [2]ValueId = [entry_input(1), entry_input(2)]
+    let n: u32 = lane.bytes()
+    // The flag after the payload, rounded up to the payload's alignment.
+    let size: u32 = (n + 1 + n - 1) / n * n
+    let home: ValueId = w.graph->storage(size, n)
+    let zero_lane = Lane.Int{ bits: u8(n * 8), signed: false }
+    let zero: ValueId = w.graph->emit(zero_lane, Op.Iconst{ bits: 0 })
+    for k in 0..<(size / n) {
+        w->write(w->item_address(home, k * n), zero)
+    }
+    let yes: BlockId = w.graph->block([])
+    let no: BlockId = w.graph->block([])
+    let join: BlockId = w.graph->block([])
+    let at: ?BlockId = w.graph.current
+    let division: bool = kind == Arithmetic.Div
+    let fails: Predicate
+    if division {
+        fails = Predicate.Nonzero{ value: pair[1] }
+    } else {
+        fails = Predicate.Fits{ kind: kind, pair: pair }
+    }
+    w.graph->end(
+        Term.Check{ pred: w.payloads->add_check(fails), success: yes, failure: no, fatal: false },
+    )
+    w.graph->begin(no)
+    w.graph->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+    w.graph->begin(yes)
+    let overflow_at: ?BlockId
+    if division && lane.is_signed_int() {
+        overflow_at = w.graph.current
+        let fits: BlockId = w.graph->block([])
+        let overflow: BlockId = w.graph->block([])
+        let pred: CheckId = w.payloads->add_check(
+            Predicate.Fits{ kind: Arithmetic.Div, pair: pair },
+        )
+        w.graph->end(Term.Check{ pred: pred, success: fits, failure: overflow, fatal: false })
+        w.graph->begin(overflow)
+        w.graph->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+        w.graph->begin(fits)
+    } else {
+        overflow_at = null
+    }
+    let checked_at: ?BlockId
+    if division {
+        checked_at = at
+    } else {
+        checked_at = null
+    }
+    let value: ValueId = w.graph->emit(
+        lane,
+        Op.Arithmetic{ kind: kind, pair: pair, checked_at: checked_at, overflow_at: overflow_at },
+    )
+    w->write(home, value)
+    w->write(w->item_address(home, n), w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 }))
+    w.graph->end(Term.Jump{ to: join, args: Run<ValueId>{ .. } })
+    w.graph->begin(join)
+    w->copy_lane_at(entry_input(0), home, 0, lane)
+    w->copy_lane_at(entry_input(0), home, n, Lane.Bool)
+}
+
+/// Copy the lane at `offset` of `source` to the same offset of `dest`.
+fn (w: mut BodyLowering)->copy_lane_at(dest: ValueId, source: ValueId, offset: u32, lane: Lane) {
+    let from: ValueId = w->item_address(source, offset)
+    let to: ValueId = w->item_address(dest, offset)
+    w->write(to, w->read(lane, from))
+}

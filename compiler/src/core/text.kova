@@ -1,0 +1,350 @@
+//! Typed text recipes: how a value of a checked type is written into a
+//! `String`, chosen from its storage and the piece's static format options.
+//! Planning chooses them; a recipe that writes a whole value field by field
+//! is a display entry (`plan_display.kova`).
+
+import std
+import kova_selfhost::checked
+
+/// The format a `${…}` piece names.
+pub enum TextForm implements std::Equality {
+    Plain,
+    Hex,
+    UpperHex,
+    Octal,
+    Bin,
+    Exp,
+    UpperExp,
+    Pointer,
+    NoDotZero,
+}
+
+/// The static options of a piece that choose its recipe.
+pub struct TextStyle {
+    pub form: TextForm = TextForm.Plain,
+    /// `#`: a radix prefix, or a literal's pretty layout.
+    pub alt: bool = false,
+    /// Written decimal places.
+    pub places: ?u32 = null,
+    /// As a literal: strings quoted, integers with their type.
+    pub literal: bool = false,
+}
+
+/// A literal in hex is the literal's own form with its integers in hex.
+fn (s: TextStyle).hex_literal() bool {
+    return s.literal && (s.form == TextForm.Hex || s.form == TextForm.UpperHex)
+}
+
+/// How a value is written.
+pub enum TextRecipe {
+    Bytes,
+    Columns,
+    LiteralString,
+    Integer,
+    LiteralInteger,
+    Radix {
+        base: u8,
+        flags: u8,
+    },
+    Pointer,
+    Boolean,
+    Shortest,
+    NoDotZero,
+    Fixed,
+    Exponent {
+        upper: bool,
+    },
+    IntegerExponent {
+        upper: bool,
+    },
+    /// Field by field, as a literal: a display entry.
+    AggregateLiteral,
+    /// `null`, else the payload: a display entry.
+    Optional {
+        payload: checked::ValueType,
+    },
+    /// The type's written `format`.
+    Custom {
+        function: u32,
+    },
+}
+
+/// How a value of a checked type and mode is stored, as recipes ask: a
+/// scalar or vector lane, the address of a value stored elsewhere, a string
+/// or slice descriptor, a wrapper, or a declared type's own storage.
+pub enum ValueShape {
+    Unit,
+    Scalar,
+    Vector,
+    RawPointer,
+    Function,
+    Address {
+        stored: checked::ValueType,
+    },
+    Object,
+    CopyView,
+    ForeignObject,
+    String,
+    Slice,
+    Optional {
+        payload: checked::ValueType,
+    },
+    Result {
+        ok: checked::ValueType,
+        err: checked::ValueType,
+    },
+    Interface,
+    Callback,
+    ItemRun,
+    GroupHandle,
+}
+
+/// The shape of `ty`: places and leaf places address their stored value; an
+/// optional and a result wrap theirs in the same mode, a result's error by
+/// value; a slice held by value is viewed.
+fn (p: Plan).value_shape(m: checked::Module, ty: checked::ValueType) ValueShape!PlanFault {
+    let source: checked::Type = ty.source
+    var mode: checked::Mode = ty.mode
+    if mode == checked::Mode.WritePlaceSuccess && !source.is_union() {
+        mode = checked::Mode.WritePlace
+    }
+    match mode {
+        checked::Mode.ReadPlace, checked::Mode.WritePlace => {
+            return ValueShape.Address{ stored: checked::ValueType{ source: source, .. } }
+        }
+        checked::Mode.GroupHandle => return ValueShape.GroupHandle
+        _ => {}
+    }
+    if source.is_optional() {
+        return ValueShape.Optional{
+            payload: checked::ValueType{ source: source.item(), mode: mode },
+        }
+    }
+    if source.is_union() {
+        return ValueShape.Result{
+            ok: checked::ValueType{ source: source.union_value(), mode: mode },
+            err: checked::ValueType{ source: source.union_error(), .. },
+        }
+    }
+    if source == checked::VOID {
+        return ValueShape.Unit
+    }
+    match mode {
+        checked::Mode.ReadPlaceLeaf, checked::Mode.WritePlaceLeaf => {
+            return ValueShape.Address{ stored: checked::ValueType{ source: source, .. } }
+        }
+        checked::Mode.Callback => return ValueShape.Callback
+        checked::Mode.ItemRun => return ValueShape.ItemRun
+        checked::Mode.ReadView, checked::Mode.WriteView => return try p.leaf_shape(m, source, true)
+        _ => return try p.leaf_shape(m, source, false)
+    }
+}
+
+/// A leaf's storage; a slice is a descriptor whatever its mode.
+fn (p: Plan).leaf_shape(m: checked::Module, t: checked::Type, view: bool) ValueShape!PlanFault {
+    if t == checked::STRING {
+        return ValueShape.String
+    }
+    if t.is_lanes() {
+        return ValueShape.Vector
+    }
+    let named: ?u32 = t.named_index()
+    if named == null {
+        return ValueShape.Scalar
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    if decl.slice != null {
+        return ValueShape.Slice
+    }
+    if decl.interface_ != null {
+        return ValueShape.Interface
+    }
+    if decl.func != null {
+        return ValueShape.Function
+    }
+    if decl.pointee != null || decl.c_signature != null || decl.export_fn != null {
+        return ValueShape.RawPointer
+    }
+    if view {
+        if decl.copies_view {
+            return ValueShape.CopyView
+        }
+        return ValueShape.Address{ stored: checked::ValueType{ source: t, .. } }
+    }
+    if decl.c_record != null {
+        return ValueShape.ForeignObject
+    }
+    return ValueShape.Object
+}
+
+/// The recipe that writes a value of `ty` in `style`, or null where none
+/// does: a form the type has no writing in. `dynamic_places` is a places
+/// count given at run time.
+pub fn (p: Plan).text_recipe(
+    m: checked::Module,
+    ty: checked::ValueType,
+    style: TextStyle,
+    dynamic_places: bool,
+) ?TextRecipe!PlanFault {
+    var at: checked::ValueType = ty
+    var shape: ValueShape = try p.value_shape(m, at)
+    match shape {
+        ValueShape.Address => {
+            // A string read in place is written as the string.
+            let stored: checked::ValueType = shape.stored
+            match try p.value_shape(m, stored) {
+                ValueShape.String => {
+                    at = stored
+                    shape = ValueShape.String
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let places: bool = style.places != null || dynamic_places
+    let form: TextForm
+    if style.hex_literal() {
+        form = TextForm.Plain
+    } else {
+        form = style.form
+    }
+    let source: checked::Type = at.source
+    match shape {
+        ValueShape.Scalar => {
+            if source.is_float() {
+                return form.float_recipe(places)
+            }
+            if source.is_int() {
+                return form.int_recipe(places, source.is_signed(), style)
+            }
+            if source == checked::BOOL && form == TextForm.Plain && !places {
+                return TextRecipe.Boolean
+            }
+        }
+        ValueShape.Vector => {
+            if form == TextForm.Plain && !places {
+                return TextRecipe.AggregateLiteral
+            }
+            return null
+        }
+        ValueShape.RawPointer => {
+            if form == TextForm.Pointer && !places {
+                return TextRecipe.Pointer
+            }
+        }
+        _ => {}
+    }
+    if form != TextForm.Plain {
+        return null
+    }
+    match shape {
+        ValueShape.String => {
+            if places {
+                return TextRecipe.Columns
+            }
+            if style.literal {
+                return TextRecipe.LiteralString
+            }
+            return TextRecipe.Bytes
+        }
+        _ => {}
+    }
+    if places {
+        return null
+    }
+    match shape {
+        ValueShape.Optional => return TextRecipe.Optional{ payload: shape.payload }
+        ValueShape.Address, ValueShape.Result, ValueShape.Unit, ValueShape.RawPointer => {
+            return TextRecipe.AggregateLiteral
+        }
+        _ => {}
+    }
+    if source.is_optional() || source.is_union() {
+        return null
+    }
+    let named: ?u32 = source.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let hook: ?u32 = decl.format
+    if hook != null && (!style.literal || decl.format_literal) {
+        return TextRecipe.Custom{ function: hook }
+    }
+    return TextRecipe.AggregateLiteral
+}
+
+fn (form: TextForm).float_recipe(places: bool) ?TextRecipe {
+    match form {
+        TextForm.Plain => {
+            if places {
+                return TextRecipe.Fixed
+            }
+            return TextRecipe.Shortest
+        }
+        TextForm.NoDotZero => {
+            if places {
+                return null
+            }
+            return TextRecipe.NoDotZero
+        }
+        TextForm.Exp => return TextRecipe.Exponent{ upper: false }
+        TextForm.UpperExp => return TextRecipe.Exponent{ upper: true }
+        _ => return null
+    }
+}
+
+fn (form: TextForm).int_recipe(places: bool, signed: bool, style: TextStyle) ?TextRecipe {
+    match form {
+        TextForm.Plain => {
+            if places {
+                return null
+            }
+            if style.literal {
+                return TextRecipe.LiteralInteger
+            }
+            return TextRecipe.Integer
+        }
+        TextForm.Hex, TextForm.UpperHex, TextForm.Octal, TextForm.Bin => {
+            if places || signed {
+                return null
+            }
+            let base: u8
+            if form == TextForm.Bin {
+                base = 2
+            } else if form == TextForm.Octal {
+                base = 8
+            } else {
+                base = 16
+            }
+            // Bit 0 upper-case digits, bit 1 the radix prefix.
+            let upper: u8
+            if form == TextForm.UpperHex {
+                upper = 1
+            } else {
+                upper = 0
+            }
+            let prefix: u8
+            if style.alt {
+                prefix = 2
+            } else {
+                prefix = 0
+            }
+            return TextRecipe.Radix{ base: base, flags: upper | prefix }
+        }
+        TextForm.Exp => return TextRecipe.IntegerExponent{ upper: false }
+        TextForm.UpperExp => return TextRecipe.IntegerExponent{ upper: true }
+        _ => return null
+    }
+}
+
+/// An optional's payload is written as a literal where it has no plain
+/// writing of its own.
+fn (p: Plan).payload_literal(
+    m: checked::Module,
+    payload: checked::ValueType,
+    literal: bool,
+) bool!PlanFault {
+    return literal || try p.text_recipe(m, payload, TextStyle{ .. }, false) == null
+}

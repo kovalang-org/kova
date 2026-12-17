@@ -1,7 +1,10 @@
 //! Display recipes, as planning books them: one entry per displayed type and
 //! style, named in the `core display` scope, in the order use sites first
-//! need them. This port plans the recipe of a type with a written `format`,
-//! which calls that function; every other recipe is `PlanForm.Display`.
+//! need them, each followed at once by the entries its step reaches. A step
+//! writes a scalar by its text recipe, fixed text, a wrapper's or a
+//! record's parts through their own entries, or calls the type's written
+//! `format`. A recipe that reaches itself (a recursive type) and a vector's
+//! are `PlanForm.Display`.
 
 import std
 import kova_selfhost::checked
@@ -15,17 +18,76 @@ struct DisplayKey implements std::Equality, std::Hash {
     literal: bool,
 }
 
+/// A value type and style to display.
+struct Shown {
+    ty: checked::ValueType,
+    literal: bool,
+}
+
+/// What a display entry writes; its children are the entries of the parts
+/// it writes, in the order it writes them.
+pub enum DisplayStep {
+    /// A number, `bool`, string or pointer, by its text recipe.
+    Scalar {
+        recipe: TextRecipe,
+    },
+    /// Fixed text: a raw pointer's `*`, unit's `()`, an opaque type's name.
+    Name {
+        text: String,
+    },
+    /// The value an address leads to.
+    Address,
+    /// `null`, else the payload.
+    Optional,
+    /// `error ` and the error, else the value: children value, error.
+    Result,
+    /// The record's name and its fields.
+    Record,
+    /// The active variant's name and fields: children arm by arm.
+    Variants,
+    /// `[`, the items, `]`; an inline array of none has no item child.
+    Run {
+        items: bool,
+    },
+    /// The type's written `format`.
+    Custom {
+        function: u32,
+    },
+    /// An interface value: the display entry of its witness table's word.
+    Dynamic {
+        word: u32,
+    },
+}
+
 pub struct DisplayEntry {
     /// The entry's spelling in `DISPLAY_SCOPE`.
     pub name: String,
-    /// The written `format` it calls; null where its recipe has no plan.
-    pub custom: ?u32,
+    pub ty: checked::ValueType,
+    pub literal: bool,
+    /// Null where the recipe has no plan.
+    pub step: ?DisplayStep,
+    /// The entries of its parts, a run of `DisplayBook.children`.
+    pub children: Run<u32>,
+}
+
+/// An entry whose children are still being interned; its pending keys
+/// start at `pending` in `DisplayBook.pending`.
+struct DisplayFrame {
+    id: u32,
+    next: u32,
+    pending: u32,
 }
 
 /// The image's display entries.
 pub struct DisplayBook {
     index: Map<DisplayKey, u32> = Map<DisplayKey, u32>.new(),
     entries: List<DisplayEntry> = List<DisplayEntry>.new(),
+    children: List<u32> = List<u32>.new(),
+    pending: List<Shown> = List<Shown>.new(),
+    open: List<DisplayFrame> = List<DisplayFrame>.new(),
+    /// A search's visit state per entry: 0 not seen, 1 on its path, 2 done.
+    states: List<u8> = List<u8>.new(),
+    path: List<DisplayFrame> = List<DisplayFrame>.new(),
     /// Types whose formatter discovery already enumerated.
     discovered: Map<DisplayKey, bool> = Map<DisplayKey, bool>.new(),
 }
@@ -33,11 +95,20 @@ pub struct DisplayBook {
 pub fn (b: mut DisplayBook)->clear() {
     b.index->clear()
     b.entries->clear()
+    b.children->clear()
+    b.pending->clear()
+    b.open->clear()
+    b.states->clear()
+    b.path->clear()
     b.discovered->clear()
 }
 
 pub fn (b: DisplayBook).entry_rows() []DisplayEntry in b {
     return b.entries[0..]
+}
+
+pub fn (b: DisplayBook).child_run(r: Run<u32>) []u32 in b {
+    return b.children[usize(r.start)..<r.end()]
 }
 
 fn display_key(ty: checked::ValueType, literal: bool) DisplayKey {
@@ -48,32 +119,215 @@ fn display_key(ty: checked::ValueType, literal: bool) DisplayKey {
     }
 }
 
-/// A use site's display of `ty`: planned, with everything it reaches. A
-/// custom recipe reaches nothing, so it is valid when it is planned.
+/// A use site's display of `ty`: planned, with everything it reaches; false
+/// where one of those recipes has no plan.
 fn (p: mut Plan)->require_display(
     m: checked::Module,
     ty: checked::ValueType,
     literal: bool,
 ) bool!PlanFault {
-    let known: ?u32 = p.display.index.get(display_key(ty, literal))
+    let id: u32 = try p->intern_display(m, Shown{ ty: ty, literal: literal })
+    return try p->settle_display(id)
+}
+
+/// The entry of `shown`, interning it and, depth first, every entry it
+/// reaches.
+fn (p: mut Plan)->intern_display(m: checked::Module, shown: Shown) u32!PlanFault {
+    let known: ?u32 = p.display.index.get(display_key(shown.ty, shown.literal))
     if known != null {
-        return p.display.entries[usize(known)].custom != null
+        return known
     }
-    let custom: ?u32 = try p.custom_format(m, ty, literal)
-    if custom == null {
-        return p.unported(PlanForm.Display)
+    let base: usize = p.display.open.len()
+    let first: u32 = try p->open_display(m, shown)
+    for p.display.open.len() > base {
+        let top: usize = p.display.open.len() - 1
+        let frame: DisplayFrame = p.display.open[top]
+        let run: Run<u32> = p.display.entries[usize(frame.id)].children
+        if frame.next == run.count {
+            p.display.pending->keep_first(usize(frame.pending))
+            p.display.open->keep_first(top)
+            continue
+        }
+        p.display.open[top].next = frame.next + 1
+        let part: Shown = p.display.pending[usize(frame.pending + frame.next)]
+        var child: ?u32 = p.display.index.get(display_key(part.ty, part.literal))
+        if child == null {
+            child = try p->open_display(m, part)
+        }
+        p.display.children[usize(run.start + frame.next)] = child
     }
+    return first
+}
+
+/// Book `shown`'s entry and plan its step; its parts wait on `pending`.
+/// The entry is booked first: a step may request an entry.
+fn (p: mut Plan)->open_display(m: checked::Module, shown: Shown) u32!PlanFault {
     let id = u32(p.display.entries.len())
-    p.display.index->put(display_key(ty, literal), id)
-    var name: String = "${display_style(literal)}.${mode_name(ty.mode)}."
-    p.spell_type(m, mut name, ty.source)
-    p.display.entries->push(DisplayEntry{ name: own name, custom: null })
-    p->request(custom)
-    if try p.reads_display_operands(m, custom, ty) {
-        p.display.entries[usize(id)].custom = custom
-        return true
+    p.display.index->put(display_key(shown.ty, shown.literal), id)
+    var name: String = "${display_style(shown.literal)}.${mode_name(shown.ty.mode)}."
+    p.spell_type(m, mut name, shown.ty.source)
+    p.display.entries->push(
+        DisplayEntry{
+            name: own name,
+            ty: shown.ty,
+            literal: shown.literal,
+            step: null,
+            children: Run<u32>{ .. },
+        },
+    )
+    let pending = u32(p.display.pending.len())
+    let step: ?DisplayStep = try p->plan_display(m, shown)
+    let count = u32(p.display.pending.len()) - pending
+    let start = u32(p.display.children.len())
+    for _ in 0..<count {
+        p.display.children->push(0)
     }
-    return false
+    p.display.entries[usize(id)].step = own step
+    p.display.entries[usize(id)].children = Run<u32>{ start: start, count: count }
+    p.display.open->push(DisplayFrame{ id: id, next: 0, pending: pending })
+    return id
+}
+
+/// Whether every entry `id` reaches has a plan. A recipe that reaches
+/// itself is not planned here.
+fn (p: mut Plan)->settle_display(id: u32) bool!PlanFault {
+    let b: mut DisplayBook = mut p.display
+    b.states->clear()
+    for _ in 0..<b.entries.len() {
+        b.states->push(0)
+    }
+    b.path->clear()
+    b.path->push(DisplayFrame{ id: id, next: 0, pending: 0 })
+    b.states[usize(id)] = 1
+    var planned: bool = true
+    for b.path.len() != 0 {
+        let top: usize = b.path.len() - 1
+        let frame: DisplayFrame = b.path[top]
+        let entry: DisplayEntry = b.entries[usize(frame.id)]
+        if entry.step == null {
+            planned = false
+        }
+        if frame.next == entry.children.count {
+            b.states[usize(frame.id)] = 2
+            b.path->keep_first(top)
+            continue
+        }
+        b.path[top].next = frame.next + 1
+        let child: u32 = b.children[usize(entry.children.start + frame.next)]
+        let state: u8 = b.states[usize(child)]
+        if state == 1 {
+            return p.unported(PlanForm.Display)
+        }
+        if state == 0 {
+            b.states[usize(child)] = 1
+            b.path->push(DisplayFrame{ id: child, next: 0, pending: 0 })
+        }
+    }
+    return planned
+}
+
+/// The step of `shown`'s entry, its parts pushed on `pending`; null where
+/// the recipe has no plan.
+fn (p: mut Plan)->plan_display(m: checked::Module, shown: Shown) ?DisplayStep!PlanFault {
+    let ty: checked::ValueType = shown.ty
+    let how: ?TextRecipe = try p.text_recipe(m, ty, TextStyle{ literal: shown.literal, .. }, false)
+    if how == null {
+        return null
+    }
+    match how {
+        TextRecipe.Custom => {
+            p->request(how.function)
+            if try p.reads_display_operands(m, how.function, ty) {
+                return DisplayStep.Custom{ function: how.function }
+            }
+            return null
+        }
+        _ => {}
+    }
+    if try p.value_layout(m, ty) == null {
+        return null
+    }
+    let shape: ValueShape = try p.value_shape(m, ty)
+    match shape {
+        ValueShape.Address => {
+            p.display.pending->push(Shown{ ty: shape.stored, literal: shown.literal })
+            return DisplayStep.Address
+        }
+        _ => {}
+    }
+    match how {
+        TextRecipe.Optional => {
+            let literal: bool = try p.payload_literal(m, how.payload, shown.literal)
+            p.display.pending->push(Shown{ ty: how.payload, literal: literal })
+            return DisplayStep.Optional
+        }
+        TextRecipe.AggregateLiteral => {}
+        _ => return DisplayStep.Scalar{ recipe: how }
+    }
+    match shape {
+        ValueShape.RawPointer => return DisplayStep.Name{ text: "*" }
+        ValueShape.Result => {
+            p.display.pending->push(Shown{ ty: shape.ok, literal: true })
+            p.display.pending->push(Shown{ ty: shape.err, literal: true })
+            return DisplayStep.Result
+        }
+        ValueShape.Unit => return DisplayStep.Name{ text: "()" }
+        ValueShape.Vector => return p.unported(PlanForm.Display)
+        ValueShape.Callback => return null
+        _ => {}
+    }
+    let named: ?u32 = ty.source.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl = try p.type_row(m, named)
+    let iface: ?checked::Interface = decl.interface_
+    if iface != null {
+        // A witness table holds the interface's slots, then its ancestors'
+        // tables, then the type's text and literal display entries.
+        var word: u32 = iface.slots.count + iface.ancestors.count
+        if shown.literal {
+            word += 1
+        }
+        return DisplayStep.Dynamic{ word: word }
+    }
+    if decl.c_record != null || decl.mutex || decl.func != null {
+        return DisplayStep.Name{ text: String.over(m.text(decl.name)).clone() }
+    }
+    let run: ?RunShape = try p.run_shape(m, ty)
+    if run != null {
+        if run.empty {
+            return DisplayStep.Run{ items: false }
+        }
+        if !run.strided {
+            return null
+        }
+        p.display.pending->push(Shown{ ty: run.item, literal: true })
+        return DisplayStep.Run{ items: true }
+    }
+    // A copy view's members are views too.
+    var mode: checked::Mode = checked::Mode.Value
+    match shape {
+        ValueShape.CopyView => mode = checked::Mode.ReadView
+        _ => {}
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants != null {
+        for arm in m.variant_run(variants) {
+            for f in m.field_run(arm.fields) {
+                p.display.pending->push(
+                    Shown{ ty: checked::ValueType{ source: f.type, mode: mode }, literal: true },
+                )
+            }
+        }
+        return DisplayStep.Variants
+    }
+    for f in m.field_run(decl.fields) {
+        p.display.pending->push(
+            Shown{ ty: checked::ValueType{ source: f.type, mode: mode }, literal: true },
+        )
+    }
+    return DisplayStep.Record
 }
 
 fn display_style(literal: bool) String {
@@ -81,37 +335,6 @@ fn display_style(literal: bool) String {
         return "literal"
     }
     return "text"
-}
-
-/// The written `format` that displays `ty`, null where its recipe is
-/// another: a primitive's, a string's, a wrapper's or a record's fields.
-/// Those are not planned here.
-fn (p: Plan).custom_format(
-    m: checked::Module,
-    ty: checked::ValueType,
-    literal: bool,
-) ?u32!PlanFault {
-    let source: checked::Type = ty.source
-    if source.is_optional() || source.is_union() || source == checked::STRING {
-        return null
-    }
-    let named: ?u32 = source.named_index()
-    if named == null {
-        return null
-    }
-    let held: ?ValueLayout = try p.value_layout(m, ty)
-    if held == null {
-        return null
-    }
-    match held {
-        ValueLayout.Unit, ValueLayout.Address, ValueLayout.NullableAddress => return null
-        _ => {}
-    }
-    let decl: checked::TypeDecl = try p.type_row(m, named)
-    if decl.pointee != null || (literal && !decl.format_literal) {
-        return null
-    }
-    return decl.format
 }
 
 /// Whether `format` takes the displayed value as its first formal and the
