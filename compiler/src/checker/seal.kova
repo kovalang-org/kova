@@ -231,6 +231,7 @@ fn owns_value(out: checked::Bodies, types: TypeStore, value: checked::ExprId) bo
         checked::ExprKind.Field,
         checked::ExprKind.Ref,
         checked::ExprKind.ArraySlice,
+        checked::ExprKind.Dyn,
         checked::ExprKind.Func => return false
         checked::ExprKind.StructLit => return !node.kind.view && !node.kind.borrowed
         _ => return true
@@ -523,16 +524,7 @@ fn (w: mut SealWork)->body(
                     )
                 )
                 out->fact_rows()->set_place(s.mark, frame.id, place)
-                out->fact_rows()->add_boundary(
-                    checked::Boundary{
-                        site: frame.id,
-                        role: checked::BoundaryRole.Projection,
-                        input: frame.input,
-                        destination: checked::Destination.Join{ site: frame.id },
-                        adjustment: checked::Adjustment.Unwrap,
-                        ..
-                    },
-                )
+                seal_conversion(mut out, frame.id, frame.input, checked::Adjustment.Unwrap)
                 s->close(mut out, frame.id)
             }
             SealFrame.Bypass => {
@@ -1112,15 +1104,22 @@ fn (w: mut SealWork)->call_flow(
         if formal.owned {
             return "an owning call argument"
         }
-        if (
-            formal.type.is_optional()
-            || formal.type.is_union()
-            || input.interface_of(formal.type) != null
-        ) {
+        if formal.type.is_optional() || formal.type.is_union() {
             return "a call with a non-copy argument"
+        }
+        match arg.kind {
+            checked::ExprKind.Dyn => {
+                if arg.kind.borrowed || !input.types.is_plain(out.expr(arg.kind.operand).type) {
+                    return "an interface erasure outside the read-only plain-data subset"
+                }
+            }
+            _ => {}
         }
         let mode: checked::Mode
         if formal.writable {
+            if input.interface_of(formal.type) != null {
+                return "a writable interface argument"
+            }
             match arg.kind {
                 checked::ExprKind.Ref => {
                     if input.types.is_slice(arg.type) || !input.types.is_plain(arg.type) {
@@ -1409,6 +1408,26 @@ fn (w: mut SealWork)->call(out: mut checked::Bodies, s: mut Seal, call: checked:
     w.frames->push(SealFrame.CallArgs{ site: id, args: call.args, next: 0 })
 }
 
+/// A conversion has its own occurrence but borrows or injects its input
+/// without assigning it a new place.
+fn seal_conversion(
+    out: mut checked::Bodies,
+    site: checked::OccId,
+    input: checked::OccId,
+    adjustment: checked::Adjustment,
+) {
+    out->fact_rows()->add_boundary(
+        checked::Boundary{
+            site: site,
+            role: checked::BoundaryRole.Projection,
+            input: input,
+            destination: checked::Destination.Join{ site: site },
+            adjustment: adjustment,
+            ..
+        },
+    )
+}
+
 /// The one operand of the expression at `id`.
 fn (w: mut SealWork)->operand(id: checked::OccId, operand: checked::ExprId) {
     w.frames->push(SealFrame.ExprEnd{ id: id })
@@ -1440,13 +1459,18 @@ fn (w: mut SealWork)->expression(
                 mode = checked::Mode.ReadView
             }
         }
+        checked::ExprKind.StructLit => {
+            if node.kind.view || node.kind.borrowed {
+                mode = checked::Mode.ReadView
+            }
+        }
         checked::ExprKind.ArrayLit => {
             if node.constant_array {
                 mode = checked::Mode.ReadPlace
             }
         }
         checked::ExprKind.ArraySlice => mode = w.item_view(expr)
-        checked::ExprKind.ListSlice, checked::ExprKind.BorrowedItems => {
+        checked::ExprKind.ListSlice, checked::ExprKind.BorrowedItems, checked::ExprKind.Dyn => {
             mode = checked::Mode.ReadView
         }
         checked::ExprKind.String => mode = checked::Mode.Copy
@@ -1550,6 +1574,10 @@ fn (w: mut SealWork)->expression(
         checked::ExprKind.Not => w->operand(id, node.kind.operand)
         checked::ExprKind.BitNot => w->operand(id, node.kind.operand)
         checked::ExprKind.Convert => w->operand(id, node.kind.operand)
+        checked::ExprKind.Dyn => {
+            seal_conversion(mut out, id, first, checked::Adjustment.EraseInterface)
+            w->operand(id, node.kind.operand)
+        }
         checked::ExprKind.ArrayLit, checked::ExprKind.BorrowedItems => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
             let run: checked::ExprRun

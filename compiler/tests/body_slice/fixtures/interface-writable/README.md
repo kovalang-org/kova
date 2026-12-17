@@ -1,0 +1,1 @@
+Read-only dispatch still seals when the same table also has a writable method. The function that takes a writable interface is refused by body key; its recorded tree supplies reach but no checked facts. The writable dispatch declaration itself has a boundary signature, not a body packet.

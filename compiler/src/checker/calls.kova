@@ -536,6 +536,10 @@ fn (w: mut BodyWorkspace)->call_target(
             return BodyError.OutsideSlice
         }
         if p.writable {
+            if input.interface_of(p.type) != null {
+                w.refused = "a writable interface argument"
+                return BodyError.OutsideSlice
+            }
             writable_args = true
             if (
                 type_param != null
@@ -1353,13 +1357,35 @@ fn (w: mut BodyWorkspace)->call_argument(
     let skip: usize = call.target.skipped()
     let k = usize(call.next)
     var rest: PendingCall = call
-    let operand: checked::Expr = out.expr(v)
+    var operand: checked::Expr = out.expr(v)
     let t: checked::Type = operand.type
     let p: Formal = input.formal(src, arena, call.node, call.target, k + skip)
     var arg: checked::ExprId = v
     let iface: ?u32 = input.interface_of(p.type)
     let written: ast::ExprRef = args[k]
     let borrow: ?ast::ExprRef = borrowed_mut(arena, written)
+    // Borrow a written literal's parts before adapting the argument. A
+    // named constant's checked node may be shared, so leave it alone.
+    match operand.kind {
+        checked::ExprKind.StructLit => {
+            if (
+                operand.kind.fields.count == 0
+                && !p.writable
+                && !p.owned
+                && !w.is_task(call.node)
+                && input.types.is_plain(t)
+            ) {
+                match arena.expr(written.strip_parens(arena)).kind {
+                    ast::ExprKind.StructLit => {
+                        operand.kind.borrowed = true
+                        out->set_expr(v, operand)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
     if t == checked::ERR {
         rest.ok = false
     } else if p.writable || borrow != null {
@@ -1545,7 +1571,6 @@ fn (w: mut BodyWorkspace)->borrow_as(
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
     let t: checked::Type = out.expr(v).type
-    let s: ?u32 = input.record_row(t)
     if input.implements_iface(t, k) {
         return out->add_expr(
             checked::Expr{
@@ -1555,6 +1580,7 @@ fn (w: mut BodyWorkspace)->borrow_as(
             },
         )
     }
+    let s: ?u32 = input.record_row(t)
     if s == null && !scalar(t) {
         w.refused = "a value other than a number, a `bool` or a record of the file where an interface is taken"
         return BodyError.OutsideSlice
@@ -1565,8 +1591,8 @@ fn (w: mut BodyWorkspace)->borrow_as(
         return BodyError.OutsideSlice
     }
     let args: []ast::ExprRef = call_args(arena, call.node)
-    let skip: usize = call.target.skipped()
     let n = usize(call.next)
+    let skip: usize = call.target.skipped()
     let p_name: String = input.formal_name(src, arena, call.node, call.target, n + skip)
     let param: String
     if p_name == "_" {
