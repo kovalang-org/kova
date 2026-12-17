@@ -71,11 +71,6 @@ enum SealFrame {
         base: checked::PlaceId,
         index: checked::OccId,
     },
-    PayloadEnd {
-        id: checked::OccId,
-        input: checked::OccId,
-        base: checked::PlaceId,
-    },
     /// Between the sides of `&&` or `||` at `id`, whose left side is the
     /// occurrence `first`: the right side may not run.
     Bypass {
@@ -674,6 +669,38 @@ fn (w: mut SealWork)->body(
                 } else {
                     out->fact_rows()->set_place(s.mark, frame.site, place)
                 }
+                match frame.step {
+                    checked::Step.Payload, checked::Step.ErrorArm => {
+                        seal_conversion(
+                            mut out,
+                            frame.site,
+                            frame.input,
+                            checked::Adjustment.Unwrap,
+                        )
+                        match frame.step {
+                            checked::Step.ErrorArm => {
+                                s.point(
+                                    mut out,
+                                    frame.site,
+                                    checked::PointRole.Present,
+                                    0,
+                                    [],
+                                    s.tail,
+                                )
+                                s.point(
+                                    mut out,
+                                    frame.site,
+                                    checked::PointRole.Absent,
+                                    0,
+                                    [],
+                                    s.tail,
+                                )
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
                 s->close(mut out, frame.site)
             }
             SealFrame.IndexEnd => {
@@ -708,26 +735,6 @@ fn (w: mut SealWork)->body(
                     },
                 )
                 s->close(mut out, frame.site)
-            }
-            SealFrame.PayloadEnd => {
-                let place: checked::PlaceId = (
-                    out
-                    ->fact_rows()
-                    ->add_place(
-                        s.mark,
-                        s.locals.count,
-                        checked::Place.Projected{
-                            projection: checked::Projection{
-                                base: checked::ProjectionBase.Place{ place: frame.base },
-                                step: checked::Step.Payload,
-                                result: frame.id,
-                            },
-                        },
-                    )
-                )
-                out->fact_rows()->set_place(s.mark, frame.id, place)
-                seal_conversion(mut out, frame.id, frame.input, checked::Adjustment.Unwrap)
-                s->close(mut out, frame.id)
             }
             SealFrame.Bypass => {
                 // The bypass acquires nothing on the right side.
@@ -1511,7 +1518,7 @@ fn (w: mut SealWork)->prepare_call_flow(
     }
     if !constructor && result != null && !scalar(result) {
         if origin == null {
-            if !kind.admits_plain_result(input.types, result) {
+            if !input.scalar_result(result) && !kind.admits_plain_result(input.types, result) {
                 return "a call with a non-scalar result"
             }
         } else if result.is_optional() || result.is_union() {
@@ -2190,17 +2197,22 @@ fn (w: mut SealWork)->expression(
             w.frames->push(SealFrame.Expr{ expr: node.kind.rhs })
             w.frames->push(SealFrame.Expr{ expr: node.kind.lhs })
         }
-        checked::ExprKind.Payload => {
-            let operand: checked::Expr = out.expr(node.kind.operand)
-            match operand.kind {
-                checked::ExprKind.Local => {
-                    let base = checked::PlaceId{ index: operand.kind.local }
-                    let input: checked::OccId = out.fact_rows().next(s.mark)
-                    w.frames->push(SealFrame.PayloadEnd{ id: id, input: input, base: base })
-                    w.frames->push(SealFrame.Expr{ expr: node.kind.operand })
+        checked::ExprKind.Payload, checked::ExprKind.ErrorOf => {
+            let step: checked::Step
+            let operand: checked::ExprId
+            match node.kind {
+                checked::ExprKind.Payload => {
+                    step = checked::Step.Payload
+                    operand = node.kind.operand
                 }
-                _ => panic("a narrowed operand other than a local")
+                checked::ExprKind.ErrorOf => {
+                    step = checked::Step.ErrorArm
+                    operand = node.kind.operand
+                }
+                _ => panic("not a sum projection")
             }
+            w.frames->push(SealFrame.ProjectionEnd{ site: id, input: first, step: step })
+            w.frames->push(SealFrame.Expr{ expr: operand })
         }
         checked::ExprKind.Call => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
@@ -2243,6 +2255,11 @@ fn (w: mut SealWork)->expression(
                 w->operand(id, payload)
             }
         }
+        checked::ExprKind.Fail => {
+            seal_conversion(mut out, id, first, checked::Adjustment.InjectError)
+            w->operand(id, node.kind.operand)
+        }
+        checked::ExprKind.Variant => s->close(mut out, id)  // The checker admits fieldless variant values.
         checked::ExprKind.Try => {
             // The checker currently publishes this only for a task group's
             // fieldless error enum. The failure has no payload drop.

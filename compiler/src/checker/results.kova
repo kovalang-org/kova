@@ -1,0 +1,858 @@
+//! Plain results: a scalar success or a fieldless error enum. The match
+//! coverage checker sees `.error` as an ordinary optional enum; only the
+//! path proved by each arm is different.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).scalar_result(t: checked::Type) bool {
+    return t.is_union() && scalar(t.union_value()) && input.enum_row(t.union_error(), false) != null
+}
+
+fn (input: BodyInput).written_scalar_result(
+    src: diag::Source,
+    text: String,
+) ?checked::Type!BodyError {
+    let parts: ?std::Cut = text.cut("!")
+    if parts == null {
+        return null
+    }
+    let success: ?checked::Type = checked::Type.from_name(parts.before)
+    if success == null || !scalar(success) {
+        return null
+    }
+    let row: ?u32 = try input.habit_type_row(src, parts.after)
+    if row == null {
+        return null
+    }
+    let failure: checked::Type = checked::Type.of_named(row)
+    if input.enum_row(failure, false) == null {
+        return null
+    }
+    return success.error_union(failure)
+}
+
+fn (w: BodyWorkspace).sum_variant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::Expr,
+) ?checked::ExprId!BodyError {
+    match node.kind {
+        ast::ExprKind.Field => {
+            if node.kind.colons || node.kind.arrow != null {
+                return null
+            }
+            let owner: String = source_of(src, arena, node.kind.object.strip_parens(arena))
+            if (
+                !ast::is_type_shaped(owner)
+                || w.find_local(src, owner) != null
+                || input.type_parameter(owner) != null
+            ) {
+                return null
+            }
+            let row: ?u32 = try input.habit_type_row(src, owner)
+            if row == null {
+                return null
+            }
+            let t: checked::Type = checked::Type.of_named(row)
+            if input.enum_row(t, false) == null {
+                return null
+            }
+            let variants: ?List<Variant> = input.types.row(row).variants
+            if variants != null {
+                for k, variant in variants {
+                    if variant.name.text == node.kind.name.text(src) {
+                        return out->add_expr(
+                            checked::Expr{
+                                type: t,
+                                kind: checked::ExprKind.Variant{
+                                    index: u32(k),
+                                    fields: checked::ExprRun{ .. },
+                                    loc: null,
+                                    borrowed: false,
+                                },
+                                ..
+                            },
+                        )
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).result_local(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?usize {
+    let node: ast::Expr = arena.expr(e.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(src, src.spelling(node.kind.text))
+            if local != null && w.decls[local].type.is_union() && !w.decls[local].mutable {
+                return local
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn (w: BodyWorkspace).matched_result(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?usize {
+    let node: ast::Expr = arena.expr(e.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Field => {
+            if !node.kind.colons && node.kind.arrow == null && node.kind.name.text(src) == "error" {
+                return w.result_local(src, arena, node.kind.object)
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// A name can be read in dead code before it has needed a flow row.
+fn (m: MoveState).error_proof(local: usize) ?NonNull {
+    if local >= m.flows.len() {
+        return null
+    }
+    return m.flows[local].result_error
+}
+
+/// A written read supplies the outer node's location, not the implicit edge's.
+fn payload_at(
+    out: mut checked::Bodies,
+    base: checked::ExprId,
+    item: checked::Type,
+) checked::ExprId {
+    var operand: checked::Expr = out.expr(base)
+    let origin: ?checked::LocId = operand.origin
+    operand.origin = null
+    out->set_expr(base, operand)
+    return out->add_expr(
+        checked::Expr{
+            type: item,
+            kind: checked::ExprKind.Payload{ operand: base },
+            origin: origin,
+            ..
+        },
+    )
+}
+
+fn (w: mut BodyWorkspace)->read_error(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    object: ast::ExprRef,
+    name: ast::Name,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let t: checked::Type = out.expr(value).type
+    let local: ?usize = w.result_local(src, arena, object)
+    if local != null && w.moves.non_null(local) != null {
+        w.refused = "a redundant error read outside a match head"
+        return BodyError.OutsideSlice
+    }
+    if input.scalar_result(t) {
+        let error_type: checked::Type = t.union_error()
+        let projection: checked::ExprId = out->add_expr(
+            checked::Expr{
+                type: error_type.optional(),
+                kind: checked::ExprKind.ErrorOf{ operand: value },
+                ..
+            },
+        )
+        if local != null && w.moves.error_proof(local) != null {
+            return payload_at(mut out, projection, error_type)
+        }
+        return projection
+    }
+    if !scalar(t) {
+        w.refused = "a read of `.error` other than on a scalar result or a scalar"
+        return BodyError.OutsideSlice
+    }
+    let text: String = expr_text(src, arena, object)
+    diags->add(
+        src,
+        name.start,
+        "no-error",
+        "`${text}` is ${diag::an(input.type_text(t))}, and only a value or an error, `T!E`, has `.error`",
+        "remove `.error`",
+    )
+    return w->err(mut out)
+}
+
+fn (w: mut BodyWorkspace)->need_result_value(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let local: ?usize = w.result_local(src, arena, e)
+    if local == null || !input.scalar_result(t) {
+        w.refused = "a whole result used where only its value can go, outside a scalar result binding"
+        return BodyError.OutsideSlice
+    }
+    let x: String = expr_text(src, arena, e)
+    let at: u32 = arena.expr(e).start
+    let proof: ?NonNull = w.moves.error_proof(local)
+    if proof != null && proof.kind == NonNullKind.Arm {
+        let line: u32 = src.line_col(proof.at).line
+        diags->add(
+            src,
+            at,
+            "error-here",
+            "`${x}` holds an error here: this arm of the `match` on line ${line} takes `${x}.error` only where it isn't null",
+            "use its value in the `null` arm, or where a test shows it holds one, as inside `if ${x}.error == null { … }`",
+        )
+        return
+    }
+    // Explaining a whole result after a choice also needs the notes from
+    // paths that didn't prove success, not just their surviving facts.
+    w.refused = "a result value without a proof of success or an enclosing error arm"
+    return BodyError.OutsideSlice
+}
+
+fn (w: mut BodyWorkspace)->never_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    local: usize,
+    object: ast::ExprRef,
+    match_: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let proof: ?NonNull = w.moves.non_null(local)
+    if proof == null || !input.scalar_result(t) {
+        panic("never-error without proof of a scalar success")
+    }
+    let line: u32 = src.line_col(proof.at).line
+    let why: String
+    match proof.kind {
+        NonNullKind.Arm => {
+            why = "the `null` arm of the `match` on line ${line} takes it only where it holds no error"
+        }
+        NonNullKind.MatchExit => why = "the `match` on line ${line} leaves when it holds an error"
+        _ => {
+            w.refused = "a redundant error read narrowed by something other than a match"
+            return BodyError.OutsideSlice
+        }
+    }
+    let at: u32 = arena.expr(object).start
+    let x: String = expr_text(src, arena, object)
+    let message: String = "`${x}` is ${diag::an(input.type_text(t.union_value()))} here: ${why}, so `${x}.error` is always null"
+    replace_never_error_match(
+        src,
+        arena,
+        match_,
+        input.span,
+        at,
+        "${message}, and this `match` always takes its `null` arm",
+        mut diags,
+    )
+}
+
+/// The arm that always runs replaces the match. This is a source edit, not
+/// an instruction to check the other arms as unreachable.
+fn replace_never_error_match(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    enclosing: checked::Span,
+    at: u32,
+    message: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let node: ast::Expr = arena.expr(e)
+    let arms: []ast::Arm
+    match node.kind {
+        ast::ExprKind.Match => arms = arena.arms.get(node.kind.value.arms)
+        _ => panic("replacing the arms of a non-match")
+    }
+    let file: String = src.text
+    let lines: ?[2]u32 = span_lines(file, node.start, node.end)
+    let words = "write the `null` arm's body in place of the `match`"
+    for arm in arms {
+        for pat in arena.patterns.get(arm.patterns) {
+            if !is_null_pattern(arena, pat) {
+                continue
+            }
+            if lines != null && arm.guard == null {
+                let body: ast::Block = arm.body
+                let indent: String = file[usize(lines[0])..<usize(node.start)]
+                if braced_arm(file, body) {
+                    if blank(file[usize(body.start + 1)..<usize(body.end)]) {
+                        let gone: ?diag::Piece = match_lines_gone(file, lines, indent.len())
+                        if gone != null {
+                            diags->add_edit(
+                                src,
+                                at,
+                                "never-error",
+                                message.clone(),
+                                "remove the `match`",
+                                List<diag::Piece>.from([gone.clone()]),
+                            )
+                        } else {
+                            diags->add(
+                                src,
+                                at,
+                                "never-error",
+                                message.clone(),
+                                "remove the `match`",
+                            )
+                        }
+                        return
+                    }
+                    let repair: MatchReplacement = braced_null_arm(
+                        arena,
+                        file,
+                        lines,
+                        node.end,
+                        body,
+                        indent,
+                        enclosing,
+                    )
+                    if repair.pieces.len() != 0 {
+                        diags->add_edit(
+                            src,
+                            at,
+                            "never-error",
+                            message.clone(),
+                            "${words}${repair.suffix}",
+                            repair.pieces.clone(),
+                        )
+                    } else {
+                        diags->add(src, at, "never-error", message.clone(), words.clone())
+                    }
+                    return
+                }
+                let arm_lines: ?[2]u32 = span_lines(
+                    file,
+                    arena.patterns.get(arm.patterns)[0].start,
+                    body.end,
+                )
+                if arm_lines != null {
+                    var end: u32 = lines[1]
+                    if match_edits_exit(arena, body) != null {
+                        end = rest_of_block(file, end, indent.len())
+                    }
+                    let note: String
+                    let after: String = file[usize(node.end)..<usize(lines[1])]
+                    let comment: ?usize = after.index_of("//")
+                    if comment != null {
+                        note = "${indent}${after[comment..]}"
+                    } else {
+                        note = ""
+                    }
+                    diags->add_edit(
+                        src,
+                        at,
+                        "never-error",
+                        message.clone(),
+                        words.clone(),
+                        List<diag::Piece>.from([
+                            diag::Piece{
+                                start: lines[0],
+                                end: end,
+                                text: "${indent}${file[usize(body.start)..<usize(arm_lines[1])]}${note}",
+                                ..
+                            },
+                        ]),
+                    )
+                    return
+                }
+            }
+            diags->add(src, at, "never-error", message.clone(), words.clone())
+            return
+        }
+    }
+    diags->add(src, at, "never-error", message.clone(), words.clone())
+}
+
+struct MatchReplacement {
+    pieces: List<diag::Piece> = List<diag::Piece>.new(),
+    suffix: String = "",
+}
+
+fn braced_null_arm(
+    arena: ast::Arena,
+    file: String,
+    lines: [2]u32,
+    match_end: u32,
+    body: ast::Block,
+    indent: String,
+    enclosing: checked::Span,
+) MatchReplacement {
+    let from: u32 = line_end_of(file, body.start)
+    let to: u32 = line_start_of(file, body.end)
+    let opening: String = file[usize(body.start + 1)..<usize(from)]
+    let note: String = opening.trim()
+    if (
+        (note != "" && !note.starts_with("//"))
+        || from > to
+        || !blank(file[usize(to)..<usize(body.end)])
+    ) {
+        return MatchReplacement{ .. }
+    }
+    let lead: usize = match_indent(file[usize(from)..<usize(to)])
+    if lead <= indent.len() {
+        return MatchReplacement{ .. }
+    }
+    let exit: ?String = match_edits_exit(arena, body)
+    let end: u32 = rest_of_block(file, lines[1], indent.len())
+    for stmt in arena.stmts(body.stmts) {
+        match stmt {
+            ast::Stmt.Local => {
+                let name: String = (
+                    file[usize(stmt.value.name.start)..<(
+                        usize(stmt.value.name.start) + stmt.value.name.spelling.size()
+                    )]
+                )
+                if (
+                    (exit == null && end != lines[1])
+                    || ast::has_word(file[usize(enclosing.start)..<usize(from)], name)
+                    || ast::has_word(file[usize(to)..<usize(enclosing.end)], name)
+                ) {
+                    return MatchReplacement{ .. }
+                }
+            }
+            _ => {}
+        }
+    }
+    var pieces = List<diag::Piece>.new()
+    pieces->push(keep_line_note(file, lines[0], body.start + 1, from, indent))
+    var at: u32 = from
+    for at < to {
+        let next: u32 = line_end_of(file, at)
+        let line: String = file[usize(at)..<usize(next)]
+        var cut: usize = match_indent(line)
+        if !blank(line) && cut > lead - indent.len() {
+            cut = lead - indent.len()
+        }
+        if cut != 0 {
+            pieces->push(diag::Piece{ start: at, end: at + u32(cut), text: "", .. })
+        }
+        at = next
+    }
+    pieces->push(keep_line_note(file, to, match_end, lines[1], indent))
+    if exit != null && end != lines[1] {
+        pieces->push(diag::Piece{ start: lines[1], end: end, text: "", .. })
+        return MatchReplacement{
+            pieces: own pieces,
+            suffix: " and of the code after it, which can't run ${exit}",
+        }
+    }
+    return MatchReplacement{ pieces: own pieces, .. }
+}
+
+fn keep_line_note(file: String, start: u32, from: u32, end: u32, indent: String) diag::Piece {
+    let at: ?usize = file[usize(from)..<usize(end)].index_of("//")
+    if at != null {
+        return diag::Piece{ start: start, end: from + u32(at), text: indent.clone(), .. }
+    }
+    return diag::Piece{ start: start, end: end, text: "", .. }
+}
+
+fn match_lines_gone(text: String, lines: [2]u32, depth: usize) ?diag::Piece {
+    var a: u32 = lines[0]
+    var b: u32 = lines[1]
+    for a > 0 {
+        let prior: u32 = line_start_of(text, a - 1)
+        if !blank(text[usize(prior)..<usize(a)]) {
+            break
+        }
+        a = prior
+    }
+    for usize(b) < text.len() {
+        let next: u32 = line_end_of(text, b)
+        if !blank(text[usize(b)..<usize(next)]) {
+            break
+        }
+        b = next
+    }
+    let open: u32
+    if a > 0 {
+        open = line_start_of(text, a - 1)
+    } else {
+        open = 0
+    }
+    let above: String = text[usize(open)..<usize(a)]
+    let below: String = text[usize(b)..<usize(line_end_of(text, b))]
+    let before: String = above.trim()
+    let after: String = below.trim()
+    if match_indent(above) < depth && match_indent(below) < depth {
+        if !before.ends_with("{") || !after.starts_with("}") {
+            return null
+        }
+        let opener: u32 = open + u32(match_indent(above) + before.len())
+        return diag::Piece{ start: opener, end: b + u32(match_indent(below)), text: "", .. }
+    }
+    if (
+        (a != lines[0] || b != lines[1])
+        && !before.ends_with("{")
+        && !before.ends_with("=>")
+        && !after.starts_with("}")
+    ) {
+        return diag::Piece{ start: a, end: b, text: "\n", .. }
+    }
+    return diag::Piece{ start: a, end: b, text: "", .. }
+}
+
+fn match_indent(line: String) usize {
+    var i: usize = 0
+    for i < line.len() && line[i] == ' ' {
+        i += 1
+    }
+    return i
+}
+
+fn rest_of_block(text: String, at: u32, depth: usize) u32 {
+    var end: u32 = at
+    for usize(end) < text.len() {
+        let next: u32 = line_end_of(text, end)
+        let line: String = text[usize(end)..<usize(next)]
+        if match_indent(line) < depth && !blank(line) {
+            break
+        }
+        end = next
+    }
+    return end
+}
+
+fn match_edits_exit(arena: ast::Arena, block: ast::Block) ?String {
+    let exit: ?SyntaxLeave = syntax_flow(arena, SyntaxExit.Block{ block: block, next: 0 }).left
+    if exit == null {
+        return null
+    }
+    match exit {
+        SyntaxLeave.Return => return "after its `return`"
+        SyntaxLeave.Break => return "after its `break`"
+        SyntaxLeave.Continue => return "after its `continue`"
+        SyntaxLeave.Panic => return "after its `panic`"
+        SyntaxLeave.Loop => return "after its loop, which no `break` leaves"
+        SyntaxLeave.If => return "once every block of its `if` leaves"
+        SyntaxLeave.Match => return "once every arm of its `match` leaves"
+    }
+}
+
+struct ResultPattern {
+    success: bool,
+    inner: ast::ExprRef,
+}
+
+fn (w: BodyWorkspace).result_pattern(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::Expr,
+) ?ResultPattern {
+    match e.kind {
+        ast::ExprKind.Call => {
+            let name: String = e.kind.callee.text(src)
+            if (
+                (name == "Ok" || name == "Err")
+                && e.kind.args.len() == 1
+                && input.functions.get(name) == null
+                && w.find_local(src, name) == null
+            ) {
+                return ResultPattern{
+                    success: name == "Ok",
+                    inner: arena.operands.get(e.kind.args)[0],
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// A Rust result match has one repair for all arms. No pattern is checked
+/// for coverage until the author has chosen how to test the error.
+fn (w: BodyWorkspace).result_patterns(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::Expr,
+    m: ast::Match,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+    io: std::Io,
+) bool {
+    if !input.scalar_result(t) {
+        return false
+    }
+    let subject: ast::Expr = arena.expr(m.subject)
+    let x: String = source_of(src, arena, m.subject)
+    let local: bool = w.result_local(src, arena, m.subject) != null
+    let name: String
+    let prefix: String
+    let bind: String
+    var sure: bool = true
+    if local {
+        name = source_of(src, arena, m.subject.strip_parens(arena))
+        prefix = "write "
+        bind = ""
+    } else {
+        name = w.fresh_name(src, input, "matched")
+        prefix = "name the subject first, `let ${name} = ${x}`, then write "
+        let indent: String = (
+            src.text[usize(line_start_of(src.text, node.start))..<usize(node.start)]
+        )
+        sure = blank(indent)
+        bind = "let ${name}: ${input.type_text(t)} = ${x}\n${indent}"
+    }
+    let arms: []ast::Arm = arena.arms.get(m.arms)
+    var pieces = List<diag::Piece>.new()
+    var reads: String = ""
+    var values: usize = 0
+    var named: usize = 0
+    var compares: bool = false
+    var habit: bool = false
+    var first: ?bool = null
+    var paired: bool = arms.len() == 2
+    var labels = List<String>.new()
+    for k, arm in arms {
+        paired = paired && arm.patterns.len() == 1
+        for pat in arena.patterns.get(arm.patterns) {
+            let written: ast::ExprRef
+            match pat.kind {
+                ast::PatternKind.Value => written = pat.kind.value
+                _ => {
+                    paired = false
+                    continue
+                }
+            }
+            let p: ast::Expr = arena.expr(written.strip_parens(arena))
+            let result: ?ResultPattern = w.result_pattern(src, arena, input, p)
+            if result == null {
+                if k == 1 && first != null && expr_text(src, arena, written) == "_" {
+                    labels->push("`_`")
+                } else {
+                    paired = false
+                }
+                continue
+            }
+            habit = true
+            let arg: ast::Expr = arena.expr(result.inner.strip_parens(arena))
+            let bound: ?String = w.pattern_binding(src, arg)
+            if k == 0 {
+                first = result.success
+            }
+            paired = paired && bound != null
+            if result.success {
+                values += 1
+                compares = compares || bound == null
+                labels->push("`Ok`")
+            } else {
+                named += usize(bound == null)
+                labels->push("`Err`")
+            }
+            if bound != null && bound != "_" {
+                var use: String = name.clone()
+                var ty: checked::Type = t.union_value()
+                if !result.success {
+                    use = "${name}.error"
+                    ty = t.union_error()
+                }
+                if reads == "" {
+                    reads->append("; read ")
+                } else {
+                    reads->append(", and ")
+                }
+                reads->append(
+                    "`${use}` for `${bound}`, where it is ${diag::an(input.type_text(ty))}",
+                )
+                if sure {
+                    sure = (
+                        arm.patterns.len() == 1
+                        && replace_result_reads(
+                            src.text,
+                            arena,
+                            arm.body,
+                            name,
+                            bound,
+                            use,
+                            mut pieces,
+                        )
+                    )
+                }
+            }
+        }
+    }
+    if !habit {
+        return false
+    }
+    let message = "there is no `Ok` or `Err`: a `match` on ${diag::an(input.type_text(t))} is on its error, which is null where it holds a value"
+    let words: String
+    if paired && first != null && labels.len() == 2 {
+        let test_: String
+        let negated: String
+        if first {
+            test_ = "${name}.error == null"
+            negated = "${name}.error != null"
+        } else {
+            test_ = "${name}.error != null"
+            negated = "${name}.error == null"
+        }
+        words = "${prefix}`if ${test_} { … } else { … }` in place of the `match`, with the ${labels[0]} arm's body in the `if` and the ${labels[1]} arm's in the `else`${reads}"
+        if sure {
+            let formatted: ?String = match_as_if(
+                src,
+                subject,
+                node.start,
+                node.end,
+                arms,
+                test_,
+                negated,
+                pieces,
+                io,
+            )
+            if formatted != null {
+                pieces = List<diag::Piece>.from([
+                    diag::Piece{
+                        start: node.start,
+                        end: node.end,
+                        text: "${bind}${formatted}",
+                        ..
+                    },
+                ])
+            } else {
+                sure = false
+            }
+        }
+    } else if compares || values > 1 {
+        if named == 0 {
+            words = "${prefix}`if ${name}.error == null { … } else { … }` in place of the `match`, with the `Ok` arms in the `if`, as an `if` on `${name}` for each value they compare, and the other arm's body in the `else`${reads}"
+        } else {
+            words = "${prefix}`match ${name}.error {`, with the `Ok` arms in its `null` arm, as an `if` on `${name}` for each value they compare, and for each `Err` arm the error it names, or `_`${reads}"
+        }
+        sure = false
+    } else {
+        let domain: ?Domain = input.variants_of(t.union_error())
+        let listed: bool = domain != null && named >= domain.names.len()
+        var patterns = ""
+        for k, arm in arms {
+            for pat in arena.patterns.get(arm.patterns) {
+                let inner: ast::ExprRef
+                match pat.kind {
+                    ast::PatternKind.Value => inner = pat.kind.value.strip_parens(arena)
+                    _ => continue
+                }
+                let p: ast::Expr = arena.expr(inner)
+                let result: ?ResultPattern = w.result_pattern(src, arena, input, p)
+                var last: String = ""
+                let replacement: String
+                if result != null {
+                    if result.success {
+                        replacement = "null"
+                    } else if (
+                        w.pattern_binding(src, arena.expr(result.inner.strip_parens(arena))) != null
+                    ) {
+                        replacement = "_"
+                        if k + 1 < arms.len() {
+                            last = ", in the last arm"
+                            sure = false
+                        }
+                    } else {
+                        replacement = source_of(src, arena, result.inner.strip_parens(arena))
+                    }
+                } else if values == 0 && source_of(src, arena, inner) == "_" {
+                    if listed {
+                        replacement = "null"
+                    } else {
+                        replacement = "null, _"
+                    }
+                } else {
+                    continue
+                }
+                if patterns == "" {
+                    patterns->append(", with ")
+                } else {
+                    patterns->append(", ")
+                }
+                patterns->append("`${replacement}` for `${source_of(src, arena, inner)}`${last}")
+                pieces->push(
+                    diag::Piece{ start: pat.start, end: pat.end, text: replacement.clone(), .. },
+                )
+            }
+        }
+        if local {
+            pieces->push(diag::Piece{ start: subject.end, end: subject.end, text: ".error", .. })
+        } else {
+            pieces->push(
+                diag::Piece{
+                    start: node.start,
+                    end: subject.end,
+                    text: "${bind}match ${name}.error",
+                    ..
+                },
+            )
+        }
+        words = "${prefix}`match ${name}.error {`${patterns}${reads}"
+    }
+    if sure {
+        diags->add_edit(src, subject.start, "ok-err", message.clone(), words.clone(), own pieces)
+    } else {
+        diags->add(src, subject.start, "ok-err", message.clone(), words.clone())
+    }
+    return true
+}
+
+fn replace_result_reads(
+    file: String,
+    arena: ast::Arena,
+    body: ast::Block,
+    name: String,
+    bound: String,
+    use: String,
+    pieces: mut List<diag::Piece>,
+) bool {
+    var refs = PatternReads{ .. }
+    ast::walk(body.stmts, arena, mut refs)
+    if !refs.sure {
+        return false
+    }
+    for span in refs.writes {
+        let text: String = file[usize(span.start)..<usize(span.end)]
+        if text == name || text.starts_with("${name}.") {
+            return false
+        }
+    }
+    let before: usize = pieces.len()
+    for read in refs.reads {
+        if file[usize(read.name.start)..<usize(read.name.end)] != bound {
+            continue
+        }
+        let edit: ?checked::Span = read.edit
+        if edit == null {
+            return false
+        }
+        pieces->push(diag::Piece{ start: edit.start, end: edit.end, text: use.clone(), .. })
+    }
+    let text: String = file[usize(body.start)..<usize(arm_body_end(file, body))]
+    return pattern_word_count(text, bound) == pieces.len() - before
+}
+
+fn pattern_word_count(text: String, word: String) usize {
+    let delimiters = " \t\n()[]{}<>,.:;!?=+-*/%&|^~\"'@"
+    var from: usize = 0
+    var count: usize = 0
+    for i, byte in text.bytes() {
+        for delim in delimiters.bytes() {
+            if byte == delim {
+                count += usize(text[from..<i] == word)
+                from = i + 1
+                break
+            }
+        }
+    }
+    return count + usize(text[from..] == word)
+}

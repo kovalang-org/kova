@@ -304,6 +304,8 @@ struct MatchState {
     null_block: ?checked::BlockId = null,
     /// The bare immutable optional formal that the arms can narrow.
     formal: ?usize = null,
+    /// The immutable result behind `.error`, if the subject is its projection.
+    result: ?usize = null,
     /// The subject was already narrowed before this match.
     non_null: ?NonNull = null,
     every_arm_leaves: bool = true,
@@ -371,7 +373,7 @@ fn (w: mut BodyWorkspace)->match_statement(
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.frames->push(CheckFrame.MatchHead{ node: e })
-    w.frames->push(CheckFrame.MatchSubject{ node: subject })
+    w.frames->push(CheckFrame.MatchSubject{ node: subject, match_: e })
 }
 
 fn scalar_optional(t: checked::Type) bool {
@@ -398,9 +400,38 @@ fn (w: mut BodyWorkspace)->match_subject_value(
     arena: ast::Arena,
     input: mut BodyInput,
     subject: ast::ExprRef,
+    match_: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let node: ast::Expr = arena.expr(subject.strip_parens(arena))
+    let result: ?usize = w.matched_result(source, arena, subject)
+    if result != null && w.moves.non_null(result) != null {
+        match node.kind {
+            ast::ExprKind.Field => {
+                let object: ast::Expr = arena.expr(node.kind.object.strip_parens(arena))
+                let read: checked::ExprId = try w->read_local(
+                    mut out,
+                    source,
+                    input,
+                    result,
+                    object.start,
+                    mut diagnostics,
+                )
+                try w->never_error(
+                    source,
+                    arena,
+                    input,
+                    result,
+                    node.kind.object,
+                    match_,
+                    out.expr(read).type,
+                    mut diagnostics,
+                )
+                return w->err(mut out)
+            }
+            _ => panic("a matched error that is not a field")
+        }
+    }
     match node.kind {
         ast::ExprKind.Name => {
             let local: ?usize = w.find_local(source, source.spelling(node.kind.text))
@@ -457,18 +488,7 @@ fn (w: mut BodyWorkspace)->read_optional_formal(
     }
     // The source names the payload read; the unwrapping edge's base is
     // implicit, so it has no separate source location.
-    var operand: checked::Expr = out.expr(base)
-    let origin: ?checked::LocId = operand.origin
-    operand.origin = null
-    out->set_expr(base, operand)
-    return out->add_expr(
-        checked::Expr{
-            type: w.decls[local].type.item(),
-            kind: checked::ExprKind.Payload{ operand: base },
-            origin: origin,
-            ..
-        },
-    )
+    return payload_at(mut out, base, ty.item())
 }
 
 fn (m: MoveState).non_null(local: usize) ?NonNull {
@@ -768,9 +788,12 @@ fn (w: mut BodyWorkspace)->match_head(
         return
     }
     let formal: ?usize = w.narrowable_formal(source, arena, m.subject)
+    let result: ?usize = w.matched_result(source, arena, m.subject)
     let non_null: ?NonNull
     if formal != null {
         non_null = w.moves.non_null(formal)
+    } else if result != null {
+        non_null = w.moves.error_proof(result)
     } else {
         non_null = null
     }
@@ -785,6 +808,7 @@ fn (w: mut BodyWorkspace)->match_head(
         values: u32(w.match_values.len()),
         strings: u32(w.match_strings.len()),
         formal: formal,
+        result: result,
         non_null: non_null,
         unreached: w.unreached,
         ..
@@ -792,6 +816,12 @@ fn (w: mut BodyWorkspace)->match_head(
     let subject_type: checked::Type = out.expr(subject).type
     var t: checked::Type = subject_type
     let text: String = expr_text(source, arena, m.subject)
+    if t.is_union() {
+        if !w.result_patterns(source, arena, input, node, m, t, mut diagnostics, io) {
+            try w->need_result_value(source, arena, input, m.subject, t, mut diagnostics)
+        }
+        t = checked::ERR
+    }
     if t == checked::ERR {
         w->unchecked_arms(source, arena, m, mut diagnostics)
         w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
@@ -905,11 +935,31 @@ enum SyntaxExit {
     },
 }
 
+enum SyntaxLeave {
+    Return,
+    Break,
+    Continue,
+    Panic,
+    Loop,
+    If,
+    Match,
+}
+
+struct SyntaxFlow {
+    fall: ?FallOff,
+    left: ?SyntaxLeave,
+}
+
 /// Where a skipped choice first falls through, or null when all arms leave.
-/// Only statement syntax counts; never look up a name or check an expression.
 fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
-    var todo = List<SyntaxExit>.from([SyntaxExit.Choice{ choice: choice, next: 0 }])
+    return syntax_flow(arena, SyntaxExit.Choice{ choice: choice, next: 0 }).fall
+}
+
+/// Summarize an unvisited block or choice without checking any expression.
+fn syntax_flow(arena: ast::Arena, root: SyntaxExit) SyntaxFlow {
+    var todo = List<SyntaxExit>.from([root])
     var fall: ?FallOff = null
+    var left: ?SyntaxLeave = null
     for let frame = todo->pop() {
         match frame {
             SyntaxExit.Choice => {
@@ -935,6 +985,11 @@ fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
                 } else if k < c.len(arena) {
                     todo->push(SyntaxExit.Choice{ choice: c, next: k + 1 })
                     todo->push(SyntaxExit.Block{ block: c.block(k, arena), next: 0 })
+                } else {
+                    match c {
+                        ast::Choice.If => left = SyntaxLeave.If
+                        ast::Choice.Match => left = SyntaxLeave.Match
+                    }
                 }
             }
             SyntaxExit.Block => {
@@ -954,6 +1009,12 @@ fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
                 match stmt {
                     ast::Stmt.Ret, ast::Stmt.Break, ast::Stmt.Continue, ast::Stmt.Panic => {
                         fall = null
+                        match stmt {
+                            ast::Stmt.Ret => left = SyntaxLeave.Return
+                            ast::Stmt.Break => left = SyntaxLeave.Break
+                            ast::Stmt.Continue => left = SyntaxLeave.Continue
+                            _ => left = SyntaxLeave.Panic
+                        }
                         continue
                     }
                     ast::Stmt.For => {
@@ -968,6 +1029,7 @@ fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
                                     }
                                 } else {
                                     fall = null
+                                    left = SyntaxLeave.Loop
                                     continue
                                 }
                             }
@@ -999,7 +1061,10 @@ fn syntactic_fall(arena: ast::Arena, choice: ast::Choice) ?FallOff {
             }
         }
     }
-    return fall
+    if fall != null {
+        left = null
+    }
+    return SyntaxFlow{ fall: fall, left: left }
 }
 
 /// A match arm is reported at its first pattern, not its closing brace.
@@ -1631,25 +1696,26 @@ fn match_null(
         }
         _ => {}
     }
-    let yes: ast::Block = arms[0].body
-    let no: ast::Block = arms[1].body
-    let yes_end: u32 = arm_body_end(text, yes)
-    let no_end: u32 = arm_body_end(text, no)
-    let yes_notes: String = "${arm_notes(text[usize(state.at)..<usize(raw.start)])}${arm_notes(text[usize(raw.end)..<usize(yes.start)])}"
-    let no_notes: String = arm_notes(text[usize(yes_end)..<usize(no.start)])
-    let end_notes: String = arm_notes(text[usize(no_end)..<usize(state.end)])
-    let no_body: String = arm_body_text(text, no, no_end)
+    let test_: String = "${subject} == null"
+    let negated: String = "${subject} != null"
     let words: String
-    let replacement: String
-    if text[usize(yes.start)..<usize(yes_end)] == "{}" {
-        words = "write `if ${subject} != null { … }`"
-        replacement = "if ${subject} != null {\n${yes_notes}${no_notes}${no_body}\n${end_notes}}"
+    let yes: ast::Block = arms[0].body
+    if text[usize(yes.start)..<usize(arm_body_end(text, yes))] == "{}" {
+        words = "write `if ${negated} { … }`"
     } else {
-        words = "write `if ${subject} == null { … } else { … }`"
-        replacement = "if ${subject} == null {\n${yes_notes}${arm_body_text(text, yes, yes_end)}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
+        words = "write `if ${test_} { … } else { … }`"
     }
-    let indent: u32 = state.at - line_start_of(text, state.at)
-    let formatted: ?String = parser::replacement_stmt(replacement, indent, source.in_std, io)
+    let formatted: ?String = match_as_if(
+        source,
+        raw,
+        state.at,
+        state.end,
+        arms,
+        test_,
+        negated,
+        [],
+        io,
+    )
     let message: String = "a `match` with only `null` and `_` tests for null, not for any value"
     if formatted == null {
         diagnostics->add(source, state.at, "match-null", message.clone(), words.clone())
@@ -1667,11 +1733,55 @@ fn match_null(
     )
 }
 
-fn arm_body_text(text: String, body: ast::Block, end: u32) String {
-    if braced_arm(text, body) {
-        return text[usize(body.start + 1)..<usize(body.end)].clone()
+/// Rewrite two arms without losing comments or the edits inside their bodies.
+fn match_as_if(
+    source: diag::Source,
+    subject: ast::Expr,
+    start: u32,
+    end: u32,
+    arms: []ast::Arm,
+    test_: String,
+    negated: String,
+    repairs: []diag::Piece,
+    io: std::Io,
+) ?String {
+    let text: String = source.text
+    let yes: ast::Block = arms[0].body
+    let no: ast::Block = arms[1].body
+    let yes_end: u32 = arm_body_end(text, yes)
+    let no_end: u32 = arm_body_end(text, no)
+    let yes_notes: String = "${arm_notes(text[usize(start)..<usize(subject.start)])}${arm_notes(text[usize(subject.end)..<usize(yes.start)])}"
+    let no_notes: String = arm_notes(text[usize(yes_end)..<usize(no.start)])
+    let end_notes: String = arm_notes(text[usize(no_end)..<usize(end)])
+    let no_body: String = edited_arm(text, no, no_end, repairs)
+    let replacement: String
+    if text[usize(yes.start)..<usize(yes_end)] == "{}" {
+        replacement = "if ${negated} {\n${yes_notes}${no_notes}${no_body}\n${end_notes}}"
+    } else {
+        replacement = "if ${test_} {\n${yes_notes}${edited_arm(text, yes, yes_end, repairs)}\n} else {\n${no_notes}${no_body}\n${end_notes}}"
     }
-    return text[usize(body.start)..<usize(end)].clone()
+    let indent: u32 = start - line_start_of(text, start)
+    return parser::replacement_stmt(replacement, indent, source.in_std, io)
+}
+
+fn edited_arm(text: String, body: ast::Block, end: u32, repairs: []diag::Piece) String {
+    let braced: bool = braced_arm(text, body)
+    let from: u32 = body.start + u32(braced)
+    let to: u32
+    if braced {
+        to = body.end
+    } else {
+        to = end
+    }
+    var inside = List<diag::Piece>.new()
+    for e in repairs {
+        if e.start >= from && e.end <= to {
+            inside->push(
+                diag::Piece{ start: e.start - from, end: e.end - from, text: e.text.clone(), .. },
+            )
+        }
+    }
+    return diag::apply_edit(text[usize(from)..<usize(to)], inside)
 }
 
 /// Keep comments in the gaps when two arms are rewritten as an `if`.
@@ -3318,6 +3428,17 @@ fn (w: mut BodyWorkspace)->next_match_arm(
     let formal: ?usize = state.formal
     if formal != null && state.non_null == null && info.takes_values && !info.takes_null {
         w.moves.flows[formal].non_null = NonNull{ at: state.at, kind: NonNullKind.Arm }
+    }
+    let result: ?usize = state.result
+    if result != null && info.takes_null != info.takes_values {
+        let proof = NonNull{ at: state.at, kind: NonNullKind.Arm }
+        if info.takes_null {
+            if w.moves.flows[result].non_null == null {
+                w.moves.flows[result].non_null = proof
+            }
+        } else if w.moves.flows[result].result_error == null {
+            w.moves.flows[result].result_error = proof
+        }
     }
     if !info.live {
         w.moves.dead = true

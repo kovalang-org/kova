@@ -434,6 +434,7 @@ enum CheckFrame {
     /// The `match` `node` waiting for its value.
     MatchSubject {
         node: ast::ExprRef,
+        match_: ast::ExprRef,
     },
     MatchHead {
         node: ast::ExprRef,
@@ -1358,6 +1359,7 @@ fn (w: mut BodyWorkspace)->walk(
                     arena,
                     mut input,
                     frame.node,
+                    frame.match_,
                     mut diagnostics,
                 )
             }
@@ -1532,9 +1534,16 @@ fn (w: mut BodyWorkspace)->statement(
             if input.twin {
                 w->twin_path(arena, returned)
             }
-            var hint: checked::Type = result
+            var hint: ?checked::Type = result
             if result.is_union() && scalar(result.union_value()) && input.view == null {
                 hint = result.union_value()
+            }
+            let target: ast::ExprRef = past_own(arena, returned).strip_parens(arena)
+            if (
+                (input.scalar_result(result) && !parser::needs_context(target, arena))
+                || w.result_local(source, arena, target) != null
+            ) {
+                hint = null
             }
             w.frames->push(
                 CheckFrame.Expr{ node: past_own(arena, returned), hint: hint, cond: false },
@@ -1745,6 +1754,9 @@ fn (w: mut BodyWorkspace)->statement(
                 if ty == null {
                     ty = try input.local_named(spelled)
                 }
+                if ty == null && !l.mutable {
+                    ty = try input.written_scalar_result(source, spelled)
+                }
                 if ty == null {
                     ty = try input->local_c_function(spelled)
                 }
@@ -1775,6 +1787,7 @@ fn (w: mut BodyWorkspace)->statement(
                             l.mutable
                             || !(
                                 scalar_optional(ty)
+                                || input.scalar_result(ty)
                                 || input.types.scalar_list(ty)
                                 || input.scalar_slice(ty)
                                 || input.types.capability(ty) != null
@@ -2297,9 +2310,29 @@ fn (w: mut BodyWorkspace)->resume(
             )
         }
         CheckFrame.Ret => {
+            let result: ?checked::Type = input.result
+            let ty: checked::Type = out.expr(v).type
+            if ty.is_union() {
+                if result != null && result.is_union() {
+                    w.refused = "returning a whole result rather than its narrowed success or error"
+                    return BodyError.OutsideSlice
+                }
+                try w->need_result_value(source, arena, input, frame.value, ty, mut diagnostics)
+                w.moves.dead = true
+                return
+            }
+            if (
+                result != null
+                && input.scalar_result(result)
+                && ty != checked::ERR
+                && ty != result.union_error()
+                && ty != result.union_value()
+            ) {
+                w.refused = "returning other than the success or error type of a scalar result"
+                return BodyError.OutsideSlice
+            }
             let k: ?u32 = input.view
             var returned: checked::ExprId = v
-            let ty: checked::Type = out.expr(v).type
             if k != null && ty != checked::ERR && input.result != ty {
                 w.refused = "a returned value whose type does not match the `in` result"
                 return BodyError.OutsideSlice
@@ -2366,10 +2399,20 @@ fn (w: mut BodyWorkspace)->resume(
                 && !w.returned_address(source, arena, input, frame.value, mut diagnostics)
             ) {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
-                let result: ?checked::Type = input.result
                 if result != null && result.is_union() && result.union_value() == ty {
                     let ok: checked::Stmt = ok_return(mut out, result, v, loc)
                     w->append(base, ok)
+                } else if (
+                    result != null && input.scalar_result(result) && ty == result.union_error()
+                ) {
+                    let fail: checked::ExprId = out->add_expr(
+                        checked::Expr{
+                            type: result,
+                            kind: checked::ExprKind.Fail{ operand: v },
+                            ..
+                        },
+                    )
+                    w->append(base, checked::Stmt.Ret{ value: fail, loc: loc })
                 } else {
                     w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
                 }
@@ -2574,7 +2617,14 @@ fn (w: mut BodyWorkspace)->resume(
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 if (
                     !literal_array
-                    && (l.mutable || !(fresh_list || (declared != null && scalar_optional(ty))))
+                    && (
+                        l.mutable
+                        || !(
+                            fresh_list
+                            || (declared != null && scalar_optional(ty))
+                            || (input.scalar_result(ty) && out.expr(v).type == ty)
+                        )
+                    )
                 ) {
                     w.refused = "a local of a type outside the slice"
                     return BodyError.OutsideSlice
