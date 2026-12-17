@@ -20,7 +20,7 @@ Each row kind's line counts the recorded rows, those matched, those skipped (wit
 
 The `type inputs` line also counts collection rows with recorded columns overlaid (`seam::recorded_columns`). These are inputs, not compared output: implementation, constraint and condition metadata beyond `is_error`; interface, alias, C and mark payloads; flags owned by other steps; held and thread caches; field C metadata and default-value object IDs; and the first written `seen` mark. Type and default **presence** for each field still come from the port. A row from a later step is an input to layout checking, not evidence that the port computed its fields. Prefix layouts are installed inputs, so a changed prefix row's layout agrees with the image. The value a function is declared on has its type from the type before the dot, read without the constraints it adds, which are in the recorded scope.
 
-`generate.py` writes two accepted programs and one refused program per written-type error. `fixtures/` covers alias expansion (type arguments on a self-reference, allocation order, and a result's local error type). Fast runs both sets; `cases.txt` lists further repository cases. Capture each by a host install of a main commit, then build the driver with that install and its C reader archive. From the repository root, with `$commit` a main commit whose install `seam_fixtures.py --main` finds, and `$install` that install's directory (`bin`, `lib`, `include`):
+`generate.py` writes two accepted programs and one refused program per written-type error. `fixtures/` covers alias expansion (type arguments on a self-reference, allocation order, and a result's local error type) and placement checks after expansion (slice fields and capabilities). The fast receipt also checks the `unreached_function_type` library, whose function-valued fields have result return types. `cases.txt` lists further repository cases. Capture each by a host install of a main commit, then build the driver with that install and its C reader archive. From the repository root, with `$commit` a main commit whose install `seam_fixtures.py --main` finds, and `$install` that install's directory (`bin`, `lib`, `include`):
 
 ```sh
 work=$(mktemp -d)
@@ -31,7 +31,10 @@ for dir in "$work"/in/bad/*/; do capture --invalid "$dir/bad.kova" "$work/bad_$(
 for name in alias_instance_order alias_local_error; do
     capture "compiler/tests/types_slice/fixtures/$name.kova" "$work/$name"
 done
-capture --invalid compiler/tests/types_slice/fixtures/self_alias_args.kova "$work/self_alias_args"
+for name in self_alias_args alias_places; do
+    capture --invalid "compiler/tests/types_slice/fixtures/$name.kova" "$work/$name"
+done
+capture --library tests/cases/generics/unreached_function_type "$work/unreached_function_type"
 while read -r source; do
     case=$(dirname "$source")
     flags=; case $(basename "$case") in err_*) flags=--invalid;; esac

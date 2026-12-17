@@ -9,6 +9,7 @@
 //! its type depth guard.
 
 import std
+import std::ascii
 import std::math
 import kova_selfhost::checked
 import kova_selfhost::diag
@@ -62,8 +63,8 @@ pub struct WrittenType {
 struct Written {
     text: String,
     start: u32,
-    at: TypeAt,
     file: u32,
+    saw_alias: bool = false,
 }
 
 /// Reads `w`, reporting a type written wrong; `checked::ERR` after an error.
@@ -74,13 +75,44 @@ pub fn (w: WrittenType).resolve(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let r = Written{ text: w.text.clone(), start: w.start, at: w.at, file: w.file }
-    let t: checked::Type = r.resolve(0, r.text.len(), src, scope, mut names, mut store, mut diags)
-    if t == checked::ERR || w.at != TypeAt.Param {
+    var r = Written{ text: w.text.clone(), start: w.start, file: w.file, .. }
+    let t: checked::Type = r->resolve(0, w.text.len(), src, scope, mut names, mut store, mut diags)
+    if t == checked::ERR {
         return t
     }
+    if !src.in_std {
+        if w.at == TypeAt.Field {
+            let item: ?checked::Type = store.slice_in(t)
+            if item != null {
+                let resolved: String = store.type_name(t)
+                let shown: String
+                if r.saw_alias && w.text != resolved {
+                    shown = "`${w.text}` (`${resolved}`)"
+                } else {
+                    shown = "`${resolved}`"
+                }
+                diags->add(
+                    src,
+                    w.start,
+                    "view-field",
+                    "a field can't hold a slice, ${shown}: a slice is a view of items another value holds, and a field holds what it owns",
+                    "hold the items, `List<${store.type_name(item)}>`, and give the field `.clone()` of the slice",
+                )
+                return checked::ERR
+            }
+        }
+        let cap: ?String = store.capability_in(t)
+        if (
+            cap != null
+            && !((w.at == TypeAt.Param || w.at == TypeAt.Local) && store.capability(t) != null)
+        ) {
+            capability_place(src, w.start, store.type_name(t), cap, w.at, mut diags)
+            return checked::ERR
+        }
+    }
+    // Field collection rejects any result that passes the checks above.
     let b: checked::Type = t.base()
-    if !b.is_union() {
+    if !b.is_union() || w.at != TypeAt.Param {
         return t
     }
     let name: String = store.type_name(t)
@@ -214,7 +246,7 @@ fn (w: Written).inner_start(a: usize) u32 {
     return w.start + u32(a)
 }
 
-fn (w: Written).resolve(
+fn (w: mut Written)->resolve(
     a: usize,
     b: usize,
     src: diag::Source,
@@ -238,12 +270,12 @@ fn (w: Written).resolve(
         if bang != null {
             let value: [2]usize = unparen(w.text, a, bang)
             let err: [2]usize = unparen(w.text, bang + 1, b)
-            return w.result(a, b, value, err, src, scope, mut names, mut store, mut diags)
+            return w->result(a, b, value, err, src, scope, mut names, mut store, mut diags)
         }
     }
     var t: checked::Type = checked::ERR
     if starts(w.text, r, b, "fn(") {
-        t = w.func(r, b, src, scope, mut names, mut store, mut diags)
+        t = w->func(r, b, src, scope, mut names, mut store, mut diags)
     } else if starts(w.text, r, b, "export fn(") {
         diags->add(
             src,
@@ -255,7 +287,7 @@ fn (w: Written).resolve(
         return checked::ERR
     } else if starts(w.text, r, b, "[]") {
         let inner: [2]usize = unparen(w.text, r + 2, b)
-        let item: checked::Type = w.resolve(
+        let item: checked::Type = w->resolve(
             inner[0],
             inner[1],
             src,
@@ -279,9 +311,9 @@ fn (w: Written).resolve(
         )
         return checked::ERR
     } else if w.text[r] == '[' {
-        t = w.array(r, b, src, scope, mut names, mut store, mut diags)
+        t = w->array(r, b, src, scope, mut names, mut store, mut diags)
     } else if w.text[r] == '(' {
-        t = w.resolve(r + 1, b - 1, src, scope, mut names, mut store, mut diags)
+        t = w->resolve(r + 1, b - 1, src, scope, mut names, mut store, mut diags)
         if d > 0 && t != checked::ERR && t.is_union() {
             return w.optional_result(a, d, t, src, store, mut diags)
         }
@@ -307,7 +339,15 @@ fn (w: Written).resolve(
             )
             return checked::ERR
         }
-        let to: checked::Type = w.resolve(r + 4, b - 1, src, scope, mut names, mut store, mut diags)
+        let to: checked::Type = w->resolve(
+            r + 4,
+            b - 1,
+            src,
+            scope,
+            mut names,
+            mut store,
+            mut diags,
+        )
         if to == checked::ERR {
             return checked::ERR
         }
@@ -347,9 +387,9 @@ fn (w: Written).resolve(
             }
         }
         if lt != null {
-            t = w.generic(r, lt, b, src, scope, mut names, mut store, mut diags)
+            t = w->generic(r, lt, b, src, scope, mut names, mut store, mut diags)
         } else {
-            t = w.named(r, b, [], false, src, scope, mut names, mut store, mut diags)
+            t = w->named(r, b, [], false, src, scope, mut names, mut store, mut diags)
         }
     }
     if t != checked::ERR && usize(t.depth()) + d > usize(checked::MAX_DEPTH) {
@@ -368,8 +408,8 @@ fn (w: Written).resolve(
     return t
 }
 
-/// A name, with the type arguments `args` after it when it has them.
-fn (w: Written).named(
+/// Look up a name and check the count of any written type arguments without applying them.
+fn (w: mut Written)->named(
     a: usize,
     b: usize,
     args: []checked::Type,
@@ -469,10 +509,11 @@ fn (w: Written).named(
     if !has_args {
         let alias: ?checked::Type = names->expand_alias(found, src, start, mut store, mut diags)
         if alias != null {
+            w.saw_alias = true
             return store->demand_type(alias)
         }
     }
-    return Written.with_args(found, text, start, args, src, mut store, mut diags)
+    return Written.check_arity(found, text, start, args, src, store, mut diags)
 }
 
 /// What a constraint of `std` that is no interface grants a type parameter,
@@ -517,15 +558,14 @@ fn written_end(src: diag::Source, start: u32, text: String) u32 {
     return u32(k)
 }
 
-/// The struct or enum `i` named `text` with `args`: an instance of a generic
-/// one. Reports a count of type arguments that is not its parameters'.
-fn Written.with_args(
+/// The declaration of `text`, or an error if the argument count differs from its arity.
+fn Written.check_arity(
     i: u32,
     text: String,
     start: u32,
     args: []checked::Type,
     src: diag::Source,
-    store: mut TypeStore,
+    store: TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
     let d: TypeRow = store.row(i)
@@ -537,10 +577,7 @@ fn Written.with_args(
         params = 0
     }
     if given == params {
-        if given == 0 {
-            return checked::Type.of_named(i)
-        }
-        return store->instance(i, args)
+        return checked::Type.of_named(i)
     }
     let d_name: String = d.name.clone()
     if params == 0 {
@@ -612,7 +649,7 @@ fn Written.with_args(
 }
 
 /// `name<inner>`: a name with type arguments separated by `, `.
-fn (w: Written).generic(
+fn (w: mut Written)->generic(
     a: usize,
     lt: usize,
     b: usize,
@@ -669,7 +706,7 @@ fn (w: Written).generic(
         } else {
             arg_end = end
         }
-        let t: checked::Type = w.resolve(
+        let t: checked::Type = w->resolve(
             arg_start,
             arg_end,
             src,
@@ -681,15 +718,40 @@ fn (w: Written).generic(
         types->push(t)
         if t == checked::ERR {
             ok = false
-        } else if t.base().is_union() {
+            continue
+        }
+        let base: checked::Type = t.base()
+        let item: ?checked::Type = store.slice_item(base)
+        let arg: String = w.text[arg_start..<end]
+        if item != null {
             ok = false
-            let arg: String = w.text[arg_start..<end]
-            let e: String = store.type_name(t.base().union_error())
+            diags->add(
+                src,
+                w.part_start(src, arg_start, end),
+                "view-place",
+                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${w.text[a..<lt]}` may hold what it is given",
+                "give the items' owner, `List<${store.type_name(item)}>`, and `.clone()` of each slice",
+            )
+            continue
+        }
+        let cap: ?String = store.written_capability(t, src)
+        if cap != null {
+            ok = false
+            diags->add(
+                src,
+                w.part_start(src, arg_start, end),
+                "capability-place",
+                "a type argument can't be `${arg}`: `${cap}` is a capability, which only a parameter or a local holds",
+                capability_pass_fix(cap),
+            )
+        } else if base.is_union() {
+            ok = false
+            let e: String = store.type_name(base.union_error())
             let fix: String
-            if t.base().union_value() == checked::VOID {
+            if base.union_value() == checked::VOID {
                 fix = "give the error, `?${e}`"
             } else {
-                fix = "give the value's type, `${store.type_name(t.base().union_value())}`, or the error's, `?${e}`"
+                fix = "give the value's type, `${store.type_name(base.union_value())}`, or the error's, `?${e}`"
             }
             diags->add(
                 src,
@@ -698,28 +760,32 @@ fn (w: Written).generic(
                 "a type argument can't be ${diag::an(arg)}: a value or an error is only the return type of a function or the type of a local",
                 own fix,
             )
-        } else if store.is_slice(t) {
-            ok = false
-            let arg: String = w.text[arg_start..<end]
-            let item: String = store.type_name(store.row(t.named_index() ?? 0).args[0])
-            diags->add(
-                src,
-                w.part_start(src, arg_start, end),
-                "view-place",
-                "a type argument can't be a slice, `${arg}`: a slice is a view of items another value holds, and a value of `${w.text[a..<lt]}` may hold what it is given",
-                "give the items' owner, `List<${item}>`, and `.clone()` of each slice",
-            )
         }
     }
-    let t: checked::Type = w.named(a, lt, types, true, src, scope, mut names, mut store, mut diags)
-    if ok {
-        return t
+    // Keep name and arity diagnostics even when an argument has been refused.
+    let head: checked::Type = w->named(
+        a,
+        lt,
+        types,
+        true,
+        src,
+        scope,
+        mut names,
+        mut store,
+        mut diags,
+    )
+    if !ok {
+        return checked::ERR
     }
-    return checked::ERR
+    let decl: ?u32 = head.named_index()
+    if decl != null && types.len() != 0 {
+        return store->instance(decl, types)
+    }
+    return head
 }
 
 /// `fn(T, mut U) R`, a function type.
-fn (w: Written).func(
+fn (w: mut Written)->func(
     a: usize,
     b: usize,
     src: diag::Source,
@@ -776,7 +842,7 @@ fn (w: Written).func(
         } else {
             mode = ParamMode.Borrow
         }
-        let t: checked::Type = w.resolve(
+        let t: checked::Type = w->resolve(
             arg_start,
             end,
             src,
@@ -833,7 +899,7 @@ fn (w: Written).func(
             )
             args->push(checked::ERR)
         } else {
-            let r: checked::Type = w.resolve(
+            let r: checked::Type = w->resolve(
                 ret_start,
                 b,
                 src,
@@ -842,9 +908,13 @@ fn (w: Written).func(
                 mut store,
                 mut diags,
             )
+            let cap: ?String = store.written_capability(r, src)
             let of: ?checked::Type = store.slice_in(r)
             if r == checked::ERR {
                 ok = false
+            } else if cap != null {
+                ok = false
+                capability_place(src, at, store.type_name(r), cap, TypeAt.Ret, mut diags)
             } else if of != null {
                 // No function could be given for it: one that returns a slice
                 // names the parameter it lies in, and a function type names none.
@@ -884,6 +954,17 @@ fn Written.slice_of(
         )
         return checked::ERR
     }
+    let cap: ?String = store.written_capability(item, src)
+    if cap != null {
+        diags->add(
+            src,
+            at,
+            "capability-place",
+            "a slice can't view items of `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, whole",
+            capability_take_fix(cap),
+        )
+        return checked::ERR
+    }
     if store.is_slice(item) {
         let of: String = store.type_name(store.row(item.named_index() ?? 0).args[0])
         diags->add(
@@ -899,7 +980,7 @@ fn Written.slice_of(
 }
 
 /// `[N]item`: `N` is an integer literal.
-fn (w: Written).array(
+fn (w: mut Written)->array(
     a: usize,
     b: usize,
     src: diag::Source,
@@ -915,10 +996,9 @@ fn (w: Written).array(
             break
         }
     }
-    let len_text: String = w.text[(a + 1)..<close]
     let at: u32 = w.inner_start(a)
     let inner: [2]usize = unparen(w.text, close + 1, b)
-    let item: checked::Type = w.resolve(
+    let item: checked::Type = w->resolve(
         inner[0],
         inner[1],
         src,
@@ -927,6 +1007,7 @@ fn (w: Written).array(
         mut store,
         mut diags,
     )
+    let len_text: String = w.text[(a + 1)..<close]
     let n: ?u64
     if len_text.len() > 0 && len_text[0] >= '0' && len_text[0] <= '9' {
         n = parse_length(len_text)
@@ -961,6 +1042,17 @@ fn (w: Written).array(
             "result-place",
             "an array can't hold items of `${shown}`: a value or an error is only the return type of a function or the type of a local",
             "test each result as it comes, and keep the values, or the errors, in the array",
+        )
+        return checked::ERR
+    }
+    let cap: ?String = store.written_capability(item, src)
+    if cap != null {
+        diags->add(
+            src,
+            at,
+            "capability-place",
+            "an array can't hold items of `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, whole",
+            capability_take_fix(cap),
         )
         return checked::ERR
     }
@@ -1079,8 +1171,94 @@ pub fn (s: TypeStore).capability(t: checked::Type) ?String {
     return null
 }
 
+/// The capability `t` is or holds as an optional, result or type argument.
+/// A function's signature describes a call, not a capability it holds.
+fn (s: TypeStore).capability_in(t: checked::Type) ?String {
+    let b: checked::Type = t.base()
+    if b.is_union() {
+        let value: ?String = s.capability_in(b.union_value())
+        if value != null {
+            return value
+        }
+        return s.capability_in(b.union_error())
+    }
+    let i: ?u32 = b.named_index()
+    if i == null {
+        return null
+    }
+    let cap: ?String = s.capability(b)
+    if cap != null {
+        return cap
+    }
+    let r: TypeRow = s.row(i)
+    if r.generic != i && r.func == null {
+        for a in r.args {
+            let held: ?String = s.capability_in(a)
+            if held != null {
+                return held
+            }
+        }
+    }
+    return null
+}
+
+fn (s: TypeStore).written_capability(t: checked::Type, src: diag::Source) ?String {
+    if src.in_std {
+        return null
+    }
+    return s.capability_in(t)
+}
+
+fn capability_take_fix(cap: String) String {
+    return "take `${ascii::lower(cap[5..])}: ${cap}` itself"
+}
+
+fn capability_pass_fix(cap: String) String {
+    let word: String = ascii::lower(cap[5..])
+    var fix = "take `${word}: ${cap}` as the last parameter of each function that needs it, and pass `${word}` down"
+    if cap == "std::Io" {
+        fix->append(" from `main`")
+    }
+    return fix
+}
+
+fn capability_place(
+    src: diag::Source,
+    start: u32,
+    shown: String,
+    cap: String,
+    at: TypeAt,
+    diags: mut diag::DiagnosticList,
+) {
+    if at == TypeAt.Param || at == TypeAt.Local {
+        diags->add(
+            src,
+            start,
+            "capability-place",
+            "`${shown}` holds `${cap}`, a capability, which only a parameter or a local holds, whole",
+            capability_take_fix(cap),
+        )
+        return
+    }
+    let message: String
+    if at == TypeAt.Field {
+        message = "a field can't hold `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, so a call shows what it can reach"
+    } else {
+        let source: String
+        match cap {
+            "std::Io" => {
+                source = "start-up gives `main` one, and the test runner a test that takes one"
+            }
+            "std::Cpu" => source = "a program derives one with `let cpu = io.cpu()`"
+            _ => source = "a program uses `io: std::Io` or derives `let cpu = io.cpu()`"
+        }
+        message = "a function can't return `${shown}`: `${cap}` is a capability, which only a parameter or a local holds, and ${source}"
+    }
+    diags->add(src, start, "capability-place", own message, capability_pass_fix(cap))
+}
+
 /// `value!err`, the two sides of a result, as written.
-fn (w: Written).result(
+fn (w: mut Written)->result(
     a: usize,
     b: usize,
     value: [2]usize,
@@ -1091,25 +1269,15 @@ fn (w: Written).result(
     store: mut TypeStore,
     diags: mut diag::DiagnosticList,
 ) checked::Type {
-    let whole: String = w.text[a..<b]
     let at: u32 = w.inner_start(a)
-    if w.at == TypeAt.Field {
-        diags->add(
-            src,
-            at,
-            "result-place",
-            "a field can't hold `${whole}`: a value or an error is only the return type of a function or the type of a local",
-            "hold the value, or the error, after testing the result",
-        )
-        return checked::ERR
-    }
     let v: checked::Type
     if value[1] > value[0] {
-        v = w.resolve(value[0], value[1], src, scope, mut names, mut store, mut diags)
+        v = w->resolve(value[0], value[1], src, scope, mut names, mut store, mut diags)
     } else {
         v = checked::VOID
     }
     if err[1] == err[0] {
+        let whole: String = w.text[a..<b]
         diags->add(
             src,
             at,
@@ -1119,11 +1287,12 @@ fn (w: Written).result(
         )
         return checked::ERR
     }
-    let e: checked::Type = w.resolve(err[0], err[1], src, scope, mut names, mut store, mut diags)
+    let e: checked::Type = w->resolve(err[0], err[1], src, scope, mut names, mut store, mut diags)
     if v == checked::ERR || e == checked::ERR {
         return checked::ERR
     }
     if !store.is_error(e) {
+        let whole: String = w.text[a..<b]
         let e_name: String = store.type_name(e)
         let e_start: u32 = w.part_start(src, err[0], err[1])
         let e_index: ?u32 = e.named_index()
