@@ -1,0 +1,1 @@
+A terminal query fix on an entry point that takes no capability. The edit adds `io: std::Io` to `main`, replaces the query and adds the needed imports. A foreign stream field and call use the same repair as a recognized descriptor.

@@ -1,0 +1,1 @@
+Terminal queries by descriptor, foreign stream or typed file. A recognized descriptor is replaced without checking its operand. A local named like a descriptor is still a local. Other operands are checked before the query diagnostic. The edit reuses the file import. Real fields, methods and bare functions keep their meaning.
