@@ -1141,8 +1141,9 @@ fn (w: mut BodyWorkspace)->check_call_result(
             !line
             && !task
             && callee != null
-            && input.transport_error_projection(callee, result)
-            && w.projects_call_error(src, arena, node)
+            && w.task_probe != node
+            && input.transport_borrowed_result(callee, result)
+            && w.uses_borrowed_result(src, arena, node, result)
         )
     ) {
         return
@@ -1193,7 +1194,11 @@ fn (w: mut BodyWorkspace)->check_call_result(
         return
     }
     if callee != null && callee.view != null {
-        w.refused = "a call returning a view without supported result provenance"
+        if callee.access.src.in_std() && result.is_optional() {
+            w.refused = "an installed result with an unported read-only or optional place origin"
+        } else {
+            w.refused = "a call returning a view without supported result provenance"
+        }
     } else if result.is_union() {
         w.refused = "a fallible call without supported success or error storage"
     } else {
@@ -1910,17 +1915,26 @@ fn (w: mut BodyWorkspace)->finish_call(
     )
 }
 
-// The admitted String call results are by value, not results tied to an
-// origin. Their buffer needs an owner until it is handed on or dropped.
-fn (w: SealWork).owned_text_call(value: checked::Expr) bool {
-    return value.type == checked::STRING && w.plain_call_operand(value)
+// A checked try changes the arm, not whether the call supplies an owner.
+fn result_call(out: checked::Bodies, value: checked::Expr) ?checked::Call {
+    var v: checked::Expr = value
+    match value.kind {
+        checked::ExprKind.Try => v = out.expr(value.kind.operand)
+        _ => {}
+    }
+    match v.kind {
+        checked::ExprKind.Call => return v.kind.call
+        _ => return null
+    }
 }
 
-fn (w: SealWork).owns_text_temporary(value: checked::Expr) bool {
-    match value.kind {
-        checked::ExprKind.Interp => return true
-        _ => return w.owned_text_call(value)
-    }
+fn (w: SealWork).owned_text_result(out: checked::Bodies, value: checked::Expr) bool {
+    let call: ?checked::Call = result_call(out, value)
+    return (
+        value.type == checked::STRING
+        && call != null
+        && w.call_result_mode(call) == checked::Mode.Value
+    )
 }
 
 // A temporary on the left stays live to the end of the comparison. A call
@@ -1935,15 +1949,28 @@ fn (w: SealWork).checked_text_compare(
     }
     let lhs: checked::Expr = out.expr(left)
     let rhs: checked::Expr = out.expr(right)
-    if w.owned_text_call(lhs) {
+    // A literal cannot shorten the lifetime of the other operand's place.
+    if result_call(out, lhs) != null {
+        match rhs.kind {
+            checked::ExprKind.String => return true
+            _ => {}
+        }
+    }
+    if result_call(out, rhs) != null {
+        match lhs.kind {
+            checked::ExprKind.String => return true
+            _ => {}
+        }
+    }
+    if w.owned_text_result(out, lhs) {
         match rhs.kind {
             checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {
                 return true
             }
-            _ => return w.owned_text_call(rhs)
+            _ => return w.owned_text_result(out, rhs)
         }
     }
-    if w.owned_text_call(rhs) {
+    if w.owned_text_result(out, rhs) {
         match lhs.kind {
             checked::ExprKind.String, checked::ExprKind.Interp => return true
             _ => {}

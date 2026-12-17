@@ -4,32 +4,92 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
 
-fn (input: BodyInput).transport_error_projection(callee: Callee, t: checked::Type) bool {
+// The origin stays on the call adapter. Only the error arm is owned;
+// neither testing the tag nor reading the success makes a second owner.
+fn (callee: Callee).transport_view() bool {
     return (
-        callee.access.src.in_std()
-        && callee.view != null
+        callee.view != null
         && callee.place == checked::ResultPlace.None
         && !callee.iterator_
-        && t.is_union()
-        && input.value_transport(t.union_error())
+        && callee.type_params.len() == 0
+        && callee.kind == SignatureKind.Declared
     )
 }
 
-fn (w: BodyWorkspace).projects_call_error(
+fn (input: BodyInput).transport_borrowed_result(callee: Callee, t: checked::Type) bool {
+    if !callee.transport_view() {
+        return false
+    }
+    if t.is_union() {
+        return input.value_transport(t.union_error())
+    }
+    return t == checked::STRING || (t.is_optional() && input.value_transport(t))
+}
+
+// Until a tagged view can carry its backing place into a local or another
+// call, admit only uses that finish reading it without a competing operand.
+fn (w: BodyWorkspace).reads_view_now(
     src: diag::Source,
     arena: ast::Arena,
     node: ast::ExprRef,
+    t: checked::Type,
 ) bool {
     let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
     if parent == null {
         return false
     }
     match parent {
+        CheckFrame.Receiver => {
+            return t == checked::STRING && callee_text(src, arena, parent.node) == "len"
+        }
+        CheckFrame.MatchHead => return scalar_optional(t)
+        CheckFrame.Binary => {
+            let b: PendingBinary = parent.binary
+            if t.is_optional() || t == checked::STRING {
+                if b.op != ast::BinOp.Eq && b.op != ast::BinOp.Ne {
+                    return false
+                }
+                let other: ast::ExprRef
+                if b.lhs.strip_parens(arena) == node {
+                    other = b.rhs
+                } else {
+                    other = b.lhs
+                }
+                match arena.expr(other.strip_parens(arena)).kind {
+                    ast::ExprKind.Null => return t.is_optional()
+                    ast::ExprKind.String => return t.base() == checked::STRING
+                    ast::ExprKind.Int, ast::ExprKind.Bool, ast::ExprKind.Char => {
+                        return scalar_optional(t)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return false
+}
+
+fn (w: BodyWorkspace).uses_borrowed_result(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    result: checked::Type,
+) bool {
+    if !result.is_union() {
+        return w.reads_view_now(src, arena, node, result)
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.TryLine, CheckFrame.TriedCall => return true
         CheckFrame.Member => {
-            let kind: ast::ExprKind = arena.expr(parent.node).kind
-            match kind {
+            let field: ast::ExprKind = arena.expr(parent.node).kind
+            match field {
                 ast::ExprKind.Field => {
-                    return !kind.colons && kind.arrow == null && kind.name.text(src) == "error"
+                    return !field.colons && field.arrow == null && field.name.text(src) == "error"
                 }
                 _ => {}
             }
@@ -119,11 +179,16 @@ fn (input: BodyInput).value_transport(t: checked::Type) bool {
 
 fn (input: BodyInput).transport_call_result(callee: ?Callee, t: checked::Type) bool {
     return (
-        callee != null
-        && callee.view == null
-        && callee.place == checked::ResultPlace.None
-        && !callee.iterator_
-        && callee.type_params.len() == 0
+        (
+            (callee == null && t.is_union())
+            || (
+                callee != null
+                && callee.view == null
+                && callee.place == checked::ResultPlace.None
+                && !callee.iterator_
+                && callee.type_params.len() == 0
+            )
+        )
         && input.stored_value_transport(t)
     )
 }
