@@ -26,7 +26,9 @@ The only skipped root function rows are `accept.main` (the `try` statement) and 
 
 `programs/multi_ok` compares fixed C calls with distinct writable places, a scalar read beside a write to that place, disjoint C fields, and whole-array borrows. A later argument may write into a whole array that the outer call writes, and a completed call that returned a raw pointer does not keep its array borrowed. `programs/multi_err` compares duplicate writes, including to the same whole array, before operand errors. It checks which overlap is reported when two writes compete for same-call reads and when two nested writes compete with an earlier array read. It also compares permission and type errors on the second argument.
 
-Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), writes in variadic calls, array reads held by C across a later Kova write, writable lists and slices (including overlap checks for subranges), C pointers borrowed by address or held in package handles, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, bare raw pointers or `null`, anonymous members, field macros, C record arguments and results, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
+`programs/buffers_ok` compares whole read-only and writable C record operands and buffer ranges, including a computed bound. `programs/buffers_err` compares overlapping ranges, an earlier read across a later C write, and a writable list range whose items a later Kova call could move. It also compares operand errors: a missing `mut` takes precedence over a wrong item type, and a wrong writable item type takes precedence over a wrong bound. Computed ranges hold their backing place; two ranges of one array are not treated as separate places. Competing later writes are compared in operand order. Deleting any of these diagnostic rows breaks equality.
+
+Not in this receipt: a body read late (`body_literals`: the receipt reads every body with its declaration), the address of an `export fn` that takes `io` (a C function's address is outside the checker's slice), writes in variadic calls, indirect writable places reached by indexing or a place-returning call, C pointers borrowed by address or held in package handles, nested C pointer result types (pointers to pointers), variadic arguments other than numbers, string literals, bare raw pointers or `null`, anonymous members, field macros, C records passed or returned by value, callbacks and function pointers, exports, and a name first used without declaring and upgraded later (only a function pointer's adapter uses a name so; `symbols` checks the journal's upgrade rule).
 
 Captures come from the shared store of a main commit's install (`tools/selfhost/fixtures.md`). Build the driver with that install. From the repository root, with `main` that commit and `install` its stored install directory:
 
@@ -43,6 +45,8 @@ python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checkin
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/borrow_err "$work/borrow_err"
 python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/multi_ok "$work/multi_ok"
 python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/multi_err "$work/multi_err"
+python3 -B tools/selfhost/seam_fixtures.py --main $main compiler/tests/c_checking/programs/buffers_ok "$work/buffers_ok"
+python3 -B tools/selfhost/seam_fixtures.py --main $main --invalid compiler/tests/c_checking/programs/buffers_err "$work/buffers_err"
 stash=$PWD/vendor/kstash/linux-x86_64
 CC="cc -L$install/lib -L$stash" CPATH="$install/include:$stash" \
     "$install/bin/kova" build --release compiler/tests/c_checking
@@ -51,7 +55,8 @@ compiler/tests/c_checking/kova-out/release/c_checking receipt "$install/bin/kova
     "$work/pointers/one" greeting_length,read_through,defaulted,forwarded "$work/fresh/one" main \
     "$work/records/one" main "$work/record_errors/one" - "$work/record_sizes/one" - \
     "$work/borrow_ok/one" write_one,write_bytes,write_pair,main "$work/borrow_err/one" - \
-    "$work/multi_ok/one" scalars,arrays,main "$work/multi_err/one" -
+    "$work/multi_ok/one" scalars,arrays,main "$work/multi_err/one" - \
+    "$work/buffers_ok/one" fields,buffers,main "$work/buffers_err/one" -
 rm -r -- "$work"
 ```
 

@@ -272,10 +272,19 @@ fn (w: mut BodyWorkspace)->array_item_ready(
     return try w->next_array_item(mut out, src, arena, mut input, run, mut diags)
 }
 
+enum RunSliceUse {
+    Loop,
+    Foreign,
+    ForeignWrite {
+        call: PendingForeign,
+    },
+}
+
 /// Reads of a scalar run and its slice bounds. The view takes shape only
 /// after both bounds have been checked.
 struct SliceRun {
     node: ast::ExprRef,
+    use: RunSliceUse,
     object: ?checked::ExprId = null,
     low: ?checked::ExprId = null,
     high: ?checked::ExprId = null,
@@ -283,14 +292,30 @@ struct SliceRun {
     failed: bool = false,
 }
 
-fn (w: mut BodyWorkspace)->start_run_slice(arena: ast::Arena, node: ast::ExprRef) !BodyError {
+fn (w: mut BodyWorkspace)->start_run_slice(
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    use: RunSliceUse,
+) !BodyError {
+    var foreign = true
+    match use {
+        RunSliceUse.Loop => foreign = false
+        _ => {}
+    }
     let form: ast::ExprKind = arena.expr(node).kind
     match form {
         ast::ExprKind.Slice => {
-            match arena.expr(form.object.strip_parens(arena)).kind {
+            let head: ast::ExprKind = arena.expr(form.object.strip_parens(arena)).kind
+            match head {
                 ast::ExprKind.Name => {}
+                ast::ExprKind.Field => {
+                    if !foreign {
+                        w.refused = "a loop slice not taken from a named run"
+                        return BodyError.OutsideSlice
+                    }
+                }
                 _ => {
-                    w.refused = "a loop slice not taken from a named run"
+                    w.refused = "a slice not taken from named storage"
                     return BodyError.OutsideSlice
                 }
             }
@@ -302,16 +327,39 @@ fn (w: mut BodyWorkspace)->start_run_slice(arena: ast::Arena, node: ast::ExprRef
                     match e {
                         ast::ExprKind.Int, ast::ExprKind.Name => {}
                         _ => {
-                            w.refused = "a slice bound other than a name or integer literal"
-                            return BodyError.OutsideSlice
+                            if !foreign || !scalar_c_bound(arena, edge) {
+                                w.refused = "a slice bound outside the side-effect-free scalar slice"
+                                return BodyError.OutsideSlice
+                            }
                         }
                     }
                 }
             }
-            w.frames->push(CheckFrame.SliceRun{ run: SliceRun{ node: node, .. } })
+            w.frames->push(CheckFrame.SliceRun{ run: SliceRun{ node: node, use: use, .. } })
             w.frames->push(CheckFrame.Expr{ node: form.object, hint: null, cond: false })
         }
         _ => panic("slice turn on another expression")
+    }
+}
+
+/// Admit computed C bounds that cannot pass a mutable place or take its owner.
+fn scalar_c_bound(arena: ast::Arena, bound: ast::ExprRef) bool {
+    var pending = List<ast::ExprRef>.new()
+    pending->push(bound)
+    for {
+        let next: ?ast::ExprRef = pending->pop()
+        if next == null {
+            return true
+        }
+        let k: ast::ExprKind = arena.expr(next.strip_parens(arena)).kind
+        match k {
+            ast::ExprKind.Int, ast::ExprKind.Name => {}
+            ast::ExprKind.Binary => {
+                pending->push(k.rhs)
+                pending->push(k.lhs)
+            }
+            _ => return false
+        }
     }
 }
 
@@ -332,6 +380,25 @@ fn (w: mut BodyWorkspace)->run_slice_operand(
             let edges: [2]?ast::ExprRef = [form.start, form.end]
             if run.object == null {
                 let t: checked::Type = out.expr(v).type
+                match run.use {
+                    RunSliceUse.ForeignWrite => {
+                        if (
+                            t == checked::ERR
+                            || !try w->c_range_fits(
+                                src,
+                                arena,
+                                mut input,
+                                run.use.call,
+                                run.node,
+                                t,
+                                mut diags,
+                            )
+                        ) {
+                            return w->err(mut out)
+                        }
+                    }
+                    _ => {}
+                }
                 run.object = try w->array_as_slice(mut out, mut input, v)
                 let colon: ?u32 = form.colon
                 if colon != null {

@@ -744,6 +744,18 @@ fn (w: BodyWorkspace).written_call_place(
     let operand: ast::ExprRef = (borrowed_mut(arena, arg) ?? past_own(arena, arg)).strip_parens(
         arena,
     )
+    return w.written_place(src, arena, input, arg, operand, held, mut names)
+}
+
+fn (w: BodyWorkspace).written_place(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    arg: ast::ExprRef,
+    operand: ast::ExprRef,
+    held: CallHold,
+    names: mut List<WrittenField>,
+) ?WrittenCallPlace {
     var path = List<ast::ExprRef>.new()
     let root: ast::Expr = arena.expr(place_root(arena, operand, mut path))
     let decl: ?usize
@@ -1245,10 +1257,13 @@ struct CallBorrow {
     local: u32,
     path: checked::Run<checked::PathStep>,
     at: u32,
-    foreign: ?ast::ExprRef,
+    node: ast::ExprRef,
+    operand: ast::ExprRef,
+    target: ?CallRef,
+    arrow: bool,
 }
 
-const CALL_BORROW_BYTES: usize = 24
+const CALL_BORROW_BYTES: usize = 48
 
 fn (w: mut BodyWorkspace)->close_arg_call() {
     w.open_arg_calls -= 1
@@ -1265,12 +1280,25 @@ fn (w: BodyWorkspace).overlapping_call_borrow(
     through: usize,
     after: u32,
 ) ?CallBorrow {
+    return w.overlapping_borrow(out, types, read, from, through, after, false)
+}
+
+fn (w: BodyWorkspace).overlapping_borrow(
+    out: checked::Bodies,
+    types: TypeStore,
+    read: ReferencePlace,
+    from: usize,
+    through: usize,
+    after: u32,
+    native: bool,
+) ?CallBorrow {
     // Direct borrows are logged when calls complete. For diagnostics, a
     // containing call's earlier writable argument precedes a nested write.
     var first: ?CallBorrow = null
     for b in w.call_borrows.items()[from..<through] {
         if (
-            b.local == read.local
+            (!native || b.target != null)
+            && b.local == read.local
             && b.at >= after
             && (first == null || b.at < first.at)
             && types.shared_fields(w.decls[usize(read.local)].type, out.step_run(b.path), read.path)
@@ -1287,10 +1315,27 @@ fn (w: mut BodyWorkspace)->start_call_borrow(
     path: checked::Run<checked::PathStep>,
     at: u32,
     how: How,
-    foreign: ?ast::ExprRef,
+    node: ast::ExprRef,
+    operand: ast::ExprRef,
+    target: ?CallRef,
 ) {
     w->end_views(usize(local), at, how)
-    w.call_borrows->push(CallBorrow{ local: local, path: path, at: at, foreign: foreign })
+    let arrow: bool
+    match how {
+        How.BorrowedArrow => arrow = true
+        _ => arrow = false
+    }
+    w.call_borrows->push(
+        CallBorrow{
+            local: local,
+            path: path,
+            at: at,
+            node: node,
+            operand: operand,
+            target: target,
+            arrow: arrow,
+        },
+    )
 }
 
 /// The call starts its borrows after evaluating all its arguments, even
@@ -1325,7 +1370,15 @@ fn (w: mut BodyWorkspace)->finish_mut_args(
         match kind {
             checked::ExprKind.Ref => {
                 let at: u32 = arena.expr(place.strip_parens(arena)).start
-                w->start_call_borrow(kind.local, kind.path, at, how, null)
+                w->start_call_borrow(
+                    kind.local,
+                    kind.path,
+                    at,
+                    how,
+                    call.node,
+                    place.strip_parens(arena),
+                    call.target,
+                )
             }
             _ => {}
         }

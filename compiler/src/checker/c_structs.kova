@@ -421,15 +421,24 @@ fn (w: mut BodyWorkspace)->c_record_type(
     if h == null {
         panic("a C record without its header")
     }
-    let src: SourceRef = input.source_ref
+    return try w->c_record_with_header(mut input.types, h, input.source_ref, spelling, at)
+}
+
+fn (w: mut BodyWorkspace)->c_record_with_header(
+    types: mut TypeStore,
+    h: ForeignHeader,
+    src: SourceRef,
+    spelling: String,
+    at: u32,
+) checked::Type!BodyError {
     var turns = List<RecordTurn>.new()
-    let root: u32 = try input.types->start_record(h, src, spelling, at, mut turns)
+    let root: u32 = try types->start_record(h, src, spelling, at, mut turns)
     var layers = List<MemberLayer>.new()
     for turns.len() != 0 {
         let k: usize = turns.len() - 1
         let row: u32 = turns[k].row
         if turns[k].next == 0 {
-            let name: String = input.types.row(row).name
+            let name: String = types.row(row).name
             let why: ?String = turns[k].data.why(h, name)
             if why != null {
                 var pending: ?RecordTurn = turns->pop()
@@ -437,7 +446,7 @@ fn (w: mut BodyWorkspace)->c_record_type(
                     panic("a C record turn was lost")
                 }
                 pending.data.unbuilt = own why
-                input.types->finish_record(row, own pending.data, List<Field>.new())
+                types->finish_record(row, own pending.data, List<Field>.new())
                 continue
             }
         }
@@ -454,9 +463,9 @@ fn (w: mut BodyWorkspace)->c_record_type(
             }
             pending.data.layout = checked::Layout{ size: r.size, align: r.alignment }
             pending.data.union_ = r.union_
-            input.types->finish_record(row, own pending.data, own pending.fields)
-            let name: String = input.types.row(row).name[3..].clone()
-            input.types->use_c_name(h.number, name, true)
+            types->finish_record(row, own pending.data, own pending.fields)
+            let name: String = types.row(row).name[3..].clone()
+            types->use_c_name(h.number, name, true)
             continue
         }
         let f: c_table::Field = r.fields[next]
@@ -476,7 +485,7 @@ fn (w: mut BodyWorkspace)->c_record_type(
                 if pending == null {
                     panic("a C record turn was lost")
                 }
-                let name: String = input.types.row(row).name
+                let name: String = types.row(row).name
                 let kind: String
                 if r.union_ {
                     kind = "union"
@@ -488,7 +497,7 @@ fn (w: mut BodyWorkspace)->c_record_type(
                 } else {
                     pending.data.unbuilt = "`${name}` has a field `${h.text(f.name)}` of ${form.what}, which has no form here, and a C ${kind} with one is"
                 }
-                input.types->finish_record(row, own pending.data, List<Field>.new())
+                types->finish_record(row, own pending.data, List<Field>.new())
                 continue
             }
             _ => {
@@ -518,7 +527,7 @@ fn (w: mut BodyWorkspace)->c_record_type(
                 }
                 c_table::Ctype.Record => {
                     let named: String = h.text(ct.name)
-                    let member: u32 = try input.types->start_record(h, src, named, at, mut turns)
+                    let member: u32 = try types->start_record(h, src, named, at, mut turns)
                     t = checked::Type.of_named(member)
                     break
                 }
@@ -538,23 +547,23 @@ fn (w: mut BodyWorkspace)->c_record_type(
         }
         var value: checked::Type = t
         if !pointer {
-            let nested: ?ForeignLayout = input.types.record_layout(value)
+            let nested: ?ForeignLayout = types.record_layout(value)
             if nested != null && nested.unbuilt != null {
                 var pending: ?RecordTurn = turns->pop()
                 if pending == null {
                     panic("a C record turn was lost")
                 }
-                let name: String = input.types.row(row).name
+                let name: String = types.row(row).name
                 pending.data.unbuilt = "`${name}` holds a C struct in its field `${h.text(f.name)}`, and ${nested.unbuilt}"
-                input.types->finish_record(row, own pending.data, List<Field>.new())
+                types->finish_record(row, own pending.data, List<Field>.new())
                 continue
             }
         }
         for l in 0..<layers.len() {
             let layer: MemberLayer = layers[layers.len() - 1 - l]
             match layer {
-                MemberLayer.Pointer => value = try input.types->c_pointer(value)
-                MemberLayer.Array => value = input.types->array(layer.count, value)
+                MemberLayer.Pointer => value = try types->c_pointer(value)
+                MemberLayer.Array => value = types->array(layer.count, value)
             }
         }
         turns[k].fields->push(
@@ -902,6 +911,54 @@ fn (h: ForeignHeader).missing_c_field(
         fix = own nearest
     }
     diags->add(src, field.start, "unknown-field", "`${row.name}` has no field `${name}`", own fix)
+}
+
+/// A C projection can be less aligned than the type of its last field.
+/// Start with the holder's alignment and reduce it at each byte offset.
+fn (h: ForeignHeader).c_off_alignment(
+    types: TypeStore,
+    root: checked::Type,
+    path: []checked::PathStep,
+) bool {
+    var ty: checked::Type = root
+    var known: ?u64 = null
+    var need: u64 = 1
+    for step in path {
+        let layout: ?ForeignLayout = types.record_layout(ty)
+        let row: ?u32 = ty.named_index()
+        match step {
+            checked::PathStep.Field => {
+                if row == null || layout == null || layout.record == null || layout.layout == null {
+                    return true
+                }
+                let field: Field = types.row(row).fields[usize(step.field)]
+                if layout.header != h.number {
+                    return true
+                }
+                let record: c_table::Record = h.table.records()[usize(layout.record)].value
+                var found = false
+                for member in record.fields {
+                    if h.table.bytes(member.name) == field.name.bytes() {
+                        let offset: u64 = member.offset_bits / 8
+                        let align: u64 = known ?? layout.layout.align
+                        known = align
+                        if offset != 0 {
+                            known = math::min(align, offset & (0 -% offset))
+                        }
+                        need = member.alignment
+                        found = true
+                        break
+                    }
+                }
+                if !found {
+                    return true
+                }
+                ty = field.type
+            }
+            _ => return true
+        }
+    }
+    return (known ?? 0) < need
 }
 
 /// Project a record to the checked layout columns. Reachability and C ABI

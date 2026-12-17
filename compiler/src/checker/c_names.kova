@@ -791,16 +791,16 @@ fn (w: mut BodyWorkspace)->foreign_call_of(
         )
         return w->alone(mut out, src, arena, node, null, !line, mut diags)
     }
-    let ret: ?checked::Type = try h.callable(
+    let ret: ?checked::Type = try w->c_callable(
         src,
         p.at,
         p.name,
         fun,
         line,
+        h,
+        input.source_ref,
         mut input.types,
         mut diags,
-        w.c_fix_note(),
-        mut w.refused,
     )
     if ret == null {
         return w->alone(mut out, src, arena, node, null, !line, mut diags)
@@ -919,12 +919,18 @@ fn (w: mut BodyWorkspace)->c_argument_turn(
     }
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
-    let param: ForeignParam = h.param_of(call.function, call.next)
+    let param: ForeignParam = h.param_of(input.types, call.function, call.next)
     let place: ?ast::ExprRef = borrowed_mut(arena, a)
     if place != null {
         match param {
             ForeignParam.Pointer => {
-                w.frames->push(CheckFrame.Expr{ node: place, hint: null, cond: false })
+                let use: RunSliceUse
+                if param.pointer.read_only {
+                    use = RunSliceUse.Foreign
+                } else {
+                    use = RunSliceUse.ForeignWrite{ call: call }
+                }
+                try w->c_place_turn(arena, place, use)
                 return
             }
             _ => {
@@ -985,7 +991,7 @@ fn (w: mut BodyWorkspace)->c_argument(
     }
     var rest: PendingForeign = call
     let row: checked::Expr = out.expr(v)
-    let kind: ForeignParam = h.param_of(call.function, call.next)
+    let kind: ForeignParam = h.param_of(input.types, call.function, call.next)
     let a: ast::ExprRef = c_path(src, arena, call.node).args(arena)[usize(call.next)]
     if borrowed_mut(arena, a) != null {
         match kind {
@@ -1212,7 +1218,7 @@ fn (w: mut BodyWorkspace)->alone(
         node: node,
         next: 0,
         line: !value,
-        then: AloneThen.Held{ report: held_at },
+        then: AloneThen.Foreign{ report: held_at },
         ..
     }
     return w->alone_next(mut out, src, arena, alone, mut diags)
@@ -1283,20 +1289,21 @@ fn converted(src: diag::Source, arena: ast::Arena, to: String, x: ast::ExprRef) 
 
 /// The result type of C function `name`, `fun`, written at `at`, whose
 /// parameters each take a number here, or a pointer to one or to `void`;
-/// else null after the error that says why. A pointer result is dropped on
-/// a line of its own, `line`, and `void` there. A struct, a function pointer
-/// or a pointer to either or to a pointer leaves the body outside the slice.
-fn (h: ForeignHeader).callable(
+/// else null after the error that says why. Fixed parameters may point to
+/// C records. Passing records by value and pointers to pointers or functions
+/// are outside the slice; pointer results are limited to scalars and `void`.
+fn (w: mut BodyWorkspace)->c_callable(
     src: diag::Source,
     at: u32,
     name: String,
     fun: c_table::Function,
     line: bool,
+    h: ForeignHeader,
+    source_ref: SourceRef,
     types: mut TypeStore,
     diags: mut diag::DiagnosticList,
-    note: String,
-    refused: mut String,
 ) ?checked::Type!BodyError {
+    let note: String = w.c_fix_note()
     let result: String = h.text(fun.c_result)
     if fun.old_style {
         diags->add(
@@ -1330,7 +1337,7 @@ fn (h: ForeignHeader).callable(
         match ct {
             c_table::Ctype.Unsupported => {
                 if h.text(ct.spelling) == "a `transparent_union`" {
-                    refused.* = "a C parameter that is a `transparent_union`"
+                    w.refused = "a C parameter that is a `transparent_union`"
                     return BodyError.OutsideSlice
                 }
             }
@@ -1341,10 +1348,20 @@ fn (h: ForeignHeader).callable(
         let ct: c_table::Ctype = h.table.type_at(p)
         match ct {
             c_table::Ctype.Pointer => {
-                match h.table.type_at(ct.to) {
+                let pointee: c_table::Ctype = h.table.type_at(ct.to)
+                match pointee {
                     c_table::Ctype.Void => {}
-                    c_table::Ctype.Pointer, c_table::Ctype.Record, c_table::Ctype.Function => {
-                        refused.* = "a C parameter that points to a pointer, a struct or a function"
+                    c_table::Ctype.Record => {
+                        try w->c_record_with_header(
+                            mut types,
+                            h,
+                            source_ref,
+                            h.text(pointee.name),
+                            at,
+                        )
+                    }
+                    c_table::Ctype.Pointer, c_table::Ctype.Function => {
+                        w.refused = "a C parameter that points to a pointer or a function"
                         return BodyError.OutsideSlice
                     }
                     _ => {
@@ -1355,7 +1372,7 @@ fn (h: ForeignHeader).callable(
                 }
             }
             c_table::Ctype.Record => {
-                refused.* = "a C parameter that is a struct"
+                w.refused = "a C parameter that is a struct"
                 return BodyError.OutsideSlice
             }
             _ => {
@@ -1372,13 +1389,13 @@ fn (h: ForeignHeader).callable(
             }
             let to: ?checked::Type = h.type_of(ret_type.to)
             if to == null {
-                refused.* = "a C pointer result that does not point to a number, a `bool` or `void`"
+                w.refused = "a C pointer result that does not point to a number, a `bool` or `void`"
                 return BodyError.OutsideSlice
             }
             return try types->c_pointer(to)
         }
         c_table::Ctype.Record => {
-            refused.* = "a C result that is a struct"
+            w.refused = "a C result that is a struct"
             return BodyError.OutsideSlice
         }
         _ => {}
