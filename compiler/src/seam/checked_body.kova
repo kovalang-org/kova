@@ -96,6 +96,10 @@ enum Pending {
     Items {
         run: checked::ExprRun,
     },
+    /// A statement of its own: the write a `spawn` makes at its block's `}`.
+    Stmt {
+        id: checked::StmtId,
+    },
 }
 
 /// The rest of a statement list or block whose statements are inline.
@@ -110,6 +114,10 @@ enum Inline {
     },
     /// After a scope's statements: its `}`.
     ScopeEnd {
+        end: ?checked::Loc,
+    },
+    /// After a `taskgroup`'s block: its `}`, and no error it returns.
+    GroupEnd {
         end: ?checked::Loc,
     },
     /// After a loop's pass: its `}`, and for a range, its prefix run.
@@ -141,6 +149,7 @@ const LOC: String = "diag.Loc"
 const PACKET: String = "facts.Body"
 const TEMPLATE: String = "facts.Template"
 const ITEMS: String = "[]*checked.Expr"
+const STMT: String = "checked.Stmt"
 
 /// The value word of an occurrence with no value row.
 const NO_VALUE: u32 = 0x1fffffff
@@ -339,7 +348,7 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
         e->flag(false)  // own
         e->word(0)  // parts
         e->flag(local.callback)
-        e->flag(false)  // group
+        e->flag(local.group)
         e->flag(false)  // lock
     }
     e->statements(b, body.stmts)
@@ -429,6 +438,14 @@ pub fn encode_function(b: checked::Bodies, id: checked::BodyId, decl: FunctionRo
                 }
                 e->template(b, b.fact_rows().facts(facts))
             }
+            Pending.Stmt => {
+                name = STMT
+                let row: checked::Stmt = b.stmt(next.id)
+                match row {
+                    checked::Stmt.Assign => e->statement(b, row)
+                    _ => panic("a statement object outside this row writer")
+                }
+            }
             Pending.Items => {
                 name = ITEMS
                 e->word(next.run.count)
@@ -464,6 +481,11 @@ fn (e: mut Enc)->statements(b: checked::Bodies, run: checked::Run<checked::Stmt>
                 e->maybe_loc(b, frame.end)
             }
             Inline.ScopeEnd => e->maybe_loc(b, frame.end)
+            Inline.GroupEnd => {
+                e->maybe_loc(b, frame.end)
+                e->flag(false)  // fail
+                e->word(0)  // errors
+            }
             Inline.MatchEnd => {
                 e->flag(false)  // null_block
                 e->word(frame.strings.count)
@@ -658,6 +680,53 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             e->word(stmt.stmts.count)
             e.inline->push(Inline.Stmts{ run: stmt.stmts, next: 0 })
         }
+        checked::Stmt.Group => {
+            let g: checked::Group = stmt.group
+            if g.fail != null || g.errors.count != 0 {
+                panic("a `taskgroup` that returns an error outside this row writer")
+            }
+            e->byte(22)
+            e->word(g.local)
+            e->flag(g.cpu)
+            e->ref(Pending.Expr{ id: g.cap })
+            let limit: ?checked::ExprId = g.limit
+            if limit == null {
+                e->flag(false)
+            } else {
+                e->flag(true)
+                e->ref(Pending.Expr{ id: limit })
+            }
+            e->loc(b, g.loc)
+            e.inline->push(Inline.GroupEnd{ end: g.end })
+            e->word(g.body.count)
+            e.inline->push(Inline.Stmts{ run: g.body, next: 0 })
+        }
+        checked::Stmt.Spawn => {
+            let sp: checked::Spawn = stmt.spawn_
+            e->byte(23)
+            e->word(sp.group)
+            e->call(b, sp.call)
+            for flags in [sp.given, sp.caps] {
+                e->word(flags.count)
+                for x in b.flag_run(flags) {
+                    e->flag(x)
+                }
+            }
+            e->loc(b, sp.loc)
+            e->flag(sp.fails)
+            let write: ?checked::StmtId = sp.write
+            if write == null {
+                e->flag(false)
+            } else {
+                e->flag(true)
+                e->ref(Pending.Stmt{ id: write })
+            }
+            // A plain slice, not an item run.
+            e->word(sp.slots.count)
+            for slot in b.item_run(sp.slots) {
+                e->ref(Pending.Expr{ id: slot })
+            }
+        }
         _ => panic("a statement outside this row writer")
     }
 }
@@ -756,17 +825,21 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             }
             e->word(0)  // type_args
         }
+        checked::ExprKind.Dyn => {
+            e->byte(56)
+            e->ref(Pending.Expr{ id: node.kind.operand })
+            e->word(node.kind.table)
+            e->flag(node.kind.borrowed)
+        }
+        checked::ExprKind.TaskResult => {
+            e->byte(58)
+            e->flag(node.kind.value)
+        }
         checked::ExprKind.StructLit => {
             e->byte(42)
             e->ref(Pending.Items{ run: node.kind.fields })
             e->loc(b, node.kind.loc)
             e->flag(node.kind.view)
-            e->flag(node.kind.borrowed)
-        }
-        checked::ExprKind.Dyn => {
-            e->byte(56)
-            e->ref(Pending.Expr{ id: node.kind.operand })
-            e->word(node.kind.table)
             e->flag(node.kind.borrowed)
         }
         _ => panic("an expression outside this row writer")

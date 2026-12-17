@@ -1,0 +1,1039 @@
+//! Task groups and their `spawn` lines.
+//!
+//! A `taskgroup (cap, limit: n) { … }` runs its tasks on the capability its
+//! header names. Its header and limit are checked in the enclosing scope;
+//! then a local no name reaches stands for the block, open until its `}`.
+//! A `spawn` belongs to the innermost open block and stands alone on its
+//! line, or as the value of `p =` or `p op=`: its call is checked as a call
+//! of the file's function, giving a task result, and its place is written at
+//! the `}`. From the `spawn` to the `}` the block's tasks borrow that place:
+//! a read or a change of it there is an error.
+//!
+//! Not in this slice, and left to the body's other steps: `try spawn` and
+//! the error a block returns, a `spawn` as a method's argument, a capability
+//! given to a task or read other than as a header, a header that is an
+//! expression, arguments given with `own` or `mut`, a function value or
+//! an interface value given to a task, a `spawn` in an anonymous function
+//! or a `hold` of its block, a place written from a loop or a branch of its
+//! block, and a `return`, `break` or `continue` inside a block. The facts of
+//! a task are not sealed yet: a body with a block is published without them.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// An open `taskgroup` block, on the local that stands for it.
+struct GroupDecl {
+    /// The loops open at its `{`.
+    loops: u32,
+    /// Its header and limit had no error: the block becomes a statement.
+    ok: bool,
+    cpu: bool,
+    cap_value: ?checked::ExprId,
+    limit: ?checked::ExprId,
+    /// Its tasks' first borrow in `task_borrows`.
+    borrows: u32,
+}
+
+/// A `taskgroup` header checked up to its limit.
+struct PendingGroup {
+    node: ast::TaskGroup,
+    ok: bool,
+    cpu: bool,
+    cap: ?checked::ExprId,
+}
+
+/// Where a `spawn` stands on its line.
+enum SpawnPlace implements std::Equality {
+    Line,
+    Assign,
+}
+
+/// The `spawn` of the statement being checked.
+struct TaskLine {
+    /// The `spawn` and the call it runs.
+    spawn_: ast::ExprRef,
+    call: ast::ExprRef,
+    at: u32,
+    /// The block's local, by declaration index.
+    group: u32,
+    place: SpawnPlace,
+    /// The local the line writes at the `}`, by declaration index.
+    dest: ?u32,
+    /// Its call is being checked as the task's.
+    started: bool = false,
+}
+
+/// The task's call, checked, and what it returns.
+struct TaskOut {
+    call: checked::Call,
+    ret: ?checked::Type,
+}
+
+/// A place a task borrows until its block's `}`: the local a `spawn`
+/// writes there, `arg` as written.
+struct TaskBorrow {
+    group: u32,
+    decl: u32,
+    at: u32,
+    /// The task's call and the place, as written.
+    call: checked::Span,
+    arg: checked::Span,
+}
+
+/// The text naming the block on local `gi` in a message.
+fn (w: BodyWorkspace).block_name(gi: u32) String {
+    return "the `taskgroup` on line ${w.decls[usize(gi)].line}"
+}
+
+/// The open block a `spawn` here belongs to, by its local: the innermost.
+fn (w: BodyWorkspace).inner_group() ?u32 {
+    var i: usize = w.decls.len()
+    for i != 0 {
+        i -= 1
+        if w.decls[i].group != null && !w.decls[i].hidden {
+            return u32(i)
+        }
+    }
+    return null
+}
+
+/// The `spawn` of `e`, as written: `spawn f()` or `try spawn f()`.
+fn spawn_of(arena: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Spawn => return e
+        ast::ExprKind.Try => {
+            match arena.expr(kind.value).kind {
+                ast::ExprKind.Spawn => return kind.value
+                _ => return null
+            }
+        }
+        _ => return null
+    }
+}
+
+/// The call a `spawn` runs, as written.
+fn spawned_call(arena: ast::Arena, sp: ast::ExprRef) ast::ExprRef {
+    let kind: ast::ExprKind = arena.expr(sp).kind
+    match kind {
+        ast::ExprKind.Spawn => return kind.value
+        _ => panic("a spawn that is no `spawn`")
+    }
+}
+
+/// Where a `spawn` stands in `s`, if it holds one there: alone on its line
+/// or as an assignment's value. One in another place is checked where it
+/// stands, and reported there.
+fn (w: mut BodyWorkspace)->spawn_site(arena: ast::Arena, s: ast::Stmt) ?SpawnPlace!BodyError {
+    let value: ast::ExprRef
+    let place: SpawnPlace
+    match s {
+        ast::Stmt.Expr => {
+            let kind: ast::ExprKind = arena.expr(s.value).kind
+            match kind {
+                ast::ExprKind.MethodCall => {
+                    for arg in arena.operands.get(kind.args) {
+                        if spawn_of(arena, arg) != null {
+                            w.refused = "a `spawn` as a method's argument"
+                            return BodyError.OutsideSlice
+                        }
+                    }
+                    return null
+                }
+                _ => {}
+            }
+            value = s.value
+            place = SpawnPlace.Line
+        }
+        ast::Stmt.Assign => {
+            value = s.value.value
+            place = SpawnPlace.Assign
+        }
+        _ => return null
+    }
+    let sp: ?ast::ExprRef = spawn_of(arena, value)
+    if sp == null {
+        return null
+    }
+    if sp != value {
+        w.refused = "`try spawn`"
+        return BodyError.OutsideSlice
+    }
+    return place
+}
+
+/// Start the check of `g`, a statement of the block `scope` continues: its
+/// header, then its limit's turn, or the block.
+fn (w: mut BodyWorkspace)->taskgroup_statement(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    g: ast::TaskGroup,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    if g.old != null {
+        w.refused = "a `group name(cap)` block"
+        return BodyError.OutsideSlice
+    }
+    // The facts of a block and its tasks are sealed by a later step of the port.
+    w.unsealed = true
+    var pending = PendingGroup{ node: g, ok: true, cpu: false, cap: null }
+    let cap_node: ast::ExprRef = g.cap.strip_parens(arena)
+    let written: ast::Expr = arena.expr(cap_node)
+    match written.kind {
+        ast::ExprKind.Bad => pending.ok = false
+        ast::ExprKind.Name => {
+            let name: String = source.spelling(written.kind.text)
+            let found: ?usize = w.find_local(source, name)
+            if found == null {
+                if w.constants.find(name) != null || input.functions.get(name) != null {
+                    w.refused = "a `taskgroup` header that names a constant or a function"
+                    return BodyError.OutsideSlice
+                }
+                try w.unknown_name(source, name, written.start, false, mut diagnostics)
+                pending.ok = false
+            } else if w.decls[found].callback {
+                w.refused = "a `taskgroup` header that names a function value"
+                return BodyError.OutsideSlice
+            } else {
+                let v: checked::ExprId = try w->read_local(
+                    mut out,
+                    source,
+                    input,
+                    found,
+                    written.start,
+                    mut diagnostics,
+                )
+                let t: checked::Type = out.expr(v).type
+                let cap: ?String = input.types.capability(t)
+                if t == checked::ERR {
+                    pending.ok = false
+                } else if cap == null {
+                    diagnostics->add(
+                        source,
+                        arena.expr(g.cap).start,
+                        "taskgroup-header",
+                        "`${name}` is ${diag::an(input.type_text(t))}, and a block's tasks run on a capability: `io`, a `std::Io`, where each task gets a thread, or `cpu`, a `std::Cpu`, where they share a pool",
+                        "write `taskgroup (io) {` with `io: std::Io` among the function's parameters, or `taskgroup (cpu) {` with `cpu: std::Cpu`",
+                    )
+                    pending.ok = false
+                } else {
+                    pending.cpu = cap == "std::Cpu"
+                    pending.cap = w->as_capability(mut out, input, v)
+                }
+            }
+        }
+        _ => {
+            w.refused = "a `taskgroup` header that is an expression"
+            return BodyError.OutsideSlice
+        }
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    let limit: ?ast::ExprRef = g.limit
+    if limit == null {
+        w->open_group(mut out, source, pending, null, diagnostics.items.len())
+        return
+    }
+    // A literal takes `usize`; any other value is its own type, which the
+    // limit's check names.
+    let hint: ?checked::Type
+    if parser::needs_context(limit, arena) {
+        hint = checked::USIZE
+    } else {
+        hint = null
+    }
+    w.frames->push(CheckFrame.GroupLimit{ group: pending })
+    w.frames->push(CheckFrame.Expr{ node: limit, hint: hint, cond: false })
+}
+
+/// `v`, a capability, borrowed as `std::Capability`, the interface every
+/// capability implements.
+fn (w: mut BodyWorkspace)->as_capability(
+    out: mut checked::Bodies,
+    input: BodyInput,
+    v: checked::ExprId,
+) checked::ExprId {
+    let t: checked::Type = out.expr(v).type
+    let i: ?u32 = t.named_index()
+    if i == null {
+        panic("a capability of no named type")
+    }
+    if input.types.row(i).name == "std::Capability" {
+        return v
+    }
+    var iface: ?u32 = null
+    for k in input.types.row(i).implemented {
+        if input.types.row(k).name == "std::Capability" {
+            iface = k
+        }
+    }
+    if iface == null {
+        panic("a capability that doesn't implement `std::Capability`")
+    }
+    return out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(iface),
+            kind: checked::ExprKind.Dyn{ operand: v, table: w->witness(iface, t), borrowed: false },
+            ..
+        },
+    )
+}
+
+/// Take the limit's value `v`: a `usize` that is no literal zero.
+fn (w: mut BodyWorkspace)->group_limit(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingGroup,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    var group: PendingGroup = pending
+    let n: ?ast::ExprRef = pending.node.limit
+    if n == null {
+        panic("a limit's turn without a limit")
+    }
+    let at: u32 = arena.expr(n).start
+    let t: checked::Type = out.expr(v).type
+    var limit: ?checked::ExprId = v
+    if t == checked::ERR {
+        group.ok = false
+    } else if t != checked::USIZE {
+        let fix: String
+        if t.is_int() {
+            fix = "use a `usize`, as in `limit: usize(${source_of(source, arena, n)})` if that count fits"
+        } else {
+            fix = "write a positive count of type `usize`, as in `limit: 8`"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "taskgroup-limit",
+            "the `taskgroup` limit must be a `usize`, not ${diag::an(input.type_text(t))}",
+            own fix,
+        )
+        group.ok = false
+        limit = null
+    } else {
+        let inner: ast::ExprKind = arena.expr(n.strip_parens(arena)).kind
+        match inner {
+            ast::ExprKind.Int => {
+                if inner.c == null && inner.magnitude == 0 {
+                    diagnostics->add(
+                        source,
+                        at,
+                        "taskgroup-limit",
+                        "the `taskgroup` limit is zero, so no task could run",
+                        "use a positive limit, as in `limit: 1`, or omit `limit:` to run without a group cap",
+                    )
+                    group.ok = false
+                    limit = null
+                }
+            }
+            _ => {}
+        }
+    }
+    w->open_group(mut out, source, group, limit, diagnostics.items.len())
+}
+
+/// Declare the block's local and open its block, after its header.
+fn (w: mut BodyWorkspace)->open_group(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    pending: PendingGroup,
+    limit: ?checked::ExprId,
+    errors: usize,
+) {
+    let g: ast::TaskGroup = pending.node
+    let ordinal: u32 = out.next_local().index - w.locals_base
+    // No name reaches it; the existing compiler spells it by ordinal.
+    let local: checked::LocalId = out->add_local(
+        checked::Local{
+            name: out->intern("${ordinal}taskgroup"),
+            type: checked::VOID,
+            group: true,
+            ..
+        },
+    )
+    w.decls->push(
+        LocalDecl{
+            name: null,
+            local: local,
+            type: checked::VOID,
+            start: g.start,
+            line: source.line_col(g.start).line,
+            reads: 1,
+            group: GroupDecl{
+                loops: u32(w.moves.loops.len()),
+                ok: pending.ok,
+                cpu: pending.cpu,
+                cap_value: pending.cap,
+                limit: limit,
+                borrows: u32(w.task_borrows.len()),
+            },
+            ..
+        },
+    )
+    w.open_groups += 1
+    w->open_scope(g.body, Completion.Group{ decl: u32(w.decls.len() - 1) }, errors)
+}
+
+/// End the block of the group on local `gi`, whose statements are `done`:
+/// it is a statement when its header had no error.
+fn (w: mut BodyWorkspace)->end_group(
+    source: diag::Source,
+    base: usize,
+    gi: u32,
+    scope: ScopeState,
+    done: checked::Block,
+) {
+    var parent: ScopeState = w->pop_scope(base)
+    w.decls[usize(gi)].hidden = true
+    w.open_groups -= 1
+    let g: ?GroupDecl = w.decls[usize(gi)].group
+    if g == null {
+        panic("a block's end on no block's local")
+    }
+    w.task_borrows->keep_first(usize(g.borrows))
+    let cap: ?checked::ExprId = g.cap_value
+    if g.ok && cap != null {
+        w.pending->push(
+            checked::Stmt.Group{
+                group: checked::Group{
+                    local: w.decls[usize(gi)].local.index - w.locals_base,
+                    cpu: g.cpu,
+                    cap: cap,
+                    limit: g.limit,
+                    loc: w.loc(source, w.decls[usize(gi)].start),
+                    body: done.stmts,
+                    end: done.end,
+                    ..
+                },
+            },
+        )
+    }
+    parent.tail = scope.fall()
+    w.frames->push(CheckFrame.Scope{ scope: parent })
+}
+
+/// Check the arguments of `call` alone, then give the error `report`.
+/// The block `scope` goes on after them. `value`: the frame below waits for
+/// a value, the error expression.
+fn (w: mut BodyWorkspace)->args_then_report(
+    out: mut checked::Bodies,
+    arena: ast::Arena,
+    call: ast::ExprRef,
+    refusal: own diag::Diagnostic,
+    value: bool,
+    diagnostics: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    match arena.expr(call).kind {
+        ast::ExprKind.Call => {}
+        _ => {
+            w.refused = "a `spawn` of no call by name"
+            return BodyError.OutsideSlice
+        }
+    }
+    let args: []ast::ExprRef = call_args(arena, call)
+    for arg in args {
+        match arena.expr(arg).kind {
+            ast::ExprKind.Give, ast::ExprKind.BorrowMut, ast::ExprKind.NamedArg => {
+                w.refused = "a named, `own` or `mut` argument"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    let held = u32(w.held.len())
+    w.held->push(own refusal)
+    if args.len() == 0 {
+        w.release(held, mut diagnostics)
+        if value {
+            return w->err(mut out)
+        }
+        return null
+    }
+    let alone = AloneArgs{ node: call, next: 0, line: !value, then: AloneThen.Held{ report: held } }
+    w->push_alone(arena, alone, args[0])
+    return null
+}
+
+/// Check the statement `s`, whose `spawn` stands at `place`, in the block
+/// `scope` continues. True when the line goes on to be checked as written,
+/// an assignment whose value is the task's result.
+fn (w: mut BodyWorkspace)->spawn_statement(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    s: ast::Stmt,
+    place: SpawnPlace,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    let sp: ast::ExprRef
+    match s {
+        ast::Stmt.Expr => sp = s.value
+        ast::Stmt.Assign => sp = s.value.value
+        _ => panic("a spawn's line that is no line or assignment")
+    }
+    let call: ast::ExprRef = spawned_call(arena, sp)
+    let at: u32 = arena.expr(sp).start
+    let found: ?u32 = w.inner_group()
+    if found == null {
+        let refusal: diag::Diagnostic = held_error(
+            source,
+            at,
+            "spawn-outside",
+            "`spawn` runs its call on a task of the `taskgroup` block around it, and this line is in none",
+            "open a block around it, `taskgroup (io) {`, whose `}` waits for its tasks; a function that needs tasks opens a block of its own",
+        )
+        w.frames->push(CheckFrame.Scope{ scope: scope })
+        try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
+        return false
+    }
+    let gi: u32 = found
+    for i in (usize(gi) + 1)..<w.decls.len() {
+        let d: LocalDecl = w.decls[i]
+        if !d.hidden && d.name == null && d.group == null {
+            w.refused = "a `spawn` inside a `hold` of its block"
+            return BodyError.OutsideSlice
+        }
+    }
+    let group: ?GroupDecl = w.decls[usize(gi)].group
+    if group == null {
+        panic("a block's local with no block")
+    }
+    let dest: ?u32
+    if place != SpawnPlace.Assign {
+        dest = null
+    } else {
+        let a: ast::Assign
+        match s {
+            ast::Stmt.Assign => a = s.value
+            _ => panic("a spawn written to a place by no assignment")
+        }
+        let target: ast::Expr = arena.expr(a.target.strip_parens(arena))
+        let name: String
+        match target.kind {
+            ast::ExprKind.Name => name = source.spelling(target.kind.text)
+            _ => {
+                w.refused = "a `spawn` that writes other than a name"
+                return BodyError.OutsideSlice
+            }
+        }
+        let local: ?usize = w.find_local(source, name)
+        if local == null {
+            w.refused = "a `spawn` that writes a name no local has"
+            return BodyError.OutsideSlice
+        }
+        let l: LocalDecl = w.decls[local]
+        if u32(local) > gi {
+            let bname: String = w.block_name(gi)
+            let fix: String
+            if a.op == null && l.type != checked::ERR {
+                fix = "declare it above the block, `let ${name}: ${input.type_text(l.type)}`, and use it after the `}`"
+            } else {
+                fix = "move the declaration of `${name}`, with its starting value, above the block, and use it after the `}`"
+            }
+            let refusal: diag::Diagnostic = held_error(
+                source,
+                target.start,
+                "spawn-place",
+                "`${name}` is declared inside ${bname}, and a task's result is written at the `}`, where `${name}` is gone",
+                own fix,
+            )
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
+            return false
+        }
+        // `=` in a loop of the block: the last pass's write would win.
+        if u32(w.moves.loops.len()) > group.loops {
+            if a.op != null {
+                w.refused = "a `spawn` that writes `op=` from a loop of its block"
+                return BodyError.OutsideSlice
+            }
+            let line: u32 = source.line_col(w.innermost_loop()).line
+            let refusal: diag::Diagnostic = held_error(
+                source,
+                target.start,
+                "spawn-place",
+                "this `spawn` is in the loop on line ${line}, inside ${w.block_name(gi)}, so `${name}` would be written once for each pass, at the `}`, and the last write would win",
+                "collect the results in a list declared above the block, `results->push(${source_of(source, arena, sp)})`, and use it after the `}`",
+            )
+            w.frames->push(CheckFrame.Scope{ scope: scope })
+            try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
+            return false
+        }
+        // A write in a branch of the block would borrow its place on that
+        // path alone.
+        let top: bool
+        match scope.resume {
+            Completion.Group => top = scope.resume.decl == gi
+            _ => top = false
+        }
+        if !top {
+            w.refused = "a `spawn` that writes a place from a branch of its block"
+            return BodyError.OutsideSlice
+        }
+        dest = u32(local)
+    }
+    w.task = TaskLine{ spawn_: sp, call: call, at: at, group: gi, place: place, dest: dest, .. }
+    w.task_out = null
+    if place == SpawnPlace.Assign {
+        return true
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.frames->push(CheckFrame.Spawned)
+    w.frames->push(CheckFrame.Expr{ node: sp, hint: null, cond: false })
+    return false
+}
+
+/// The offset of the innermost open loop.
+fn (w: BodyWorkspace).innermost_loop() u32 {
+    let frames: []CheckFrame = w.frames.items()
+    var i: usize = frames.len()
+    for i != 0 {
+        i -= 1
+        let f: CheckFrame = frames[i]
+        match f {
+            CheckFrame.For => return f.state.node.start
+            CheckFrame.LoopCond => return f.state.node.start
+            CheckFrame.Bound => return f.state.node.start
+            _ => {}
+        }
+    }
+    panic("no open loop")
+}
+
+/// `let x = spawn f()`, the local `l`: `x` would end at the `}`, where the
+/// value arrives.
+fn (w: mut BodyWorkspace)->spawn_local(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    scope: ScopeState,
+    l: ast::Local,
+    sp: ast::ExprRef,
+) !BodyError {
+    let call: ast::ExprRef = spawned_call(arena, sp)
+    let at: u32 = arena.expr(sp).start
+    let kind: ast::ExprKind = arena.expr(call).kind
+    match kind {
+        ast::ExprKind.Call => {
+            let callee: ?Callee = input.callees.get(kind.callee.text(source))
+            if callee == null || callee.types.ret == null {
+                w.refused = "`let x = spawn` of other than a function of the file that returns a value"
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {
+            w.refused = "`let x = spawn` of no call by name"
+            return BodyError.OutsideSlice
+        }
+    }
+    w.frames->push(CheckFrame.Scope{ scope: scope })
+    w.frames->push(CheckFrame.SpawnLocal{ decl: l, at: at, spawn_: sp })
+    w.frames->push(CheckFrame.Expr{ node: call, hint: null, cond: false })
+}
+
+/// The call of `let x = spawn f()` checked as `v`: report the line.
+fn (w: BodyWorkspace).spawn_local_end(
+    out: checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    l: ast::Local,
+    at: u32,
+    sp: ast::ExprRef,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let t: checked::Type = out.expr(v).type
+    let ty: String
+    if t != checked::ERR {
+        ty = number_name(t)
+    } else {
+        ty = "T"
+    }
+    if w.inner_group() == null {
+        diagnostics->add(
+            source,
+            at,
+            "spawn-outside",
+            "`spawn` runs its call on a task of the `taskgroup` block around it, and this line is in none",
+            "open a block around it, `taskgroup (io) {`, whose `}` waits for its tasks; a function that needs tasks opens a block of its own",
+        )
+        return
+    }
+    let name: String = l.name.text(source)
+    diagnostics->add(
+        source,
+        at,
+        "spawn-place",
+        "`${name}` would be declared in the block and end at its `}`, where the task's result is written",
+        "declare it above the block with its type, `${keyword_of(l.mutable)} ${name}: ${ty}`, and write `${name} = ${source_of(source, arena, sp)}` here",
+    )
+}
+
+/// Start the `spawn` `e` of the line being checked, running `x_call`; any
+/// other `spawn` stands where none may, and is reported after its call's
+/// arguments, checked alone.
+fn (w: mut BodyWorkspace)->spawn_expression(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    x_call: ast::ExprRef,
+    diagnostics: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let task: ?TaskLine = w.task
+    if task == null || task.spawn_ != e || task.started {
+        let refusal: diag::Diagnostic
+        if task != null {
+            refusal = held_error(
+                source,
+                arena.expr(e).start,
+                "spawn-place",
+                "a line starts one task: this is its second `spawn`",
+                "write each `spawn` on a line of its own, its result to a place of its own",
+            )
+        } else {
+            refusal = held_error(
+                source,
+                arena.expr(e).start,
+                "spawn-place",
+                "a `spawn` stands alone on its line, after `p =` or `p op=` for a place declared above the block, or as the only argument of a `->` method that gives nothing, as `results->push(spawn f(x))`: its result is written there at the `}`",
+                "write the result to a place declared above the block, `p = ${source_of(source, arena, e)}`, and use `p` after the `}`",
+            )
+        }
+        return try w->args_then_report(mut out, arena, x_call, own refusal, true, mut diagnostics)
+    }
+    var started: TaskLine = task
+    started.started = true
+    w.task = started
+    let call: ast::ExprRef = x_call.strip_parens(arena)
+    let declared_fix: String = "spawn a call of a declared function, by its name, as `spawn handle(x)`"
+    let kind: ast::ExprKind = arena.expr(call).kind
+    match kind {
+        ast::ExprKind.Call => {
+            let name: String = kind.callee.text(source)
+            let local: ?usize = w.find_local(source, name)
+            if local != null {
+                let what: String
+                if w.decls[local].param {
+                    what = "a parameter"
+                } else {
+                    what = "a local"
+                }
+                let refusal: diag::Diagnostic = held_error(
+                    source,
+                    kind.callee.start,
+                    "spawn-callee",
+                    "`${name}` is ${what} that holds a function value, and a task calls a declared function by its name, so the `spawn` line shows everything the task reaches",
+                    declared_fix.clone(),
+                )
+                return try w->args_then_report(
+                    mut out,
+                    arena,
+                    call,
+                    own refusal,
+                    true,
+                    mut diagnostics,
+                )
+            }
+            if names_no_function(name) || input.record_named(name) != null {
+                let refusal: diag::Diagnostic = held_error(
+                    source,
+                    kind.callee.start,
+                    "spawn-callee",
+                    "`${source_of(source, arena, call)}` makes a value, and a task is a call of a declared function",
+                    declared_fix.clone(),
+                )
+                return try w->args_then_report(
+                    mut out,
+                    arena,
+                    call,
+                    own refusal,
+                    true,
+                    mut diagnostics,
+                )
+            }
+            started.call = call
+            w.task = started
+            let start: CallStart = try w->call_head(
+                mut out,
+                source,
+                arena,
+                input,
+                call,
+                null,
+                false,
+                mut diagnostics,
+            )
+            var value: ?checked::ExprId = null
+            try w->call_started(
+                mut out,
+                source,
+                arena,
+                0,
+                input,
+                call,
+                start,
+                null,
+                false,
+                mut value,
+                mut diagnostics,
+            )
+            return value
+        }
+        ast::ExprKind.Anon => {
+            diagnostics->add(
+                source,
+                arena.expr(call).start,
+                "spawn-callee",
+                "an anonymous function can't run as a task: a task reaches only the arguments on its `spawn` line, and an anonymous function reads the names around it",
+                "declare a function at the top level with its body, which takes what it reads as parameters, and spawn a call of it, as `spawn handle(x)`",
+            )
+            return w->err(mut out)
+        }
+        _ => {
+            w.refused = "a `spawn` of other than a call by name"
+            return BodyError.OutsideSlice
+        }
+    }
+}
+
+/// Whether `node` is the call of the `spawn` being checked.
+fn (w: BodyWorkspace).is_task(node: ast::ExprRef) bool {
+    let task: ?TaskLine = w.task
+    return task != null && task.started && task.call == node
+}
+
+/// The task result of the `spawn` whose call `made`, of `target`, checked:
+/// the call waits for the line's statement.
+fn (w: mut BodyWorkspace)->task_result(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    target: CallRef,
+    made: checked::Call,
+    diagnostics: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let task: ?TaskLine = w.task
+    if task == null {
+        panic("a task's call with no `spawn`")
+    }
+    for k in target.skipped()..<input.formal_count(source, arena, node, target) {
+        if input.function_type(input.formal(source, arena, node, target, k).type) != null {
+            w.refused = "a `spawn` of a function that takes a function value"
+            return BodyError.OutsideSlice
+        }
+        // The existing compiler reports a task given an interface value:
+        // `thread-bound` unless the interface extends `std::AnyThread`, and
+        // `not-built` for a record borrowed as one on the line.
+        if input.interface_of(input.formal(source, arena, node, target, k).type) != null {
+            w.refused = "a `spawn` of a function that takes an interface value"
+            return BodyError.OutsideSlice
+        }
+    }
+    let ret: ?checked::Type = input.result_of(source, arena, node, target)
+    if task.place != SpawnPlace.Line && ret == null {
+        diagnostics->add(
+            source,
+            task.at,
+            "spawn-result",
+            "`${input.call_name(source, arena, node, target)}` gives nothing, so there is no result to write at the `}`",
+            "write `spawn ${source_of(source, arena, task.call)}` on a line of its own",
+        )
+        return w->err(mut out)
+    }
+    // Lowering reads the result's type off the task's call.
+    var call: checked::Call = made
+    call.facts_result = ret
+    w.task_out = TaskOut{ call: call, ret: ret }
+    let gives: checked::Type
+    if ret != null {
+        gives = ret
+    } else {
+        gives = checked::VOID
+    }
+    return out->add_expr(
+        checked::Expr{ type: gives, kind: checked::ExprKind.TaskResult{ value: false }, .. },
+    )
+}
+
+/// The `spawn` alone on its line, its task result `v`: a call that gives a
+/// value would lose it.
+fn (w: mut BodyWorkspace)->spawned_line(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    v: checked::ExprId,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let task: ?TaskLine = w.task
+    let done: ?TaskOut = w.task_out
+    w.task = null
+    w.task_out = null
+    if task == null || done == null || out.expr(v).type == checked::ERR {
+        return
+    }
+    let ret: ?checked::Type = done.ret
+    if ret != null {
+        let t: String = number_name(ret)
+        let line: String = source_of(source, arena, task.spawn_)
+        diagnostics->add(
+            source,
+            task.at,
+            "spawn-result",
+            "`${callee_text(source, arena, task.call)}` returns ${diag::an(t)}, and a `spawn` alone on its line would lose it",
+            "write it to a place declared above the block, `let r: ${t}`, as `r = ${line}`, or into a list, `results->push(${line})`",
+        )
+        return
+    }
+    w->append(base, w.spawn_row(mut out, source, task, done, null))
+}
+
+/// The statement of a `spawn` whose task is `done` and whose write at the
+/// `}` is `write`.
+fn (w: BodyWorkspace).spawn_row(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    task: TaskLine,
+    done: TaskOut,
+    write: ?checked::StmtId,
+) checked::Stmt {
+    var none = List<bool>.new()
+    for _ in 0..<done.call.args.count {
+        none->push(false)
+    }
+    return checked::Stmt.Spawn{
+        spawn_: checked::Spawn{
+            group: w.decls[usize(task.group)].local.index - w.locals_base,
+            call: done.call,
+            given: out->add_flags(none),
+            caps: out->add_flags(none),
+            loc: w.loc(source, task.at),
+            write: write,
+            slots: out->add_items([]),
+            ..
+        },
+    }
+}
+
+/// The `spawn` written to a place, `assign` the write its block's `}`
+/// makes: the place is borrowed by the block's tasks until then.
+fn (w: mut BodyWorkspace)->spawn_written(
+    out: mut checked::Bodies,
+    source: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    task: TaskLine,
+    target: ast::ExprRef,
+    assign: checked::Assign,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    let done: ?TaskOut = w.task_out
+    w.task_out = null
+    let dest: ?u32 = task.dest
+    if done == null || dest == null {
+        return
+    }
+    // A place among its own call's arguments: `x = spawn f(x)`.
+    let place: String = source_of(source, arena, target.strip_parens(arena))
+    for arg in call_args(arena, task.call) {
+        let inner: ast::Expr = arena.expr(arg.strip_parens(arena))
+        match inner.kind {
+            ast::ExprKind.Name => {
+                if w.find_local(source, source.spelling(inner.kind.text)) == usize(dest) {
+                    diagnostics->add(
+                        source,
+                        arena.expr(arg).start,
+                        "spawn-place",
+                        "`${source_of(source, arena, arg.strip_parens(arena))}` is given to the task, and is also the place its result is written to at the `}`",
+                        "write the result to another place, declared above the block, and assign `${place}` from it after the `}`",
+                    )
+                    return
+                }
+            }
+            _ => {}
+        }
+    }
+    let write: checked::StmtId = out->add_stmt(checked::Stmt.Assign{ assign: assign })
+    w->append(base, w.spawn_row(mut out, source, task, done, write))
+    let call: ast::Expr = arena.expr(task.call)
+    let arg: ast::Expr = arena.expr(target.strip_parens(arena))
+    w.task_borrows->push(
+        TaskBorrow{
+            group: task.group,
+            decl: dest,
+            at: task.at,
+            call: checked::Span{ start: call.start, end: call.end },
+            arg: checked::Span{ start: arg.start, end: arg.end },
+        },
+    )
+}
+
+/// Report a use at `at` of local `decl` that meets what the tasks of an
+/// open block borrow: a change, `how`, or a read. The write a `spawn` on
+/// the line makes, at its block's `}`, meets none of that block's
+/// (`skip`). True when it met one.
+fn (w: mut BodyWorkspace)->borrow_met(
+    source: diag::Source,
+    decl: usize,
+    at: u32,
+    how: ?String,
+    skip: ?u32,
+    diagnostics: mut diag::DiagnosticList,
+) bool {
+    if w.moves.dead {
+        return false
+    }
+    for b in w.task_borrows {
+        if usize(b.decl) != decl || (skip != null && b.group == skip) {
+            continue
+        }
+        for r in w.borrows_reported {
+            if r == at {
+                return true
+            }
+        }
+        w.borrows_reported->push(at)
+        let name: String = local_name(source, w.decls[decl])
+        let line: u32 = source.line_col(b.at).line
+        let arg: String = source.text[usize(b.arg.start)..<usize(b.arg.end)].clone()
+        let what: String
+        if arg != name {
+            what = "`${arg}`"
+        } else {
+            what = "it"
+        }
+        var done: String = "read"
+        let fix: String
+        if how == null {
+            fix = "read it after the `}`, or before the `spawn` on line ${line}"
+        } else {
+            done = how.clone()
+            fix = "make the change after the `}`, or before the `spawn` on line ${line}; a second result goes to a place of its own"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "borrowed-by-task",
+            "`${name}` can't be ${done} here: the `spawn` on line ${line} writes ${what} at the `}` of ${w.block_name(b.group)}, the result of `${source.text[usize(b.call.start)..<usize(b.call.end)]}`, and nothing looks at it before then",
+            own fix,
+        )
+        return true
+    }
+    return false
+}

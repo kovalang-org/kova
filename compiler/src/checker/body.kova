@@ -129,6 +129,8 @@ struct LocalDecl {
     item: ?LoopItem = null,
     /// A parameter of a function type, which is only called.
     callback: bool = false,
+    /// The local that stands for a `taskgroup` block, which no name reaches.
+    group: ?GroupDecl = null,
 }
 
 /// A block's statements so far: the pending rows from `base` up.
@@ -194,6 +196,10 @@ enum Completion {
     MatchArm,
     /// A pass of the loop below.
     Pass,
+    /// The block of the `taskgroup` on local `decl`.
+    Group {
+        decl: u32,
+    },
 }
 
 /// A block's statements from `next`. `restore` is the local count to hide
@@ -421,6 +427,18 @@ enum CheckFrame {
     Items {
         state: ForState,
     },
+    /// A `taskgroup` header waiting for its limit's value.
+    GroupLimit {
+        group: PendingGroup,
+    },
+    /// The `spawn` alone on its line waiting for its task result.
+    Spawned,
+    /// `let x = spawn f()` waiting for the call's value.
+    SpawnLocal {
+        decl: ast::Local,
+        at: u32,
+        spawn_: ast::ExprRef,
+    },
 }
 
 /// The largest frame, a scope, is about sixteen words.
@@ -509,6 +527,16 @@ pub struct BodyWorkspace {
     dead_arms: List<u32> = List<u32>.new(),
     /// The statements of the body being checked.
     body_stmts: ast::Stmts = ast::Stmts{ .. },
+    /// The `spawn` of the statement being checked, and its task's call once
+    /// checked.
+    task: ?TaskLine = null,
+    task_out: ?TaskOut = null,
+    /// How many `taskgroup` blocks are open.
+    open_groups: u32 = 0,
+    /// What the tasks of the open blocks borrow, outermost first.
+    task_borrows: List<TaskBorrow> = List<TaskBorrow>.new(),
+    /// The offsets of the uses reported for meeting a task's borrow.
+    borrows_reported: List<u32> = List<u32>.new(),
     /// What the last check met outside the slice.
     pub refused: String = "",
 }
@@ -565,6 +593,11 @@ fn (w: mut BodyWorkspace)->reset() {
     w.views->reset()
     w.fold->reset()
     w.dead_arms->clear()
+    w.task = null
+    w.task_out = null
+    w.open_groups = 0
+    w.task_borrows->clear()
+    w.borrows_reported->clear()
     w.refused = ""
     w.held->clear()
     w.c_used->clear()
@@ -802,6 +835,7 @@ fn (w: mut BodyWorkspace)->walk(
                 // A read-only parameter of a record views what the caller
                 // owns; one of a function type is only called.
                 let ty: checked::Type = input.params[i]
+                let cap: ?String = input.types.capability(ty)
                 if (
                     !input.local_type(ty)
                     && input.function_type(ty) == null
@@ -809,8 +843,9 @@ fn (w: mut BodyWorkspace)->walk(
                     && input.interface_of(ty) == null
                     && !input.scalar_slice(ty)
                     && ty != checked::STRING
+                    && (cap == null || cap == "std::Capability")
                 ) {
-                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s or a record of plain data or that moves"
+                    w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum whose variants hold nothing, an interface of the file, a slice of numbers or `bool`s or a record of plain data or that moves"
                     return BodyError.OutsideSlice
                 }
                 try w->declare(
@@ -900,7 +935,43 @@ fn (w: mut BodyWorkspace)->statement(
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     var scope: ScopeState = rest
+    let place: ?SpawnPlace = try w->spawn_site(arena, stmt)
+    if place != null {
+        let goes_on: bool = try w->spawn_statement(
+            mut out,
+            source,
+            arena,
+            input,
+            rest,
+            stmt,
+            place,
+            mut diagnostics,
+        )
+        if !goes_on {
+            return
+        }
+    }
+    if w.open_groups != 0 {
+        match stmt {
+            ast::Stmt.Ret, ast::Stmt.Break, ast::Stmt.Continue => {
+                w.refused = "a `return`, `break` or `continue` in a `taskgroup` block"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
     match stmt {
+        ast::Stmt.Taskgroup => {
+            try w->taskgroup_statement(
+                mut out,
+                source,
+                arena,
+                input,
+                scope,
+                stmt.value,
+                mut diagnostics,
+            )
+        }
         ast::Stmt.Ret => {
             let r: ast::Return = stmt.value
             if r.go_more.len() != 0 {
@@ -1042,6 +1113,15 @@ fn (w: mut BodyWorkspace)->statement(
             if value == null || l.place != null || l.pull {
                 w.refused = "a local without a value, of a place, or pulled"
                 return BodyError.OutsideSlice
+            }
+            let spawned: ?ast::ExprRef = spawn_of(arena, value)
+            if spawned != null && l.go == null {
+                if spawned != value {
+                    w.refused = "`try spawn`"
+                    return BodyError.OutsideSlice
+                }
+                try w->spawn_local(source, arena, input, scope, l, spawned)
+                return
             }
             let short: ?u32
             let go: ?ast::Ref<ast::Go> = l.go
@@ -1477,6 +1557,9 @@ fn (w: mut BodyWorkspace)->resume(
         }
         CheckFrame.Assign => {
             let a: PendingAssign = frame.assign
+            // The `spawn` whose result the assignment writes at its block's `}`.
+            let task: ?TaskLine = w.task
+            w.task = null
             let l: LocalDecl = w.decls[usize(a.decl)]
             w.decls[usize(a.decl)].writes += 1
             let name: String = local_name(source, l)
@@ -1522,7 +1605,16 @@ fn (w: mut BodyWorkspace)->resume(
                 }
                 try w->move_out(mut out, source, arena, input, taken, v, mut diagnostics)
             }
-            w->end_views(usize(a.decl), a.target, How.Assigned)
+            let skip: ?u32
+            if task != null {
+                skip = task.group
+            } else {
+                skip = null
+            }
+            // A change to what a task borrows ends no view: it is the error.
+            if !w->borrow_met(source, usize(a.decl), a.target, "assigned", skip, mut diagnostics) {
+                w->end_views(usize(a.decl), a.target, How.Assigned)
+            }
             if a.op == null {
                 // The local holds the new value on this path.
                 if !w.moves.dead {
@@ -1563,7 +1655,36 @@ fn (w: mut BodyWorkspace)->resume(
                 func: func,
                 ..
             }
+            if task != null {
+                w->spawn_written(
+                    mut out,
+                    source,
+                    arena,
+                    base,
+                    task,
+                    a.place,
+                    assign,
+                    mut diagnostics,
+                )
+                return
+            }
             w->append(base, checked::Stmt.Assign{ assign: assign })
+        }
+        CheckFrame.GroupLimit => {
+            w->group_limit(mut out, source, arena, input, frame.group, v, mut diagnostics)
+        }
+        CheckFrame.Spawned => w->spawned_line(mut out, source, arena, base, v, mut diagnostics)
+        CheckFrame.SpawnLocal => {
+            w.spawn_local_end(
+                out,
+                source,
+                arena,
+                frame.decl,
+                frame.at,
+                frame.spawn_,
+                v,
+                mut diagnostics,
+            )
         }
         CheckFrame.Discard => {
             // A call the value runs is kept; else the line goes.
@@ -1684,6 +1805,7 @@ fn (w: mut BodyWorkspace)->finish(
             w->match_arm_ended(mut out, source, arena, base, scope, done, diagnostics.items.len())
         }
         Completion.Pass => try w->end_loop(source, base, input, done, mut diagnostics)
+        Completion.Group => w->end_group(source, base, scope.resume.decl, scope, done)
     }
     return null
 }
@@ -1839,7 +1961,32 @@ fn (w: mut BodyWorkspace)->declare(
     } else {
         what = "local"
     }
-    if checked::Type.from_name(name) != null {
+    let cap: ?String = input.types.capability(ty)
+    if cap != null {
+        // A capability's name is required: `io`, or `io_` and a suffix.
+        let word: String
+        if cap == "std::Cpu" {
+            word = "cpu"
+        } else {
+            word = "io"
+        }
+        let have: ?String = ast::capability_word(name)
+        if have == null || have != word {
+            let fix: String
+            if param {
+                fix = "rename it `${word}`"
+            } else {
+                fix = "use `${word}` itself, or rename this one `${word}_` and a suffix, as `${word}_main`"
+            }
+            diagnostics->add(
+                source,
+                written.start,
+                "capability-name",
+                "`${name}` holds ${diag::an(cap)}, a capability, so it is named `${word}`, or `${word}_` and a suffix: a reader sees by the name what a call can reach",
+                own fix,
+            )
+        }
+    } else if checked::Type.from_name(name) != null {
         diagnostics->add(
             source,
             written.start,
@@ -2290,15 +2437,13 @@ fn scalar_type_name(ty: checked::Type) String!BodyError {
     return number_name(ty)
 }
 
-/// The name of `ty`, a scalar or a record, enum or interface of the
-/// package, as the source writes it.
+/// The name of `ty` as the source writes it.
 fn (input: BodyInput).type_text(ty: checked::Type) String {
-    if (
-        input.record_row(ty) != null || input.enum_row(ty) != null || input.interface_of(ty) != null
-    ) {
-        return input.types.type_name(ty)
+    let builtin: ?String = builtin_name(ty)
+    if builtin != null {
+        return builtin
     }
-    return number_name(ty)
+    return input.types.type_name(ty)
 }
 
 fn scalar(ty: checked::Type) bool {
