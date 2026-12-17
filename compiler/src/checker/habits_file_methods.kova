@@ -1,0 +1,207 @@
+//! Operations on open files: stream direction and ownership determine the
+//! advice. These rows intentionally do not evaluate the supplied arguments.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+enum FileHandle implements std::Equality {
+    Reader,
+    Writer,
+    Random,
+}
+
+fn (types: TypeStore).file_handle(t: checked::Type) ?FileHandle {
+    let k: ?u32 = t.named_index()
+    if k == null || t.is_optional() || t.is_union() || t.depth() != 0 {
+        return null
+    }
+    let row: TypeRow = types.row(k)
+    if !row.src.in_std() {
+        return null
+    }
+    match row.name {
+        "fs::FileReader" => return FileHandle.Reader
+        "fs::FileWriter" => return FileHandle.Writer
+        "fs::RandomAccessFile" => return FileHandle.Random
+        _ => return null
+    }
+}
+
+fn (w: mut BodyWorkspace)->file_method_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    handle: FileHandle,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let args: []ast::ExprRef = arena.operands.get(kind.args)
+            let x: String = source_of(src, arena, kind.object)
+            let name: String = kind.name.text(src)
+            let ty: String
+            match handle {
+                FileHandle.Reader => ty = "FileReader"
+                FileHandle.Writer => ty = "FileWriter"
+                FileHandle.Random => ty = "RandomAccessFile"
+            }
+            let fs: FixModule = input.scope.fix_module(input.modules, "std::fs")
+            let shown: String = "${fs.name}::${ty}"
+            let m = MethodSite{
+                name: kind.name,
+                node: node,
+                receiver: x.clone(),
+                type_name: shown.clone(),
+                missing: "`${shown}` has no function `${name}`",
+            }
+            let error: ?diag::Diagnostic = try w->file_method_report(
+                src,
+                arena,
+                input,
+                m,
+                args,
+                handle,
+            )
+            if error == null {
+                return null
+            }
+            diags.items->push(own error)
+            return CallStart.Failed
+        }
+        _ => panic("a file habit on something that is not a method call")
+    }
+}
+
+fn (w: mut BodyWorkspace)->file_method_report(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    m: MethodSite,
+    args: []ast::ExprRef,
+    handle: FileHandle,
+) ?diag::Diagnostic!BodyError {
+    let name: String = m.name.text(src)
+    let x: String = m.receiver
+    let reader: bool = handle == FileHandle.Reader
+    let random: bool = handle == FileHandle.Random
+    let writer: bool = handle == FileHandle.Writer
+    let job: ?FileJob = file_job(name)
+    if job == FileJob.Close {
+        return habit_error(
+            src,
+            m.name.start,
+            "close",
+            "there is no `${m.type_name}.${name}`: ${FileJob.Close.why()}",
+            file_close_words(x, !reader),
+        )
+    }
+    let why: String
+    let words: String
+    var replacement: ?String = null
+    if parser::eql_loose(name, "seek") || parser::eql_loose(name, "lseek") {
+        why = "random access takes an offset at each call, not a shared file position"
+        if writer {
+            words = "open an `fs::RandomAccessFile` instead, and give each write its offset: `file->write_at(offset, bytes, io)`"
+        } else {
+            words = "give the offset to each read: `${x}.read_exact_at(offset, mut buf, io)`"
+        }
+    } else if parser::eql_loose(name, "readat") || parser::eql_loose(name, "pread") {
+        why = "a positional read fills the buffer or returns an error"
+        if writer {
+            words = "open an `fs::FileReader` or an `fs::RandomAccessFile`, and call `file.read_exact_at(offset, mut buf, io)`"
+        } else {
+            words = "write `${x}.read_exact_at(offset, mut buf, io)`; it fills the buffer or fails with `UnexpectedEof` at an early end"
+            if args.len() == 3 {
+                match arena.expr(args[0]).kind {
+                    ast::ExprKind.BorrowMut => {
+                        replacement = "${x}.read_exact_at(${source_of(src, arena, args[1])}, ${source_of(src, arena, args[0])}, ${source_of(src, arena, args[2])})"
+                    }
+                    _ => {}
+                }
+            }
+        }
+    } else if (
+        parser::eql_loose(name, "setlen")
+        || parser::eql_loose(name, "truncate")
+        || parser::eql_loose(name, "setsize")
+    ) {
+        why = "resizing acts on an open `fs::RandomAccessFile`, cutting its tail or extending it with zeros"
+        if random {
+            words = "write `${x}->set_size(size, io)`"
+            if args.len() == 2 {
+                replacement = "${x}->set_size(${source_of(src, arena, args[0])}, ${source_of(src, arena, args[1])})"
+            }
+        } else {
+            words = "open an `fs::RandomAccessFile` and write `file->set_size(size, io)`"
+        }
+    } else if parser::eql_loose(name, "writeat") || parser::eql_loose(name, "pwrite") {
+        why = "writing at offsets is a job for an `fs::RandomAccessFile`"
+        if random {
+            words = "write `${x}->write_at(offset, bytes, io)`"
+        } else {
+            words = "open an `fs::RandomAccessFile` and write `file->write_at(offset, bytes, io)`"
+        }
+    } else if parser::eql_loose(name, "metadata") || parser::eql_loose(name, "fstat") {
+        why = "the metadata comes from the open file, even if its name now leads elsewhere"
+        words = "write `${x}.stat(io)`"
+        if args.len() == 1 {
+            replacement = "${x}.stat(${source_of(src, arena, args[0])})"
+        }
+    } else if job == FileJob.Read && reader {
+        if !w.has_named_io(src, input) {
+            w.refused = "a reader method whose edit must declare and pass `io`"
+            return BodyError.OutsideSlice
+        }
+        return try w->file_method_edit(
+            src,
+            arena,
+            input.scope,
+            m,
+            "`fs::FileReader` has no function `${name}`: it reads the rest of the file with `read_all`",
+            "${x}->read_all(1024 * 1024, io)",
+        )
+    } else if job == FileJob.Read && writer {
+        return habit_error(
+            src,
+            m.name.start,
+            "unknown-function",
+            "`fs::FileWriter` has no function `${name}`: an `fs::FileWriter` is a file opened to write, and one to read is an `fs::FileReader`",
+            "open the file to read: `var from = try fs::FileReader.open(path, io)`, then `let text = try from->read_all(1024 * 1024, io)`",
+        )
+    } else if job == FileJob.Write && reader {
+        return habit_error(
+            src,
+            m.name.start,
+            "unknown-function",
+            "`fs::FileReader` has no function `${name}`: an `fs::FileReader` is a file opened to read, and one to write is an `fs::FileWriter`",
+            "open the file to write: `var to = try fs::FileWriter.open(path, fs::IfExists.Truncate, io)`, then `try to->write(bytes, io)`",
+        )
+    } else {
+        return null
+    }
+    let message: String = "${m.missing}: ${why}"
+    if replacement != null {
+        return try w->file_method_edit(src, arena, input.scope, m, message, replacement)
+    }
+    return habit_error(src, m.name.start, "unknown-function", message, words)
+}
+
+fn (w: mut BodyWorkspace)->file_method_edit(
+    src: diag::Source,
+    arena: ast::Arena,
+    scope: FileScope,
+    m: MethodSite,
+    message: String,
+    text: String,
+) diag::Diagnostic!BodyError {
+    try w->habit_edit_here(arena, m.node)
+    var fix: HabitFix = HabitFix.whole(src, arena, m.node, text)
+    let span: ast::Expr = arena.expr(m.node)
+    fix->remove_unused_import(src, scope, span.start, span.end, text)
+    return m.with_fix(src, "unknown-function", message, own fix, "")
+}

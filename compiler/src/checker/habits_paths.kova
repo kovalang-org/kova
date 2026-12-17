@@ -1,0 +1,289 @@
+//! Joins are lexical. Existence and metadata ask the disk and use checked
+//! capability arguments, not a parameter's spelling or position.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::lexer
+import kova_selfhost::parser
+
+fn (w: mut BodyWorkspace)->path_habit_call(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    job: FileJob,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    // The internal `std::os` module is not a program's Go or Python `os`.
+    let foreign_os: bool = s.module == "std::os" && job != FileJob.Join && job != FileJob.PathValue
+    let at: u32
+    let missing: String
+    if foreign_os || job == FileJob.PathValue {
+        at = s.at
+        missing = "there is no `${s.what()}`"
+    } else {
+        at = s.missing_at()
+        missing = s.missing()
+    }
+    return try w->start_path_habit(
+        src,
+        arena,
+        input,
+        s.node,
+        job,
+        null,
+        args,
+        line,
+        at,
+        missing,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->path_habit_method(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) ?CallStart!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let name: String = kind.name.text(src)
+            let args: []ast::ExprRef = arena.operands.get(kind.args)
+            let job: ?FileJob
+            if name == "join" && args.len() == 1 && w.written_path(src, arena, args[0]) {
+                job = FileJob.Join
+            } else if parser::is_one_of(
+                name,
+                ["exists", "try_exists", "metadata", "stat", "lstat", "symlink_metadata"],
+            ) {
+                job = disk_job(name)
+            } else {
+                return null
+            }
+            if job == null {
+                panic("a path method with no disk job")
+            }
+            return try w->start_path_habit(
+                src,
+                arena,
+                input,
+                node,
+                job,
+                kind.object,
+                args,
+                line,
+                kind.name.start,
+                "a `String` has no `${name}()`",
+                mut diags,
+            )
+        }
+        _ => panic("a path method habit on something that is not a method")
+    }
+}
+
+/// `p.join(b)` is a path habit only for a written String, not Python's
+/// `separator.join(items)`. As in the reference this is a syntactic test.
+fn (w: BodyWorkspace).written_path(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) bool {
+    let kind: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.String, ast::ExprKind.Interp => return true
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(src, src.spelling(kind.text))
+            return local != null && w.decls[local].type == checked::STRING
+        }
+        _ => return false
+    }
+}
+
+fn (w: mut BodyWorkspace)->start_path_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    job: FileJob,
+    base: ?ast::ExprRef,
+    args: []ast::ExprRef,
+    line: bool,
+    at: u32,
+    missing: String,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let error: diag::Diagnostic = habit_error(
+        src,
+        at,
+        "unknown-function",
+        "${missing}: ${job.why()}",
+        "",
+    )
+    return try w->start_file_check(
+        src,
+        arena,
+        input,
+        node,
+        args,
+        line,
+        FileHabitCheck{ job: job, path: base, .. },
+        own error,
+        mut diags,
+    )
+}
+
+fn (w: mut BodyWorkspace)->lexical_path_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    args: []ast::ExprRef,
+    check: FileHabitCheck,
+    diagnostic: mut diag::Diagnostic,
+) !BodyError {
+    let text: String
+    var note: String = ""
+    if check.job == FileJob.PathValue {
+        text = file_argument(src, arena, args, 0) ?? "p"
+    } else {
+        let base: ?ast::ExprRef = check.path
+        if base == null && args.len() < 2 {
+            diagnostic.fix = "write `\"\${a}/\${b}\"`, or `path::resolve(b, a)` where `b` may be absolute"
+            return
+        }
+        var parts: String = "\""
+        if base != null {
+            parts->append(path_part(src, arena, base))
+            parts->append("/")
+        }
+        for i, arg in args {
+            if i > 0 {
+                parts->append("/")
+            }
+            parts->append(path_part(src, arena, arg))
+        }
+        parts->append("\"")
+        text = own parts
+        if base != null || args.len() == 2 {
+            let second: ast::ExprRef = args[args.len() - 1].strip_parens(arena)
+            match arena.expr(second).kind {
+                ast::ExprKind.String => {}
+                _ => {
+                    let a: String
+                    if base != null {
+                        a = source_of(src, arena, base)
+                    } else {
+                        a = file_argument(src, arena, args, 0) ?? "a"
+                    }
+                    let b: String = file_argument(src, arena, args, args.len() - 1) ?? "b"
+                    note = ", or `path::resolve(${b}, ${a})` where `${b}` may be absolute"
+                }
+            }
+        }
+    }
+    try w->habit_edit_here(arena, node)
+    var fix: HabitFix = HabitFix.whole(src, arena, node, text)
+    fix.words->append(note)
+    let span: ast::Expr = arena.expr(node)
+    fix->remove_unused_import(src, input.scope, span.start, span.end, text)
+    diagnostic.fix = own fix.words
+    diagnostic.edit = own fix.edit
+}
+
+fn path_part(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) String {
+    let inner: ast::ExprRef = arg.strip_parens(arena)
+    let text: String = source_of(src, arena, inner)
+    match arena.expr(inner).kind {
+        ast::ExprKind.String, ast::ExprKind.Interp => {
+            if text.starts_with("\"") && lexer::quote_width(text, 0) == 1 {
+                return text[1..<(text.len() - 1)].clone()
+            }
+        }
+        _ => {}
+    }
+    return "\${${text}}"
+}
+
+fn (w: mut BodyWorkspace)->disk_path_fix(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    site: AloneArgs,
+    check: FileHabitCheck,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    var diagnostic: diag::Diagnostic = own error
+    let fs: FixModule = input.scope.fix_module(input.modules, "std::fs")
+    let path: ?ast::ExprRef = check.path
+    let cap: ?ast::ExprRef = check.io
+    let name: String
+    if check.job == FileJob.Lstat {
+        name = "lstat"
+    } else {
+        name = "stat"
+    }
+    let exists: bool = check.job == FileJob.Exists
+    if path == null && !exists {
+        let hint: String = fs.hint()
+        if cap == null && !w.has_named_io(src, input) {
+            w.refused = "metadata advice that must declare and pass `io`"
+            return BodyError.OutsideSlice
+        }
+        diagnostic.fix = "write `${fs.name}::${name}(p, io)`${hint}"
+        return diagnostic
+    }
+    if (
+        cap == null
+        && !w.has_named_io(src, input)
+        && (w.main_io_at == null || w.find_local(src, "io") != null)
+    ) {
+        w.refused = "a disk path fix that must find or pass `io` beyond the entry point"
+        return BodyError.OutsideSlice
+    }
+    var on_line: bool = site.line
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, site.node)
+    if parent != null {
+        match parent {
+            CheckFrame.Ret => on_line = true
+            CheckFrame.TryLine => {
+                w.refused = "a disk path fix inside an existing `try`"
+                return BodyError.OutsideSlice
+            }
+            _ => {}
+        }
+    }
+    let leads: bool = exists || on_line
+    let passes: bool = input.passes_io(input.result)
+    let add_result: bool = leads && !passes && w.can_add_main_io_result(input.result)
+    if leads && !passes && !add_result {
+        w.refused = "a disk path habit whose fix must change the error result or test the error"
+        return BodyError.OutsideSlice
+    }
+    let capability: String
+    if cap != null {
+        capability = source_of(src, arena, cap)
+    } else {
+        capability = "io"
+    }
+    let p: String
+    if path != null {
+        p = source_of(src, arena, path)
+    } else {
+        p = "p"
+    }
+    var text: String = "${fs.name}::${name}(${p}, ${capability})"
+    if exists {
+        text = "try ${text} != null"
+    } else if on_line {
+        text = "try ${text}"
+    }
+    try w->habit_edit_here(arena, site.node)
+    var fix: HabitFix = HabitFix.whole(src, arena, site.node, text)
+    if path == null {
+        fix.edit->clear()
+    }
+    return try w->habit_io_fix(src, input, own fix, "", fs, cap == null, add_result, own diagnostic)
+}

@@ -393,16 +393,10 @@ fn (w: mut BodyWorkspace)->process_io_fix(
     line: bool,
     error: own diag::Diagnostic,
 ) diag::Diagnostic!BodyError {
-    var diagnostic: diag::Diagnostic = own error
     let leads: bool = fallible && (line || w.process_leads_value(node))
     let passes: bool = leads && input.passes_io(input.result)
     let result: ?checked::Type = input.result
-    let add_result: bool = (
-        leads
-        && !passes
-        && w.main_result_span != null
-        && (result == null || !result.base().is_union())
-    )
+    let add_result: bool = leads && !passes && w.can_add_main_io_result(result)
     if (
         leads
         && !passes
@@ -418,6 +412,34 @@ fn (w: mut BodyWorkspace)->process_io_fix(
     } else {
         lead = ""
     }
+    let fix: HabitFix = HabitFix.whole(src, arena, node, "${lead}${text}")
+    return try w->habit_io_fix(src, input, own fix, extra, bind, needs_io, add_result, own error)
+}
+
+fn (w: BodyWorkspace).has_named_io(src: diag::Source, input: BodyInput) bool {
+    let local: ?usize = w.find_local(src, "io")
+    return local != null && input.types.capability(w.decls[local].type) == "std::Io"
+}
+
+fn (w: BodyWorkspace).can_add_main_io_result(result: ?checked::Type) bool {
+    return w.main_result_span != null && (result == null || !result.base().is_union())
+}
+
+/// Combine the replacement with entry-point changes and a single import
+/// piece. The caller decides whether the replacement passes an error up.
+fn (w: mut BodyWorkspace)->habit_io_fix(
+    src: diag::Source,
+    input: BodyInput,
+    fix: own HabitFix,
+    extra: String,
+    bind: FixModule,
+    needs_io: bool,
+    add_result: bool,
+    error: own diag::Diagnostic,
+) diag::Diagnostic!BodyError {
+    var diagnostic: diag::Diagnostic = own error
+    var replacement: HabitFix = own fix
+    let result: ?checked::Type = input.result
     var header = List<diag::Piece>.new()
     var return_note = ""
     let ret_text: String
@@ -445,10 +467,14 @@ fn (w: mut BodyWorkspace)->process_io_fix(
         ret_text = ""
     }
     var note: String = extra.clone()
-    var replacement: HabitFix = HabitFix.whole(src, arena, node, "${lead}${text}")
-    let has_edit: bool = replacement.edit.len() > 0
-    let local: ?usize = w.find_local(src, "io")
-    if needs_io && (local == null || input.types.capability(w.decls[local].type) != "std::Io") {
+    let code: ?diag::Piece
+    if replacement.edit.len() == 0 {
+        code = null
+    } else {
+        code = replacement.edit[0].clone()
+    }
+    if needs_io && !w.has_named_io(src, input) {
+        let local: ?usize = w.find_local(src, "io")
         let at: ?u32 = w.main_io_at
         if at == null || local != null {
             w.refused = "a process read whose fix must find or pass `io` beyond the entry point"
@@ -482,7 +508,7 @@ fn (w: mut BodyWorkspace)->process_io_fix(
         return_note = ", and declare `io` on `main`: `fn main(${params}io: std::Io)${ret}`"
     }
     let add_std: bool = header.len() > 0 && !input.scope.imported(0) && bind.name != "std"
-    if has_edit {
+    if code != null {
         var i: usize = header.len()
         for i > 0 {
             i -= 1
@@ -503,10 +529,14 @@ fn (w: mut BodyWorkspace)->process_io_fix(
     } else {
         imports = ""
     }
-    if has_edit && imports != "" {
-        replacement.edit->push(src.import_piece(input.scope.last_import, imports))
+    replacement.words->append(note)
+    if code != null {
+        if imports != "" {
+            replacement.edit->push(src.import_piece(input.scope.last_import, imports))
+        }
+        replacement->remove_unused_import(src, input.scope, code.start, code.end, code.text)
     }
-    diagnostic.fix = "${replacement.words}${note}${return_note}"
+    diagnostic.fix = "${replacement.words}${return_note}"
     diagnostic.edit = own replacement.edit
     return diagnostic
 }
