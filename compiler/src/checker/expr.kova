@@ -496,8 +496,15 @@ fn (w: mut BodyWorkspace)->expr_of(
         }
         ast::ExprKind.StructLit => {
             if w.in_constant {
-                w.refused = "a struct literal in a constant"
-                return BodyError.OutsideSlice
+                return try w->start_record_constant(
+                    mut out,
+                    src,
+                    arena,
+                    input,
+                    e,
+                    kind.value,
+                    mut diags,
+                )
             }
             return try w->record_literal(mut out, src, arena, input, e, kind.value)
         }
@@ -788,6 +795,9 @@ fn (w: mut BodyWorkspace)->give(
                 mut diags,
             )
         }
+        CheckFrame.ConstField => {
+            return try w->constant_field(mut out, src, arena, input, frame.record, v, mut diags)
+        }
         CheckFrame.ConstEnd => {
             try w->end_constant(out, src, arena, frame.k, frame.errors, v, mut diags)
             return null
@@ -839,6 +849,16 @@ fn (w: mut BodyWorkspace)->done(
                 }
             }
             _ => {}
+        }
+    }
+    if w.in_constant && hint != null && row.type != hint && row.type != checked::ERR {
+        let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
+        if parent != null {
+            match parent {
+                // The field turn diagnoses a mismatch with the field's name and fix.
+                CheckFrame.ConstField => return v
+                _ => {}
+            }
         }
     }
     try w->fits(out, v, hint)
@@ -1954,37 +1974,50 @@ fn (w: mut BodyWorkspace)->constant_value(
     if c.type == checked::ERR {
         return w->err(mut out)
     }
+    let record: ?u32 = c.record
+    if record != null {
+        let r: ConstantRecord = w.constants.records[usize(record)]
+        var fields: ?checked::ExprRun = w.constants.read_fields.get(k)
+        if fields == null {
+            var items = List<checked::ExprId>.new()
+            let record_fields: []Field = types.row(c.type.named_index() ?? 0).fields
+            for i, field in record_fields {
+                let value: checked::Int128 = w.constants.fields[r.first_field + i]
+                items->push(scalar_constant(mut out, field.type, value))
+            }
+            fields = out->add_items(items)
+            w.constants.read_fields->put(k, fields)
+        }
+        return constant_struct(mut out, c.type, fields, r.loc)
+    }
     let empty: ?u32 = c.empty_at
     if empty != null {
         if w.in_constant || !w.holds_list_constant(arena, read) {
             w.refused = "an empty `List` constant outside an immutable local initializer or walk run"
             return BodyError.OutsideSlice
         }
-        var fields: ?checked::ExprRun = w.constants.list_fields.get(k)
+        var fields: ?checked::ExprRun = w.constants.read_fields.get(k)
         if fields == null {
             fields = empty_list_fields(mut out, types, c.type)
-            w.constants.list_fields->put(k, fields)
+            w.constants.read_fields->put(k, fields)
         }
-        return out->add_expr(
-            checked::Expr{
-                type: c.type,
-                kind: checked::ExprKind.StructLit{
-                    fields: fields,
-                    loc: w.loc(src, empty),
-                    view: false,
-                    borrowed: false,
-                },
-                ..
-            },
-        )
+        return constant_struct(mut out, c.type, fields, w.loc(src, empty))
     }
+    return scalar_constant(mut out, c.type, c.value)
+}
+
+fn scalar_constant(
+    out: mut checked::Bodies,
+    t: checked::Type,
+    bits: checked::Int128,
+) checked::ExprId {
     let kind: checked::ExprKind
-    if c.type == checked::BOOL {
-        kind = checked::ExprKind.Bool{ value: c.value.low != 0 }
+    if t == checked::BOOL {
+        kind = checked::ExprKind.Bool{ value: bits.low != 0 }
     } else {
-        kind = checked::ExprKind.Int{ value: c.value }
+        kind = checked::ExprKind.Int{ value: bits }
     }
-    return out->add_expr(checked::Expr{ type: c.type, kind: kind, .. })
+    return out->add_expr(checked::Expr{ type: t, kind: kind, .. })
 }
 
 /// Report a name not declared here. If a block that has ended declared it,

@@ -127,8 +127,7 @@ fn (input: BodyInput).operand_type_name(t: checked::Type) String!BodyError {
 
 /// Whether `d` takes the operands `left` and `right`, as written (a
 /// reversed `k * v` gives them in the other order). An operand that differs
-/// from its parameter, a number of another type, is reported. A constant's
-/// value never gets here: its operands are numbers.
+/// from its parameter, or a declaration that cannot be reached, is reported.
 fn (w: mut BodyWorkspace)->resolve_operator(
     src: diag::Source,
     input: BodyInput,
@@ -171,16 +170,48 @@ fn (w: mut BodyWorkspace)->resolve_operator(
         )
         return false
     }
-    if !d.op.is_comparison() && !input.reaches_member(src, d.callee.access) {
-        let fix: String
-        if d.callee.access.visible_from(src) {
-            fix = "mark its declaration `pub` in the operand's module"
-        } else {
-            fix = "move the declaration out of the test file"
-        }
-        diags->add(src, at, "operator-private", "`${d.name}` is not visible here", own fix)
+    return operator_visible(src, input, d, at, mut diags)
+}
+
+fn operator_visible(
+    src: diag::Source,
+    input: BodyInput,
+    d: DeclaredOperator,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let access: MemberAccess = d.callee.access
+    let visible: bool = access.visible_from(src)
+    let fixed: bool = input.types.comparison_interface(d.op, d.callee.types.params[0].type) != null
+    if visible && (fixed || input.reaches_member(src, access)) {
+        return true
+    }
+    let fix: String
+    if visible {
+        fix = "mark its declaration `pub` in the operand's module"
+    } else {
+        fix = "move the declaration out of the test file"
+    }
+    diags->add(src, at, "operator-private", "`${d.name}` is not visible here", own fix)
+    return false
+}
+
+fn (w: BodyWorkspace).reject_constant_operator(
+    src: diag::Source,
+    d: DeclaredOperator,
+    at: u32,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if !w.in_constant {
         return false
     }
+    diags->add(
+        src,
+        at,
+        "constant-operator",
+        "`${d.name}` calls a declared operator, and a constant never calls a function",
+        "write a literal and pin it with a test that computes the value; or make it once, in `main` or in a constructor, and pass it to what needs it",
+    )
     return true
 }
 
@@ -304,7 +335,10 @@ fn (w: mut BodyWorkspace)->declared_binary(
     if !try w->resolve_operator(src, input, d, found.reversed, b.at, lt, rt, mut diags) {
         return w->err(mut out)
     }
-    if w.applies_itself(src, arena, input, d, b.at, b.lhs, b.rhs, mut diags) {
+    if (
+        w.reject_constant_operator(src, d, b.at, mut diags)
+        || w.applies_itself(src, arena, input, d, b.at, b.lhs, b.rhs, mut diags)
+    ) {
         return w->err(mut out)
     }
     return w->operator_call(mut out, src, input, d, b.at, [left, right], found.reversed)
@@ -528,31 +562,17 @@ fn (w: mut BodyWorkspace)->declared_comparison(
         return null
     }
     let d: DeclaredOperator = input.operators[found]
-    let callee: Callee = d.callee
     if !try w->resolve_operator(src, input, d, form.reversed, b.at, lt, rt, mut diags) {
         return w->err(mut out)
     }
-    if w.in_constant {
-        w.refused = "a constant calling a declared comparison"
-        return BodyError.OutsideSlice
+    if w.reject_constant_operator(src, d, b.at, mut diags) {
+        return w->err(mut out)
     }
     if w.read_of(out, left) == null || w.read_of(out, right) == null {
         w.refused = "a declared comparison on operands other than binding reads"
         return BodyError.OutsideSlice
     }
     if try w->recursive_comparison(src, arena, input, d, b, record, mut diags) {
-        return w->err(mut out)
-    }
-    // The conformance makes even a private operator visible across modules,
-    // but it cannot make a declaration from a test file visible to ordinary code.
-    if !callee.access.visible_from(src) {
-        diags->add(
-            src,
-            b.at,
-            "operator-private",
-            "`${d.name}` is not visible here",
-            "move the declaration out of the test file",
-        )
         return w->err(mut out)
     }
     let call: checked::ExprId = w->operator_call(
@@ -609,7 +629,10 @@ fn (w: mut BodyWorkspace)->declared_negation(
     if !try w->resolve_operator(src, input, d, false, at, t, null, mut diags) {
         return w->err(mut out)
     }
-    if w.applies_itself(src, arena, input, d, at, operand, null, mut diags) {
+    if (
+        w.reject_constant_operator(src, d, at, mut diags)
+        || w.applies_itself(src, arena, input, d, at, operand, null, mut diags)
+    ) {
         return w->err(mut out)
     }
     return w->operator_call(mut out, src, input, d, at, [v], false)

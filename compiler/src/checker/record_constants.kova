@@ -1,0 +1,265 @@
+//! Plain record values in constant expressions. Field turns share the
+//! expression stack with operators and on-demand reads of other constants.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).constant_record_type(src: diag::Source, name: String) ?checked::Type {
+    let found: ?u32!RowError = input.type_names.type_index(
+        input.types.installed(),
+        input.modules,
+        src,
+        input.scope,
+        name,
+    )
+    if found.error != null || found == null {
+        return null
+    }
+    let t: checked::Type = checked::Type.of_named(found)
+    let i: ?u32 = input.record_row(t)
+    if i == null || input.types.moves(t) || !input.types.is_plain(t) {
+        return null
+    }
+    let row: TypeRow = input.types.row(i)
+    if row.in_test_file && !is_test_file(src.name) {
+        return null
+    }
+    let local: bool = input.sees_module(src, row.src)
+    if !local && !row.public {
+        return null
+    }
+    for f in row.fields {
+        if !scalar(f.type) || f.is_indirect || (!local && !f.public) {
+            return null
+        }
+    }
+    return t
+}
+
+struct PendingConstantRecord {
+    node: ast::ExprRef,
+    type: checked::Type,
+    base: usize,
+    failed: bool = false,
+    mismatched: bool = false,
+}
+
+fn (w: mut BodyWorkspace)->start_record_constant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    lit: ast::StructLit,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let t: ?checked::Type = input.constant_record_type(src, lit.type_name.text(src))
+    if lit.variant != null || t == null {
+        w.refused = "a constant literal other than a visible plain record of scalars"
+        return BodyError.OutsideSlice
+    }
+    let fields: []Field = input.types.row(t.named_index() ?? 0).fields
+    if fields.len() != usize(lit.fields.count) {
+        w.refused = "a constant record literal that does not give every field explicitly"
+        return BodyError.OutsideSlice
+    }
+    for i, f in arena.field_inits.get(lit.fields) {
+        if f.name.text(src) != fields[i].name {
+            w.refused = "a constant record literal that does not give each field in declaration order"
+            return BodyError.OutsideSlice
+        }
+    }
+    let pending = PendingConstantRecord{ node: node, type: t, base: w.args.len(), .. }
+    if fields.len() == 0 {
+        return w->finish_record_constant(mut out, src, arena, lit, pending, mut diags)
+    }
+    w->push_constant_field(arena, lit, pending, 0, fields[0].type)
+    return null
+}
+
+fn (w: mut BodyWorkspace)->push_constant_field(
+    arena: ast::Arena,
+    lit: ast::StructLit,
+    pending: PendingConstantRecord,
+    i: usize,
+    t: checked::Type,
+) {
+    let f: ast::FieldInit = arena.field_inits.get(lit.fields)[i]
+    w.frames->push(CheckFrame.ConstField{ record: pending })
+    w.frames->push(CheckFrame.Expr{ node: f.value, hint: t, cond: false })
+}
+
+fn (w: mut BodyWorkspace)->constant_field(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingConstantRecord,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let i: usize = w.args.len() - pending.base
+    let lit: ast::StructLit = record_literal(arena, pending.node)
+    let row: TypeRow = input.types.row(pending.type.named_index() ?? 0)
+    let actual: checked::Type = out.expr(v).type
+    let field: Field = row.fields[i]
+    var next: PendingConstantRecord = pending
+    if actual == checked::ERR {
+        next.failed = true
+    } else if actual != field.type {
+        if !scalar(actual) {
+            w.refused = "a record constant field with a mismatched non-scalar value"
+            return BodyError.OutsideSlice
+        }
+        let init: ast::FieldInit = arena.field_inits.get(lit.fields)[i]
+        constant_field_mismatch(src, arena, input, row, init, field.type, actual, mut diags)
+        next.mismatched = true
+    }
+    w.args->push(v)
+    if i + 1 == usize(lit.fields.count) {
+        return w->finish_record_constant(mut out, src, arena, lit, next, mut diags)
+    }
+    w->push_constant_field(arena, lit, next, i + 1, row.fields[i + 1].type)
+    return null
+}
+
+fn constant_field_mismatch(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    row: TypeRow,
+    init: ast::FieldInit,
+    want: checked::Type,
+    actual: checked::Type,
+    diags: mut diag::DiagnosticList,
+) {
+    let name: String = init.name.text(src)
+    let need: String = input.type_text(want)
+    let got: String = input.type_text(actual)
+    let value: ast::Expr = arena.expr(init.value)
+    let fix: String
+    if converts(actual, want) {
+        let replacement: String = converted(src, arena, need, init.value)
+        match value.kind {
+            ast::ExprKind.Bool => fix = "write the number, as in `${name}: ${replacement}`"
+            _ => fix = "convert it, as in `${name}: ${replacement}`"
+        }
+    } else if want == checked::BOOL && actual.is_number() {
+        fix = "compare it, as in `${name}: ${expr_text(src, arena, init.value)} != 0`"
+    } else {
+        fix = "give ${diag::an(need)}; there is no conversion from `${got}`"
+    }
+    diags->add(
+        src,
+        value.start,
+        "type-mismatch",
+        "`${row.name}.${name}` is ${diag::an(need)}, but this is ${diag::an(got)}",
+        own fix,
+    )
+}
+
+fn record_literal(arena: ast::Arena, node: ast::ExprRef) ast::StructLit {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.StructLit => return kind.value
+        _ => panic("constant record frame for a non-literal")
+    }
+}
+
+fn (w: mut BodyWorkspace)->finish_record_constant(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    lit: ast::StructLit,
+    pending: PendingConstantRecord,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId {
+    let node: ast::Expr = arena.expr(pending.node)
+    if lit.rest != null && !pending.mismatched {
+        redundant_record_defaults(src, arena, lit, node.end - 1, mut diags)
+    }
+    if pending.failed || pending.mismatched || lit.rest != null {
+        w.args->cut(pending.base)
+        return w->err(mut out)
+    }
+    let fields: checked::ExprRun = out->add_items(w.args.items()[pending.base..])
+    w.args->cut(pending.base)
+    return constant_struct(mut out, pending.type, fields, w.loc(src, node.start))
+}
+
+fn constant_struct(
+    out: mut checked::Bodies,
+    t: checked::Type,
+    fields: checked::ExprRun,
+    loc: checked::Loc,
+) checked::ExprId {
+    return out->add_expr(
+        checked::Expr{
+            type: t,
+            kind: checked::ExprKind.StructLit{
+                fields: fields,
+                loc: loc,
+                view: false,
+                borrowed: false,
+            },
+            ..
+        },
+    )
+}
+
+/// Remove a marker that supplies no defaults, preserving any comments.
+fn redundant_record_defaults(
+    src: diag::Source,
+    arena: ast::Arena,
+    lit: ast::StructLit,
+    close: u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let at: u32 = lit.rest ?? 0
+    let end: u32 = at + 2
+    let fields: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    var before: u32 = lit.open + 1
+    if fields.len() != 0 {
+        before = arena.expr(fields[fields.len() - 1].value).end
+    }
+    let gap: String = src.text[usize(before)..<usize(at)]
+    let tail: String = src.text[usize(end)..<usize(close)]
+    let plain: bool = rest_gap(gap) && rest_gap(tail)
+    let previous: ?usize = gap.last_index_of("\n")
+    let next: ?usize = tail.index_of("\n")
+    var edit = List<diag::Piece>.new()
+    if plain && (fields.len() == 0 || previous == null) {
+        let text: String
+        if fields.len() == 0 {
+            text = ""
+        } else {
+            text = " "
+        }
+        edit->push(diag::Piece{ start: before, end: close, text: own text, .. })
+    } else if plain && previous != null && next != null {
+        edit->push(diag::Piece{ start: before + u32(previous), end: end + u32(next), text: "", .. })
+    } else {
+        edit->push(diag::Piece{ start: at, end: end, text: "", .. })
+        if lit.rest_comma != 0 {
+            edit->push(diag::Piece{ start: lit.rest_comma, end: lit.rest_comma + 1, text: "", .. })
+        }
+    }
+    diags->add_edit(
+        src,
+        at,
+        "redundant-defaults",
+        "`..` has no omitted field default to fill",
+        "remove `..`",
+        own edit,
+    )
+}
+
+fn rest_gap(text: String) bool {
+    for b in text.bytes() {
+        if b != ',' && b != ' ' && b != '\r' && b != '\n' && b != '\t' {
+            return false
+        }
+    }
+    return true
+}

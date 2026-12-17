@@ -379,7 +379,22 @@ fn one(
     }
     var type_names = checker::Names.over(std_assets::PrefixSection.TypeByName)
     for i, name in decls.types {
-        if type_names->claim(prefix, name, table.frozen_len() + u32(i)).error != null {
+        let index: u32 = table.frozen_len() + u32(i)
+        let row: checker::TypeRow = table.row(index)
+        let written: ?String = row.declared_name
+        // A recorded display name can omit the package from its qualifier.
+        // Build the lookup key from the declaration's home and written name.
+        var key: String = name.clone()
+        let origin: checker::SourceRef = row.src
+        match origin {
+            checker::SourceRef.File => {
+                if written != null {
+                    key = checker::key_of(units[usize(origin.index)].src.prefix(), written)
+                }
+            }
+            _ => {}
+        }
+        if type_names->claim(prefix, key, index).error != null {
             panic("invalid prefix type name table")
         }
     }
@@ -815,14 +830,20 @@ fn one(
         let success: bool = !erred && parse_diagnostics == 0
         let emits: bool = front.request.emit && front.request.purpose != checker::Purpose.Errors
         let mine: String = seam::diagnostic_rows(success && emits, diagnostics.items)
-        let tsv: String = try common::load("${dir}/front-${check}.tsv", io)
-        let kept: common::Kept = common::kept_rows(
-            tsv,
-            src,
-            checked_fns,
-            exclusions,
-            unused_refused,
+        let strict_constants: bool = (
+            fixture == "operators-constant" || fixture == "operators-constant-reject"
         )
+        if strict_constants && (refused_constants.len() != 0 || skipped != 0) {
+            panic("a record constant receipt left a constant or body outside the slice")
+        }
+        let tsv: String = try common::load("${dir}/front-${check}.tsv", io)
+        let kept: common::Kept
+        if strict_constants {
+            // Compare the whole tape, including any recovery edits. There is no row filter.
+            kept = common::Kept{ rows: tsv.clone(), skipped: 0, format: 0, reasons: "" }
+        } else {
+            kept = common::kept_rows(tsv, src, checked_fns, exclusions, unused_refused)
+        }
         failures += try habits::check_diagnostics(
             fixture,
             diagnostics.items.len(),
@@ -898,6 +919,16 @@ fn one(
                 )
                 try stdout::print(
                     "${dir} check ${check}: ${refused} operator diagnostic controls refused\n",
+                    io,
+                )
+            }
+            if fixture == "operators-constant-reject" {
+                let refused: usize = calls::check_constant_operator_diagnostics(
+                    mut diagnostics.items,
+                    expected,
+                )
+                try stdout::print(
+                    "${dir} check ${check}: ${refused} constant diagnostic controls refused\n",
                     io,
                 )
             }

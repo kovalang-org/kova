@@ -11,3 +11,5 @@ An interface's dispatch rows are compared by declaration identity instead of bod
 `generic-step-budget` checks that the first initializer still holds a checked add. Its diagnostic receipt checks the next step separately.
 
 [`operators-declare-reject`](../../fixtures/operators-declare-reject/) checks the declaration pass's ordered diagnostics and shows which operator the diagnostic body check finds. Generic constraint resolution is still a signature input.
+
+[`operators-constant`](../../fixtures/operators-constant/) requires an independently checked body and facts. [`operators-constant-reject`](../../fixtures/operators-constant-reject/) compares every diagnostic and edit, including those that precede operator selection or prevent the constant-call error.
