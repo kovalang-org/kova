@@ -127,11 +127,11 @@ fn (w: mut BodyWorkspace)->expr_of(
                 if want == checked::ERR {
                     return w->err(mut out)
                 }
-                if !want.is_int() {
+                if !input.types.integer_type(want) {
                     w.refused = "a number literal of a type other than an integer"
                     return BodyError.OutsideSlice
                 }
-                if w.fold->literal_steps(arena, e, want, src, mut diags) {
+                if w.fold->literal_steps(arena, e, want, input.types, src, mut diags) {
                     return w->err(mut out)
                 }
             }
@@ -144,12 +144,20 @@ fn (w: mut BodyWorkspace)->expr_of(
             return null
         }
         ast::ExprKind.Int => {
-            if want == null || !want.is_int() {
+            if want == null || !input.types.integer_type(want) {
                 w.refused = "an integer literal of a type other than an integer"
                 return BodyError.OutsideSlice
             }
             let v: Exact = Exact.literal(kind.magnitude, kind.negative)
-            if !v.fits(want) {
+            if !want.is_int() {
+                let bounds: u8 = input.types.numeric_bounds(want)
+                for member in checked::INTEGERS {
+                    if numeric_admits(bounds, member) && !v.fits(member) {
+                        w.refused = "an integer literal outside a numeric bound's range"
+                        return BodyError.OutsideSlice
+                    }
+                }
+            } else if !v.fits(want) {
                 let name: String = number_name(want)
                 let wider: ?checked::Type = wider_type(want, v, v)
                 let fix: ?String
@@ -234,8 +242,13 @@ fn (w: mut BodyWorkspace)->expr_of(
         }
         ast::ExprKind.Call => {
             // A constant's value has no call: its form refused one first.
+            let param: ?checked::Type = input.type_parameter(kind.callee.text(src))
+            if param != null && input.types.integer_type(param) {
+                try w->conversion_to(arena, input.types, param, kind.callee.start, kind.args)
+                return null
+            }
             if w.in_constant || input.type_call_name(kind.callee.text(src)) {
-                try w->conversion(arena, src, kind.callee, kind.args)
+                try w->conversion(arena, src, input.types, kind.callee, kind.args)
                 return null
             }
             return try w->call_expression(mut out, src, arena, input, e, want, mut diags)
@@ -252,6 +265,17 @@ fn (w: mut BodyWorkspace)->expr_of(
             if w.in_constant {
                 w.refused = "a field read in a constant"
                 return BodyError.OutsideSlice
+            }
+            if !kind.colons && kind.arrow == null {
+                let number: ?checked::Expr = input.number_constant(
+                    src,
+                    arena,
+                    kind.object,
+                    kind.name,
+                )
+                if number != null {
+                    return out->add_expr(number)
+                }
             }
             try w->field_start(src, arena, e)
             return null
@@ -292,6 +316,54 @@ fn (w: mut BodyWorkspace)->expr_of(
             w.refused = "an expression of a form outside the slice"
             return BodyError.OutsideSlice
         }
+    }
+}
+
+/// A numeric limit is a value, not a field access. Keep the name symbolic
+/// in a template so a fold can ask for its type argument.
+fn (input: BodyInput).number_constant(
+    src: diag::Source,
+    arena: ast::Arena,
+    object: ast::ExprRef,
+    member: ast::Name,
+) ?checked::Expr {
+    let kind: ast::ExprKind = arena.expr(object).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(kind.text)
+            var t: ?checked::Type = checked::Type.from_name(name)
+            if t == null {
+                t = input.type_parameter(name)
+            }
+            if t == null || !input.types.integer_type(t) {
+                return null
+            }
+            let which: checked::TypeConst
+            match member.text(src) {
+                "MIN" => which = checked::TypeConst.Min
+                "MAX" => which = checked::TypeConst.Max
+                _ => return null
+            }
+            if t.is_int() {
+                let bound: checked::IntBound
+                if which == checked::TypeConst.Min {
+                    bound = t.min()
+                } else {
+                    bound = t.max()
+                }
+                return checked::Expr{
+                    type: t,
+                    kind: checked::ExprKind.Int{ value: Exact.of_bound(bound).bits() },
+                    ..
+                }
+            }
+            return checked::Expr{
+                type: t,
+                kind: checked::ExprKind.TypeConstant{ which: which },
+                ..
+            }
+        }
+        _ => return null
     }
 }
 
@@ -339,16 +411,24 @@ fn (w: mut BodyWorkspace)->empty_struct(
 fn (w: mut BodyWorkspace)->conversion(
     arena: ast::Arena,
     src: diag::Source,
+    types: TypeStore,
     callee: ast::Name,
     args: ast::Run<ast::ExprRef>,
 ) !BodyError {
-    try w->conversion_to(arena, checked::Type.from_name(callee.text(src)), callee.start, args)
+    try w->conversion_to(
+        arena,
+        types,
+        checked::Type.from_name(callee.text(src)),
+        callee.start,
+        args,
+    )
 }
 
 /// `target(x)`, written with the type's name at `at`: `conversion` of a type
 /// a name gives, or a C typedef's.
 fn (w: mut BodyWorkspace)->conversion_to(
     arena: ast::Arena,
+    types: TypeStore,
     target: ?checked::Type,
     at: u32,
     args: ast::Run<ast::ExprRef>,
@@ -357,7 +437,7 @@ fn (w: mut BodyWorkspace)->conversion_to(
         w.refused = "a call"
         return BodyError.OutsideSlice
     }
-    if !target.is_int() || args.count != 1 {
+    if !types.integer_type(target) || args.count != 1 {
         w.refused = "a conversion to a type other than an integer, or of other than one value"
         return BodyError.OutsideSlice
     }
@@ -502,7 +582,16 @@ fn (w: mut BodyWorkspace)->give(
 ) ?checked::ExprId!BodyError {
     match frame {
         CheckFrame.Done => {
-            return try w->done(mut out, src, arena, frame.node, frame.hint, v, mut diags)
+            return try w->done(
+                mut out,
+                src,
+                arena,
+                input.types,
+                frame.node,
+                frame.hint,
+                v,
+                mut diags,
+            )
         }
         CheckFrame.Unary => {
             return try w->unary(
@@ -518,7 +607,7 @@ fn (w: mut BodyWorkspace)->give(
             )
         }
         CheckFrame.Convert => {
-            return try w->converted(mut out, src, frame.at, frame.target, v, mut diags)
+            return try w->converted(mut out, src, input.types, frame.at, frame.target, v, mut diags)
         }
         CheckFrame.Binary => {
             return try w->binary_turn(
@@ -547,13 +636,14 @@ fn (w: mut BodyWorkspace)->done(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    types: TypeStore,
     e: ast::ExprRef,
     hint: ?checked::Type,
     made: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     var v: checked::ExprId = made
-    if w->int_overflow(out, src, arena, e, v, mut diags) {
+    if w->int_overflow(out, src, arena, types, e, v, mut diags) {
         v = w->err(mut out)
     }
     let row: checked::Expr = out.expr(v)
@@ -587,6 +677,7 @@ fn (w: mut BodyWorkspace)->int_overflow(
     out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    types: TypeStore,
     e: ast::ExprRef,
     v: checked::ExprId,
     diags: mut diag::DiagnosticList,
@@ -595,19 +686,22 @@ fn (w: mut BodyWorkspace)->int_overflow(
         return false
     }
     let row: checked::Expr = out.expr(v)
-    if !row.type.is_int() {
+    if !types.integer_type(row.type) {
         return false
     }
     let written: ast::ExprKind = arena.expr(e).kind
+    let site: checked::Loc
+    let wrap: ?ast::BinOp
     match written {
         ast::ExprKind.Unary => {
             if written.op != ast::UnaryOp.Neg {
                 return false
             }
             match row.kind {
-                checked::ExprKind.Neg => {}
+                checked::ExprKind.Neg => site = row.kind.loc
                 _ => return false
             }
+            wrap = null
         }
         ast::ExprKind.Binary => {
             match written.op {
@@ -615,15 +709,45 @@ fn (w: mut BodyWorkspace)->int_overflow(
                 _ => return false
             }
             match row.kind {
-                checked::ExprKind.Binary => {}
+                checked::ExprKind.Binary => site = row.kind.loc
                 _ => return false
             }
+            wrap = wrapping_op(written.op)
         }
         _ => return false
     }
     let errors: usize = diags.items.len()
     let step: ?Folded = w.fold->value(out, v, FoldMode.Step, src, mut diags)
-    return step == null && diags.items.len() != errors
+    if step == null {
+        return diags.items.len() != errors
+    }
+    match step {
+        Folded.Deferred => {
+            if !w.fold->all_step_overflow(out, types, v, step.param, src, mut diags) {
+                return false
+            }
+            let fix: String
+            if wrap != null {
+                fix = "change the operands so the result fits, or use `${wrap.symbol()}` if wrapping is intended"
+            } else {
+                match written {
+                    ast::ExprKind.Unary => fix = "negate a value other than the minimum"
+                    _ => {
+                        fix = "use a dividend other than the minimum or a nonzero divisor other than `-1`"
+                    }
+                }
+            }
+            diags->add(
+                src,
+                offset_of(src, site),
+                "constant-range",
+                "`${expr_text(src, arena, e)}` overflows for every type argument allowed by the bounds",
+                own fix,
+            )
+            return true
+        }
+        _ => return false
+    }
 }
 
 /// `-`, `!` or `~` of `v`, the operand of `e`.
@@ -650,7 +774,7 @@ fn (w: mut BodyWorkspace)->unary(
                 ast::ExprKind.Unary => operand = written.operand
                 _ => panic("a negation of another expression")
             }
-            if !t.is_int() {
+            if !input.types.integer_type(t) {
                 let declared: ?checked::ExprId = try w->declared_negation(
                     mut out,
                     src,
@@ -667,7 +791,11 @@ fn (w: mut BodyWorkspace)->unary(
                 w.refused = "`-` of a value that isn't an integer"
                 return BodyError.OutsideSlice
             }
-            if !t.is_signed() {
+            if !t.is_int() && (input.types.numeric_bounds(t) & SIGNED_BOUND) == 0 {
+                w.refused = "integer negation without a signed numeric bound"
+                return BodyError.OutsideSlice
+            }
+            if t.is_int() && !t.is_signed() {
                 let name: String = number_name(t)
                 diags->add(
                     src,
@@ -696,7 +824,7 @@ fn (w: mut BodyWorkspace)->unary(
             )
         }
         _ => {
-            if !t.is_int() {
+            if !input.types.integer_type(t) {
                 w.refused = "`~` of a value that isn't an integer"
                 return BodyError.OutsideSlice
             }
@@ -729,6 +857,7 @@ fn signed_for(t: checked::Type) checked::Type {
 fn (w: mut BodyWorkspace)->converted(
     out: mut checked::Bodies,
     src: diag::Source,
+    types: TypeStore,
     at: u32,
     target: checked::Type,
     v: checked::ExprId,
@@ -738,11 +867,11 @@ fn (w: mut BodyWorkspace)->converted(
     if from == checked::ERR {
         return w->err(mut out)
     }
-    if !from.is_int() && from != checked::BOOL {
+    if !types.integer_type(from) && from != checked::BOOL {
         w.refused = "a conversion of a value that isn't an integer or a `bool`"
         return BodyError.OutsideSlice
     }
-    if !w.in_constant && from.is_int() && !target.holds_all(from) {
+    if !w.in_constant && from.is_int() && target.is_int() && !target.holds_all(from) {
         let x: ?Folded = w.fold->value(out, v, FoldMode.Probe, src, mut diags)
         if x != null && x.to_int(target, at, false, src, mut diags) == null {
             x.to_int(target, at, true, src, mut diags)
@@ -760,11 +889,11 @@ fn (w: mut BodyWorkspace)->converted(
 
 /// Whether an operand of type `t` gives a literal on the other side of `op`
 /// its type.
-fn gives_context(op: ast::BinOp, t: checked::Type) bool {
+fn (types: TypeStore).gives_context(op: ast::BinOp, t: checked::Type) bool {
     if op == ast::BinOp.Eq || op == ast::BinOp.Ne {
         return t != checked::ERR
     }
-    return t.is_number()
+    return t.is_number() || types.numeric_bounds(t) != 0
 }
 
 /// The next turn of a binary operator, given `v`.
@@ -784,11 +913,11 @@ fn (w: mut BodyWorkspace)->binary_turn(
             if b.side == Sides.Right {
                 // A literal amount too wide is reported before it is given
                 // the type, which may not hold it either.
-                if w->wide_shift(out, src, arena, b, t, null, mut diags) {
+                if w->wide_shift(out, src, arena, b, input.types, t, null, mut diags) {
                     return w->err(mut out)
                 }
                 var context: ?checked::Type = t
-                if !gives_context(b.op, t) {
+                if !input.types.gives_context(b.op, t) {
                     if t == checked::ERR {
                         return w->err(mut out)
                     }
@@ -816,7 +945,7 @@ fn (w: mut BodyWorkspace)->binary_turn(
         }
         BinaryTurn.RightFirst => {
             var context: ?checked::Type = t
-            if !gives_context(b.op, t) {
+            if !input.types.gives_context(b.op, t) {
                 if t == checked::ERR {
                     return w->err(mut out)
                 }
@@ -908,7 +1037,7 @@ fn (w: mut BodyWorkspace)->operator(
     let equality: bool = op == ast::BinOp.Eq || op == ast::BinOp.Ne
     // One error per operator, the left side's first.
     for t in [lt, rt] {
-        if t != checked::ERR && !t.is_int() && !(equality && t == checked::BOOL) {
+        if t != checked::ERR && !input.types.integer_type(t) && !(equality && t == checked::BOOL) {
             w.refused = "an operand of a type the operator doesn't take here"
             return BodyError.OutsideSlice
         }
@@ -920,10 +1049,10 @@ fn (w: mut BodyWorkspace)->operator(
         w.refused = "operands of two types"
         return BodyError.OutsideSlice
     }
-    if w->wide_shift(out, src, arena, b, lt, right, mut diags) {
+    if w->wide_shift(out, src, arena, b, input.types, lt, right, mut diags) {
         return w->err(mut out)
     }
-    if w->zero_divisor(out, src, arena, b, right, mut diags) {
+    if w->zero_divisor(out, src, arena, b, input.types, right, mut diags) {
         return w->err(mut out)
     }
     if op.is_comparison() && diags.items.len() == b.errors {
@@ -981,14 +1110,15 @@ fn shift_literal(arena: ast::Arena, e: ast::ExprRef) ?Amount {
     }
 }
 
-/// Reports a known shift amount outside the width of `t`. A literal can be
-/// checked before the right side is typed. In a body, a known amount proves
-/// the failure whatever the shifted value. Returns whether it reported.
+/// Report a known shift amount outside the width of `t` (the narrowest
+/// admitted width for a type parameter). A literal can be checked before
+/// the right side is typed.
 fn (w: mut BodyWorkspace)->wide_shift(
     out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     b: PendingBinary,
+    types: TypeStore,
     t: checked::Type,
     rhs: ?checked::ExprId,
     diags: mut diag::DiagnosticList,
@@ -996,15 +1126,28 @@ fn (w: mut BodyWorkspace)->wide_shift(
     if b.op != ast::BinOp.Shl && b.op != ast::BinOp.Shr {
         return false
     }
+    var narrowest: checked::Type = t
     if !t.is_int() {
-        return false
+        if !types.integer_type(t) {
+            return false
+        }
+        let bounds: u8 = types.numeric_bounds(t)
+        for member in checked::INTEGERS {
+            if member.bits() == 8 && numeric_admits(bounds, member) {
+                narrowest = member
+                break
+            }
+        }
+        if narrowest == t {
+            return false
+        }
     }
     let literal: ?Amount = shift_literal(arena, b.rhs)
     let amount: Amount
     if literal != null {
         amount = literal
     } else {
-        if rhs == null || w.in_constant || out.expr(rhs).type != t {
+        if rhs == null || w.in_constant || !t.is_int() || out.expr(rhs).type != t {
             return false
         }
         let n: ?Exact = w->known_int(out, rhs, src, mut diags)
@@ -1013,13 +1156,12 @@ fn (w: mut BodyWorkspace)->wide_shift(
         }
         amount = Amount{ magnitude: n.lo, negative: n.negative }
     }
-    let width = u64(t.bits())
+    let width = u64(narrowest.bits())
     if !amount.negative && amount.magnitude < width {
         return false
     }
     let x: String = source_of(src, arena, b.lhs)
     let r: ast::Expr = arena.expr(b.rhs)
-    let name: String = number_name(t)
     let symbol: String = b.op.symbol()
     if amount.negative {
         let other: String
@@ -1046,6 +1188,18 @@ fn (w: mut BodyWorkspace)->wide_shift(
             "shift-amount",
             "`${symbol}` shifts by ${by}, and an amount can't be negative",
             own fix,
+        )
+        return true
+    }
+    let name: String = types.type_name(t)
+    if narrowest != t {
+        let bounds: String = numeric_spelling(types.numeric_bounds(t))
+        diags->add(
+            src,
+            b.at,
+            "shift-amount",
+            "`${symbol}` shifts ${diag::an(name)} by ${amount.magnitude}, and ${diag::an(number_name(narrowest))}, which `${bounds}` admits, shifts by 0 to ${width - 1}, so it fails a check every time for one",
+            "shift by 0 to ${width - 1}, as every type `${bounds}` admits does; or by an amount the caller passes, as `${x} ${symbol} k` with `k: ${name}`",
         )
         return true
     }
@@ -1111,17 +1265,23 @@ fn (w: mut BodyWorkspace)->zero_divisor(
     src: diag::Source,
     arena: ast::Arena,
     b: PendingBinary,
+    types: TypeStore,
     rhs: checked::ExprId,
     diags: mut diag::DiagnosticList,
 ) bool {
     if b.op != ast::BinOp.Div && b.op != ast::BinOp.Rem {
         return false
     }
-    if !out.expr(rhs).type.is_int() || w.in_constant {
+    let t: checked::Type = out.expr(rhs).type
+    if !types.integer_type(t) || w.in_constant {
         return false
     }
-    let n: ?Exact = w->known_int(out, rhs, src, mut diags)
-    if n == null || !n.is_zero() {
+    if t.is_int() {
+        let n: ?Exact = w->known_int(out, rhs, src, mut diags)
+        if n == null || !n.is_zero() {
+            return false
+        }
+    } else if !w.fold->literal_zero_for_all(arena, b.rhs, types.numeric_bounds(t)) {
         return false
     }
     let does: String

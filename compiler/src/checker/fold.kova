@@ -360,6 +360,9 @@ pub enum Folded {
     Bool {
         value: bool,
     },
+    Deferred {
+        param: checked::Type,
+    },
     /// A step past its type that no one reported: an operand's.
     Overflow,
 }
@@ -376,6 +379,13 @@ pub enum FoldMode implements std::Equality {
     Known,
     /// A conversion's operand: silent, as if outside a body.
     Probe,
+    /// The root of a body step under a substitution: silent, but an
+    /// overflow here (unlike one in an operand) is a proof.
+    BoundStep,
+}
+
+fn (mode: FoldMode).in_body() bool {
+    return mode == FoldMode.Step || mode == FoldMode.Known || mode == FoldMode.BoundStep
 }
 
 /// A step waiting for its operands' values.
@@ -436,6 +446,30 @@ fn Range.whole() Range {
     return Range{ lo: -edge, hi: edge - Exact.of_u64(1), one: null, exact: true }
 }
 
+/// What every integer admitted by the parameter holds, without a width to wrap in.
+fn Range.admitted(bounds: u8) ?Range {
+    var r: Range = Range.whole()
+    r.exact = false
+    var found: bool = false
+    for t in checked::INTEGERS {
+        if !numeric_admits(bounds, t) {
+            continue
+        }
+        found = true
+        let member: Range = Range.of(t)
+        if r.lo < member.lo {
+            r.lo = member.lo
+        }
+        if member.hi < r.hi {
+            r.hi = member.hi
+        }
+    }
+    if !found {
+        return null
+    }
+    return r
+}
+
 fn (r: Range).holds(v: Exact) bool {
     return !(v < r.lo) && !(r.hi < v)
 }
@@ -483,11 +517,32 @@ const STEP_FRAME_BYTES: usize = 48
 /// Bytes of fold frames each stack keeps between bodies.
 const FOLD_KEEP_BYTES: usize = 16384
 
+struct StepBinding implements std::Equality, std::Hash {
+    parent: u32,
+    param: u64,
+    member: u64,
+}
+
+struct OverflowSplit {
+    parent: u32,
+    param: checked::Type,
+    numeric: u8,
+    hashable: bool,
+    cursor: usize = 0,
+    tried: bool = false,
+}
+
+const STEP_PROOF_BUDGET: usize = 256
+
 pub struct FoldWork {
     frames: work::Work<FoldFrame>,
     steps: work::Work<StepFrame>,
-    /// The operands of the body's steps worked out so far, by expression.
-    memo: Map<u32, Memo> = Map<u32, Memo>.new(),
+    /// The body's operands, keyed by the binding chain and the expression.
+    memo: Map<u64, Memo> = Map<u64, Memo>.new(),
+    bindings: List<StepBinding> = List<StepBinding>.new(),
+    binding_ids: Map<StepBinding, u32> = Map<StepBinding, u32>.new(),
+    /// Zero is the empty substitution; nonzero IDs are one-based.
+    binding: u32 = 0,
     /// The first literal step that failed, of the last `literal` walk.
     over: ?Over = null,
 }
@@ -501,11 +556,146 @@ pub fn (f: mut FoldWork)->reset() {
     f.frames->reset(FOLD_FRAME_BYTES, FOLD_KEEP_BYTES)
     f.steps->reset(STEP_FRAME_BYTES, FOLD_KEEP_BYTES)
     if f.memo.len() > FOLD_KEEP_BYTES / 32 {
-        f.memo = Map<u32, Memo>.new()
+        f.memo = Map<u64, Memo>.new()
     } else {
         f.memo->clear()
     }
+    if f.bindings.len() > FOLD_KEEP_BYTES / 32 {
+        f.bindings = List<StepBinding>.new()
+        f.binding_ids = Map<StepBinding, u32>.new()
+    } else {
+        f.bindings->clear()
+        f.binding_ids->clear()
+    }
+    f.binding = 0
     f.over = null
+}
+
+fn (f: FoldWork).bound_type(t: checked::Type) checked::Type {
+    if t.named_index() == null {
+        return t
+    }
+    var id: u32 = f.binding
+    for id != 0 {
+        let b: StepBinding = f.bindings[usize(id - 1)]
+        if b.param == t.word() {
+            return checked::Type.of_word(b.member)
+        }
+        id = b.parent
+    }
+    return t
+}
+
+fn (f: mut FoldWork)->bind(b: StepBinding) u32 {
+    let found: ?u32 = f.binding_ids.get(b)
+    if found != null {
+        return found
+    }
+    f.bindings->push(b)
+    let id = u32(f.bindings.len())
+    f.binding_ids->put(b, id)
+    return id
+}
+
+fn (f: FoldWork).memo_key(e: checked::ExprId) u64 {
+    return (u64(f.binding) << 32) | u64(e.index)
+}
+
+fn OverflowSplit.of(types: TypeStore, parent: u32, param: checked::Type) ?OverflowSplit {
+    let i: ?u32 = param.named_index()
+    if i == null {
+        return null
+    }
+    let row: TypeRow = types.row(i)
+    if !row.param || row.constraint_error || row.numeric == 0 {
+        return null
+    }
+    return OverflowSplit{
+        parent: parent,
+        param: param,
+        numeric: row.numeric,
+        hashable: (row.std_ifaces & HASH_BOUND) != 0,
+        ..
+    }
+}
+
+/// A depth-first proof splits only on the parameter the fold needs next.
+/// One shared budget pays for every admissible edge, even a memo hit, not
+/// just complete tuples. Spending the last token can still finish a proof.
+pub fn (f: mut FoldWork)->all_step_overflow(
+    out: checked::Bodies,
+    types: TypeStore,
+    root: checked::ExprId,
+    param: checked::Type,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let proved: bool = f->prove_overflow(out, types, root, param, src, mut diags)
+    f.binding = 0
+    return proved
+}
+
+fn (f: mut FoldWork)->prove_overflow(
+    out: checked::Bodies,
+    types: TypeStore,
+    root: checked::ExprId,
+    param: checked::Type,
+    src: diag::Source,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let first: ?OverflowSplit = OverflowSplit.of(types, 0, param)
+    if first == null {
+        return false
+    }
+    var pending = List<OverflowSplit>.from([first])
+    var budget: usize = STEP_PROOF_BUDGET
+    for pending.len() != 0 {
+        let top: usize = pending.len() - 1
+        var split: OverflowSplit = pending[top]
+        let k: usize = split.cursor
+        if k == checked::INTEGERS.len() + checked::FLOATS.len() {
+            if !split.tried {
+                return false
+            }
+            pending->pop()
+            continue
+        }
+        split.cursor += 1
+        pending[top] = split
+        let member: checked::Type
+        if k < checked::INTEGERS.len() {
+            member = checked::INTEGERS[k]
+        } else {
+            member = checked::FLOATS[k - checked::INTEGERS.len()]
+        }
+        if !numeric_admits(split.numeric, member) || (split.hashable && !member.is_int()) {
+            continue
+        }
+        if budget == 0 {
+            return false
+        }
+        budget -= 1
+        pending[top].tried = true
+        f.binding = f->bind(
+            StepBinding{ parent: split.parent, param: split.param.word(), member: member.word() },
+        )
+        let step: ?Folded = f->value(out, root, FoldMode.BoundStep, src, mut diags)
+        if step == null {
+            return false
+        }
+        match step {
+            Folded.Overflow => {}
+            Folded.Deferred => {
+                let next: ?OverflowSplit = OverflowSplit.of(types, f.binding, step.param)
+                if next == null {
+                    return false
+                }
+                pending->push(next)
+            }
+            _ => return false
+        }
+    }
+    return true
 }
 
 /// The deepest fold stack of the last job.
@@ -556,7 +746,7 @@ pub fn (f: mut FoldWork)->value(
     var next: ?FoldVisit = FoldVisit{
         expr: root,
         report: report_root,
-        operand: mode != FoldMode.Step,
+        operand: mode != FoldMode.Step && mode != FoldMode.BoundStep,
     }
     for {
         if next != null {
@@ -584,9 +774,9 @@ fn (f: mut FoldWork)->visit(
 ) ?FoldVisit {
     let e: checked::ExprId = v.expr
     let node: checked::Expr = out.expr(e)
-    let remembers: bool = v.operand && (mode == FoldMode.Step || mode == FoldMode.Known)
+    let remembers: bool = v.operand && mode.in_body()
     if remembers && memoizable(node.kind) {
-        let seen: ?Memo = f.memo.get(e.index)
+        let seen: ?Memo = f.memo.get(f.memo_key(e))
         if seen != null {
             match seen {
                 Memo.Value => result.* = seen.value
@@ -595,14 +785,33 @@ fn (f: mut FoldWork)->visit(
             return null
         }
     }
+    let t: checked::Type = f.bound_type(node.type)
     // A declaration reports each step; a body only the step it checks.
     let inner: bool = v.report && mode == FoldMode.Declaration
     match node.kind {
         checked::ExprKind.Int => {
-            if !node.type.is_int() {
-                result.* = null
+            if t.named_index() != null && mode.in_body() {
+                result.* = Folded.Deferred{ param: t }
             } else {
-                result.* = Folded.Int{ value: Exact.of_bits(node.kind.value) }
+                let n: Exact = Exact.of_bits(node.kind.value)
+                if t.is_int() {
+                    result.* = Folded.Int{ value: n }
+                }
+            }
+        }
+        checked::ExprKind.TypeConstant => {
+            if t.named_index() != null && mode.in_body() {
+                result.* = Folded.Deferred{ param: t }
+            } else if t.is_int() {
+                match node.kind.which {
+                    checked::TypeConst.Min => {
+                        result.* = Folded.Int{ value: Exact.of_bound(t.min()) }
+                    }
+                    checked::TypeConst.Max => {
+                        result.* = Folded.Int{ value: Exact.of_bound(t.max()) }
+                    }
+                    _ => result.* = null
+                }
             }
         }
         checked::ExprKind.Bool => {
@@ -630,7 +839,7 @@ fn (f: mut FoldWork)->visit(
         }
         checked::ExprKind.WrapConvert => {
             // Only a body's fold works a wrapping conversion out.
-            if mode != FoldMode.Step && mode != FoldMode.Known {
+            if !mode.in_body() {
                 result.* = null
             } else {
                 f.frames->push(FoldFrame.Unary{ expr: e, report: v.report, operand: v.operand })
@@ -638,8 +847,14 @@ fn (f: mut FoldWork)->visit(
             }
         }
         checked::ExprKind.Binary => {
-            let lt: checked::Type = out.expr(node.kind.lhs).type
-            if !v.report && !lt.is_number() && lt != checked::BOOL && lt != checked::STRING {
+            let lt: checked::Type = f.bound_type(out.expr(node.kind.lhs).type)
+            if (
+                !v.report
+                && !lt.is_number()
+                && lt != checked::BOOL
+                && lt != checked::STRING
+                && !(mode.in_body() && lt.named_index() != null)
+            ) {
                 result.* = null
             } else {
                 f.frames->push(FoldFrame.Left{ expr: e, report: v.report, operand: v.operand })
@@ -671,12 +886,12 @@ fn (f: mut FoldWork)->finish(
             _ => {}
         }
     }
-    if (mode == FoldMode.Step || mode == FoldMode.Known) && memoizable(kind) {
+    if mode.in_body() && memoizable(kind) {
         let kept: ?Folded = result
         if kept == null {
-            f.memo->put(e.index, Memo.Unknown)
+            f.memo->put(f.memo_key(e), Memo.Unknown)
         } else {
-            f.memo->put(e.index, Memo.Value{ value: kept })
+            f.memo->put(f.memo_key(e), Memo.Value{ value: kept })
         }
     }
 }
@@ -692,12 +907,12 @@ fn (f: mut FoldWork)->resume(
     diags: mut diag::DiagnosticList,
     result: mut ?Folded,
 ) ?FoldVisit {
-    let body: bool = mode == FoldMode.Step || mode == FoldMode.Known
+    let body: bool = mode.in_body()
     match frame {
         FoldFrame.Unary => {
             let node: checked::Expr = out.expr(frame.expr)
             if got != null {
-                result.* = fold_unary(out, node, got, frame.report, src, mut diags)
+                result.* = f.fold_unary(out, node, got, frame.report, body, src, mut diags)
             }
             f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
         }
@@ -711,18 +926,10 @@ fn (f: mut FoldWork)->resume(
                 checked::ExprKind.Binary => {
                     let op: ast::BinOp = node.kind.op
                     // `&&` and `||` stop at a left side that decides.
-                    match got {
-                        Folded.Bool => {
-                            if (
-                                (op == ast::BinOp.And && !got.value)
-                                || (op == ast::BinOp.Or && got.value)
-                            ) {
-                                result.* = got
-                                f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
-                                return null
-                            }
-                        }
-                        _ => {}
+                    if short_circuits(op, got) {
+                        result.* = got
+                        f->finish(frame.expr, node.kind, frame.operand, mode, mut result)
+                        return null
                     }
                     f.frames->push(
                         FoldFrame.Right{
@@ -743,7 +950,7 @@ fn (f: mut FoldWork)->resume(
             if got != null {
                 match node.kind {
                     checked::ExprKind.Binary => {
-                        let lt: checked::Type = out.expr(node.kind.lhs).type
+                        let lt: checked::Type = f.bound_type(out.expr(node.kind.lhs).type)
                         result.* = fold_binary(
                             node.kind.op,
                             frame.left,
@@ -765,16 +972,29 @@ fn (f: mut FoldWork)->resume(
     return null
 }
 
+fn short_circuits(op: ast::BinOp, x: Folded) bool {
+    match x {
+        Folded.Deferred => return op == ast::BinOp.And || op == ast::BinOp.Or
+        Folded.Bool => return (op == ast::BinOp.And && !x.value) || (op == ast::BinOp.Or && x.value)
+        _ => return false
+    }
+}
+
 /// A unary step or a conversion of `x`; `reports` its own error.
-fn fold_unary(
+fn (f: FoldWork).fold_unary(
     out: checked::Bodies,
     node: checked::Expr,
     x: Folded,
     reports: bool,
+    body: bool,
     src: diag::Source,
     diags: mut diag::DiagnosticList,
 ) ?Folded {
-    let t: checked::Type = node.type
+    match x {
+        Folded.Deferred => return x
+        _ => {}
+    }
+    let t: checked::Type = f.bound_type(node.type)
     let kind: checked::ExprKind = node.kind
     match kind {
         checked::ExprKind.Not => {
@@ -832,7 +1052,10 @@ fn fold_unary(
             }
         }
         checked::ExprKind.Convert => {
-            let from: checked::Type = out.expr(kind.operand).type
+            if body && t.named_index() != null {
+                return Folded.Deferred{ param: t }
+            }
+            let from: checked::Type = f.bound_type(out.expr(kind.operand).type)
             if !(t.is_number() && from.is_number()) && !(t.is_int() && from == checked::BOOL) {
                 return null
             }
@@ -842,6 +1065,9 @@ fn fold_unary(
             return x.to_int(t, offset_of(src, kind.loc), reports, src, mut diags)
         }
         checked::ExprKind.WrapConvert => {
+            if body && t.named_index() != null {
+                return Folded.Deferred{ param: t }
+            }
             match x {
                 Folded.Int => {
                     if t.is_int() {
@@ -877,7 +1103,7 @@ pub fn (x: Folded).to_int(
             }
             return null
         }
-        Folded.Overflow => return null
+        Folded.Deferred, Folded.Overflow => return null
     }
 }
 
@@ -905,6 +1131,15 @@ fn fold_binary(
     src: diag::Source,
     diags: mut diag::DiagnosticList,
 ) ?Folded {
+    // Eager operators evaluate both sides before asking for a substitution.
+    match l {
+        Folded.Deferred => return l
+        _ => {}
+    }
+    match r {
+        Folded.Deferred => return r
+        _ => {}
+    }
     match l {
         Folded.Bool => {
             match r {
@@ -928,7 +1163,7 @@ fn fold_binary(
                 _ => return null
             }
         }
-        Folded.Overflow => return null
+        Folded.Deferred, Folded.Overflow => return null
     }
 }
 
@@ -943,7 +1178,6 @@ fn (x: Exact).step(
     src: diag::Source,
     diags: mut diag::DiagnosticList,
 ) ?Folded {
-    let written: String = "`${x.text()} ${op.symbol()} ${y.text()}`"
     let z: Exact
     match op {
         ast::BinOp.Eq => return Folded.Bool{ value: x == y }
@@ -965,7 +1199,7 @@ fn (x: Exact).step(
                         src,
                         site,
                         "constant-range",
-                        "${written} shifts by ${y.text()}, and ${diag::an(number_name(t))} is shifted by 0 to ${t.bits() - 1}",
+                        "`${x.text()} ${op.symbol()} ${y.text()}` shifts by ${y.text()}, and ${diag::an(number_name(t))} is shifted by 0 to ${t.bits() - 1}",
                         "correct the amount",
                     )
                 }
@@ -991,7 +1225,7 @@ fn (x: Exact).step(
                         src,
                         site,
                         "constant-range",
-                        "${written} divides by zero",
+                        "`${x.text()} ${op.symbol()} ${y.text()}` divides by zero",
                         "correct the value",
                     )
                 }
@@ -1017,7 +1251,15 @@ fn (x: Exact).step(
     } else {
         wrapping = null
     }
-    z.out_of_range([x, y], t, site, written, wrapping, src, mut diags)
+    z.out_of_range(
+        [x, y],
+        t,
+        site,
+        "`${x.text()} ${op.symbol()} ${y.text()}`",
+        wrapping,
+        src,
+        mut diags,
+    )
     return null
 }
 
@@ -1205,15 +1447,30 @@ fn (f: mut FoldWork)->literal_binary(
     }
 }
 
-/// Reports the first step of `e`, integer arithmetic on literals alone given
-/// the integer type `t`, that fails its check where the program works it out
-/// in `t`, as `200 + 100` in `let x: u8 = 200 + 100 - 100`, or divides by
-/// zero; returns whether it reported one. It is worked out only to check it:
-/// what runs is never replaced by its value.
+/// A generic divisor is provably zero only if the written literal expression
+/// gives zero at every admitted width. Wrapping needs each member's width.
+fn (f: mut FoldWork)->literal_zero_for_all(arena: ast::Arena, e: ast::ExprRef, bounds: u8) bool {
+    var found: bool = false
+    for t in checked::INTEGERS {
+        if numeric_admits(bounds, t) {
+            let v: ?Exact = f->literal(arena, e, Range.of(t))
+            if v == null || !v.is_zero() {
+                return false
+            }
+            found = true
+        }
+    }
+    return found
+}
+
+/// Report the first literal step that divides by zero or fails to fit in its
+/// type. For a type parameter each step must fit every admitted integer, just
+/// like a literal. This walk validates the source; it doesn't replace nodes.
 pub fn (f: mut FoldWork)->literal_steps(
     arena: ast::Arena,
     e: ast::ExprRef,
     t: checked::Type,
+    types: TypeStore,
     src: diag::Source,
     diags: mut diag::DiagnosticList,
 ) bool {
@@ -1222,10 +1479,16 @@ pub fn (f: mut FoldWork)->literal_steps(
         ast::ExprKind.Binary, ast::ExprKind.Unary => {}
         _ => return false
     }
-    if !t.is_int() {
+    let bounds: u8 = types.numeric_bounds(t)
+    let r: ?Range
+    if t.is_int() {
+        r = Range.of(t)
+    } else {
+        r = Range.admitted(bounds)
+    }
+    if r == null {
         return false
     }
-    let r: Range = Range.of(t)
     f->literal(arena, x, r)
     let step: ?Over = f.over
     if step == null {
@@ -1247,7 +1510,7 @@ pub fn (f: mut FoldWork)->literal_steps(
     if value == null {
         panic("a typed literal step past 2^128")
     }
-    let name: String = number_name(t)
+    let name: String = types.type_name(t)
     let each: String
     if step.at.strip_parens(arena) != x {
         each = ": each step is worked out in `${name}`, as the program would run it"
@@ -1257,24 +1520,43 @@ pub fn (f: mut FoldWork)->literal_steps(
     // The whole fits where a step doesn't, as `u32(1 - 2 + 5)`: the steps'
     // order is the fault.
     let exact: ?Exact = f->literal(arena, x, Range.whole())
-    let fix: String
+    var fix: String = "correct the value"
     if exact != null && r.holds(exact) {
         fix = "order the steps so that each fits in `${name}`, or write the value it comes to, `${exact.text()}`"
-    } else {
+    } else if t.is_int() {
         let whole: ?checked::Type = f->whole_in(arena, x, t, value)
         if whole != null {
             fix = "use a type that holds it, such as `${number_name(whole)}`"
+        }
+    } else {
+        let floor: checked::Type
+        if value.negative {
+            floor = checked::TYPE_I32
         } else {
-            fix = "correct the value"
+            floor = checked::TYPE_U32
+        }
+        let whole: ?checked::Type = f->whole_in(arena, x, floor, value)
+        if whole != null {
+            fix = "convert a value with a type, as in `${name}(${number_name(whole)}(${source_of(src, arena, x)}))`, which fails its check for a type argument that can't hold it"
         }
     }
-    diags->add(
-        src,
-        at.start,
-        "literal-range",
-        "`${written}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}${each}",
-        own fix,
-    )
+    let message: String
+    if t.is_int() {
+        message = "`${written}` is ${value.text()}, which doesn't fit in `${name}`, which holds ${Exact.of_bound(t.min()).text()} to ${Exact.of_bound(t.max()).text()}${each}"
+    } else {
+        var failing: ?checked::Type = null
+        for member in checked::INTEGERS {
+            if numeric_admits(bounds, member) && !value.fits(member) {
+                failing = member
+                break
+            }
+        }
+        if failing == null {
+            panic("a step outside the intersection fits every member")
+        }
+        message = "`${written}` is ${value.text()}, which doesn't fit every type `${numeric_spelling(bounds)}` admits: `${number_name(failing)}`, given for `${name}`, holds ${Exact.of_bound(failing.min()).text()} to ${Exact.of_bound(failing.max()).text()}${each}"
+    }
+    diags->add(src, at.start, "literal-range", own message, own fix)
     return true
 }
 
