@@ -72,8 +72,10 @@ fn (w: mut BodyWorkspace)->null_literal(
             _ => {}
         }
     }
-    if !input.presence_storage(want) {
-        w.refused = "a `null` in a context without a supported optional representation"
+    // Any optional context takes `null`: what its consumer takes, it
+    // takes whole.
+    if !want.is_optional() {
+        w.refused = "a `null` where a type other than a scalar or an optional is taken"
         return BodyError.OutsideSlice
     }
     return out->add_expr(checked::Expr{ type: want, kind: checked::ExprKind.Null, .. })
@@ -208,11 +210,40 @@ fn (w: mut BodyWorkspace)->null_compare(
         },
     )
     let p: ?ReferencePlace = w.presence_place(out, value)
+    if p != null {
+        w.decls[usize(p.local)].noted = true
+    }
     if p != null && w.decls[usize(p.local)].changing_presence() {
         w.presence.tests->put(id.index, b.at)
         w.presence.roots->add(p.local)
     }
     return id
+}
+
+// Whether the value being read is an operand of a binary operator, which
+// judges an optional itself.
+fn (w: BodyWorkspace).binary_operand(arena: ast::Arena, e: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
+    if parent != null {
+        match parent {
+            CheckFrame.Binary => return true
+            _ => {}
+        }
+    }
+    return false
+}
+
+// Whether the value being read is what a `match` tests, or a field path
+// from it.
+fn (w: BodyWorkspace).matched_subject() bool {
+    for top in w.frames.items().reversed() {
+        match top {
+            CheckFrame.Done, CheckFrame.Member => continue
+            CheckFrame.MatchSubject => return true
+            _ => return false
+        }
+    }
+    return false
 }
 
 fn (w: BodyWorkspace).reads_optional_operand(arena: ast::Arena, e: ast::ExprRef) bool {
@@ -299,7 +330,7 @@ fn (w: BodyWorkspace).presence_place(out: checked::Bodies, value: checked::ExprI
     // Only inline storage is a proof subject. Writes through writable
     // aliases resolve to their backing root. A read-only view is one: a
     // change to what it lies in ends it before a proof could go stale.
-    if l.writable_in != null || l.alias != null || l.item != null || l.locked != null {
+    if l.writable_in != null || l.alias != null || l.locked != null {
         return null
     }
     return place
@@ -633,46 +664,45 @@ fn (w: mut BodyWorkspace)->presence_local_read(
         return null
     }
     let at: u32 = arena.expr(e).start
-    // A field is read from what a proved optional or result holds, the
-    // same proof whatever the value's storage.
-    if w.payload_member(src, arena) && w.proved(out, local, at) {
-        return try w->proved_payload(mut out, src, input, local, at, mut diags)
+    if w.matched_subject() {
+        w.decls[local].noted = true
     }
+    // Zig's `narrow`: wherever a test or a value given to it proves the
+    // local present, a read of it is a read of what it holds, whatever
+    // its storage and whatever takes the value. A field is read from what
+    // a proved result holds; the result itself is read elsewhere.
+    let proved: bool = w.proved(out, local, at)
     if !t.is_optional() {
+        if proved && w.payload_member(src, arena) {
+            return try w->proved_payload(mut out, src, input, local, at, mut diags)
+        }
         return null
     }
-    let owned: bool = input.owning_optional(t)
+    // Where the optional itself is taken, its consumer wraps the payload
+    // again, as Zig's `coerce` does.
+    if proved {
+        return try w->proved_payload(mut out, src, input, local, at, mut diags)
+    }
+    // Unproved, the read is of the whole optional.
     let borrowed_record: bool = (
         w.decls[local].param == ParamMode.Borrow
         && w.field_prefix()
         && input.whole_record_transport(t.item())
     )
-    let present: bool = w.moves.non_null(local) != null
-    if (
-        !(
-            input.stored_optional(t)
-            || borrowed_record
-            || input.match_formal(t)
-            || (present && input.stored_value_transport(t))
-        )
-    ) {
+    if !(input.stored_optional(t) || borrowed_record || input.match_formal(t)) {
         return null
     }
-    let test_: bool = w.reads_optional_operand(arena, e)
-    if owned && !test_ && !w.field_prefix() {
-        if want == t && !present && !w.decls[local].borrowed_param() {
-            return try w->read_local(mut out, src, input, local, at, mut diags)
-        }
-        w.refused = "an owning optional record read outside a field of its proved payload"
-        return BodyError.OutsideSlice
-    }
-    if w.proved(out, local, at) {
-        return try w->proved_payload(mut out, src, input, local, at, mut diags)
-    }
+    // An operator takes a whole optional: `==` compares it, and another
+    // operator reports it (`optional_operand`).
+    let test_: bool = w.reads_optional_operand(arena, e) || w.binary_operand(arena, e)
     // A C argument or `ptr::call` takes a C pointer or function pointer
     // without a hint, then compares it and reports an unproved one itself.
     let c_shaped: bool = input.pointer_data(t) || input.types.c_function(t) != null
     if !test_ && want != t && !c_shaped && !w.is_statement_value(e) && !w.field_prefix() {
+        if w.assigned_optional(src, arena, input, e, local, want, mut diags) {
+            try w->read_local(mut out, src, input, local, at, mut diags)
+            return w->err(mut out)
+        }
         w.refused = "an optional read without a proved payload or an optional destination"
         return BodyError.OutsideSlice
     }
@@ -847,6 +877,7 @@ fn (w: mut BodyWorkspace)->presence_change(place: ReferencePlace, at: u32, how: 
     if how.read() {
         return
     }
+    w.decls[usize(place.local)].noted = true
     if w.presence.roots.contains(place.local) {
         w.presence.changes->push(PresenceChange{ place: place.clone(), at: at })
     }
@@ -929,16 +960,38 @@ fn (w: mut BodyWorkspace)->default_operand(
 
 fn (w: mut BodyWorkspace)->default_payload(
     out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
     input: BodyInput,
     b: PendingBinary,
     optional: checked::ExprId,
+    diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let ty: checked::Type = out.expr(optional).type
-    if !input.copy_optional(ty) {
-        w.refused = "`??` on other than an unproved plain scalar optional local"
-        return BodyError.OutsideSlice
+    // Zig still checks the right side of a `??` whose left side has had
+    // its error, as a value of no type.
+    let item: checked::Type
+    if ty == checked::ERR {
+        item = checked::ERR
+    } else if !ty.is_optional() && !ty.is_union() && !is_payload(out, optional) {
+        diags->add(
+            src,
+            b.at,
+            "not-optional",
+            "`${source_of(src, arena, b.lhs)}` is ${diag::an(input.type_text(ty))}, which is never null, so `??` has nothing to default",
+            "remove `??` and what follows it",
+        )
+        item = checked::ERR
+    } else {
+        // Zig moves an owner on the left into the value of `??`. A call's
+        // result is a new owner, which nothing else holds.
+        let owned: bool = input.owning_optional(ty) && w.new_owner(out, input, optional)
+        if !input.copy_optional(ty) && !owned {
+            w.refused = "`??` of an owner other than a call result, or of a narrowed value"
+            return BodyError.OutsideSlice
+        }
+        item = ty.item()
     }
-    let item: checked::Type = ty.item()
     // The fallback may run. Its writes end proofs, but its new proofs
     // cannot reach the continuation unless the present path has them too.
     w.moves->branch_start(w.decls.len())
@@ -950,16 +1003,25 @@ fn (w: mut BodyWorkspace)->default_payload(
 
 fn (w: mut BodyWorkspace)->finish_default(
     out: mut checked::Bodies,
+    input: BodyInput,
     frame: CheckFrame,
     alt: checked::ExprId,
-) checked::ExprId {
+) checked::ExprId!BodyError {
     match frame {
         CheckFrame.DefaultValue => {
             let skipped = Unset{ kind: UnsetKind.NoElse, at: frame.at, .. }
             w.moves->arm_end(skipped)
             w.moves->branch_end(skipped, null)
-            if out.expr(alt).type == checked::ERR {
+            if out.expr(alt).type == checked::ERR || frame.item == checked::ERR {
                 return w->err(mut out)
+            }
+            // The value of an owner's `??` is a new owner only when its
+            // default is one too; a place given there would be moved.
+            if (
+                !input.copy_optional(out.expr(frame.optional).type) && !w.new_owner(out, input, alt)
+            ) {
+                w.refused = "`??` of an owner with a default other than a new value"
+                return BodyError.OutsideSlice
             }
             return out->add_expr(
                 checked::Expr{
@@ -970,6 +1032,39 @@ fn (w: mut BodyWorkspace)->finish_default(
             )
         }
         _ => panic("a default without a fallback")
+    }
+}
+
+// Zig's `narrowsPlace`: a whole value that is never null, given to a
+// local as its starting value or by `=`, narrows it until it changes. Not
+// a `??T`, whose test would then be of the inner optional.
+fn (w: mut BodyWorkspace)->given_presence(
+    out: checked::Bodies,
+    decl: usize,
+    at: u32,
+    value: checked::ExprId,
+    kind: NonNullKind,
+) {
+    let t: checked::Type = w.decls[decl].type
+    let e: checked::Expr = out.expr(value)
+    if w.moves.dead || !t.is_optional() || t.item().is_optional() || e.type != t {
+        return
+    }
+    match e.kind {
+        checked::ExprKind.Wrap => {
+            w.moves.flows[decl].non_null = NonNull{ at: at, kind: kind }
+            w.decls[decl].noted = true
+        }
+        _ => {}
+    }
+}
+
+// A read of what a proved place holds: Zig's narrowing note explains
+// its type, which the flow here doesn't keep.
+fn is_payload(out: checked::Bodies, v: checked::ExprId) bool {
+    match out.expr(v).kind {
+        checked::ExprKind.Payload => return true
+        _ => return false
     }
 }
 
@@ -1254,15 +1349,15 @@ fn (w: mut BodyWorkspace)->unproved_member(
     return null
 }
 
-// The local `object` names when nothing could have noted its presence
-// yet: an immutable local or parameter read here for the first time,
-// whose starting value, if any, is a call.
+// The local `object` names when no note of Zig's flow can be on it, so
+// that Zig's `notNarrowed` finds none: nothing has tested, matched,
+// written or narrowed it yet, and it is a path of its own.
 fn (w: BodyWorkspace).unnoted_local(
     src: diag::Source,
     arena: ast::Arena,
     object: ast::ExprRef,
 ) ?usize {
-    let kind: ast::ExprKind = arena.expr(object).kind
+    let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
     let local: ?usize
     match kind {
         ast::ExprKind.Name => local = w.find_local(src, src.spelling(kind.text))
@@ -1273,11 +1368,9 @@ fn (w: BodyWorkspace).unnoted_local(
     }
     let d: LocalDecl = w.decls[local]
     if (
-        d.changing_presence()
-        || d.reads != 1
+        d.noted
         || d.writable_in != null
         || d.alias != null
-        || d.item != null
         || d.pull
         || d.locked != null
         || w.moves.non_null(local) != null
@@ -1285,21 +1378,102 @@ fn (w: BodyWorkspace).unnoted_local(
     ) {
         return null
     }
-    if d.param != null {
-        return local
-    }
-    let value: ?ast::ExprRef = d.value
-    if value == null {
-        return null
-    }
-    match arena.expr(value.strip_parens(arena)).kind {
-        ast::ExprKind.Call, ast::ExprKind.MethodCall => return local
-        _ => return null
-    }
+    return local
 }
 
-// How a guard a fix writes leaves: a test file fails the test, naming a
-// subject written as a name or field path.
+// Zig's mismatch of an assignment whose value is the optional of the
+// place's type: `x = o` or `x += o`, where nothing explains why `o`
+// isn't narrowed. Only where Zig's earlier checks of the place pass:
+// a `var` that takes the value or a number, and no type spelled through
+// an alias.
+fn (w: BodyWorkspace).assigned_optional(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    local: usize,
+    want: ?checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let t: checked::Type = w.decls[local].type
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, e.strip_parens(arena))
+    if parent == null || want != t.item() || input.alias_targets.len() != 0 {
+        return false
+    }
+    let a: PendingAssign
+    match parent {
+        CheckFrame.Assign => a = parent.assign
+        _ => return false
+    }
+    let d: LocalDecl = w.decls[usize(a.decl)]
+    let op: ?ast::BinOp = a.op
+    if (
+        a.projection != null
+        || a.value.strip_parens(arena) != e.strip_parens(arena)
+        || !d.mutable
+        || d.param != null
+        || d.counter != null
+        || d.once_scope != null
+        || d.locked != null
+        || d.writable_in != null
+        || d.type != t.item()
+        || (op != null && (!t.item().is_number() || input.operators.len() != 0))
+        || w.unnoted_local(src, arena, e) == null
+    ) {
+        return false
+    }
+    let place: String = source_of(src, arena, a.place)
+    let symbol: String
+    if op != null {
+        symbol = "${op.symbol()}="
+    } else {
+        symbol = "="
+    }
+    let x: String = source_of(src, arena, e)
+    diags->add(
+        src,
+        arena.expr(e).start,
+        "type-mismatch",
+        "`${place}` is ${diag::an(input.type_text(t.item()))}, but the value is ${diag::an(input.type_text(t))}",
+        "test it first, as in `if ${x} == null { ${w.guard_leave(input, x, "is null", "unexpected null")} }`, then write `${place} ${symbol} ${x}`; or give a default: `${place} ${symbol} ${x} ?? …`",
+    )
+    return true
+}
+
+// Zig's `optionalUse` for an operand of an operator other than `==`,
+// `!=`, `&&` and `||`: an optional that may be null, with no test to
+// explain why it isn't narrowed here.
+fn (w: BodyWorkspace).optional_operand(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    op: ast::BinOp,
+    side: ast::ExprRef,
+    t: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if (
+        !t.is_optional()
+        || op == ast::BinOp.Eq
+        || op == ast::BinOp.Ne
+        || op == ast::BinOp.And
+        || op == ast::BinOp.Or
+        || w.unnoted_local(src, arena, side) == null
+    ) {
+        return false
+    }
+    let x: String = source_of(src, arena, side)
+    let sym: String = op.symbol()
+    diags->add(
+        src,
+        arena.expr(side).start,
+        "optional-value",
+        "`${x}` is ${diag::an(input.type_text(t))}, which may be null, so it can't be an operand of `${sym}`",
+        "test it first, as in `if ${x} == null { ${w.guard_leave(input, x, "is null", "unexpected null")} }`, then write `${x} ${sym} …`; or give a default: `${x} ?? …`",
+    )
+    return true
+}
+
 fn (w: BodyWorkspace).guard_leave(
     input: BodyInput,
     subject: String,
