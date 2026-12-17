@@ -1,18 +1,25 @@
 //! C's main for a written test image. The runtime takes the index and seed
 //! from argv and calls one entry in the table, then reports its exit status.
 
+import kova_selfhost::checked
+
 pub fn (v: mut VerifyInputs)->bind_test_startup() u32 {
     v->bind_runtime("native_tests", [EXIT_CODE, Lane.Ptr, Lane.Ptr, WORD, Lane.Bool], EXIT_CODE)
     v.witnesses = 1
     return v.shapes->scalar_prototype([EXIT_CODE, Lane.Ptr], EXIT_CODE, true)
 }
 
-pub fn (v: mut VerifyInputs)->bind_written_test() u32 {
-    return v.shapes->scalar_prototype([], null, true)
+// A simulated test's entry takes the runtime's two world words.
+pub fn (v: mut VerifyInputs)->bind_written_test(input: TestInput) u32 {
+    match input {
+        TestInput.Simulated => return v.shapes->scalar_prototype([Lane.Ptr, Lane.Ptr], null, true)
+        _ => return v.shapes->scalar_prototype([], null, true)
+    }
 }
 
 pub fn lower_written_test(
     entry: u32,
+    input: TestInput,
     file: []u8,
     line: u32,
     col: u32,
@@ -20,7 +27,10 @@ pub fn lower_written_test(
     g: mut Graph,
     p: mut Payloads,
 ) {
-    g->start([])
+    match input {
+        TestInput.Simulated => g->start([Lane.Ptr, Lane.Ptr])
+        _ => g->start([])
+    }
     g.checked = settings.checks
     g.sanitizer = sanitizer_from_tag(settings.sanitizer)
     if settings.trace {
@@ -37,7 +47,42 @@ pub fn lower_written_test(
             relayed: false,
         },
     )
-    let call: CallId = p->add_call(CallRow{ callee: entry, site: site, .. })
+    var args = List<ValueId>.new()
+    match input {
+        TestInput.None => {}
+        TestInput.Real => {
+            let home: ValueId = g->slot_address(
+                SlotRow{
+                    size: u32(input.stored.size),
+                    alignment: u32(input.stored.align),
+                    exposed: input.exposed,
+                    stored: checked::VOID.word(),
+                    ..
+                },
+            )
+            g->zero_extent(
+                home,
+                Extent{ size: u32(input.stored.size), alignment: u32(input.stored.align) },
+            )
+            args->push(home)
+        }
+        TestInput.Simulated => {
+            let home: ValueId = g->slot_address(
+                SlotRow{
+                    size: u32(input.stored.size),
+                    alignment: u32(input.stored.align),
+                    exposed: true,
+                    stored: checked::VOID.word(),
+                    ..
+                },
+            )
+            g->write(g->byte_address(home, input.state), ValueId{ index: 0 })
+            g->write(g->byte_address(home, input.stops), ValueId{ index: 1 })
+            args->push(home)
+        }
+    }
+    let operands: Run<ValueId> = p->add_values(args[0..])
+    let call: CallId = p->add_call(CallRow{ callee: entry, args: operands, site: site, .. })
     g->effect(Op.Call{ call: call })
     g->end(Term.Ret{ value: null })
 }

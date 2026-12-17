@@ -3,6 +3,7 @@
 import std
 import std::env
 import std::fs
+import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::ast
@@ -99,9 +100,6 @@ fn test_image_import(src: diag::Source, name: String, units: []checker::Unit) bo
 }
 
 fn test_decl_gap(src: diag::Source, t: ast::Test) ?checker::CheckGap {
-    if t.params.len() != 0 {
-        return checker::CheckGap.of(src, t.start, "test capability parameter")
-    }
     if t.marks.len() != 0 {
         return checker::CheckGap.of(src, t.start, "test declaration mark")
     }
@@ -425,10 +423,26 @@ fn test_temporary(
         let seed: u64 = replay.run.seed ?? test_seed(name)
         let want: ?checked::TestPanics = row.panics
         let note = "${dir}/panic-${i}"
-        let args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}", note.clone()])
+        var args: List<String> = List<String>.from([file.clone(), "${i}", "${seed}", note.clone()])
+        // A real test runs in its module's directory; a simulated one loads
+        // its world's files from the `testdata` there.
+        var cwd = ""
+        match row.io {
+            checked::TestIo.None => {}
+            checked::TestIo.Real => cwd = package::join(replay.dir, path::dirname(source))
+            checked::TestIo.Simulated => {
+                args->push("${package::join(replay.dir, path::dirname(source))}/testdata")
+            }
+        }
         let result: host::RunResult!host::RunError = host::run(
             args,
-            host::RunOptions{ env: program_env.clone(), program: true, test_timeout: 60, .. },
+            host::RunOptions{
+                cwd: cwd,
+                env: program_env.clone(),
+                program: true,
+                test_timeout: 60,
+                ..
+            },
         )
         if result.error != null {
             return print_refusal("written test launch: ${result.error}", site, io)
@@ -456,7 +470,12 @@ fn test_temporary(
             report->append("pass  ${source} \"${name}\"\n")
             test_output(mut report, result.stderr, TestOutput.DebugOnly)
         } else {
-            if want != null || panic_text == "" {
+            // A failure with no panic shows what the test wrote, as an error
+            // that left it through a `try` does; one that wrote nothing would
+            // show how it ended instead.
+            if (
+                want != null || (panic_text == "" && result.stdout.len() + result.stderr.len() == 0)
+            ) {
                 return print_refusal("failed test report", site, io)
             }
             if panic_text == "expect failed" && !plain_expect_panic(m, result.stderr) {
@@ -465,7 +484,15 @@ fn test_temporary(
             report->append("FAIL  ${source} \"${name}\"\n")
             test_output(mut report, result.stdout, TestOutput.Stdout)
             test_output(mut report, result.stderr, TestOutput.Stderr)
-            try replay.write(mut report, source, name, io)
+            // A replay keeps a simulated test's seed, and any test's under `--seed=N`.
+            let simulated: bool = row.io == checked::TestIo.Simulated
+            let kept: ?u64
+            if simulated || replay.run.seed != null {
+                kept = seed
+            } else {
+                kept = null
+            }
+            try replay.write(mut report, source, name, kept, simulated, io)
         }
     }
     test_summary(mut report, tests.len(), passes, input, discovery)

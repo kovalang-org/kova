@@ -20,9 +20,7 @@ fn (b: mut NativeBackend)->emit_test_startup(
     out: mut ImageBuild,
 ) !NativeFault {
     let tests: []checked::Test = m.test_rows()
-    if out.system_link {
-        try b->emit_written_test_roots(m, plan, settings, mut out)
-    }
+    try b->emit_written_test_roots(m, plan, settings, mut out)
     let table: !image::WireError = test_table(mut out.out, m, tests, out.system_link)
     if table.error != null {
         return NativeFault.PackWire{ fault: table.error }
@@ -42,21 +40,28 @@ fn (b: mut NativeBackend)->emit_written_test_roots(
     settings: NativeSettings,
     out: mut ImageBuild,
 ) !NativeFault {
-    let id: u32 = b.inputs->bind_written_test()
     b.bindings->open(core::BindingSpace.Copies)
+    var ordinal: u32 = 0
     for i, row in m.test_rows() {
-        let loc: ?checked::Loc = row.loc
-        if loc == null || row.io != checked::TestIo.None {
-            return NativeFault.Refused{
-                row: STARTUP,
-                reason: "sanitized test root location or capability",
-            }
+        if !has_entry(row, out.system_link) {
+            continue
         }
-        b.bindings->add(core::BindingSpace.Copies, "runtime", "kova_native_test_${i}")
+        let loc: ?checked::Loc = row.loc
+        if loc == null {
+            return NativeFault.Refused{ row: STARTUP, reason: "written test root location" }
+        }
+        let input: core::TestInput = plan.test_input_at(i)
+        let id: u32 = b.inputs->bind_written_test(input)
+        b.bindings->add(
+            core::BindingSpace.Copies,
+            entry_scope(out.system_link),
+            "kova_native_test_${i}",
+        )
         var g = core::Graph.new()
         var p = core::Payloads.new()
         core::lower_written_test(
             plan.test_entry(i),
+            input,
             m.text(loc.file),
             loc.line,
             loc.col,
@@ -70,15 +75,31 @@ fn (b: mut NativeBackend)->emit_written_test_roots(
             core::NoLayouts{},
             id,
             core::BindingSpace.Copies,
-            u32(i),
+            ordinal,
             null,
             mut out,
         )
+        ordinal += 1
     }
 }
 
+// A plain image's runtime index serves only images that define `main`
+// alone, so its entries keep a Kova scope the static link binds itself.
+fn entry_scope(system_link: bool) String {
+    if system_link {
+        return "runtime"
+    }
+    return TEST_SCOPE
+}
+
+// A system-linked image calls every test through an entry of its own; a
+// plain one calls a test without a world directly.
+fn has_entry(row: checked::Test, system_link: bool) bool {
+    return system_link || row.io != checked::TestIo.None
+}
+
 // The runtime's table has a plain and a simulated function pointer per root.
-// Only the first word is relocated for a plain test; the second stays null.
+// A simulated test's entry fills the second word; any other the first.
 fn test_table(
     packet: mut image::Packet<image::Image>,
     m: checked::Module,
@@ -106,19 +127,19 @@ fn test_table(
     var fixups = List<image::Fixup>.new()
     for i, row in tests {
         let id: ?checked::Text = row.identity
-        if id == null || row.io != checked::TestIo.None {
+        if id == null {
             return image::WireError.BadWire
         }
         let target: image::Name
-        if system_link {
-            target = try packet->name("runtime", "kova_native_test_${i}")
+        if has_entry(row, system_link) {
+            target = try packet->name(entry_scope(system_link), "kova_native_test_${i}")
         } else {
             target = try packet->name("kova", m.text(id))
         }
         fixups->push(
             image::Fixup{
                 section: 0,
-                offset: u64(i) * 16,
+                offset: u64(i) * 16 + 8 * u64(row.io == checked::TestIo.Simulated),
                 symbol: u32(symbols.len()),
                 kind: abi::X86Fixup.Abs64.tag(),
                 ..
