@@ -1,0 +1,82 @@
+// `unused-own`: an `own` parameter the body never keeps (Zig
+// `checker.zig:warnUnusedOwn`). The caller gave the value away for nothing
+// where the body never moves it or a part of it (`LocalDecl.moves`, an
+// `own []T` passed on whole included), never assigns it and never passes it
+// with `mut` or `->`. Dropping it is a use only for a type that holds a
+// `std::Cleanup`; this is judged here only for the owners that certainly
+// hold none: `String`, lists of plain data or strings, and `own []String`.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (input: BodyInput).memory_only_owner(t: checked::Type) bool {
+    if t == checked::STRING {
+        return true
+    }
+    if t.is_optional() {
+        return input.memory_only_owner(t.item())
+    }
+    let items: ?RunItems = input.types.run_items(t)
+    if items == null || input.types.is_slice(t) {
+        return false
+    }
+    return items.item == checked::STRING || input.types.is_plain(items.item)
+}
+
+fn (w: mut BodyWorkspace)->warn_unused_own(
+    source: diag::Source,
+    input: BodyInput,
+    header: ast::Decl,
+    i: usize,
+    name: String,
+) !BodyError {
+    let l: LocalDecl = w.decls[i]
+    if l.moves > 0 || l.writes > 0 || w.closures.active || input.fixed_by != null {
+        return
+    }
+    let item: ?checked::Type = input.types.slice_item(l.type)
+    if item != null {
+        if item != checked::STRING || w.c_mark != null {
+            w.refused = "an `own []T` parameter never passed on, whose items may run a cleanup"
+            return BodyError.OutsideSlice
+        }
+    } else if !input.memory_only_owner(l.type) {
+        return
+    }
+    match header {
+        ast::Decl.Func => {
+            if header.value.exported != null {
+                return
+            }
+        }
+        _ => return
+    }
+    let t: String = input.type_text(l.type)
+    let receiver: ?diag::Spelling = w.receiver_method
+    let fix: String
+    if i == 0 && receiver != null {
+        let args: String
+        if input.params.len() > 1 {
+            args = "…"
+        } else {
+            args = ""
+        }
+        let short: String = source.spelling(receiver)
+        fix = "borrow it: declare `${short}` on a borrowed value, `fn (${name}: ${t}).${short}(${args})`, and drop `(own …)` where its callers call it"
+    } else {
+        fix = "borrow it: `${name}: ${t}`, and drop the `own` its callers write before it"
+    }
+    let what: String
+    if name == "_" {
+        what = "this parameter"
+    } else {
+        what = "`${name}`"
+    }
+    w->warn(
+        source,
+        l.start,
+        "unused-own",
+        "${what} is taken with `own`, but the function never moves it, assigns it or passes it with `mut` or `->`, so the caller gives it away for nothing",
+        fix,
+    )
+}
