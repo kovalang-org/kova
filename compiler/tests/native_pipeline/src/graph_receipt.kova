@@ -41,8 +41,9 @@ fn audit(
     w: kova_selfhost::NativePipeline,
     m: checked::Module,
     dev_operators: bool,
+    pack_open: bool,
     io: std::Io,
-) !std::IoError {
+) usize!std::IoError {
     var rows = List<core::PlanRow>.new()
     w.plan_rows(m, mut rows)
     var actual = AuditTape{ .. }
@@ -53,21 +54,33 @@ fn audit(
         }
         actual.lines->push(AuditLine{ text: row.text.clone(), digest: part != null, .. })
     }
-    let graphs: []kova_selfhost::NativeGraph = w.graph_rows()
-    if rows.len() == 0 || graphs.len() == 0 {
-        panic("${dir}: no plan or verified graph comparisons")
-    }
-    for graph in graphs {
-        actual->frame(0, graph.parts.graph, graph.parts.index)
-        actual->graph(graph.key, "pre-opt", "verified")
-        // Admission already refused declared operator bodies. In this policy
-        // the three development operator stages all leave each graph alone.
-        if dev_operators {
-            for stage in ["inline", "promote-after-inline", "simplify-after-promote"] {
-                actual->frame(1, [], [])
-                actual->graph(graph.key, stage, "skipped")
+    var graphs: usize = 0
+    var requests: usize = 0
+    for event in w.event_rows() {
+        match event {
+            kova_selfhost::NativeEvent.Verified => {
+                graphs += 1
+                actual->frame(0, event.parts.graph, event.parts.index)
+                actual->graph(event.key, "pre-opt", "verified")
+                // Declared operator bodies are refused, so these stages
+                // leave each graph alone.
+                if dev_operators {
+                    for stage in ["inline", "promote-after-inline", "simplify-after-promote"] {
+                        actual->frame(1, [], [])
+                        actual->graph(event.key, stage, "skipped")
+                    }
+                }
+            }
+            kova_selfhost::NativeEvent.Packed => {
+                requests += 1
+                let name: String = core::quoted(event.spelling)
+                let row: String = "packed\t0\t${actual.lines.len()}\t(\"kova\",${name})"
+                actual.lines->push(AuditLine{ text: own row, .. })
             }
         }
+    }
+    if rows.len() == 0 || graphs == 0 || (requests != 0) != pack_open {
+        panic("${dir}: missing Plan, graph or requested pack comparisons")
     }
     actual.bytes->append([0, 0, 0, 0])
     let text: String = try load("${dir}/graphs.tsv", io)
@@ -90,11 +103,26 @@ fn audit(
             panic("${dir}: accepted deletion of ${mark}")
         }
     }
-    let passes: usize = actual.lines.len() - rows.len() - graphs.len()
+    if pack_open {
+        var changed: String = ""
+        for line in text.lines() {
+            if line.starts_with("packed\t0\t") {
+                let end: usize = line.len() - 2
+                changed->append("${line[..<end]}?\")\n")
+            } else {
+                changed->append("${line}\n")
+            }
+        }
+        if actual.compare(changed, binary) == null {
+            panic("${dir}: accepted a changed pack request name")
+        }
+    }
+    let passes: usize = actual.lines.len() - rows.len() - graphs - requests
     try stdout::print(
-        "${dir}: ${rows.len()} ordered plan rows, ${graphs.len()} verified graphs, ${passes} empty pass frames: matched with recorded checked inputs; deletion controls rejected\n",
+        "${dir}: ${rows.len()} ordered plan rows, ${graphs} verified graphs, ${passes} empty pass frames, ${requests} pack requests: matched with recorded checked inputs; controls rejected\n",
         io,
     )
+    return requests
 }
 
 fn (a: AuditTape).compare(text: String, binary: []u8) ?String {
