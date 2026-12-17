@@ -44,6 +44,8 @@ pub struct BodyPlan {
     pub own_lines: bool = true,
     pub tagged_return_home: bool = false,
     pub owner_result_home: bool = false,
+    // A narrowed wide result or optional is read in its wrapper's storage.
+    pub narrow_result_place: bool = false,
     // Note raw read sites for the checking heap in unoptimised graphs.
     pub raw_access_lines: bool = false,
     // A `match` on integers may dispatch through a switch.
@@ -355,6 +357,9 @@ enum LowerFrame {
     PointerOffset {
         turn: PointerOffset,
     },
+    PointerOf {
+        occurrence: checked::OccId,
+    },
     PointerRead {
         occurrence: checked::OccId,
         item: checked::Type,
@@ -373,11 +378,19 @@ enum LowerFrame {
     TakeError {
         occurrence: checked::OccId,
         operand: checked::OccId,
+        take: bool,
+    },
+    ErrorView {
+        view: ErrorView,
     },
     OptionalConvert {
         occurrence: checked::OccId,
     },
     OptionalPayload {
+        occurrence: checked::OccId,
+        place: bool,
+    },
+    ResultPayload {
         occurrence: checked::OccId,
         place: bool,
     },
@@ -1045,6 +1058,23 @@ fn (w: mut BodyLowering)->resume(
             let value: Repr = try w->plain_clone(m, body, plan, frame.occurrence, frame.loc, v)
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
         }
+        LowerFrame.PointerOf => {
+            // A borrowed place gives its address; nothing else is ported.
+            match v {
+                Repr.Place => {
+                    let address = Repr.Lane{ value: v.address }
+                    return try w->finish_expression(
+                        m,
+                        body,
+                        mut cursor,
+                        frame.occurrence,
+                        plan,
+                        address,
+                    )
+                }
+                _ => return Form.Expression.unsupported()
+            }
+        }
         LowerFrame.PointerOffset, LowerFrame.PointerRead => {
             return try w->pointer_resume(m, body, mut cursor, plan, frame, v)
         }
@@ -1060,9 +1090,14 @@ fn (w: mut BodyLowering)->resume(
                 plan,
                 frame.occurrence,
                 frame.operand,
+                frame.take,
                 v,
             )
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, result)
+        }
+        LowerFrame.ErrorView => {
+            let view: Repr = try w->error_view(m, body, plan, frame.view, v)
+            return try w->finish_expression(m, body, mut cursor, frame.view.site, plan, view)
         }
         LowerFrame.OptionalSome => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
@@ -1075,6 +1110,10 @@ fn (w: mut BodyLowering)->resume(
             let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
             let opt: Repr = try w->optional_convert(m, plan, ty, try v.lane())
             return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, opt)
+        }
+        LowerFrame.ResultPayload => {
+            let value: Repr = try w->result_payload(m, body, plan, frame.occurrence, frame.place, v)
+            return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, value)
         }
         LowerFrame.OptionalPayload => {
             let fact: checked::ValueRow = try value_of(b, body, frame.occurrence)
@@ -1475,11 +1514,16 @@ fn (w: mut BodyLowering)->expression(
             return null
         }
         checked::ExprKind.ErrorOf => {
-            if !node.intent.take || fact.mode != checked::Mode.Value {
+            if try w->error_view_start(m, body, cursor, at, fact, layout, node.kind.operand) {
+                return null
+            }
+            if fact.mode != checked::Mode.Value {
                 return Form.Expression.unsupported()
             }
             let operand = checked::OccId{ index: cursor.next }
-            w.frames->push(LowerFrame.TakeError{ occurrence: at, operand: operand })
+            w.frames->push(
+                LowerFrame.TakeError{ occurrence: at, operand: operand, take: node.intent.take },
+            )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
             return null
         }
@@ -1536,6 +1580,14 @@ fn (w: mut BodyLowering)->expression(
             let v: Repr = try w->callable_value(m, plan, fact, node, targets)
             return try w->finish_expression(m, body, mut cursor, at, plan, v)
         }
+        checked::ExprKind.PtrOf => {
+            if layout != Layout.Lane{ lane: Lane.Ptr } {
+                return Form.Layout.unsupported()
+            }
+            w.frames->push(LowerFrame.PointerOf{ occurrence: at })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
         checked::ExprKind.PtrNull,
         checked::ExprKind.PtrAdd,
         checked::ExprKind.PtrAt,
@@ -1571,14 +1623,24 @@ fn (w: mut BodyLowering)->expression(
                 body,
                 checked::OccId{ index: cursor.next },
             )
-            if !child.source.is_optional() || child.source.item() != fact.source {
+            let result: bool = child.source.is_union() && child.source.union_value() == fact.source
+            if !result && (!child.source.is_optional() || child.source.item() != fact.source) {
                 return Form.Expression.unsupported()
             }
-            w.frames->push(LowerFrame.OptionalPayload{ occurrence: at, place: place })
+            // A narrowed wide wrapper is read where it lies, not snapshotted.
+            let narrowed: ?bool = try w->narrowed_result_place(m, body, plan, at, child)
+            if narrowed == null {
+                return Form.Expression.unsupported()
+            }
+            if result {
+                w.frames->push(LowerFrame.ResultPayload{ occurrence: at, place: place })
+            } else {
+                w.frames->push(LowerFrame.OptionalPayload{ occurrence: at, place: place })
+            }
             w.frames->push(
                 LowerFrame.Expr{
                     expr: node.kind.operand,
-                    place: place && child.backing == checked::Backing.Place,
+                    place: narrowed || (place && child.backing == checked::Backing.Place),
                 },
             )
             return null

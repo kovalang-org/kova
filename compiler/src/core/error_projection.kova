@@ -1,4 +1,6 @@
-//! Taking a result's error consumes the carrier, even on its success edge.
+//! Projections of a result's arms. Taking a result's error consumes the
+//! carrier, even on its success edge; a read of it copies the error arm and
+//! leaves the carrier as it was, and a borrowed one names it in place.
 
 import kova_selfhost::checked
 
@@ -8,12 +10,13 @@ fn (w: mut BodyLowering)->take_result_error(
     plan: BodyPlan,
     site: checked::OccId,
     operand: checked::OccId,
+    take: bool,
     result: Repr,
 ) Repr!LowerFault {
     let input: checked::ValueRow = try value_of(m.bodies, body, operand)
     let output: checked::ValueRow = try value_of(m.bodies, body, site)
     let base: ?ValueId = result.address()
-    if base == null || !input.source.is_union() || input.mode != checked::Mode.Value {
+    if base == null || !input.source.is_union() || (take && input.mode != checked::Mode.Value) {
         return Form.ResultHome.unsupported()
     }
     let ty = checked::ValueType{ source: output.source, mode: output.mode }
@@ -27,32 +30,261 @@ fn (w: mut BodyLowering)->take_result_error(
         return Form.Layout.unsupported()
     }
     let home: ValueId = w->reserve(ty, layout)
-    let tag: ValueId = w->item_address(base, carrier.extent().tag_offset())
+    let tag: ValueId
+    if take {
+        tag = w->item_address(base, carrier.extent().tag_offset())
+    } else {
+        // A read through a view finds the tag in the viewed result.
+        let carried = checked::ValueType{ source: input.source, mode: input.mode }
+        let at: ValueId!PlanFault = w.graph->sum_tag(w.types.plan, m, carried, base)
+        if at.error != null {
+            return LowerFault.BadPlan
+        }
+        tag = at
+    }
     let failed: ValueId = w->read(Lane.Bool, tag)
-    let take: BlockId = w.graph->block([])
+    let present: BlockId = w.graph->block([])
     let discard: BlockId = w.graph->block([])
     let done: BlockId = w.graph->block([])
-    w.graph->end(Term.Branch{ cond: failed, yes: take, no: discard })
-    w.graph->begin(take)
+    w.graph->end(Term.Branch{ cond: failed, yes: present, no: discard })
+    w.graph->begin(present)
     let value: Repr = try w->read_result_arm(m, plan, error, base, true)
     let some: Repr = try w->optional_some(m, plan, ty, value)
     try w->install(m, ty, layout, home, some)
     try w->actions(m, body, site, checked::PointRole.Present, plan, null)
     w->jump_if_open(done)
     w.graph->begin(discard)
-    try w->action_point(
-        m,
-        body,
-        plan,
-        DropPoint{
-            site: site,
-            role: checked::PointRole.Absent,
-            operand: DropOperand{ site: operand, address: base },
-            ..
-        },
-    )
+    if take {
+        try w->action_point(
+            m,
+            body,
+            plan,
+            DropPoint{
+                site: site,
+                role: checked::PointRole.Absent,
+                operand: DropOperand{ site: operand, address: base },
+                ..
+            },
+        )
+    } else {
+        try w->actions(m, body, site, checked::PointRole.Absent, plan, null)
+    }
     try w->install(m, ty, layout, home, Repr.Absent)
     w->jump_if_open(done)
     w.graph->begin(done)
     return try w->snapshot(m, plan, ty, layout, home, false)
+}
+
+// A borrowed `.error` (`?&E` as a nullable address): the address of the
+// error arm in the result's own storage when it failed, else null. The
+// storage is the result local the operand reads, or the operand's pending
+// owner home; plan scan refuses any other backing.
+struct ErrorView {
+    site: checked::OccId,
+    operand: checked::OccId,
+    // The result local the operand reads.
+    local: ?u32 = null,
+    // The local's cell is the place of the whole result, so the operand is
+    // read as that place; otherwise the cell still holds the error arm.
+    whole: bool = false,
+}
+
+fn (w: mut BodyLowering)->error_view_start(
+    m: checked::Module,
+    body: Lowered,
+    cursor: Cursor,
+    site: checked::OccId,
+    fact: checked::ValueRow,
+    layout: ?Layout,
+    operand: checked::ExprId,
+) bool!LowerFault {
+    if layout == null || !fact.source.is_optional() {
+        return false
+    }
+    match layout {
+        Layout.Address => {}
+        _ => return false
+    }
+    var view = ErrorView{ site: site, operand: checked::OccId{ index: cursor.next }, .. }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let input: checked::ValueRow = try value_of(m.bodies, body, view.operand)
+    if input.backing == checked::Backing.Place {
+        let i: u32 = try binding_of(m, body, input)
+        if i >= body.bindings {
+            return LowerFault.BadFacts
+        }
+        view.local = i
+        view.whole = w.holds_place(i)
+    } else if rows.temporary_home(body.facts, view.operand) == null {
+        return LowerFault.BadPlan
+    }
+    w.frames->push(LowerFrame.ErrorView{ view: view })
+    w.frames->push(LowerFrame.Expr{ expr: operand, place: view.whole })
+    return true
+}
+
+fn (w: mut BodyLowering)->error_view(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    view: ErrorView,
+    value: Repr,
+) Repr!LowerFault {
+    let stored: checked::ValueType
+    var result: ?ValueId = value.address()
+    let local: ?u32 = view.local
+    if local != null {
+        let cell: Cell = w.cells[usize(local)]
+        stored = cell.stored
+        if !view.whole {
+            result = cell.address
+        }
+    } else {
+        let input: checked::ValueRow = try value_of(m.bodies, body, view.operand)
+        stored = checked::ValueType{ source: input.source, mode: input.mode }
+    }
+    if result == null || !stored.source.is_union() {
+        return Form.Layout.unsupported()
+    }
+    // The join's parameter is numbered before the tag's reads.
+    let failed: BlockId = w.graph->block([])
+    let succeeded: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([Lane.Ptr])
+    let tag: ValueId!PlanFault = w.graph->sum_tag(w.types.plan, m, stored, result)
+    if tag.error != null {
+        return LowerFault.BadPlan
+    }
+    w.graph->end(Term.Branch{ cond: w->read(Lane.Bool, tag), yes: failed, no: succeeded })
+    w.graph->begin(failed)
+    // The error arm starts the result's shared payload area.
+    try w->actions(m, body, view.site, checked::PointRole.Present, plan, null)
+    w->jump_with(done, result)
+    // Each edge runs only its own point's actions.
+    w.graph->begin(succeeded)
+    try w->actions(m, body, view.site, checked::PointRole.Absent, plan, null)
+    w->jump_with(done, w.graph->null_address())
+    w.graph->begin(done)
+    return Repr.Place{ address: ValueId{ index: w.graph.basic(done).params.start } }
+}
+
+// Whether the payload read at `site` of its wrapper `child` reads the wrapper
+// in its own storage (Zig's `narrowedResultPlace`): a narrowed payload of a
+// tagged wrapper wider than inline bytes whose base is read in place. Null
+// where that read's route is not ported here.
+fn (w: mut BodyLowering)->narrowed_result_place(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    child: checked::ValueRow,
+) ?bool!LowerFault {
+    if !plan.narrow_result_place {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    if fact.backing != checked::Backing.Place || child.backing != checked::Backing.Place {
+        return false
+    }
+    let place: checked::Place = rows.place(body.facts, fact.place)
+    match place {
+        checked::Place.Projected => {
+            let p: checked::Projection = place.projection
+            let result: ?checked::OccId = p.result
+            if result == null || result != site {
+                return false
+            }
+            let step: checked::Step = p.step
+            match step {
+                checked::Step.Payload => {}
+                _ => return false
+            }
+            let from: checked::ProjectionBase = p.base
+            match from {
+                checked::ProjectionBase.Place => {
+                    if from.place != child.place {
+                        return false
+                    }
+                }
+                _ => return false
+            }
+        }
+        _ => return false
+    }
+    if !try w->wide_tagged(m, plan, child.source) {
+        return false
+    }
+    // The base is read in place (Zig's `placeRead` on the scalar route).
+    let id = checked::OccId{ index: site.index + 1 }
+    if rows.temporary_home(body.facts, id) != null {
+        return false
+    }
+    let layout: ?Layout = w->value_layout(m, plan, child.source, child.mode)
+    if layout == null {
+        return null
+    }
+    match layout {
+        Layout.Address => return true
+        _ => {}
+    }
+    let base: checked::Place = rows.place(body.facts, child.place)
+    match base {
+        checked::Place.Binding => return w.holds_place(base.binding.index)
+        checked::Place.Selection => return w.holds_place(base.binding.index)
+        _ => return null
+    }
+}
+
+// A result, or an optional without a niche, wider than inline bytes.
+fn (w: mut BodyLowering)->wide_tagged(
+    m: checked::Module,
+    plan: BodyPlan,
+    source: checked::Type,
+) bool!LowerFault {
+    if source.is_optional() {
+        let payload = checked::ValueType{ source: source.item(), .. }
+        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+        if niche.error != null {
+            return LowerFault.BadPlan
+        }
+        if niche != Niche.None {
+            return false
+        }
+    } else if !source.is_union() {
+        return false
+    }
+    let layout: ?Layout = w->value_layout(m, plan, source, checked::Mode.Value)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Object => return layout.extent.size > INLINE_BYTES
+        _ => return false
+    }
+}
+
+// The success payload of a narrowed result: its ok arm, read in the
+// result's storage.
+fn (w: mut BodyLowering)->result_payload(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    place: bool,
+    value: Repr,
+) Repr!LowerFault {
+    let fact: checked::ValueRow = try value_of(m.bodies, body, site)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let base: ?ValueId = value.address()
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    let arm: ?Layout = w->value_layout(m, plan, ty.source, checked::Mode.Value)
+    if base == null || layout == null || arm == null {
+        return Form.Layout.unsupported()
+    }
+    var projected: ValueId = base
+    match arm {
+        Layout.Object => projected = w->result_arm_address(base, false)
+        _ => {}
+    }
+    return try w->project_optional(m, plan, ty, layout, projected, place)
 }

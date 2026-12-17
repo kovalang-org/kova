@@ -1,4 +1,4 @@
-//! Clone a borrowed String through the runtime, or copy plain data.
+//! Clone a String through the runtime from its storage, or copy plain data.
 //! Other owning clone inputs need their own home and recipe rules.
 
 import kova_selfhost::checked
@@ -34,15 +34,18 @@ fn (w: mut BodyLowering)->plain_clone(
             }
         }
         Layout.Object => {
-            let address: ?ValueId = value.address()
+            // Release lowers a clone from a copy (a literal) unlike Zig in a
+            // record field (lower_slice display-views/callable-views release
+            // frames): only a borrowed source there until that is found.
             if (
                 ty.source == checked::STRING
                 && ty.mode == checked::Mode.Value
-                && from.mode == checked::Mode.ReadView
-                && address != null
+                && (plan.compact_copies || from.mode == checked::Mode.ReadView)
             ) {
                 let home: ValueId = w->reserve(ty, layout)
                 let at: ValueId = w->pointer_site(m.bodies, plan, loc)
+                let source = checked::ValueType{ source: from.source, mode: from.mode }
+                let address: ValueId = try w->key_storage(m, plan, ty, layout, source, value)
                 w->runtime_value(null, runtime("clone_string"), [home, address, at])
                 return Repr.Object{ address: home, reusable: false, snapshot: false }
             }
@@ -62,4 +65,49 @@ fn (w: mut BodyLowering)->plain_clone(
         _ => {}
     }
     return Form.Expression.unsupported()
+}
+
+// The storage a recipe reads `value` (of type `from`) through as `dest`:
+// its own address when it lies there in `dest`'s representation, else a
+// home `dest` is installed into.
+fn (w: mut BodyLowering)->key_storage(
+    m: checked::Module,
+    plan: BodyPlan,
+    dest: checked::ValueType,
+    layout: Layout,
+    from: checked::ValueType,
+    value: Repr,
+) ValueId!LowerFault {
+    let have: ?Layout = w->value_layout(m, plan, from.source, from.mode)
+    if have == null {
+        return Form.Layout.unsupported()
+    }
+    var same: bool = have == layout
+    var addressed: bool = false
+    match have {
+        Layout.Address => {
+            same = have.stored == dest.source
+            addressed = true
+        }
+        _ => {}
+    }
+    let address: ?ValueId = value.address()
+    match value {
+        Repr.Object => {
+            if same && address != null {
+                return address
+            }
+        }
+        Repr.Place => {
+            if addressed && same && address != null {
+                return address
+            }
+        }
+        _ => {}
+    }
+    // An untyped home, as Zig's `keyStorage` reserves.
+    let x: Extent = layout.extent()
+    let home: ValueId = w.graph->storage(x.size, x.alignment)
+    try w->install(m, dest, layout, home, value)
+    return home
 }
