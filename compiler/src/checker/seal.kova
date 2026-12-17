@@ -161,6 +161,12 @@ enum SealFrame {
         stmt: checked::StmtId,
         call: checked::OccId,
         before: ?checked::TailId,
+        parent: ?checked::TailId,
+    },
+    TaskOperandsEnd {
+        stmt: checked::StmtId,
+        call: checked::OccId,
+        before: ?checked::TailId,
     },
     StructFields {
         object: checked::OccId,
@@ -430,6 +436,14 @@ fn (s: mut Seal)->keep(out: mut checked::Bodies, action: checked::Action) {
 // Storage for a temporary owner, whether a later operand consumes it or
 // the full expression borrows it.
 fn (s: Seal).owner_home(out: mut checked::Bodies, input: checked::OccId) {
+    s.pending_home(mut out, input, checked::Extent.Expression)
+}
+
+fn (s: Seal).pending_home(
+    out: mut checked::Bodies,
+    input: checked::OccId,
+    extent: checked::Extent,
+) {
     let place: checked::PlaceId = (
         out
         ->fact_rows()
@@ -449,7 +463,7 @@ fn (s: Seal).owner_home(out: mut checked::Bodies, input: checked::OccId) {
         checked::Storage{
             place: place,
             begin: checked::Point{ site: input, role: checked::PointRole.Acquisition, ordinal: 0 },
-            extent: checked::Extent.Expression,
+            extent: extent,
             acquisition: checked::Acquisition.OwnedValue{ site: input },
         },
     )
@@ -978,7 +992,20 @@ fn (w: mut SealWork)->body(
                     w.frames->push(SealFrame.Expr{ expr: frame.fail })
                 }
             }
-            SealFrame.SpawnEnd => s->end_spawn(mut out, frame.stmt, frame.call, frame.before)
+            SealFrame.SpawnEnd => {
+                w.end_spawn(
+                    mut out,
+                    mut s,
+                    types,
+                    frame.stmt,
+                    frame.call,
+                    frame.before,
+                    frame.parent,
+                )
+            }
+            SealFrame.TaskOperandsEnd => {
+                w->task_publication(mut out, mut s, frame.stmt, frame.call, frame.before)
+            }
             SealFrame.StructFields => {
                 if frame.component != null {
                     out->fact_rows()->push_component(
@@ -1021,18 +1048,7 @@ fn (w: mut SealWork)->body(
                         },
                     )
                     let flow: ?CallFlow = w.calls.get(frame.args.start)
-                    let mode: checked::Mode
-                    let start: ?u32
-                    if flow == null {
-                        start = null
-                    } else {
-                        start = flow.start
-                    }
-                    if start == null {
-                        mode = checked::Mode.Copy
-                    } else {
-                        mode = w.argument_modes[usize(start + frame.next)]
-                    }
+                    let mode: checked::Mode = w.argument_mode(flow, frame.next)
                     w.frames->push(
                         SealFrame.ArgumentEnd{
                             site: frame.site,
@@ -1052,6 +1068,20 @@ fn (w: mut SealWork)->body(
                 s->close(mut out, frame.site)
             }
             SealFrame.ArgumentEnd => {
+                if frame.group != null {
+                    w.task_argument(
+                        mut s,
+                        mut out,
+                        types,
+                        frame.site,
+                        frame.input,
+                        frame.ordinal,
+                        frame.value,
+                        frame.mode,
+                        frame.group,
+                    )
+                    continue
+                }
                 w.call_argument(
                     mut s,
                     mut out,
@@ -1291,14 +1321,7 @@ fn (w: mut SealWork)->statement(
             }
             w.frames->push(SealFrame.Expr{ expr: group.cap })
         }
-        checked::Stmt.Spawn => {
-            let task: checked::Spawn = row.spawn_
-            w.frames->push(SealFrame.SpawnEnd{ stmt: stmt, call: input, before: s.tail })
-            if task.write != null {
-                w.frames->push(SealFrame.Stmt{ stmt: task.write })
-            }
-            w->call(mut out, mut s, task.call, binding_id(task.group))
-        }
+        checked::Stmt.Spawn => w->seal_spawn(mut out, mut s, stmt, input, row.spawn_)
         checked::Stmt.Call => w->call(mut out, mut s, row.call, null)
         checked::Stmt.Eval => {
             match out.expr(row.value).kind {
@@ -1970,6 +1993,16 @@ fn (w: mut SealWork)->remember_borrowed_result(call: checked::Call, mode: checke
     if call.args.count != 0 && !w.calls.contains(call.args.start) {
         w.calls->put(call.args.start, CallFlow{ result: mode, .. })
     }
+}
+
+fn (w: SealWork).argument_mode(flow: ?CallFlow, ordinal: u32) checked::Mode {
+    if flow != null {
+        let start: ?u32 = flow.start
+        if start != null {
+            return w.argument_modes[usize(start + ordinal)]
+        }
+    }
+    return checked::Mode.Copy
 }
 
 fn (w: SealWork).call_result_mode(call: checked::Call) checked::Mode {

@@ -32,8 +32,8 @@ struct GroupDecl {
     cpu: bool,
     cap_value: ?checked::ExprId,
     limit: ?checked::ExprId,
-    // All `try spawn` lines in a function must pass up its one error type.
-    error_type: ?checked::Type = null,
+    // The errors of `try spawn`, in first-use order; functions have at most one.
+    errors: checked::Run<checked::Type> = checked::Run<checked::Type>{ .. },
 }
 
 // A `taskgroup` header checked up to its limit.
@@ -587,11 +587,17 @@ fn (w: mut BodyWorkspace)->end_group(
     }
     let cap: ?checked::ExprId = g.cap_value
     if g.ok && cap != null {
-        let error_type: ?checked::Type = g.error_type
-        let errors: checked::Run<checked::Type>
         let fail: ?checked::ExprId
-        if error_type != null {
-            errors = out->add_types([error_type])
+        if g.errors.count != 0 {
+            let errors: []checked::Type = out.type_run(g.errors)
+            let error_type: checked::Type = errors[0]
+            if w.test_body {
+                for error in errors {
+                    if !w.formats.contains(error) {
+                        w.formats->push(error)
+                    }
+                }
+            }
             let result: checked::ExprId = out->add_expr(
                 checked::Expr{
                     type: checked::VOID.error_union(error_type),
@@ -611,7 +617,6 @@ fn (w: mut BodyWorkspace)->end_group(
                 },
             )
         } else {
-            errors = checked::Run<checked::Type>{ .. }
             fail = null
         }
         w.pending->push(
@@ -625,7 +630,7 @@ fn (w: mut BodyWorkspace)->end_group(
                     body: done.stmts,
                     end: done.end,
                     fail: fail,
-                    errors: errors,
+                    errors: g.errors,
                 },
             },
         )
@@ -1089,15 +1094,8 @@ fn (w: mut BodyWorkspace)->task_result(
     )
     let tried: bool = is_try_spawn(arena, task.written)
     var gives: checked::Type = ret ?? checked::VOID
-    if gives.is_union() && !input.types.task_error_supported(gives.union_error()) {
-        w.refused = "task-error transport of a type other than a payload-free enum"
-        return BodyError.OutsideSlice
-    }
-    if gives.is_union() && !tried {
-        w->note_fact_gap("a task publishing a whole error union")
-    }
     if tried {
-        gives = w->try_task(source, arena, input, task, gives, mut diagnostics)
+        gives = w->try_task(mut out, source, arena, input, task, gives, mut diagnostics)
         if gives == checked::ERR {
             return w->err(mut out)
         }
@@ -1129,7 +1127,11 @@ fn (w: mut BodyWorkspace)->task_result(
     for k, arg in call_args(arena, node) {
         let p: Formal = input.formal(source, arena, node, target, k)
         let v: checked::Expr = out.expr(out.item_run(call.args)[k])
-        given->push(task_own(arena, arg) != null && !p.owned)
+        let retained: bool = task_own(arena, arg) != null && !p.owned
+        if retained && input.types.is_slice(v.type) {
+            w->note_fact_gap("a task retaining the backing of a view")
+        }
+        given->push(retained)
         caps->push(input.types.capability(v.type) != null)
     }
     w.task_out = TaskOut{
@@ -1162,10 +1164,9 @@ fn (types: TypeStore).task_error_supported(t: checked::Type) bool {
     return true
 }
 
-// Check the error that would leave at the group's `}`; a delayed write takes
-// only the success payload. Only functions are checked here, so the block
-// never needs more than their one declared error type.
+// Check the error that leaves at `}`; a delayed write takes only the success.
 fn (w: mut BodyWorkspace)->try_task(
+    out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
@@ -1196,14 +1197,19 @@ fn (w: mut BodyWorkspace)->try_task(
         return checked::ERR
     }
     let err_type: checked::Type = gives.union_error()
-    if ret.is_union() && ret.union_error() == err_type {
+    if w.test_body || (ret.is_union() && ret.union_error() == err_type) {
         let gi: usize = usize(task.group)
         var group: ?GroupDecl = w.decls[gi].group
         if group == null {
             panic("a `try spawn` outside its block")
         }
-        group.error_type = err_type
-        w.decls[gi].group = group
+        let existing: []checked::Type = out.type_run(group.errors)
+        if !existing.contains(err_type) {
+            var errors = List<checked::Type>.from(existing)
+            errors->push(err_type)
+            group.errors = out->add_types(errors)
+            w.decls[gi].group = group
+        }
         return gives.union_value()
     }
     let text: String = input.type_text(gives)
