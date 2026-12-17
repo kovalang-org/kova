@@ -3,7 +3,7 @@
 
   generate.py OUT
 
-On Linux, `OUT/redirect.so` is `redirect.c` built with the host's C compiler. Each row is a directory `OUT/rows/<row>/` (run in
+`OUT/redirect.so` on Linux or `OUT/redirect.dylib` on macOS is built with the host's C compiler. Each row is a directory `OUT/rows/<row>/` (run in
 name order) holding `args`, the `kova` command line a line each, and the sources it runs in `zig/work` and `port/work`,
 one copy for each helper, as a development build rewrites a source it types. Besides, where they apply:
 
@@ -11,7 +11,7 @@ one copy for each helper, as a development build rewrites a source it types. Bes
   binds nowhere, or so that its mapping is too large to make, is sent in place of the row's own;
 - `mask`: `frames`, the count of a repeated frame in a stack overflow's trace is not compared: it is how many frames
   fit below the helper's own, and the helpers' frames above the entry differ;
-- `skip`: why the row is counted and not run.
+- `server`: the run must start one test server helper and never fall back to one helper per test.
 """
 
 import os
@@ -121,9 +121,6 @@ test "hashes" {
 }
 '''
 
-SERVER_SKIP = ("a forked run's test server isn't ported: the port's helper refuses its request, and the launcher "
-               "starts each test's own helper, so the placement receipts differ by design\n")
-
 ROWS = {
     '01-program-status': ({'main.kova': STATUS}, ['run', 'main.kova', '--', 'a', 'b c', '']),
     '02-program-void': ({'main.kova': VOID}, ['run', 'main.kova']),
@@ -137,7 +134,7 @@ ROWS = {
     '10-tests-release': ({'t.test.kova': TESTS}, ['test', '--release', '--internal-test-timeout=30', 't.test.kova']),
     '11-tests-checked-heap': ({'t.test.kova': TESTS},
                               ['test', '--internal-checked-heap', '--internal-test-timeout=30', 't.test.kova']),
-    '12-tests-server': ({'t.test.kova': TESTS}, ['test', 't.test.kova'], {'skip': SERVER_SKIP}),
+    '12-tests-server': ({'t.test.kova': TESTS}, ['test', 't.test.kova'], {'server': ''}),
     '20-control-unresolved': ({'main.kova': STATUS}, ['run', 'main.kova', '--', 'a', 'b c', ''],
                               {'edit': 'unresolved 01-program-status\n'}),
     '21-control-mapping': ({'main.kova': STATUS}, ['run', 'main.kova', '--', 'a', 'b c', ''],
@@ -148,17 +145,16 @@ ROWS = {
 def main():
     out = Path(sys.argv[1])
     out.mkdir(parents=True)
-    linux = sys.platform == 'linux'
-    if linux:
-        cc = os.environ.get('CC', 'cc').split()[0]
+    cc = os.environ.get('CC', 'cc').split()[0]
+    if sys.platform == 'linux':
         subprocess.run([cc, '-shared', '-fPIC', '-O2', '-o', out / 'redirect.so', HERE / 'redirect.c', '-ldl'], check=True)
+    elif sys.platform == 'darwin':
+        subprocess.run([cc, '-dynamiclib', '-O2', '-o', out / 'redirect.dylib', HERE / 'redirect.c'], check=True)
+    else:
+        sys.exit(f'no hosted spawn interposer for {sys.platform}')
     for name, row in ROWS.items():
         sources, args, extra = (*row, {})[:3]
         at = out / 'rows' / name
-        if not linux:
-            at.mkdir(parents=True)
-            (at / 'skip').write_text('the hosted spawn interposer requires Linux\n')
-            continue
         for leg in ('zig', 'port'):
             work = at / leg / 'work'
             work.mkdir(parents=True)

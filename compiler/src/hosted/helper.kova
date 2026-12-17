@@ -4,8 +4,7 @@
 //! tells a setup failure (status 125 and a byte) from any exit of the program. The compiler's
 //! command line, caches and workers never start here. Loading the image and entering it are
 //! the loader's (`link::load_image`) on this process's own pages (`Pages`), bound to the shared
-//! runtime (`Runtime`); a forked run's test server isn't ported, and reports `Setup.Unsupported`,
-//! as does every request on a host without a loader.
+//! runtime (`Runtime`). A run of forked tests loads once, then starts its servers.
 
 import c
 import std
@@ -92,7 +91,12 @@ pub fn helper_main(args: []String) u8 {
     if !open_report(report) {
         return 125
     }
-    execute(fd, args[2], runtime).report()
+    var server: ?TestServer = null
+    let setup: Setup = execute(fd, args[2], runtime, mut server)
+    setup.report()
+    if server != null {
+        server.serve()
+    }
     return 125
 }
 
@@ -118,7 +122,7 @@ fn (setup: Setup).report() {
 /// Checks the request and the process for it (the image and its request, the runtime pin, the
 /// lifeline), opens the runtime, restores the launch state, loads the image and enters it. What
 /// fails says how (`Setup`); an image entered ends the process.
-fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
+fn execute(fd: i32, spec: String, runtime: ?i32, server: mut ?TestServer) Setup {
     // The runtime's start puts its own alternate stack in place, as in a written program.
     if !no_alt_stack() {
         close_runtime(runtime)
@@ -135,17 +139,22 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
         return Setup.Invalid
     }
     let req: image::Request = packet.rows
-    // A pinned runtime is the one a reusable pass is keyed on: development, no checking heap,
-    // and no test that does real I/O.
+    // A pinned runtime is Linux-only and is the one a reusable pass is keyed on:
+    // development, no checking heap, and no test that does real I/O.
     if (
         runtime != null
-        && (req.mode != image::RuntimeMode.Dev || req.checked_heap || pins_nothing(req.entry))
+        && (
+            !host::runs_on_linux()
+            || req.mode != image::RuntimeMode.Dev
+            || req.checked_heap
+            || pins_nothing(req.entry)
+        )
     ) {
         close_runtime(runtime)
         return Setup.Invalid
     }
     let backend: host::IoBackend
-    let forked: bool
+    let roots: []image::Ref
     match req.entry {
         image::Entry.TestCase => {
             let line = host::Lifeline{ parent: i32.wrap(req.entry.parent), guard: req.entry.guard }
@@ -154,7 +163,7 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
                 return Setup.Failed
             }
             backend = req.entry.launch.backend
-            forked = false
+            roots = []
         }
         image::Entry.Tests => {
             // Its servers and tests hold the guard's pipe too.
@@ -171,20 +180,12 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
                 return Setup.Failed
             }
             backend = req.entry.tests.backend
-            forked = true
+            roots = req.entry.tests.roots
         }
         image::Entry.Program => {
             backend = req.entry.program.backend
-            forked = false
+            roots = []
         }
-    }
-    // A forked run's test server isn't ported: its launcher starts each test's own helper.
-    if forked || !hosts_images() {
-        close_runtime(runtime)
-        if host::LaunchState.parse(spec).error != null {
-            return Setup.Failed
-        }
-        return Setup.Unsupported
     }
     let opened: ?Runtime = open_runtime(req.mode, backend, req.checked_heap, runtime)
     if opened == null {
@@ -193,7 +194,7 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
     var rt: Runtime = own opened
     // The caller's launch state, before user code.
     let state: host::LaunchState!host::LaunchError = host::LaunchState.parse(spec)
-    if state.error != null || state.restore(null).error != null {
+    if state.error != null || !restore(state, spec, req.entry) {
         return Setup.Failed
     }
     if req.checked_heap {
@@ -210,7 +211,7 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
         req.image,
         req.root,
         host_arch(),
-        [],
+        roots,
         mut pages,
         mut rt,
         destination != null,
@@ -224,24 +225,65 @@ fn execute(fd: i32, spec: String, runtime: ?i32) Setup {
     if destination != null {
         write_receipt(destination, packet, loaded.placement)
     }
+    report_loaded(loaded.base)
     rt.register_table(loaded.base + loaded.pc_table.offset, loaded.pc_table.size)
     let entry: u64 = loaded.base + loaded.entry_offset
     match req.entry {
         image::Entry.TestCase => return enter_test(packet, req.entry.launch, rt, entry)
         image::Entry.Program => return enter_program(packet, req.entry.program, rt, entry)
-        image::Entry.Tests => return Setup.Unsupported
+        image::Entry.Tests => {
+            if !rt.bind_test(true) {
+                return Setup.RuntimeMissing
+            }
+            if !single_thread() {
+                return Setup.Failed
+            }
+            server.* = TestServer{
+                roots: own loaded.root_offsets,
+                sockets: req.entry.tests.sockets.clone(),
+                guard: req.entry.tests.guard,
+                state: own state,
+                base: loaded.base,
+            }
+            return Setup.Ready
+        }
     }
 }
 
-/// Whether this host loads images in memory.
+/// The forked helper keeps only the launch descriptors plus its server sockets and the guard.
+fn restore(state: host::LaunchState, spec: String, entry: image::Entry) bool {
+    match entry {
+        image::Entry.Tests => {
+            var extra: List<i32> = entry.tests.sockets.clone()
+            if entry.tests.guard != -1 {
+                extra->push(entry.tests.guard)
+            }
+            let kept: String!host::LaunchError = host::with_kept(spec, extra)
+            if kept.error != null {
+                return false
+            }
+            let all: host::LaunchState!host::LaunchError = host::LaunchState.parse(kept)
+            return all.error == null && all.restore(null).error == null
+        }
+        _ => return state.restore(null).error == null
+    }
+}
+
 #c(never_blocks)
-fn hosts_images() bool {
-    return c::kova_hosted_supported()
+fn report_loaded(base: u64) {
+    c::kova_host_report_loaded(base)
 }
 
 #c(never_blocks)
 fn no_alt_stack() bool {
     return c::kova_hosted_no_alt_stack()
+}
+
+fn host_os() target::Os {
+    if host::runs_on_linux() {
+        return target::Os.Linux
+    }
+    return target::Os.Macos
 }
 
 /// The architecture this process runs on.
@@ -262,6 +304,7 @@ fn open_runtime(
     checked_heap: bool,
     pinned: ?i32,
 ) ?Runtime {
+    let os: target::Os = host_os()
     var exe = List<u8>.filled(4096, 0)
     let n: usize = c::kova_hosted_exe(mut exe, exe.len())
     if n == 0 || n >= exe.len() {
@@ -280,9 +323,9 @@ fn open_runtime(
     if pinned != null {
         file = "/proc/self/fd/${pinned}"
     } else {
-        file = runtime.path(bin, backend, target::Os.Linux, checked_heap)
+        file = runtime.path(bin, backend, os, checked_heap)
     }
-    let opened: ?Runtime = Runtime.open(file, runtime, own bin)
+    let opened: ?Runtime = Runtime.open(file, runtime, os, own bin)
     close_runtime(pinned)
     return opened
 }
@@ -356,48 +399,67 @@ fn write_receipt(dir: String, packet: image::Packet<image::Request>, rows: Strin
     c::kova_hosted_write_file(at.bytes(), at.len(), rows.bytes(), rows.len())
 }
 
-/// Enters the test at `entry`: its runtime's start as a test's, its seed, its module directory
-/// where it does real I/O, its simulated world where it has one. Ends the process with the
-/// test's status.
+/// A lone helper needs only its test's entry points; a server needs both kinds before fork.
 #c(thread_bound)
+fn (rt: Runtime).bind_test(need_simulated: bool) bool {
+    return c::kova_hosted_child(rt.library(), 1, rt.hashes, need_simulated)
+}
+
+fn simulated(t: image::Test) bool {
+    match t.capability {
+        image::TestIo.Simulated => return true
+        _ => return false
+    }
+}
+
 fn enter_test(
     packet: image::Packet<image::Request>,
     t: image::Test,
     rt: Runtime,
     entry: u64,
 ) Setup {
-    var simulated = false
-    var testdata = List<u8>.new()
-    match t.capability {
-        image::TestIo.Simulated => {
-            simulated = true
-            testdata->append(packet.bytes(t.capability.testdata))
-        }
-        _ => {}
-    }
-    if !c::kova_hosted_child(rt.library(), 1, rt.hashes, simulated) {
+    if !rt.bind_test(simulated(t)) {
         return Setup.RuntimeMissing
     }
     Setup.Ready.report()
+    run_test(packet.pool(), t, entry)
+    return Setup.Failed
+}
+
+/// Starts the loaded runtime for one test, then exits with the test's status.
+#c(thread_bound)
+fn run_test(data: []u8, t: image::Test, entry: u64) {
+    let testdata: []u8
     match t.capability {
         image::TestIo.Real => {
-            let cwd: []u8 = packet.bytes(t.capability.cwd)
+            let cwd: []u8 = t.capability.cwd.view(data)
             let err: i32 = c::kova_hosted_chdir(cwd, cwd.len())
             if err != 0 {
                 host::fatal(
                     "could not enter the test's module directory `${String.over(cwd)}`: ${host::errno_name(err)}",
                 )
             }
+            testdata = []
         }
-        _ => {}
+        image::TestIo.Simulated => testdata = t.capability.testdata.view(data)
+        image::TestIo.None => testdata = []
     }
-    var note = List<u8>.new()
-    let has_note: bool = t.note != null
+    let note: []u8
     if t.note != null {
-        note->append(packet.bytes(t.note))
+        note = t.note.view(data)
+    } else {
+        note = []
     }
-    c::kova_hosted_run_test(entry, t.seed, has_note, note, note.len(), testdata, testdata.len())
-    return Setup.Failed
+    c::kova_hosted_run_test(
+        entry,
+        t.seed,
+        simulated(t),
+        t.note != null,
+        note,
+        note.len(),
+        testdata,
+        testdata.len(),
+    )
 }
 
 /// Enters the program's `main` at `entry` with its arguments. Ends the process with its status.

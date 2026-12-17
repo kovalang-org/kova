@@ -1,0 +1,115 @@
+import c
+import std
+import kova_selfhost::host
+import kova_selfhost::hosted
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::target
+
+/// Keep the original address and size after Pages.close clears its address.
+struct RecordedPages implements link::Memory {
+    pages: hosted::Pages,
+    base: u64 = 0,
+    size: u64 = 0,
+}
+
+fn (m: RecordedPages).page_size() u64 {
+    return m.pages.page_size()
+}
+
+fn (m: mut RecordedPages)->open(
+    size: u64,
+    alignment: u64,
+    regions: link::Regions,
+) u64!link::LoadError {
+    let base: u64 = try m.pages->open(size, alignment, regions)
+    m.base = base
+    m.size = size
+    return base
+}
+
+fn (m: mut RecordedPages)->write(offset: u64, bytes: []u8) {
+    m.pages->write(offset, bytes)
+}
+
+fn (m: mut RecordedPages)->publish(regions: link::Regions) !link::LoadError {
+    try m.pages->publish(regions)
+}
+
+fn (m: mut RecordedPages)->close() {
+    m.pages->close()
+}
+
+/// Load the same unresolved request, but inspect the address space and the calling thread
+/// before leaving the process. The caller runs this separately so a JIT permission fault
+/// fails the row instead of stopping the receipt.
+#c(thread_bound)
+fn rollback(path: String, bin: String, io: std::Io) u8!std::IoError {
+    let contents: String = try load(path, io)
+    let packet: image::Packet<image::Request>!image::WireError = image::decode_request(
+        contents.bytes().clone(),
+    )
+    if packet.error != null {
+        return 1
+    }
+    let req: image::Request = packet.rows
+    let backend: host::IoBackend
+    match req.entry {
+        image::Entry.Program => backend = req.entry.program.backend
+        _ => return 1
+    }
+    let linux: bool = host::runs_on_linux()
+    let os: target::Os
+    if linux {
+        os = target::Os.Linux
+    } else {
+        os = target::Os.Macos
+    }
+    let arch: target::Arch
+    if (c::kova_host_machine() & 1) != 0 {
+        arch = target::Arch.Arm64
+    } else {
+        arch = target::Arch.X8664
+    }
+    let path_rt: String = host::Runtime.Dev.path(bin, backend, os, false)
+    let runtime: ?hosted::Runtime = hosted::Runtime.open(
+        path_rt,
+        host::Runtime.Dev,
+        os,
+        bin.clone(),
+    )
+    if runtime == null {
+        return 2
+    }
+    var rt: hosted::Runtime = own runtime
+    var memory = RecordedPages{ pages: hosted::Pages.new(), .. }
+    let canary: u64
+    if linux {
+        canary = 0
+    } else {
+        canary = c::hosted_probe_execute_open()
+        if canary == 0 {
+            return 3
+        }
+    }
+    let loaded: link::Loaded!link::LoadError = link::load_image(
+        packet.pool(),
+        req.image,
+        req.root,
+        arch,
+        [],
+        mut memory,
+        mut rt,
+        false,
+    )
+    if loaded.error != link::LoadError.Unsupported || memory.base == 0 {
+        return 4
+    }
+    if !c::hosted_probe_unmapped(memory.base, memory.size) {
+        return 5
+    }
+    if !linux && !c::hosted_probe_execute_close(canary) {
+        return 6
+    }
+    return 0
+}

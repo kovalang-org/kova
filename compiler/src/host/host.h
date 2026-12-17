@@ -82,7 +82,7 @@ int32_t kova_host_batch_restore(int32_t saved);
 int32_t kova_host_spawn(const uint8_t *words, size_t words_len, size_t count, const uint8_t *env, size_t env_len,
                         int64_t env_count, const uint8_t *cwd, size_t cwd_len, const int32_t *stdio, size_t stdio_len,
                         const int32_t *keep, size_t keep_len, bool group, int32_t *pid);
-// Waits for child `pid` and reaps it: its status in `status` (the system's word); errno.
+// Waits for child `pid` (-1: any) and reaps it: its status in `status` (the system's word); errno.
 int32_t kova_host_wait(int32_t pid, int32_t *status);
 // Waits for child `pid` to exit without reaping it; errno.
 int32_t kova_host_wait_exited(int32_t pid);
@@ -132,6 +132,9 @@ bool kova_host_report_valid(int32_t fd);
 bool kova_host_report_map(int32_t fd);
 // Writes the report's setup byte.
 void kova_host_report_set(uint8_t byte);
+// The loaded image's base address, used to name a crash on macOS.
+void kova_host_report_loaded(uint64_t base);
+void kova_host_report_close(void);
 // The image file's size; -1 where it isn't one (unsealed on Linux, not a regular file on macOS).
 int64_t kova_host_image_size(int32_t fd);
 // pread(2) of `out_len` bytes at `offset`: bytes read, -errno.

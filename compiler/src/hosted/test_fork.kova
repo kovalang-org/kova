@@ -1,0 +1,151 @@
+//! One helper loads a test run's image, then forks one server per worker socket. Each server
+//! receives one request and its output streams at a time, forks the test, and answers first
+//! with its PID, then with its wait status and setup byte. Each child holds a lifeline to
+//! its immediate parent, so ending the launcher also ends its helpers, servers and tests.
+
+import c
+import kova_selfhost::host
+import kova_selfhost::image
+
+struct TestServer {
+    roots: List<u64>,
+    sockets: List<i32>,
+    guard: i32,
+    state: host::LaunchState,
+    base: u64,
+}
+
+#c(never_blocks)
+fn single_thread() bool {
+    return c::kova_hosted_single_thread()
+}
+
+/// Only the published image and the server state are live; the decoded image was dropped
+/// before any fork. Neither the servers nor their tests get the launcher's report mapping.
+#c(thread_bound)
+fn (run: TestServer).serve() {
+    c::kova_host_report_close()
+    // Wait for children regardless of the launcher's SIGCHLD disposition. A test gets the
+    // launcher's disposition back before it runs.
+    c::kova_host_set_launch_signal(2, false)
+    let parent: i32 = c::kova_host_pid()
+    for mine in run.sockets {
+        // A failed fork leaves the worker with a closed socket, not a second consumer.
+        if c::kova_hosted_fork() != 0 {
+            continue
+        }
+        for socket in run.sockets {
+            if socket != mine {
+                c::kova_host_close(socket)
+            }
+        }
+        let line = host::Lifeline{ parent: parent, guard: run.guard }
+        if line.hold_open().error != null || !c::kova_hosted_server_socket(mine) {
+            c::kova_host_exit(125)
+        }
+        serve_socket(mine, run)
+        c::kova_host_exit(0)
+    }
+    for socket in run.sockets {
+        c::kova_host_close(socket)
+    }
+    if run.guard != -1 {
+        c::kova_host_close(run.guard)
+    }
+    var status: i32 = 0
+    for c::kova_host_wait(-1, mut status) == 0 {}
+    c::kova_host_exit(0)
+}
+
+#c(thread_bound)
+fn serve_socket(socket: i32, run: TestServer) {
+    let parent: i32 = c::kova_host_pid()
+    let capacity: usize = c::kova_hosted_forked_capacity()
+    for {
+        // A test inherits only the current request, not any previous request's bytes.
+        var bytes = List<u8>.filled(capacity, 0)
+        var streams: [_]i32 = [i32(-1), i32(-1)]
+        let len: i32 = c::kova_hosted_receive_test(socket, mut bytes, bytes.len(), mut streams)
+        if len < 0 {
+            return
+        }
+        bytes->keep_first(usize(len))
+        let request: image::Packet<image::ForkedTest>!image::WireError = image::decode_forked_test(
+            own bytes,
+        )
+        if request.error != null || usize(request.rows.root) >= run.roots.len() {
+            close_streams(streams)
+            if !reject_test(socket, Setup.Invalid) {
+                return
+            }
+            continue
+        }
+        if !c::kova_hosted_make_test_report() {
+            close_streams(streams)
+            if !reject_test(socket, Setup.Failed) {
+                return
+            }
+            continue
+        }
+        let pid: i32 = c::kova_hosted_fork()
+        if pid == 0 {
+            let line = host::Lifeline{ parent: parent, guard: run.guard }
+            forked_child(socket, streams, line, run, request)
+            c::kova_host_exit(125)
+        }
+        close_streams(streams)
+        if pid < 0 {
+            c::kova_hosted_read_test_report()
+            if !reject_test(socket, Setup.Failed) {
+                return
+            }
+            continue
+        }
+        let started: bool = c::kova_hosted_started(socket, pid)
+        if !started {
+            c::kova_host_kill(pid, c::kova_host_signal_number(0))
+        }
+        var status: i32 = 0
+        let waited: i32 = c::kova_host_wait(pid, mut status)
+        let setup: u8 = c::kova_hosted_read_test_report()
+        if waited != 0 {
+            c::kova_host_exit(124)
+        }
+        if !started || !c::kova_hosted_ended(socket, status, setup) {
+            return
+        }
+    }
+}
+
+#c(thread_bound)
+fn reject_test(socket: i32, setup: Setup) bool {
+    return c::kova_hosted_started(socket, 0) && c::kova_hosted_ended(socket, 0, setup.byte())
+}
+
+#c(never_blocks)
+fn close_streams(streams: [2]i32) {
+    c::kova_host_close(streams[0])
+    c::kova_host_close(streams[1])
+}
+
+#c(thread_bound)
+fn forked_child(
+    socket: i32,
+    streams: [2]i32,
+    line: host::Lifeline,
+    run: TestServer,
+    request: image::Packet<image::ForkedTest>,
+) {
+    if !c::kova_hosted_test_streams(streams) {
+        return
+    }
+    close_streams(streams)
+    c::kova_host_close(socket)
+    if line.hold_closed().error != null {
+        return
+    }
+    run.state.restore_signals()
+    c::kova_hosted_execute_mode()
+    c::kova_hosted_ready_test(Setup.Ready.byte())
+    run_test(request.pool(), request.rows.launch, run.base + run.roots[usize(request.rows.root)])
+}

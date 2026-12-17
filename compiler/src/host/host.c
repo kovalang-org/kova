@@ -792,7 +792,7 @@ words:
 int32_t kova_host_wait(int32_t pid, int32_t *status) {
     int s;
     for (;;) {
-        if (waitpid(pid, &s, 0) == pid) {
+        if (waitpid(pid, &s, 0) > 0) {
             *status = s;
             return 0;
         }
@@ -1085,6 +1085,20 @@ bool kova_host_report_map(int32_t fd) {
 
 void kova_host_report_set(uint8_t byte) {
     if (kova_host_report != NULL) kova_host_report[0] = byte;
+}
+
+void kova_host_report_loaded(uint64_t base) {
+#ifdef __APPLE__
+    if (kova_host_report != NULL) *(volatile uint64_t *)(kova_host_report + 8) = base;
+#else
+    (void)base;
+#endif
+}
+
+void kova_host_report_close(void) {
+    if (kova_host_report == NULL) return;
+    munmap((void *)kova_host_report, KOVA_HOST_REPORT_SIZE);
+    kova_host_report = NULL;
 }
 
 int64_t kova_host_image_size(int32_t fd) {
