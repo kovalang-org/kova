@@ -152,9 +152,12 @@ struct MachoParsed {
     strings_len: usize = 0,
 }
 
+fn is_macho64(file: []u8) bool {
+    return file.len() >= 4 && mo32(file, 0) == MH_MAGIC_64
+}
+
 fn parse_macho(file: []u8) MachoParsed!LinkError {
-    let header: usize = try macho_block(file, 0, 32)
-    if mo32(file, header) != MH_MAGIC_64 {
+    if file.len() < 32 || !is_macho64(file) {
         return LinkError.InvalidObject
     }
     var out = MachoParsed{ flags: mo32(file, 24), cpu: mo32(file, 4), filetype: mo32(file, 12), .. }
@@ -229,6 +232,57 @@ fn parse_macho(file: []u8) MachoParsed!LinkError {
                 value: mo64(file, b + 8),
             },
         )
+    }
+    return out
+}
+
+fn macho_spelling(file: []u8, parsed: MachoParsed, strx: u32) [2]usize!LinkError {
+    if usize(strx) >= parsed.strings_len {
+        return LinkError.InvalidObject
+    }
+    let start: usize = parsed.strings + usize(strx)
+    let limit: usize = parsed.strings + parsed.strings_len
+    let end: usize = cstring_end(file, start, limit)
+    if end == limit {
+        return LinkError.InvalidObject
+    }
+    return [start, end]
+}
+
+/// Private externs keep N_EXT and count as definitions, just as they do at
+/// link time. An assembler name without the leading `_` is not a C name.
+fn macho_c_symbols(file: []u8) List<ExternalSymbol>!LinkError {
+    let parsed: MachoParsed = try parse_macho(file)
+    var out = List<ExternalSymbol>.new()
+    for n in parsed.nlists {
+        if (n.kind & N_STAB) != 0 || (n.kind & N_EXT) == 0 {
+            continue
+        }
+        let spelling: [2]usize = try macho_spelling(file, parsed, n.strx)
+        let start: usize = spelling[0]
+        let end: usize = spelling[1]
+        if start == end || file[start] != 95 {
+            continue
+        }
+        let kind: ExternalSymbolKind
+        match n.kind & N_TYPE {
+            0 => {  // N_UNDF with a size is a tentative definition.
+                if n.value == 0 {
+                    kind = ExternalSymbolKind.Undefined
+                } else {
+                    kind = ExternalSymbolKind.Common
+                }
+            }
+            0xc => kind = ExternalSymbolKind.Undefined  // N_PBUD holds an address, not a size.
+            _ => {
+                if (n.desc & N_DEF_WEAK) != 0 {
+                    kind = ExternalSymbolKind.Weak
+                } else {
+                    kind = ExternalSymbolKind.Strong
+                }
+            }
+        }
+        out->push(ExternalSymbol{ kind: kind, name_start: start + 1, name_len: end - start - 1 })
     }
     return out
 }
@@ -490,17 +544,10 @@ fn macho_rows(
     // A symbol for each nlist entry, in order, so a relocation's index is its
     // own; then one per piece a relocation names by its section, made when
     // first needed.
-    let strings: usize = parsed.strings
-    let strings_end: usize = parsed.strings + parsed.strings_len
     for n in parsed.nlists {
-        if usize(n.strx) >= parsed.strings_len {
-            return LinkError.InvalidObject
-        }
-        let at: usize = strings + usize(n.strx)
-        let end: usize = cstring_end(file, at, strings_end)
-        if end == strings_end {
-            return LinkError.InvalidObject
-        }
+        let spelling: [2]usize = try macho_spelling(file, parsed, n.strx)
+        let at: usize = spelling[0]
+        let end: usize = spelling[1]
         var sym = image::Symbol{
             linkage: image::Linkage.Imported{
                 name: image::Name{
@@ -512,7 +559,7 @@ fn macho_rows(
             ..
         }
         var prop = SymbolMeta{ value: SymbolValue.Omitted, .. }
-        let external: bool = (n.kind & 0x1) != 0
+        let external: bool = (n.kind & N_EXT) != 0
         if (n.kind & N_STAB) == 0 {
             match n.kind & N_TYPE {
                 0x0 => {

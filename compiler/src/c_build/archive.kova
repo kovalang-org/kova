@@ -1,0 +1,68 @@
+//! Stage a deterministic static archive from already built private objects.
+
+import std
+import std::fs
+import kova_selfhost::c_table
+import kova_selfhost::host
+import kova_selfhost::target
+
+pub enum ArchiveError implements std::Error {
+    MissingTool,
+    AlreadyExists,
+    File {
+        why: std::IoError,
+    },
+    Tool {
+        why: host::RunError,
+    },
+}
+
+/// The caller owns the private staging directory and supplies member paths in
+/// link order. A nonzero tool exit is returned with both of its streams; the
+/// caller only publishes the archive after a successful result.
+pub fn write_archive(
+    path: String,
+    members: []String,
+    env: List<String>,
+    io: std::Io,
+) host::RunResult!ArchiveError {
+    let os: target::Os
+    if host_target().os == c_table::Os.Macos {
+        os = target::Os.Macos
+    } else {
+        os = target::Os.Linux
+    }
+    let command: ?List<String> = host::archive_command(os, env, io)
+    if command == null {
+        return ArchiveError.MissingTool
+    }
+    // `ar r` would retain other members of an existing archive.
+    let existing: ?fs::Stat!std::IoError = fs::lstat(path, io)
+    if existing.error != null {
+        return ArchiveError.File{ why: existing.error }
+    }
+    if existing != null {
+        return ArchiveError.AlreadyExists
+    }
+    var argv: List<String> = own command
+    argv->push(path.clone())
+    for member in members {
+        // Even with -D Apple's libtool preserves the input's permissions.
+        if os == target::Os.Macos {
+            let mode: !std::IoError = fs::chmod(member, 0o644, io)
+            if mode.error != null {
+                return ArchiveError.File{ why: mode.error }
+            }
+        }
+        argv->push(member.clone())
+    }
+    let ran: host::RunResult!host::RunError = host::run_tool(
+        argv,
+        host::RunOptions{ env: env, .. },
+        io,
+    )
+    if ran.error != null {
+        return ArchiveError.Tool{ why: ran.error }
+    }
+    return ran
+}
