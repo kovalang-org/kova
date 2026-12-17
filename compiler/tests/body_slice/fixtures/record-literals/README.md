@@ -1,0 +1,1 @@
+A record initializer reads and changes the same local across its fields. The middle field is a nested record which explicitly supplies a field with a default and makes a call inside another call's arguments. Compare the field order and both record expressions with independent reach, including the calls that occur only inside the initializer.

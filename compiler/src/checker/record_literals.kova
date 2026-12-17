@@ -1,0 +1,138 @@
+//! Check explicit fields in written order, using the declaration's field
+//! types as hints. Nested literals and calls share the expression stack.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct PendingRecord {
+    row: u32,
+    fields: ast::Run<ast::FieldInit>,
+    start: u32,
+    base: usize,
+    next: u32 = 0,
+}
+
+fn (w: mut BodyWorkspace)->record_literal(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    lit: ast::StructLit,
+) ?checked::ExprId!BodyError {
+    if lit.variant != null || lit.rest != null {
+        w.refused = "a variant literal or a record literal taking field defaults"
+        return BodyError.OutsideSlice
+    }
+    let name: String = lit.type_name.text(src)
+    if input.type_parameter(name) != null {
+        w.refused = "a struct literal naming a type parameter"
+        return BodyError.OutsideSlice
+    }
+    let t: ?checked::Type = input.record_named(name)
+    if t == null {
+        w.refused = "a struct literal of no record of the package"
+        return BodyError.OutsideSlice
+    }
+    let row: ?u32 = t.named_index()
+    if row == null {
+        panic("a record is not a named type")
+    }
+    let decl: TypeRow = input.types.row(row)
+    let fields: []Field = decl.fields
+    if fields.len() != 0 {
+        if !input.sees_module(src, decl.src) || (decl.in_test_file && !is_test_file(src.name)) {
+            w.refused = "a fielded literal of a record outside its own module or test scope"
+            return BodyError.OutsideSlice
+        }
+        if input.ownership(t) != Ownership.Plain {
+            w.refused = "a struct literal of a record that does not copy as plain data"
+            return BodyError.OutsideSlice
+        }
+        // A call can borrow a literal's fields in place. Only check new
+        // values here, in a local initializer or another checked field.
+        if !w.owns_record_literal(arena, node) {
+            w.refused = "a fielded literal outside a local initializer or another literal"
+            return BodyError.OutsideSlice
+        }
+    }
+    // Admit only a complete, ordered field list. The reference checker walks
+    // malformed lists in source order before it diagnoses omissions or fixes
+    // the order; this slice does not diagnose or reorder those lists.
+    let written: []ast::FieldInit = arena.field_inits.get(lit.fields)
+    if written.len() != fields.len() {
+        w.refused = "a struct literal not giving every field exactly once"
+        return BodyError.OutsideSlice
+    }
+    for k, field in written {
+        if field.name.text(src) != fields[k].name {
+            w.refused = "a struct literal whose field names do not match the declaration in order"
+            return BodyError.OutsideSlice
+        }
+    }
+    let pending = PendingRecord{
+        row: row,
+        fields: lit.fields,
+        start: arena.expr(node).start,
+        base: w.args.len(),
+        ..
+    }
+    return w->record_next(mut out, src, arena, input.types, pending)
+}
+
+fn (w: BodyWorkspace).owns_record_literal(arena: ast::Arena, node: ast::ExprRef) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return false
+    }
+    match parent {
+        CheckFrame.Local, CheckFrame.RecordField => return true
+        _ => return false
+    }
+}
+
+fn (w: mut BodyWorkspace)->record_next(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    record: PendingRecord,
+) ?checked::ExprId {
+    if record.next < record.fields.count {
+        let k: usize = usize(record.next)
+        let arg: ast::ExprRef = arena.field_inits.get(record.fields)[k].value
+        let hint: checked::Type = types.row(record.row).fields[k].type
+        w.frames->push(CheckFrame.RecordField{ record: record })
+        w.frames->push(CheckFrame.Expr{ node: arg, hint: hint, cond: false })
+        return null
+    }
+    let items: checked::ExprRun = out->add_items(w.args.items()[record.base..])
+    w.args->cut(record.base)
+    return out->add_expr(
+        checked::Expr{
+            type: checked::Type.of_named(record.row),
+            kind: checked::ExprKind.StructLit{
+                fields: items,
+                loc: w.loc(src, record.start),
+                view: false,
+                borrowed: false,
+            },
+            ..
+        },
+    )
+}
+
+fn (w: mut BodyWorkspace)->record_field(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    record: PendingRecord,
+    field: checked::ExprId,
+) ?checked::ExprId {
+    var next: PendingRecord = record
+    next.next += 1
+    w.args->push(field)
+    return w->record_next(mut out, src, arena, types, next)
+}
