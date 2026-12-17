@@ -538,12 +538,8 @@ fn (w: mut BodyWorkspace)->call_head(
     let e: ast::Expr = arena.expr(node)
     let kind: ast::ExprKind = e.kind
     let at: u32
-    let explicit: bool
     match kind {
-        ast::ExprKind.Call => {
-            at = kind.callee.start
-            explicit = kind.type_args != null
-        }
+        ast::ExprKind.Call => at = kind.callee.start
         _ => panic("a call turn on something not a call")
     }
     let args: []ast::ExprRef = call_args(arena, node)
@@ -556,14 +552,14 @@ fn (w: mut BodyWorkspace)->call_head(
     // A local's name is no function's: the call is of the value it holds.
     let local: ?usize = w.find_local(src, name)
     let found: ?Callee = input.callees.get(name)
-    if explicit && (local != null || found == null) {
-        w.refused = "type arguments written at a call outside the bare generic slice"
-        return BodyError.OutsideSlice
-    }
     if local != null {
         return try w->through_head(mut out, src, arena, input, node, local, want, line, mut diags)
     }
     if found == null {
+        if written_call_types(arena, node) != null {
+            w.refused = "written type arguments on an unresolved call"
+            return BodyError.OutsideSlice
+        }
         if input.functions.get(name) != null {
             // A function whose signature this slice doesn't check.
             w.refused = "a call of a function whose signature is outside the slice"
@@ -669,7 +665,6 @@ fn (w: mut BodyWorkspace)->call_target(
     }
     var writable_args: bool = false
     var owning_args: bool = false
-    var unsupported_read_run: bool = false
     let applied: bool
     match target {
         CallRef.Applied => applied = true
@@ -746,21 +741,16 @@ fn (w: mut BodyWorkspace)->call_target(
             )
             && p.type != checked::STRING
         ) {
-            let item: ?checked::Type = input.types.buffer_item(p.type)
             if (
                 generic
                 || task
                 || callee == null
                 || callee.view != null
-                || item == null
-                || !scalar(item)
+                || !input.call_read_run(p.type)
             ) {
                 w.refused = "a call of a function with a read-only parameter outside the slice"
                 return BodyError.OutsideSlice
             }
-            // A call can be refused for giving an item and its run to
-            // different formals without admitting calls that read a run.
-            unsupported_read_run = true
         }
     }
     var missing: ?checked::Type = null
@@ -865,29 +855,55 @@ fn (w: mut BodyWorkspace)->call_target(
         }
     }
     var written: ?checked::Type = null
-    match e.kind {
-        ast::ExprKind.Call => {
-            if e.kind.type_args != null {
-                let ta: ast::TypeArgs = arena.type_args.get(e.kind.type_args)
-                if (
-                    !scalar_generic
-                    && generic
-                    && missing == null
-                    && ta.list.len() == 1
-                    && !ta.colons
-                ) {
-                    written = input.record_named(ta.list[0].text(src))
+    let explicit: ?ast::TypeArgs = written_call_types(arena, node)
+    if explicit != null {
+        let leaf: ast::Name = call_leaf(e)
+        let name_end: u32 = leaf.start + u32(leaf.text(src).len())
+        if !generic {
+            let subject: String
+            if callee == null {
+                subject = "is a local, whose function type gives every type"
+            } else {
+                subject = "has no type parameters of its own"
+            }
+            fixed_call_types(src, e, name_end, explicit, subject, callee != null, null, mut diags)
+        } else {
+            if explicit.list.len() == 1 && params.len() == 1 && !explicit.colons {
+                let text: String = explicit.list[0].text(src)
+                if scalar_generic {
+                    let t: ?checked::Type = checked::Type.from_name(text)
+                    if t != null && scalar(t) {
+                        written = t
+                    }
+                } else if missing == null {
+                    written = input.record_named(text)
                 }
-                if written == null {
-                    w.refused = "type arguments written at a call outside the bare generic slice"
-                    return BodyError.OutsideSlice
+            }
+            if written == null {
+                w.refused = "written type arguments outside a single scalar or local interface binding"
+                return BodyError.OutsideSlice
+            }
+            if missing == null {
+                let number: ?ast::Expr
+                if scalar_generic {
+                    number = first_call_number(arena, args)
+                } else {
+                    number = null
                 }
-                let name: String = e.kind.callee.text(src)
-                let name_end: u32 = e.kind.callee.start + u32(name.len())
-                unwanted_call_types(src, e, name, name_end, ta, mut diags)
+                fixed_call_types(
+                    src,
+                    e,
+                    name_end,
+                    explicit,
+                    "works out its type parameters from its arguments",
+                    true,
+                    number,
+                    mut diags,
+                )
+            } else {
+                missing = null  // supplied rather than inferred from a result
             }
         }
-        _ => {}
     }
     let base: u32 = u32(w.args.len()) - u32(skip)
     var pending = PendingCall{
@@ -1005,10 +1021,6 @@ fn (w: mut BodyWorkspace)->call_target(
             first: args[0],
         }
     }
-    if unsupported_read_run {
-        w.refused = "a call of a function with a read-only parameter outside the slice"
-        return BodyError.OutsideSlice
-    }
     if skip != 0 {
         let errors: usize = diags.items.len()
         try w->take_receiver(mut out, src, arena, input, pending, mut diags)
@@ -1057,32 +1069,94 @@ fn (w: mut BodyWorkspace)->call_target(
     return CallStart.Args{ pending: pending }
 }
 
-/// A bare parameter gives the call its type argument, so remove the spelling
-/// after the callee. The caller still checks the arguments with the type it wrote.
-fn unwanted_call_types(
+fn written_call_types(arena: ast::Arena, node: ast::ExprRef) ?ast::TypeArgs in arena {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    let args: ?ast::Ref<ast::TypeArgs>
+    match kind {
+        ast::ExprKind.Call => args = kind.type_args
+        ast::ExprKind.MethodCall => args = kind.type_args
+        ast::ExprKind.PathCall => args = kind.type_args
+        _ => return null
+    }
+    if args != null {
+        return arena.type_args.get(args)
+    }
+    return null
+}
+
+fn call_leaf(e: ast::Expr) ast::Name {
+    match e.kind {
+        ast::ExprKind.Call => return e.kind.callee
+        ast::ExprKind.MethodCall => return e.kind.name
+        ast::ExprKind.PathCall => return e.kind.name
+        _ => panic("a named call without a name")
+    }
+}
+
+fn fixed_call_types(
     src: diag::Source,
     e: ast::Expr,
-    name: String,
     name_end: u32,
     ta: ast::TypeArgs,
+    why: String,
+    signature: bool,
+    number: ?ast::Expr,
     diags: mut diag::DiagnosticList,
 ) {
-    let written: String = src.text[usize(ta.start)..<usize(ta.end)]
-    let fixed: String = "${src.text[usize(e.start)..<usize(name_end)]}${src.text[usize(ta.end)..<usize(e.end)]}"
-    let fix: String
-    if fixed.contains("\n") {
-        fix = "remove `${written}` after `${name}`"
+    let name: String = src.text[usize(e.start)..<usize(name_end)]
+    let types: String = src.text[usize(ta.start)..<usize(ta.end)]
+    let fixed: String
+    if number != null {
+        let before: String = src.text[usize(ta.end)..<usize(number.start)]
+        let text: String = src.text[usize(number.start)..<usize(number.end)]
+        let after: String = src.text[usize(number.end)..<usize(e.end)]
+        fixed = "${name}${before}${ta.list[0].text(src)}(${text})${after}"
     } else {
-        fix = "write `${fixed}`"
+        fixed = "${name}${src.text[usize(ta.end)..<usize(e.end)]}"
+    }
+    let tail: String
+    if signature {
+        tail = ": a call writes type arguments only for a type parameter no parameter holds"
+    } else {
+        tail = ""
+    }
+    let multiline: bool = fixed.contains("\n")
+    let piece: diag::Piece
+    if !signature && multiline {
+        piece = diag::Piece{ start: name_end, end: ta.end, text: "", .. }
+    } else {
+        piece = diag::Piece{ start: e.start, end: e.end, text: fixed.clone(), .. }
+    }
+    let words: String
+    if signature && multiline {
+        words = "remove `${types}` after `${name}`"
+    } else {
+        words = "write `${fixed}`"
     }
     diags->add_edit(
         src,
         ta.start,
         "type-argument-call",
-        "`${name}` works out its type parameters from its arguments, so `${written}` is never written after it: a call writes type arguments only for a type parameter no parameter holds",
-        own fix,
-        List<diag::Piece>.from([diag::Piece{ start: e.start, end: e.end, text: own fixed, .. }]),
+        "`${name}` ${why}, so `${types}` is never written after it${tail}",
+        own words,
+        List<diag::Piece>.from([own piece]),
     )
+}
+
+/// Keep the inferred type on the first untyped number in the rewritten call.
+fn first_call_number(arena: ast::Arena, args: []ast::ExprRef) ?ast::Expr {
+    for arg in args {
+        let value: ast::Expr = arena.expr(arg)
+        match value.kind {
+            ast::ExprKind.Int, ast::ExprKind.Float => return value
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn (input: BodyInput).call_read_run(t: checked::Type) bool {
+    return t.depth() == 0 && scalar(input.types.buffer_item(t) ?? checked::ERR)
 }
 
 /// The ordinary wrong-arity diagnostic, including after probing a possible callback.
@@ -1971,6 +2045,23 @@ fn (w: mut BodyWorkspace)->call_argument(
         if out.expr(arg).type == checked::ERR {
             rest.ok = false
         }
+    } else if (
+        t != p.type
+        && !p.owned
+        && input.call_read_run(p.type)
+        && input.types.slice_item(p.type) != null
+    ) {
+        let item: ?checked::Type = input.types.slice_item(p.type)
+        if (
+            item == null
+            || t.depth() != 0
+            || input.types.buffer_item(t) != item
+            || reference_place(out, v) == null
+        ) {
+            w.refused = "a call borrowing mismatched items or temporary storage as a read-only slice"
+            return BodyError.OutsideSlice
+        }
+        arg = run_slice_view(mut out, input.types, v, p.type)
     } else if t != p.type {
         rest.ok = false
         try w->mismatch(src, arena, input, call, p.type, t, mut diags)

@@ -29,6 +29,14 @@ fn (input: mut BodyInput)->package_call_signatures(jobs: []PackageJob, units: []
 }
 
 fn (s: mut TypeStore)->installed_signature(slot: u32, owner: ?u32) ?Callee!RowError {
+    return try s->bound_installed_signature(slot, owner, null)
+}
+
+fn (s: mut TypeStore)->bound_installed_signature(
+    slot: u32,
+    owner: ?u32,
+    item: ?checked::Type,
+) ?Callee!RowError {
     let prefix: ?Prefix = s.installed()
     if prefix == null {
         return null
@@ -75,9 +83,33 @@ fn (s: mut TypeStore)->installed_signature(slot: u32, owner: ?u32) ?Callee!RowEr
         || try c->flag(row)
         || try c->flag(row)
         || try c->flag(row)
-        || try c->count(row) != 0
     ) {
-        return null  // iterator, view, place, must-use, C mark, reader or generic
+        return null  // iterator, view, place, must-use, C mark or reader
+    }
+    let parameters: usize = try c->count(row)
+    if parameters != usize(item != null) {
+        return null
+    }
+    if item != null {
+        if owner == null {
+            return null
+        }
+        let declared: TypeRow = try prefix.type_row(owner)
+        let parameter: checked::Type = try c->type(row)
+        if declared.args.len() != 1 || declared.args[0] != parameter {
+            return null  // own type parameters or a stronger signature bound
+        }
+        s->demand_type(parameter)
+        if !s.unconstrained_param(parameter) {
+            return null
+        }
+        for i in 0..<signature.params.len() {
+            signature.params[i].type = s->subst(signature.params[i].type, [parameter], [item])
+        }
+        let result: ?checked::Type = signature.ret
+        if result != null {
+            signature.ret = s->subst(result, [parameter], [item])
+        }
     }
     for p in signature.params {
         s->demand_type(p.type)
@@ -118,11 +150,15 @@ fn (w: mut BodyWorkspace)->path_call(
         ast::ExprKind.PathCall => {
             let module: String = e.kind.module.text(src)
             let name: String = e.kind.name.text(src)
-            if e.kind.value || e.kind.type_args != null {
-                w.refused = "a qualified function value or a qualified call with written type arguments"
+            if e.kind.value {
+                w.refused = "a qualified function value"
                 return BodyError.OutsideSlice
             }
             if input.ptr_bound == module {
+                if e.kind.type_args != null {
+                    w.refused = "a pointer intrinsic with written type arguments"
+                    return BodyError.OutsideSlice
+                }
                 if line && name == "copy" {
                     try w->pointer_copy(mut out, src, arena, input, node, mut diags)
                     return null
@@ -339,17 +375,9 @@ fn (w: mut BodyWorkspace)->static_installed(
     input: mut BodyInput,
     node: ast::ExprRef,
 ) ?CallRef!BodyError {
-    let object: ast::ExprRef = receiver_of(arena, node).strip_parens(arena)
-    match arena.expr(object).kind {
-        ast::ExprKind.Name => {}
-        _ => return null
-    }
-    let written: String = source_of(src, arena, object)
-    if (
-        w.find_local(src, written) != null
-        || w.constants.find(written) != null
-        || input.functions.get(written) != null
-    ) {
+    let object: ast::ExprRef = receiver_of(arena, node)
+    let written: ?String = w.unshadowed_receiver(src, arena, input, object)
+    if written == null {
         return null
     }
     let name: String = callee_text(src, arena, node)
@@ -357,67 +385,183 @@ fn (w: mut BodyWorkspace)->static_installed(
     if prefix == null {
         return null
     }
-    let owner: ?u32
-    let slot: ?u32!RowError
+    if receiver_arrow(arena, node) {
+        return null  // The caller retains the type receiver for its mode diagnostic.
+    }
     let builtin: ?checked::Type = checked::Type.from_name(written)
     if builtin != null && builtin.is_lanes() {
-        owner = null
-        slot = prefix.lane_function(written, name)
-    } else {
-        let nominal: ?u32 = try input.habit_type_row(src, written)
-        if (
-            nominal == null
-            || nominal >= prefix.type_count()
-            || input.type_parameter(written) != null
-        ) {
-            let open: ?usize = written.index_of("<")
-            if open != null && try input.habit_type(src, written[..<open]) {
-                w.refused = "binding the owner of an applied type's static call"
-                return BodyError.OutsideSlice
-            }
-            return null
-        }
-        let row: TypeRow!RowError = prefix.type_row(nominal)
-        if row.error != null {
+        let slot: ?u32!RowError = prefix.lane_function(written, name)
+        if slot.error != null {
             return BodyError.PrefixDamage
         }
-        if row.alias != null {
-            w.refused = "resolving an installed alias as a static call receiver"
+        if slot == null {
+            return null
+        }
+        return try w->installed_target(src, mut input, slot, null, null, null, false)
+    }
+    let open: ?usize = written.index_of("<")
+    let base: String = written[..<(open ?? written.len())]
+    let owner: ?u32 = try input.habit_type_row(src, base)
+    if owner == null || owner >= prefix.type_count() || input.type_parameter(base) != null {
+        return null
+    }
+    let row: TypeRow!RowError = prefix.type_row(owner)
+    let slot: ?u32!RowError = prefix.attached_slot(owner, name)
+    if row.error != null || slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null {
+        return null
+    }
+    if row.alias != null {
+        w.refused = "a static call on an installed alias"
+        return BodyError.OutsideSlice
+    }
+    if open == null {
+        return try w->installed_target(src, mut input, slot, owner, null, null, false)
+    }
+    let concrete: ?checked::Type = try input->call_written_type(
+        src,
+        written,
+        arena.expr(object).start,
+    )
+    if concrete != null {
+        let instance: ?TypeRow = input.types.at(concrete)
+        if instance != null && instance.generic == owner && instance.args.len() == 1 {
+            let item: checked::Type = instance.args[0]
+            return try w->installed_target(src, mut input, slot, owner, concrete, item, false)
+        }
+    }
+    w.refused = "an applied static owner outside the single-type-parameter signature slice"
+    return BodyError.OutsideSlice
+}
+
+/// Cache by slot and concrete owner; an inherited and a direct method have
+/// distinct slots even when called with the same type argument.
+fn (w: mut BodyWorkspace)->installed_target(
+    src: diag::Source,
+    input: mut BodyInput,
+    slot: u32,
+    owner: ?u32,
+    concrete: ?checked::Type,
+    item: ?checked::Type,
+    receiver: bool,
+) CallRef!BodyError {
+    let binding: u64
+    if concrete != null {
+        binding = u64(concrete.named_index() ?? 0) + 1
+    } else {
+        binding = 0
+    }
+    let key: u64 = (binding << 32) | u64(slot)
+    if input.qualified.get(key) == null {
+        let read: ?Callee!RowError = input.types->bound_installed_signature(slot, owner, item)
+        if read.error != null {
+            return BodyError.PrefixDamage
+        }
+        let callee: ?Callee = own read
+        if (
+            callee == null
+            || callee.on_value != receiver
+            || !input.reaches_member(src, callee.access)
+        ) {
+            w.refused = "an installed call with a marked, inaccessible or unbound signature"
             return BodyError.OutsideSlice
         }
-        owner = nominal
-        slot = prefix.attached_slot(nominal, name)
+        if (
+            receiver
+            && (
+                concrete == null
+                || callee.types.params.len() == 0
+                || callee.types.params[0].type != concrete
+            )
+        ) {
+            w.refused = "adapting the receiver of an installed method"
+            return BodyError.OutsideSlice
+        }
+        input.qualified->put(key, own callee)
     }
+    return CallRef.Qualified{ key: key, receiver: receiver, item: item }
+}
+
+/// Methods whose declared receiver already has the checked receiver type
+/// need no additional place or implicit slice adaptation.
+fn (w: mut BodyWorkspace)->installed_value_target(
+    src: diag::Source,
+    input: mut BodyInput,
+    t: checked::Type,
+    name: String,
+) ?CallRef!BodyError {
+    let prefix: ?Prefix = input.types.installed()
+    let row: ?TypeRow = input.types.at(t)
+    let nominal: ?u32 = t.named_index()
+    if prefix == null || row == null || nominal == null || t.depth() != 0 || t.is_union() {
+        return null
+    }
+    let owner: u32 = row.decl(nominal)
+    if owner >= prefix.type_count() {
+        return null
+    }
+    let slot: ?u32!RowError = prefix.attached_slot(owner, name)
+    if slot.error != null {
+        return BodyError.PrefixDamage
+    }
+    if slot == null || (row.generic != null && row.args.len() != 1) {
+        return null
+    }
+    let item: ?checked::Type
+    if row.generic != null {
+        item = row.args[0]
+    } else {
+        item = null
+    }
+    return try w->installed_target(src, mut input, slot, owner, t, item, true)
+}
+
+/// A read-only method inherited by a List takes a view of
+/// the entire receiver. A mode mark would borrow its backing place instead.
+fn (w: mut BodyWorkspace)->inherited_run_target(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    t: checked::Type,
+) ?CallRef!BodyError {
+    if receiver_arrow(arena, node) || own_mark(arena, receiver_of(arena, node)) != null {
+        return null
+    }
+    let item: ?checked::Type = input.types.buffer_item(t)
+    let prefix: ?Prefix = input.types.installed()
+    if (
+        prefix == null || item == null || !scalar(item) || input.types.is_slice(t) || t.depth() != 0
+    ) {
+        return null
+    }
+    let owner: ?u32!RowError = input.types.std_decl(SLICE_DECL)
+    if owner.error != null {
+        return BodyError.PrefixDamage
+    }
+    if owner == null {
+        return null
+    }
+    let name: String = callee_text(src, arena, node)
+    let slot: ?u32!RowError = prefix.attached_slot(owner, name)
     if slot.error != null {
         return BodyError.PrefixDamage
     }
     if slot == null {
         return null
     }
-    let kind: ast::ExprKind = arena.expr(node).kind
-    match kind {
-        ast::ExprKind.MethodCall => {
-            if kind.arrow || kind.type_args != null {
-                w.refused = "a static installed call with `->` or written type arguments"
-                return BodyError.OutsideSlice
-            }
-        }
-        _ => panic("an installed type call on another expression")
+    let slice: checked::Type = input.types->slice(item)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
     }
-    let key: u64 = u64(slot)
-    if input.qualified.get(key) == null {
-        let read: ?Callee!RowError = input.types->installed_signature(slot, owner)
-        if read.error != null {
-            return BodyError.PrefixDamage
-        }
-        let callee: ?Callee = own read
-        if callee == null || callee.on_value || !input.reaches_member(src, callee.access) {
-            w.refused = "an installed static call with a generic, marked, receiver-bound or inaccessible signature"
-            return BodyError.OutsideSlice
-        }
-        input.qualified->put(key, own callee)
+    let target: CallRef = try w->installed_target(src, mut input, slot, owner, slice, item, true)
+    let callee: ?Callee = input.callee(src, arena, node, target)
+    if callee == null || callee.types.params[0].writable || callee.types.params[0].owned {
+        return null
     }
-    return CallRef.Qualified{ key: key, receiver: false, item: null }
+    return target
 }
 
 /// Built-in receivers have no nominal owner in the attached index. The

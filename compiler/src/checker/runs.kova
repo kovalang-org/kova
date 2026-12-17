@@ -41,7 +41,11 @@ fn (s: TypeStore).fresh_list(v: checked::Expr) bool {
             return !v.kind.view && !v.kind.borrowed && s.scalar_list(v.type)
         }
         checked::ExprKind.Call => {
-            if v.kind.call.type_args.count != 1 || !s.scalar_list(v.type) {
+            if (
+                v.kind.call.type_args.count != 1
+                || s.run_items(v.type) == null
+                || s.is_slice(v.type)
+            ) {
                 return false
             }
             let name: String
@@ -978,9 +982,7 @@ fn (w: mut BodyWorkspace)->array_as_slice(
     if input.types.damaged() != null {
         return BodyError.PrefixDamage
     }
-    return out->add_expr(
-        checked::Expr{ type: t, kind: checked::ExprKind.ArraySlice{ operand: value }, .. },
-    )
+    return run_slice_view(mut out, input.types, value, t)
 }
 
 /// Read a whole buffer as a slice of its original items. The caller has
@@ -1002,9 +1004,23 @@ fn (w: mut BodyWorkspace)->run_as_slice(
     if input.types.damaged() != null {
         return BodyError.PrefixDamage
     }
-    return out->add_expr(
-        checked::Expr{ type: slice, kind: checked::ExprKind.AsSlice{ operand: value }, .. },
-    )
+    return run_slice_view(mut out, input.types, value, slice)
+}
+
+/// Form a view after the caller has checked the item and the slice type.
+fn run_slice_view(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    value: checked::ExprId,
+    slice: checked::Type,
+) checked::ExprId {
+    let kind: checked::ExprKind
+    if types.array_item(out.expr(value).type) != null {
+        kind = checked::ExprKind.ArraySlice{ operand: value }
+    } else {
+        kind = checked::ExprKind.AsSlice{ operand: value }
+    }
+    return out->add_expr(checked::Expr{ type: slice, kind: kind, .. })
 }
 
 /// The written type of a local array. A record item has a fixed layout
@@ -1371,22 +1387,8 @@ fn (input: mut BodyInput)->empty_list_type(
     if owner == null {
         return null
     }
-    var names = Declared.of(input.modules.clone())
-    names.files->push(input.scope.clone())
-    names.homes->push(Home.of(src))
-    names.types = input.type_names.clone()
-    names.aliases = input.alias_targets.clone()
-    var diagnostics = diag::DiagnosticList{ .. }
-    let item: checked::Type = WrittenType{
-        text: text.clone(),
-        start: start + 5,
-        at: TypeAt.Local,
-        file: 0,
-    }.resolve(src, [], mut names, mut input.types, mut diagnostics)
-    if input.types.damaged() != null {
-        return BodyError.PrefixDamage
-    }
-    if item == checked::ERR || diagnostics.items.len() != 0 || input.types.is_open(item) {
+    let item: ?checked::Type = try input->call_written_type(src, text, start + 5)
+    if item == null {
         return null
     }
     let list: checked::Type = input.types->instance(owner, [item])
@@ -1397,4 +1399,31 @@ fn (input: mut BodyInput)->empty_list_type(
         return null
     }
     return list
+}
+
+/// Resolve a call's written type without publishing speculative diagnostics.
+fn (input: mut BodyInput)->call_written_type(
+    src: diag::Source,
+    text: String,
+    start: u32,
+) ?checked::Type!BodyError {
+    var names = Declared.of(input.modules.clone())
+    names.files->push(input.scope.clone())
+    names.homes->push(Home.of(src))
+    names.types = input.type_names.clone()
+    names.aliases = input.alias_targets.clone()
+    var diagnostics = diag::DiagnosticList{ .. }
+    let item: checked::Type = WrittenType{
+        text: text.clone(),
+        start: start,
+        at: TypeAt.Local,
+        file: 0,
+    }.resolve(src, [], mut names, mut input.types, mut diagnostics)
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    if item == checked::ERR || diagnostics.items.len() != 0 || input.types.is_open(item) {
+        return null
+    }
+    return item
 }

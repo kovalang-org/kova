@@ -300,44 +300,12 @@ fn (w: mut BodyWorkspace)->field_start(
                         return BodyError.OutsideSlice
                     }
                 }
-                ast::ExprKind.Call,
-                ast::ExprKind.PathCall,
-                ast::ExprKind.MethodCall,
-                ast::ExprKind.Field => {}
-                _ => {
-                    w.refused = "a field of a computed receiver outside the call and projection slice"
-                    return BodyError.OutsideSlice
-                }
+                _ => {}
             }
             w.frames->push(CheckFrame.Member{ node: node })
             w.frames->push(CheckFrame.Expr{ node: kind.object, hint: null, cond: false })
         }
         _ => panic("a field turn on something not a field")
-    }
-}
-
-/// The value a member is read from, or a call made on, as this slice reads
-/// it: a local, or a member of one. A name that is no local may name a type
-/// or a module, or be another language's, as `Math.PI`.
-fn (w: mut BodyWorkspace)->member_object(
-    src: diag::Source,
-    arena: ast::Arena,
-    object: ast::ExprRef,
-) !BodyError {
-    let kind: ast::ExprKind = arena.expr(object.strip_parens(arena)).kind
-    match kind {
-        ast::ExprKind.Name => {
-            let name: String = src.spelling(kind.text)
-            if w.find_local(src, name) == null && w.constants.find(name) == null {
-                w.refused = "an unresolved value receiver"
-                return BodyError.OutsideSlice
-            }
-        }
-        ast::ExprKind.Field => {}
-        _ => {
-            w.refused = "a member of a value other than a local or a field"
-            return BodyError.OutsideSlice
-        }
     }
 }
 
@@ -778,38 +746,6 @@ fn (callee: Callee).method_without_parens() bool {
     return !p.writable && !p.owned && callee.short != "cleanup"
 }
 
-/// What a call on a value must be for this slice: a read or a place on a
-/// twin's return path, with no type arguments, on a value whose members
-/// this slice reads.
-fn (w: mut BodyWorkspace)->method_form(
-    src: diag::Source,
-    arena: ast::Arena,
-    node: ast::ExprRef,
-) !BodyError {
-    let kind: ast::ExprKind = arena.expr(node).kind
-    match kind {
-        ast::ExprKind.MethodCall => {
-            if kind.type_args != null {
-                w.refused = "a method call with type arguments"
-                return BodyError.OutsideSlice
-            }
-            if copy_word(kind.name.text(src)) {
-                w.refused = "a call of `copy` or `clone`"
-                return BodyError.OutsideSlice
-            }
-            let receiver: ast::ExprRef = past_own(arena, kind.object)
-            match arena.expr(receiver.strip_parens(arena)).kind {
-                ast::ExprKind.StructLit,
-                ast::ExprKind.Call,
-                ast::ExprKind.PathCall,
-                ast::ExprKind.MethodCall => {}
-                _ => try w->member_object(src, arena, receiver)
-            }
-        }
-        _ => panic("a call on a value that is no such call")
-    }
-}
-
 /// The value a call on a value is made on, written in `node`.
 fn receiver_of(arena: ast::Arena, node: ast::ExprRef) ast::ExprRef {
     let kind: ast::ExprKind = arena.expr(node).kind
@@ -925,6 +861,10 @@ fn (w: mut BodyWorkspace)->method_call(
                 }
                 return w->habit_started(mut out, arena, CallStart.Failed, line)
             }
+            let copy: ?CallStart = try w->type_copy(src, arena, input, node, line, mut diags)
+            if copy != null {
+                return w->habit_started(mut out, arena, copy, line)
+            }
             let installed: ?CallRef = try w->static_installed(src, arena, mut input, node)
             if installed != null {
                 let turn: CallStart = try w->call_target(
@@ -969,7 +909,14 @@ fn (w: mut BodyWorkspace)->method_call(
             if written_format != null {
                 return w->habit_started(mut out, arena, written_format, line)
             }
-            try w->method_form(src, arena, node)
+            if try w.known_type_receiver(src, arena, input, object) {
+                w.refused = "an unresolved static call on a known type"
+                return BodyError.OutsideSlice
+            }
+            if own_mark(arena, object) != null && copy_word(e.kind.name.text(src)) {
+                w.refused = "a copy of an explicitly moved receiver"
+                return BodyError.OutsideSlice
+            }
             w.frames->push(
                 CheckFrame.Receiver{
                     node: node,
@@ -1025,7 +972,6 @@ fn (w: mut BodyWorkspace)->method_on_type(
             }
             if (
                 kind.arrow
-                || kind.type_args != null
                 || callee.type_params.len() != 0
                 || callee.on_value
                 || !input.reaches_member(src, callee.access)
@@ -1164,6 +1110,13 @@ fn (w: mut BodyWorkspace)->method_on(
         return
     }
     let name: String = written.text(src)
+    if copy_word(name) {
+        try w->value_copy(src, arena, input, node, t, mut diags)
+        if !line {
+            value.* = w->err(mut out)
+        }
+        return
+    }
     let nominal: ?u32 = t.named_index()
     let k: ?u32
     var field: ?usize = null
@@ -1339,36 +1292,51 @@ fn (w: mut BodyWorkspace)->method_on(
             w.refused = "a call of an inaccessible installed method"
             return BodyError.OutsideSlice
         }
-        let target: ?CallRef = try w.list_mutating_call(src, arena, mut input, node, t)
-        if target != null {
-            w.args->push(v)
-            let turn: CallStart = try w->call_target(
-                mut out,
-                src,
-                arena,
-                input,
-                node,
-                target,
-                want,
-                line,
-                mut diags,
-            )
-            return try w->call_started(
-                mut out,
-                src,
-                arena,
-                base,
-                input,
-                node,
-                turn,
-                want,
-                line,
-                mut value,
-                mut diags,
-            )
+        var target: ?CallRef = try w.list_mutating_call(src, arena, mut input, node, t)
+        if target == null {
+            target = try w->installed_value_target(src, mut input, t, name)
         }
-        w.refused = "an installed method without a supported receiver adaptation or signature"
-        return BodyError.OutsideSlice
+        let receiver: checked::ExprId
+        if target == null {
+            target = try w->inherited_run_target(src, arena, mut input, node, t)
+            if target == null {
+                w.refused = "an installed method inherited from a different receiver type"
+                return BodyError.OutsideSlice
+            }
+            let item: ?checked::Type = target.bound_receiver_item()
+            if item == null || reference_place(out, v) == null {
+                w.refused = "an inherited slice method on a temporary or unbound receiver"
+                return BodyError.OutsideSlice
+            }
+            receiver = try w->run_as_slice(mut out, mut input, v, item)
+        } else {
+            receiver = v
+        }
+        w.args->push(receiver)
+        let turn: CallStart = try w->call_target(
+            mut out,
+            src,
+            arena,
+            input,
+            node,
+            target,
+            want,
+            line,
+            mut diags,
+        )
+        return try w->call_started(
+            mut out,
+            src,
+            arena,
+            base,
+            input,
+            node,
+            turn,
+            want,
+            line,
+            mut value,
+            mut diags,
+        )
     }
     if k != null && !reachable {
         w.refused = "a call of an inaccessible method with no habit fix"
@@ -1403,7 +1371,9 @@ fn (w: mut BodyWorkspace)->method_on(
         }
     } else if iface != null {
         s = iface
-    } else if k != null && input.part_owner(t) {
+    } else if k != null && t.depth() == 0 && !t.is_union() {
+        // An attached signature names its receiver directly. Field layout
+        // restricts projection, not the selection of a declared method.
         s = nominal
     } else {
         s = input.member_index(t)
