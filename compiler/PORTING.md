@@ -43,6 +43,14 @@ The changes since `8847a3f42` are:
 
 There are no changes to Zig's parser subjects or its document printer in that range.
 
+## Cold `build` and `run`
+
+On x86-64 Linux, the command can build a formatted standalone development program with ordinary functions and no imports. Use the same installed std prefix as for `check`. Also set `KOVA_SELFHOST_RUNTIME_BIN` to that install's `bin/` and `KOVA_SELFHOST_RUNTIME_ID` to its compiler digest (the 32 bytes at offset 8 in its trusted `kova-runtime/x86_64-linux-musl/runtime-dev.idx`, in hex).
+
+`kova build file.kova` publishes `kova-out/dev/file` beside the source and prints its path relative to the working directory. `--out-dir=DIR` replaces that destination. `kova run file.kova` starts the written executable privately and returns its exit status. Before writing or launching an executable, it refuses recursive call graphs and images that import runtime operations beyond startup and tracing. Runtime reports and program output are not supported by this launcher. Both commands take the checked module directly from the cold check; neither reads a checked-body recording or takes emission bytes from the bootstrap compiler.
+
+Unsupported declarations, target selection, checking or native stages refuse on stderr with exit 3 before publishing. Release, manifest builds, C, library products, and the hosted execution route are not ported here.
+
 ## Zig shape → Kova shape
 
 - Lexer `[]const u8` text → byte-indexed `String`; borrowed result fields (`StringLayout.indent`, `LayoutError.indent`, float suffixes) and borrowed-or-new text returns own their bytes.

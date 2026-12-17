@@ -37,10 +37,12 @@ pub fn check_package(
     release: bool,
     prefix: own Prefix,
     diags: mut diag::DiagnosticList,
+    image: mut PackageImage,
     io: std::Io,
 ) ?CheckGap!RowError {
     var declared: Declared = try collect_scopes(units, request, prefix, mut diags)
     let first_slot = u32(try prefix.count(std_assets::PrefixSection.Signatures))
+    image.prefix = first_slot
     var types = TypeStore.new(own prefix)
     let decl_gap: ?CheckGap = try declaration_gap(units, declared, types.installed())
     if decl_gap != null {
@@ -292,9 +294,13 @@ pub fn check_package(
             }
         }
         let before: usize = diags.items.len()
-        var bodies = checked::Bodies.new()
+        if !image.keep {
+            image.module.bodies = checked::Bodies.new()
+        }
+        let first_expr: u32 = image.module.bodies.expr_count()
+        let first_stmt: u32 = image.module.bodies.stmt_count()
         let r: BodyOutcome!BodyError = workspace->check_deferred(
-            mut bodies,
+            mut image.module.bodies,
             mut units[k].src,
             mut units[k].file,
             job.decl,
@@ -321,6 +327,9 @@ pub fn check_package(
         let outcome: BodyOutcome = r
         match outcome {
             BodyOutcome.Published => {
+                if image.keep && !job.test_ {
+                    image->publish(src, input, outcome.body)
+                }
                 for d in diags.items[before..] {
                     // Name failures can require habit rules and import fixes
                     // that the body checker does not yet consult here.
@@ -357,7 +366,7 @@ pub fn check_package(
                 }
             }
         }
-        mark_calls(bodies, job, mut used)
+        mark_calls(image.module.bodies, job, first_expr, first_stmt, mut used)
     }
     try input.types.prefix_status()
     if !has_check_error(diags.items) {
@@ -602,15 +611,21 @@ fn plain_fields(fields: []ast::Field, src: diag::Source) bool {
 
 // Cross-body edges establish that a private declaration is used. The full
 // usage pass must also account for stand-alone function values and recursion.
-fn mark_calls(bodies: checked::Bodies, job: PackageJob, used: mut Set<u32>) {
-    for i in 0..<bodies.expr_count() {
+fn mark_calls(
+    bodies: checked::Bodies,
+    job: PackageJob,
+    first_expr: u32,
+    first_stmt: u32,
+    used: mut Set<u32>,
+) {
+    for i in first_expr..<bodies.expr_count() {
         let e: checked::ExprKind = bodies.expr(checked::ExprId{ index: i }).kind
         match e {
             checked::ExprKind.Call => mark_call(e.call, job, mut used)
             _ => {}
         }
     }
-    for i in 0..<bodies.stmt_count() {
+    for i in first_stmt..<bodies.stmt_count() {
         let s: checked::Stmt = bodies.stmt(checked::StmtId{ index: i })
         match s {
             checked::Stmt.Call => mark_call(s.call, job, mut used)

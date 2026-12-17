@@ -1,0 +1,420 @@
+//! Cold development builds of standalone x86-64 Linux programs.
+
+import std
+import std::env
+import std::fs
+import std::hex
+import std::path
+import std::stderr
+import std::stdout
+import kova_selfhost::ast
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::diag
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::target
+
+pub fn build_command(command: String, args: []String, started: Started, io: std::Io) u8 {
+    var given: ?String = null
+    var out: ?String = null
+    for arg in args {
+        if (
+            arg == "--no-cache"
+            || arg == "--target=linux-x86_64"
+            || (command == "run" && arg == "--internal-report-run-fault")
+        ) {
+            continue
+        }
+        if command == "build" && arg.starts_with("--out-dir=") && out == null {
+            let dir: String = arg.trim_prefix("--out-dir=")
+            if dir == "" {
+                return refuse("empty build output directory", "command line", io)
+            }
+            out = dir.clone()
+        } else if arg.starts_with("-") {
+            return refuse("${command} option `${arg}`", "command line", io)
+        } else if given != null {
+            return refuse("${command} arguments after the target", "command line", io)
+        } else {
+            given = arg.clone()
+        }
+    }
+    let input: String = own given ?? "."
+    let result: u8!std::IoError = build_standalone(command, input, out, started, io)
+    if result.error != null {
+        let failure: host::FileFailure = host::FileFailure.at(
+            host::Doing.ReadPackage{ path: input.clone() },
+            result.error,
+        )
+        stderr::print("${failure.message(command)}\n", io)
+        return 1
+    }
+    return result
+}
+
+fn build_standalone(
+    command: String,
+    input: String,
+    out: ?String,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
+    let machine: c_table::Target = c_build::host_target()
+    if machine.arch != c_table::Arch.X8664 || machine.os != c_table::Os.Linux {
+        return refuse("default build target other than x86-64 Linux", input, io)
+    }
+    let entries: List<String> = host::environment()
+    for entry in entries {
+        if !entry.starts_with("KOVA_INTERNAL_") {
+            continue
+        }
+        let cut: ?std::Cut = entry.cut("=")
+        if cut != null && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS" {
+            return refuse("compiler control `${cut.before}`", input, io)
+        }
+    }
+    let info: ?fs::Stat = try fs::lstat(input, io)
+    if info == null || info.kind != fs::Kind.File {
+        return refuse("non-standalone build target", input, io)
+    }
+    let name: String = path::basename(input)
+    let stem: String = name.trim_suffix(".kova")
+    if stem == name || stem == "" || stem == "." || stem == ".." || stem.ends_with(".test") {
+        return refuse("standalone executable source name", input, io)
+    }
+    let dir: String = input_dir(input, false)
+    let absolute: ?String = try fs::realpath(dir, io)
+    if absolute == null {
+        return refuse("standalone source directory", input, io)
+    }
+    let nearest: ?String = try nearest_manifest(absolute, io)
+    if nearest != null || path_in_fixture(absolute) || path_in_fixture(input) {
+        return refuse("package or testdata build target routing", input, io)
+    }
+    let trial = CheckInput{
+        dir: dir.clone(),
+        local: package::Local{ files: try package::standalone_files(dir, stem, io), .. },
+        release: false,
+        report_format: false,
+        inputs: SourceInputs.new(),
+        program: true,
+    }
+    let attempt: CheckAttempt = trial.run(io)
+    match attempt {
+        CheckAttempt.ReadFailed => return attempt.cause
+        CheckAttempt.Refused => return show_gap(attempt.gap, io)
+        CheckAttempt.Checked => {
+            if attempt.rewrites.len() != 0 {
+                return refuse("build source rewrites", attempt.rewrites[0].name, io)
+            }
+            if attempt.snapshot.diags.len() != 0 {
+                let d: diag::Diagnostic = attempt.snapshot.diags[0]
+                return refuse("build diagnostic `${d.name}`", "${d.file}:${d.line}:${d.col}", io)
+            }
+            let m: ?checked::Module = attempt.module
+            if m == null {
+                return refuse("executable needs `fn main`", input, io)
+            }
+            return try build_image(command, m, dir, stem, out, started, io)
+        }
+    }
+}
+
+// Don't publish a partial checked module. This route has no imported body or
+// type rows, test slots, exported declarations, or named constant metadata.
+fn program_gap(units: []checker::Unit) ?checker::CheckGap {
+    for unit in units {
+        for imp in unit.file.imports {
+            return checker::CheckGap.of(unit.src, imp.start, "executable import `${imp.path}`")
+        }
+        if unit.src.name.ends_with(".test.kova") {
+            return checker::CheckGap.of(unit.src, 0, "executable with a companion test file")
+        }
+        for decl in unit.file.decls {
+            match decl {
+                ast::Decl.Func => {
+                    let f: ast::Fn = decl.value
+                    if f.owner != null || f.type_params.len() != 0 || f.exported != null {
+                        return checker::CheckGap.of(
+                            unit.src,
+                            f.start,
+                            "executable function identity",
+                        )
+                    }
+                }
+                _ => return checker::CheckGap.of(unit.src, 0, "executable non-function declaration")
+            }
+        }
+    }
+    return null
+}
+
+fn build_image(
+    command: String,
+    m: checked::Module,
+    dir: String,
+    name: String,
+    out: ?String,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
+    var pipeline = NativePipeline.new()
+    let settings = NativeSettings{
+        plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
+        checked_heap: false,
+        literal_switches: true,
+        ..
+    }
+    let probe: NativeProbe!NativeFault = pipeline->probe_fragments(m, settings, null, null)
+    let site: String = "${name}.kova"
+    if probe.error != null {
+        return refuse("native image: ${probe.error}", site, io)
+    }
+    for hole in probe.holes {
+        return refuse("native body ${hole.key}: ${hole.fault}", site, io)
+    }
+    let fault: ?NativeLinkFault = probe.link_fault()
+    if fault != null {
+        return refuse("native link: ${fault}", site, io)
+    }
+    if command == "run" {
+        let gap: ?String = probe.run_image_gap()
+        if gap != null {
+            return refuse(gap, "${site}:main", io)
+        }
+    }
+    // The declaration image and static runtime are bootstrap install inputs.
+    // The expected runtime identity comes from that install's configuration,
+    // not from the index we are about to validate.
+    let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
+    let digest: ?[32]u8 = bootstrap_runtime_digest(io)
+    if bin == null || digest == null {
+        return refuse(
+            "bootstrap runtime; set KOVA_SELFHOST_RUNTIME_BIN and KOVA_SELFHOST_RUNTIME_ID",
+            site,
+            io,
+        )
+    }
+    var placement = link::Placement.off()
+    let product: List<u8>!NativeLinkFault = (own probe).elf(
+        bin,
+        host::IoBackend.Auto,
+        digest,
+        mut placement,
+        io,
+    )
+    if product.error != null {
+        return refuse("native link: ${product.error}", site, io)
+    }
+    if command == "run" {
+        let ran: u8!std::IoError = run_written(name, product, started.program_env, io)
+        if ran.error != null {
+            return refuse("written program launch: ${ran.error}", site, io)
+        }
+        return ran
+    }
+    let written: String!host::FileFailure = publish_executable(dir, name, out, product, io)
+    if written.error != null {
+        stderr::print("${written.error.message(command)}\n", io)
+        return 1
+    }
+    try stdout::print(written, io)
+    return 0
+}
+
+// The written launcher only implements the exit status of a scalar program.
+// Admit its runtime imports before linking or starting it. In particular, a
+// written panic would already have run before we could see its report.
+fn (probe: NativeProbe).run_image_gap() ?String {
+    let packet: image::Packet<image::Image> = probe.emitted
+    let fragments: []image::Fragment = packet.rows.fragments()
+    var bodies = Map<String, usize>.new()
+    var callers = List<List<usize>>.new()
+    var unproven = List<usize>.filled(fragments.len(), 0)
+    for i, fragment in fragments {
+        callers->push(List<usize>.new())
+        for symbol in packet.rows.symbols(fragment) {
+            match symbol.linkage {
+                image::Linkage.Global => {
+                    let name: image::Name = symbol.linkage.definition.name
+                    if String.over(packet.bytes(name.scope)) == "kova" {
+                        bodies->put(String.over(packet.bytes(name.spelling)).clone(), i)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for i, fragment in fragments {
+        for symbol in packet.rows.symbols(fragment) {
+            match symbol.linkage {
+                image::Linkage.Imported => {
+                    let name: image::Name = symbol.linkage.name
+                    let scope: String = String.over(packet.bytes(name.scope))
+                    let spelling: String = String.over(packet.bytes(name.spelling))
+                    if scope == "kova" {
+                        let callee: ?usize = bodies.get(spelling)
+                        if callee == null {
+                            return "unresolved run body `${spelling}`"
+                        }
+                        callers[callee]->push(i)
+                        unproven[i] += 1
+                        continue
+                    }
+                    if (
+                        scope == "runtime"
+                        && (
+                            spelling == "kova_start"
+                            || spelling == "kova_trace_enter_run"
+                            || spelling == "kova_trace_leave"
+                        )
+                    ) {
+                        continue
+                    }
+                    return "hosted run import `${spelling}`"
+                }
+                _ => {}
+            }
+        }
+    }
+    // Recursive calls can overflow without importing a fault reporter. Peel
+    // the leaves first; any body left depends on a cycle and needs hosted run.
+    var ready = List<usize>.new()
+    for i, count in unproven {
+        if count == 0 {
+            ready->push(i)
+        }
+    }
+    var left: usize = fragments.len()
+    for {
+        let leaf: ?usize = ready->pop()
+        if leaf == null {
+            break
+        }
+        left -= 1
+        for caller in callers[leaf] {
+            unproven[caller] -= 1
+            if unproven[caller] == 0 {
+                ready->push(caller)
+            }
+        }
+    }
+    if left != 0 {
+        return "recursive run call graph"
+    }
+    return null
+}
+
+fn bootstrap_runtime_digest(io: std::Io) ?[32]u8 {
+    let word: ?String = env::get("KOVA_SELFHOST_RUNTIME_ID", io)
+    if word == null || word.len() != 64 {
+        return null
+    }
+    let bytes: List<u8>!std::DecodeError = hex::decode(word)
+    if bytes.error != null {
+        return null
+    }
+    var digest = [32]u8.filled(0)
+    for i in 0..<digest.len() {
+        digest[i] = bytes[i]
+    }
+    return digest
+}
+
+fn publish_executable(
+    dir: String,
+    name: String,
+    out: ?String,
+    bytes: []u8,
+    io: std::Io,
+) String!host::FileFailure {
+    let stop: std::Stop = std::Stop.new()
+    var outputs: BuildOutputs = try BuildOutputs.prepare(
+        dir,
+        out,
+        target::LINUX_X86_64,
+        target::LINUX_X86_64,
+        false,
+        core::Sanitizer.None,
+        [name.clone()],
+        stop,
+        io,
+    )
+    let result: String!host::FileFailure = outputs->publish_staged(bytes, stop, io)
+    (own outputs).finish()
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (outputs: mut BuildOutputs)->publish_staged(
+    bytes: []u8,
+    stop: std::Stop,
+    io: std::Io,
+) String!host::FileFailure {
+    try outputs.write_product(0, bytes, 0o777, io)
+    var report = ""
+    let result: !host::FileFailure = outputs->publish(mut report, stop, io)
+    stderr::print(report, io)
+    if result.error != null {
+        return result.error
+    }
+    return outputs.paths()
+}
+
+fn run_written(name: String, bytes: []u8, program_env: []String, io: std::Io) u8!std::IoError {
+    let temp: host::Temp = try host::Temp.make(program_env, "kova-run", io)
+    let file: String = "${temp.path}/${name}"
+    let result: u8!std::IoError = run_temporary(file, name, bytes, program_env, io)
+    (own temp).finish(io)
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn run_temporary(
+    file: String,
+    name: String,
+    bytes: []u8,
+    program_env: []String,
+    io: std::Io,
+) u8!std::IoError {
+    try write_temporary(file, bytes, io)
+    let result: host::RunResult!host::RunError = host::run(
+        [file.clone()],
+        host::RunOptions{
+            env: program_env.clone(),
+            program: true,
+            stdin: host::Stream.Inherit,
+            ..
+        },
+    )
+    let site: String = "${name}.kova:main"
+    if result.error != null {
+        return refuse("written program launch: ${result.error}", site, io)
+    }
+    let term: host::Term = result.term
+    // Scalar entries cannot write. A runtime panic or fault needs the hosted
+    // report path (in particular its frame and source names), not these bytes.
+    if result.stderr.len() != 0 || result.stdout.len() != 0 {
+        return refuse("hosted runtime output or panic report", site, io)
+    }
+    match term {
+        host::Term.Exited => return term.program_status()
+        _ => return refuse("hosted runtime fault report", site, io)
+    }
+}
+
+fn write_temporary(file: String, bytes: []u8, io: std::Io) !std::IoError {
+    var opened: fs::FileWriter = try fs::FileWriter.open(file, fs::IfExists.Fail, io)
+    try opened->write(bytes, io)
+    try fs::chmod(file, 0o700, io)
+}

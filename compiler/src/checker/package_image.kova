@@ -1,0 +1,76 @@
+//! Retain the checked rows for a standalone executable. Diagnostic-only
+//! checks need not keep a package's bodies alive.
+
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+pub struct PackageImage {
+    pub module: checked::Module,
+    pub keep: bool,
+    prefix: u32 = 0,
+    main: ?u32 = null,
+    functions: List<checked::Function> = List<checked::Function>.new(),
+}
+
+pub fn PackageImage.new(keep: bool) PackageImage {
+    return PackageImage{ module: checked::Module.new(), keep: keep, .. }
+}
+
+/// The source-function slots are consecutive after the installed prefix.
+/// The caller discards this transaction if any declaration failed checking.
+pub fn (image: mut PackageImage)->publish(
+    src: diag::Source,
+    input: BodyInput,
+    body: checked::BodyId,
+) {
+    let name: String = input.name
+    let spelling: checked::Text = image.module->intern(name)
+    let identity: checked::Text = image.module->intern("FA0:N${name.len()}:${name}")
+    let file: checked::Text = image.module->intern(src.name)
+    if input.is_main {
+        image.main = input.fact_key.ordinal
+    }
+    image.functions->push(
+        checked::Function{
+            identity: identity,
+            name: spelling,
+            file: file,
+            params: u32(input.params.len()),
+            ret: input.result,
+            body: body,
+            ..
+        },
+    )
+}
+
+pub fn (image: own PackageImage).finish() ?checked::Module {
+    let main: ?u32 = image.main
+    if main == null {
+        return null
+    }
+    var m: checked::Module = own image.module
+    let root: usize = usize(main - image.prefix)
+    var reach = WitnessReplay.new(image.prefix, image.functions.len())
+    for i, f in image.functions {
+        reach->add_body(i, m.bodies, f.body, true)
+    }
+    reach->close_calls([root])
+    for i, f in image.functions {
+        var row: checked::Function = f
+        row.reached = reach.reached(i)
+        m->add_function(row)
+    }
+    m.image = checked::Image{
+        std_link: checked::Run<checked::Text>{ .. },
+        snapshot: [16]u8.filled(0),
+        prefix_functions: image.prefix,
+        prefix_types: 0,
+        main: main,
+        tables: checked::Run<checked::Table>{ .. },
+        thunks: checked::Run<checked::Thunk>{ .. },
+        fn_entries: checked::Run<checked::FnEntry>{ .. },
+        hashing: null,
+        constants: checked::Run<checked::ExportConst>{ .. },
+    }
+    return m
+}
