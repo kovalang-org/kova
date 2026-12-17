@@ -1,0 +1,145 @@
+//! A written image's interface witness tables and their method adapters.
+
+import kova_selfhost::abi
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::image
+
+const TABLE_WORD: u64 = 8
+
+// The plan's tables are the first witnesses; a test image's table of
+// roots follows them.
+fn (b: mut NativeBackend)->bind_witnesses(p: core::Plan) {
+    b.bindings->open(core::BindingSpace.Witnesses)
+    let count: u32 = p.witness_count()
+    for k in 0..<count {
+        b.bindings->add(core::BindingSpace.Witnesses, core::witness_scope(), p.witness_name(k))
+    }
+    b.inputs.witnesses = count
+}
+
+// Release lowering of interface pairs is not ported: an optimised image
+// with witness tables refuses whole rather than risk a wrong binary.
+fn witness_gap(p: core::Plan, settings: NativeSettings) !NativeFault {
+    if p.witness_count() != 0 && settings.optimise != null {
+        return NativeFault.Refused{
+            row: STARTUP,
+            reason: "interface witnesses in an optimised image",
+        }
+    }
+}
+
+// Table `k`, then the adapters its slots name. No ordinal addresses an
+// adapter, so each is named in the copies space, opened again here.
+fn (w: mut NativePipeline)->compile_witness(
+    m: checked::Module,
+    settings: NativeSettings,
+    k: u32,
+    out: mut ImageBuild,
+) !NativeFault {
+    let slots: List<?core::WitnessSlot> = w.plan.witness_words(m, k)
+    let table: !image::WireError = witness_table(mut out.out, w.plan.witness_name(k), slots[0..])
+    if table.error != null {
+        return NativeFault.PackWire{ fault: table.error }
+    }
+    w.native.bindings->open(core::BindingSpace.Copies)
+    for slot in 0..<w.plan.witness_method_count(k) {
+        let shape: ?u32 = w.plan.witness_method_shape(k, slot)
+        if shape == null {
+            continue
+        }
+        let row = u32(w.native.bindings.count(core::BindingSpace.Copies))
+        w.native.bindings->add(
+            core::BindingSpace.Copies,
+            core::witness_method_scope(),
+            w.plan.witness_method_name(k, slot),
+        )
+        let lowered: !core::LowerFault = w.lower->lower_witness_method(
+            m,
+            w.plan,
+            k,
+            slot,
+            settings.body_settings(),
+        )
+        if lowered.error != null {
+            return NativeFault.Lower{ row: row, fault: lowered.error }
+        }
+        let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, shape)
+        // The adapter's ABI is the slot's; its direct callee can transport.
+        let rewritten: bool = w.lower->transport_to(w.plan, null, mut w.physical)
+        w.native.inputs.rules.after_pass = false
+        let graph: core::Graph
+        if rewritten {
+            graph = w.physical
+        } else {
+            graph = w.lower.verified_graph()
+        }
+        let compiled: !NativeFault = w.native->compile_body(
+            graph,
+            w.lower.payload_rows(),
+            w.lower.call_prototypes(),
+            core::SlotArrayLayouts.for_graph(m, w.plan, graph),
+            id,
+            core::BindingSpace.Copies,
+            row,
+            null,
+            mut out,
+        )
+        if rewritten {
+            w.physical->reset()
+        }
+        if compiled.error != null {
+            return compiled.error
+        }
+    }
+}
+
+// A read-only table of words, each the address of a slot's name.
+fn witness_table(
+    packet: mut image::Packet<image::Image>,
+    name: []u8,
+    slots: []?core::WitnessSlot,
+) !image::WireError {
+    if slots.len() > usize(u32.MAX) / 8 {
+        return image::WireError.TooLarge
+    }
+    let bytes: List<u8> = List<u8>.filled(slots.len() * 8, 0)
+    let data: image::Span = try packet->append_bytes(bytes)
+    let table: image::Name = try packet->name(core::witness_scope(), name)
+    var symbols = List<image::Symbol>.new()
+    symbols->push(
+        image::Symbol{
+            linkage: image::Linkage.Global{
+                definition: image::Definition{
+                    name: table,
+                    range: image::Range{ section: 0, size: u64(data.len), .. },
+                },
+            },
+            ..
+        },
+    )
+    var fixups = List<image::Fixup>.new()
+    for i, slot in slots {
+        if slot == null {
+            continue
+        }
+        let target: image::Name = try packet->name(slot.scope, slot.spelling)
+        fixups->push(
+            image::Fixup{
+                section: 0,
+                offset: u64(i) * TABLE_WORD,
+                symbol: u32(symbols.len()),
+                kind: abi::X86Fixup.Abs64.tag(),
+                ..
+            },
+        )
+        symbols->push(image::Symbol{ linkage: image::Linkage.Imported{ name: target }, .. })
+    }
+    let section = image::Section{
+        permissions: image::Permissions.ReadOnly,
+        alignment_log: 3,
+        bytes: data,
+        ..
+    }
+    try packet.rows->append_fragment([section], symbols, fixups, [], false)
+}

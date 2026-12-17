@@ -787,6 +787,16 @@ fn (w: mut BodyLowering)->read_binding(
         _ => {}
     }
     if layout != w.cells[usize(i)].layout {
+        // A place binding holds its value's address, which `selected`
+        // followed: a read of the value is a snapshot of those bytes.
+        let held: ?Layout = w->value_layout(m, plan, fact.source, checked::Mode.Value)
+        if (
+            (stored.mode == checked::Mode.ReadPlace || stored.mode == checked::Mode.WritePlace)
+            && w.cells[usize(i)].layout == Layout.Address{ stored: fact.source }
+            && held == layout
+        ) {
+            return try w->snapshot(m, plan, ty, layout, source, false)
+        }
         return Form.Aggregate.unsupported()
     }
     return try w->snapshot(m, plan, ty, layout, source, true)
@@ -1019,22 +1029,41 @@ fn (w: mut BodyLowering)->record_field(
         return null
     }
     let fact: checked::ValueRow = try value_of(m.bodies, body, occurrence)
-    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
-    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    var ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    var layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
         return Form.Layout.unsupported()
+    }
+    // A borrowed literal constructs a fresh backing object; a view of it
+    // is that object's address.
+    let data: bool = ty.mode == checked::Mode.Value || ty.mode == checked::Mode.Copy
+    let backing: bool = layout.is_address()
+    if backing {
+        if layout != Layout.Address{ stored: ty.source } {
+            return Form.Aggregate.unsupported()
+        }
+        ty = value_mode(ty)
+        layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null {
+            return Form.Layout.unsupported()
+        }
     }
     match layout {
         Layout.Object => {}
         _ => return Form.Aggregate.unsupported()
     }
-    let output: ?ValueId = w.result_arm_target(occurrence)
+    let output: ?ValueId
+    if data {
+        output = w.result_arm_target(occurrence)
+    } else {
+        output = null
+    }
     let home: ValueId = output ?? w->reserve(ty, layout)
     let extent: Extent = layout.extent()
     // A release record writes each byte once: zero padding between its
     // fields, and each scalar widened over the padding after it, so a word
     // is one store.
-    let split: bool = output != null || (arm == null && plan.split_record_init)
+    let split: bool = output != null || (arm == null && plan.split_record_init && data)
     let padding: Padding
     if output == null {
         padding = Padding.Preserve
@@ -1121,6 +1150,16 @@ fn (w: mut BodyLowering)->record_field(
         }
     }
     w.fields->keep_first(usize(base))
+    if backing {
+        return try w->finish_expression(
+            m,
+            body,
+            mut cursor,
+            occurrence,
+            plan,
+            Repr.Place{ address: home },
+        )
+    }
     let v = Repr.Object{
         address: home,
         reusable: output == null && plain_object(m, plan, ty, layout),
