@@ -1278,6 +1278,10 @@ fn (w: mut BodyWorkspace)->walk(
                     w.refused = "an iterator parameter other than a read-only scalar"
                     return BodyError.OutsideSlice
                 }
+                if input.types.written_capability(ty, source) == "std::Capability" {
+                    w.refused = "a user parameter naming the sealed `std::Capability` type"
+                    return BodyError.OutsideSlice
+                }
                 let written: ?ast::Mode = input.signature_mode(f, i)
                 let handle: bool = input.c_handle_row(ty) != null
                 let network: bool = input.net_type(ty) != null
@@ -1304,60 +1308,18 @@ fn (w: mut BodyWorkspace)->walk(
                     }
                     mode = ParamMode.Own
                 }
-                let cap: ?String = input.types.capability(ty)
-                // A blank borrow needs a formal slot but no local reads.
-                let blank_record: bool = (
-                    mode == ParamMode.Borrow
-                    && param.name.text(source) == "_"
-                    && input.record_row(ty) != null
-                )
-                let borrowed_text_run: bool = (
-                    mode == ParamMode.Borrow && input.types.buffer_item(ty) == checked::STRING
-                )
-                let borrowed_file: bool = (
-                    mode == ParamMode.Borrow && input.types.file_handle(ty) != null
-                )
-                // Modes control access to a binding, not its storage type.
-                // The statements and operand checks enforce the mode on each use.
+                // A read-only formal binds the resolved signature type, whether
+                // or not every operation on that type is ported. It borrows the
+                // caller's value: binding it needs no local copy or cleanup.
+                // Writes still need a supported place and storage path.
                 if (
-                    !input.local_type(ty)
-                    && !handle
-                    && !borrowed_file
-                    && !network
-                    && !http
-                    && !blank_record
-                    && !borrowed_text_run
-                    && !(mode != ParamMode.Borrow && input.copyable_buffer(ty))
-                    && !(mode == ParamMode.Borrow && input.types.channel_kind(ty) != null)
-                    && !input.types.integer_type(ty)
-                    && input.function_type(ty) == null
-                    && input.enum_row(ty, true) == null
-                    && !input.match_formal(ty)
-                    && input.interface_of(ty) == null
-                    && !(
-                        mode == ParamMode.Borrow
-                        && (
-                            input.interface_bound(ty) != null
-                            || (ty.depth() <= 1 && input.types.unconstrained_param(ty.base()))
-                        )
-                    )
-                    && !input.loop_run(ty)
-                    && !input.types.scalar_array_tree(ty)
-                    && input.types.mutex_info(ty) == null
-                    && !(mode == ParamMode.Own && input.optional_parts(ty))
-                    && !(mode == ParamMode.Borrow && input.borrowed_owner_run(ty))
-                    && ty != checked::STRING
-                    && (cap == null || cap == "std::Capability")
+                    mode == ParamMode.Mut
+                    && !input.writable_formal_storage(ty, handle, network, http)
                 ) {
-                    if mode == ParamMode.Mut {
-                        w.refused = "storage of a writable parameter of ${diag::an(input.type_text(ty))}"
-                        return BodyError.OutsideSlice
-                    }
-                    if mode != ParamMode.Borrow || input.process_type(ty) == null {
-                        w.refused = "a parameter of a type other than an integer, a `bool`, a function type, a `String`, `std::Io`, `std::Cpu`, an enum with at most one scalar per variant, an interface of the file, a supported slice, array or `List`, a record of plain data or that moves, or a raw pointer of the slice"
-                        return BodyError.OutsideSlice
-                    }
-                    // Read the receiver type for diagnostics without sealing facts for its storage.
+                    w.refused = "storage of a writable parameter of ${diag::an(input.type_text(ty))}"
+                    return BodyError.OutsideSlice
+                }
+                if mode == ParamMode.Borrow && input.process_type(ty) != null {
                     w->note_fact_gap("a borrowed process parameter")
                 }
                 if input.types.channel_kind(ty) != null {
@@ -1367,10 +1329,10 @@ fn (w: mut BodyWorkspace)->walk(
                     }
                     w->note_fact_gap("a borrowed channel or endpoint")
                 }
-                if borrowed_text_run {
+                if mode == ParamMode.Borrow && input.types.buffer_item(ty) == checked::STRING {
                     // Check reads of the parameter without sealing storage facts for its elements.
                     w->note_fact_gap("a borrowed collection of strings")
-                } else if borrowed_file {
+                } else if mode == ParamMode.Borrow && input.types.file_handle(ty) != null {
                     w->note_fact_gap("a borrowed standard file handle")
                 } else if network {
                     w->note_fact_gap("a standard network parameter")
@@ -3811,6 +3773,31 @@ fn (w: mut BodyWorkspace)->check_local_name(
             )
         }
     }
+}
+
+/// Formals that the writable-place checks can store through.
+fn (input: BodyInput).writable_formal_storage(
+    ty: checked::Type,
+    handle: bool,
+    network: bool,
+    http: bool,
+) bool {
+    let cap: ?String = input.types.capability(ty)
+    return (
+        input.local_type(ty)
+        || handle
+        || network
+        || http
+        || input.copyable_buffer(ty)
+        || input.types.integer_type(ty)
+        || input.function_type(ty) != null
+        || input.enum_row(ty, true) != null
+        || input.match_formal(ty)
+        || input.loop_run(ty)
+        || input.types.scalar_array_tree(ty)
+        || input.types.mutex_info(ty) != null
+        || (cap != null && cap != "std::Capability")
+    )
 }
 
 /// Declare a parameter or a local even if its name breaks a rule, so its uses
