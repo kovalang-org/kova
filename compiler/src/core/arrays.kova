@@ -9,17 +9,22 @@ fn (t: mut Types)->lower_run(
     mode: checked::Mode,
 ) ?RunLayout {
     let decl: ?checked::TypeDecl = declaration(m, source)
-    if decl == null || (decl.array == null && decl.slice == null) {
+    if source != checked::STRING && (decl == null || (decl.array == null && decl.list == null)) {
         return null
     }
-    if decl.array != null && t->extent(m, source) == null {
-        return null
-    }
-    let slice: ?checked::Type = decl.slice
-    if slice != null {
-        // A slice stores no inline items, so realising its carrier alone
-        // does not realise those items for the stride calculation.
-        t->extent(m, slice)
+    if decl != null {
+        if decl.slice == null && t->extent(m, source) == null {
+            return null
+        }
+        // A descriptor stores no inline items. Realise them before asking
+        // for the stride, even if the descriptor alone is already laid out.
+        let slice: ?checked::Type = decl.slice
+        let list: ?ListShape!PlanFault = t.plan.list_shape(m, source)
+        if slice != null {
+            t->extent(m, slice)
+        } else if list.error == null && list != null {
+            t->extent(m, list.item.source.base())
+        }
     }
     let run: ?RunLayout!PlanFault = t.plan.run_layout(
         m,
@@ -528,41 +533,4 @@ fn (w: mut BodyLowering)->run_items(run: RunLayout, base: ValueId) ValueId {
     }
     let at: ValueId = w->item_address(base, run.items_offset)
     return w->read(Lane.Ptr, at)
-}
-
-fn (w: mut BodyLowering)->array_view(
-    m: checked::Module,
-    body: Lowered,
-    cursor: mut Cursor,
-    plan: BodyPlan,
-    at: checked::OccId,
-    run: RunLayout,
-    value: Repr,
-) Repr!LowerFault {
-    let base: ?ValueId = value.address()
-    if base == null {
-        return LowerFault.BadFacts
-    }
-    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
-    let dest: ?RunLayout = w.types->lower_run(m, fact.source, fact.mode)
-    if dest == null || dest.inline_count != null || dest.item.source != run.item.source {
-        return Form.Array.unsupported()
-    }
-    let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
-    if layout == null {
-        return Form.Array.unsupported()
-    }
-    let count: ValueId = w->run_count(run, base)
-    let home: ValueId
-    if w.graph.compact_copies {
-        home = w.graph->storage(layout.extent().size, layout.extent().alignment)
-    } else {
-        home = w->reserve(checked::ValueType{ source: fact.source, mode: fact.mode }, layout)
-    }
-    let items_at: ValueId = w->item_address(home, dest.items_offset)
-    w->write(items_at, base)
-    let count_at: ValueId = w->item_address(home, dest.count_offset)
-    w->write(count_at, count)
-    try w->finish_expression(m.bodies, body, mut cursor, at, plan)
-    return array_repr(home, false, false)
 }

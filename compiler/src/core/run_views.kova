@@ -1,0 +1,156 @@
+//! Views over existing item storage: produce a slice or string descriptor
+//! without copying the items, with a bounds check for an explicit range.
+
+import kova_selfhost::checked
+
+fn (w: mut BodyLowering)->run_view(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    at: checked::OccId,
+    run: RunLayout,
+    value: Repr,
+) Repr!LowerFault {
+    let base: ?ValueId = value.address()
+    if base == null {
+        return LowerFault.BadFacts
+    }
+    let items: ValueId = w->run_items(run, base)
+    let count: ValueId = w->run_count(run, base)
+    let fact: checked::ValueRow = try value_of(m.bodies, body, at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let view: Repr = try w->descriptor_view(m, plan, ty, run, items, count)
+    try w->finish_expression(m.bodies, body, mut cursor, at, plan)
+    return view
+}
+
+/// The base, then the written start and end, each evaluated once before
+/// reading the descriptor or checking the written range.
+struct RunSlice {
+    at: checked::OccId,
+    slice: checked::Slicing,
+    run: RunLayout,
+    base: ?ValueId = null,
+    start: ?ValueId = null,
+    end: ?ValueId = null,
+}
+
+fn (w: mut BodyLowering)->slice_turn(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    plan: BodyPlan,
+    turn: RunSlice,
+    value: Repr,
+) ?Repr!LowerFault {
+    var step: RunSlice = turn
+    if turn.base == null {
+        let base: ?ValueId = value.address()
+        if base == null {
+            return LowerFault.BadFacts
+        }
+        step.base = base
+        if turn.slice.start != null {
+            w.frames->push(LowerFrame.RunSlice{ turn: step })
+            w.frames->push(LowerFrame.Expr{ expr: turn.slice.start, place: false })
+            return null
+        }
+    } else if turn.slice.start != null && turn.start == null {
+        step.start = try value.lane()
+    } else {
+        step.end = try value.lane()
+    }
+    if turn.slice.end != null && step.end == null {
+        w.frames->push(LowerFrame.RunSlice{ turn: step })
+        w.frames->push(LowerFrame.Expr{ expr: turn.slice.end, place: false })
+        return null
+    }
+    let base: ?ValueId = step.base
+    if base == null {
+        return LowerFault.BadFacts
+    }
+    var items: ValueId = w->run_items(turn.run, base)
+    var count: ValueId = w->run_count(turn.run, base)
+    let start: ?ValueId = step.start
+    let end: ?ValueId = step.end
+    if start != null || end != null {
+        let stop: ValueId
+        if end != null && turn.slice.inclusive {
+            let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+            stop = w->arithmetic(WORD, Arithmetic.Add, [end, one])
+        } else {
+            stop = end ?? count
+        }
+        let bounds = SliceCheck{
+            count: count,
+            start: start,
+            end: end,
+            stop: stop,
+            inclusive: turn.slice.inclusive,
+        }
+        w->check(m.bodies, Predicate.Slice{ bounds: bounds }, turn.slice.loc)
+        count = stop
+        if start != null {
+            let stride: ?u32 = turn.run.stride
+            if stride == null {
+                return Form.Array.unsupported()
+            }
+            count = w->arithmetic(WORD, Arithmetic.Sub, [stop, start])
+            items = w->offset_item(items, start, stride)
+        }
+    }
+    let fact: checked::ValueRow = try value_of(m.bodies, body, turn.at)
+    let ty = checked::ValueType{ source: fact.source, mode: fact.mode }
+    let view: Repr = try w->descriptor_view(m, plan, ty, turn.run, items, count)
+    try w->finish_expression(m.bodies, body, mut cursor, turn.at, plan)
+    return view
+}
+
+fn (w: mut BodyLowering)->descriptor_view(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+    run: RunLayout,
+    items: ValueId,
+    count: ValueId,
+) Repr!LowerFault {
+    let dest: ?RunLayout = w.types->lower_run(m, ty.source, ty.mode)
+    if (
+        dest == null
+        || dest.inline_count != null
+        || dest.item.source != run.item.source
+        || dest.item.mode != run.item.mode
+    ) {
+        return Form.Array.unsupported()
+    }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Array.unsupported()
+    }
+    let home: ValueId
+    var pointer: ValueId = items
+    if ty.source == checked::STRING {
+        if !string_view(ty) || ty.mode == checked::Mode.Value {
+            return Form.Array.unsupported()
+        }
+        home = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
+        w->zero_bytes(home, STRING_EXTENT)
+        let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        let nonempty: ValueId = w.graph->emit(
+            Lane.Bool,
+            Op.Compare{ kind: Comparison.Ne, pair: [count, zero] },
+        )
+        let empty: ValueId = w->text_address([])
+        pointer = w.graph->emit(Lane.Ptr, Op.Select{ cond: nonempty, yes: items, no: empty })
+    } else if w.graph.compact_copies {
+        home = w.graph->storage(layout.extent().size, layout.extent().alignment)
+    } else {
+        home = w->reserve(ty, layout)
+    }
+    let items_at: ValueId = w->item_address(home, dest.items_offset)
+    w->write(items_at, pointer)
+    let count_at: ValueId = w->item_address(home, dest.count_offset)
+    w->write(count_at, count)
+    return array_repr(home, false, false)
+}

@@ -35,26 +35,67 @@ fn first_difference(want: []u8, got: []u8) ?usize {
     return at
 }
 
-/// `fragments-I.kfr` beside `mir-I-N.ksm`.
-fn fragments_path(path: String) ?String {
-    let bytes: []u8 = path
-    var slash: usize = 0
-    for k in 0..<bytes.len() {
-        if bytes[k] == 47 {
-            slash = k + 1
+struct Witness {
+    path: String,
+    image_path: String,
+    ordinal: u32,
+    required_constants: ?usize,
+}
+
+/// Sort each image's witnesses by emission ordinal, not by lexical path.
+fn witnesses(paths: []String) List<Witness> {
+    var out = List<Witness>.new()
+    var start: usize = 0
+    var required: ?usize = null
+    for path in paths {
+        if path.starts_with("--ordered-constants=") {
+            required = usize.parse(path.trim_prefix("--ordered-constants="))
+            if required == null || required == 0 {
+                panic("expected a positive constant count")
+            }
+            continue
         }
+        let slash: ?std::Cut = path.cut_last("/")
+        let name: String
+        let dir: String
+        if slash == null {
+            name = path
+            dir = ""
+        } else {
+            name = slash.after
+            dir = "${slash.before}/"
+        }
+        let ids: ?std::Cut = name.trim_prefix("mir-").trim_suffix(".ksm").cut("-")
+        if !name.starts_with("mir-") || !name.ends_with(".ksm") || ids == null {
+            panic("expected mir-I-N.ksm, got ${path}")
+        }
+        let ordinal: ?u32 = u32.parse(ids.after)
+        if u32.parse(ids.before) == null || ordinal == null {
+            panic("invalid image or emission ordinal in ${path}")
+        }
+        let image_path = "${dir}fragments-${ids.before}.kfr"
+        if out.len() != 0 && image_path != out[start].image_path {
+            out[start..]->sort_by(Witness.emitted_before)
+            start = out.len()
+        }
+        if start < out.len() && required != out[start].required_constants {
+            panic("ordered constants must be requested for the whole image")
+        }
+        out->push(
+            Witness{
+                path: path.clone(),
+                image_path: own image_path,
+                ordinal: ordinal,
+                required_constants: required,
+            },
+        )
     }
-    let name: []u8 = bytes[slash..]
-    if name.len() < 9 || name[0] != 109 || name[1] != 105 || name[2] != 114 || name[3] != 45 {
-        return null
-    }
-    var end: usize = 4
-    for end < name.len() && name[end] != 45 {
-        end += 1
-    }
-    let dir = String.over(bytes[0..<slash])
-    let index = String.over(name[4..<end])
-    return "${dir}fragments-${index}.kfr"
+    out[start..]->sort_by(Witness.emitted_before)
+    return out
+}
+
+fn (a: Witness).emitted_before(b: Witness) bool {
+    return a.ordinal < b.ordinal
 }
 
 const OP_NAMES: [66]String = [
@@ -223,6 +264,8 @@ struct ImageRows {
     bytes: List<List<u8>> = List<List<u8>>.new(),
     symbols: List<String> = List<String>.new(),
     matched: List<bool> = List<bool>.new(),
+    constants: List<usize> = List<usize>.new(),
+    required_constants: ?usize = null,
 }
 
 fn encoded_fragment(packet: image::Packet<image::Image>, fragment: u32) List<u8> {
@@ -233,7 +276,7 @@ fn encoded_fragment(packet: image::Packet<image::Image>, fragment: u32) List<u8>
     return bytes
 }
 
-fn ImageRows.read(path: String, io: std::Io) ImageRows!std::IoError {
+fn ImageRows.read(path: String, required_constants: ?usize, io: std::Io) ImageRows!std::IoError {
     let text: String = try load(path, io)
     let raw: []u8 = text
     if raw.len() < 4 || raw[0] != 75 || raw[1] != 70 || raw[2] != 82 || raw[3] != 1 {
@@ -251,11 +294,13 @@ fn ImageRows.read(path: String, io: std::Io) ImageRows!std::IoError {
     let count: usize = packet.rows.fragments().len()
     var ordered = List<List<u8>>.new()
     var names = List<String>.new()
+    var constants = List<usize>.new()
     ordered->reserve(count)
     names->reserve(count)
     for i in 0..<count {
         ordered->push(encoded_fragment(packet, u32(i)))
         var defined = ""
+        var constant = false
         for symbol in packet.rows.symbols(packet.rows.fragments()[i]) {
             let name: image::Name
             match symbol.linkage {
@@ -266,6 +311,10 @@ fn ImageRows.read(path: String, io: std::Io) ImageRows!std::IoError {
             let scope = String.over(packet.bytes(name.scope))
             let spelling = String.over(packet.bytes(name.spelling))
             defined->append(" ${scope}:${spelling}")
+            constant = constant || scope == "core constant"
+        }
+        if constant {
+            constants->push(i)
         }
         if defined == "" {
             defined = " (no named definitions)"
@@ -277,6 +326,8 @@ fn ImageRows.read(path: String, io: std::Io) ImageRows!std::IoError {
         bytes: own ordered,
         symbols: own names,
         matched: List<bool>.filled(count, false),
+        constants: own constants,
+        required_constants: required_constants,
     }
 }
 
@@ -305,7 +356,50 @@ fn (run: mut ImageRows)->compare(bytes: []u8, counts: mut Counts) bool {
     return false
 }
 
-/// `emit_slice receipt [--require OP,...] FILE.ksm...`: one line per witness, the operations
+/// Finish the image's pool once, after the last body. Partial captures can
+/// only prove membership; a required pool compares the whole ordered run.
+fn (run: mut ImageRows)->finish_image(
+    pool: mir::Constants,
+    out: mut image::Packet<image::Image>,
+    counts: mut Counts,
+    io: std::Io,
+) !std::IoError {
+    if run.path == "" {
+        return
+    }
+    let first: usize = out.rows.fragments().len()
+    pool.fragments(mut out)
+    let produced: usize = out.rows.fragments().len() - first
+    let required: ?usize = run.required_constants
+    if required != null && (produced != required || run.constants.len() != required) {
+        panic("${run.path}: expected ${required} ordered constants, recorded ${run.constants.len()}, emitted ${produced}")
+    }
+    for k in 0..<produced {
+        let bytes: List<u8> = encoded_fragment(out, u32(first + k))
+        if required == null {
+            run->compare(bytes, mut counts)
+        } else {
+            let row: usize = run.constants[k]
+            let at: ?usize = first_difference(run.bytes[row], bytes)
+            if at != null {
+                panic("${run.path}: ordered constant ${k} (image row ${row}) differs at byte ${at}")
+            }
+            run.matched[row] = true
+            counts.matched += 1
+        }
+    }
+    if required != null {
+        for i in 0..<run.matched.len() {
+            if !run.matched[i] {
+                panic("${run.path}: missing witness for image row ${i}, symbols:${run.symbols[i]}")
+            }
+        }
+        try stdout::print("${run.path}: ${produced} ordered constants equal\n", io)
+    }
+    try run.report_skipped(io)
+}
+
+/// `emit_slice receipt [--require OP,...] [--ordered-constants=N] FILE.ksm...`: one line per witness, the operations
 /// the witnesses exercised, then the counts of expected, matched, skipped
 /// and unmatched witnesses and of the image fragment rows they reach; fails
 /// if a witness or a produced row is unmatched.
@@ -318,7 +412,7 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         first = 2
     }
     if args.len() <= first || args[1] != "receipt" {
-        panic("usage: emit_slice receipt [--require OP,...] FILE.ksm...")
+        panic("usage: emit_slice receipt [--require OP,...] [--ordered-constants=N] FILE.ksm...")
     }
     var fixture = core::BackendFixture.new()
     var selector = mir::Selector.new()
@@ -333,18 +427,16 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
     var rows = Counts{ .. }
     var current = ImageRows{ .. }
     var images = Set<String>.new()
-    for k in first..<args.len() {
-        let path: String = args[k]
-        let kfr: ?String = fragments_path(path)
-        if kfr != null && kfr != current.path {
-            if images.contains(kfr) {
-                panic("group the selection fixtures for ${kfr} together")
-            }
-            images->add(kfr.clone())
-            try current.report_skipped(io)
-            current = try ImageRows.read(kfr, io)
-            rows.expected += current.bytes.len()
-        }
+    var pool = mir::Constants.new(0)
+    var out = image::Packet<image::Image>.new(image::Image.new())
+    var last: ?u32 = null
+    let inputs: List<Witness> = witnesses(args[first..])
+    if inputs.len() == 0 {
+        panic("no selection fixtures")
+    }
+    for witness in inputs {
+        let path: String = witness.path
+        let kfr: String = witness.image_path
         bodies.expected += 1
         let read: ?core::FixtureError = fixture->read(try load(path, io)).error
         if read != null {
@@ -358,6 +450,25 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         } else {
             isa = mir::Isa.X8664
         }
+        if fixture.ordinal != witness.ordinal {
+            panic("emission ordinal disagrees with ${path}")
+        }
+        if kfr != current.path {
+            if images.contains(kfr) {
+                panic("group the selection fixtures for ${kfr} together")
+            }
+            images->add(kfr.clone())
+            try current->finish_image(pool, mut out, mut rows, io)
+            current = try ImageRows.read(kfr, witness.required_constants, io)
+            rows.expected += current.bytes.len()
+            pool = mir::Constants.new(pointer_fixup(isa))
+            out = image::Packet<image::Image>.new(image::Image.new())
+            last = null
+        }
+        if last == witness.ordinal {
+            panic("duplicate emission ordinal in ${path}")
+        }
+        last = witness.ordinal
         let options = mir::Options.of(
             fixture.release,
             fixture.direct_code,
@@ -380,9 +491,6 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         } else {
             mode = mir::Mode.Fast
         }
-        // The image's pointer fixup: `abs64`.
-        var pool = mir::Constants.new(pointer_fixup(isa))
-        var out = image::Packet<image::Image>.new(image::Image.new())
         let emitted: u32!mir::EmitError
         if isa == mir::Isa.X8664 {
             emitted = emitter->x86_fragment(
@@ -464,27 +572,8 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
         } else {
             bodies.unmatched += 1
         }
-        let constants_from = u32(out.rows.fragments().len())
-        pool.fragments(mut out)
-        let produced: usize = out.rows.fragments().len()
-        // Membership, not order: the build, not the body emitter, places each fragment.
-        var found: usize = 0
-        let total: usize
-        if kfr != null {
-            total = current.bytes.len()
-            if current->compare(encoded, mut rows) {
-                found += 1
-            }
-            for f in usize(constants_from)..<produced {
-                let constant: List<u8> = encoded_fragment(out, u32(f))
-                if current->compare(constant, mut rows) {
-                    found += 1
-                }
-            }
-        } else {
-            total = 0
-        }
-        let detail = "${String.over(fixture.text(fixture.spelling))}: ${func.insts.len()} instructions, ${want.len()} bytes; ${produced - usize(constants_from)} constants; ${found} of ${produced} produced rows in ${total} image rows"
+        current->compare(encoded, mut rows)
+        let detail = "${String.over(fixture.text(fixture.spelling))}: ${func.insts.len()} instructions, ${want.len()} bytes"
         if differs == null {
             try stdout::print("${path}: fragment equal (${detail})\n", io)
         } else {
@@ -495,7 +584,7 @@ fn receipt(args: []String, io: std::Io) !std::IoError {
             )
         }
     }
-    try current.report_skipped(io)
+    try current->finish_image(pool, mut out, mut rows, io)
     var covered = ""
     var missing = ""
     for k in 0..<seen.len() {

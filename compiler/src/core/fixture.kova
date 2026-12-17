@@ -59,6 +59,7 @@ fn (r: mut Reader)->pair(bytes: []u8) [2]ValueId {
 
 struct Writer {
     bytes: List<u8> = List<u8>.new(),
+    omit_entry_bindings: bool = false,
 }
 
 fn (w: mut Writer)->word(value: u32) {
@@ -119,6 +120,7 @@ struct Fixture {
     layouts: RecordedLayouts = RecordedLayouts{ .. },
     // The recorded verifier section, written back as recorded.
     section: List<u8> = List<u8>.new(),
+    entry_bindings: List<usize> = List<usize>.new(),
 }
 
 fn (r: mut Reader)->lane(bytes: []u8) Lane {
@@ -489,7 +491,9 @@ fn (w: mut Writer)->op(row: Op, payloads: Payloads, f: Fixture) {
         }
         Op.EntryAddr => {
             w->word(13)
-            w->word(row.ordinal)
+            if !w.omit_entry_bindings {
+                w->word(row.ordinal)
+            }
         }
         Op.CallIndirect => {
             w->word(14)
@@ -536,7 +540,9 @@ fn (w: mut Writer)->op(row: Op, payloads: Payloads, f: Fixture) {
         Op.Call => {
             w->word(22)
             let call: CallRow = payloads.call(row.call)
-            w->word(call.callee)
+            if !w.omit_entry_bindings {
+                w->word(call.callee)
+            }
             w->values(payloads, call.args)
             w->maybe_site(payloads, call.site)
         }
@@ -976,8 +982,23 @@ fn (f: mut Fixture)->read_stage(bytes: []u8, pre: Fixture) {
     f.section->append(section)
 }
 
-/// The graph rows that begin every graph frame's part.
+/// The entry prototype is a length-prefixed verifier input between the
+/// signature lanes and the graph itself.
+struct EntryAbiSpan {
+    start: usize,
+    end: usize,
+}
+
 fn (f: mut Fixture)->read_rows(bytes: []u8, r: mut Reader) {
+    f->read_rows_spans(bytes, mut r, false)
+}
+
+/// The graph rows that begin every graph frame's part.
+fn (f: mut Fixture)->read_rows_spans(
+    bytes: []u8,
+    r: mut Reader,
+    find_entry_bindings: bool,
+) EntryAbiSpan {
     f.g->reset()
     f.payloads->reset()
     reset_column(mut f.results, 4)
@@ -986,12 +1007,15 @@ fn (f: mut Fixture)->read_rows(bytes: []u8, r: mut Reader) {
     f.inputs->reset()
     f.layouts->reset()
     reset_column(mut f.section, 1)
+    reset_column(mut f.entry_bindings, 8)
     f.sig = Signature{ inputs: r->word(bytes), result: r->maybe_lane(bytes) }
     let returns: u32 = r->word(bytes)
     for _ in 0..<returns {
         f.results->push(r->lane(bytes))
     }
+    let abi_start: usize = r.at
     r->prototype(bytes, mut f)  // prototype zero is the entry ABI
+    let abi_end: usize = r.at
     f.g.sanitizer = r->sanitizer(bytes)
     f.g.trace = r->trace(bytes, mut f.payloads)
     f.g.checked = r->flag(bytes)
@@ -1019,7 +1043,14 @@ fn (f: mut Fixture)->read_rows(bytes: []u8, r: mut Reader) {
     }
     for i in 0..<insts {
         let result: ?Id<ValueKey> = r->maybe_id<ValueKey>(bytes)
+        let operand: usize = r.at + 4
         let op: Op = r->op(bytes, mut f)
+        if find_entry_bindings {
+            match op {
+                Op.Call, Op.EntryAddr => f.entry_bindings->push(operand)
+                _ => {}
+            }
+        }
         f.g.insts[i] = Inst{ result: result, op: op }
     }
     f.g.live_insts = insts
@@ -1073,6 +1104,7 @@ fn (f: mut Fixture)->read_rows(bytes: []u8, r: mut Reader) {
         let site: SiteId = r->site(bytes, mut f.payloads)
         f.g->add_access(AccessLine{ inst: inst, site: site })
     }
+    return EntryAbiSpan{ start: abi_start, end: abi_end }
 }
 
 fn (w: mut Writer)->graph(g: Graph, payloads: Payloads, f: Fixture) {
@@ -1082,13 +1114,21 @@ fn (w: mut Writer)->graph(g: Graph, payloads: Payloads, f: Fixture) {
 
 /// A graph frame's rows without the verifier inputs: a later stage's part.
 fn (w: mut Writer)->graph_rows(g: Graph, payloads: Payloads, f: Fixture) {
-    w->word(f.sig.inputs)
-    w->maybe_lane(f.sig.result)
-    w->word(u32(f.results.len()))
-    for result in f.results {
+    w->signature(f.sig, f.results[0..<f.results.len()])
+    w->prototype(f, 0)
+    w->graph_body(g, payloads, f)
+}
+
+fn (w: mut Writer)->signature(sig: Signature, results: []Lane) {
+    w->word(sig.inputs)
+    w->maybe_lane(sig.result)
+    w->word(u32(results.len()))
+    for result in results {
         w->lane(result)
     }
-    w->prototype(f, 0)
+}
+
+fn (w: mut Writer)->graph_body(g: Graph, payloads: Payloads, f: Fixture) {
     w->sanitizer(g.sanitizer)
     w->trace(g.trace, payloads)
     w->flag(g.checked)
@@ -1469,22 +1509,22 @@ fn frame_graph(frame: []u8) []u8 in frame {
     return frame[head.at..<(head.at + graph_size)]
 }
 
-/// How a lowered graph's frame compares with the recorded one.
+/// How a lowered graph and its index compare with the recorded rows.
 pub struct FrameComparison {
     /// The recorded fixture has a frame for this lane and ordinal.
     pub found: bool = false,
     /// Bytes compared, and the first offset where they differ.
     pub bytes: usize = 0,
     pub first: ?usize = null,
-    /// The frame written from the lowered graph.
+    /// Just the compared bytes, not a replayable frame.
     pub written: List<u8> = List<u8>.new(),
 }
 
-/// Compare the frame `ordinal` of `lane` in a graph fixture (`rows`) with
-/// the frame written from a lowered graph, its signature, payloads and
-/// verified index. The ABI prototypes are Plan's output, not lowering's, so
-/// they are taken from the recorded frame.
-pub fn compare_frame(
+/// Compare lowering's signature lanes, graph and verified index. The entry
+/// ABI and the trailing verifier inputs belong to earlier stages; neither
+/// enters the comparison. A caller that used recorded entry bindings can
+/// exclude exactly those words too. No operation's ABI comes from the expected frame.
+pub fn compare_lowered_graph(
     rows: []u8,
     lane: u32,
     ordinal: u32,
@@ -1492,38 +1532,74 @@ pub fn compare_frame(
     sig: Signature,
     payloads: Payloads,
     ix: Index,
+    call_prototypes: Prototypes,
+    omit_entry_bindings: bool,
 ) FrameComparison {
-    var out = FrameComparison{ .. }
     let recorded: ?[]u8 = find_frame(rows, lane, ordinal)
     if recorded == null {
-        return out
+        return FrameComparison{ .. }
     }
-    out.found = true
-    var f = Fixture{ .. }
-    f->read(frame_graph(recorded))
-    f.sig = sig
-    f.results->clear()
-    var w = Writer{ .. }
-    w->word(0)
-    w->word(lane)
-    w->word(ordinal)
-    w->word(0)
-    w->word(0)
-    w->graph(g, payloads, f)
-    w->patch(16, w.bytes.len() - 20)
+    let graph: []u8 = frame_graph(recorded)
+    var r = Reader{ .. }
+    var decoded = Fixture{ .. }
+    let entry: EntryAbiSpan = decoded->read_rows_spans(graph, mut r, omit_entry_bindings)
+
+    var w = Writer{ omit_entry_bindings: omit_entry_bindings, .. }
+    w->signature(sig, [])
+    // A call-site prototype is part of the operation, not the entry ABI.
+    // Encode it from the lowerer's own shape rows.
+    var produced = Fixture{ .. }
+    for k in 0..<call_prototypes.rows.len() {
+        let abi: List<u8> = call_prototypes.native_shape_words(u32(k))
+        let span: Run<u8> = produced.abi_bytes->add(abi[4..])
+        produced.prototypes->push(span)
+    }
+    w->graph_body(g, payloads, produced)
     w->index_rows(ix)
-    w->patch(0, w.bytes.len() - 4)
     let mine: []u8 = w.bytes[0..<w.bytes.len()]
-    out.bytes = mine.len()
-    for i in 0..<mine.len() {
-        if i >= recorded.len() || mine[i] != recorded[i] {
-            out.first = i
-            break
+    var matched: usize = 0
+    let signature: []u8 = graph[0..<entry.start]
+    let omitted: []usize = decoded.entry_bindings[0..<decoded.entry_bindings.len()]
+    let index: []u8 = recorded[(20 + graph.len())..]
+    let first: ?usize
+    if (
+        !match_bytes(mine, signature, mut matched)
+        || !match_graph_body(mine, graph, entry.end, r.at, omitted, mut matched)
+        || !match_bytes(mine, index, mut matched)
+        || matched != mine.len()
+    ) {
+        first = matched
+    } else {
+        first = null
+    }
+    return FrameComparison{ found: true, bytes: mine.len(), first: first, written: own w.bytes }
+}
+
+fn match_graph_body(
+    actual: []u8,
+    recorded: []u8,
+    start: usize,
+    end: usize,
+    omitted: []usize,
+    matched: mut usize,
+) bool {
+    var at: usize = start
+    for word in omitted {
+        if !match_bytes(actual, recorded[at..<word], mut matched) {
+            return false
         }
+        at = word + 4
     }
-    if out.first == null && mine.len() != recorded.len() {
-        out.first = mine.len()
+    return match_bytes(actual, recorded[at..<end], mut matched)
+}
+
+/// Compare the next expected span without constructing a new concatenation.
+fn match_bytes(actual: []u8, expected: []u8, at: mut usize) bool {
+    for byte in expected {
+        if at >= actual.len() || actual[at] != byte {
+            return false
+        }
+        at.* = at + 1
     }
-    out.written = own w.bytes
-    return out
+    return true
 }

@@ -69,7 +69,7 @@ pub enum Form implements std::Equality {
     /// A record shape not lowered here: a variant's field, a box, a
     /// borrowed literal.
     Aggregate,
-    /// A value of a type with no layout here: a string, an optional or a
+    /// A value of a type with no layout here: an optional or a
     /// result, or a type the image does not declare.
     Layout,
     /// A result the caller passes a home for.
@@ -367,7 +367,14 @@ enum LowerFrame {
     ArrayItems {
         state: ArrayInit,
     },
-    ArrayView {
+    RunLength {
+        occurrence: checked::OccId,
+        run: RunLayout,
+    },
+    RunSlice {
+        turn: RunSlice,
+    },
+    RunView {
         occurrence: checked::OccId,
         run: RunLayout,
     },
@@ -809,8 +816,18 @@ fn (w: mut BodyLowering)->resume(
             )
         }
         LowerFrame.ArrayItems => return try w->array_next(m, body, mut cursor, plan, frame.state, v)
-        LowerFrame.ArrayView => {
-            return try w->array_view(m, body, mut cursor, plan, frame.occurrence, frame.run, v)
+        LowerFrame.RunLength => {
+            let base: ?ValueId = v.address()
+            if base == null {
+                return LowerFault.BadFacts
+            }
+            let length: ValueId = w->run_count(frame.run, base)
+            try w->finish_expression(b, body, mut cursor, frame.occurrence, plan)
+            return Repr.Lane{ value: length }
+        }
+        LowerFrame.RunSlice => return try w->slice_turn(m, body, mut cursor, plan, frame.turn, v)
+        LowerFrame.RunView => {
+            return try w->run_view(m, body, mut cursor, plan, frame.occurrence, frame.run, v)
         }
         LowerFrame.ArrayFill => {
             return try w->array_fill(m, body, mut cursor, plan, frame.occurrence, v)
@@ -904,6 +921,68 @@ fn (w: mut BodyLowering)->expression(
         checked::ExprKind.ArrayLit => {
             return try w->array_literal(m, body, mut cursor, plan, at, node, expr, place)
         }
+        checked::ExprKind.String => {
+            let v: Repr = w->text_literal(b.text(node.kind.text))
+            try w->finish_expression(b, body, mut cursor, at, plan)
+            return v
+        }
+        checked::ExprKind.StrLen => {
+            let child = checked::OccId{ index: cursor.next }
+            let input: checked::ValueRow = try value_of(b, body, child)
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null {
+                return Form.Array.unsupported()
+            }
+            let in_place: bool = try w->place_read(m, body, plan, child)
+            w.frames->push(LowerFrame.RunLength{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
+            return null
+        }
+        checked::ExprKind.StrSlice, checked::ExprKind.ListSlice => {
+            let slice: checked::Slicing
+            let kind: checked::ExprKind = node.kind
+            match kind {
+                checked::ExprKind.StrSlice => slice = kind.slice
+                checked::ExprKind.ListSlice => slice = kind.slice
+                _ => return LowerFault.BadFacts
+            }
+            let input: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: cursor.next },
+            )
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null {
+                return Form.Array.unsupported()
+            }
+            w.frames->push(
+                LowerFrame.RunSlice{ turn: RunSlice{ at: at, slice: slice, run: run, .. } },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: slice.object, place: false })
+            return null
+        }
+        checked::ExprKind.StrBytes, checked::ExprKind.BytesStr, checked::ExprKind.AsSlice => {
+            let operand: checked::ExprId
+            let kind: checked::ExprKind = node.kind
+            match kind {
+                checked::ExprKind.StrBytes => operand = kind.operand
+                checked::ExprKind.BytesStr => operand = kind.operand
+                checked::ExprKind.AsSlice => operand = kind.operand
+                _ => return LowerFault.BadFacts
+            }
+            let input: checked::ValueRow = try value_of(
+                b,
+                body,
+                checked::OccId{ index: cursor.next },
+            )
+            let run: ?RunLayout = w.types->lower_run(m, input.source, input.mode)
+            if run == null {
+                return Form.Array.unsupported()
+            }
+            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.Expr{ expr: operand, place: false })
+            return null
+        }
         checked::ExprKind.ArraySlice => {
             let child = checked::OccId{ index: cursor.next }
             let input: checked::ValueRow = try value_of(b, body, child)
@@ -912,7 +991,7 @@ fn (w: mut BodyLowering)->expression(
                 return Form.Array.unsupported()
             }
             let in_place: bool = try w->run_place(m, body, child)
-            w.frames->push(LowerFrame.ArrayView{ occurrence: at, run: run })
+            w.frames->push(LowerFrame.RunView{ occurrence: at, run: run })
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: in_place })
             return null
         }
