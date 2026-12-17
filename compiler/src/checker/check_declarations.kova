@@ -695,15 +695,9 @@ fn constant_needs_package_scope(
 ) bool {
     let src: diag::Source = units[usize(file)].src
     let name: String = c.name.text(src)
-    let written: ?ast::Name = c.type_name
-    let local_reads: bool
-    if written != null {
-        let text: String = written.text(src)
-        let t: ?checked::Type = checked::Type.from_name(text)
-        local_reads = text == "String" || (t != null && scalar(t))
-    } else {
-        local_reads = false
-    }
+    // Every constant a file works out is copied to its siblings' tables,
+    // whatever its type.
+    let local_reads: bool = c.type_name != null
     for k, u in units {
         if k == usize(file) || !u.src.text.contains(name) {
             continue
@@ -2218,12 +2212,10 @@ fn seed_constants(
     dest: mut Constants,
 ) ?CrossConstant {
     for read in reads {
-        let name: String = read.name.text(units[read.read_in].src)
-        let value: ?Constant = sibling_constant(constants, name, read)
-        if value == null {
+        let source: ?Constants = constants.get(read.declared_in)
+        if source == null || !dest->take_sibling(source, units[read.read_in].src, read.name, true) {
             return read
         }
-        dest->put_sibling(name, own value)
     }
     return null
 }
@@ -2262,42 +2254,6 @@ fn (w: BodyWorkspace).read_text_constant(
     )
 }
 
-// A sibling needs the folded value and its type, not the declaration's
-// AST or any record payload tied to the original file.
-fn sibling_constant(constants: Map<usize, Constants>, name: String, read: CrossConstant) ?Constant {
-    let source: ?Constants = constants.get(read.declared_in)
-    if source == null {
-        return null
-    }
-    let slot: ?u32 = source.find(name)
-    if slot == null || source.rows[usize(slot)].state != ConstState.Checked {
-        return null
-    }
-    let folded: Constant = source.rows[usize(slot)]
-    let t: checked::Type = folded.type
-    if !scalar(t) && t != checked::ERR && t != checked::STRING {
-        return null
-    }
-    return Constant{
-        name: read.name,
-        written: ast::ExprRef{ index: 0 },
-        type: t,
-        value: folded.value,
-        text: folded.text.clone(),
-        state: ConstState.Checked,
-        public: folded.public,
-        read_by_constant: folded.read_by_constant || read.initializer,
-        ..
-    }
-}
-
-fn (dest: mut Constants)->put_sibling(name: String, value: own Constant) {
-    if dest.find(name) == null {
-        dest.by_name->put(name.clone(), u32(dest.rows.len()))
-        dest.rows->push(own value)
-    }
-}
-
 fn share_body_constants(
     units: []Unit,
     reads: []CrossConstant,
@@ -2307,12 +2263,11 @@ fn share_body_constants(
         if read.initializer {
             continue
         }
-        let name: String = read.name.text(units[read.read_in].src)
-        let value: ?Constant = sibling_constant(constants, name, read)
-        if value != null {
-            var dest: Constants = constants->remove(read.read_in) ?? Constants{ .. }
-            dest->put_sibling(name, own value)
-            constants->put(read.read_in, own dest)
+        var dest: Constants = constants->remove(read.read_in) ?? Constants{ .. }
+        let source: ?Constants = constants.get(read.declared_in)
+        if source != null {
+            dest->take_sibling(source, units[read.read_in].src, read.name, false)
         }
+        constants->put(read.read_in, own dest)
     }
 }

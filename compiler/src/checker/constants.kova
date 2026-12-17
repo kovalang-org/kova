@@ -30,8 +30,9 @@ pub struct Constant {
     pub type: checked::Type,
     pub value: checked::Int128 = checked::Int128{ .. },
     text: ?String = null,
-    // Folded fields of a plain record, independent of the scratch checked rows.
-    record: ?u32 = null,
+    // The root of its folded value in `Constants.parts`, for an array or a
+    // record.
+    folded: ?u32 = null,
     // Location of the constructor of an empty `List` constant.
     empty_at: ?u32 = null,
     pub state: ConstState = ConstState.Unchecked,
@@ -43,19 +44,17 @@ pub struct Constant {
     pub read_by_constant: bool = false,
 }
 
-struct ConstantRecord {
-    loc: checked::Loc,
-    first_field: usize,
-}
-
 // The file's constants in declaration order, and the ones being worked
 // out, innermost last.
 pub struct Constants {
     pub rows: List<Constant> = List<Constant>.new(),
     by_name: Map<String, u32> = Map<String, u32>.new(),
     stack: List<u32> = List<u32>.new(),
-    records: List<ConstantRecord> = List<ConstantRecord>.new(),
-    fields: List<checked::Int128> = List<checked::Int128>.new(),
+    // The folded values of array and record constants (see `ConstPart`).
+    parts: List<ConstPart> = List<ConstPart>.new(),
+    kids: List<u32> = List<u32>.new(),
+    // The root part of each installed constant read, by its slot.
+    installed: Map<u32, u32> = Map<u32, u32>.new(),
     // Reads create separate literal nodes, sharing the constant's item run within one job.
     read_fields: Map<u32, checked::ExprRun> = Map<u32, checked::ExprRun>.new(),
     // The constants the current top-level check has started.
@@ -68,7 +67,8 @@ pub fn (c: Constants).find(name: String) ?u32 {
 }
 
 // The constants `file` declares, each with the type written on its name:
-// an integer type, `bool`, a scalar `List` or a plain record of scalars.
+// an integer type, `bool`, `String`, a scalar `List`, a plain record or an
+// array of those.
 fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Constants {
     var out = Constants{ .. }
     for d in file.decls {
@@ -89,12 +89,17 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
                     row.why = "a constant with no type written"
                 } else {
                     let text: String = written.text(src)
-                    let t: ?checked::Type = input->constant_type(src, text)
+                    let t: ?checked::Type = input->constant_type(
+                        src,
+                        text,
+                        file.arena,
+                        d.value.value,
+                    )
                     if t != null {
                         row.type = t
                     } else {
                         row.state = ConstState.Refused
-                        row.why = "a constant of a type other than an integer, `bool`, a scalar `List` or a plain record of scalars"
+                        row.why = "a constant of a type other than an integer, `bool`, `String`, a scalar `List`, a plain record or an array of those"
                     }
                 }
                 if out.by_name.get(name) == null {
@@ -124,7 +129,15 @@ fn Constants.of(file: ast::File, src: diag::Source, input: mut BodyInput) Consta
     return out
 }
 
-fn (input: mut BodyInput)->constant_type(src: diag::Source, text: String) ?checked::Type {
+fn (input: mut BodyInput)->constant_type(
+    src: diag::Source,
+    text: String,
+    arena: ast::Arena,
+    value: ast::ExprRef,
+) ?checked::Type {
+    if text.starts_with("[") {
+        return input->constant_array_type(src, text, arena, value)
+    }
     if text == "String" {
         return checked::STRING
     }
@@ -135,7 +148,7 @@ fn (input: mut BodyInput)->constant_type(src: diag::Source, text: String) ?check
     let alias: ?u32!BodyError = input.written_alias(src, text)
     if alias.error == null && alias != null {
         let t: ?checked::Type = input.alias_targets.get(alias)
-        if t != null && (scalar(t) || input.types.scalar_list(t) || input.constant_record(src, t)) {
+        if t != null && (input.types.scalar_list(t) || input.constant_value_type(src, t)) {
             return t
         }
         return null
@@ -143,6 +156,23 @@ fn (input: mut BodyInput)->constant_type(src: diag::Source, text: String) ?check
     let list: ?checked::Type!BodyError = input.types->local_list_type(text)
     if list.error == null && list != null {
         return list
+    }
+    let named: ?u32!RowError = input.type_names.type_index(
+        input.types.installed(),
+        input.modules,
+        src,
+        input.scope,
+        text,
+    )
+    if named.error != null || named == null {
+        return null
+    }
+    let t: checked::Type = checked::Type.of_named(named)
+    if input.types->demand_type(t) == checked::ERR {
+        return null
+    }
+    if input.constant_enum(src, t) {
+        return t
     }
     return input.constant_record_type(src, text)
 }
@@ -231,10 +261,38 @@ fn (w: mut BodyWorkspace)->run_constant(
         if value != null {
             let v: checked::ExprId = value
             value = null
-            value = try w->give(mut out, src, arena, mut input, frame, v, mut diags)
+            // An array literal's items are turns of the body's array runs.
+            match frame {
+                CheckFrame.ArrayRun => {
+                    value = try w->array_item_ready(
+                        mut out,
+                        src,
+                        arena,
+                        mut input,
+                        frame.run,
+                        v,
+                        mut diags,
+                    )
+                }
+                _ => value = try w->give(mut out, src, arena, mut input, frame, v, mut diags)
+            }
             continue
         }
-        value = try w->start(mut out, src, arena, mut input, frame, mut diags)
+        match frame {
+            CheckFrame.RunLiteral => {
+                value = try w->start_array_run(
+                    mut out,
+                    src,
+                    arena,
+                    mut input,
+                    frame.node,
+                    frame.want,
+                    frame.borrowed,
+                    mut diags,
+                )
+            }
+            _ => value = try w->start(mut out, src, arena, mut input, frame, mut diags)
+        }
     }
 }
 
@@ -265,6 +323,17 @@ fn (w: mut BodyWorkspace)->begin_constant(
         return
     }
     w.frames->push(CheckFrame.ConstEnd{ k: k, errors: diags.items.len() })
+    let literal: ast::ExprRef = written.strip_parens(arena)
+    if input.types.array_item(t) != null && is_array_lit(arena, literal) {
+        w.frames->push(
+            CheckFrame.RunLiteral{
+                node: literal,
+                want: ArrayRunWant.Array{ type: t },
+                borrowed: false,
+            },
+        )
+        return
+    }
     w.frames->push(CheckFrame.Expr{ node: written, hint: t, cond: false })
 }
 
@@ -374,22 +443,13 @@ fn (w: mut BodyWorkspace)->end_constant(
         return
     }
     match kind {
-        checked::ExprKind.StructLit => {
-            let first: usize = w.constants.fields.len()
-            let items: []checked::ExprId = out.item_run(kind.fields)
-            for item in items {
-                let value: ?checked::Int128 = w->fold_scalar(out, src, item, mut diags)
-                if value != null {
-                    w.constants.fields->push(value)
-                }
-            }
-            if w.constants.fields.len() == first + items.len() {
-                w.constants.rows[usize(k)].record = u32(w.constants.records.len())
-                w.constants.records->push(ConstantRecord{ loc: kind.loc, first_field: first })
+        checked::ExprKind.StructLit, checked::ExprKind.ArrayLit, checked::ExprKind.Variant => {
+            let root: ?u32 = try w->fold_part(out, src, v, mut diags)
+            if root != null {
+                w.constants.rows[usize(k)].folded = root
                 w->end_with(k, declared, checked::Int128{ .. })
                 return
             }
-            w.constants.fields->keep_first(first)
         }
         _ => {
             let value: ?checked::Int128 = w->fold_scalar(out, src, v, mut diags)
@@ -568,6 +628,29 @@ fn (w: mut BodyWorkspace)->const_form(
                 if !kind.value || !input.installed_constant_named(src, kind.module, kind.name) {
                     w.refused = "a constant's value of a form outside the slice"
                     return BodyError.OutsideSlice
+                }
+            }
+            ast::ExprKind.Field => {
+                if (
+                    kind.colons
+                    || kind.arrow != null
+                    || input.named_enum(src, arena, kind.object) == null
+                ) {
+                    w.refused = "a field read in a constant other than an enum's variant"
+                    return BodyError.OutsideSlice
+                }
+            }
+            ast::ExprKind.ArrayLit => {
+                let items: []ast::ExprRef = arena.operands.get(kind.items)
+                let item: checked::Type = input.types.array_item(part.want) ?? checked::ERR
+                pending->push(
+                    FormPart{ e: null, want: checked::ERR, resume: part.resume, errors: errors },
+                )
+                var i: usize = items.len()
+                for i > 0 {
+                    i -= 1
+                    let resume: usize = pending.len()
+                    pending->push(FormPart{ e: items[i], want: item, resume: resume, .. })
                 }
             }
             ast::ExprKind.StructLit => {

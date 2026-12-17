@@ -1,0 +1,663 @@
+// The folded value of a constant that is an array or a record: a tree of
+// parts kept with the file's constants, independent of the checked rows the
+// value was checked in. A body reads it as the literal it stands for, made
+// once per body; a sibling file's table takes a copy of the tree.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::lexer
+
+// One part of a folded constant. The parts of an array or a record are the
+// `count` entries of `Constants.kids` from `first`.
+enum ConstPart {
+    // An integer, or a `bool` as 0 or 1.
+    Scalar {
+        type: checked::Type,
+        bits: checked::Int128,
+    },
+    Text {
+        bytes: String,
+    },
+    Array {
+        type: checked::Type,
+        first: u32,
+        count: u32,
+    },
+    // A variant of an enum with no fields.
+    Variant {
+        type: checked::Type,
+        index: u32,
+    },
+    // `file`, `line` and `col` are where its literal was written.
+    Record {
+        type: checked::Type,
+        first: u32,
+        count: u32,
+        file: String,
+        line: u32,
+        col: u32,
+        in_std: bool,
+    },
+}
+
+// Whether a constant can be of type `t`: an integer, `bool`, `String`, an
+// array of those or of plain records, or a plain record (see
+// `constant_record`), each of them nested in the others.
+fn (input: BodyInput).constant_value_type(src: diag::Source, t: checked::Type) bool {
+    if scalar(t) || t == checked::STRING {
+        return true
+    }
+    let item: ?checked::Type = input.types.array_item(t)
+    if item != null {
+        return input.constant_value_type(src, item)
+    }
+    return input.constant_record(src, t) || input.constant_enum(src, t)
+}
+
+// Whether `t` is an enum of the package, visible from `src`, none of whose
+// variants has fields.
+fn (input: BodyInput).constant_enum(src: diag::Source, t: checked::Type) bool {
+    let i: ?u32 = input.enum_row(t, false)
+    if i == null || !input.types.is_plain(t) {
+        return false
+    }
+    let row: TypeRow = input.types.row(i)
+    if row.in_test_file && !is_test_file(src.name) {
+        return false
+    }
+    return row.public || input.sees_module(src, row.src)
+}
+
+// The enum `e`, a name, names, as `Op` in `Op.Add`.
+fn (input: BodyInput).named_enum(
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+) ?checked::Type {
+    let kind: ast::ExprKind = arena.expr(e).kind
+    match kind {
+        ast::ExprKind.Name => {
+            let name: String = src.spelling(kind.text)
+            if !ast::is_type_shaped(name) {
+                return null
+            }
+            let found: ?u32!RowError = input.type_names.type_index(
+                input.types.installed(),
+                input.modules,
+                src,
+                input.scope,
+                name,
+            )
+            if found.error != null || found == null {
+                return null
+            }
+            let t: checked::Type = checked::Type.of_named(found)
+            if !input.constant_enum(src, t) {
+                return null
+            }
+            return t
+        }
+        _ => return null
+    }
+}
+
+// `[n]T` or `[_]T` written for a constant whose value is `value`: `_` is the
+// number of items of the literal it is.
+fn (input: mut BodyInput)->constant_array_type(
+    src: diag::Source,
+    text: String,
+    arena: ast::Arena,
+    value: ast::ExprRef,
+) ?checked::Type {
+    let close: ?usize = text.index_of("]")
+    if !text.starts_with("[") || close == null || close <= 1 {
+        return null
+    }
+    let length: String = text[1..<close]
+    let literal: ast::ExprRef = value.strip_parens(arena)
+    let count: u64
+    if length == "_" {
+        if !is_array_lit(arena, literal) {
+            return null
+        }
+        count = u64(array_run_items(arena, literal).len())
+    } else {
+        let parsed: lexer::IntLiteral = lexer::parse_int(length)
+        match parsed {
+            lexer::IntLiteral.Value => count = parsed.value
+            _ => return null
+        }
+    }
+    // An oversized array has its size diagnostic where it is first used.
+    if count > 65536 {
+        return null
+    }
+    var inner: ast::ExprRef = literal
+    if is_array_lit(arena, literal) && array_run_items(arena, literal).len() != 0 {
+        inner = array_run_items(arena, literal)[0]
+    }
+    let item: ?checked::Type = input->constant_type(src, text[(close + 1)..], arena, inner)
+    if item == null {
+        return null
+    }
+    let t: checked::Type = input.types->array(count, item)
+    if input.types.damaged() != null {
+        return null
+    }
+    return t
+}
+
+// Fold `v`, the checked value of an array or record constant, into parts:
+// the root's index, or null when a part is no constant's form (reported,
+// or `w.refused` set when it is outside the slice).
+fn (w: mut BodyWorkspace)->fold_part(
+    out: checked::Bodies,
+    src: diag::Source,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?u32!BodyError {
+    let node: checked::Expr = out.expr(v)
+    let kind: checked::ExprKind = node.kind
+    match kind {
+        checked::ExprKind.ArrayLit => {
+            let items: []checked::ExprId = out.item_run(kind.items)
+            let first: ?u32 = try w->fold_kids(out, src, items, mut diags)
+            if first == null {
+                return null
+            }
+            return w->add_part(
+                ConstPart.Array{ type: node.type, first: first, count: u32(items.len()) },
+            )
+        }
+        checked::ExprKind.StructLit => {
+            if kind.view || kind.borrowed {
+                w.refused = "a constant record literal of a view"
+                return BodyError.OutsideSlice
+            }
+            let items: []checked::ExprId = out.item_run(kind.fields)
+            let first: ?u32 = try w->fold_kids(out, src, items, mut diags)
+            if first == null {
+                return null
+            }
+            let loc: checked::Loc = kind.loc
+            return w->add_part(
+                ConstPart.Record{
+                    type: node.type,
+                    first: first,
+                    count: u32(items.len()),
+                    file: String.over(out.text(loc.file)).clone(),
+                    line: loc.line,
+                    col: loc.col,
+                    in_std: loc.in_std,
+                },
+            )
+        }
+        checked::ExprKind.String => {
+            return w->add_part(ConstPart.Text{ bytes: String.over(out.text(kind.text)).clone() })
+        }
+        checked::ExprKind.Variant => {
+            if kind.fields.count != 0 || kind.borrowed {
+                w.refused = "a constant variant with fields"
+                return BodyError.OutsideSlice
+            }
+            return w->add_part(ConstPart.Variant{ type: node.type, index: kind.index })
+        }
+        _ => {}
+    }
+    if !scalar(node.type) {
+        w.refused = "a part of a constant's value other than an integer, `bool`, `String`, array or record"
+        return BodyError.OutsideSlice
+    }
+    let bits: ?checked::Int128 = w->fold_scalar(out, src, v, mut diags)
+    if bits == null {
+        return null
+    }
+    return w->add_part(ConstPart.Scalar{ type: node.type, bits: bits })
+}
+
+// Fold each of `items`, then lay their roots side by side: the first's
+// index in `kids`.
+fn (w: mut BodyWorkspace)->fold_kids(
+    out: checked::Bodies,
+    src: diag::Source,
+    items: []checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?u32!BodyError {
+    var roots = List<u32>.new()
+    var failed = false
+    for item in items {
+        let root: ?u32 = try w->fold_part(out, src, item, mut diags)
+        if root == null {
+            failed = true
+        } else {
+            roots->push(root)
+        }
+    }
+    if failed {
+        return null
+    }
+    let first = u32(w.constants.kids.len())
+    for root in roots {
+        w.constants.kids->push(root)
+    }
+    return first
+}
+
+fn (w: mut BodyWorkspace)->add_part(part: own ConstPart) u32 {
+    w.constants.parts->push(own part)
+    return u32(w.constants.parts.len() - 1)
+}
+
+// The read of constant `k`, folded to parts at `root`: the literal it
+// stands for, whose items are made once per body. An array is read as
+// constant storage, which the image lays out once.
+fn (w: mut BodyWorkspace)->read_folded(
+    out: mut checked::Bodies,
+    k: u32,
+    root: u32,
+) checked::ExprId {
+    var run: ?checked::ExprRun = w.constants.read_fields.get(k)
+    if run == null {
+        run = w.constants.made_kids(mut out, root)
+        w.constants.read_fields->put(k, run)
+    }
+    let made: checked::Expr = w.constants.made_part(mut out, root, run)
+    if w.constants.parts[usize(root)].is_folded_array() {
+        var read: checked::Expr = made
+        read.constant_array = true
+        return out->add_expr(read)
+    }
+    return out->add_expr(made)
+}
+
+fn (part: ConstPart).is_folded_array() bool {
+    match part {
+        ConstPart.Array => return true
+        _ => return false
+    }
+}
+
+// The checked items of an array or record part; none for another.
+fn (c: Constants).made_kids(out: mut checked::Bodies, at: u32) checked::ExprRun {
+    let part: ConstPart = c.parts[usize(at)]
+    var first: u32 = 0
+    var count: u32 = 0
+    match part {
+        ConstPart.Array => {
+            first = part.first
+            count = part.count
+        }
+        ConstPart.Record => {
+            first = part.first
+            count = part.count
+        }
+        _ => {}
+    }
+    var items = List<checked::ExprId>.new()
+    for i in first..<(first + count) {
+        let kid: u32 = c.kids[usize(i)]
+        let run: checked::ExprRun = c.made_kids(mut out, kid)
+        let made: checked::Expr = c.made_part(mut out, kid, run)
+        items->push(out->add_expr(made))
+    }
+    return out->add_items(items)
+}
+
+// The checked row of part `at`, of items `run` when it has some.
+fn (c: Constants).made_part(
+    out: mut checked::Bodies,
+    at: u32,
+    run: checked::ExprRun,
+) checked::Expr {
+    let part: ConstPart = c.parts[usize(at)]
+    match part {
+        ConstPart.Scalar => {
+            let kind: checked::ExprKind
+            if part.type == checked::BOOL {
+                kind = checked::ExprKind.Bool{ value: part.bits.low != 0 }
+            } else {
+                kind = checked::ExprKind.Int{ value: part.bits }
+            }
+            return checked::Expr{ type: part.type, kind: kind, .. }
+        }
+        ConstPart.Text => {
+            return checked::Expr{
+                type: checked::STRING,
+                kind: checked::ExprKind.String{ text: out->intern(part.bytes) },
+                intent: checked::Intent{ static_string: true, .. },
+                ..
+            }
+        }
+        ConstPart.Array => {
+            return checked::Expr{
+                type: part.type,
+                kind: checked::ExprKind.ArrayLit{ items: run },
+                ..
+            }
+        }
+        ConstPart.Variant => {
+            return checked::Expr{
+                type: part.type,
+                kind: checked::ExprKind.Variant{
+                    index: part.index,
+                    fields: checked::ExprRun{ .. },
+                    loc: null,
+                    borrowed: false,
+                },
+                ..
+            }
+        }
+        ConstPart.Record => {
+            let loc = checked::Loc{
+                file: out->intern(part.file),
+                line: part.line,
+                col: part.col,
+                in_std: part.in_std,
+            }
+            return checked::Expr{
+                type: part.type,
+                kind: checked::ExprKind.StructLit{
+                    fields: run,
+                    loc: loc,
+                    view: false,
+                    borrowed: false,
+                },
+                ..
+            }
+        }
+    }
+}
+
+// A copy into `dest` of part `at` of `from` and those under it: the copy's
+// index.
+fn (dest: mut Constants)->copy_part(from: Constants, at: u32) u32 {
+    let part: ConstPart = from.parts[usize(at)]
+    let copied: ConstPart
+    match part {
+        ConstPart.Scalar => copied = ConstPart.Scalar{ type: part.type, bits: part.bits }
+        ConstPart.Text => copied = ConstPart.Text{ bytes: part.bytes.clone() }
+        ConstPart.Variant => copied = ConstPart.Variant{ type: part.type, index: part.index }
+        ConstPart.Array => {
+            copied = ConstPart.Array{
+                type: part.type,
+                first: dest->copy_kids(from, part.first, part.count),
+                count: part.count,
+            }
+        }
+        ConstPart.Record => {
+            copied = ConstPart.Record{
+                type: part.type,
+                first: dest->copy_kids(from, part.first, part.count),
+                count: part.count,
+                file: part.file.clone(),
+                line: part.line,
+                col: part.col,
+                in_std: part.in_std,
+            }
+        }
+    }
+    dest.parts->push(own copied)
+    return u32(dest.parts.len() - 1)
+}
+
+fn (dest: mut Constants)->copy_kids(from: Constants, first: u32, count: u32) u32 {
+    var roots = List<u32>.new()
+    for i in first..<(first + count) {
+        roots->push(dest->copy_part(from, from.kids[usize(i)]))
+    }
+    let at = u32(dest.kids.len())
+    for root in roots {
+        dest.kids->push(root)
+    }
+    return at
+}
+
+// A copy into this table of `name`, read at `read` in `src`, as a sibling
+// file of the same module worked it out: false when that file has no such
+// constant. One outside the slice stays outside it here: its read refuses.
+fn (dest: mut Constants)->take_sibling(
+    source: Constants,
+    src: diag::Source,
+    read: ast::Name,
+    initializer: bool,
+) bool {
+    let name: String = read.text(src)
+    let slot: ?u32 = source.find(name)
+    if slot == null {
+        return false
+    }
+    let from: Constant = source.rows[usize(slot)]
+    if from.state != ConstState.Checked && from.state != ConstState.Refused {
+        return false
+    }
+    if initializer && from.state != ConstState.Checked {
+        return false
+    }
+    if dest.find(name) != null {
+        return true
+    }
+    if from.empty_at != null && initializer {
+        return false
+    }
+    let state: ConstState
+    let why: String
+    if from.empty_at != null {
+        // Its constructor's place is in the other file.
+        state = ConstState.Refused
+        why = "an empty `List` constant of a sibling file"
+    } else {
+        state = from.state
+        why = from.why.clone()
+    }
+    let folded: ?u32
+    let root: ?u32 = from.folded
+    if root != null {
+        folded = dest->copy_part(source, root)
+    } else {
+        folded = null
+    }
+    dest.by_name->put(name.clone(), u32(dest.rows.len()))
+    dest.rows->push(
+        Constant{
+            name: read,
+            written: ast::ExprRef{ index: 0 },
+            type: from.type,
+            value: from.value,
+            text: from.text.clone(),
+            folded: folded,
+            state: state,
+            why: own why,
+            public: from.public,
+            read_by_constant: from.read_by_constant || initializer,
+            ..
+        },
+    )
+    return true
+}
+
+// `read_fields` keys of installed constants, apart from the file's own.
+const INSTALLED_READ: u32 = 0x80000000
+
+// The read of the installed constant at `slot`, whose folded checked object
+// is at `offset` among the prefix's `objects`: an array or record, folded
+// into this file's parts the first time. Null when its object holds a part
+// other than an integer, `bool`, `String`, array or record.
+fn (w: mut BodyWorkspace)->installed_folded(
+    out: mut checked::Bodies,
+    types: TypeStore,
+    objects: []u8,
+    slot: u32,
+    offset: u32,
+    t: checked::Type,
+) ?checked::ExprId {
+    var root: ?u32 = w.constants.installed.get(slot)
+    if root == null {
+        let parts: usize = w.constants.parts.len()
+        let kids: usize = w.constants.kids.len()
+        root = w.constants->installed_part(types, objects, offset, t)
+        if root == null {
+            w.constants.parts->keep_first(parts)
+            w.constants.kids->keep_first(kids)
+            return null
+        }
+        w.constants.installed->put(slot, root)
+    }
+    return w->read_folded(mut out, INSTALLED_READ | slot, root)
+}
+
+// The part of the checked object at `offset`, of type `t`, and those under
+// it; null where it is no such part or its object doesn't read.
+fn (c: mut Constants)->installed_part(
+    types: TypeStore,
+    objects: []u8,
+    offset: u32,
+    t: checked::Type,
+) ?u32 {
+    let row: []u8!RowError = object_at(objects, [], offset, row_kind("checked.Expr"))
+    if row.error != null {
+        return null
+    }
+    var at = In{ form: RefForm.Image, .. }
+    let read: ?ConstPart!RowError = c->installed_kind(types, objects, row, mut at, t)
+    if read.error != null || read == null {
+        return null
+    }
+    c.parts->push(own read)
+    return u32(c.parts.len() - 1)
+}
+
+fn (c: mut Constants)->installed_kind(
+    types: TypeStore,
+    objects: []u8,
+    row: []u8,
+    at: mut In,
+    t: checked::Type,
+) ?ConstPart!RowError {
+    if try at->type(row) != t {
+        return null
+    }
+    match try at->byte(row) {
+        0 => {
+            if !t.is_int() {
+                return null
+            }
+            let low: u64 = try at->wide(row)
+            let high: u64 = try at->wide(row)
+            return ConstPart.Scalar{ type: t, bits: checked::Int128{ low: low, high: high } }
+        }
+        1 => {
+            if t != checked::STRING {
+                return null
+            }
+            return ConstPart.Text{ bytes: try at->text(row) }
+        }
+        25 => {
+            if t != checked::BOOL {
+                return null
+            }
+            let bit: u64
+            if try at->flag(row) {
+                bit = 1
+            } else {
+                bit = 0
+            }
+            return ConstPart.Scalar{ type: t, bits: checked::Int128.of_u64(bit) }
+        }
+        12 => {
+            let first: ?u32 = try c->installed_items(types, objects, row, mut at, t, false)
+            if first == null {
+                return null
+            }
+            let count: u32 = u32(c.kids.len()) - first
+            return ConstPart.Array{ type: t, first: first, count: count }
+        }
+        42 => {
+            let first: ?u32 = try c->installed_items(types, objects, row, mut at, t, true)
+            if first == null {
+                return null
+            }
+            let count: u32 = u32(c.kids.len()) - first
+            let file: String = try at->text(row)
+            let line: u32 = try at->word(row)
+            let col: u32 = try at->word(row)
+            let in_std: bool = try at->flag(row)
+            if try at->flag(row) || try at->flag(row) {
+                // A view or a borrowed record is no constant's value.
+                return null
+            }
+            return ConstPart.Record{
+                type: t,
+                first: first,
+                count: count,
+                file: own file,
+                line: line,
+                col: col,
+                in_std: in_std,
+            }
+        }
+        _ => return null
+    }
+}
+
+// The items of an installed array `t`, or the fields of a record `t`: a
+// count, then each one's object, folded side by side in `kids`.
+fn (c: mut Constants)->installed_items(
+    types: TypeStore,
+    objects: []u8,
+    row: []u8,
+    at: mut In,
+    t: checked::Type,
+    record: bool,
+) ?u32!RowError {
+    let n: u32 = try at->word(row)
+    var wants = List<checked::Type>.new()
+    let i: ?u32 = t.named_index()
+    if i == null || !types.holds(i) {
+        return null
+    }
+    if record {
+        let fields: []Field = types.row(i).fields
+        if usize(n) != fields.len() || types.row(i).variants != null {
+            return null
+        }
+        for f in fields {
+            wants->push(f.type)
+        }
+    } else {
+        let item: ?checked::Type = types.array_item(t)
+        if item == null || u64(n) != (types.row(i).array ?? 0) {
+            return null
+        }
+        for _ in 0..<n {
+            wants->push(item)
+        }
+    }
+    var offsets = List<u32>.new()
+    for _ in 0..<n {
+        offsets->push(try at->word(row))
+    }
+    var roots = List<u32>.new()
+    for k, offset in offsets {
+        let root: ?u32 = c->installed_part(types, objects, offset, wants[k])
+        if root == null {
+            return null
+        }
+        roots->push(root)
+    }
+    let first = u32(c.kids.len())
+    for root in roots {
+        c.kids->push(root)
+    }
+    return first
+}
+
+// The number of items of `e`, an array literal, which a constant's `[_]`
+// stands for; null for another value.
+fn literal_length(arena: ast::Arena, e: ast::ExprRef) ?u64 {
+    let x: ast::ExprRef = e.strip_parens(arena)
+    if !is_array_lit(arena, x) {
+        return null
+    }
+    return u64(array_run_items(arena, x).len())
+}
