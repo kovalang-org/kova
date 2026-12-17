@@ -119,7 +119,7 @@ fn (w: mut BodyLowering)->call_turn(
         let row: checked::Boundary = rows[usize(next)]
         if (
             row.role != checked::BoundaryRole.Argument
-            || (row.items != null && (c.through != null || !item_operand_supported(row.items)))
+            || (row.items != null && c.through != null)
             || row.select != null
             || row.foreign != null
             || row.write_back
@@ -315,7 +315,15 @@ fn (w: mut BodyLowering)->push_call_operand(
     if ty.mode == checked::Mode.Copy && function != null && w.image_planned {
         ty.mode = try w.copy_formal_mode(m, function, ordinal, ty.source)
     }
-    let operand: ValueId = try w->plain_call_operand(m, row, ty, v, plan, call.through != null)
+    let operand: ValueId = try w->plain_call_operand(
+        m,
+        row,
+        input,
+        ty,
+        v,
+        plan,
+        call.through != null,
+    )
     w.operands->push(operand)
 }
 
@@ -354,7 +362,12 @@ fn (w: BodyLowering).copy_formal_mode(
     if formal == null || formal.source != source {
         return Form.CallOperand.unsupported()
     }
-    if formal.mode == checked::Mode.Value || formal.mode == checked::Mode.Copy {
+    // A read-only formal still takes the copy in its own representation.
+    if (
+        formal.mode == checked::Mode.Value
+        || formal.mode == checked::Mode.Copy
+        || formal.mode == checked::Mode.ReadView
+    ) {
         return formal.mode
     }
     return Form.CallOperand.unsupported()
@@ -363,6 +376,7 @@ fn (w: BodyLowering).copy_formal_mode(
 fn (w: mut BodyLowering)->plain_call_operand(
     m: checked::Module,
     row: checked::Boundary,
+    input: checked::ValueRow,
     ty: checked::ValueType,
     v: Repr,
     plan: BodyPlan,
@@ -373,18 +387,23 @@ fn (w: mut BodyLowering)->plain_call_operand(
     // Concrete owned objects can be installed in the caller's operand home.
     // Wrapper and run conversions still need their own argument rules.
     let take_owner: bool = (
-        through_value
-        && mode == checked::Mode.Value
+        mode == checked::Mode.Value
         && row.adjustment == checked::Adjustment.Take
         && !source.is_optional()
         && !source.is_union()
     )
+    // A value formal takes any owner; its layout decides the transfer.
     if (
-        !take_owner
-        && row.adjustment != checked::Adjustment.Pass
+        row.adjustment != checked::Adjustment.Pass
         && row.adjustment != checked::Adjustment.Copy
-        && !(row.adjustment == checked::Adjustment.Borrow && mode == checked::Mode.ReadView)
-        && !(row.adjustment == checked::Adjustment.Take && !needs_drop(m, plan, value_mode(ty)))
+        && !(
+            row.adjustment == checked::Adjustment.Borrow
+            && (mode == checked::Mode.ReadView || mode == checked::Mode.ReadPlace)
+        )
+        && !(
+            row.adjustment == checked::Adjustment.Take
+            && (mode == checked::Mode.Value || !needs_drop(m, plan, value_mode(ty)))
+        )
     ) {
         return Form.CallOperand.unsupported()
     }
@@ -395,16 +414,28 @@ fn (w: mut BodyLowering)->plain_call_operand(
     match layout {
         Layout.Lane => return try w->lane_of(layout.lane, v)
         Layout.Address => {
-            // Some read-only projections already arrive as a place.
-            if (
-                mode != checked::Mode.ReadView
-                || row.materialize_argument
-                || row.adjustment != checked::Adjustment.Borrow
-            ) {
+            if row.adjustment != checked::Adjustment.Borrow {
                 return Form.CallOperand.unsupported()
             }
             match v {
-                Repr.Place => return v.address
+                // Some read-only projections already arrive as a place.
+                Repr.Place => {
+                    if mode != checked::Mode.ReadView || row.materialize_argument {
+                        return Form.CallOperand.unsupported()
+                    }
+                    return v.address
+                }
+                Repr.Object => {
+                    // A place-less value the facts let the call borrow.
+                    if (
+                        !row.materialize_argument
+                        || input.backing != checked::Backing.None
+                        || input.source != source
+                    ) {
+                        return Form.CallOperand.unsupported()
+                    }
+                    return try w->materialize_argument(m, row, input, v, plan, through_value)
+                }
                 _ => return Form.CallOperand.unsupported()
             }
         }
@@ -421,7 +452,13 @@ fn (w: mut BodyLowering)->plain_call_operand(
                 && decl != null
                 && decl.slice != null
             )
-            if !plain && !take_owner && !copy_slice && !copy_view_operand(m, ty) {
+            // A value already in the formal's representation is copied whole.
+            let whole: bool = (
+                mode == checked::Mode.Value
+                && input.source == source
+                && (input.mode == checked::Mode.Value || input.mode == checked::Mode.Copy)
+            )
+            if !plain && !take_owner && !whole && !copy_slice && !copy_view_operand(m, ty) {
                 return Form.CallOperand.unsupported()
             }
             match v {
@@ -438,6 +475,53 @@ fn (w: mut BodyLowering)->plain_call_operand(
         }
         _ => return Form.CallOperand.unsupported()
     }
+}
+
+// The copy the facts authorize for an addressed formal: the callee borrows
+// it, while the operand keeps its owner. A detached plain read already is
+// that copy.
+fn (w: mut BodyLowering)->materialize_argument(
+    m: checked::Module,
+    row: checked::Boundary,
+    input: checked::ValueRow,
+    v: Repr,
+    plan: BodyPlan,
+    through_value: bool,
+) ValueId!LowerFault {
+    let stored = checked::ValueType{ source: input.source, mode: checked::Mode.Value }
+    // A String or slice view has its owner's bytes; other views may not.
+    let decl: ?checked::TypeDecl = declaration(m, input.source)
+    let descriptor: bool = (
+        !input.source.is_optional()
+        && !input.source.is_union()
+        && (input.source == checked::STRING || (decl != null && decl.slice != null))
+    )
+    if input.mode != checked::Mode.Value && !(input.mode == checked::Mode.ReadView && descriptor) {
+        return Form.CallOperand.unsupported()
+    }
+    let layout: ?Layout = w->value_layout(m, plan, stored.source, stored.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match v {
+        Repr.Object => {
+            if v.snapshot && input.mode == checked::Mode.Value && !needs_drop(m, plan, stored) {
+                return v.address
+            }
+        }
+        _ => {}
+    }
+    var copy: checked::ValueType = stored
+    if stored.source == checked::STRING {
+        copy.mode = checked::Mode.ReadView
+    }
+    let copied: ?Layout = w->value_layout(m, plan, copy.source, copy.mode)
+    if copied == null {
+        return Form.Layout.unsupported()
+    }
+    let home: ValueId = w->operand_home(stored, layout.extent(), row, plan, through_value)
+    try w->install(m, copy, copied, home, v)
+    return home
 }
 
 fn (w: mut BodyLowering)->operand_home(
