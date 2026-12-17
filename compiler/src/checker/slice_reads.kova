@@ -1,0 +1,90 @@
+// Slice reads a `let` binds: `let want: String = line[a..]`, of a String,
+// or `let rest: []T = xs[a..]` of a list, an array or a slice of items
+// other than scalars (a scalar run keeps `bind_run_view`). As Zig's
+// `sliceRead`, the value is a view of its object's items, and the `let`
+// lies where that object does (`argument_within`): it holds those places
+// until its last read, and nothing moves.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Bind the `let` waiting in `pending` to `v`, the slice read of a `let`'s
+// initializer. False for any other value.
+fn (w: mut BodyWorkspace)->bind_slice_read(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    v: checked::ExprId,
+    base: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let l: ast::Local = pending.decl
+    let written: ?ast::ExprRef = l.value
+    if l.mutable || written == null {
+        return false
+    }
+    let value: checked::Expr = out.expr(v)
+    if input.scalar_slice(value.type) {
+        return false
+    }
+    match value.kind {
+        checked::ExprKind.StrSlice, checked::ExprKind.ListSlice => {}
+        _ => return false
+    }
+    match arena.expr(written.strip_parens(arena)).kind {
+        ast::ExprKind.Slice => {}
+        _ => return false
+    }
+    let declared: ?checked::Type = pending.declared
+    if declared != null && declared != value.type {
+        w.refused = "a slice read bound with a different written type"
+        return BodyError.OutsideSlice
+    }
+    let lies: ?Lies = w->argument_within(out, v)
+    if lies == null {
+        // Zig's `view-temp` for a slice of a value nothing names.
+        w.refused = "a slice read of a value that nothing names"
+        return BodyError.OutsideSlice
+    }
+    try w->declare(mut out, src, input, l.name, value.type, false, null, mut diags)
+    if declared == null {
+        try w->type_local(src, arena, input, l, value.type, out, v)
+    }
+    let d: usize = w.decls.len() - 1
+    w.decls[d].lies = lies
+    w.decls[d].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[d].value = written
+    try w->note_owner_fix(src, arena, input, l, d, written)
+    w->append(base, checked::Stmt.Local{ local: w.decls[d].local.index - w.locals_base, value: v })
+    return true
+}
+
+// A read-only `let` of a slice of any items whose value is written as a
+// slice, `let rest: []String = names[1..]`: `bind_slice_read` binds it.
+fn slice_read_binding(arena: ast::Arena, l: ast::Local, item: ?checked::Type) bool {
+    let written: ?ast::ExprRef = l.value
+    if l.mutable || l.pull || l.go != null || item == null || written == null {
+        return false
+    }
+    match arena.expr(written.strip_parens(arena)).kind {
+        ast::ExprKind.Slice => return true
+        _ => return false
+    }
+}
+
+// A `String` part of a borrowed literal that nothing names: a new text, a
+// copy or a call's own result. As Zig's `partOf`, the call or loop that
+// borrows the literal reads it, and it is dropped once that ends; it holds
+// no place.
+fn (w: BodyWorkspace).new_text(out: checked::Bodies, v: checked::ExprId) bool {
+    let kind: checked::ExprKind = out.expr(v).kind
+    match kind {
+        checked::ExprKind.Interp => return kind.out == null
+        checked::ExprKind.Clone => return true
+        checked::ExprKind.Call => return w.seal.call_result_mode(kind.call) == checked::Mode.Value
+        _ => return false
+    }
+}
