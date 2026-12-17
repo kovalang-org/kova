@@ -1,0 +1,83 @@
+// An `if` or a `match` where a value is expected: a statement, which gives
+// none. Its blocks aren't checked. A local they assign has had its error,
+// so it counts as written, and a `let` declared without a value gets no
+// `unassigned` for the value they would have given it.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+fn (w: mut BodyWorkspace)->choice_value(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    e: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId {
+    let node: ast::Expr = arena.expr(e)
+    match node.kind {
+        ast::ExprKind.If => {
+            diags->add(
+                src,
+                node.start,
+                "if-value",
+                "an `if` is a statement and gives no value; its blocks hold statements, not implicit results",
+                "declare a typed `let` before it and assign it once in each branch, as in `let result: u32`, then `if ready { result = 1 } else { result = 2 }`; for a return, put `return` inside each branch instead",
+            )
+        }
+        _ => {
+            diags->add(
+                src,
+                node.start,
+                "match-value",
+                "a `match` is a statement and gives no value; its arms hold statements, not implicit results",
+                "declare a typed `let` before the `match` and assign it once in each arm, or put `return` on its own line inside each arm",
+            )
+        }
+    }
+    var scan = ChoiceAssigns{ targets: List<ast::ExprRef>.new() }
+    ast::walk(e, arena, mut scan)
+    for target in scan.targets {
+        let place: ast::ExprKind = arena.expr(target.strip_parens(arena)).kind
+        match place {
+            ast::ExprKind.Name => {
+                let i: ?usize = w.find_local(src, src.spelling(place.text))
+                if i != null {
+                    w.decls[i].writes += 1
+                    if w.decls[i].once_scope != null {
+                        w.decls[i].once_failed = true
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    return w->err(mut out)
+}
+
+// The places the plain assignments of an expression write, outside any
+// anonymous function, which reads the names it uses.
+struct ChoiceAssigns implements ast::Visitor {
+    targets: List<ast::ExprRef>,
+}
+
+fn (_: mut ChoiceAssigns)->expr(e: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    match arena.expr(e).kind {
+        ast::ExprKind.Anon => return ast::Walked.Next
+        _ => return ast::Walked.Descend
+    }
+}
+
+fn (c: mut ChoiceAssigns)->assign(a: ast::Assign, _: ast::Arena) ast::Walked {
+    if a.op == null {
+        c.targets->push(a.target)
+    }
+    return ast::Walked.Descend
+}
+
+fn (_: mut ChoiceAssigns)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut ChoiceAssigns)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
