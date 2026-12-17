@@ -15,7 +15,7 @@ aliases: [start, intro, cheatsheet, quickstart, kova, help, index, rosetta]
 - [Topics](#topics): Find the language guide or recipe by topic name.
 - [Standard Library](#standard-library): Find a module by what it does; list its API with `kova doc <module>`.
 
-A compiled systems language with value semantics: one owner per value, no GC, no exceptions, no hidden I/O, and a native C ABI. Syntax is close to C, Rust, Go and Zig; most compiler errors carry the fix.
+A native language with value semantics: one owner per value, no GC, no exceptions, no hidden I/O, and a native C ABI. Syntax is close to C, Rust, Go and Zig; most compiler errors carry the fix.
 
 ## Getting Started
 

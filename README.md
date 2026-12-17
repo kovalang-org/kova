@@ -1,6 +1,6 @@
 # Kova
 
-**The systems language for agent swarms. Build dozens of parallel worktrees in under a second, at a fraction of the RAM and disk. Memory-safe, and as fast as C.**
+**The native language for agent swarms. Build dozens of worktrees with sub-second edit loops at a fraction of the RAM and disk. Memory-safe, no GC, direct C interop, and as fast as C.**
 
 > [!IMPORTANT]
 > Kova is experimental. The syntax and standard library may change without notice. Currently, only Linux (x86-64, arm64) and macOS (Apple silicon) are supported. See [Status](#status).
@@ -25,7 +25,9 @@ kova test
 
 ## The Problem
 
-Existing languages were built for one person waiting on a single build. A swarm of agents breaks that assumption in three ways:
+Languages created pre-AI were made for a single human writer, developing and waiting on a single build. Meanwhile, most of the newer languages targeted at agent writers focus on how to make them write better (esoteric syntax, token-saving tricks, or proofs). We think that as agents continue to get smarter and cheaper, these are the wrong things to optimise for.
+
+Running a swarm of agents exposes three limits that even smarter agents cannot fix:
 
 1. **Resource-hungry compilers limit work**: compilers that saturate CPU/RAM/disk limit how many agents you can actually run in parallel on a single machine.
 2. **Long build/test time slows agent velocity**: large codebases take up to minutes on existing languages just to compile, and tests run even longer.
@@ -39,7 +41,7 @@ Kova optimises the whole stack (formatter, compiler, test runner, language desig
 - **Incremental builds and tests**: dev builds and tests are cached efficiently, and rerun only when affected by code changes.
 - **Tight dev loop, strict release gate**: dev builds format your code and treat errors in unreached code as warnings, so tests still run mid-refactor; `--release` turns the warnings into errors.
 
-All of that without giving up what systems code actually needs:
+All of that, in a complete native language:
 
 - **C speed with checks on**: release builds match C across 9 measured workloads, even with integer overflow and bounds checks on.
 - **Memory safety without GC or lifetime annotations**: simplified single-owner value semantics with borrow checking; anything unchecked is marked with `c::` or `ptr::`.
@@ -138,6 +140,11 @@ This benchmark takes the geometric mean across 9 different workloads (`sort`, `m
 | Peak memory | 1× | 0.99× | 1.05× | 0.98× | **0.44×** | 1.21× |
 
 For methodology and reproduction steps, see [HEADLINE.md](bench/results/HEADLINE.md).
+
+## Built with Kova
+
+- **[kstash](https://github.com/kovalang-org/kstash)**: an embedded Kova and C library for caching build artifacts on disk, safe to share between many processes on one machine. With 12 build processes sharing one cache, its cache work per edit was ~3× faster than SQLite and ~1.2× faster than LMDB, while writing 23–43× fewer bytes.
+- **[raft](https://github.com/kovalang-org/raft)**: the Raft consensus library from [etcd-io/raft](https://github.com/etcd-io/raft), ported to Kova. About 30 agents that had never seen Kova before wrote the port in parallel in about 2 hours, learning it from `kova doc` and the compiler's errors.
 
 ## Status
 
