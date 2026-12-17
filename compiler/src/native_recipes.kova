@@ -1,0 +1,60 @@
+//! Generated display entries use Plan's private ordinals. Bind the whole
+//! set up front: a parent display can call children emitted after it.
+
+import kova_selfhost::checked
+import kova_selfhost::core
+
+fn (b: mut NativeBackend)->bind_displays(p: core::Plan) {
+    let rows: []core::DisplayEntry = p.display.entry_rows()
+    if rows.len() == 0 {
+        return
+    }
+    let base: u32 = p.display_base()
+    // Only the fragment probe can jump across unported keys and clones.
+    for _ in b.bindings.count(core::BindingSpace.Private)..<usize(base) {
+        b.bindings->add(core::BindingSpace.Private, "", "")
+    }
+    for entry in rows {
+        b.bindings->add(core::BindingSpace.Private, core::DISPLAY_SCOPE, entry.name)
+    }
+    b.inputs->bind_display_entries(base, u32(rows.len()))
+}
+
+fn (w: mut NativePipeline)->compile_display(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    index: u32,
+    out: mut ImageBuild,
+) !NativeFault {
+    let entry: core::DisplayEntry = w.plan.display.entry_rows()[usize(index)]
+    let row: u32 = w.plan.display_base() + index
+    if entry.visit != null {
+        return NativeFault.Refused{ row: row, reason: "recursive display needs a walk runner" }
+    }
+    if settings.plan.transport {
+        return NativeFault.Refused{ row: row, reason: "display with lane transport" }
+    }
+    var calls = core::Prototypes.new()
+    let lowered: core::Signature!core::LowerFault = w.lower->lower_display(
+        m,
+        w.plan,
+        entry,
+        targets,
+        settings.plan.sanitizer,
+        false,
+        mut calls,
+    )
+    if lowered.error != null {
+        return NativeFault.Lower{ row: row, fault: lowered.error }
+    }
+    if calls.rows.len() != 0 {
+        return NativeFault.Refused{ row: row, reason: "display with indirect calls" }
+    }
+    let id: ?u32 = w.native.inputs.entries.get(row)
+    if id == null {
+        panic("a planned display has no prototype")
+    }
+    w.native.inputs.rules.after_pass = false
+    try w.native->compile(w.lower.verified_graph(), w.lower.payload_rows(), id, row, null, mut out)
+}

@@ -151,7 +151,7 @@ pub fn (w: mut NativePipeline)->written_startup(
     try w.native->bind_private(w.plan, m, root, 0)
     w.native.inputs.entry_count = 1
     var out: ImageBuild = new_image(false)
-    try w.native->emit_startup(w.plan, m, settings, mut out)
+    try w.native->emit_startup(w.plan, m, settings, true, mut out)
     return out.out
 }
 
@@ -222,6 +222,10 @@ pub fn (w: mut NativePipeline)->written(
     if pack != null && w.plan.cleanup_runner() != null {
         return NativeFault.Refused{ row: STARTUP, reason: "late cleanup with a written pack" }
     }
+    let displays: u32 = u32(w.plan.display.entry_rows().len())
+    if pack != null && displays != 0 {
+        return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
+    }
     let count: u32 = u32(w.plan.entry_rows().len())
     w.native->bind_cleanups(w.plan)
     for i, job in w.plan.entry_rows() {
@@ -235,9 +239,14 @@ pub fn (w: mut NativePipeline)->written(
         targets->put(job.function, core::CallTarget{ entry: row, result: result, .. })
     }
     w.native->name_cleanups(w.plan)
+    w.native->bind_displays(w.plan)
     w.native.inputs->bind_value_runtime()
+    w.native.inputs->bind_recipe_runtime()
     var result: ImageBuild = new_image(settings.plan.release)
-    try w.native->emit_startup(w.plan, m, settings, mut result)
+    try w.native->emit_startup(w.plan, m, settings, false, mut result)
+    for i in 0..<displays {
+        try w->compile_display(m, settings, targets, i, mut result)
+    }
     var pack_link = std_assets::PackLink.new()
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
@@ -314,8 +323,6 @@ fn private_admission(
                 reason: "packed body needs std C or simulated Io",
             }
         }
-    } else if f.runtime != null {
-        return NativeFault.Refused{ row: row, reason: "runtime recipe body not wired" }
     }
     return shape
 }
@@ -335,27 +342,25 @@ fn (w: mut NativePipeline)->compile_private(
         panic("an admitted body lost its prototype")
     }
     let shape: core::Shape = w.plan.shapes.shape(logical)
-    let plan = core::BodyPlan{
-        inputs: w.plan.shapes.entry_inputs(shape),
-        result: shape.result,
-        empty_owners: List<core::EmptyOwnerLayout>.new(),
-        checked: settings.plan.checks,
-        compact_copies: !settings.plan.release,
-        snapshot_copies: settings.snapshot_copies,
-        split_record_init: settings.split_record_init,
-        trace: settings.plan.trace,
-        trace_name: core::trace_name(m, f),
-        raw_access_lines: settings.checked_heap && settings.raw_access_lines,
-        literal_switches: settings.literal_switches,
-        input_views: settings.input_views,
-        hoist_invariants: settings.hoist_invariants,
-        ..
-    }
+    let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
     let lowered: !core::LowerFault
-    if w.plan.cleanup_runner() == null {
-        lowered = w.lower->lower(m, f.body, plan, targets)
+    if recipe != null {
+        let entry = core::RecipeEntry{
+            inputs: w.plan.shapes.entry_inputs(shape),
+            result: shape.result,
+        }
+        lowered = w.lower->lower_recipe(
+            recipe,
+            entry,
+            core::RecipeSettings{
+                checked: settings.plan.checks,
+                sanitizer: settings.plan.sanitizer,
+            },
+        )
+    } else if f.runtime != null {
+        return NativeFault.Refused{ row: row, reason: "no native entry recipe" }
     } else {
-        lowered = w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
+        lowered = w->lower_written(m, settings, targets, f, shape)
     }
     if lowered.error != null {
         return NativeFault.Lower{ row: row, fault: lowered.error }
@@ -397,6 +402,36 @@ fn (w: mut NativePipeline)->compile_private(
         w.physical->reset()
     } else {
         try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut out)
+    }
+}
+
+fn (w: mut NativePipeline)->lower_written(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    f: checked::Function,
+    shape: core::Shape,
+) !core::LowerFault {
+    let plan = core::BodyPlan{
+        inputs: w.plan.shapes.entry_inputs(shape),
+        result: shape.result,
+        empty_owners: List<core::EmptyOwnerLayout>.new(),
+        checked: settings.plan.checks,
+        compact_copies: !settings.plan.release,
+        snapshot_copies: settings.snapshot_copies,
+        split_record_init: settings.split_record_init,
+        trace: settings.plan.trace,
+        trace_name: core::trace_name(m, f),
+        raw_access_lines: settings.checked_heap && settings.raw_access_lines,
+        literal_switches: settings.literal_switches,
+        input_views: settings.input_views,
+        hoist_invariants: settings.hoist_invariants,
+        ..
+    }
+    if w.plan.cleanup_runner() == null {
+        try w.lower->lower(m, f.body, plan, targets)
+    } else {
+        try w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
     }
 }
 
@@ -455,6 +490,7 @@ fn (b: mut NativeBackend)->emit_startup(
     plan: core::Plan,
     m: checked::Module,
     settings: NativeSettings,
+    adapter_only: bool,
     out: mut ImageBuild,
 ) !NativeFault {
     let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
@@ -466,16 +502,17 @@ fn (b: mut NativeBackend)->emit_startup(
     }
     let display: ?u32 = spec.display_index()
     let display_entry: ?u32
-    if display != null {
-        // Only the adapter-only route may import a still unemitted recipe.
+    if display == null {
+        display_entry = null
+    } else if adapter_only {
+        // The projection names just the root and its error display import.
         let entry: u32 = b.inputs.entry_count
         let name: String = plan.display.entry_rows()[usize(display)].name
         b.bindings->add(core::BindingSpace.Private, core::DISPLAY_SCOPE, name)
-        b.inputs->bind_startup_display(entry)
-        b.inputs.entry_count = entry + 1
+        b.inputs->bind_display_entries(entry, 1)
         display_entry = entry
     } else {
-        display_entry = null
+        display_entry = plan.display_base() + display
     }
     let id: u32 = b.inputs->bind_written_startup()
     let root: core::Shape = b.inputs.shapes.shape(b.inputs.entries.get(0) ?? 0)
