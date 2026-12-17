@@ -22,7 +22,15 @@ import kova_selfhost::store
 
 fn main(args: []String, io: std::Io) !std::IoError {
     taskgroup (io) {
-        try spawn replay(args, io)
+        try spawn receipt_task(args, io)
+    }
+}
+
+fn receipt_task(args: []String, io: std::Io) !std::IoError {
+    if args.len() == 5 && args[1] == "flip-reach" {
+        try flip_reach(args[2], args[3], args[4], io)
+    } else {
+        try replay(args, io)
     }
 }
 
@@ -356,6 +364,15 @@ fn (f: Checked).qualified_name() String {
     return f.name.clone()
 }
 
+fn roots_main(roots: checker::MainRoots, src: diag::Source) bool {
+    match roots {
+        checker::MainRoots.All => return true
+        checker::MainRoots.Root => return src.root
+        checker::MainRoots.Commands => return src.is_program()
+        checker::MainRoots.None => return false
+    }
+}
+
 fn body_source(units: []seam::UnitRow, accepted: bool, io: std::Io) u32!std::IoError {
     if units.len() == 1 {
         return 0
@@ -477,6 +494,11 @@ fn one(
     )
     var src: diag::Source = own recorded.src
     let recorded_text: String = src.text.clone()
+    let main_roots: checker::MainRoots = front.request.main_roots
+    let partial_tests: bool = (
+        src.partial_module
+        && (main_roots == checker::MainRoots.Root || main_roots == checker::MainRoots.None)
+    )
     var diagnostics = diag::DiagnosticList{ .. }
     let read: ast::File!parser::Error = parser::parse(mut src, mut diagnostics, io)
     if read.error != null {
@@ -548,6 +570,8 @@ fn one(
     var attached = List<checker::Callee>.new()
     var jobs = List<BodyJob>.new()
     var roots = List<usize>.new()
+    var external = List<usize>.new()
+    var reach_refused: ?String = null
     for i, d in file.decls {
         match d {
             ast::Decl.Func => {
@@ -562,10 +586,18 @@ fn one(
                 if at == null {
                     continue
                 }
-                if (plain && fn_name == "main") || d.value.exported != null {
-                    roots->push(at)
-                }
                 let sig: seam::SignatureRow = decls.signatures[at]
+                if sig.is_main {
+                    external->push(at)
+                    if roots_main(main_roots, src) {
+                        roots->push(at)
+                    }
+                }
+                if sig.exported && reach_refused == null {
+                    // A written export does not establish C publication. Its
+                    // call closure could affect any row in this image.
+                    reach_refused = "C publication of `${fn_name}` is not checked"
+                }
                 let callee: checker::Callee = recorded_callee(prefix_functions + u32(at), sig)
                 let op: ?ast::Operator = sig.operator
                 if !plain {
@@ -595,6 +627,7 @@ fn one(
                     )
                 }
             }
+            ast::Decl.Test => jobs->push(BodyJob{ decl: i, signature: null })
             _ => {}
         }
     }
@@ -700,7 +733,6 @@ fn one(
     }
     // The file's constants are worked out first, in declaration order. The
     // first check of a refused build stops at their errors, before any body.
-    let first_expr: u32 = module.bodies.expr_count()
     let refused_constants: List<String> = workspace->check_constants(
         mut module.bodies,
         src,
@@ -730,7 +762,18 @@ fn one(
     var skipped: u32 = 0
     var deepest: usize = 0
     var twin_errors = List<diag::Diagnostic>.new()
+    var test_bodies = List<checked::BodyId>.new()
+    var test_ordinal: u32 = 0
     for job in jobs {
+        if erred && check == 0 {
+            if constants_erred && !declarations_erred {
+                try stdout::print(
+                    "${dir} check ${check}: no body checked: the check stops at its constants' errors\n",
+                    io,
+                )
+            }
+            break
+        }
         let d: ast::Decl = file.decls[job.decl]
         let name_at: u32
         let span: checked::Span
@@ -738,6 +781,7 @@ fn one(
         var name: String = ""
         var owner: ?String = null
         let on_value: bool
+        let c_mark: ?ast::CcallMark
         match d {
             ast::Decl.Func => {
                 name_at = d.value.name.start
@@ -753,17 +797,36 @@ fn one(
                     owner = written.text(src).clone()
                 }
                 on_value = d.value.on_value
+                c_mark = ast::CcallMark.of(d.value.marks, src)
             }
-            _ => continue
-        }
-        if erred && check == 0 {
-            if constants_erred && !declarations_erred {
-                try stdout::print(
-                    "${dir} check ${check}: no body checked: the check stops at its constants' errors\n",
+            ast::Decl.Test => {
+                let body: ?checked::BodyId = try checked_test(
+                    mut module.bodies,
+                    mut workspace,
+                    mut src,
+                    mut file,
+                    job.decl,
+                    test_ordinal,
+                    mut input,
+                    mut diagnostics,
+                    mut typed,
+                    dir,
                     io,
                 )
+                test_ordinal += 1
+                if body == null {
+                    skipped += 1
+                    if reach_refused == null {
+                        reach_refused = "test `${input.name}` was not checked (${workspace.refused})"
+                    }
+                } else {
+                    test_bodies->push(body)
+                    published += 1
+                    erred = erred || module.bodies.body(body).erred
+                }
+                continue
             }
-            break
+            _ => continue
         }
         let at: ?usize = job.signature
         if at == null {
@@ -841,15 +904,21 @@ fn one(
         input.place = place
         input.fixed_by = conformed.fixed_by[at].clone()
         let before: usize = diagnostics.items.len()
-        let outcome: checker::BodyOutcome!checker::BodyError = workspace->check_deferred(
-            mut module.bodies,
-            mut src,
-            mut file,
-            job.decl,
-            mut input,
-            mut diagnostics,
-            io,
-        )
+        let outcome: checker::BodyOutcome!checker::BodyError
+        if c_mark != null {
+            workspace.refused = "a `#c` function whose callback addresses and mark sites need C publication"
+            outcome = checker::BodyError.OutsideSlice
+        } else {
+            outcome = workspace->check_deferred(
+                mut module.bodies,
+                mut src,
+                mut file,
+                job.decl,
+                mut input,
+                mut diagnostics,
+                io,
+            )
+        }
         if sig.twin {
             for j in before..<diagnostics.items.len() {
                 twin_errors->push(diagnostics.items[j].clone())
@@ -937,13 +1006,45 @@ fn one(
         "${dir} check ${check}: ${published} bodies published, ${skipped} skipped (${skip_reasons(checked_fns)}), deepest check stack ${deepest}\n",
         io,
     )
+    var unused_refused: ?String = reach_refused.clone()
+    if unused_refused == null && partial_tests {
+        unused_refused = "partial test selection"
+    }
+    var walk: ?checker::WitnessReplay = null
+    if !erred && skipped == 0 && refused_constants.len() == 0 {
+        var complete = checker::WitnessReplay.new(prefix_functions, signatures.len())
+        for f in checked_fns {
+            let at: ?usize = f.signature
+            if at == null {
+                panic("a checked function without a signature")
+            }
+            let fate: Fate = f.fate
+            match fate {
+                Fate.Published => complete->add_body(at, module.bodies, fate.body, true)
+                _ => panic("a complete check with a missing body")
+            }
+        }
+        for body in test_bodies {
+            complete->add_test(module.bodies, body)
+        }
+        complete.warn_unused_functions(
+            signatures,
+            external,
+            conformed,
+            input.types,
+            src,
+            unused_refused == null,
+            mut diagnostics,
+        )
+        walk = own complete
+    }
     var failures: u32 = 0
     if exclusions != null {
         if fixture == "generic-step-budget" {
             assert_budget_step_retained(module.bodies, checked_fns[0].fate)
         }
         let tsv: String = try load("${dir}/front-${check}.tsv", io)
-        let kept: Kept = kept_rows(tsv, src, checked_fns, exclusions)
+        let kept: Kept = kept_rows(tsv, src, checked_fns, exclusions, unused_refused)
         if fixture == "habits-scope-reject" && (diagnostics.items.len() == 0 || kept.skipped != 0) {
             failures += 1
             try stdout::print(
@@ -962,7 +1063,8 @@ fn one(
         }
         let expected: String = kept.rows
         let success: bool = !erred && parse_diagnostics == 0
-        let mine: String = seam::diagnostic_rows(success, diagnostics.items)
+        let emits: bool = front.request.emit && front.request.purpose != checker::Purpose.Errors
+        let mine: String = seam::diagnostic_rows(success && emits, diagnostics.items)
         if mine == expected {
             if fixture == "try-spawn-reject" {
                 var errors: u32 = 0
@@ -1049,50 +1151,64 @@ fn one(
     if plan_inputs == null {
         panic("an accepted check has a checked image")
     }
-    let witnesses: ?checker::WitnessReplay
-    if expect.independent || has_borrows(module.bodies, first_expr) {
-        var walk: checker::WitnessReplay = try witness_inputs(
+    if reach_refused != null {
+        try skip_reach_rows(core_rows, dir, reach_refused, io)
+        return failures
+    }
+    let assisted: bool = walk == null && skipped != 0
+    if walk == null {
+        walk = try witness_inputs(
             module.bodies,
             checked_fns,
             prefix_functions,
             signatures.len(),
             core_rows,
-            core_path,
-            src.name,
+            src,
             expect.independent,
             io,
         )
-        walk->resolve(mut module.bodies, mut input.types, signatures, roots)
-        for i in 0..<checked_fns.len() {
-            let at: ?usize = checked_fns[i].signature
-            if at != null {
-                checked_fns[i].reached = walk.reached(at)
-            }
+        for body in test_bodies {
+            walk->add_test(module.bodies, body)
         }
-        witnesses = own walk
-    } else {
-        // Without a witness walk, only lowering uses recorded reach.
-        for i in 0..<checked_fns.len() {
-            let row: ?usize = function_row(
-                core_rows,
-                src.name,
-                checked_fns[i].span,
-                checked_fns[i].role,
-            )
-            if row != null {
-                checked_fns[i].reached = recorded_reach(core_rows, row)
-            }
-        }
-        witnesses = null
     }
-    let instance_keys: List<String> = witness_keys(witnesses, checked_fns, input.types, src.name)
+    walk->resolve(mut module.bodies, mut input.types, signatures, roots)
+    let layouts: checker::Layouts = input.types.layouts()
+    for body in test_bodies {
+        checker::lower_formal_borrows(mut module.bodies, input.types, layouts, body, 0)
+    }
+    for i in 0..<checked_fns.len() {
+        let at: ?usize = checked_fns[i].signature
+        if at == null {
+            continue
+        }
+        let reached: bool = walk.reached(at)
+        checked_fns[i].reached = reached
+        if reached && signatures[at].type_params == 0 {
+            let fate: Fate = checked_fns[i].fate
+            match fate {
+                Fate.Published => {
+                    checker::lower_formal_borrows(
+                        mut module.bodies,
+                        input.types,
+                        layouts,
+                        fate.body,
+                        u32(checked_fns[i].params.len()),
+                    )
+                }
+                _ => {}
+            }
+        }
+    }
+    let instance_keys: List<String> = witness_keys(walk, checked_fns, input.types, src.name)
     if receipt {
         failures += try checked_receipt(
             mut module,
             checked_fns,
             input,
+            layouts,
             decls.signatures,
-            witnesses,
+            walk,
+            assisted,
             instance_keys,
             core_rows,
             src,
@@ -1109,7 +1225,7 @@ fn one(
         input.types,
         src,
         plan_inputs.options,
-        witnesses == null,
+        assisted,
         instance_keys,
         dir,
         receipt,
@@ -1153,31 +1269,27 @@ fn assert_budget_step_retained(bodies: checked::Bodies, fate: Fate) {
     panic("the budget-exhausted step did not retain its checked add")
 }
 
-fn recorded_reach(f: seam::Fixture, i: usize) bool {
-    let row: []u8!seam::WireError = f.row(
-        FUNCTIONS,
-        checker::row_kind("driver.core_fixture.Function"),
-        i,
-    )
-    if row.error != null {
-        panic("invalid checked image row ${i}")
+/// The missing root could reach any function. Account for each row without
+/// treating its recorded reach bit (or the presence of a graph) as a root.
+fn skip_reach_rows(f: seam::Fixture, dir: String, why: String, io: std::Io) !std::IoError {
+    let read: seam::CheckedImage!seam::WireError = f.read_checked()
+    if read.error != null {
+        panic("invalid checked image for reach refusal")
     }
-    let reached: bool!seam::WireError = seam::function_reached(row)
-    if reached.error != null {
-        panic("invalid checked function header ${i}")
+    for i, row in read.module.function_rows() {
+        let name: String = String.over(read.module.text(row.name))
+        try stdout::print("${dir}: function row ${i} `${name}`: reach unverified (${why})\n", io)
     }
-    return reached
-}
-
-fn has_borrows(bodies: checked::Bodies, first: u32) bool {
-    for i in first..<bodies.expr_count() {
-        let e: checked::Expr = bodies.expr(checked::ExprId{ index: i })
-        match e.kind {
-            checked::ExprKind.Dyn => return true
-            _ => {}
+    let graph_index: String = try load("${dir}/graphs.tsv", io)
+    for line in graph_index.lines() {
+        let frame: ?Frame = pre_opt_frame(line)
+        if frame != null {
+            try stdout::print(
+                "${dir}: graph frame 0:${frame.ordinal} [${frame.key}]: reach unverified (${why})\n",
+                io,
+            )
         }
     }
-    return false
 }
 
 /// A refused body is an unported input, not an empty body. Feed the walk
@@ -1189,8 +1301,7 @@ fn witness_inputs(
     prefix: u32,
     count: usize,
     core_rows: seam::Fixture,
-    core_path: String,
-    path: String,
+    src: diag::Source,
     independent: bool,
     io: std::Io,
 ) checker::WitnessReplay!std::IoError {
@@ -1208,29 +1319,30 @@ fn witness_inputs(
             }
             Fate.Skipped => {
                 if independent {
-                    let key: String = seam::ordinary_body_key("root", path, f.span, f.role)
+                    let key: String = seam::ordinary_body_key("root", src.name, f.span, f.role)
                     panic("${key}: `${f.name}` needs a recorded body input: ${fate.why}")
                 }
                 if at == null {
                     continue
                 }
-                let row: ?usize = function_row(core_rows, path, f.span, f.role)
-                if row == null {
-                    continue
-                }
                 if recorded == null {
-                    let read: seam::CheckedImage!seam::WireError = seam::read_checked_image(
-                        try load(core_path, io),
-                    )
+                    let read: seam::CheckedImage!seam::WireError = core_rows.read_checked()
                     if read.error != null {
                         panic("invalid checked image for witness inputs")
                     }
                     recorded = own read
                 }
+                var row: ?usize = function_row(core_rows, src.name, f.span, f.role)
+                if row == null {
+                    row = unkeyed_function_row(recorded.module, f, src)
+                }
+                if row == null {
+                    continue
+                }
                 let id: checked::BodyId = recorded.module.function_rows()[row].body
                 out->add_body(at, recorded.module.bodies, id, false)
                 try stdout::print(
-                    "${path}: witness input for `${f.name}` from its unported body (${fate.why})\n",
+                    "${src.name}: reach input for `${f.name}` from its unported body (${fate.why})\n",
                     io,
                 )
             }
@@ -1391,6 +1503,7 @@ fn published_signature(sig: seam::SignatureRow) checker::PublishedSignature {
     return checker::PublishedSignature{
         name: sig.name.clone(),
         short: sig.short.clone(),
+        public: sig.public,
         owner: sig.owner,
         on_value: sig.on_value,
         operator: sig.operator,
@@ -1451,11 +1564,18 @@ struct Kept {
 /// Compare checker diagnostics, not the command's formatting report. Drop
 /// a checker's diagnostic and its edits only when its body left the slice
 /// for the reason declared by the fixture. Renumber the remaining rows.
-fn kept_rows(tsv: String, src: diag::Source, fns: []Checked, exclusions: Map<String, String>) Kept {
+fn kept_rows(
+    tsv: String,
+    src: diag::Source,
+    fns: []Checked,
+    exclusions: Map<String, String>,
+    unused_refused: ?String,
+) Kept {
     var out = ""
     var reasons = ""
     let file: String = hex::encode(src.name)
     let format_code: String = hex::encode("format")
+    let unused_code: String = hex::encode("unused-function")
     var formats: u32 = 0
     var skipped: u32 = 0
     var index: u32 = 0
@@ -1473,6 +1593,19 @@ fn kept_rows(tsv: String, src: diag::Source, fns: []Checked, exclusions: Map<Str
             if cells.len() > 5 && cells[5] == format_code {
                 dropping = true
                 formats += 1
+                continue
+            }
+            if (
+                unused_refused != null
+                && cells.len() > 6
+                && cells[5] == unused_code
+                && cells[6] == "true"
+            ) {
+                reasons->append(
+                    "  unused-function row ${cells[1]} at ${cells[3]}:${cells[4]}: ${unused_refused}\n",
+                )
+                dropping = true
+                skipped += 1
                 continue
             }
             if cells.len() > 4 && cells[2] == file {
@@ -1578,7 +1711,7 @@ fn graphs(
     types: checker::TypeStore,
     src: diag::Source,
     options: seam::OptionsRow,
-    reach_recorded: bool,
+    assisted: bool,
     instance_keys: []String,
     dir: String,
     receipt: bool,
@@ -1612,7 +1745,6 @@ fn graphs(
         }
     }
     var equal: u32 = 0
-    var fallback: u32 = 0
     var recorded_inputs: u32 = 0
     var differ: u32 = 0
     let package: String = hex::encode("root")
@@ -1807,10 +1939,8 @@ fn graphs(
                 "${dir}: ${f.name} graph frame ${ordinal} DIFFERS at byte ${compared.first} of ${compared.bytes}\n",
                 io,
             )
-        } else if recorded_bindings {
+        } else if recorded_bindings || assisted {
             recorded_inputs += 1
-        } else if reach_recorded {
-            fallback += 1
         } else {
             equal += 1
         }
@@ -1838,6 +1968,12 @@ fn graphs(
             if by_variant != null {
                 generated += 1
                 try stdout::print("${site} skipped: ${by_variant}\n", io)
+            } else if frame.test_body {
+                not_lowered += 1
+                try stdout::print(
+                    "${site} skipped: test entry and test body lowering are not built here\n",
+                    io,
+                )
             } else if why != null {
                 not_lowered += 1
                 try stdout::print("${site} skipped: ${why}\n", io)
@@ -1848,7 +1984,7 @@ fn graphs(
         }
     }
     try stdout::print(
-        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${recorded_inputs} matched with recorded inputs, ${fallback} fallback-admitted matches, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
+        "${dir}: pre-opt graph frames: ${recorded} recorded, ${equal} equal, ${recorded_inputs} matched with recorded inputs, ${differ} differ, ${generated} skipped (generated), ${elsewhere} skipped (another package's), ${not_lowered} skipped (not lowered here), ${unmatched} unmatched; ${mine_unmatched} lowered bodies with no recorded frame\n",
         io,
     )
     return differ + unmatched + mine_unmatched
@@ -1861,6 +1997,7 @@ struct Frame {
     package: String,
     key: String,
     generated: ?String,
+    test_body: bool,
 }
 
 fn pre_opt_frame(line: String) ?Frame {
@@ -1886,6 +2023,7 @@ fn pre_opt_frame(line: String) ?Frame {
         package: fields[3].clone(),
         key: "${fields[3]}\t${fields[4]}\t${fields[5]}\t${fields[6]}\t${fields[7]}\t${fields[8]}\t${fields[9]}",
         generated: generated_variant(fields[9]),
+        test_body: fields[7] == "test_body",
     }
 }
 
@@ -1961,8 +2099,10 @@ fn checked_receipt(
     module: mut checked::Module,
     fns: []Checked,
     input: checker::BodyInput,
+    layouts: checker::Layouts,
     signatures: []seam::SignatureRow,
-    witnesses: ?checker::WitnessReplay,
+    witnesses: checker::WitnessReplay,
+    assisted: bool,
     instance_keys: []String,
     f: seam::Fixture,
     src: diag::Source,
@@ -1982,7 +2122,6 @@ fn checked_receipt(
         claimed->push(false)
     }
     var equal: u32 = 0
-    var reach_excluded: u32 = 0
     var fact_equal: u32 = 0
     var facts_excluded: u32 = 0
     var differ: u32 = 0
@@ -1996,8 +2135,7 @@ fn checked_receipt(
         }
         recorded = own image
     }
-    var keyless = Map<u64, usize>.new()
-    for decl_index, fn_ in fns {
+    for fn_ in fns {
         let label: String
         if fn_.role == checked::BodyRole.Writable {
             label = "${fn_.owner}->${fn_.name}"
@@ -2007,17 +2145,43 @@ fn checked_receipt(
         let sig: ?usize = fn_.signature
         let base_key: String = seam::ordinary_body_key("root", src.name, fn_.span, fn_.role)
         let template: bool = sig != null && signatures[sig].type_params != 0
-        let found: ?usize
+        let fate: Fate = fn_.fate
+        let keyed: ?usize
         if template {
             // Templates have no executable body key in the checked image.
-            found = template_row(f, label)
+            keyed = identity_row(f, plain_identity(label))
         } else {
-            found = function_row_for_key(f, base_key)
+            keyed = function_row_for_key(f, base_key)
         }
+        var found: ?usize = keyed
+        // Only the Kova walk can decide that a published body has no key.
+        let local_keyless: bool
+        match fate {
+            Fate.Published => local_keyless = !fn_.reached
+            Fate.Skipped => local_keyless = true
+        }
+        if found == null && !template && local_keyless {
+            if recorded == null {
+                let read: seam::CheckedImage!seam::WireError = f.read_checked()
+                if read.error != null {
+                    panic("invalid checked image while decoding unkeyed function rows")
+                }
+                recorded = own read
+            }
+            found = unkeyed_function_row(recorded.module, fn_, src)
+        }
+        let symbolic: bool = template || (sig != null && witnesses.has_instance_calls(sig))
         if found != null {
+            if claimed[found] {
+                panic("duplicate function row for ${base_key}")
+            }
             claimed[found] = true
+            if symbolic && function_reached(f, found) != fn_.reached {
+                differ += 1
+                try stdout::print("${dir}: ${label} function reach DIFFERS\n", io)
+                continue
+            }
         }
-        let fate: Fate = fn_.fate
         let id: checked::BodyId
         match fate {
             Fate.Published => id = fate.body
@@ -2029,9 +2193,6 @@ fn checked_receipt(
                         "${dir}: ${label} checked row SKIPPED: ${key} (${fate.why})\n",
                         io,
                     )
-                } else if fn_.role == checked::BodyRole.Function {
-                    let at: diag::LineCol = src.line_col(fn_.name_at)
-                    keyless->put((u64(at.line) << 32) | u64(at.col), decl_index)
                 }
                 continue
             }
@@ -2044,12 +2205,12 @@ fn checked_receipt(
             )
             continue
         }
-        if template || (witnesses != null && sig != null && witnesses.has_instance_calls(sig)) {
+        if symbolic {
             let why: String
             if template {
                 why = "generic template's full row is not encoded"
             } else {
-                if witnesses == null || sig == null || recorded == null {
+                if sig == null || recorded == null {
                     panic("symbolic calls without a concrete image to compare")
                 }
                 let image: checked::Module = recorded.module
@@ -2112,7 +2273,7 @@ fn checked_receipt(
             span: fn_.span,
             role: fn_.role,
             formals: u32(fn_.params.len()),
-            reached: witnesses != null && fn_.reached,
+            reached: fn_.reached,
             result: fn_.result,
             view: fn_.view,
             place: fn_.place,
@@ -2121,7 +2282,6 @@ fn checked_receipt(
             ..
         }
         var mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
-        mine.exclude_reach = witnesses == null
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             FUNCTIONS,
@@ -2151,11 +2311,7 @@ fn checked_receipt(
                     panic("sealed facts encoded as opaque rows")
                 }
                 fact_equal += 1
-                if mine.exclude_reach {
-                    reach_excluded += 1
-                } else {
-                    equal += 1
-                }
+                equal += 1
             } else {
                 facts_excluded += 1
             }
@@ -2180,12 +2336,7 @@ fn checked_receipt(
             if needs_facts != null && (!needs_facts || sealed) {
                 expect.targets->remove(target)
             }
-            if sealed && mine.exclude_reach {
-                try stdout::print(
-                    "${dir}: ${label} facts equal, checked row matched except reach\n",
-                    io,
-                )
-            } else if sealed {
+            if sealed {
                 try stdout::print(
                     "${dir}: ${label} checked row and facts equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
                     io,
@@ -2248,7 +2399,7 @@ fn checked_receipt(
             continue
         }
         claimed[found] = true
-        let reached: bool = witnesses != null && witnesses.reached(i)
+        let reached: bool = witnesses.reached(i)
         let loc = checked::Loc{
             file: module->intern(site.path),
             line: site.line,
@@ -2257,13 +2408,13 @@ fn checked_receipt(
         }
         let function: checked::Function = input.dispatch_function(
             mut module,
+            layouts,
             published_signature(sig),
             identity,
             loc,
             reached,
         )
-        var mine: seam::Encoded = seam::encode_dispatch_function(module, function)
-        mine.exclude_reach = witnesses == null
+        let mine: seam::Encoded = seam::encode_dispatch_function(module, function)
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             FUNCTIONS,
@@ -2275,19 +2426,11 @@ fn checked_receipt(
         }
         let first: ?seam::Departure = compared.first
         if first == null {
-            if mine.exclude_reach {
-                reach_excluded += 1
-                try stdout::print(
-                    "${dir}: ${name}.${sig.short} dispatch row matched except reach\n",
-                    io,
-                )
-            } else {
-                equal += 1
-                try stdout::print(
-                    "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
-                    io,
-                )
-            }
+            equal += 1
+            try stdout::print(
+                "${dir}: ${name}.${sig.short} dispatch row equal (${compared.bytes} bytes)\n",
+                io,
+            )
         } else {
             differ += 1
             try stdout::print(
@@ -2296,7 +2439,7 @@ fn checked_receipt(
             )
         }
     }
-    if witnesses != null && recorded != null {
+    if instance_keys.len() != 0 && recorded != null {
         let result: [3]u32 = try witness_receipt(
             witnesses,
             module.bodies,
@@ -2348,36 +2491,6 @@ fn checked_receipt(
                 continue
             }
         }
-        // An unreached declaration may have a checked row without a body
-        // key. Join it to a skipped local declaration by its source site.
-        if key == null && !row.reached && !row.dispatch {
-            let loc: ?checked::Loc = row.loc
-            if loc != null && !loc.in_std && recorded.module.text(loc.file) == src.name.bytes() {
-                let site: u64 = (u64(loc.line) << 32) | u64(loc.col)
-                let decl: ?usize = keyless.get(site)
-                if decl != null && recorded.module.text(row.name) == fns[decl].name.bytes() {
-                    let fn_: Checked = fns[decl]
-                    match fn_.fate {
-                        Fate.Skipped => {
-                            keyless->remove(site)
-                            skipped += 1
-                            let local: String = seam::ordinary_body_key(
-                                "root",
-                                src.name,
-                                fn_.span,
-                                fn_.role,
-                            )
-                            try stdout::print(
-                                "${dir}: ${fn_.name} checked row SKIPPED: ${local} (unreached, no recorded body key; ${fn_.fate.why})\n",
-                                io,
-                            )
-                            continue
-                        }
-                        _ => panic("a keyless candidate that was not skipped")
-                    }
-                }
-            }
-        }
         recorded_unmatched += 1
         let shown: String
         if key != null {
@@ -2387,8 +2500,17 @@ fn checked_receipt(
         }
         try stdout::print("${dir}: recorded function row ${i} UNMATCHED: ${shown}\n", io)
     }
+    let independent: u32
+    let carried: u32
+    if assisted {
+        independent = 0
+        carried = equal
+    } else {
+        independent = equal
+        carried = 0
+    }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${equal} fully equal, ${reach_excluded} matched except reach, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
+        "${dir}: function rows: ${count} recorded, ${independent} fully equal, ${carried} matched with recorded body inputs, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
         io,
     )
     return differ + recorded_unmatched + mine_unmatched
@@ -2424,10 +2546,24 @@ fn constraint_row(
     return null
 }
 
-/// The identity of a plain generic declaration in the anonymous root
-/// module, which has no body key until instantiated.
-fn template_row(f: seam::Fixture, name: String) ?usize {
-    let identity: String = "FA0:N${name.len()}:${name}"
+/// A free declaration in the anonymous root module.
+fn plain_identity(name: String) String {
+    return "FA0:N${name.len()}:${name}"
+}
+
+fn function_reached(f: seam::Fixture, i: usize) bool {
+    let row: []u8!seam::WireError = f.row(FUNCTIONS, seam::section_row_kind(FUNCTIONS), i)
+    if row.error != null {
+        panic("invalid checked image row ${i}")
+    }
+    let reached: bool!seam::WireError = seam::function_reached(row)
+    if reached.error != null {
+        panic("invalid checked function header ${i}")
+    }
+    return reached
+}
+
+fn identity_row(f: seam::Fixture, identity: String) ?usize {
     let count: usize!seam::WireError = f.rows(FUNCTIONS)
     if count.error != null {
         panic("invalid checked image")
@@ -2448,27 +2584,30 @@ fn template_row(f: seam::Fixture, name: String) ?usize {
 /// before opening any concrete function row. The one-file body slice only
 /// infers ordinary nominal types declared in its anonymous root module.
 fn witness_keys(
-    walk: ?checker::WitnessReplay,
+    walk: checker::WitnessReplay,
     fns: []Checked,
     types: checker::TypeStore,
     path: String,
 ) List<String> {
     var keys = List<String>.new()
-    if walk == null {
-        return keys
-    }
     for instance in walk.instance_rows() {
         let named: ?u32 = instance.argument.named_index()
         if named == null || named < types.frozen_len() || !types.row(named).is_decl(named) {
             panic("a generic witness argument outside the receipt's nominal type keys")
         }
         let name: String = types.row(named).name
-        let args: String = "1:NA0:L${name.len()}:${name}0:"
+        let nominal: String = "${name.len()}:${name}0:"
         var found: bool = false
         for f in fns {
             if f.signature == instance.signature {
-                let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
-                keys->push("${ordinary.trim_suffix("ordinary")}concrete${hex::encode(args)}")
+                if instance.reached {
+                    let ordinary: String = seam::ordinary_body_key("root", path, f.span, f.role)
+                    let args: String = "1:NA0:L${nominal}"
+                    keys->push("${ordinary.trim_suffix("ordinary")}concrete${hex::encode(args)}")
+                } else {
+                    let parent: String = plain_identity(f.name)
+                    keys->push("I${parent.len()}:${parent}1:NA0:${nominal}")
+                }
                 found = true
                 break
             }
@@ -2535,13 +2674,22 @@ fn compare_instance_calls(
         ) {
             continue
         }
-        let key: ?checked::BodyKey = functions[usize(call.slot - meta.prefix_functions)].key
+        let target: checked::Function = functions[usize(call.slot - meta.prefix_functions)]
+        let key: ?checked::BodyKey = target.key
         let loc: ?checked::LocId = call.loc
-        // Concrete keys retain their template's origin; the argument run
-        // distinguishes an instance, not the origin's template bit.
-        if key != null && key.arguments != null && loc != null {
-            let at: checked::Loc = image.bodies.loc(loc)
+        if loc == null || target.in_std {
+            continue
+        }
+        let at: checked::Loc = image.bodies.loc(loc)
+        // Diagnostic-only instances have no executable key. They still have
+        // an identity and still appear in an unreachable body's call row.
+        if key != null && key.arguments != null {
             want->push("${at.line}:${at.col}\t${String.over(image.text(key.text))}")
+        } else if key == null && target.identity != null {
+            let identity: String = String.over(image.text(target.identity))
+            if identity.starts_with("I") {
+                want->push("${at.line}:${at.col}\t${identity}")
+            }
         }
     }
     let common: usize = math::min(mine.len(), want.len())
@@ -2588,14 +2736,35 @@ fn witness_receipt(
     var unmatched: usize = 0
     for i, instance in mine.instance_rows() {
         let key: String = keys[i]
-        let row: ?usize = function_row_for_key(fixture, key)
+        let row: ?usize
+        if instance.reached {
+            row = function_row_for_key(fixture, key)
+        } else {
+            row = identity_row(fixture, key)
+        }
         if row == null || claimed[row] {
             outcomes[2] += 1
             try stdout::print("${dir}: generic witness body UNMATCHED: ${key}\n", io)
             continue
         }
         claimed[row] = true
-        reader->add_body(0, image.bodies, image.function_rows()[row].body, true)
+        let function: checked::Function = image.function_rows()[row]
+        if function.reached != instance.reached || (function.key != null) != instance.reached {
+            outcomes[1] += 1
+            try stdout::print("${dir}: ${key}: generic instance reach DIFFERS\n", io)
+            continue
+        }
+        if !instance.reached {
+            // Diagnostic-only rows point back to the symbolic template.
+            // There are no concrete witness sites to compare in that body.
+            outcomes[0] += 1
+            try stdout::print(
+                "${dir}: ${key}: reach equal; witness body skipped (diagnostic-only template)\n",
+                io,
+            )
+            continue
+        }
+        reader->add_body(0, image.bodies, function.body, true)
         let calls: List<String> = instance_call_rows(
             mine,
             bodies,
@@ -2707,6 +2876,31 @@ fn row_identity(row: []u8) ?String {
 }
 
 /// The recorded function row whose body key is this file and span.
+/// An unreached nongeneric function has no body key. Source site and role
+/// identify its row without reading its reach bit, which the receipt compares.
+fn unkeyed_function_row(m: checked::Module, f: Checked, src: diag::Source) ?usize {
+    let at: diag::LineCol = src.line_col(f.name_at)
+    for i, row in m.function_rows() {
+        let loc: ?checked::Loc = row.loc
+        if (
+            row.key == null
+            && !row.dispatch
+            && !row.generic
+            && row.twin == (f.role == checked::BodyRole.Writable)
+            && row.iterator_ == (f.role == checked::BodyRole.Iterator)
+            && loc != null
+            && !loc.in_std
+            && loc.line == at.line
+            && loc.col == at.col
+            && m.text(loc.file) == src.name.bytes()
+            && m.text(row.name) == f.name.bytes()
+        ) {
+            return i
+        }
+    }
+    return null
+}
+
 fn function_row(
     f: seam::Fixture,
     path: String,

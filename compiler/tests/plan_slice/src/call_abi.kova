@@ -1,0 +1,118 @@
+//! Compare the prototypes Plan computed with the operands and result of
+//! each actual call in the reference caller's verified graph.
+
+import std
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::core
+
+fn borrowed_call_abi(plan: core::Plan, m: checked::Module, dir: String, io: std::Io) !std::IoError {
+    var caller: ?u32 = null
+    var target: ?u32 = null
+    var scoped: ?u32 = null
+    for i, entry in plan.entry_rows() {
+        let f: checked::Function!core::PlanFault = plan.function_row(m, entry.function)
+        if f.error != null {
+            panic("missing planned function")
+        }
+        let name: []u8 = m.text(f.name)
+        if name == "call_both".bytes() {
+            caller = u32(i)
+            let callback: checked::Local = m.bodies.local(m.bodies.body(f.body), 2)
+            scoped = plan.scoped_call_shape(callback.type)
+        } else if name == "take_wide".bytes() {
+            target = u32(i)
+        }
+    }
+    if caller == null || target == null || scoped == null {
+        panic("missing planned caller, callee or scoped callback")
+    }
+    let direct: ?u32 = plan.entry_rows()[usize(target)].shape
+    if direct == null {
+        panic("missing planned direct prototype")
+    }
+    var tape = core::StageTape.new(
+        dir.clone(),
+        try load("${dir}/graphs.tsv", io),
+        try load("${dir}/graphs.rows", io),
+    )
+    var loaded_graph = core::StageReplay.new()
+    for let stage = tape->next(mut loaded_graph) {
+        if stage.entry == caller && stage.variant == "base" {
+            let loaded: core::StageOutcome = tape.load_pre_opt(mut loaded_graph, stage)
+            if loaded.fault != null {
+                panic("invalid reference caller graph")
+            }
+            let graph: core::Graph = loaded_graph.graph()
+            let payloads: core::Payloads = loaded_graph.payloads()
+            var direct_calls: u32 = 0
+            var indirect_calls: u32 = 0
+            for inst in graph.inst_rows() {
+                let op: core::Op = inst.op
+                match op {
+                    core::Op.Call => {
+                        let call: core::CallRow = payloads.call(op.call)
+                        if call.callee != target {
+                            panic("unexpected direct call target")
+                        }
+                        compare_call(
+                            plan.shapes,
+                            direct,
+                            graph,
+                            payloads.values(call.args),
+                            inst.result,
+                            "direct",
+                        )
+                        direct_calls += 1
+                    }
+                    core::Op.CallIndirect => {
+                        let call: core::CallRow = payloads.call(op.call)
+                        compare_call(
+                            plan.shapes,
+                            scoped,
+                            graph,
+                            payloads.values(call.args),
+                            inst.result,
+                            "indirect",
+                        )
+                        indirect_calls += 1
+                    }
+                    _ => {}
+                }
+            }
+            if direct_calls != 1 || indirect_calls != 1 {
+                panic("expected one direct and one indirect call in the caller graph")
+            }
+            try stdout::print("${dir}: caller ABI: 2/2 equal (direct and indirect)\n", io)
+            return
+        }
+    }
+    panic("missing pre-optimisation caller graph")
+}
+
+fn compare_call(
+    shapes: core::Prototypes,
+    id: u32,
+    graph: core::Graph,
+    args: []core::ValueId,
+    result: ?core::ValueId,
+    route: String,
+) {
+    let shape: core::Shape = shapes.shape(id)
+    let params: []core::Lane = shapes.param_lanes(shape)
+    if params.len() != args.len() || (result == null) != (shape.result == null) {
+        panic("${route} call ABI: operand or result count differs")
+    }
+    for i, arg in args {
+        if graph.lane(arg) != params[i] {
+            panic("${route} call ABI: operand ${i} differs")
+        }
+    }
+    // The fixture's last operand is the wide record, passed by address.
+    if params.len() == 0 || params[params.len() - 1] != core::Lane.Ptr {
+        panic("${route} call ABI: the caller did not pass the wide record by address")
+    }
+    if result != null && graph.lane(result) != shape.result {
+        panic("${route} call ABI: result lane differs")
+    }
+}

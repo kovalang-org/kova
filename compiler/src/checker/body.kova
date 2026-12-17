@@ -775,6 +775,25 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
                 end: end,
             }
         }
+        ast::Decl.Test => {
+            if !input.fact_key.test_ || input.params.len() != 0 || input.result != null {
+                return BodyError.WrongDeclaration
+            }
+            let test_: ast::Test = written.value
+            if test_.params.len() != 0 || test_.marks.len() != 0 || test_.panics != null {
+                w.refused = "a test with parameters, a mark or an expected panic"
+                return BodyError.OutsideSlice
+            }
+            pending = test_.pending
+            start = test_.start
+            end = test_.end
+            eager = ast::Block{
+                stmts: test_.body,
+                incomplete: test_.body_incomplete,
+                start: test_.open,
+                end: end,
+            }
+        }
         _ => return BodyError.WrongDeclaration
     }
     if start != input.span.start || end + 1 != input.span.end {
@@ -1057,8 +1076,15 @@ fn (w: mut BodyWorkspace)->walk(
                     mode = ParamMode.Own
                 }
                 let cap: ?String = input.types.capability(ty)
+                // A blank borrow needs a formal slot but no local reads.
+                let blank_record: bool = (
+                    mode == ParamMode.Borrow
+                    && param.name.text(source) == "_"
+                    && input.record_row(ty) != null
+                )
                 if (
                     !input.local_type(ty)
+                    && !blank_record
                     && !input.types.integer_type(ty)
                     && input.function_type(ty) == null
                     && input.enum_row(ty, true) == null
@@ -1075,7 +1101,11 @@ fn (w: mut BodyWorkspace)->walk(
                 try w->declare(mut out, source, input, param.name, ty, false, mode, mut diagnostics)
             }
         }
-        _ => panic("deferred function changed declaration kind")
+        ast::Decl.Test => {
+            w.fixed_signature = true
+            w.name_at = decl.value.name_start
+        }
+        _ => panic("deferred body changed declaration kind")
     }
     let base: usize = w.frames.len()
     w.body_stmts = block.stmts
@@ -2640,18 +2670,14 @@ fn (w: mut BodyWorkspace)->declare(
     let owned: bool = param == ParamMode.Own
     let mutable: bool = !unnamed && (variable || writable || owned)
     // The parameter `in` names is the caller's value, reached by its address.
-    // The checker reads large, named read-only parameters by address too.
-    let by_address: bool = (
-        param == ParamMode.Borrow
-        && (input.view == u32(w.decls.len()) || (!unnamed && input.by_address(ty)))
-    )
+    let view_origin: bool = param == ParamMode.Borrow && input.view == u32(w.decls.len())
     let local: checked::LocalId = out->add_local(
         checked::Local{
             name: out->intern(name),
             type: ty,
             mutable: mutable,
-            by_ref: writable || by_address,
-            read_only: by_address,
+            by_ref: writable || view_origin,
+            read_only: view_origin,
             own_: owned,
             callback: callback,
             ..

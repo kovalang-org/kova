@@ -1,0 +1,50 @@
+//! Lower the parameter ABI after the function reach walk. Body checking
+//! only establishes declared borrows; the calling convention is not a rule
+//! for which expressions the body can read or write.
+
+import kova_selfhost::checked
+
+/// A large aggregate goes by address. Primitive and error-union arguments
+/// stay values so that a later argument changing the place can't change
+/// the value an earlier argument already read.
+fn (types: TypeStore).formal_by_address(layouts: Layouts, t: checked::Type) bool {
+    return !t.is_union() && !types.primitive(t) && layouts.of(t).size > 16
+}
+
+struct Formals {
+    body: checked::BodyId,
+    first: u32 = 0,
+    count: u32,
+}
+
+/// Lower a body selected for emission and all its anonymous functions.
+/// A test passes zero outer formals, and a dispatch slot has no anons.
+pub fn lower_formal_borrows(
+    bodies: mut checked::Bodies,
+    types: TypeStore,
+    layouts: Layouts,
+    root: checked::BodyId,
+    formals: u32,
+) {
+    var todo = List<Formals>.new()
+    var current = Formals{ body: root, count: formals, .. }
+    for {
+        let body: checked::Body = bodies.body(current.body)
+        for i in current.first..<(current.first + current.count) {
+            var p: checked::Local = bodies.local(body, i)
+            if !p.by_ref && !p.own_ && !p.callback && types.formal_by_address(layouts, p.type) {
+                p.by_ref = true
+                p.read_only = true
+                bodies->set_local(checked::LocalId{ index: body.locals.start + i }, p)
+            }
+        }
+        for a in bodies.anon_run(body.anons) {
+            todo->push(Formals{ body: a.body, first: a.first_param, count: a.params })
+        }
+        let next: ?Formals = todo->pop()
+        if next == null {
+            break
+        }
+        current = next
+    }
+}

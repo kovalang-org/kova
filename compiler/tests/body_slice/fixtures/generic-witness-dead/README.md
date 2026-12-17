@@ -1,0 +1,1 @@
+An unreachable caller requests `get<Zero>`, for which no reached body requests an instance. Its concrete call site and the instance's diagnostic-only reach are compared. The instance has an identity but no executable body key and admits no witness table for emission.

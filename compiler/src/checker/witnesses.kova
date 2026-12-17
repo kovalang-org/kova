@@ -6,6 +6,7 @@
 
 import std
 import kova_selfhost::checked
+import kova_selfhost::diag
 import kova_selfhost::work
 
 /// A direct target in the witness walk. Function values have no call site.
@@ -19,6 +20,9 @@ pub struct WitnessCall {
 enum WitnessDemand {
     Call {
         call: WitnessCall,
+    },
+    Held {
+        type: checked::Type,
     },
     Borrow {
         iface: u32,
@@ -45,6 +49,8 @@ pub struct WitnessSelection implements std::Equality {
 pub struct WitnessInstance {
     pub signature: usize,
     pub argument: checked::Type,
+    /// A diagnostic-only instance is checked but not emitted or keyed.
+    pub reached: bool,
     pub selections: checked::Range = checked::Range{ .. },
 }
 
@@ -58,12 +64,15 @@ pub struct WitnessReplay {
     prefix: u32,
     rows: List<VisitRow> = List<VisitRow>.new(),
     demands: List<WitnessDemand> = List<WitnessDemand>.new(),
+    tests: List<checked::Range> = List<checked::Range>.new(),
     later: List<usize> = List<usize>.new(),
     tables: List<Witness> = List<Witness>.new(),
     instances: List<WitnessInstance> = List<WitnessInstance>.new(),
     by_argument: Map<[2]u64, usize> = Map<[2]u64, usize>.new(),
     pending: List<usize> = List<usize>.new(),
     selections: List<WitnessSelection> = List<WitnessSelection>.new(),
+    held: Set<u32> = Set<u32>.new(),
+    pending_types: List<u32> = List<u32>.new(),
     frames: work::Work<WitnessFrame>,
 }
 
@@ -88,8 +97,148 @@ fn (w: mut WitnessReplay)->reach(signature: usize) {
 
 fn (w: mut WitnessReplay)->reach_call(slot: u32) {
     // The installed prefix cannot call a declaration in this package.
-    if slot >= w.prefix && usize(slot - w.prefix) < w.rows.len() {
-        w->reach(usize(slot - w.prefix))
+    let local: ?usize = w.local_slot(slot)
+    if local != null {
+        w->reach(local)
+    }
+}
+
+enum FunctionUse implements std::Equality {
+    None,
+    SelfOnly,
+    Other,
+}
+
+/// Reach for emission and use for warnings are different. Any other body
+/// can use a function, even when neither body is reachable. Only warn when
+/// all bodies and conformance have been checked and no error can hide a use.
+pub fn (w: WitnessReplay).warn_unused_functions(
+    sigs: []PublishedSignature,
+    external: []usize,
+    conformed: Conformance,
+    types: TypeStore,
+    src: diag::Source,
+    complete_selection: bool,
+    diagnostics: mut diag::DiagnosticList,
+) {
+    if !complete_selection || src.in_std {
+        return
+    }
+    for d in diagnostics.items {
+        if !d.warning {
+            return
+        }
+    }
+    if conformed.left_out.len() != 0 {
+        return
+    }
+    var uses = List<FunctionUse>.new()
+    for fixed in conformed.fixed_by {
+        if fixed == null {
+            uses->push(FunctionUse.None)
+        } else {
+            uses->push(FunctionUse.Other)
+        }
+    }
+    for root in external {
+        uses[root] = FunctionUse.Other
+    }
+    for self, row in w.rows {
+        w.note_uses(row.demands, self, mut uses)
+    }
+    for run in w.tests {
+        w.note_uses(run, null, mut uses)
+    }
+    for i, sig in sigs {
+        let used: FunctionUse = uses[i]
+        if (
+            sig.public
+            || !sig.in_file
+            || sig.kind != SignatureKind.Declared
+            || used == FunctionUse.Other
+        ) {
+            continue
+        }
+        let owner: ?u32 = sig.owner
+        if owner != null && sig.short == "cleanup" && types.row(owner).drops {
+            continue
+        }
+        let pair: ?u32 = sig.pair
+        if !sig.twin && pair != null {
+            let twin: ?usize = w.local_slot(pair)
+            if twin != null && uses[twin] == FunctionUse.Other {
+                continue
+            }
+        }
+        let verb: String
+        let fix: String
+        if sig.iterator_ {
+            verb = "loops over"
+            fix = "remove it, or loop over it"
+        } else {
+            verb = "calls"
+            fix = "remove it, or call it"
+        }
+        var message: String = "nothing in the module ${verb} `${sig.name}`"
+        if used == FunctionUse.SelfOnly {
+            message->append(" but `${sig.name}` itself")
+        }
+        diagnostics->add(src, sig.name_start, "unused-function", own message, own fix)
+        diagnostics.items[diagnostics.items.len() - 1].warning = true
+    }
+}
+
+fn (w: WitnessReplay).note_uses(run: checked::Range, self: ?usize, uses: mut List<FunctionUse>) {
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => {
+                let k: ?usize = w.local_slot(d.call.slot)
+                if k != null && uses[k] != FunctionUse.Other {
+                    if k == self {
+                        uses[k] = FunctionUse.SelfOnly
+                    } else {
+                        uses[k] = FunctionUse.Other
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn (w: WitnessReplay).local_slot(slot: u32) ?usize {
+    if slot < w.prefix || usize(slot - w.prefix) >= w.rows.len() {
+        return null
+    }
+    return usize(slot - w.prefix)
+}
+
+pub fn (w: mut WitnessReplay)->close_calls(roots: []usize) {
+    for k in roots {
+        w->reach(k)
+    }
+    for i in 0..<w.tests.len() {
+        let run: checked::Range = w.tests[i]
+        w->reach_calls(run)
+    }
+    for {
+        let next: ?usize = w.later->pop()
+        if next == null {
+            break
+        }
+        let run: checked::Range = w.rows[next].demands
+        w->reach_calls(run)
+    }
+}
+
+fn (w: mut WitnessReplay)->reach_calls(run: checked::Range) {
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => w->reach_call(d.call.slot)
+            _ => {}
+        }
     }
 }
 
@@ -99,41 +248,35 @@ pub fn (w: mut WitnessReplay)->resolve(
     sigs: []PublishedSignature,
     roots: []usize,
 ) {
-    for k in roots {
-        w->reach(k)
-    }
-    for {
-        let next: ?usize = w.later->pop()
-        if next == null {
-            break
-        }
-        let run: checked::Range = w.rows[next].demands
-        for i in run.start..<(run.start + run.len) {
-            let d: WitnessDemand = w.demands[usize(i)]
-            match d {
-                WitnessDemand.Call => w->reach_call(d.call.slot)
-                WitnessDemand.Borrow => {}
-            }
-        }
-    }
+    w->close_calls(roots)
     for i in 0..<sigs.len() {
         if w.reached(i) {
             w->visit(mut out, sigs, i)
             w->visit_instances(mut types, sigs)
         }
     }
-    for {
-        let next: ?usize = w.later->pop()
-        if next == null {
-            break
-        }
-        w->visit(mut out, sigs, next)
+    for i in 0..<w.tests.len() {
+        let run: checked::Range = w.tests[i]
+        w->visit_demands(mut out, sigs, run, true)
         w->visit_instances(mut types, sigs)
     }
-    // Diagnostic-only bodies may refer to a table already admitted, but
-    // they must not add one or reach a method.
+    for {
+        let next: ?usize = w.later->pop()
+        if next != null {
+            w->visit(mut out, sigs, next)
+            w->visit_instances(mut types, sigs)
+        } else if w.pending_types.len() != 0 {
+            w->reach_held_hooks(types, sigs)
+            w->visit_instances(mut types, sigs)
+        } else {
+            break
+        }
+    }
+    // Finish emission reach first. Instances requested only for diagnostics
+    // may refer to a table already admitted, but cannot add or reach one.
     for i in 0..<sigs.len() {
         w->visit(mut out, sigs, i)
+        w->visit_instances(mut types, sigs)
     }
 }
 
@@ -143,13 +286,27 @@ fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSign
     }
     w.rows[i].visited = true
     let live: bool = w.reached(i)
+    let ret: ?checked::Type = sigs[i].ret
+    if live && ret != null && sigs[i].kind == SignatureKind.Declared {
+        w->hold_type(ret)
+    }
     let run: checked::Range = w.rows[i].demands
+    w->visit_demands(mut out, sigs, run, live)
+}
+
+fn (w: mut WitnessReplay)->visit_demands(
+    out: mut checked::Bodies,
+    sigs: []PublishedSignature,
+    run: checked::Range,
+    live: bool,
+) {
     for k in run.start..<(run.start + run.len) {
         let d: WitnessDemand = w.demands[usize(k)]
         match d {
-            WitnessDemand.Call => {
+            WitnessDemand.Call => w->admit_call(sigs, d.call.slot, d.call.argument, live)
+            WitnessDemand.Held => {
                 if live {
-                    w->admit_call(sigs, d.call.slot, d.call.argument)
+                    w->hold_type(d.type)
                 }
             }
             WitnessDemand.Borrow => {
@@ -168,13 +325,86 @@ fn (w: mut WitnessReplay)->visit(out: mut checked::Bodies, sigs: []PublishedSign
     }
 }
 
+fn (w: mut WitnessReplay)->hold_type(t: checked::Type) {
+    let base: checked::Type = t.base()
+    if base.is_union() {
+        w->hold_named(base.union_value().base().named_index())
+        w->hold_named(base.union_error().named_index())
+    } else {
+        w->hold_named(base.named_index())
+    }
+}
+
+fn (w: mut WitnessReplay)->hold_named(i: ?u32) {
+    if i != null && !w.held.contains(i) {
+        w.held->add(i)
+        w.pending_types->push(i)
+    }
+}
+
+// The Clone bit of the std-interface tags carried by a declaration row.
+const CLONE_BOUND: u8 = 1 << 5
+
+/// A value may call a cleanup or clone hook without naming it. Follow what
+/// it holds, including indirect fields and container items, not raw pointees.
+fn (w: mut WitnessReplay)->reach_held_hooks(types: TypeStore, sigs: []PublishedSignature) {
+    for {
+        let i: ?u32 = w.pending_types->pop()
+        if i == null {
+            break
+        }
+        if i >= types.published_len() || !types.holds(i) {
+            continue
+        }
+        let r: TypeRow = types.row(i)
+        if r.open || r.param || r.pointer {
+            continue
+        }
+        let owner: u32 = r.decl(i)
+        let decl: TypeRow = types.row(owner)
+        if decl.drops {
+            w->admit_hook(sigs, method(sigs, owner, "cleanup"), r.args)
+            if (decl.std_ifaces & CLONE_BOUND) != 0 {
+                w->admit_hook(sigs, method(sigs, owner, "clone"), r.args)
+            }
+        }
+        for a in r.args {
+            w->hold_type(a)
+        }
+        for k in 0..<r.lists() {
+            for f in r.list(k) {
+                w->hold_type(f.type)
+            }
+        }
+    }
+}
+
+fn (w: mut WitnessReplay)->admit_hook(
+    sigs: []PublishedSignature,
+    slot: ?u32,
+    args: []checked::Type,
+) {
+    if slot == null {
+        return
+    }
+    let params: u32 = sigs[usize(slot)].type_params
+    if params == 0 {
+        w->reach(usize(slot))
+    } else if params == 1 && args.len() == 1 {
+        w->admit_call(sigs, w.prefix + slot, args[0], true)
+    }
+}
+
 fn (w: mut WitnessReplay)->admit_call(
     sigs: []PublishedSignature,
     slot: u32,
     argument: ?checked::Type,
+    live: bool,
 ) {
     if argument == null {
-        w->reach_call(slot)
+        if live {
+            w->reach_call(slot)
+        }
         return
     }
     if argument == checked::ERR || slot < w.prefix || usize(slot - w.prefix) >= sigs.len() {
@@ -188,7 +418,9 @@ fn (w: mut WitnessReplay)->admit_call(
     if w.by_argument.get(key) == null {
         let i: usize = w.instances.len()
         w.by_argument->put(key, i)
-        w.instances->push(WitnessInstance{ signature: signature, argument: argument, .. })
+        w.instances->push(
+            WitnessInstance{ signature: signature, argument: argument, reached: live, .. },
+        )
         w.pending->push(i)
     }
 }
@@ -207,6 +439,10 @@ fn (w: mut WitnessReplay)->visit_instances(types: mut TypeStore, sigs: []Publish
         if param == null {
             panic("a witness instance without its template's type parameter")
         }
+        let ret: ?checked::Type = sigs[f.signature].ret
+        if f.reached && ret != null {
+            w->hold_type(types->subst(ret, [param], [f.argument]))
+        }
         let start: u32 = u32(w.selections.len())
         let run: checked::Range = w.rows[f.signature].demands
         for k in run.start..<(run.start + run.len) {
@@ -217,12 +453,17 @@ fn (w: mut WitnessReplay)->visit_instances(types: mut TypeStore, sigs: []Publish
                     if arg != null {
                         arg = types->subst(arg, [param], [f.argument])
                     }
-                    w->admit_call(sigs, d.call.slot, arg)
+                    w->admit_call(sigs, d.call.slot, arg, f.reached)
                 }
                 WitnessDemand.Borrow => {
                     let impl: checked::Type = types->subst(d.impl, [param], [f.argument])
-                    let table: u32 = w->table_for(sigs, d.iface, impl, true)
+                    let table: u32 = w->table_for(sigs, d.iface, impl, f.reached)
                     w.selections->push(WitnessSelection{ iface: d.iface, impl: impl, table: table })
+                }
+                WitnessDemand.Held => {
+                    if f.reached {
+                        w->hold_type(types->subst(d.type, [param], [f.argument]))
+                    }
                 }
             }
         }
@@ -375,6 +616,20 @@ pub fn (w: mut WitnessReplay)->add_body(
     id: checked::BodyId,
     local: bool,
 ) {
+    let run: checked::Range = w->collect_demands(bodies, id, local)
+    w.rows[signature].demands = run
+}
+
+pub fn (w: mut WitnessReplay)->add_test(bodies: checked::Bodies, id: checked::BodyId) {
+    let run: checked::Range = w->collect_demands(bodies, id, true)
+    w.tests->push(run)
+}
+
+fn (w: mut WitnessReplay)->collect_demands(
+    bodies: checked::Bodies,
+    id: checked::BodyId,
+    local: bool,
+) checked::Range {
     let start = u32(w.demands.len())
     w.frames->push(WitnessFrame.Body{ id: id })
     for w.frames.len() > 0 {
@@ -406,7 +661,7 @@ pub fn (w: mut WitnessReplay)->add_body(
             }
         }
     }
-    w.rows[signature].demands = checked::Range{ start: start, len: u32(w.demands.len()) - start }
+    return checked::Range{ start: start, len: u32(w.demands.len()) - start }
 }
 
 fn (w: mut WitnessReplay)->expr_edge(id: ?checked::ExprId) {
@@ -431,6 +686,9 @@ fn (w: mut WitnessReplay)->stmts_edge(run: checked::Run<checked::Stmt>) {
 
 fn (w: mut WitnessReplay)->body_edges(bodies: checked::Bodies, id: checked::BodyId) {
     let body: checked::Body = bodies.body(id)
+    for l in bodies.local_run(body.locals) {
+        w->held_edge(l.type)
+    }
     w->stmts_edge(body.stmts)
     let anons: []checked::Anon = bodies.anon_run(body.anons)
     var i: usize = anons.len()
@@ -581,8 +839,16 @@ fn (w: mut WitnessReplay)->stmt_edges(b: checked::Bodies, s: checked::Stmt) {
     }
 }
 
+fn (w: mut WitnessReplay)->held_edge(t: checked::Type) {
+    let base: checked::Type = t.base()
+    if base.is_union() || base.named_index() != null {
+        w.demands->push(WitnessDemand.Held{ type: t })
+    }
+}
+
 fn (w: mut WitnessReplay)->expr_edges(b: checked::Bodies, id: checked::ExprId) {
     let e: checked::Expr = b.expr(id)
+    w->held_edge(e.type)
     let k: checked::ExprKind = e.kind
     match k {
         checked::ExprKind.Dyn => {

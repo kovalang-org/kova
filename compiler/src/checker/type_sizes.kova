@@ -128,6 +128,62 @@ pub fn (l: Layouts).named(i: u32) checked::Layout {
     return l.layouts[usize(i)]
 }
 
+/// The shape of a Kova type as layout reads it, directly from the store.
+pub fn (s: TypeStore).layout_shape(i: u32) Shape {
+    let t: TypeRow = s.row(i)
+    if t.c_record != null {
+        // A C declaration supplies its own size and alignment, not the
+        // layout of its Kova members.
+        return Shape.Known{ layout: EMPTY }
+    }
+    if t.iface != null {
+        return Shape.Interface
+    }
+    if (t.pointer || t.func != null) && t.generic != i {
+        return Shape.Pointer
+    }
+    if t.array != null && t.generic != i {
+        return Shape.Array{ count: t.array, item: t.args[0] }
+    }
+    let variants: ?List<Variant> = t.variants
+    if variants == null {
+        return Shape.Fields{ fields: layout_fields(t.fields) }
+    }
+    var vs = List<List<FieldLayout>>.new()
+    for v in variants {
+        vs->push(layout_fields(v.fields))
+    }
+    return Shape.Variants{ variants: own vs }
+}
+
+fn layout_fields(fields: []Field) List<FieldLayout> {
+    var out = List<FieldLayout>.new()
+    for f in fields {
+        out->push(FieldLayout{ type: f.type, held_elsewhere: f.is_indirect })
+    }
+    return out
+}
+
+/// Layouts for the Kova types the check knows. A decoded prefix row also
+/// has its dependencies decoded. Unread rows cannot occur in a body.
+pub fn (s: TypeStore).layouts() Layouts {
+    var named = List<NamedType>.new()
+    for i in 0..<s.published_len() {
+        if !s.holds(i) {
+            named->push(NamedType{ shape: Shape.Known{ layout: EMPTY }, .. })
+            continue
+        }
+        let r: TypeRow = s.row(i)
+        // Function values are pointer-sized but their optionals still have a tag.
+        let raw: bool = r.pointer && r.generic != i
+        let handle: bool = !r.open && r.src.in_std() && s.row(r.decl(i)).name == "std::Handle"
+        named->push(NamedType{ shape: s.layout_shape(i), flagless: raw || handle })
+    }
+    var out = Layouts.new(own named)
+    out->lay_out(0)
+    return out
+}
+
 /// Lays out each type from `first`, in index order.
 pub fn (l: mut Layouts)->lay_out(first: u32) {
     for i in usize(first)..<l.types.len() {

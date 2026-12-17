@@ -1,0 +1,1 @@
+A test block is the only caller of a private function. Its checked call suppresses that function's warning. The uncalled `_helper` still warns: the blank-name convention applies to bindings, not functions. The library check compares diagnostics without emitting a checked image.

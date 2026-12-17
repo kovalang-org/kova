@@ -18,6 +18,8 @@ A `String.from(own bytes)` expression transfers a byte list's allocation into a 
 
 The recorded `closure` rows compare names, not prototypes. The core unit tests check the scoped prototype lanes directly, for both scalar returns and returns through a result home.
 
+`borrowed_calls.kova` calls the same wide-record reader directly and through a scoped callback. `--borrowed-call-abi` requires both operations in the verified caller graph. It compares their operand and result lanes against the prototypes computed by Plan and checks that both calls pass the wide record through an address lane. This checks the caller ABI at the planning boundary; it does not run the port's indirect call lowering.
+
 `reader_buffer.kova` checks the ordinary entry and binding ABI of a `std::Reader` implementation with a writable byte buffer. The success result is an optional prefix of that same slice type, with a presence flag separate from its descriptor. The signature check uses checked facts; enforcing the returned prefix at runtime belongs to lowering. `controls.py --reader` flips the `ByteReader.read` binding frame and requires a difference at that binding.
 
 A capture without `core-0.ksc` (a refused check) must have no plan rows. Startup's own gap, a `main` formal it has no value for, is planned but not receipted: the check refuses such a `main` first.
