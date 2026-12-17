@@ -8,6 +8,7 @@ import std::mem
 import std::path
 import std::stderr
 import std::stdout
+import kova_selfhost::c_table
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::diag
@@ -218,14 +219,11 @@ fn (t: CheckTarget).check(input: String, absolute: String, io: std::Io) u8!std::
     if selection.items.len() != 0 {
         return refuse("combined package layout and source diagnostics", input, io)
     }
-    if manifest != null {
-        if manifest.requires.len() != 0 {
-            return refuse("package dependency checking", "kova.toml:1:1", io)
-        }
-        if manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0 {
-            return refuse("C manifest inputs", "kova.toml:1:1", io)
-        }
+    if manifest != null && manifest.requires.len() != 0 {
+        return refuse("package dependency checking", "kova.toml:1:1", io)
     }
+    // Checking reads c.h with the manifest's package context. Only a build
+    // compiles the listed sources or links the listed libraries.
     var trial = CheckTrial{
         input: CheckInput{
             dir: t.dir.clone(),
@@ -459,16 +457,38 @@ fn (input: CheckInput).attempt(
             return CheckAttempt.Refused{ gap: unsupported.clone() }
         }
     }
+    if read.packages.root == null {
+        for u in units {
+            for imp in u.file.imports {
+                if imp.path == "c" {
+                    return CheckAttempt.Refused{
+                        gap: checker::CheckGap.of(u.src, imp.start, "standalone C import"),
+                    }
+                }
+            }
+        }
+    }
     var image: checker::PackageImage = checker::PackageImage.new(input.program)
-    let request = checker::Request{
+    var request = checker::Request{
         purpose: checker::Purpose.Errors,
         std_modules: stdlib.std_files().modules().clone(),
         packages: own read.packages,
         ..
     }
+    let c_header: ?checker::ForeignHeader!c_table::ReadError = check_c_header(
+        input.dir,
+        mut units,
+        mut request,
+        mut reports,
+        io,
+    )
+    if c_header.error != null {
+        return check_refusal(input.dir, "C declaration table could not be read")
+    }
     let gap: ?checker::CheckGap = try checker::check_package(
         mut units,
         request,
+        own c_header,
         input.release,
         own stdlib,
         mut reports,
