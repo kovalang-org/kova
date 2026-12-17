@@ -1,0 +1,523 @@
+// Conversions written with a number type's name, `T(x)`: the existing
+// compiler's `conversionTo`. One argument, of a number, or a `bool` for an
+// integer type; a literal expression takes the type as a `let` with the
+// type written gives it. The float rules that scan an operation on
+// constants for a value that isn't finite aren't ported: a conversion that
+// would need them is refused.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+// `T(x)`, the call `call`, of the type its name gives, or a call
+// refused.
+fn (w: mut BodyWorkspace)->conversion(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    call: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let kind: ast::ExprKind = arena.expr(call).kind
+    match kind {
+        ast::ExprKind.Call => {
+            return try w->conversion_to(
+                mut out,
+                src,
+                arena,
+                types,
+                call,
+                checked::Type.from_name(kind.callee.text(src)),
+                kind.callee.start,
+                kind.args,
+                mut diags,
+            )
+        }
+        _ => panic("a conversion that isn't a call")
+    }
+}
+
+// `target(args)`, the call `call` written with the type's name at `at`.
+// Null when the value is still to come, through the frames it pushes.
+fn (w: mut BodyWorkspace)->conversion_to(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    types: TypeStore,
+    call: ast::ExprRef,
+    target: ?checked::Type,
+    at: u32,
+    args: ast::Run<ast::ExprRef>,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    if target == null {
+        w.refused = "a call"
+        return BodyError.OutsideSlice
+    }
+    // `T(x)` of a type parameter `T` under `std::Integer`.
+    if !target.is_number() && target != checked::BOOL && !target.is_lanes() {
+        if !types.integer_type(target) {
+            w.refused = "a call"
+            return BodyError.OutsideSlice
+        }
+        if arena.operands.get(args).len() != 1 {
+            w.refused = "a conversion to a type parameter of other than one value"
+            return BodyError.OutsideSlice
+        }
+        let only: ast::ExprRef = arena.operands.get(args)[0]
+        if parser::needs_context(only, arena) {
+            w.frames->push(CheckFrame.Expr{ node: only, hint: target, cond: false })
+            return null
+        }
+        w.frames->push(CheckFrame.Convert{ at: at, target: target, arg: only })
+        w.frames->push(CheckFrame.Expr{ node: only, hint: null, cond: false })
+        return null
+    }
+    let all: []ast::ExprRef = arena.operands.get(args)
+    if target.is_lanes() {
+        // Each argument is checked alone, then the error stands after theirs.
+        let callee: String = builtin_name(target) ?? number_name(target)
+        let message: String = "there is no conversion to `${callee}`: conversions between lane types are not built yet"
+        let d: diag::Diagnostic
+        if target.is_vector() {
+            d = lane_error(src, arena, call, at, callee, message, all)
+        } else {
+            d = habit_error(
+                src,
+                at,
+                "operand-type",
+                message,
+                "a mask is what a comparison of two vectors gives, as `a < b`",
+            )
+        }
+        return w->alone(mut out, src, arena, call, own d, true, mut diags)
+    }
+    let name: String = number_name(target)
+    if target == checked::BOOL {
+        let x: String
+        if all.len() == 1 {
+            x = expr_text(src, arena, all[0])
+        } else {
+            x = "x"
+        }
+        diags->add(
+            src,
+            at,
+            "operand-type",
+            "there is no conversion to `bool`",
+            "compare instead, as in `${x} != 0`",
+        )
+        return w->err(mut out)
+    }
+    if all.len() != 1 {
+        diags->add(
+            src,
+            at,
+            "argument-count",
+            "a conversion takes one value, but is given ${all.len()}",
+            "write `${name}(x)`",
+        )
+        return w->err(mut out)
+    }
+    let arg: ast::ExprRef = all[0]
+    if parser::needs_context(arg, arena) {
+        let inner: ast::ExprRef = arg.strip_parens(arena)
+        var float_literal: bool = false
+        match arena.expr(inner).kind {
+            ast::ExprKind.Float => float_literal = true
+            _ => {}
+        }
+        // Float arithmetic converted to an integer type: worked out as an
+        // `f64`, then converted, which drops the fraction.
+        if target.is_int() && !float_literal && float_default(arena, arg) {
+            let c: ast::Expr = arena.expr(call)
+            let ty: String = trim_conversion_open(
+                src.text[usize(c.start)..<usize(arena.expr(arg).start)],
+            )
+            let x: String = source_of(src, arena, arg)
+            let fix: HabitFix = led_fix(
+                src,
+                arena,
+                call,
+                "work it out as an `f64` and convert that: ",
+                "${ty}(f64(${x}))",
+            )
+            var d: diag::Diagnostic = habit_error(
+                src,
+                arena.expr(arg).start,
+                "type-mismatch",
+                "`${x}` is float arithmetic, which `${ty}(…)` can't give its type: `${ty}` is an integer type",
+                "${fix.words}, which drops the fraction",
+            )
+            d.edit = own fix.edit
+            diags.items->push(own d)
+            return w->err(mut out)
+        }
+        if target.is_float() && !plain_number(arena, arg) {
+            w.refused = "a float conversion of a constant operation, whose finiteness check is unported"
+            return BodyError.OutsideSlice
+        }
+        w.frames->push(CheckFrame.Expr{ node: arg, hint: target, cond: false })
+        return null
+    }
+    w.frames->push(CheckFrame.Convert{ at: at, target: target, arg: arg })
+    w.frames->push(CheckFrame.Expr{ node: arg, hint: null, cond: false })
+    return null
+}
+
+// `C(` before the argument of a conversion, as Zig trims it: the type's
+// name as written.
+fn trim_conversion_open(text: String) String {
+    var end: usize = text.len()
+    for end > 0 && (text[end - 1] == '(' || text[end - 1] == ' ') {
+        end -= 1
+    }
+    return text[..<end].clone()
+}
+
+// Whether `e` is a number literal, maybe negated, in parentheses or not:
+// a value with no operation for the float rules to work out.
+fn plain_number(arena: ast::Arena, e: ast::ExprRef) bool {
+    var x: ast::ExprRef = e.strip_parens(arena)
+    let kind: ast::ExprKind = arena.expr(x).kind
+    match kind {
+        ast::ExprKind.Unary => {
+            if kind.op != ast::UnaryOp.Neg {
+                return false
+            }
+            x = kind.operand.strip_parens(arena)
+        }
+        _ => {}
+    }
+    match arena.expr(x).kind {
+        ast::ExprKind.Int, ast::ExprKind.Float => return true
+        _ => return false
+    }
+}
+
+// `target(v)`, written with the type's name at `at`, of the argument
+// `arg`. In a body, a conversion of a known value that doesn't fit is its
+// error.
+fn (w: mut BodyWorkspace)->converted(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    at: u32,
+    target: checked::Type,
+    arg: ast::ExprRef,
+    v: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let types: TypeStore = input.types
+    let from: checked::Type = out.expr(v).type
+    if from == checked::ERR {
+        return w->err(mut out)
+    }
+    if !target.is_number() {
+        if !types.integer_type(from) && from != checked::BOOL {
+            w.refused = "a conversion of a value that isn't an integer or a `bool`"
+            return BodyError.OutsideSlice
+        }
+        return w.convert_node(mut out, src, at, target, v)
+    }
+    let name: String = number_name(target)
+    let x: String = expr_text(src, arena, arg)
+    if from.is_optional() {
+        if w.optional_use(
+            out,
+            src,
+            arena,
+            input,
+            arg,
+            from,
+            "it can't be converted",
+            "write `${name}(",
+            ")`",
+            mut diags,
+        ) {
+            return w->err(mut out)
+        }
+        w.refused = "a conversion of an optional whose narrowing note is unported"
+        return BodyError.OutsideSlice
+    }
+    let row: ?TypeRow = types.at(from)
+    if row != null && !row.param && row.variants != null && row.iface == null {
+        let named: String = types.type_name(from)
+        diags->add(
+            src,
+            arena.expr(arg).start,
+            "operand-type",
+            "there is no conversion from `${named}`, an enum, to a number",
+            "write a `match` with an assignment or `return` on the line inside each arm, or a function on `${named}` that returns the number, as in `fn (${value_name(named)}: ${named}).code() ${name}`",
+        )
+        return w->err(mut out)
+    }
+    // A `bool` converts to an integer type, as 0 or 1.
+    if from == checked::BOOL && target.is_float() {
+        let fix: String
+        match arena.expr(arg).kind {
+            ast::ExprKind.Bool => {
+                fix = "write the number, as in `${bool_number(src, arena, target, arg)}`"
+            }
+            _ => {
+                fix = "convert it to an integer first, as in `${bool_number(src, arena, target, arg)}`, which gives 0 or 1"
+            }
+        }
+        diags->add(
+            src,
+            arena.expr(arg).start,
+            "operand-type",
+            "there is no conversion from `bool` to a float",
+            own fix,
+        )
+        return w->err(mut out)
+    }
+    if row != null && row.param {
+        if !converts_out(src, arena, name, arg, row, mut diags) {
+            return w->err(mut out)
+        }
+        return w.convert_node(mut out, src, at, target, v)
+    }
+    if !((target.is_number() && from.is_number()) || (from == checked::BOOL && target.is_int())) {
+        let fix: String
+        if from == checked::STRING {
+            fix = "a conversion takes a number; to convert a byte, write `${name}(${x}[i])`"
+        } else {
+            fix = "a conversion takes a number; to convert a field, write it, as in `${name}(${x}.x)`"
+        }
+        diags->add(
+            src,
+            arena.expr(arg).start,
+            "operand-type",
+            "there is no conversion from `${input.type_text(from)}`",
+            own fix,
+        )
+        return w->err(mut out)
+    }
+    if (from.is_float() || target.is_float()) && float_constants(out, v) {
+        w.refused = "a float conversion of constants, whose range and finiteness checks are unported"
+        return BodyError.OutsideSlice
+    }
+    if !w.in_constant && from.is_int() && target.is_int() && !target.holds_all(from) {
+        let k: ?Folded = w.fold->value(out, v, FoldMode.Probe, src, mut diags)
+        if k != null && k.to_int(target, at, false, src, mut diags) == null {
+            k.to_int(target, at, true, src, mut diags)
+            return w->err(mut out)
+        }
+    }
+    return w.convert_node(mut out, src, at, target, v)
+}
+
+fn (w: BodyWorkspace).convert_node(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    at: u32,
+    target: checked::Type,
+    v: checked::ExprId,
+) checked::ExprId {
+    return out->add_expr(
+        checked::Expr{
+            type: target,
+            kind: checked::ExprKind.Convert{ operand: v, loc: w.loc(src, at) },
+            ..
+        },
+    )
+}
+
+// `b`, a `bool`, as a number of type `to`, for a fix: the number a
+// literal gives, and of a float, which a `bool` doesn't convert to,
+// `f64(u8(b))`.
+fn bool_number(src: diag::Source, arena: ast::Arena, to: checked::Type, b: ast::ExprRef) String {
+    let kind: ast::ExprKind = arena.expr(b).kind
+    match kind {
+        ast::ExprKind.Bool => {
+            if to.is_float() {
+                if kind.value {
+                    return "1.0"
+                }
+                return "0.0"
+            }
+            if kind.value {
+                return "1"
+            }
+            return "0"
+        }
+        _ => {}
+    }
+    if to.is_float() {
+        return "${number_name(to)}(u8(${expr_text(src, arena, b)}))"
+    }
+    return "${number_name(to)}(${expr_text(src, arena, b)})"
+}
+
+// Whether `x`, `arg`, of the type parameter `param`, converts out of it in
+// `callee(x)`: where `std::Integer` or `std::Float` grants it. Else its
+// error, which names them.
+fn converts_out(
+    src: diag::Source,
+    arena: ast::Arena,
+    callee: String,
+    arg: ast::ExprRef,
+    param: TypeRow,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let bounds: u8 = param.numeric
+    if (bounds & (INTEGER_BOUND | FLOAT_BOUND)) != 0 {
+        return true
+    }
+    let p: String = param.name
+    let x: String = expr_text(src, arena, arg)
+    let why: String
+    let instead: String
+    if bounds == 0 {
+        why = "a body can move or drop a value of a type parameter, and use what its constraints grant"
+        instead = ""
+    } else {
+        let now: String = numeric_spelling(bounds)
+        why = "`${now}` admits integers and floats, so a conversion out of `${p}` would mean two things by its caller: `u8(${x})` drops a fraction for one and none for another"
+        instead = " in place of `${now}`"
+    }
+    // `std::Integer` with what the constraints have, `std::Number` left out.
+    let integer: String = numeric_spelling((bounds | INTEGER_BOUND) & 0xFE)
+    diags->add(
+        src,
+        arena.expr(arg).start,
+        "type-parameter",
+        "`${callee}(${x})` can't convert `${x}`, ${diag::an(p)}: ${why}",
+        "constrain `${p}` by `${integer}` or `std::Float`${instead}, as in `${p}: ${integer}`: each converts a `${p}` to any number type, as its type does",
+    )
+    return false
+}
+
+// Whether the checked value `v` has a float worked out of constants alone
+// in it: an operation, or the whole, whose leaves are all known when the
+// program compiles. The existing compiler checks those for a value that
+// isn't finite or doesn't fit, which isn't ported.
+fn float_constants(out: checked::Bodies, v: checked::ExprId) bool {
+    var pending = List<checked::ExprId>.from([v])
+    // Each operation and whether a value read when the program runs is
+    // under it, filled in bottom-up.
+    var order = List<checked::ExprId>.new()
+    for {
+        let next: ?checked::ExprId = pending->pop()
+        if next == null {
+            break
+        }
+        order->push(next)
+        let kind: checked::ExprKind = out.expr(next).kind
+        match kind {
+            checked::ExprKind.Binary => {
+                pending->push(kind.lhs)
+                pending->push(kind.rhs)
+            }
+            checked::ExprKind.Neg => pending->push(kind.operand)
+            checked::ExprKind.Convert => pending->push(kind.operand)
+            _ => {}
+        }
+    }
+    var runs = Map<u32, bool>.new()
+    var k: usize = order.len()
+    for k > 0 {
+        k -= 1
+        let id: checked::ExprId = order[k]
+        let row: checked::Expr = out.expr(id)
+        let kind: checked::ExprKind = row.kind
+        let known: bool
+        match kind {
+            checked::ExprKind.Binary => {
+                known = !(runs.get(kind.lhs.index) ?? true) && !(runs.get(kind.rhs.index) ?? true)
+            }
+            checked::ExprKind.Neg => known = !(runs.get(kind.operand.index) ?? true)
+            checked::ExprKind.Convert => known = !(runs.get(kind.operand.index) ?? true)
+            checked::ExprKind.Int,
+            checked::ExprKind.Float,
+            checked::ExprKind.ParamFloat,
+            checked::ExprKind.TypeConstant,
+            checked::ExprKind.Bool => known = true
+            _ => known = false
+        }
+        if known && (row.type.is_float() || id == v) {
+            match kind {
+                checked::ExprKind.Binary, checked::ExprKind.Neg, checked::ExprKind.Convert => {
+                    return true
+                }
+                _ => {
+                    if id == v {
+                        return true
+                    }
+                }
+            }
+        }
+        runs->put(id.index, !known)
+    }
+    return false
+}
+
+// Zig's `optionalUse` of `side`, an optional of type `t`, which `so` says
+// what it can't be; `then` is the code around it its fix writes after the
+// test. False where the note of a flow that explains it isn't ported.
+fn (w: BodyWorkspace).optional_use(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    side: ast::ExprRef,
+    t: checked::Type,
+    so: String,
+    before: String,
+    after: String,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if w.unnoted_local(src, arena, side) == null {
+        let local: ?usize = w.note_local(src, arena, side)
+        return (
+            local != null && w.local_not_narrowed(out, src, arena, input, side, local, t, mut diags)
+        )
+    }
+    let x: String = source_of(src, arena, side)
+    diags->add(
+        src,
+        arena.expr(side).start,
+        "optional-value",
+        "`${x}` is ${diag::an(input.type_text(t))}, which may be null, so ${so}",
+        "test it first, as in `if ${x} == null { ${w.guard_leave(input, x, "is null", "unexpected null")} }`, then ${before}${x}${after}; or give a default: `${x} ?? …`",
+    )
+    return true
+}
+
+// The error of a conversion to the vector type `callee`, with the edit
+// that fills every lane where one value is given.
+fn lane_error(
+    src: diag::Source,
+    arena: ast::Arena,
+    call: ast::ExprRef,
+    at: u32,
+    callee: String,
+    message: String,
+    args: []ast::ExprRef,
+) diag::Diagnostic {
+    let lane: String
+    if args.len() == 1 {
+        lane = source_of(src, arena, args[0])
+    } else {
+        lane = "x"
+    }
+    let text: String = "${callee}.filled(${lane})"
+    var d: diag::Diagnostic = habit_error(
+        src,
+        at,
+        "operand-type",
+        "${message}, and a vector with every lane `x` is `${callee}.filled(x)`",
+        "for every lane `x`, write `${text}`",
+    )
+    if args.len() == 1 {
+        let c: ast::Expr = arena.expr(call)
+        var pieces = List<diag::Piece>.new()
+        pieces->push(diag::Piece{ start: c.start, end: c.end, text: own text, .. })
+        d.edit = own pieces
+    }
+    return d
+}

@@ -411,12 +411,20 @@ fn (w: mut BodyWorkspace)->expr_of(
             // A constant's value has no call: its form refused one first.
             let param: ?checked::Type = input.type_parameter(kind.callee.text(src))
             if param != null && input.types.integer_type(param) {
-                try w->conversion_to(arena, input.types, param, kind.callee.start, kind.args)
-                return null
+                return try w->conversion_to(
+                    mut out,
+                    src,
+                    arena,
+                    input.types,
+                    e,
+                    param,
+                    kind.callee.start,
+                    kind.args,
+                    mut diags,
+                )
             }
             if w.in_constant || input.type_call_name(kind.callee.text(src)) {
-                try w->conversion(arena, src, input.types, kind.callee, kind.args)
-                return null
+                return try w->conversion(mut out, src, arena, input.types, e, mut diags)
             }
             return try w->call_expression(mut out, src, arena, input, e, want, mut diags)
         }
@@ -641,64 +649,6 @@ fn (input: BodyInput).number_constant(
     }
 }
 
-// `T(x)` of an integer type `T`. A literal expression takes `T` as a
-// `let` with the type written gives it, and nothing is converted; anything
-// else is checked with no type wanted, then converted.
-fn (w: mut BodyWorkspace)->conversion(
-    arena: ast::Arena,
-    src: diag::Source,
-    types: TypeStore,
-    callee: ast::Name,
-    args: ast::Run<ast::ExprRef>,
-) !BodyError {
-    try w->conversion_to(
-        arena,
-        types,
-        checked::Type.from_name(callee.text(src)),
-        callee.start,
-        args,
-    )
-}
-
-// `target(x)`, written with the type's name at `at`: `conversion` of a type
-// a name gives, or a C typedef's.
-fn (w: mut BodyWorkspace)->conversion_to(
-    arena: ast::Arena,
-    types: TypeStore,
-    target: ?checked::Type,
-    at: u32,
-    args: ast::Run<ast::ExprRef>,
-) !BodyError {
-    if target == null {
-        w.refused = "a call"
-        return BodyError.OutsideSlice
-    }
-    if args.count == 1 && target == checked::TYPE_F64 {
-        let arg: ast::ExprRef = arena.operands.get(args)[0].strip_parens(arena)
-        let kind: ast::ExprKind = arena.expr(arg).kind
-        match kind {
-            ast::ExprKind.Float => {
-                if kind.c != null {
-                    w.frames->push(CheckFrame.Expr{ node: arg, hint: target, cond: false })
-                    return
-                }
-            }
-            _ => {}
-        }
-    }
-    if !types.integer_type(target) || args.count != 1 {
-        w.refused = "a conversion to a type other than an integer, or of other than one value"
-        return BodyError.OutsideSlice
-    }
-    let arg: ast::ExprRef = arena.operands.get(args)[0]
-    if parser::needs_context(arg, arena) {
-        w.frames->push(CheckFrame.Expr{ node: arg, hint: target, cond: false })
-        return
-    }
-    w.frames->push(CheckFrame.Convert{ at: at, target: target, arg: arg })
-    w.frames->push(CheckFrame.Expr{ node: arg, hint: null, cond: false })
-}
-
 // Whether `e` is a literal expression an operator's other side gives its
 // type: integer and float literals joined by arithmetic, through
 // parentheses and every operator but `!`. A query, so in any order: each
@@ -849,7 +799,17 @@ fn (w: mut BodyWorkspace)->give(
             )
         }
         CheckFrame.Convert => {
-            return try w->converted(mut out, src, input.types, frame.at, frame.target, v, mut diags)
+            return try w->converted(
+                mut out,
+                src,
+                arena,
+                input,
+                frame.at,
+                frame.target,
+                frame.arg,
+                v,
+                mut diags,
+            )
         }
         CheckFrame.Binary => {
             return try w->binary_turn(
@@ -1008,41 +968,6 @@ fn (w: mut BodyWorkspace)->int_overflow(
         }
         _ => return false
     }
-}
-
-// `target(v)`, written with the type's name at `at`. In a body, a
-// conversion of a known value that doesn't fit is its error.
-fn (w: mut BodyWorkspace)->converted(
-    out: mut checked::Bodies,
-    src: diag::Source,
-    types: TypeStore,
-    at: u32,
-    target: checked::Type,
-    v: checked::ExprId,
-    diags: mut diag::DiagnosticList,
-) ?checked::ExprId!BodyError {
-    let from: checked::Type = out.expr(v).type
-    if from == checked::ERR {
-        return w->err(mut out)
-    }
-    if !types.integer_type(from) && from != checked::BOOL {
-        w.refused = "a conversion of a value that isn't an integer or a `bool`"
-        return BodyError.OutsideSlice
-    }
-    if !w.in_constant && from.is_int() && target.is_int() && !target.holds_all(from) {
-        let x: ?Folded = w.fold->value(out, v, FoldMode.Probe, src, mut diags)
-        if x != null && x.to_int(target, at, false, src, mut diags) == null {
-            x.to_int(target, at, true, src, mut diags)
-            return w->err(mut out)
-        }
-    }
-    return out->add_expr(
-        checked::Expr{
-            type: target,
-            kind: checked::ExprKind.Convert{ operand: v, loc: w.loc(src, at) },
-            ..
-        },
-    )
 }
 
 // The next turn of a binary operator, given `v`.
