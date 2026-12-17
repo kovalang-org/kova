@@ -63,7 +63,7 @@ fn (s: TypeStore).fresh_list(v: checked::Expr) bool {
     }
 }
 
-// Only this receiver spelling enters the scalar constructor slice. Bare
+// Only this receiver spelling enters the List constructor path. Bare
 // generic owners, value methods and other applied types use ordinary lookup.
 fn list_constructor_object(
     src: diag::Source,
@@ -118,8 +118,8 @@ fn (w: mut BodyWorkspace)->list_constructor(
         _ => panic("constructor lookup on another expression")
     }
     var result: ?checked::Type = try input.types->local_list_type(spelling)
-    if result == null && name == "new" {
-        result = try input->empty_list_type(src, spelling, arena.expr(node).start)
+    if result == null {
+        result = try input->written_list_type(src, spelling, arena.expr(node).start, name == "from")
     }
     if result == null {
         w.refused = "binding an unsupported List item type or passing a non-scalar owning run to `List.from`"
@@ -171,7 +171,7 @@ struct ListConstructor {
     result: checked::Type,
 }
 
-// The installed declaration identity of a scalar List constructor.
+// The installed declaration identity of a List constructor.
 pub fn (types: TypeStore).list_template_slot(name: String) ?u32!RowError {
     let owner: ?u32 = try types.std_decl("List")
     if owner == null {
@@ -227,8 +227,8 @@ fn (p: Prefix).list_constructor(owner: u32, name: String) ?ListConstructor!RowEr
     return ListConstructor{ slot: slot, param: param, result: try cursor->type(bytes) }
 }
 
-// `own []T` takes the items of a fixed array, but snapshots a borrowed
-// scalar slice. A plain array leaves no ownership duty behind.
+// For plain items a fixed array leaves no ownership duty behind, and a
+// borrowed run gets its own snapshot backing at the argument turn.
 fn (w: mut BodyWorkspace)->list_argument(
     out: mut checked::Bodies,
     src: diag::Source,
@@ -240,10 +240,17 @@ fn (w: mut BodyWorkspace)->list_argument(
     diags: mut diag::DiagnosticList,
 ) checked::ExprId!BodyError {
     let arg: checked::Expr = out.expr(value)
-    if arg.type == param {
-        return value
-    }
     let item: ?checked::Type = input.types.slice_item(param)
+    if arg.type == param {
+        var snapshot: checked::Expr = arg
+        snapshot.intent.items = checked::ItemsIntent.Snapshot
+        return out->add_expr(snapshot)
+    }
+    if arg.type == checked::STRING && item == checked::TYPE_U8 {
+        var snapshot: checked::Expr = string_byte_view(value, param)
+        snapshot.intent.items = checked::ItemsIntent.Snapshot
+        return out->add_expr(snapshot)
+    }
     if item != null && input.types.array_item(arg.type) == item {
         return out->add_expr(
             checked::Expr{
@@ -270,6 +277,11 @@ fn (w: mut BodyWorkspace)->list_argument(
     }
     w.refused = "a mismatched List item run outside the scalar constructor diagnostics"
     return BodyError.OutsideSlice
+}
+
+// The String descriptor is read as a byte run without exposing a writable place.
+fn string_byte_view(operand: checked::ExprId, bytes: checked::Type) checked::Expr {
+    return checked::Expr{ type: bytes, kind: checked::ExprKind.StrBytes{ operand: operand }, .. }
 }
 
 // The empty list descriptor follows its declared layout: nowhere for the
@@ -1382,10 +1394,11 @@ fn (w: BodyWorkspace).list_mutating_call(
     return CallRef.Qualified{ key: key, receiver: true, binding: receiver }
 }
 
-fn (input: mut BodyInput)->empty_list_type(
+fn (input: mut BodyInput)->written_list_type(
     src: diag::Source,
     spelling: String,
     start: u32,
+    takes_items: bool,
 ) ?checked::Type!BodyError {
     if !spelling.ends_with(">") {
         return null
@@ -1399,7 +1412,8 @@ fn (input: mut BodyInput)->empty_list_type(
         return null
     }
     let item: ?checked::Type = try input->call_written_type(src, text, start + 5)
-    if item == null {
+    // The existing item adaptation has no transfer or drop duty for the items.
+    if item == null || (takes_items && !input.array_run_item(item)) {
         return null
     }
     let list: checked::Type = input.types->instance(owner, [item])
