@@ -1,0 +1,610 @@
+// Interface inheritance, as Zig's `resolveExtends`: what each interface of the
+// package extends, and every interface it reaches that way, nearest first. A
+// value of an interface implements each one it reaches, so an interface's row
+// keeps that list as its `implemented`. A record's `implemented` stays its
+// written line; it reaches the rest through the rows of those interfaces.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// What a name after `extends` names: an interface of the package, nothing
+// (its error is reported), or a form outside this port.
+struct Extended {
+    iface: ?u32 = null,
+    gap: ?CheckGap = null,
+}
+
+// Whether a type that implements `k` implements `to`: `k` is `to`, or extends it.
+fn (s: TypeStore).reaches(k: u32, to: u32) bool {
+    return k == to || (s.row(k).iface != null && s.row(k).implemented.contains(to))
+}
+
+// Whether the line of record row `r` gives it interface `k`, directly or
+// through an interface the line names.
+fn (s: TypeStore).record_reaches(r: TypeRow, k: u32) bool {
+    for j in r.implemented {
+        if s.reaches(j, k) {
+            return true
+        }
+    }
+    return false
+}
+
+fn (r: TypeRow).own_name() String {
+    return r.declared_name.clone() ?? r.name.clone()
+}
+
+// The interface `p`, written after `extends` in interface `i` of unit `u`.
+// Interfaces of `std` that no interface of a program extends are reported.
+fn (u: Unit).extends_target(
+    units: []Unit,
+    file: u32,
+    first: u32,
+    i: u32,
+    p: ast::Path,
+    count: usize,
+    declared: Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) Extended!RowError {
+    let src: diag::Source = u.src
+    let me: String = types.row(i).own_name()
+    let outside = Extended{
+        gap: CheckGap.of(
+            src,
+            p.start,
+            "an `extends` outside the package's interfaces and `std`'s built ones",
+        ),
+        ..
+    }
+    let local: ?u32 = try declared.lookup(types.installed(), file, p.text)
+    let std_named: bool = p.text.starts_with("std::")
+    if !std_named && local != null {
+        let row: TypeRow = types.row(local)
+        if (
+            local < first
+            || row.iface == null
+            || p.segments != 1
+            || (row.in_test_file && !is_test_file(src.name))
+        ) {
+            return outside
+        }
+        if types.row(i).public && !row.public {
+            u.private_parent(units, i, local, p, types, mut diags)
+        }
+        return Extended{ iface: local, .. }
+    }
+    if p.text == "Drop" || p.text == "std::Drop" {
+        diags->add(
+            src,
+            p.start,
+            "unknown-type",
+            "there is no `${p.text}`: the interface of a type that frees something of its own as a value of it goes out of scope is `std::Cleanup`, which only `implements` names",
+            "remove `${p.text}` after `extends`",
+        )
+        return Extended{ .. }
+    }
+    if !std_named {
+        return outside
+    }
+    let grants: ?String = extends_std_grants(p.text)
+    let built: bool = (
+        grants != null
+        || p.text == "std::Error"
+        || p.text == "std::Format"
+        || p.text == "std::AnyThread"
+    )
+    if built && !declared.imported(file, "std") {
+        return outside
+    }
+    if p.text == "std::Error" {
+        diags->add(
+            src,
+            p.start,
+            "not-built",
+            "an interface that extends `std::Error` is not built yet: `std::Error` is implemented by error types",
+            "remove it after `extends`; an error type declares `implements std::Error` itself",
+        )
+    } else if p.text == "std::AnyThread" {
+        var row: TypeRow = types.row(i).clone()
+        row.std_ifaces |= ANY_THREAD
+        types->edit(i, own row)
+    } else if p.text == "std::Format" {
+        var fix = "remove `std::Format` after `extends`"
+        if count == 1 {
+            fix->append(": `interface ${me} {`")
+        }
+        diags->add(
+            src,
+            p.start,
+            "format-constraint",
+            "every interface has `std::Format`'s `format` already: `\${x}` and `x.format(mut out)` work on a value of any interface",
+            own fix,
+        )
+    } else if grants != null {
+        diags->add(
+            src,
+            p.start,
+            "not-built",
+            "an interface that extends `${p.text}` is not built yet: an interface value has only its interface's functions, and no ${grants}",
+            "remove it after `extends`; a type parameter takes both, as in `<T: ${me} & ${p.text}>`",
+        )
+    } else if p.text == "std::Cleanup" {
+        diags->add(
+            src,
+            p.start,
+            "not-built",
+            "`std::Cleanup` in `extends` is not built yet: a type implements it, and nothing else names it",
+            "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
+        )
+    } else {
+        return outside
+    }
+    return Extended{ .. }
+}
+
+// A public interface that extends one without `pub`: another module could
+// use it but not name what it extends. Reported once per name.
+fn (u: Unit).private_parent(
+    units: []Unit,
+    i: u32,
+    k: u32,
+    p: ast::Path,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    let me: String = types.row(i).own_name()
+    let row: TypeRow = types.row(k)
+    let unit: ?u32 = row.src.declaration_unit()
+    for d in diags.items {
+        if (
+            d.name == "private-in-pub"
+            && d.message.contains("`${me}` has `pub`, and its `extends` names `${p.text}`,")
+        ) {
+            return
+        }
+    }
+    if unit == null {
+        panic("an interface of the package has its unit")
+    }
+    let home: diag::Source = units[usize(unit)].src
+    let end: u32 = row.name_start + u32(p.text.len())
+    let declared: String = "pub ${home.text[usize(row.decl_start)..<usize(end)]}"
+    let file: ?String
+    if home.name != u.src.name {
+        file = home.name.clone()
+    } else {
+        file = null
+    }
+    diags->add_edit(
+        u.src,
+        p.start,
+        "private-in-pub",
+        "`${me}` has `pub`, and its `extends` names `${p.text}`, which has none: another module could use `${me}` but not name `${p.text}`",
+        "write `${declared}`, at ${home.name}:${row.line}",
+        List<diag::Piece>.from([
+            diag::Piece{ start: row.decl_start, end: end, text: declared.clone(), file: own file },
+        ]),
+    )
+}
+
+fn extends_std_grants(name: String) ?String {
+    match name {
+        "std::Equality" => return "`==` and `!=`"
+        "std::Order" => return "`<`, `<=`, `>` and `>=`"
+        "std::Hash" => return "`.hash()`"
+        "std::Clone" => return "`.clone()`"
+        _ => return null
+    }
+}
+
+// Resolve what each interface of the package extends, before the records'
+// lines are read. An interface that extends itself, directly or through
+// others, is reported where the circle closes, and that link is dropped.
+fn resolve_extends(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    declared: Declared,
+    types: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+    inventory: mut CheckInventory,
+) ?CheckGap!RowError {
+    // What each names, each once, and where, before a circle drops a link.
+    var named = Map<u32, List<u32>>.new()
+    var written = Map<u32, List<ast::Path>>.new()
+    var order = List<u32>.new()
+    for j, a in at {
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        match d {
+            ast::Decl.Interface => {
+                let it: ast::Interface = d.value
+                let i: u32 = first + u32(j)
+                let me: String = types.row(i).own_name()
+                var list = List<u32>.new()
+                var where = List<ast::Path>.new()
+                for p in it.extends_ {
+                    let target: Extended = try u.extends_target(
+                        units,
+                        u32(a.unit),
+                        first,
+                        i,
+                        p,
+                        it.extends_.len(),
+                        declared,
+                        mut types,
+                        mut diags,
+                    )
+                    if target.gap != null {
+                        if inventory->stop(target.gap, "interface inheritance and conformance") {
+                            return target.gap.clone()
+                        }
+                        continue
+                    }
+                    let k: ?u32 = target.iface
+                    if k == null {
+                        continue
+                    }
+                    if k == i {
+                        diags->add(
+                            u.src,
+                            p.start,
+                            "extends-itself",
+                            "`${me}` extends itself",
+                            "remove `${p.text}` after `extends`",
+                        )
+                    } else if list.contains(k) {
+                        diags->add(
+                            u.src,
+                            p.start,
+                            "duplicate-interface",
+                            "`${me}` names `${p.text}` twice after `extends`",
+                            "remove the second",
+                        )
+                    } else {
+                        list->push(k)
+                        where->push(p.clone())
+                    }
+                }
+                named->put(i, own list)
+                written->put(i, own where)
+                order->push(i)
+            }
+            _ => {}
+        }
+    }
+    // A circle, found by walking each interface's links in order.
+    var kept = Map<u32, List<u32>>.new()
+    var open = Set<u32>.new()
+    for i in order {
+        if !kept.contains(i) {
+            visit_extends(units, i, named, written, types, mut open, mut kept, mut diags)
+        }
+    }
+    // Every interface each reaches, nearest first, and `std::AnyThread`
+    // through any of them.
+    for i in order {
+        var all: List<u32> = kept.get(i).clone() ?? List<u32>.new()
+        var n: usize = 0
+        for n < all.len() {
+            let next: ?List<u32> = kept.get(all[n])
+            if next != null {
+                for x in next {
+                    if !all.contains(x) {
+                        all->push(x)
+                    }
+                }
+            }
+            n += 1
+        }
+        var row: TypeRow = types.row(i).clone()
+        row.implemented = own all
+        types->edit(i, own row)
+    }
+    for i in order {
+        var threads: bool = false
+        for k in types.row(i).implemented {
+            threads = threads || (types.row(k).std_ifaces & ANY_THREAD) != 0
+        }
+        if threads {
+            var row: TypeRow = types.row(i).clone()
+            row.std_ifaces |= ANY_THREAD
+            types->edit(i, own row)
+        }
+    }
+    // `extends Io, Scheduler`, where `Io` extends `Scheduler`, says
+    // `Scheduler` twice.
+    for j, a in at {
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        match d {
+            ast::Decl.Interface => {
+                let i: u32 = first + u32(j)
+                let ids: List<u32> = named.get(i).clone() ?? List<u32>.new()
+                let paths: List<ast::Path> = written.get(i).clone() ?? List<ast::Path>.new()
+                for n, k in ids {
+                    let outer_at: ?u32 = types.extended_by(ids, k)
+                    if outer_at == null {
+                        continue
+                    }
+                    let p: ast::Path = paths[n]
+                    let outer: String = types.row(outer_at).own_name()
+                    let rest: String = types.named_once(d.value.extends_, ids, paths)
+                    let me: String = types.row(i).own_name()
+                    diags->add(
+                        u.src,
+                        p.start,
+                        "extended-interface",
+                        "`${outer}` extends `${p.text}`, so an interface that extends `${outer}` extends `${p.text}` too, and names only `${outer}`",
+                        "remove `${p.text}`: `interface ${me} extends ${rest} {`",
+                    )
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+fn visit_extends(
+    units: []Unit,
+    i: u32,
+    named: Map<u32, List<u32>>,
+    written: Map<u32, List<ast::Path>>,
+    types: TypeStore,
+    open: mut Set<u32>,
+    kept: mut Map<u32, List<u32>>,
+    diags: mut diag::DiagnosticList,
+) {
+    open->add(i)
+    var list = List<u32>.new()
+    let ids: List<u32> = named.get(i).clone() ?? List<u32>.new()
+    let paths: List<ast::Path> = written.get(i).clone() ?? List<ast::Path>.new()
+    for n, k in ids {
+        if open.contains(k) {
+            let row: TypeRow = types.row(i)
+            let src: ?u32 = row.src.declaration_unit()
+            if src == null {
+                panic("an interface of the package has its unit")
+            }
+            let me: String = row.own_name()
+            let other: String = types.row(k).own_name()
+            diags->add(
+                units[usize(src)].src,
+                paths[n].start,
+                "extends-itself",
+                "`${me}` extends `${other}`, which extends `${me}`, directly or through others, so each would have to give the other's functions first",
+                "remove `${other}` after `extends`, or the link back from `${other}`",
+            )
+            continue
+        }
+        if !kept.contains(k) {
+            visit_extends(units, k, named, written, types, mut open, mut kept, mut diags)
+        }
+        list->push(k)
+    }
+    open->remove(i)
+    kept->put(i, own list)
+}
+
+// The interface of `ids` that extends `k`, another of them, if one does: of
+// those, one no other extends, which the fix keeps.
+fn (types: TypeStore).extended_by(ids: []u32, k: u32) ?u32 {
+    for j in ids {
+        if j != k && types.row(j).implemented.contains(k) {
+            return types.extended_by(ids, j) ?? j
+        }
+    }
+    return null
+}
+
+// The names `all` gives, as written, but for those written twice and those
+// another of them extends: the list once those errors are fixed.
+fn (types: TypeStore).named_once(all: []ast::Path, ids: []u32, at: []ast::Path) String {
+    var out = ""
+    for n, q in all {
+        var skip: bool = false
+        for e in all[0..<n] {
+            skip = skip || e.text == q.text
+        }
+        for m, k in ids {
+            if at[m].start == q.start && types.extended_by(ids, k) != null {
+                skip = true
+            }
+        }
+        if skip {
+            continue
+        }
+        if out.len() != 0 {
+            out->append(", ")
+        }
+        out->append(q.text)
+    }
+    return out
+}
+
+// A record's line that names an interface beside one that extends it says
+// it twice. Lines with conditions are not admitted here.
+fn report_extended_lines(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) {
+    for j, a in at {
+        let u: Unit = units[a.unit]
+        let d: ast::Decl = u.file.decls[a.index]
+        let keyword: String
+        let params: []ast::TypeParam
+        match d {
+            ast::Decl.Struct => {
+                keyword = "struct"
+                params = d.value.params
+            }
+            ast::Decl.Enum => {
+                keyword = "enum"
+                params = d.value.params
+            }
+            _ => continue
+        }
+        let row: TypeRow = types.row(first + u32(j))
+        let ids: []u32 = row.implemented[0..]
+        var at_paths = List<ast::Path>.new()
+        for p in row.implements_at {
+            at_paths->push(ast::Path{ start: p.start, text: p.text.clone(), segments: p.segments })
+        }
+        for n, k in ids {
+            let outer_at: ?u32 = types.extended_by(ids, k)
+            if outer_at == null {
+                continue
+            }
+            let p: ast::Path = at_paths[n]
+            let outer: String = types.row(outer_at).own_name()
+            let rest: String = types.named_once(implements_of(d), ids, at_paths)
+            var head = ""
+            for m, q in params {
+                if m == 0 {
+                    head->append("<")
+                } else {
+                    head->append(", ")
+                }
+                head->append(q.name.text(u.src))
+                for c, bound in q.constraints {
+                    if c == 0 {
+                        head->append(": ")
+                    } else {
+                        head->append(" & ")
+                    }
+                    head->append(bound.text)
+                }
+            }
+            if params.len() != 0 {
+                head->append(">")
+            }
+            diags->add(
+                u.src,
+                p.start,
+                "extended-interface",
+                "`${outer}` extends `${p.text}`, so a type that implements `${outer}` implements `${p.text}` too, and names only `${outer}`",
+                "remove `${p.text}`: `${keyword} ${row.own_name()}${head} implements ${rest} {`",
+            )
+        }
+    }
+}
+
+// Each interface's functions: its own, then each it inherits that it doesn't
+// declare, from the nearest interface it extends first, as Zig's
+// `interfaceSigs`. An interface that reaches one whose functions were not
+// admitted has no list, so a record that implements it is refused.
+fn inherit_members(
+    units: []Unit,
+    first: u32,
+    at: []DeclAt,
+    members: Map<u32, List<InterfaceMember>>,
+    types: TypeStore,
+    diags: mut diag::DiagnosticList,
+) Map<u32, List<InterfaceMember>> {
+    var out = Map<u32, List<InterfaceMember>>.new()
+    for j in 0..<at.len() {
+        let k: u32 = first + u32(j)
+        let mine: ?List<InterfaceMember> = members.get(k)
+        if mine == null {
+            continue
+        }
+        let name: String = types.row(k).name.clone()
+        var slots: List<InterfaceMember> = mine.clone()
+        // The interface that declares each slot.
+        var from = List<u32>.new()
+        for _ in mine {
+            from->push(k)
+        }
+        var complete: bool = true
+        for anc in types.row(k).implemented {
+            let theirs: ?List<InterfaceMember> = members.get(anc)
+            if theirs == null {
+                complete = false
+                break
+            }
+            for x in theirs {
+                var known: ?usize = null
+                for n, y in slots {
+                    if known == null && y.sig.short == x.sig.short {
+                        known = n
+                    }
+                }
+                if known != null {
+                    name_clash(units, types, k, from[known], slots[known], anc, x, mut diags)
+                    continue
+                }
+                var slot: InterfaceMember = x.clone()
+                if slot.sig.on_value {
+                    slot.sig.params[0].type = checked::Type.of_named(k)
+                }
+                slot.sig.name = "${name}.${x.sig.short}"
+                from->push(anc)
+                slots->push(own slot)
+            }
+        }
+        if complete {
+            out->put(k, own slots)
+        }
+    }
+    return out
+}
+
+// Reports interface `k` when it has two functions named alike with different
+// signatures: `p`, declared by `pi`, and `q`, by `qi`, which `k` extends. A
+// clash that an interface `k` extends has too is reported there, and not again.
+fn name_clash(
+    units: []Unit,
+    types: TypeStore,
+    k: u32,
+    pi: u32,
+    p: InterfaceMember,
+    qi: u32,
+    q: InterfaceMember,
+    diags: mut diag::DiagnosticList,
+) {
+    if p.sig.same_shape(q.sig, q.sig.ret) || p.sig.erred() || q.sig.erred() {
+        return
+    }
+    let t: TypeRow = types.row(k)
+    let unit: ?u32 = t.src.declaration_unit()
+    if unit == null {
+        panic("an interface of the package has its unit")
+    }
+    let src: diag::Source = units[usize(unit)].src
+    let me: String = t.own_name()
+    let name: String = p.sig.short
+    let p_src: diag::Source = units[usize(p.unit)].src
+    let q_src: diag::Source = units[usize(q.unit)].src
+    let p_header: String = ast::FnHeader.of(p.decl, p_src).render(p_src)
+    let q_header: String = ast::FnHeader.of(q.decl, q_src).render(q_src)
+    let q_name: String = types.row(qi).own_name()
+    if pi == k {
+        diags->add(
+            src,
+            p.decl.name.start,
+            "interface-clash",
+            "`${me}` declares `${name}` as `${p_header}`, and `${q_name}`, which it extends, declares it `${q_header}`: a type that implements `${me}` has one `${name}`, with one signature",
+            "remove it here, as `${me}` has `${q_name}`'s `${name}` already; or rename it",
+        )
+        return
+    }
+    for e in t.implemented {
+        if types.reaches(e, pi) && types.reaches(e, qi) {
+            return
+        }
+    }
+    let p_name: String = types.row(pi).own_name()
+    diags->add(
+        src,
+        t.name_start,
+        "interface-clash",
+        "`${me}` extends `${p_name}` and `${q_name}`, which each declare `${name}`, as `${p_header}` and `${q_header}`: a type that implements `${me}` has one `${name}`, with one signature",
+        "give the two `${name}` one signature, or rename one of them",
+    )
+}
