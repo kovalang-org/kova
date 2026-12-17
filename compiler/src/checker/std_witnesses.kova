@@ -1,0 +1,244 @@
+//! Witness tables of the interfaces `std` declares, as Zig's `tableOf`
+//! makes them for a package or a `std` type: the bases' tables first, then
+//! one entry per slot of the interface, in its table's order, naming the
+//! implementing type's function of the slot's name (its twin for the other
+//! receiver mode), or none for `format`. The slots are the interface's
+//! dispatch signatures in the prefix, in signature order: its own functions,
+//! then those it inherits, then `std::Format`'s `format`, as
+//! `interfaceSigs` appends them.
+
+import kova_selfhost::checked
+import kova_selfhost::std_assets
+
+// A signature row of the prefix read through `pair`, its last field: what
+// a table reads of a slot and of the function that fills it.
+fn (p: Prefix).table_signature(slot: u32) PublishedSignature!RowError {
+    let row: []u8 = try p.signature_bytes(slot)
+    var c = In{ form: RefForm.Image, .. }
+    let name: String = try c->text(row)
+    let public: bool = try c->flag(row)
+    try c->flag(row)  // exported
+    let short: String = try c->text(row)
+    try c->flag(row)  // entry point
+    if try c->flag(row) {
+        try c->byte(row)  // operator
+    }
+    let owner: ?u32 = try c->maybe_word(row)
+    try c->maybe_text(row)  // owner text
+    let on_value: bool = try c->flag(row)
+    let misdeclared: bool = try c->flag(row)
+    try c->flag(row)  // shape error
+    try c->source(row)
+    let name_start: u32 = try c->word(row)
+    try c->word(row)  // line
+    try c->flag(row)  // in a test file
+    var params = List<ParamType>.new()
+    for _ in 0..<try c->count(row) {
+        let param: String = try c->text(row)
+        let ty: checked::Type = try c->type(row)
+        let writable: bool = try c->flag(row)
+        let owned: bool = try c->flag(row)
+        let start: u32 = (try c->maybe_word(row)) ?? 0
+        params->push(
+            ParamType{ name: own param, type: ty, writable: writable, owned: owned, start: start },
+        )
+    }
+    let ret: ?checked::Type
+    if try c->flag(row) {
+        ret = try c->type(row)
+    } else {
+        ret = null
+    }
+    try c->maybe_word(row)  // result start
+    let iterates: bool = try c->flag(row)
+    let view: ?u32 = try c->maybe_word(row)
+    try c->flag(row)  // view error
+    let place: u8 = try c->byte(row)
+    try c->flag(row)  // must use
+    if try c->flag(row) {
+        try c->byte(row)  // C call mark
+    }
+    try c->flag(row)  // reader
+    var generic_params = List<checked::Type>.new()
+    for _ in 0..<try c->count(row) {
+        generic_params->push(try c->type(row))
+    }
+    let owner_type_params: u64 = try c->wide(row)
+    for _ in 0..<try c->count(row) {
+        try c->wide(row)  // diagnostic
+        try c->wide(row)  // parameter
+        try c->wide(row)  // argument
+        try c->flag(row)  // has a callback
+        if try c->flag(row) {
+            try c->type(row)  // concrete
+        }
+    }
+    for _ in 0..<try c->count(row) {
+        try c->bytes(row)  // scoped name
+        try c->type(row)
+    }
+    if try c->flag(row) {
+        try c->type(row)  // owner type
+    }
+    let kind: ?SignatureKind = SignatureKind.of_tag(try c->byte(row))
+    try c->maybe_text(row)  // fixed by
+    let twin: bool = try c->flag(row)
+    let written: bool = try c->flag(row)
+    let pair: ?u32 = try c->maybe_word(row)
+    if kind == null || c.at != row.len() {
+        return RowError.Malformed
+    }
+    return PublishedSignature{
+        name: own name,
+        short: own short,
+        public: public,
+        owner: owner,
+        on_value: on_value,
+        kind: kind,
+        params: own params,
+        ret: ret,
+        view: view,
+        iterator_: iterates,
+        place: place,
+        misdeclared: misdeclared,
+        type_params: own generic_params,
+        owner_type_params: owner_type_params,
+        twin: twin,
+        pair: pair,
+        written: written,
+        in_file: false,
+        name_start: name_start,
+        ..
+    }
+}
+
+// The slots of `std` interface `iface`: its dispatch signatures, in order.
+fn (p: Prefix).dispatch_slots(iface: u32) List<u32>!RowError {
+    var out = List<u32>.new()
+    let n: usize = try p.count(std_assets::PrefixSection.Signatures)
+    for k in 0..<n {
+        let slot = u32(k)
+        var c = In{ form: RefForm.Image, .. }
+        if try c->template_owner_word(try p.signature_bytes(slot)) != iface {
+            continue
+        }
+        let sig: PublishedSignature = try p.table_signature(slot)
+        if sig.kind == SignatureKind.Dispatch {
+            out->push(slot)
+        }
+    }
+    return out
+}
+
+// The entries of the table of `impl`, whose declaration is `owner`, as
+// `std` interface `iface`, after its bases' tables. False when the table
+// can't be published whole: a generic or built-in implementation, a slot
+// it lacks, or a function of it with type parameters.
+fn (w: mut WitnessReplay)->std_interface_table(
+    types: TypeStore,
+    sigs: []PublishedSignature,
+    iface: u32,
+    impl: checked::Type,
+    owner: u32,
+    live: bool,
+    methods: mut List<?u32>,
+    bases: mut List<u32>,
+    dispatch: mut List<u32>,
+) bool {
+    let library: ?Prefix = types.installed()
+    if library == null {
+        return false
+    }
+    let row: TypeRow = types.row(owner)
+    var complete: bool = (
+        impl.depth() == 0 && row.is_decl(owner) && row.generic == null && row.iface == null
+    )
+    let ancestors: List<u32> = types.row(iface).implemented.clone()
+    for a in ancestors {
+        let base: u32 = w->table_for(types, sigs, a, impl, live)
+        if w.tables[usize(base)].methods == null {
+            complete = false
+        }
+        bases->push(base)
+    }
+    let slots: List<u32>!RowError = library.dispatch_slots(iface)
+    if slots.error != null {
+        return false
+    }
+    for x in slots {
+        dispatch->push(x)
+        let read: PublishedSignature!RowError = library.table_signature(x)
+        if read.error != null {
+            return false
+        }
+        let want: PublishedSignature = read
+        if want.short == "format" {
+            methods->push(null)
+            continue
+        }
+        let receiver_mut: bool = want.params.len() != 0 && want.params[0].writable
+        if owner >= types.frozen_len() {
+            let found: ?u32 = method(sigs, owner, want.short)
+            if found == null {
+                complete = false
+                continue
+            }
+            var target: ?usize = usize(found)
+            let pair: ?u32 = sigs[target].pair
+            if pair != null && receiver_mut != sigs[target].twin {
+                target = w.local_slot(pair)
+            }
+            if target == null || sigs[target].type_params.len() != 0 || sigs[target].erred() {
+                complete = false
+                continue
+            }
+            w->reach(target)
+            methods->push(w.prefix + u32(target))
+            continue
+        }
+        let found: ?u32!RowError = library.attached_slot(owner, want.short)
+        if found.error != null || found == null {
+            complete = false
+            continue
+        }
+        var target: u32 = found
+        let given: PublishedSignature!RowError = library.table_signature(target)
+        if given.error != null {
+            complete = false
+            continue
+        }
+        let pair: ?u32 = given.pair
+        if pair != null && receiver_mut != given.twin {
+            target = pair
+        }
+        let chosen: PublishedSignature!RowError = library.table_signature(target)
+        if chosen.error != null || chosen.type_params.len() != 0 {
+            complete = false
+            continue
+        }
+        methods->push(target)
+    }
+    return complete
+}
+
+// The `std` functions the published tables name, which the image reaches,
+// and the dispatch rows of their `std` interfaces.
+fn (w: WitnessReplay).std_table_functions(slots: mut Set<u32>) {
+    if w.incomplete_tables {
+        return
+    }
+    for t in w.tables {
+        let methods: ?List<?u32> = t.methods
+        if methods == null {
+            continue
+        }
+        for f in methods {
+            if f != null && f < w.prefix {
+                slots->add(f)
+            }
+        }
+        for f in t.dispatch {
+            slots->add(f)
+        }
+    }
+}
