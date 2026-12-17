@@ -5,13 +5,19 @@
 //! Opening checks the sections' shapes and that their counts agree, without
 //! reading a row; an image that fails is another build's, and the caller
 //! produces the library instead. A row is checked when it is first read; a
-//! type row that fails then is the type store's to refuse (`TypeStore.damaged`).
+//! row that fails returns `RowError`, so the check can retry from source.
 
 import kova_selfhost::image
 import kova_selfhost::std_assets
 import kova_selfhost::store
 
 const TYPE_INFO: String = "checker.types.TypeInfo"
+
+// Wyhash of the writer's wire type names for the closed buckets:
+// []const hash_map.Custom(checker.types.Types.Made,u32,checker.types.Types.Made.Context,80).KV
+const MADE_BUCKET: u64 = 0x7e5941b4ca7672a2
+// []const hash_map.Custom([]const u8,u32,hash_map.StringContext,80).KV
+const NAME_BUCKET: u64 = 0xeab47c2083fd35f6
 
 /// The frozen prefix over the files of `std` it was written from. Each row is
 /// decoded where it is read, its check with it; the type store keeps the
@@ -162,36 +168,56 @@ pub fn (p: Prefix).made(key: Made, hash: u64) ?u32!RowError {
     if n == 0 {
         return null
     }
-    let bucket: []u8 = try p.row(std_assets::PrefixSection.Made, usize(hash % u64(n)), 0)
+    let bucket: []u8 = try p.row(std_assets::PrefixSection.Made, usize(hash % u64(n)), MADE_BUCKET)
     let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
     var c = In{ form: RefForm.Image, .. }
+    var found: ?u32 = null
     for _ in 0..<try c->count(bucket) {
         let k: Made = try c->made(bucket, objects, [])
         let value: u32 = try c->word(bucket)
-        if k == key {
-            return value
+        if value >= p.n_types {
+            return RowError.Malformed
+        }
+        if found == null && k == key {
+            found = value
         }
     }
     if c.at != bucket.len() {
         return RowError.Malformed
     }
-    return null
+    return found
 }
 
-/// The value a closed name index (`by_name`, `type_by_name`) gives `key`.
+/// The value a closed name index gives `key`.
 pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
+    let values: std_assets::PrefixSection
+    match s {
+        std_assets::PrefixSection.TypeByName => values = std_assets::PrefixSection.Types
+        std_assets::PrefixSection.ByName => values = std_assets::PrefixSection.Signatures
+        std_assets::PrefixSection.FirstPaired => values = std_assets::PrefixSection.Signatures
+        std_assets::PrefixSection.ConstantsIndex => values = std_assets::PrefixSection.Constants
+        _ => return RowError.Malformed
+    }
     let n: usize = try p.count(s)
     if n == 0 {
         return null
     }
-    let bucket: []u8 = try p.row(s, usize(image::wyhash(0, key) % u64(n)), 0)
+    let limit: usize = try p.count(values)
+    let bucket: []u8 = try p.row(s, usize(image::wyhash(0, key) % u64(n)), NAME_BUCKET)
     var c = In{ form: RefForm.Image, .. }
+    var found: ?u32 = null
     for _ in 0..<try c->count(bucket) {
         let k: []u8 = try c->bytes(bucket)
         let value: u32 = try c->word(bucket)
-        if k == key {
-            return value
+        if usize(value) >= limit {
+            return RowError.Malformed
+        }
+        if found == null && k == key {
+            found = value
         }
     }
-    return null
+    if c.at != bucket.len() {
+        return RowError.Malformed
+    }
+    return found
 }

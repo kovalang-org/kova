@@ -299,7 +299,9 @@ fn collect(
     rec: Recorded,
 ) usize {
     var diagnostics = diag::DiagnosticList{ .. }
-    d->collect_types(units, mut s, mut diagnostics)
+    if d->collect_types(units, mut s, mut diagnostics).error != null {
+        panic("damaged prefix during type collection")
+    }
     let frozen: u32 = s.frozen_len()
     let made = usize(s.len() - frozen)
     for k in 0..<made {
@@ -422,7 +424,8 @@ fn check_keys(s: checker::TypeStore, rec: Recorded, tally: mut Tally) {
         if key == null {
             continue
         }
-        if s.find(key) == i {
+        let found: ?u32!checker::RowError = s.find(key)
+        if found.error == null && found == i {
             tally->hit()
         } else {
             tally->miss("key of row ${i} `${r.name}`")
@@ -529,7 +532,11 @@ fn check_lookup(
         tally->skip("name the signature scopes")
         return
     }
-    let index: ?u32 = scope.lookup(s.installed(), u32(file), name)
+    let index: ?u32!checker::RowError = scope.lookup(s.installed(), u32(file), name)
+    if index.error != null {
+        tally->miss("`${name}` in ${src.name} at ${at}: damaged prefix name bucket")
+        return
+    }
     let found: ?u32
     if index == null {
         found = null
@@ -687,15 +694,18 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
         let k = usize(i - store.frozen_len())
         unchanged = unchanged && store.row(i) == published[k]
     }
-    unchanged = unchanged && store.find(checker::Made.Array{ len: fresh }) == null
+    let leftover: ?u32!checker::RowError = store.find(checker::Made.Array{ len: fresh })
+    unchanged = unchanged && leftover.error == null && leftover == null
     for k in split..<rec.rows.len() {
         let i: u32 = store.frozen_len() + u32(k)
         match origin(rec.rows[k], i) {
             Origin.Instance => {
                 let r: checker::TypeRow = rec.rows[k]
                 let key = checker::Made.Instance{ generic: r.generic ?? 0, args: r.args.clone() }
-                let left: ?u32 = store.find(key)
-                unchanged = unchanged && (left == null || left < published_len)
+                let left: ?u32!checker::RowError = store.find(key)
+                unchanged = (
+                    unchanged && left.error == null && (left == null || left < published_len)
+                )
             }
             _ => {}
         }
@@ -727,13 +737,9 @@ fn one(image: String, std_dir: String, dir: String, io: std::Io) bool!std::IoErr
     try stdout::print(jobbed.line("${dir}: type rows and keys, published job"), io)
     ok = ok && control.unmatched == 0 && jobbed.unmatched == 0
 
-    // Names: the first declaration of each type name wins; each written
-    // parameter or result type that is a plain name resolves through its
-    // file's scope to the recorded type.
-    // Names: declaration collection claimed each type name for its first
-    // declaration (in `scope`, with the published store); each written parameter or result type that is a plain
-    // name resolves through its file's scope to the recorded type, and a type
-    // alias to the target collection resolved.
+    // Declaration collection claimed each type name for its first declaration.
+    // A plain parameter or result type resolves through the file's scope,
+    // and an alias resolves to its target.
     var names = Tally{ .. }
     for sig in d.signatures {
         if !sig.in_file {

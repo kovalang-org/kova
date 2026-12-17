@@ -5,10 +5,12 @@ import std
 import std::fs
 import std::hex
 import std::stdout
+import kova_selfhost
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::diag
+import kova_selfhost::image
 import kova_selfhost::lexer
 import kova_selfhost::parser
 import kova_selfhost::seam
@@ -34,6 +36,8 @@ fn run(args: []String, io: std::Io) !std::IoError {
     let paths: List<String> = try std_paths(std_dir, io)
     var failed: bool = !try controls(image, paths, io)
     failed = !try damaged_rows(image, paths, io) || failed
+    failed = !try damaged_buckets(image, paths, io) || failed
+    failed = !try library_retry(image, paths, std_dir, io) || failed
     let prefix: checker::Prefix = open(image, paths)
     failed = !try parts_receipt(prefix, std_dir, io) || failed
     if args[4] != "-" {
@@ -312,6 +316,320 @@ fn damaged_rows(image: String, paths: []String, io: std::Io) bool!std::IoError {
     return try t.print(PREFIX_IMAGE, "damaged type rows", io)
 }
 
+/// Absolute offset of the eight-byte check of section `section`'s row `k`.
+fn row_start(bytes: []u8, paths: []String, section: std_assets::PrefixSection, k: usize) usize {
+    let header: usize = std_assets::HeaderSlots.of(paths).header_size()
+    var start: usize = header + 4 * std_assets::PREFIX_SECTIONS.len()
+    for i, kind in std_assets::PREFIX_SECTIONS {
+        if kind == section {
+            if k == 0 {
+                return start + 4 + 4 * word(bytes, start)
+            }
+            return start + word(bytes, start + 4 * k)
+        }
+        start = word(bytes, header + 4 * i)
+    }
+    panic("no such section")
+}
+
+fn bad_check(bytes: String, paths: []String, s: std_assets::PrefixSection, k: usize) String {
+    var damaged = List<u8>.from(bytes)
+    let at: usize = row_start(bytes, paths, s, k)
+    damaged[at] ^= 1
+    return String.from(own damaged)
+}
+
+fn bucket_index(prefix: checker::Prefix, s: std_assets::PrefixSection, hash: u64) usize {
+    let n: usize!checker::RowError = prefix.count(s)
+    if n.error != null || n == 0 {
+        panic("no buckets in a receipt section")
+    }
+    return usize(hash % u64(n))
+}
+
+const NAME_PROBE: String = "std::testing::expect"
+const TYPE_NAME_PROBE: String = "std::Io"
+
+fn damaged_buckets(bytes: String, paths: []String, io: std::Io) bool!std::IoError {
+    let whole: checker::Prefix = open(bytes, paths)
+    let made_section = std_assets::PrefixSection.Made
+    let key = checker::Made.Pointer
+    let hash: u64 = key.bucket_hash()
+    let made: usize = bucket_index(whole, made_section, hash)
+    let named_section = std_assets::PrefixSection.ByName
+    let name: usize = bucket_index(whole, named_section, image::wyhash(0, NAME_PROBE))
+    // Only the check changes in the first two cases. The payload still decodes.
+    var t = Tally{ .. }
+    var types = checker::TypeStore.new(open(bad_check(bytes, paths, made_section, made), paths))
+    t->check(types.prefix_status().error == null, "opening a made bucket reads its check")
+    let intact: ?u32!checker::RowError = whole.made(key, hash)
+    t->check(intact.error == null && intact != null, "no intact made bucket hit")
+    t->check(types.find(key).error != null, "made bucket with a bad check gives a hit or miss")
+    t->check(
+        types.pointer_to(checked::TYPE_U8).error != null,
+        "a read-only pointer lookup loses bucket damage",
+    )
+    types->append(checker::TypeRow{ name: "Local", src: checker::SourceRef.File{ index: 0 }, .. })
+    let before: u32 = types.len()
+    let job: checker::JobMark = types->begin()
+    t->check(
+        types->pointer_decl() == before && types.len() > before && types.interned().len() == 1,
+        "the job did not stage a replacement pointer type",
+    )
+    types->abort(job)
+    t->check(
+        types.len() == before && types.interned().len() == 0,
+        "the aborted job left rows or keys behind",
+    )
+    t->check(types.prefix_status().error != null, "aborting a job loses made bucket damage")
+
+    let bare: usize = bucket_index(whole, made_section, checker::Made.BareFunc.bucket_hash())
+    var fresh = checker::TypeStore.new(open(bad_check(bytes, paths, made_section, bare), paths))
+    let shape = checker::FuncShape{ modes: List<checker::ParamMode>.new(), ret: false }
+    t->check(
+        fresh->function(shape, []) == checked::ERR && fresh.prefix_status().error != null,
+        "a damaged `fn()` bucket before any package type must refuse the image",
+    )
+
+    let bad: checker::Prefix = open(bad_check(bytes, paths, named_section, name), paths)
+    var names = checker::Names.over(named_section)
+    let hit: ?u32!checker::RowError = names.get(whole, NAME_PROBE)
+    t->check(hit.error == null && hit != null, "no intact name bucket hit")
+    t->check(
+        names.get(bad, NAME_PROBE).error != null,
+        "name bucket with a bad check gives a hit or miss",
+    )
+    t->check(
+        names->claim(bad, NAME_PROBE, 0).error != null && names.get(bad, NAME_PROBE).error != null,
+        "claim installs a name despite bucket damage",
+    )
+    let malformed_name: checker::Prefix = open(
+        short_bucket(bytes, paths, whole, named_section, name, 0xeab47c2083fd35f6),
+        paths,
+    )
+    t->check(
+        names.get(malformed_name, NAME_PROBE).error != null,
+        "a valid hash hides malformed name data",
+    )
+    let malformed_made: checker::Prefix = open(
+        short_bucket(bytes, paths, whole, made_section, made, 0x7e5941b4ca7672a2),
+        paths,
+    )
+    t->check(malformed_made.made(key, hash).error != null, "a valid hash hides malformed made data")
+
+    let absent: String = "std::NotADeclaredName"
+    let miss: ?u32!checker::RowError = names.get(whole, absent)
+    let miss_bucket: usize = bucket_index(whole, named_section, image::wyhash(0, absent))
+    let bad_miss: checker::Prefix = open(bad_check(bytes, paths, named_section, miss_bucket), paths)
+    t->check(miss.error == null && miss == null, "intact image does not give a miss")
+    t->check(names.get(bad_miss, absent).error != null, "damage looks like an ordinary miss")
+    return try t.print(PREFIX_IMAGE, "damaged buckets", io)
+}
+
+/// Correct hash but malformed payload: count zero leaves the entries unread.
+fn short_bucket(
+    bytes: String,
+    paths: []String,
+    whole: checker::Prefix,
+    section: std_assets::PrefixSection,
+    k: usize,
+    seed: u64,
+) String {
+    let at: usize = row_start(bytes, paths, section, k)
+    let body: []u8!checker::RowError = whole.row(section, k, seed)
+    if body.error != null || body.len() <= 4 {
+        panic("no entries in the bucket to shorten")
+    }
+    var malformed = List<u8>.from(bytes)
+    put(mut malformed, at + 8, 0)
+    let hash: u64 = image::wyhash(seed ^ u64(k), malformed[(at + 8)..<(at + 8 + body.len())])
+    put(mut malformed, at, usize(hash & 0xffff_ffff))
+    put(mut malformed, at + 4, usize(hash >> 32))
+    return String.from(own malformed)
+}
+
+struct RetryCheck {
+    std_dir: String,
+    request: checker::Request,
+    probe: std_assets::PrefixSection,
+    fail_source: bool = false,
+}
+
+struct RetryResult {
+    source: bool,
+    diagnostics: String,
+}
+
+fn (check: RetryCheck).attempt(
+    prefix: own ?checker::Prefix,
+    io: std::Io,
+) RetryResult!checker::RowError {
+    let source: bool = prefix == null
+    var app = diag::Source.init(
+        "main.kova",
+        "import std\nimport std::testing::expect\ntype LibraryIo = ${TYPE_NAME_PROBE}\nfn main() {}\n",
+    )
+    app.root = true
+    var sources = List<diag::Source>.new()
+    sources->push(own app)
+    if source {
+        if check.fail_source {
+            return checker::RowError.Malformed
+        }
+        let file = checker::StdFile{ name: "std/testing/testing.kova", module: "std::testing" }
+        let read: diag::Source!std::IoError = std_source(file, check.std_dir, io)
+        if read.error != null {
+            panic("cannot read std's source for the retry receipt")
+        }
+        sources->push(own read)
+    }
+    var diags = diag::DiagnosticList{ .. }
+    let parsed: List<checker::Unit>!parser::Error = checker::read_units(
+        mut sources,
+        checker::Reading{ .. },
+        mut diags,
+        io,
+    )
+    if parsed.error != null || diags.items.len() != 0 {
+        panic("the retry inputs do not parse")
+    }
+    // Stage the import diagnostics, then do a late read. In the source route
+    // the import repair reads the actual std::testing source unit instead.
+    var declared: checker::Declared = try checker::collect_scopes(
+        parsed,
+        check.request,
+        prefix,
+        mut diags,
+    )
+    if prefix != null {
+        match check.probe {
+            std_assets::PrefixSection.Scopes => try prefix.scope(0)
+            std_assets::PrefixSection.Link => try prefix.parts(0)
+            std_assets::PrefixSection.ByName => {
+                let names = checker::Names.over(std_assets::PrefixSection.ByName)
+                try names.get(prefix, NAME_PROBE)
+            }
+            std_assets::PrefixSection.TypeByName => {
+                var types = checker::TypeStore.new(own prefix)
+                let before: usize = diags.items.len()
+                // Expanding LibraryIo reads the name through Declared as a NameScope.
+                let collected: !checker::RowError = declared->collect_types(
+                    parsed,
+                    mut types,
+                    mut diags,
+                )
+                if (
+                    (collected.error != null) != (types.prefix_status().error != null)
+                    || diags.items.len() != before
+                ) {
+                    panic("alias lookup must preserve bucket damage without a name diagnostic")
+                }
+                try types.prefix_status()
+            }
+            _ => {
+                var types = checker::TypeStore.new(own prefix)
+                if check.probe == std_assets::PrefixSection.Made {
+                    types->pointer_decl()
+                } else {
+                    types->slice(checked::TYPE_U8)
+                }
+                try types.prefix_status()
+            }
+        }
+    }
+    return RetryResult{ source: source, diagnostics: seam::diagnostic_rows(false, diags.items) }
+}
+
+fn library_retry(bytes: String, paths: []String, std_dir: String, io: std::Io) bool!std::IoError {
+    let whole: checker::Prefix = open(bytes, paths)
+    let files: checker::StdFiles = whole.std_files()
+    var check = RetryCheck{
+        std_dir: std_dir.clone(),
+        request: checker::Request{ std_modules: files.modules().clone(), .. },
+        probe: std_assets::PrefixSection.TypeByName,
+        ..
+    }
+    let source: RetryResult!checker::RowError = kova_selfhost::check_with_library(
+        null,
+        check,
+        RetryCheck.attempt,
+        io,
+    )
+    if (
+        source.error != null
+        || !source.source
+        || !source.diagnostics.contains("\t${hex::encode("import-member")}\t")
+    ) {
+        panic("the source check does not repair the import")
+    }
+    let intact: RetryResult!checker::RowError = kova_selfhost::check_with_library(
+        open(bytes, paths),
+        check,
+        RetryCheck.attempt,
+        io,
+    )
+    var t = Tally{ .. }
+    t->check(
+        intact.error == null && !intact.source && intact.diagnostics == source.diagnostics,
+        "a clean image retries or differs from source",
+    )
+    let named = std_assets::PrefixSection.TypeByName
+    let made = std_assets::PrefixSection.Made
+    let by_name = std_assets::PrefixSection.ByName
+    let slice: ?u32!checker::RowError = whole.name(named, checker::SLICE_DECL)
+    if slice.error != null || slice == null {
+        panic("no `std::Slice` in the image")
+    }
+    for i, s in [
+        std_assets::PrefixSection.Types,
+        made,
+        named,
+        by_name,
+        std_assets::PrefixSection.Link,
+        std_assets::PrefixSection.Scopes,
+        std_assets::PrefixSection.ImportMembers,
+    ] {
+        // Import member 0 is read first by declaration collection; the other
+        // failures occur after the attempt has already staged its diagnostics.
+        let k: usize
+        match s {
+            std_assets::PrefixSection.Types => k = usize(slice)
+            std_assets::PrefixSection.Made => {
+                k = bucket_index(whole, s, checker::Made.Pointer.bucket_hash())
+            }
+            std_assets::PrefixSection.TypeByName => {
+                k = bucket_index(whole, s, image::wyhash(0, TYPE_NAME_PROBE))
+            }
+            std_assets::PrefixSection.ByName => {
+                k = bucket_index(whole, s, image::wyhash(0, NAME_PROBE))
+            }
+            _ => k = 0
+        }
+        check.probe = s
+        let bad: String = bad_check(bytes, paths, s, k)
+        let retry: RetryResult!checker::RowError = kova_selfhost::check_with_library(
+            open(bad, paths),
+            check,
+            RetryCheck.attempt,
+            io,
+        )
+        t->check(
+            retry.error == null && retry.source && retry.diagnostics == source.diagnostics,
+            "damaged section ${i} did not yield only the source result",
+        )
+    }
+    check.probe = std_assets::PrefixSection.Types
+    check.fail_source = true
+    let failed: RetryResult!checker::RowError = kova_selfhost::check_with_library(
+        open(damage_type_row(bytes, paths, usize(slice)), paths),
+        check,
+        RetryCheck.attempt,
+        io,
+    )
+    t->check(failed.error != null, "a failed source retry is not final")
+    return try t.print(PREFIX_IMAGE, "retry from source", io)
+}
+
 fn std_source(f: checker::StdFile, std_dir: String, io: std::Io) diag::Source!std::IoError {
     var src = diag::Source.init(
         f.name.clone(),
@@ -467,12 +785,15 @@ fn one(prefix: checker::Prefix, dir: String, io: std::Io) bool!std::IoError {
         units[k].typed = u.typed
     }
     var ok: bool = try reach(prefix, recorded.request, units, dir, io)
-    let declared: checker::Declared = checker::collect_scopes(
+    let declared: checker::Declared!checker::RowError = checker::collect_scopes(
         units,
         recorded.request,
         prefix,
         mut diagnostics,
     )
+    if declared.error != null {
+        panic("${dir}: import members of the installed prefix do not decode")
+    }
     if declared.files.len() != units.len() {
         panic("${dir}: a scope per unit")
     }

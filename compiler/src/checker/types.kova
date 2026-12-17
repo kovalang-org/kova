@@ -116,6 +116,8 @@ pub struct TypeStore {
     refill: List<u32> = List<u32>.new(),
     /// The first row of the prefix that failed its check or decode.
     damage: ?u32 = null,
+    /// A mutable lookup found a damaged bucket: an interned key or a std name.
+    bad_bucket: bool = false,
 }
 
 fn (src: SourceRef).in_std() bool {
@@ -180,6 +182,14 @@ pub fn (s: mut TypeStore)->demand_all() {
 /// is run again with the library produced from source.
 pub fn (s: TypeStore).damaged() ?u32 {
     return s.damage
+}
+
+/// The verdict on prefix reads made by the store, even inside an aborted job.
+/// A check must take this verdict before returning publishable results.
+pub fn (s: TypeStore).prefix_status() !RowError {
+    if s.damaged() != null || s.bad_bucket {
+        return RowError.Malformed
+    }
 }
 
 /// Whether row `i` can be read: a row of the prefix once demanded, any other row.
@@ -478,7 +488,7 @@ pub fn (s: TypeStore).journal() List<u32> {
 
 /// The row that interned `key`, in any layer: one of the prefix may not be
 /// demanded yet (`holds`).
-pub fn (s: TypeStore).find(key: Made) ?u32 {
+pub fn (s: TypeStore).find(key: Made) ?u32!RowError {
     let hash: u64 = key.bucket_hash()
     var k: usize = s.jobs.len()
     for k > 0 {
@@ -492,17 +502,17 @@ pub fn (s: TypeStore).find(key: Made) ?u32 {
     if own_hit != null || s.prefix == null {
         return own_hit
     }
-    let closed: ?u32!RowError = s.prefix.made(key, hash)
-    if closed.error != null {
-        panic("the installed prefix's interning index is malformed")
-    }
-    return closed
+    return try s.prefix.made(key, hash)
 }
 
-/// `find`, its row demanded: null for a damaged row, which the caller makes
-/// again.
+/// `find`, its row demanded. A damaged bucket or row leaves a sticky
+/// prefix failure; the caller may make the row locally in this attempt.
 fn (s: mut TypeStore)->found(key: Made) ?u32 {
-    let hit: ?u32 = s.find(key)
+    let hit: ?u32!RowError = s.find(key)
+    if hit.error != null {
+        s.bad_bucket = true
+        return null
+    }
     if hit == null {
         return null
     }
@@ -795,12 +805,12 @@ pub fn (s: TypeStore).pointee(t: checked::Type) ?checked::Type {
 /// `Ptr<t>` where the table has it already; null where it would be made, or
 /// where only an undemanded row of the installed prefix has it, which a body
 /// can't decode.
-pub fn (s: TypeStore).pointer_to(t: checked::Type) ?checked::Type {
-    let g: ?u32 = s.find(Made.Pointer)
+pub fn (s: TypeStore).pointer_to(t: checked::Type) ?checked::Type!RowError {
+    let g: ?u32 = try s.find(Made.Pointer)
     if g == null {
         return null
     }
-    let hit: ?u32 = s.find(Made.Instance{ generic: g, args: List<checked::Type>.from([t]) })
+    let hit: ?u32 = try s.find(Made.Instance{ generic: g, args: List<checked::Type>.from([t]) })
     if hit == null || !s.holds(hit) {
         return null
     }
@@ -1419,7 +1429,7 @@ pub fn (s: mut TypeStore)->pointer_decl() ?u32 {
     let g: u32 = s.len()
     let origin: ?SourceRef = s.origin
     if origin == null {
-        if s.damage != null {
+        if s.prefix_status().error != null {
             return null
         }
         panic("a pointer type before any type")
@@ -1462,7 +1472,7 @@ pub fn (s: mut TypeStore)->array_decl(n: u64) ?u32 {
     let g: u32 = s.len()
     let origin: ?SourceRef = s.std_origin
     if origin == null {
-        if s.damage != null {
+        if s.prefix_status().error != null {
             return null
         }
         panic("an array type before any type of std")
@@ -1491,8 +1501,16 @@ pub fn (s: mut TypeStore)->array_decl(n: u64) ?u32 {
 
 /// `[]t`, an instance of `std::Slice`.
 pub fn (s: mut TypeStore)->slice(t: checked::Type) checked::Type {
-    let g: ?u32 = s.std_decl(SLICE_DECL)
+    let g: ?u32!RowError = s.std_decl(SLICE_DECL)
+    if g.error != null {
+        s.bad_bucket = true
+        return checked::ERR
+    }
     if g == null {
+        if s.prefix != null {
+            s.bad_bucket = true
+            return checked::ERR
+        }
         panic("a slice type before `std::Slice` is declared")
     }
     return s->instance(g, [t])
@@ -1500,13 +1518,9 @@ pub fn (s: mut TypeStore)->slice(t: checked::Type) checked::Type {
 
 /// The declaration of `std` named `name`, as `std::Slice`: through the
 /// installed prefix's names, else among the published rows.
-fn (s: TypeStore).std_decl(name: String) ?u32 {
+fn (s: TypeStore).std_decl(name: String) ?u32!RowError {
     if s.prefix != null {
-        let found: ?u32!RowError = s.prefix.name(std_assets::PrefixSection.TypeByName, name)
-        if found.error != null {
-            panic("a closed name index of the installed prefix is malformed")
-        }
-        return found
+        return try s.prefix.name(std_assets::PrefixSection.TypeByName, name)
     }
     for i in 0..<s.published_len() {
         let r: TypeRow = s.row(i)
@@ -1537,7 +1551,7 @@ pub fn (s: mut TypeStore)->function_decl(shape: FuncShape) ?u32 {
     let g: u32 = s.len()
     let origin: ?SourceRef = s.origin
     if origin == null {
-        if s.damage != null {
+        if s.prefix_status().error != null {
             return null
         }
         panic("a function type before any type")
@@ -1600,7 +1614,7 @@ pub fn (s: mut TypeStore)->function(given: FuncShape, args: []checked::Type) che
     let g: u32 = s.len()
     let origin: ?SourceRef = s.origin
     if origin == null {
-        if s.damage != null {
+        if s.prefix_status().error != null {
             return checked::ERR
         }
         panic("a function type before any type")
