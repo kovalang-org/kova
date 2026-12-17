@@ -65,10 +65,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
         }
         for name in targets.items() {
             total.unmatched += 1
-            try stdout::print(
-                "${dir}: required body `${name}` did not match sealed facts\n",
-                io,
-            )
+            try stdout::print("${dir}: required body `${name}` did not match sealed facts\n", io)
         }
     }
     try stdout::print("total: ${total.line("rows")}\n", io)
@@ -371,7 +368,6 @@ fn one(
     var src: diag::Source = own unit.src
     var file: ast::File = own unit.file
     let core_path: String = "${dir}/core-${check}.ksc"
-    let accepted: bool = try exists(core_path, io)
     let owner: ?package::Package = recorded.request.packages.get(src.package)
     if owner == null {
         panic("${dir}: no root package")
@@ -386,6 +382,7 @@ fn one(
         || package_name == "multi_ok"
         || package_name == "buffers_ok"
         || package_name == "indirect_buffers_ok"
+        || package_name == "buffer_views_ok"
     ) {
         expected_std = image.byte_equality.clone()
     } else {
@@ -409,7 +406,6 @@ fn one(
         mut file,
         decls,
         package_name,
-        accepted,
         check,
         mut diagnostics,
         dir,
@@ -457,8 +453,13 @@ fn one(
     if mine == expected {
         if package_name == "fn_ptr_errors" {
             for rule in [
-                "optional-use", "argument-count", "type-mismatch", "narrowing-scope",
-                "null-here", "not-built", "c-call-mark",
+                "optional-use",
+                "argument-count",
+                "type-mismatch",
+                "narrowing-scope",
+                "null-here",
+                "not-built",
+                "c-call-mark",
             ] {
                 if rule == "c-call-mark" && check == 0 {
                     continue
@@ -483,6 +484,9 @@ fn one(
         }
         if package_name == "buffers_err" && check == 1 {
             require_buffer_controls(mine, expected, diagnostics.items)
+        }
+        if package_name == "buffer_views_err" && check == 1 {
+            require_buffer_view_controls(mine, expected, diagnostics.items)
         }
         if package_name == "indirect_buffers_err" && check == 1 {
             require_indirect_buffer_controls(mine, expected, diagnostics.items)
@@ -517,19 +521,24 @@ fn one(
             k += 1
         }
     }
-    if accepted == erred {
+    // The first check writes an image only if it accepts; the second
+    // check, when present, is for diagnostics only.
+    let compare_image: bool = check == 0 && !erred
+    if try exists(core_path, io) != compare_image {
         panic("${dir} check ${check}: checked image presence disagrees with acceptance")
     }
-    if !accepted {
+    if !compare_image {
         try stdout::print(
-            "${dir} check ${check}: no checked image: a refused check writes none\n",
+            "${dir} check ${check}: diagnostics only; no checked image\n",
             io,
         )
         return tally
     }
     let image_bytes: String = try load(core_path, io)
     let core: seam::Fixture!seam::WireError = seam::Fixture.open(image_bytes.clone(), "KSC\x03")
-    let checked_image: seam::CheckedImage!seam::WireError = seam::read_checked_image(own image_bytes)
+    let checked_image: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+        own image_bytes,
+    )
     if core.error != null || checked_image.error != null {
         panic("invalid seam fixture ${core_path}")
     }
@@ -660,6 +669,35 @@ fn require_indirect_buffer_controls(mine: String, expected: String, items: []dia
     }
 }
 
+fn require_buffer_view_controls(mine: String, expected: String, items: []diag::Diagnostic) {
+    var seen: u8 = 0
+    for k, d in items {
+        if d.name == "same-value" && d.message.contains("a view of `data`") {
+            if d.message.contains("read-only") {
+                seen |= 1
+            } else if d.message.contains("a later argument") {
+                seen |= 2
+            }
+        } else if d.name == "type-mismatch" && d.message.contains("a bound of a slice") {
+            seen |= 4
+        } else if d.name == "borrowed" && d.message.contains("`view`") {
+            seen |= 8
+        } else if d.name == "loop-change" {
+            if d.message.contains("which reads its items in place") {
+                seen |= 16
+            } else if d.message.contains("whose items lie in `data`") {
+                seen |= 32
+            }
+        } else {
+            continue
+        }
+        require_missing_row_control(mine, expected, "diagnostic\t${k}\t")
+    }
+    if seen != 63 {
+        panic("the C view receipt missed an overlap, held read, bound or loop-change diagnostic")
+    }
+}
+
 fn require_missing_row_control(mine: String, expected: String, prefix: String) {
     var changed: String = ""
     var removed: bool = false
@@ -729,7 +767,6 @@ fn check_file(
     file: mut ast::File,
     decls: seam::Declarations,
     package_name: String,
-    accepted: bool,
     check: u32,
     diagnostics: mut diag::DiagnosticList,
     dir: String,
@@ -864,7 +901,7 @@ fn check_file(
                 _ => panic("the record rollback body returned an unexpected error")
             }
             if (
-                workspace.refused != "an expression of a form outside the slice"
+                workspace.refused != "an indexed base other than a read-only slice parameter of owners"
                 || input.types.published_len() != first_type
                 || diagnostics.items.len() != first_diag
             ) {
@@ -878,7 +915,7 @@ fn check_file(
                 checker::BodyError.OutsideSlice => {}
                 _ => panic("${dir} check ${check}: ${name} cannot be checked: ${outcome.error}")
             }
-            if !accepted || skipped || name != skip_name {
+            if skipped || name != skip_name {
                 panic("${dir} check ${check}: unexpected skip of ${name}: ${workspace.refused}")
             }
             let text: String = src.spelling(diag::Spelling.span(span.start, span.end))
@@ -916,7 +953,7 @@ fn check_file(
             },
         )
     }
-    if accepted && skip_name != null && !skipped {
+    if skip_name != null && !skipped {
         panic("${dir}: the pinned skip of ${skip_name} is missing")
     }
     return fns
@@ -935,13 +972,13 @@ fn pinned_skip(package_name: String, name: String, refused: String, text: String
     if text.starts_with("fn main(") {
         if (
             package_name == "accept"
-            && refused == "a statement of an expression other than a call, an `if` or a `match`"
+            && refused == "another language's `stdout::print`, which the habit `io.stdout_call` reads"
             && text.contains("try stdout::print(")
             && text.count("c::") == 2
             && text.contains("c::GREETING}")
             && text.contains("f64(c::RATIO)}")
         ) {
-            return "the `try` statement"
+            return "a `try stdout::print` whose installed stream binding this receipt does not load"
         }
         if (
             package_name == "pointers"
@@ -997,7 +1034,6 @@ fn fresh_rows(
         mut file,
         decls,
         "fresh",
-        false,
         0,
         mut diagnostics,
         dir,

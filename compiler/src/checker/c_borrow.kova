@@ -151,6 +151,7 @@ fn (w: mut BodyWorkspace)->c_argument_now(
     let p: ForeignPath = c_path(src, arena, call.node)
     let a: ast::ExprRef = p.args(arena)[usize(call.next)]
     let marked: ?ast::ExprRef = borrowed_mut(arena, a)
+    try w->c_pointer_form(arena, marked ?? a, marked != null && ptr != null && !ptr.read_only)
     if marked != null && ptr != null && !ptr.read_only {
         return try w->c_writable_before_value(src, arena, input, mut call, marked, mut diags)
     }
@@ -503,6 +504,10 @@ fn (w: mut BodyWorkspace)->pointer_argument(
     row: checked::Expr,
     diags: mut diag::DiagnosticList,
 ) !BodyError {
+    if w.place_call_under(out, run_storage(out, v)) != null {
+        w.refused = "a place-returning call as a C pointer operand"
+        return BodyError.OutsideSlice
+    }
     let t: checked::Type = row.type
     let pointee: ?checked::Type = input.types.raw_pointee(t)
     if pointee != null {
@@ -539,18 +544,15 @@ fn (w: mut BodyWorkspace)->pointer_argument(
         return
     }
     if item != null || input.types.record_layout(t) != null {
-        let place: ?ReferencePlace = c_items_place(out, v)
+        let place: ?ReferencePlace = w.c_read_items_place(out, input, v)
         if place == null {
             match row.kind {
                 checked::ExprKind.ZeroRecord => {}
                 _ => {
-                    w.refused = "a C buffer or record read without a tracked backing place"
+                    w.refused = "a C buffer or record read without a tracked backing place (including indexed, projected view and call-result storage)"
                     return BodyError.OutsideSlice
                 }
             }
-        } else if !w.c_direct_root(usize(place.local)) {
-            w.refused = "a C buffer or record read through a view or loop binding"
-            return BodyError.OutsideSlice
         }
     }
     if item != null {
@@ -662,6 +664,26 @@ fn (w: mut BodyWorkspace)->c_extra_argument(
     return BodyError.OutsideSlice
 }
 
+/// These shapes cannot be treated as unaliased, even for a one-operand call.
+fn (w: mut BodyWorkspace)->c_pointer_form(
+    arena: ast::Arena,
+    arg: ast::ExprRef,
+    writable: bool,
+) !BodyError {
+    let root: ast::ExprKind = arena.expr(field_root(arena, run_base(arena, arg))).kind
+    match root {
+        ast::ExprKind.Index => {
+            w.refused = "an indexed place as a C pointer operand"
+            return BodyError.OutsideSlice
+        }
+        _ => {}
+    }
+    if writable && call_syntax(root) {
+        w.refused = "a call result as a writable C borrow"
+        return BodyError.OutsideSlice
+    }
+}
+
 /// Check overlapping written places before checking any operand. Wrong
 /// mode arguments don't hold a place; their turn reports the mode error.
 fn (w: mut BodyWorkspace)->c_duplicate_args(
@@ -700,8 +722,13 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
         } else {
             held = CallHold.Write
         }
-        let operand: ast::ExprRef = c_buffer_base(arena, marked ?? a)
-        let path: ?WrittenCallPlace = w.written_place(
+        let operand: ast::ExprRef = run_base(arena, marked ?? a)
+        let root_form: ast::ExprKind = arena.expr(field_root(arena, operand)).kind
+        match param {
+            ForeignParam.Pointer => try w->c_pointer_form(arena, marked ?? a, marked != null)
+            _ => {}
+        }
+        var path: ?WrittenCallPlace = w.written_place(
             out,
             src,
             arena,
@@ -714,7 +741,7 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
         if path == null && marked != null {
             // A computed writable place could supply the first
             // overlap. A later direct overlap does not make it safe to skip.
-            match arena.expr(field_root(arena, operand)).kind {
+            match root_form {
                 ast::ExprKind.Name => {}
                 _ => {
                     w.refused = "a computed writable C borrow at call preflight"
@@ -723,8 +750,24 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
             }
         }
         if path != null && !w.c_direct_root(path.written_local) {
-            w.refused = "a C call overlap through a view or loop binding"
-            return BodyError.OutsideSlice
+            let root: ?u32 = w.run_view_root(input, u32(path.written_local))
+            var read_pointer = false
+            match param {
+                ForeignParam.Pointer => read_pointer = param.pointer.read_only
+                _ => {}
+            }
+            if held == CallHold.Write {
+                w.refused = "a writable C borrow through a named view or loop binding"
+                return BodyError.OutsideSlice
+            }
+            if !read_pointer || root == null || path.count != 0 {
+                w.refused = "a C read through a view other than a slice of a whole named run"
+                return BodyError.OutsideSlice
+            }
+            path.local = usize(root)
+            // Like a written range, this is only held at preflight when
+            // its backing (not the slice itself) isn't primitive.
+            path.type = w.decls[usize(root)].type
         }
         paths->push(path)
     }
@@ -752,10 +795,10 @@ fn (w: mut BodyWorkspace)->c_duplicate_args(
         match read_only {
             ForeignParam.Pointer => {
                 let read: ast::ExprRef = b.arg.strip_parens(arena)
-                let backing: String = source_of(src, arena, b.operand)
+                let backing: String = w.c_read_backing(src, arena, input, b.operand)
                 let x: String = source_of(src, arena, a.operand)
                 let view: ?checked::Type = input.types.buffer_item(b.type)
-                let via: bool = read != b.operand
+                let via: bool = read != b.operand || b.local != b.written_local
                 let shown: String
                 if via {
                     shown = "`${source_of(src, arena, read)}`, a view of `${backing}`,"
@@ -809,35 +852,50 @@ fn (w: BodyWorkspace).c_direct_root(slot: usize) bool {
     return !local.named && local.item == null && local.lies.count == 0 && local.writable_in == null
 }
 
-/// A range covers the entire backing place for alias checks.
-fn c_buffer_base(arena: ast::Arena, arg: ast::ExprRef) ast::ExprRef {
-    var form: ast::ExprRef = arg.strip_parens(arena)
-    for {
-        let k: ast::ExprKind = arena.expr(form).kind
-        match k {
-            ast::ExprKind.Slice => form = k.object.strip_parens(arena)
-            _ => return form
-        }
-    }
-}
-
 fn c_items_place(out: checked::Bodies, value: checked::ExprId) ?ReferencePlace {
-    return reference_place(out, c_item_storage(out, value))
+    return reference_place(out, run_storage(out, value))
 }
 
-/// Follow every range to the original storage; an inner slice does not
-/// partition the backing place for either same-call or later-write checks.
-fn c_item_storage(out: checked::Bodies, value: checked::ExprId) checked::ExprId {
-    var expr: checked::ExprId = value
-    for {
-        let k: checked::ExprKind = out.expr(expr).kind
-        match k {
-            checked::ExprKind.ListSlice => expr = k.slice.object
-            checked::ExprKind.ArraySlice => expr = k.operand
-            checked::ExprKind.AsSlice => expr = k.operand
-            _ => return expr
-        }
+/// The argument carries the slice it evaluated; overlap instead follows
+/// that slice back to the one place that owns the items.
+fn (w: BodyWorkspace).c_read_items_place(
+    out: checked::Bodies,
+    input: BodyInput,
+    value: checked::ExprId,
+) ?ReferencePlace {
+    let place: ?ReferencePlace = c_items_place(out, value)
+    if place == null || w.c_direct_root(usize(place.local)) {
+        return place
     }
+    let root: ?u32 = w.run_view_root(input, place.local)
+    if root == null || place.path.len() != 0 {
+        return null
+    }
+    return ReferencePlace{ local: root, path: List<checked::PathStep>.new() }
+}
+
+/// The storage name used in a held-read diagnostic, not the operand the
+/// programmer will copy in the fix.
+fn (w: BodyWorkspace).c_read_backing(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    base: ast::ExprRef,
+) String {
+    let k: ast::ExprKind = arena.expr(base).kind
+    match k {
+        ast::ExprKind.Name => {
+            let local: ?usize = w.find_local(src, src.spelling(k.text))
+            if local != null {
+                let root: ?u32 = w.run_view_root(input, u32(local))
+                if root != null {
+                    return local_name(src, w.decls[usize(root)])
+                }
+            }
+        }
+        _ => {}
+    }
+    return source_of(src, arena, base).clone()
 }
 
 /// Start the call's borrows after all operand turns, including those of
@@ -882,20 +940,23 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
             _ => continue
         }
         w.decls[usize(local)].writes += 1
-        let backing: ast::ExprRef = c_buffer_base(arena, written)
+        let backing: ast::ExprRef = run_base(arena, written)
         let e: ast::Expr = arena.expr(backing)
-        w->start_call_borrow(
-            out,
-            src,
-            input,
-            TaskAccess{ decl: local, at: e.start, how: How.BorrowedMut, .. },
-            path,
-            e.end,
-            call.node,
-            backing,
-            null,
-            mut diags,
-        )
+        let access = TaskAccess{ decl: local, at: e.start, how: How.BorrowedMut, .. }
+        if !try w->c_changes_run(src, input, access, e.end, mut diags) {
+            w->end_place_views(
+                out,
+                input.types,
+                local,
+                out.step_run(path),
+                e.start,
+                e.end,
+                access.how,
+            )
+        }
+        // Even if a frozen run reports at the write and keeps its views,
+        // an enclosing call still sees the attempted borrow in this operand.
+        w->note_call_borrow(access, path, call.node, backing, null)
     }
     if !call.ok {
         return
@@ -919,7 +980,7 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
         let items: bool
         match arg {
             checked::ForeignArg.Items => {
-                value = c_item_storage(out, arg.value)
+                value = run_storage(out, arg.value)
                 items = true
             }
             checked::ForeignArg.Read => {
@@ -952,13 +1013,24 @@ fn (w: mut BodyWorkspace)->finish_c_borrows(
             }
             _ => continue
         }
-        let place: ?ReferencePlace = reference_place(out, value)
+        let place: ?ReferencePlace
+        if items {
+            place = w.c_read_items_place(out, input, value)
+        } else {
+            place = reference_place(out, value)
+        }
         if place == null {
             continue
         }
         let written: ?ast::ExprRef = borrowed_mut(arena, a)
         let t: checked::Type = out.expr(value).type
-        let list: bool = items && input.types.array_item(t) == null && !input.types.is_slice(t)
+        let list: bool = (
+            items
+            && (
+                (input.types.array_item(t) == null && !input.types.is_slice(t))
+                || input.types.scalar_list(w.decls[usize(place.local)].type)
+            )
+        )
         let end: u32 = arena.expr(a).end
         let moved: ?Move = w.moves.flows[usize(place.local)].moved
         if list && moved != null && moved.at >= end && moved.at < arena.expr(call.node).end {
@@ -1025,7 +1097,7 @@ fn (w: BodyWorkspace).c_same_items(
         let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + k)
         match arg {
             checked::ForeignArg.Items => {
-                let read: ?ReferencePlace = c_items_place(out, arg.value)
+                let read: ?ReferencePlace = w.c_read_items_place(out, input, arg.value)
                 if read == null {
                     panic("a C buffer read without its backing place")
                 }
@@ -1052,8 +1124,8 @@ fn (w: BodyWorkspace).c_same_items(
     let read: ast::ExprRef = args[second]
     let x: String = c_borrow_text(src, arena, args[k])
     let y: String = source_of(src, arena, read.strip_parens(arena))
-    let base: ast::ExprRef = c_buffer_base(arena, read)
-    let backing: String = source_of(src, arena, base)
+    let base: ast::ExprRef = run_base(arena, read)
+    let backing: String = w.c_read_backing(src, arena, input, base)
     let arg: checked::ForeignArg = w.c_args.at(usize(call.base) + second)
     let item: ?checked::Type
     match arg {
@@ -1074,7 +1146,7 @@ fn (w: BodyWorkspace).c_same_items(
             call.node,
             read,
             item,
-            base != read.strip_parens(arena),
+            base != read.strip_parens(arena) || backing != y,
             false,
         ),
     )
@@ -1137,7 +1209,7 @@ fn c_items_may_move(
     let callee: String = change.borrow_name(src, arena, input)
     let changed: String = source_of(src, arena, change.operand)
     let read: String = source_of(src, arena, written.strip_parens(arena))
-    let backing: String = source_of(src, arena, c_buffer_base(arena, written))
+    let backing: String = source_of(src, arena, run_base(arena, written))
     diags->add(
         src,
         arena.expr(arg).start,
@@ -1161,11 +1233,12 @@ fn (w: BodyWorkspace).c_read_changed(
 ) {
     let callee: String = change.borrow_name(src, arena, input)
     let changed: String = source_of(src, arena, change.operand)
-    let base: ast::ExprRef = c_buffer_base(arena, arg)
-    let backing: String = source_of(src, arena, base)
+    let base: ast::ExprRef = run_base(arena, arg)
+    let backing: String = w.c_read_backing(src, arena, input, base)
     let read: String = source_of(src, arena, arg.strip_parens(arena))
+    let via: bool = base != arg.strip_parens(arena) || backing != read
     let shown: String
-    if items && (!slice_local || base != arg.strip_parens(arena)) {
+    if items && (!slice_local || via) {
         shown = "`${read}`, a view of `${backing}`"
     } else if backing == changed {
         shown = "it"
@@ -1177,7 +1250,7 @@ fn (w: BodyWorkspace).c_read_changed(
         arena.expr(arg).start,
         "same-value",
         "`${changed}` is borrowed with ${change.borrow_word()} by `${callee}` in a later argument, so the call can't borrow ${shown}: a call borrows its arguments only once all of them have been evaluated",
-        "to read it as it was, ${w.c_borrow_copy(src, arena, input, node, arg, item, slice_local || base != arg.strip_parens(arena), !items)}; to read it changed, make the change on a line before the call",
+        "to read it as it was, ${w.c_borrow_copy(src, arena, input, node, arg, item, slice_local || via, !items)}; to read it changed, make the change on a line before the call",
     )
 }
 
@@ -1186,13 +1259,13 @@ fn c_borrow_text(src: diag::Source, arena: ast::Arena, arg: ast::ExprRef) String
     if marked == null {
         panic("a C borrow without `mut`")
     }
-    return source_of(src, arena, c_buffer_base(arena, marked))
+    return source_of(src, arena, run_base(arena, marked))
 }
 
 fn c_borrow_slot(arena: ast::Arena, args: []ast::ExprRef, at: u32) usize {
     for k, a in args {
         let marked: ?ast::ExprRef = borrowed_mut(arena, a)
-        if marked != null && arena.expr(c_buffer_base(arena, marked)).start == at {
+        if marked != null && arena.expr(run_base(arena, marked)).start == at {
             return k
         }
     }
@@ -1252,7 +1325,11 @@ fn (w: mut BodyWorkspace)->c_writable_before_value(
             return BodyError.OutsideSlice
         }
     }
-    if w.decls[decl].locked != null {
+    if !w.c_direct_root(decl) {
+        w.refused = "a writable C borrow through a named view or loop binding"
+        return BodyError.OutsideSlice
+    }
+    if l.locked != null {
         w.refused = "passing a lock's data as a writable C argument"
         return BodyError.OutsideSlice
     }

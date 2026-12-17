@@ -624,6 +624,7 @@ fn (w: mut BodyWorkspace)->bind_items(
         w.loop_holds->push(
             LoopHold{
                 local: root,
+                kind: LoopHoldKind.Writable,
                 at: state.node.start,
                 header: checked::Span{
                     start: arena.expr(header).start,
@@ -731,18 +732,57 @@ fn (w: mut BodyWorkspace)->bind_items(
         ready.each = head
     }
     w->start_items(input, ready, diagnostics.items.len())
+    if x.mut_ == null {
+        let storage: checked::ExprId = run_storage(out, found.list)
+        let place: ?ReferencePlace = reference_place(out, storage)
+        if place != null || w.place_call_under(out, storage) != null {
+            let backing: ?u32
+            let kind: LoopHoldKind
+            if place != null && place.path.len() == 0 {
+                backing = w.named_run_root(input, place.local)
+                if (
+                    run.source.strip_parens(arena) != run_base(arena, run.source)
+                    || backing != place.local
+                ) {
+                    kind = LoopHoldKind.View
+                } else {
+                    kind = LoopHoldKind.ReadOnly
+                }
+            } else {
+                backing = null
+                kind = LoopHoldKind.ReadOnly
+            }
+            w.loop_holds->push(
+                LoopHold{
+                    local: backing,
+                    kind: kind,
+                    at: state.node.start,
+                    header: checked::Span{
+                        start: arena.expr(header).start,
+                        end: arena.expr(header).end,
+                    },
+                },
+            )
+        }
+    }
 }
 
-/// The name of a run remains held throughout the pass, even if its item
-/// is discarded. Changes use the written path; the item is a separate
-/// writable name and is allowed to change its own part of the run.
+/// The run holds its backing throughout the pass, even if no item is used.
+/// Ordinary writes currently check writable walks only; C also checks read-only walks.
+enum LoopHoldKind implements std::Equality {
+    Writable,
+    ReadOnly,
+    View,
+}
+
 struct LoopHold {
-    local: u32,
+    local: ?u32,
+    kind: LoopHoldKind,
     at: u32,
     header: checked::Span,
 }
 
-const LOOP_HOLD_BYTES: usize = 16
+const LOOP_HOLD_BYTES: usize = 24
 
 fn (w: mut BodyWorkspace)->borrow_loop_run(
     out: checked::Bodies,
@@ -803,7 +843,7 @@ fn (w: mut BodyWorkspace)->writable_item(out: mut checked::Bodies, item: u32, ro
 
 fn (w: BodyWorkspace).held_loop_run(local: u32) ?LoopHold {
     for held in w.loop_holds.items() {
-        if held.local == local {
+        if held.kind == LoopHoldKind.Writable && held.local == local {
             return held
         }
     }
@@ -821,22 +861,67 @@ fn (w: BodyWorkspace).changes_loop_run(
     if held == null {
         return false
     }
+    w.report_loop_run_change(source, input, held, access, end, mut diagnostics)
+    return true
+}
+
+/// A C borrow also checks read-only runs, in outer-to-inner order.
+fn (w: mut BodyWorkspace)->c_changes_run(
+    source: diag::Source,
+    input: BodyInput,
+    access: TaskAccess,
+    end: u32,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    if w.moves.dead {
+        return false
+    }
+    for held in w.loop_holds.items() {
+        if held.local == null {
+            w.refused = "a C write inside a loop over a run whose backing storage is not tracked"
+            return BodyError.OutsideSlice
+        }
+        if held.local == access.decl {
+            w.report_loop_run_change(source, input, held, access, end, mut diagnostics)
+            return true
+        }
+    }
+    return false
+}
+
+fn (w: BodyWorkspace).report_loop_run_change(
+    source: diag::Source,
+    input: BodyInput,
+    held: LoopHold,
+    access: TaskAccess,
+    end: u32,
+    diagnostics: mut diag::DiagnosticList,
+) {
     let header: String = source.text[usize(held.header.start)..<usize(held.header.end)]
     let line: u32 = source.line_col(held.at).line
+    let name: String = local_name(source, w.decls[usize(access.decl)])
     let shown: String
     if end > access.at {
         shown = source.text[usize(access.at)..<usize(end)]
     } else {
-        shown = local_name(source, w.decls[usize(access.decl)])
+        shown = name.clone()
+    }
+    let reads: String
+    let fix: String
+    if held.kind == LoopHoldKind.View {
+        reads = "whose items lie in `${name}`"
+        fix = "keep the changes in a list, and make them after the loop"
+    } else {
+        reads = "which reads its items in place"
+        fix = "count the indices instead, `for i in 0..<${header}.len() {`, which reads the length once; or keep the changes in another list, and make them after the loop"
     }
     diagnostics->add(
         source,
         access.at,
         "loop-change",
-        "`${shown}` is ${access.how.text(source, input)} in the loop over `${header}` on line ${line}, which reads its items in place, so the loop can't change it",
-        "count the indices instead, `for i in 0..<${header}.len() {`, which reads the length once; or keep the changes in another list, and make them after the loop",
+        "`${shown}` is ${access.how.text(source, input)} in the loop over `${header}` on line ${line}, ${reads}, so the loop can't change it",
+        own fix,
     )
-    return true
 }
 
 /// The binding lies in the original run, or in what a chunk of that run
@@ -849,16 +934,7 @@ fn (w: mut BodyWorkspace)->item_view(
     list: checked::ExprId,
     in_place: bool,
 ) {
-    var origin: checked::ExprId = list
-    for {
-        let expr: checked::ExprKind = out.expr(origin).kind
-        match expr {
-            checked::ExprKind.ArraySlice => origin = expr.operand
-            checked::ExprKind.ListSlice => origin = expr.slice.object
-            _ => break
-        }
-    }
-    let lies: Lies = w->within_of(out, arena, written, origin)
+    let lies: Lies = w->within_of(out, arena, written, run_storage(out, list))
     w.decls[usize(item)].lies = lies
     if in_place {
         let id: checked::LocalId = w.decls[usize(item)].local

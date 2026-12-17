@@ -159,6 +159,8 @@ struct LocalDecl {
     /// For a view, what it lies in.
     lies: Lies = Lies{ .. },
     projected_view: ?ProjectedView = null,
+    /// Source of a slice binding, for the fix that makes it an owner.
+    slice_source: ?LocalSpan = null,
     /// A `let` of a place, which a fix gives away with `own` before it.
     named: bool = false,
     /// The preceding link of a writable name, and its typed path.
@@ -1749,6 +1751,15 @@ fn (w: mut BodyWorkspace)->statement(
                 }
                 if ty == null && !l.mutable {
                     ty = try input.types->local_list_type(spelled)
+                    if ty == null && spelled.starts_with("[]") {
+                        let item: ?checked::Type = checked::Type.from_name(spelled[2..])
+                        if item != null && scalar(item) {
+                            ty = input.types->slice(item)
+                            if input.types.damaged() != null {
+                                return BodyError.PrefixDamage
+                            }
+                        }
+                    }
                 }
                 if (
                     ty == null
@@ -1760,6 +1771,7 @@ fn (w: mut BodyWorkspace)->statement(
                             || !(
                                 scalar_optional(ty)
                                 || input.types.scalar_list(ty)
+                                || input.scalar_slice(ty)
                                 || input.types.capability(ty) != null
                             )
                         )
@@ -1817,7 +1829,20 @@ fn (w: mut BodyWorkspace)->statement(
                     w.refused = "a local scalar array initialized by something other than a literal"
                     return BodyError.OutsideSlice
                 }
-                w.frames->push(CheckFrame.Expr{ node: operand, hint: declared, cond: false })
+                match arena.expr(tree).kind {
+                    ast::ExprKind.Slice => {
+                        if l.mutable || short != null || operand != value {
+                            w.refused = "a slice initializer other than a read-only `let`"
+                            return BodyError.OutsideSlice
+                        }
+                        w.frames->push(CheckFrame.RunSlice{ node: tree, use: RunSliceUse.ReadRun })
+                    }
+                    _ => {
+                        w.frames->push(
+                            CheckFrame.Expr{ node: operand, hint: declared, cond: false },
+                        )
+                    }
+                }
             }
         }
         ast::Stmt.Assign => {
@@ -2517,6 +2542,21 @@ fn (w: mut BodyWorkspace)->resume(
                 try w->declare(mut out, source, input, l.name, ty, false, null, mut diagnostics)
                 let local: checked::LocalId = w.decls[w.decls.len() - 1].local
                 w->append(base, checked::Stmt.Local{ local: local.index - w.locals_base, value: v })
+                return
+            }
+            if input.scalar_slice(ty) || input.scalar_slice(out.expr(v).type) {
+                try w->bind_run_view(
+                    mut out,
+                    source,
+                    arena,
+                    base,
+                    input,
+                    pending,
+                    written,
+                    v,
+                    ty,
+                    mut diagnostics,
+                )
                 return
             }
             if ty != checked::ERR && !input.local_type(ty) {

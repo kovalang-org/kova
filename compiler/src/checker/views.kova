@@ -412,6 +412,89 @@ fn (w: BodyWorkspace).projected_view_at(
     }
 }
 
+/// A read-only run view with one whole local as its backing storage. The
+/// origin is stored flat, so an alias of a slice need not walk its chain.
+fn (w: BodyWorkspace).run_view_root(input: BodyInput, local: u32) ?u32 {
+    let l: LocalDecl = w.decls[usize(local)]
+    if !input.scalar_slice(l.type) || l.lies.count != 1 || l.writable_in != null {
+        return null
+    }
+    let origin: Within = w.views.at(l.lies)[0]
+    match origin {
+        Within.Place => {
+            let backing: LocalDecl = w.decls[usize(origin.local)]
+            if (
+                backing.writable_in == null
+                && backing.lies.count == 0
+                && backing.item == null
+                && input.loop_run(backing.type)
+            ) {
+                return origin.local
+            }
+        }
+        Within.Temp => {}
+    }
+    return null
+}
+
+/// The storage a whole named run or a range of it reads. A temporary,
+/// projection, or writable name is not a supported origin for these views.
+fn (w: BodyWorkspace).named_run_root(input: BodyInput, local: u32) ?u32 {
+    let l: LocalDecl = w.decls[usize(local)]
+    if l.writable_in != null {
+        return null
+    }
+    if l.lies.count == 0 && l.item == null && input.loop_run(l.type) {
+        return local
+    }
+    return w.run_view_root(input, local)
+}
+
+fn (w: mut BodyWorkspace)->bind_run_view(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    base: usize,
+    input: BodyInput,
+    pending: PendingLocal,
+    written: ast::ExprRef,
+    v: checked::ExprId,
+    ty: checked::Type,
+    diags: mut diag::DiagnosticList,
+) !BodyError {
+    let l: ast::Local = pending.decl
+    let stored: checked::Type = out.expr(v).type
+    let local: ?usize = w.read_of(out, run_storage(out, v))
+    let backing: ?u32
+    if local == null {
+        backing = null
+    } else {
+        backing = w.named_run_root(input, u32(local))
+    }
+    if (
+        l.mutable
+        || pending.short != null
+        || own_mark(arena, written) != null
+        || (stored != checked::ERR && (stored != ty || backing == null))
+    ) {
+        w.refused = "a slice binding other than a matching read-only `let` of a whole named run or its range"
+        return BodyError.OutsideSlice
+    }
+    try w->declare(mut out, src, input, l.name, stored, false, null, mut diags)
+    let k: usize = w.decls.len() - 1
+    w.decls[k].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[k].value = written
+    if stored != checked::ERR && backing != null {
+        if pending.declared == null {
+            try w->type_local(src, arena, input, l, stored)
+        }
+        w.decls[k].lies = w.views->add([Within.Place{ local: backing }])
+        let e: ast::Expr = arena.expr(written.strip_parens(arena))
+        w.decls[k].slice_source = LocalSpan{ start: e.start, end: e.end }
+    }
+    w->append(base, checked::Stmt.Local{ local: w.decls[k].local.index - w.locals_base, value: v })
+}
+
 /// What `v`, the value `written`, lies in: what a view lies in, the place a
 /// local or a parameter is, or else the value itself, which nothing names.
 fn (w: mut BodyWorkspace)->within_of(
@@ -1136,15 +1219,32 @@ fn (w: mut BodyWorkspace)->report_held(
     } else {
         when = "is read on line ${line}"
     }
-    // A view of this slice is of a value with no copy: no owner stands in
-    // for it, and the change must wait.
+    let init: ?LocalSpan = l.slice_source
+    let item: ?checked::Type = input.types.slice_item(l.type)
+    let owner: String
+    if init != null && item != null {
+        let x: String = source.text[usize(init.start)..<usize(init.end)]
+        owner = "make `${v}` an owner where it is bound: `let ${v}: List<${input.type_text(item)}> = ${x}.clone()`"
+    } else {
+        owner = ""
+    }
+    let alternative: String
+    if owner == "" {
+        alternative = ""
+    } else {
+        alternative = "; or ${owner}"
+    }
     let fix: String
     if next_pass {
-        fix = "make the change after the loop"
+        fix = "make the change after the loop${alternative}"
     } else if same_line {
-        fix = "make the change on a line after the last read of `${v}`"
+        if owner == "" {
+            fix = "make the change on a line after the last read of `${v}`"
+        } else {
+            fix = owner.clone()
+        }
     } else {
-        let below: String = "move the change below the last read of `${v}`, on line ${line} or later"
+        let below: String = "move the change below the last read of `${v}`, on line ${line} or later${alternative}"
         let r: ?String = w.replace_fix(source, input, l, c)
         if r != null {
             fix = "${r}; or ${below}"
