@@ -724,7 +724,7 @@ fn (w: BodyWorkspace).view_moved(
             let given: ?String = w.named_take(source, out, v)
             let words: String
             if places == 1 && borrow != null {
-                words = "return a view: `${input.view_header(borrow)}`; or ${fix}"
+                words = "return a view: `${input.view_header(source, borrow)}`; or ${fix}"
             } else if given != null {
                 words = "return the place itself, which gives it up: `return ${given[4..]}`; or ${fix}"
             } else {
@@ -742,10 +742,20 @@ fn (w: BodyWorkspace).view_moved(
 }
 
 // The header of the function being checked, with its result marked `in
-// view`, or with no `in`, as a fix writes it: `fn first(…) Res in a`.
-fn (input: BodyInput).view_header(view: ?String) String {
+// view`, or with no `in`, as a fix writes it: `fn first(…) Res in a`, or
+// as written on its value, `fn (s: Shelf).first() Res in s`.
+fn (input: BodyInput).view_header(source: diag::Source, view: ?String) String {
+    let start: String
+    let head: ?String = method_head(source, input.span)
+    var receiver: usize = 0
+    if head != null {
+        start = head
+        receiver = 1
+    } else {
+        start = "fn ${input.name}"
+    }
     let params: String
-    if input.params.len() > 0 {
+    if input.params.len() > receiver {
         params = "…"
     } else {
         params = ""
@@ -757,11 +767,11 @@ fn (input: BodyInput).view_header(view: ?String) String {
     if view == null {
         let item: ?checked::Type = input.types.slice_item(result)
         if item != null {
-            return "fn ${input.name}(${params}) List<${input.type_text(item)}>"
+            return "${start}(${params}) List<${input.type_text(item)}>"
         }
-        return "fn ${input.name}(${params}) ${input.type_text(result)}"
+        return "${start}(${params}) ${input.type_text(result)}"
     }
-    return "fn ${input.name}(${params}) ${input.type_text(result)} in ${view}"
+    return "${start}(${params}) ${input.type_text(result)} in ${view}"
 }
 
 // Whether `t` is a slice of numbers or `bool`s.
@@ -841,6 +851,9 @@ fn (w: mut BodyWorkspace)->view_return(
     subject = run_storage(out, subject)
     let place: ?ReferencePlace = inline_place(out, subject, true)
     let lies: Lies
+    // An item view names a place of the local it lies in, as `o.pages[0]`
+    // does of `o`.
+    var exact: bool = false
     if place != null {
         let root: LocalDecl = w.decls[usize(place.local)]
         if root.locked != null || root.item != null {
@@ -865,8 +878,8 @@ fn (w: mut BodyWorkspace)->view_return(
     } else {
         let knd: checked::ExprKind = out.expr(subject).kind
         match knd {
-            checked::ExprKind.ListIndex => {
-                let root: ?usize = w.read_of(out, knd.object)
+            checked::ExprKind.ListIndex, checked::ExprKind.Field => {
+                let root: ?usize = w.item_view_root(out, subject)
                 if root == null || w.decls[root].writable_in != null || w.decls[root].item != null {
                     w.refused = "returning an item view without a whole named backing run"
                     return BodyError.OutsideSlice
@@ -875,6 +888,7 @@ fn (w: mut BodyWorkspace)->view_return(
                 if carrier.lies.count != 0 {
                     lies = carrier.lies
                 } else {
+                    exact = true
                     lies = w.views->add([Within.Place{ local: u32(root) }])
                 }
             }
@@ -886,7 +900,7 @@ fn (w: mut BodyWorkspace)->view_return(
         }
     }
     let p: String = local_name(source, w.decls[usize(k)])
-    let owner: String = input.view_header(null)
+    let owner: String = input.view_header(source, null)
     for i in 0..<usize(lies.count) {
         let q: Within = w.views.rows[usize(lies.start) + i]
         match q {
@@ -909,7 +923,7 @@ fn (w: mut BodyWorkspace)->view_return(
                         return BodyError.OutsideSlice
                     }
                     let message: String
-                    if x == name {
+                    if x == name || exact {
                         message = "`${input.name}` returns a view into `${p}`, and `${x}` is the parameter `${name}`"
                     } else {
                         message = "`${input.name}` returns a view into `${p}`, and `${x}` lies in the parameter `${name}`"
@@ -925,11 +939,11 @@ fn (w: mut BodyWorkspace)->view_return(
                         inner.start,
                         "view-lies",
                         own message,
-                        "name the parameter it lies in: `${input.view_header(name)}`; or return an owner, `${copied}`, from `${owner}`",
+                        "name the parameter it lies in: `${input.view_header(source, name)}`; or return an owner, `${copied}`, from `${owner}`",
                     )
                 } else {
                     let message: String
-                    if x == name {
+                    if x == name || exact {
                         message = "`${input.name}` returns a view into `${p}`, and `${x}` is a value the function owns, which it drops as it returns"
                     } else {
                         message = "`${input.name}` returns a view into `${p}`, and `${x}` lies in `${name}`, which the function owns and drops as it returns"
@@ -1603,4 +1617,40 @@ fn (w: BodyWorkspace).replace_fix(
     }
     let name: String = typed(local_name(source, l), l.type, input.types.type_name(l.type))
     return "to keep the value it replaces, write `let ${name} = mem::replace(mut ${place}, ${value})` here, in place of the `let` on line ${l.line}"
+}
+
+// The head of a function declared on a value, as written up to its
+// parameters: `fn (s: Shelf).first`. Null for any other function.
+fn method_head(source: diag::Source, span: checked::Span) ?String {
+    let text: []u8 = source.text
+    var i = usize(span.start)
+    if text[i..].starts_with("pub ") {
+        i += 4
+    }
+    let word: usize
+    if text[i..].starts_with("fn (") {
+        word = 3
+    } else if text[i..].starts_with("iterator (") {
+        word = 9
+    } else {
+        return null
+    }
+    var depth: usize = 0
+    var k: usize = i + word
+    for k < text.len() {
+        let c: u8 = text[k]
+        if c == '(' {
+            depth += 1
+        } else if c == ')' {
+            depth -= 1
+            if depth == 0 {
+                break
+            }
+        }
+        k += 1
+    }
+    for k < text.len() && text[k] != '(' && text[k] != '<' {
+        k += 1
+    }
+    return "${String.over(text[i..<k])}"
 }

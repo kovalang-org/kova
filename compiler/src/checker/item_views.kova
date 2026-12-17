@@ -161,13 +161,7 @@ fn (w: mut BodyWorkspace)->index_value(
     if step == null {
         return w->err(mut out)
     }
-    let origin: ?checked::LocId
-    if !input.types.is_plain(step.item) && !w.borrowed_text_items(out, input, object) {
-        w->note_fact_gap("an indexed item view")
-        origin = null
-    } else {
-        origin = out->add_loc(w.loc(src, arena.expr(node).start))
-    }
+    let origin: ?checked::LocId = out->add_loc(w.loc(src, arena.expr(node).start))
     return out->add_expr(
         checked::Expr{
             type: step.item,
@@ -513,4 +507,210 @@ fn (w: mut BodyWorkspace)->item_store_index(
     var next: ItemStore = store
     next.type = step.item
     try w->item_store_next(mut out, src, arena, input, next, mut diags)
+}
+
+// An item view lies in its backing: the run that holds the first item its
+// projections reach, `xs` of `xs[i].name` and `g` of `g[i][j]`, written.
+// Null where no item is reached or the backing isn't a named place.
+fn item_view_backing(arena: ast::Arena, operand: ast::ExprRef) ?ast::ExprRef {
+    var backing: ?ast::ExprRef = null
+    var path = List<ast::ExprRef>.new()
+    var root: ast::ExprRef = place_root(arena, operand, mut path)
+    for {
+        let kind: ast::ExprKind = arena.expr(root).kind
+        match kind {
+            ast::ExprKind.Index => {
+                backing = kind.object
+                root = place_root(arena, kind.object, mut path)
+            }
+            ast::ExprKind.Name => return backing
+            _ => return null
+        }
+    }
+}
+
+// The checked form of `item_view_backing`: the place a read of an item
+// view that isn't a primitive borrows, as a call argument that a later
+// argument may change.
+fn item_view_place(out: checked::Bodies, types: TypeStore, value: checked::ExprId) ?ReferencePlace {
+    if types.primitive(out.expr(value).type) {
+        return null
+    }
+    var backing: ?checked::ExprId = null
+    var at: checked::ExprId = value
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.ListIndex => {
+                backing = kind.object
+                at = kind.object
+            }
+            checked::ExprKind.Field => at = kind.object
+            _ => break
+        }
+    }
+    if backing == null {
+        return null
+    }
+    return reference_place(out, backing)
+}
+
+// The place a read of `value` borrows: a place it names, or the backing
+// of an item view.
+fn read_place(out: checked::Bodies, types: TypeStore, value: checked::ExprId) ?ReferencePlace {
+    let place: ?ReferencePlace = reference_place(out, value)
+    if place != null {
+        return place
+    }
+    return item_view_place(out, types, value)
+}
+
+// A read-only call argument that is an item view borrows its backing, so
+// a `mut` or `->` borrow of that backing in the same call meets it.
+fn (w: BodyWorkspace).item_call_place(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    arg: ast::ExprRef,
+    operand: ast::ExprRef,
+    formal: checked::Type,
+    names: mut List<WrittenField>,
+) ?WrittenCallPlace {
+    let backing: ?ast::ExprRef = item_view_backing(arena, operand)
+    if backing == null {
+        return null
+    }
+    var place: ?WrittenCallPlace = w.written_place(
+        out,
+        src,
+        arena,
+        input,
+        arg,
+        backing,
+        CallHold.Read,
+        mut names,
+    )
+    if place != null {
+        place.operand = operand
+        place.type = formal
+    }
+    return place
+}
+
+// Zig's `laterUse` for an argument the call only reads where it lies, an
+// item or a field: a later argument borrows what holds it to change it, as
+// `f(xs[0], grow(mut xs))`, and the call borrows its arguments only once
+// all of them have been evaluated. Reported where the value has a
+// `.clone()`, the copy the fix passes; false for any other, which the
+// caller keeps for itself.
+fn (w: mut BodyWorkspace)->later_read(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    i: usize,
+    read: ReferencePlace,
+    nested: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let value: checked::Expr = out.expr(erased_operand(out, w.args.at(usize(call.base) + i)))
+    match value.kind {
+        checked::ExprKind.ListIndex, checked::ExprKind.Field => {}
+        _ => return false
+    }
+    let callee: ?Callee = input.callee(src, arena, call.node, call.target)
+    if (callee != null && callee.view == u32(i)) || !try w->cloned_read(input, call, value.type) {
+        return false
+    }
+    let written: ast::ExprRef = call.operand(arena, i)
+    let change: ?CallBorrow = w.overlapping_call_borrow(
+        out,
+        input.types,
+        read,
+        call.borrow_mark,
+        nested,
+        arena.expr(written).end,
+    )
+    if change == null {
+        return false
+    }
+    let changed: String = source_of(src, arena, change.operand)
+    let x: String = source_of(src, arena, written.strip_parens(arena))
+    let it: String
+    if x == changed {
+        it = "it"
+    } else {
+        it = "`${x}`"
+    }
+    let callee_name: String = change.borrow_name(src, arena, input)
+    let fixed: String = in_call(src, arena.expr(call.node), arena.expr(written), "${x}.clone()")
+    diags->add(
+        src,
+        arena.expr(written).start,
+        "same-value",
+        "`${changed}` is borrowed with ${change.borrow_word()} by `${callee_name}` in a later argument, so the call can't borrow ${it}: a call borrows its arguments only once all of them have been evaluated",
+        "to read it as it was, pass a copy: `${fixed}`; to read it changed, make the change on a line before the call",
+    )
+    return true
+}
+
+// A value a call only reads, an item or a field of what another argument
+// borrows to change, which has a `.clone()`: Zig's fix passes that copy.
+// A task's call copies before its block instead, which isn't ported.
+fn (w: mut BodyWorkspace)->cloned_read(
+    input: BodyInput,
+    call: PendingCall,
+    t: checked::Type,
+) bool!BodyError {
+    return (
+        t != checked::ERR
+        && input.types.moves(t)
+        && !w.is_task(call.node)
+        && try w->clone_blocker(input.types, t) == null
+    )
+}
+
+// The local an item view's backing is reached from, through items and
+// fields: `a` of `a.exprs[i]`, `g` of `g[i][j]` and `rows` of
+// `rows[i].name`. A returned item view lies where that local does. Null
+// where no item is reached, or the local is a lock's data, which no view
+// outlives.
+fn (w: BodyWorkspace).item_view_root(out: checked::Bodies, value: checked::ExprId) ?usize {
+    var at: checked::ExprId = value
+    var item: bool = false
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.ListIndex => {
+                item = true
+                at = kind.object
+            }
+            checked::ExprKind.Field => {
+                if kind.arm != null {
+                    return null
+                }
+                at = kind.object
+            }
+            _ => {
+                let root: ?usize = w.read_of(out, at)
+                if !item || root == null || w.decls[root].locked != null {
+                    return null
+                }
+                return root
+            }
+        }
+    }
+}
+
+// `cloned_read` for an item view a call only reads while another argument
+// borrows its backing to change it, as `add(mut xs, xs[0])`.
+fn (w: mut BodyWorkspace)->cloned_item_read(
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    b: WrittenCallPlace,
+) bool!BodyError {
+    return item_view_backing(arena, b.operand) != null && try w->cloned_read(input, call, b.type)
 }
