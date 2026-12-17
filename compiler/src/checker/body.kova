@@ -42,6 +42,8 @@ pub struct BodyInput {
     pub type_parameters: Map<String, checked::Type> = Map<String, checked::Type>.new(),
     /// Null for a function that returns nothing.
     pub result: ?checked::Type,
+    /// Start-up displays this function's returned error.
+    pub is_main: bool = false,
     /// The parameter its result is a view into, by index, as `in` names it.
     pub view: ?u32 = null,
     /// This view declaration has a writable and a read-only form.
@@ -529,7 +531,7 @@ enum CheckFrame {
     SpawnLocal {
         decl: ast::Local,
         at: u32,
-        spawn_: ast::ExprRef,
+        written: ast::ExprRef,
     },
 }
 
@@ -633,6 +635,8 @@ pub struct BodyWorkspace {
     /// checked.
     task: ?TaskLine = null,
     task_out: ?TaskOut = null,
+    /// The call of a rejected `let x = spawn f()`, checked for its type.
+    task_probe: ?ast::ExprRef = null,
     /// How many `taskgroup` blocks are open.
     open_groups: u32 = 0,
     /// What the tasks of the open blocks borrow, outermost first.
@@ -703,6 +707,7 @@ fn (w: mut BodyWorkspace)->reset() {
     w.dead_arms->clear()
     w.task = null
     w.task_out = null
+    w.task_probe = null
     w.open_groups = 0
     w.task_borrows->clear()
     w.borrows_reported->clear()
@@ -874,6 +879,10 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         foreign_call = checked::ForeignCall{ at: first_c.at, name: out->intern(first_c.name) }
     } else {
         foreign_call = null
+    }
+    let result: ?checked::Type = input.result
+    if input.is_main && result != null && result.is_union() {
+        w.formats->push(result.union_error())
     }
     let formats: checked::Run<checked::Type> = out->add_types(w.formats)
     let gap_text: ?checked::Text
@@ -1157,6 +1166,17 @@ fn (w: mut BodyWorkspace)->walk(
                     if diagnostics.items.len() == usize(scope.errors) {
                         try w->branch_let(out, source, arena, input, scope, mut diagnostics)
                     }
+                    let result: ?checked::Type = input.result
+                    match scope.resume {
+                        Completion.Body => {
+                            if !w.iterator_body && result != null && error_only(result) {
+                                let at: checked::Loc = w.loc(source, scope.block.end)
+                                w.pending->push(ok_return(mut out, result, null, at))
+                                w->note_fact_gap("an error-union return")
+                            }
+                        }
+                        _ => {}
+                    }
                     let done = checked::Block{
                         stmts: w->flush(mut out, scope.rows),
                         end: w.loc(source, scope.block.end),
@@ -1277,8 +1297,12 @@ fn (w: mut BodyWorkspace)->statement(
             if returned == null {
                 if result == null {
                     w.pending->push(checked::Stmt.Ret{ value: null, loc: w.loc(source, r.start) })
+                } else if error_only(result) {
+                    let at: checked::Loc = w.loc(source, r.start)
+                    w.pending->push(ok_return(mut out, result, null, at))
+                    w->note_fact_gap("an error-union return")
                 } else {
-                    let t: String = try scalar_type_name(result)
+                    let t: String = input.type_text(result)
                     diagnostics->add(
                         source,
                         r.start,
@@ -1304,8 +1328,12 @@ fn (w: mut BodyWorkspace)->statement(
             if input.twin {
                 w->twin_path(arena, returned)
             }
+            var hint: checked::Type = result
+            if result.is_union() && scalar(result.union_value()) && input.view == null {
+                hint = result.union_value()
+            }
             w.frames->push(
-                CheckFrame.Expr{ node: past_own(arena, returned), hint: result, cond: false },
+                CheckFrame.Expr{ node: past_own(arena, returned), hint: hint, cond: false },
             )
         }
         ast::Stmt.Expr => {
@@ -1445,11 +1473,7 @@ fn (w: mut BodyWorkspace)->statement(
             }
             let spawned: ?ast::ExprRef = spawn_of(arena, value)
             if spawned != null && l.go == null {
-                if spawned != value {
-                    w.refused = "`try spawn`"
-                    return BodyError.OutsideSlice
-                }
-                try w->spawn_local(source, arena, input, scope, l, spawned)
+                try w->spawn_local(source, arena, input, scope, l, value, spawned)
                 return
             }
             let short: ?u32
@@ -1872,7 +1896,14 @@ fn (w: mut BodyWorkspace)->resume(
                 && !w.returned_address(source, arena, input, frame.value, mut diagnostics)
             ) {
                 let loc: checked::Loc = w.loc(source, frame.span.start)
-                w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
+                let result: ?checked::Type = input.result
+                if result != null && result.is_union() && result.union_value() == ty {
+                    let ok: checked::Stmt = ok_return(mut out, result, v, loc)
+                    w->append(base, ok)
+                    w->note_fact_gap("an error-union return")
+                } else {
+                    w->append(base, checked::Stmt.Ret{ value: v, loc: loc })
+                }
             }
             w.moves.dead = true
         }
@@ -2182,15 +2213,19 @@ fn (w: mut BodyWorkspace)->resume(
         CheckFrame.GroupLimit => {
             w->group_limit(mut out, source, arena, input, frame.group, v, mut diagnostics)
         }
-        CheckFrame.Spawned => w->spawned_line(mut out, source, arena, base, v, mut diagnostics)
+        CheckFrame.Spawned => {
+            w->spawned_line(mut out, source, arena, input, base, v, mut diagnostics)
+        }
         CheckFrame.SpawnLocal => {
+            w.task_probe = null
             w.spawn_local_end(
                 out,
                 source,
                 arena,
+                input,
                 frame.decl,
                 frame.at,
-                frame.spawn_,
+                frame.written,
                 v,
                 mut diagnostics,
             )
@@ -2267,11 +2302,11 @@ fn (w: mut BodyWorkspace)->finish(
             w.require_c_mark(source, input.name, mut diagnostics)
             let result: ?checked::Type = input.result
             let fall: ?FallOff = scope.fall()
-            if result != null && fall != null && !w.iterator_body {
+            if result != null && !error_only(result) && fall != null && !w.iterator_body {
                 missing_return(
                     source,
                     input.name,
-                    try scalar_type_name(result),
+                    input.type_text(result),
                     fall,
                     scope.block.end,
                     mut diagnostics,
@@ -2321,7 +2356,9 @@ fn (w: mut BodyWorkspace)->finish(
             w->match_arm_ended(mut out, source, arena, base, scope, done, diagnostics.items.len())
         }
         Completion.Pass => try w->end_loop(mut out, source, base, input, done, mut diagnostics)
-        Completion.Group => w->end_group(source, base, scope.resume.decl, scope, done)
+        Completion.Group => {
+            w->end_group(mut out, source, input.result, base, scope.resume.decl, scope, done)
+        }
     }
     return null
 }
@@ -3082,6 +3119,22 @@ fn (input: BodyInput).type_text(ty: checked::Type) String {
         return builtin
     }
     return input.types.type_name(ty)
+}
+
+fn error_only(t: checked::Type) bool {
+    return t.is_union() && t.union_value() == checked::VOID
+}
+
+fn ok_return(
+    out: mut checked::Bodies,
+    result: checked::Type,
+    success: ?checked::ExprId,
+    at: checked::Loc,
+) checked::Stmt {
+    let value: checked::ExprId = out->add_expr(
+        checked::Expr{ type: result, kind: checked::ExprKind.Ok{ operand: success }, .. },
+    )
+    return checked::Stmt.Ret{ value: value, loc: at }
 }
 
 fn scalar(ty: checked::Type) bool {

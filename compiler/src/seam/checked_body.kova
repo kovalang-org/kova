@@ -138,9 +138,11 @@ enum Inline {
     ScopeEnd {
         end: ?checked::Loc,
     },
-    /// After a `taskgroup`'s block: its `}`, and no error it returns.
+    /// After a `taskgroup`'s block: its `}` and its error transport.
     GroupEnd {
         end: ?checked::Loc,
+        fail: ?checked::ExprId,
+        errors: checked::Run<checked::Type>,
     },
     /// After a loop's pass: its `}`, and for a range, its prefix run.
     PassEnd {
@@ -548,8 +550,11 @@ fn (e: mut Enc)->statements(b: checked::Bodies, run: checked::Run<checked::Stmt>
             Inline.ScopeEnd => e->maybe_loc(b, frame.end)
             Inline.GroupEnd => {
                 e->maybe_loc(b, frame.end)
-                e->flag(false)  // fail
-                e->word(0)  // errors
+                e->maybe_body_expr(frame.fail)
+                e->word(frame.errors.count)
+                for err_type in b.type_run(frame.errors) {
+                    e->wide(err_type.word())
+                }
             }
             Inline.MatchNull => {
                 let block: ?checked::BlockId = frame.block
@@ -795,9 +800,6 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
         }
         checked::Stmt.Group => {
             let g: checked::Group = stmt.group
-            if g.fail != null || g.errors.count != 0 {
-                panic("a `taskgroup` that returns an error outside this row writer")
-            }
             e->byte(22)
             e->word(g.local)
             e->flag(g.cpu)
@@ -810,7 +812,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
                 e->ref(Pending.Expr{ id: limit })
             }
             e->loc(b, g.loc)
-            e.inline->push(Inline.GroupEnd{ end: g.end })
+            e.inline->push(Inline.GroupEnd{ end: g.end, fail: g.fail, errors: g.errors })
             e->word(g.body.count)
             e.inline->push(Inline.Stmts{ run: g.body, next: 0 })
         }
@@ -983,10 +985,25 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
             e->word(node.kind.table)
             e->flag(node.kind.borrowed)
         }
+        checked::ExprKind.Ok => {
+            e->byte(50)
+            e->maybe_body_expr(node.kind.operand)
+        }
+        checked::ExprKind.Try => {
+            e->byte(52)
+            e->ref(Pending.Expr{ id: node.kind.operand })
+            let result: ?checked::Type = node.kind.ret
+            e->flag(result != null)
+            if result != null {
+                e->wide(result.word())
+            }
+            e->loc(b, node.kind.loc)
+        }
         checked::ExprKind.TaskResult => {
             e->byte(58)
             e->flag(node.kind.value)
         }
+        checked::ExprKind.GroupError => e->byte(60)
         checked::ExprKind.StructLit => {
             e->byte(42)
             e->ref(Pending.Items{ run: node.kind.fields })

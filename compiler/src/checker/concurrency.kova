@@ -9,8 +9,9 @@
 //! the `}`. From the `spawn` to the `}` the block's tasks borrow that place:
 //! a read or a change of it there is an error.
 //!
-//! Not in this slice, and left to the body's other steps: `try spawn` and
-//! the error a block returns, a `spawn` as a method's argument, a capability
+//! The error of a `try spawn` leaves through the block's `}`.
+//!
+//! Not in this slice: a `spawn` as a method's argument, a capability
 //! given to a task or read other than as a header, arguments given with
 //! `own` or `mut`, a function value or
 //! an interface value given to a task, a `spawn` in an anonymous function
@@ -35,6 +36,8 @@ struct GroupDecl {
     limit: ?checked::ExprId,
     /// Its tasks' first borrow in `task_borrows`.
     borrows: u32,
+    /// All `try spawn` lines in a function must pass up its one error type.
+    error_type: ?checked::Type = null,
 }
 
 /// A `taskgroup` header checked up to its limit.
@@ -53,8 +56,8 @@ enum SpawnPlace implements std::Equality {
 
 /// The `spawn` of the statement being checked.
 struct TaskLine {
-    /// The `spawn` and the call it runs.
-    spawn_: ast::ExprRef,
+    /// The whole `spawn` or `try spawn`, and the call it runs.
+    written: ast::ExprRef,
     call: ast::ExprRef,
     at: u32,
     /// The block's local, by declaration index.
@@ -69,7 +72,7 @@ struct TaskLine {
 /// The task's call, checked, and what it returns.
 struct TaskOut {
     call: checked::Call,
-    ret: ?checked::Type,
+    fails: bool,
 }
 
 /// A place a task borrows until its block's `}`: the local a `spawn`
@@ -115,6 +118,13 @@ fn spawn_of(arena: ast::Arena, e: ast::ExprRef) ?ast::ExprRef {
     }
 }
 
+fn is_try_spawn(arena: ast::Arena, written: ast::ExprRef) bool {
+    match arena.expr(written).kind {
+        ast::ExprKind.Try => return true
+        _ => return false
+    }
+}
+
 /// The call a `spawn` runs, as written.
 fn spawned_call(arena: ast::Arena, sp: ast::ExprRef) ast::ExprRef {
     let kind: ast::ExprKind = arena.expr(sp).kind
@@ -154,13 +164,8 @@ fn (w: mut BodyWorkspace)->spawn_site(arena: ast::Arena, s: ast::Stmt) ?SpawnPla
         }
         _ => return null
     }
-    let sp: ?ast::ExprRef = spawn_of(arena, value)
-    if sp == null {
+    if spawn_of(arena, value) == null {
         return null
-    }
-    if sp != value {
-        w.refused = "`try spawn`"
-        return BodyError.OutsideSlice
     }
     return place
 }
@@ -442,6 +447,7 @@ fn (w: mut BodyWorkspace)->open_group(
                 cap_value: pending.cap,
                 limit: limit,
                 borrows: u32(w.task_borrows.len()),
+                ..
             },
             ..
         },
@@ -453,7 +459,9 @@ fn (w: mut BodyWorkspace)->open_group(
 /// End the block of the group on local `gi`, whose statements are `done`:
 /// it is a statement when its header had no error.
 fn (w: mut BodyWorkspace)->end_group(
+    out: mut checked::Bodies,
     source: diag::Source,
+    ret: ?checked::Type,
     base: usize,
     gi: u32,
     scope: ScopeState,
@@ -469,6 +477,33 @@ fn (w: mut BodyWorkspace)->end_group(
     w.task_borrows->keep_first(usize(g.borrows))
     let cap: ?checked::ExprId = g.cap_value
     if g.ok && cap != null {
+        let error_type: ?checked::Type = g.error_type
+        let errors: checked::Run<checked::Type>
+        let fail: ?checked::ExprId
+        if error_type != null {
+            errors = out->add_types([error_type])
+            let result: checked::ExprId = out->add_expr(
+                checked::Expr{
+                    type: checked::VOID.error_union(error_type),
+                    kind: checked::ExprKind.GroupError,
+                    ..
+                },
+            )
+            fail = out->add_expr(
+                checked::Expr{
+                    type: checked::VOID,
+                    kind: checked::ExprKind.Try{
+                        operand: result,
+                        ret: ret,
+                        loc: w.loc(source, scope.block.end),
+                    },
+                    ..
+                },
+            )
+        } else {
+            errors = checked::Run<checked::Type>{ .. }
+            fail = null
+        }
         w.pending->push(
             checked::Stmt.Group{
                 group: checked::Group{
@@ -479,7 +514,8 @@ fn (w: mut BodyWorkspace)->end_group(
                     loc: w.loc(source, w.decls[usize(gi)].start),
                     body: done.stmts,
                     end: done.end,
-                    ..
+                    fail: fail,
+                    errors: errors,
                 },
             },
         )
@@ -494,11 +530,12 @@ fn (w: mut BodyWorkspace)->end_group(
 fn (w: mut BodyWorkspace)->args_then_report(
     out: mut checked::Bodies,
     arena: ast::Arena,
-    call: ast::ExprRef,
+    written_call: ast::ExprRef,
     refusal: own diag::Diagnostic,
     value: bool,
     diagnostics: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
+    let call: ast::ExprRef = written_call.strip_parens(arena)
     match arena.expr(call).kind {
         ast::ExprKind.Call => {}
         _ => {
@@ -549,11 +586,15 @@ fn (w: mut BodyWorkspace)->spawn_statement(
     place: SpawnPlace,
     diagnostics: mut diag::DiagnosticList,
 ) bool!BodyError {
-    let sp: ast::ExprRef
+    let written: ast::ExprRef
     match s {
-        ast::Stmt.Expr => sp = s.value
-        ast::Stmt.Assign => sp = s.value.value
+        ast::Stmt.Expr => written = s.value
+        ast::Stmt.Assign => written = s.value.value
         _ => panic("a spawn's line that is no line or assignment")
+    }
+    let sp: ?ast::ExprRef = spawn_of(arena, written)
+    if sp == null {
+        panic("no `spawn` on its line")
     }
     let call: ast::ExprRef = spawned_call(arena, sp)
     let at: u32 = arena.expr(sp).start
@@ -637,7 +678,7 @@ fn (w: mut BodyWorkspace)->spawn_statement(
                 target.start,
                 "spawn-place",
                 "this `spawn` is in the loop on line ${line}, inside ${w.block_name(gi)}, so `${name}` would be written once for each pass, at the `}`, and the last write would win",
-                "collect the results in a list declared above the block, `results->push(${source_of(source, arena, sp)})`, and use it after the `}`",
+                "collect the results in a list declared above the block, `results->push(${source_of(source, arena, written)})`, and use it after the `}`",
             )
             w.frames->push(CheckFrame.Scope{ scope: scope })
             try w->args_then_report(mut out, arena, call, own refusal, false, mut diagnostics)
@@ -656,14 +697,22 @@ fn (w: mut BodyWorkspace)->spawn_statement(
         }
         dest = u32(local)
     }
-    w.task = TaskLine{ spawn_: sp, call: call, at: at, group: gi, place: place, dest: dest, .. }
+    w.task = TaskLine{
+        written: written,
+        call: call,
+        at: at,
+        group: gi,
+        place: place,
+        dest: dest,
+        ..
+    }
     w.task_out = null
     if place == SpawnPlace.Assign {
         return true
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.frames->push(CheckFrame.Spawned)
-    w.frames->push(CheckFrame.Expr{ node: sp, hint: null, cond: false })
+    w.frames->push(CheckFrame.Expr{ node: written, hint: null, cond: false })
     return false
 }
 
@@ -692,16 +741,17 @@ fn (w: mut BodyWorkspace)->spawn_local(
     input: BodyInput,
     scope: ScopeState,
     l: ast::Local,
+    written: ast::ExprRef,
     sp: ast::ExprRef,
 ) !BodyError {
-    let call: ast::ExprRef = spawned_call(arena, sp)
+    let call: ast::ExprRef = spawned_call(arena, sp).strip_parens(arena)
     let at: u32 = arena.expr(sp).start
     let kind: ast::ExprKind = arena.expr(call).kind
     match kind {
         ast::ExprKind.Call => {
             let callee: ?Callee = input.callees.get(kind.callee.text(source))
-            if callee == null || callee.types.ret == null {
-                w.refused = "`let x = spawn` of other than a function of the file that returns a value"
+            if callee == null {
+                w.refused = "`let x = spawn` of other than a function of the file"
                 return BodyError.OutsideSlice
             }
         }
@@ -711,7 +761,8 @@ fn (w: mut BodyWorkspace)->spawn_local(
         }
     }
     w.frames->push(CheckFrame.Scope{ scope: scope })
-    w.frames->push(CheckFrame.SpawnLocal{ decl: l, at: at, spawn_: sp })
+    w.task_probe = call
+    w.frames->push(CheckFrame.SpawnLocal{ decl: l, at: at, written: written })
     w.frames->push(CheckFrame.Expr{ node: call, hint: null, cond: false })
 }
 
@@ -720,16 +771,20 @@ fn (w: BodyWorkspace).spawn_local_end(
     out: checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     l: ast::Local,
     at: u32,
-    sp: ast::ExprRef,
+    written: ast::ExprRef,
     v: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
 ) {
-    let t: checked::Type = out.expr(v).type
+    var t: checked::Type = out.expr(v).type
+    if t.is_union() && is_try_spawn(arena, written) {
+        t = t.union_value()
+    }
     let ty: String
-    if t != checked::ERR {
-        ty = number_name(t)
+    if t != checked::ERR && t != checked::VOID {
+        ty = input.type_text(t)
     } else {
         ty = "T"
     }
@@ -749,7 +804,7 @@ fn (w: BodyWorkspace).spawn_local_end(
         at,
         "spawn-place",
         "`${name}` would be declared in the block and end at its `}`, where the task's result is written",
-        "declare it above the block with its type, `${keyword_of(l.mutable)} ${name}: ${ty}`, and write `${name} = ${source_of(source, arena, sp)}` here",
+        "declare it above the block with its type, `${keyword_of(l.mutable)} ${name}: ${ty}`, and write `${name} = ${source_of(source, arena, written)}` here",
     )
 }
 
@@ -762,16 +817,18 @@ fn (w: mut BodyWorkspace)->spawn_expression(
     arena: ast::Arena,
     input: BodyInput,
     e: ast::ExprRef,
-    x_call: ast::ExprRef,
+    sp: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
+    let x_call: ast::ExprRef = spawned_call(arena, sp)
+    let at: u32 = arena.expr(sp).start
     let task: ?TaskLine = w.task
-    if task == null || task.spawn_ != e || task.started {
+    if task == null || task.written != e || task.started {
         let refusal: diag::Diagnostic
         if task != null {
             refusal = held_error(
                 source,
-                arena.expr(e).start,
+                at,
                 "spawn-place",
                 "a line starts one task: this is its second `spawn`",
                 "write each `spawn` on a line of its own, its result to a place of its own",
@@ -779,7 +836,7 @@ fn (w: mut BodyWorkspace)->spawn_expression(
         } else {
             refusal = held_error(
                 source,
-                arena.expr(e).start,
+                at,
                 "spawn-place",
                 "a `spawn` stands alone on its line, after `p =` or `p op=` for a place declared above the block, or as the only argument of a `->` method that gives nothing, as `results->push(spawn f(x))`: its result is written there at the `}`",
                 "write the result to a place declared above the block, `p = ${source_of(source, arena, e)}`, and use `p` after the `}`",
@@ -918,29 +975,132 @@ fn (w: mut BodyWorkspace)->task_result(
         }
     }
     let ret: ?checked::Type = input.result_of(source, arena, node, target)
-    if task.place != SpawnPlace.Line && ret == null {
+    let tried: bool = is_try_spawn(arena, task.written)
+    var gives: checked::Type = ret ?? checked::VOID
+    if gives.is_union() && !input.types.task_error_supported(gives.union_error()) {
+        w.refused = "task-error transport of a type other than a payload-free enum"
+        return BodyError.OutsideSlice
+    }
+    if tried {
+        gives = w->try_task(source, arena, input, task, gives, mut diagnostics)
+        if gives == checked::ERR {
+            return w->err(mut out)
+        }
+    }
+    if task.place != SpawnPlace.Line && gives == checked::VOID {
+        let what: String
+        if tried {
+            what = "nothing but its error, which `try` passes up"
+        } else {
+            what = "nothing"
+        }
         diagnostics->add(
             source,
             task.at,
             "spawn-result",
-            "`${input.call_name(source, arena, node, target)}` gives nothing, so there is no result to write at the `}`",
-            "write `spawn ${source_of(source, arena, task.call)}` on a line of its own",
+            "`${input.call_name(source, arena, node, target)}` gives ${what}, so there is no result to write at the `}`",
+            "write `${source_of(source, arena, task.written)}` on a line of its own",
         )
         return w->err(mut out)
     }
-    // Lowering reads the result's type off the task's call.
+    // The task transports the whole call result; the delayed write receives its success payload.
     var call: checked::Call = made
     call.facts_result = ret
-    w.task_out = TaskOut{ call: call, ret: ret }
-    let gives: checked::Type
-    if ret != null {
-        gives = ret
-    } else {
-        gives = checked::VOID
-    }
+    w.task_out = TaskOut{ call: call, fails: tried }
     return out->add_expr(
-        checked::Expr{ type: gives, kind: checked::ExprKind.TaskResult{ value: false }, .. },
+        checked::Expr{ type: gives, kind: checked::ExprKind.TaskResult{ value: tried }, .. },
     )
+}
+
+/// Only fieldless enum variants need no payload transport check.
+fn (types: TypeStore).task_error_supported(t: checked::Type) bool {
+    let row: ?u32 = t.named_index()
+    if row == null {
+        return false
+    }
+    let variants: ?List<Variant> = types.row(row).variants
+    if variants == null {
+        return false
+    }
+    for variant in variants {
+        if variant.fields.len() != 0 {
+            return false
+        }
+    }
+    return true
+}
+
+/// Check the error that would leave at the group's `}`; a delayed write takes
+/// only the success payload. Only functions are checked here, so the block
+/// never needs more than their one declared error type.
+fn (w: mut BodyWorkspace)->try_task(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    task: TaskLine,
+    gives: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) checked::Type {
+    let at: u32 = arena.expr(task.written).start
+    if !gives.is_union() {
+        let callee: String = callee_text(source, arena, task.call)
+        let has: String
+        if gives == checked::VOID {
+            has = "nothing"
+        } else {
+            has = "${diag::an(input.type_text(gives))}"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "try-operand",
+            "`${callee}` returns ${has}, which holds no error, so there is nothing for `try` to pass up",
+            "remove `try`: `spawn ${source_of(source, arena, task.call)}`",
+        )
+        return checked::ERR
+    }
+    let ret: checked::Type = input.result ?? checked::VOID
+    if ret == checked::ERR {
+        return checked::ERR
+    }
+    let err_type: checked::Type = gives.union_error()
+    if ret.is_union() && ret.union_error() == err_type {
+        let gi: usize = usize(task.group)
+        var group: ?GroupDecl = w.decls[gi].group
+        if group == null {
+            panic("a `try spawn` outside its block")
+        }
+        group.error_type = err_type
+        w.decls[gi].group = group
+        return gives.union_value()
+    }
+    let text: String = input.type_text(gives)
+    let whole: diag::Article = diag::an(text)
+    if !ret.is_union() {
+        let has: String
+        if ret == checked::VOID {
+            has = "nothing"
+        } else {
+            has = "${diag::an(input.type_text(ret))}, which holds no error"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "try-outside",
+            "`${input.name}` returns ${has}, so `try spawn` can't pass an error up from it",
+            "make it return a value or an error, `${input.type_text(ret.base().error_union(err_type))}`; or keep the whole result, ${whole}, in a place declared above the block, without `try`, and test its error after the `}`",
+        )
+    } else {
+        let callee: String = callee_text(source, arena, task.call)
+        diagnostics->add(
+            source,
+            at,
+            "try-wrap",
+            "`${callee}` may fail with ${diag::an(input.type_text(err_type))}, but `${input.name}` returns errors of `${input.type_text(ret.union_error())}`, and `try` passes up only an error of the function's own type, never wrapping one",
+            "keep the whole result, ${whole}, in a place declared above the block, without `try`, and wrap its error after the `}`; or spawn a function of your own that calls `${callee}` and wraps it",
+        )
+    }
+    return checked::ERR
 }
 
 /// The `spawn` alone on its line, its task result `v`: a call that gives a
@@ -949,6 +1109,7 @@ fn (w: mut BodyWorkspace)->spawned_line(
     out: mut checked::Bodies,
     source: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     base: usize,
     v: checked::ExprId,
     diagnostics: mut diag::DiagnosticList,
@@ -960,20 +1121,38 @@ fn (w: mut BodyWorkspace)->spawned_line(
     if task == null || done == null || out.expr(v).type == checked::ERR {
         return
     }
-    let ret: ?checked::Type = done.ret
-    if ret != null {
-        let t: String = number_name(ret)
-        let line: String = source_of(source, arena, task.spawn_)
-        diagnostics->add(
-            source,
-            task.at,
-            "spawn-result",
-            "`${callee_text(source, arena, task.call)}` returns ${diag::an(t)}, and a `spawn` alone on its line would lose it",
-            "write it to a place declared above the block, `let r: ${t}`, as `r = ${line}`, or into a list, `results->push(${line})`",
-        )
+    let gives: checked::Type = out.expr(v).type
+    if gives == checked::VOID {
+        w->append(base, w.spawn_row(mut out, source, task, done, null))
         return
     }
-    w->append(base, w.spawn_row(mut out, source, task, done, null))
+    let t: String = input.type_text(gives)
+    let line: String = source_of(source, arena, task.written)
+    let callee: String = callee_text(source, arena, task.call)
+    let message: String
+    let fix: String
+    if done.fails {
+        message = "`${callee}` gives ${diag::an(t)} when it doesn't fail, and a `spawn` alone on its line writes it nowhere"
+        fix = spawn_write_fix(t, line)
+    } else if gives.is_union() {
+        let lost: String
+        if gives.union_value() == checked::VOID {
+            lost = "its error"
+            fix = "write `try ${line}`, which returns the error at the `}` and cancels the other tasks; or keep it in a place declared above the block, `let r: ${t}`, as `r = ${line}`, and test its error after the `}`"
+        } else {
+            lost = "its result and its error"
+            fix = "write it to a place declared above the block, `p = try ${line}`, or `p = ${line}` for a `p` of type `${t}`, and test its error after the `}`"
+        }
+        message = "`${callee}` returns ${diag::an(t)}, and a `spawn` alone on its line would lose ${lost}"
+    } else {
+        message = "`${callee}` returns ${diag::an(t)}, and a `spawn` alone on its line would lose it"
+        fix = spawn_write_fix(t, line)
+    }
+    diagnostics->add(source, task.at, "spawn-result", own message, own fix)
+}
+
+fn spawn_write_fix(t: String, line: String) String {
+    return "write it to a place declared above the block, `let r: ${t}`, as `r = ${line}`, or into a list, `results->push(${line})`"
 }
 
 /// The statement of a `spawn` whose task is `done` and whose write at the
@@ -996,9 +1175,9 @@ fn (w: BodyWorkspace).spawn_row(
             given: out->add_flags(none),
             caps: out->add_flags(none),
             loc: w.loc(source, task.at),
+            fails: done.fails,
             write: write,
             slots: out->add_items([]),
-            ..
         },
     }
 }

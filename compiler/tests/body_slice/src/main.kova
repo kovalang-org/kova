@@ -83,6 +83,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
             }
         } else {
             exclusions = null
+            expect.independent = path::basename(path::dirname(dir)) == "try-spawn"
         }
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
@@ -406,6 +407,7 @@ fn one(
     io: std::Io,
 ) u32!std::IoError {
     let receipt: bool = exclusions != null
+    let fixture: String = path::basename(path::dirname(dir))
     var front: seam::Recorded = try read_front(dir, check, io)
     let decls_path: String = "${dir}/front-${check}.ksd"
     let decls_bytes: String = try load(decls_path, io)
@@ -761,6 +763,7 @@ fn one(
             }
         }
         input.result = sig.result
+        input.is_main = sig.is_main
         input.view = sig.view
         input.paired_view = sig.pair != null
         input.twin = sig.twin
@@ -865,7 +868,7 @@ fn one(
     )
     var failures: u32 = 0
     if exclusions != null {
-        if path::basename(path::dirname(dir)) == "generic-step-budget" {
+        if fixture == "generic-step-budget" {
             assert_budget_step_retained(module.bodies, checked_fns[0].fate)
         }
         let tsv: String = try load("${dir}/front-${check}.tsv", io)
@@ -883,6 +886,18 @@ fn one(
         let success: bool = !erred && parse_diagnostics == 0
         let mine: String = seam::diagnostic_rows(success, diagnostics.items)
         if mine == expected {
+            if fixture == "try-spawn-reject" {
+                var errors: u32 = 0
+                for i in parse_diagnostics..<diagnostics.items.len() {
+                    if !diagnostics.items[i].warning {
+                        errors += 1
+                    }
+                }
+                if errors == 0 {
+                    panic("${dir} check ${check}: no checker error compared")
+                }
+                try stdout::print("${dir} check ${check}: ${errors} checker errors compared\n", io)
+            }
             try stdout::print(
                 "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows; ${kept.skipped} recorded skipped in bodies outside the slice)\n",
                 io,
@@ -1004,6 +1019,7 @@ fn one(
             core_rows,
             src,
             dir,
+            fixture == "try-spawn",
             mut expect,
             io,
         )
@@ -1104,15 +1120,21 @@ fn witness_inputs(
     var recorded: ?seam::CheckedImage = null
     for f in fns {
         let at: ?usize = f.signature
-        if at == null {
-            continue
-        }
         let fate: Fate = f.fate
         match fate {
-            Fate.Published => out->add_body(at, bodies, fate.body, true)
+            Fate.Published => {
+                if at == null {
+                    panic("a published body has no signature")
+                }
+                out->add_body(at, bodies, fate.body, true)
+            }
             Fate.Skipped => {
                 if independent {
-                    panic("`${f.name}` needs a recorded body input: ${fate.why}")
+                    let key: String = seam::ordinary_body_key("root", path, f.span, f.role)
+                    panic("${key}: `${f.name}` needs a recorded body input: ${fate.why}")
+                }
+                if at == null {
+                    continue
                 }
                 let row: ?usize = function_row(core_rows, path, f.span, f.role)
                 if row == null {
@@ -1819,6 +1841,44 @@ fn task_wrapper(variant: String) bool {
     )
 }
 
+/// A fallible group's error is a real expression object, not an opaque fact
+/// packet. Change its tag to another payload-free tag and require a mismatch.
+fn group_error_control(mine: mut seam::Encoded, f: seam::Fixture, row_key: u64, row: usize) {
+    let kind: u64 = checker::row_kind("checked.Expr")
+    for i, object in mine.objects {
+        if object.kind != kind {
+            continue
+        }
+        let at: usize = usize(object.start) + 8  // type word, then kind
+        if mine.bytes[at] == 60 {  // group_error
+            mine.bytes[at] = 46  // null
+            let control: seam::Comparison!seam::WireError = mine.compare_row(
+                f,
+                FUNCTIONS,
+                row_key,
+                row,
+            )
+            mine.bytes[at] = 60
+            if control.error != null {
+                panic("cannot compare the changed group error")
+            }
+            let first: ?seam::Departure = control.first
+            if (
+                first == null
+                || first.object != u32(i)
+                || first.kind != kind
+                || first.offset != 8
+                || !first.mine.starts_with("2e")
+                || !first.recorded.starts_with("3c")
+            ) {
+                panic("the checked row must differ at the changed group error tag")
+            }
+            return
+        }
+    }
+    panic("the checked row has no group error expression to change")
+}
+
 fn checked_receipt(
     module: mut checked::Module,
     fns: []Checked,
@@ -1829,6 +1889,7 @@ fn checked_receipt(
     f: seam::Fixture,
     src: diag::Source,
     dir: String,
+    require_group_error: bool,
     expect: mut ReceiptExpect,
     io: std::Io,
 ) u32!std::IoError {
@@ -2000,6 +2061,13 @@ fn checked_receipt(
                 io,
             )
         } else {
+            if require_group_error && fn_.name == "main" {
+                group_error_control(mut mine, f, row_key, found)
+                try stdout::print(
+                    "${dir}: ${base_key}: group-error tamper refused at byte 8 (2e vs 3c)\n",
+                    io,
+                )
+            }
             if sealed {
                 if compared.opaque != 0 {
                     panic("sealed facts encoded as opaque rows")
