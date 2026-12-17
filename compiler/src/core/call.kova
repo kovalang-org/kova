@@ -1,0 +1,245 @@
+//! Direct calls and the copies their private ABI takes at the operand turn.
+
+import kova_selfhost::checked
+
+/// A copy the callee can borrow only within the enclosing full expression.
+struct CallHome {
+    site: checked::OccId,
+    slot: SlotId,
+}
+
+/// Smaller copies do not pay for lifetime markers in the graph.
+const BOUNDED_COPY_BYTES: u32 = 32
+
+/// Start a direct call. Only a call in an expression has a value receiver.
+fn (w: mut BodyLowering)->call(
+    m: checked::Module,
+    body: Lowered,
+    cursor: mut Cursor,
+    value: ?checked::OccId,
+    c: checked::Call,
+    plan: BodyPlan,
+    targets: CallTargets,
+) !LowerFault {
+    let b: checked::Bodies = m.bodies
+    let site: checked::OccId = try cursor->take(b, body, checked::Role.Call)
+    if c.through != null || c.reversed {
+        return Form.Call.unsupported()
+    }
+    let target: ?CallTarget = targets.get(c.func)
+    if target == null {
+        return Form.Call.unsupported()
+    }
+    if target.transported {
+        return Form.Transport.unsupported()
+    }
+    let base = u32(w.operands.len())
+    let ty: ?checked::ValueType = target.result_home
+    let home: ?Repr
+    if ty != null {
+        let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+        if layout == null || !plain_object(m, plan, ty, layout) {
+            return Form.ResultHome.unsupported()
+        }
+        let address: ValueId = w->reserve(ty, layout)
+        home = Repr.Object{ address: address, reusable: true, snapshot: false }
+        w.operands->push(address)
+    } else {
+        home = null
+    }
+    let turn = CallTurn{
+        value: value,
+        site: site,
+        target: target,
+        args: c.args,
+        loc: c.loc,
+        home: home,
+    }
+    w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: base })
+}
+
+/// The next turn of a call: lower operand `next`, or, with every operand on
+/// the operand stack, the call itself. Returns the call's value when it
+/// stands in an expression.
+fn (w: mut BodyLowering)->call_turn(
+    b: checked::Bodies,
+    body: Lowered,
+    cursor: mut Cursor,
+    c: CallTurn,
+    next: u32,
+    base: u32,
+    plan: BodyPlan,
+) ?Repr!LowerFault {
+    let args: []checked::ExprId = b.item_run(c.args)
+    if usize(next) < args.len() {
+        // Lower each operand before installing it in its ABI representation.
+        let rows: []checked::Boundary = b.fact_rows().boundaries_at(body.facts, c.site)
+        if usize(next) >= rows.len() || rows[usize(next)].ordinal != next {
+            return LowerFault.BadFacts
+        }
+        let row: checked::Boundary = rows[usize(next)]
+        if (
+            row.role != checked::BoundaryRole.Argument
+            || row.items != null
+            || row.select != null
+            || row.write_back
+            || row.copied_at_turn
+            || row.borrow_result != null
+            || row.borrow_group != null
+            || row.input.index != cursor.next
+        ) {
+            return Form.CallOperand.unsupported()
+        }
+        w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base })
+        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: false })
+        return null
+    }
+    try w->actions(b, body, c.site, checked::PointRole.CallInvoke, plan, null)
+    try cursor->finish(b, body, c.site)
+    let operands: []ValueId = w.operands[usize(base)..<w.operands.len()]
+    let result: ?Lane = c.target.result
+    var out: ?Repr = c.home
+    if c.target.sqrt {
+        if result == null || operands.len() != 1 {
+            return LowerFault.BadPlan
+        }
+        out = Repr.Lane{ value: w.graph->emit(result, Op.FloatSqrt{ value: operands[0] }) }
+    } else {
+        let values: Run<ValueId> = w.payloads->add_values(operands)
+        let loc: ?checked::LocId = c.loc
+        let site: ?SiteId
+        if loc != null {
+            site = w->site(b, b.loc(loc))
+        } else {
+            site = null
+        }
+        let call: CallId = w.payloads->add_call(
+            CallRow{ callee: c.target.entry, args: values, site: site, .. },
+        )
+        if result != null {
+            out = Repr.Lane{ value: w.graph->emit(result, Op.Call{ call: call }) }
+        } else {
+            w.graph->effect(Op.Call{ call: call })
+        }
+    }
+    w.operands->keep_first(usize(base))
+    try w->actions(b, body, c.site, checked::PointRole.CallReturn, plan, null)
+    if result == null {
+        // The call acquires its result before its containing expression.
+        try w->actions(b, body, c.site, checked::PointRole.Acquisition, plan, null)
+    }
+    let value: ?checked::OccId = c.value
+    if value == null {
+        return null
+    }
+    try w->finish_expression(b, body, mut cursor, value, plan)
+    if out == null {
+        return Repr.Unit
+    }
+    return out
+}
+
+/// A plain by-value operand travels in a lane or in the caller's copy. A
+/// detached read already made that copy; literals and call results did not.
+fn (w: mut BodyLowering)->call_operand(
+    m: checked::Module,
+    body: Lowered,
+    site: checked::OccId,
+    ordinal: u32,
+    v: Repr,
+    plan: BodyPlan,
+) ValueId!LowerFault {
+    let rows: []checked::Boundary = m.bodies.fact_rows().boundaries_at(body.facts, site)
+    let row: checked::Boundary = rows[usize(ordinal)]
+    let dest: checked::Destination = row.destination
+    let input: checked::ValueRow = try value_of(m.bodies, body, row.input)
+    let mode: checked::Mode
+    match dest {
+        checked::Destination.Mode => mode = dest.mode
+        _ => return Form.CallOperand.unsupported()
+    }
+    if (
+        row.adjustment != checked::Adjustment.Pass
+        && row.adjustment != checked::Adjustment.Copy
+        && !(row.adjustment == checked::Adjustment.Borrow && mode == checked::Mode.ReadView)
+    ) {
+        return Form.CallOperand.unsupported()
+    }
+    let ty = checked::ValueType{ source: input.source, mode: mode }
+    let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    match layout {
+        Layout.Lane => return try w->lane_of(layout.lane, v)
+        Layout.Object => {
+            if !plain_object(m, plan, value_mode(ty), layout) {
+                return Form.CallOperand.unsupported()
+            }
+            match v {
+                Repr.Object => {
+                    if v.snapshot {
+                        return v.address
+                    }
+                }
+                _ => {}
+            }
+            let home: ValueId = w->operand_home(ty, layout.extent(), row, plan)
+            try w->install(m, ty.source, layout, home, v)
+            return home
+        }
+        _ => return Form.CallOperand.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->operand_home(
+    ty: checked::ValueType,
+    extent: Extent,
+    row: checked::Boundary,
+    plan: BodyPlan,
+) ValueId {
+    // Write-back, escaping borrows and writable views are not handled by
+    // this path. A passing operand is not a call-scoped borrow or copy.
+    let bounded: bool = (
+        !plan.compact_copies
+        && extent.size >= BOUNDED_COPY_BYTES
+        && (
+            row.adjustment == checked::Adjustment.Borrow
+            || row.adjustment == checked::Adjustment.Copy
+        )
+    )
+    let slot: SlotId = w.graph->add_slot(
+        SlotRow{
+            size: extent.size,
+            alignment: extent.alignment,
+            bounded: bounded,
+            stored: ty.source.word(),
+            mode: mode_index(ty.mode),
+            ..
+        },
+    )
+    if bounded {
+        w.graph->effect(Op.Lifetime{ slot: slot, live: true })
+        w.call_homes->push(CallHome{ site: row.site, slot: slot })
+    }
+    return w.graph->emit(Lane.Ptr, Op.SlotAddr{ slot: slot })
+}
+
+/// A full expression ends the call copies it contains after its actions.
+fn (w: mut BodyLowering)->end_call_homes(
+    b: checked::Bodies,
+    body: Lowered,
+    site: checked::OccId,
+) !LowerFault {
+    let end: u32 = try end_of(b, body, site)
+    for w.call_homes.len() != 0 {
+        let home: CallHome = w.call_homes[w.call_homes.len() - 1]
+        if home.site.index < site.index || home.site.index >= end {
+            break
+        }
+        w.call_homes->pop()
+        if w.graph.current != null {
+            w.graph->effect(Op.Lifetime{ slot: home.slot, live: false })
+        }
+    }
+}

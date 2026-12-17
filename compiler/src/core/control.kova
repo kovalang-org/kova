@@ -69,7 +69,7 @@ fn (w: mut BodyLowering)->control(
         checked::Stmt.Ret => {
             let returned: ?checked::ExprId = stmt.value
             if returned == null {
-                if body.result != null {
+                if plan.result != null || plan.result_home != null {
                     return LowerFault.BadFacts
                 }
                 try w->actions(m.bodies, body, at, checked::PointRole.Returned, plan, stmt.loc)
@@ -80,13 +80,7 @@ fn (w: mut BodyLowering)->control(
             if row.input.index != cursor.next || row.role != checked::BoundaryRole.Returned {
                 return LowerFault.BadFacts
             }
-            w.frames->push(
-                LowerFrame.Deliver{
-                    site: at,
-                    output: Output.Return{ lane: plan.result },
-                    at: stmt.loc,
-                },
-            )
+            w.frames->push(LowerFrame.Deliver{ site: at, output: Output.Return, at: stmt.loc })
             w.frames->push(LowerFrame.Expr{ expr: returned, place: false })
         }
         checked::Stmt.Local => {
@@ -496,7 +490,7 @@ fn (w: mut BodyLowering)->match_subject(
                     return Form.Layout.unsupported()
                 }
                 let x: Extent = layout.extent()
-                let tag: ValueId = w->item_address(v.address, x.size - x.alignment)
+                let tag: ValueId = w->item_address(v.address, x.tag_offset())
                 tested = w->read(ENUM_TAG, tag)
             } else {
                 return Form.Match.unsupported()
@@ -796,17 +790,29 @@ fn (w: mut BodyLowering)->deliver(
     match output {
         Output.Return => {
             var lane: ?ValueId = null
-            match v {
-                Repr.Unit => {}
-                Repr.Lane => lane = v.value
-                _ => return Form.ResultHome.unsupported()
-            }
-            if lane == null {
-                if output.lane != null {
+            let home: ?checked::ValueType = plan.result_home
+            let result: ?Lane = plan.result
+            if home != null {
+                let layout: ?Layout = w->value_layout(m, plan, home.source, home.mode)
+                if layout == null || !plain_object(m, plan, home, layout) {
+                    return Form.ResultHome.unsupported()
+                }
+                let row: checked::Boundary = try binding_boundary(m, body, site)
+                let from: checked::ValueRow = try value_of(m.bodies, body, row.input)
+                if from.source != home.source || from.mode != home.mode {
+                    return Form.ResultHome.unsupported()
+                }
+                try w->install(m, home.source, layout, ValueId{ index: 0 }, v)
+            } else if result != null {
+                lane = try w->lane_of(result, v)
+                if w.graph.lane(lane) != result {
                     return LowerFault.BadFacts
                 }
-            } else if output.lane == null || w.graph.lane(lane) != output.lane {
-                return LowerFault.BadFacts
+            } else {
+                match v {
+                    Repr.Unit => {}
+                    _ => return LowerFault.BadPlan
+                }
             }
             try w->actions(m.bodies, body, site, checked::PointRole.Returned, plan, at)
             w.graph->end(Term.Ret{ value: lane })
@@ -855,7 +861,7 @@ fn (w: mut BodyLowering)->assign_start(
         return LowerFault.BadFacts
     }
     let place: Written = try w->written_place(m, body, plan, fact.place)
-    let prior: Repr = try w->snapshot(m, plan, ty, layout, place.address)
+    let prior: Repr = try w->snapshot(m, plan, ty, layout, place.address, true)
     w.frames->push(LowerFrame.Assign{ site: site, assign: x, prior: prior })
     w.frames->push(LowerFrame.Expr{ expr: x.value, place: false })
 }

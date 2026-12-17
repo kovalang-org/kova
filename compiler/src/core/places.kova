@@ -143,19 +143,11 @@ fn (w: mut BodyLowering)->reserve_cells(
     for k in 0..<body.formals.len {
         let binding: u32 = body.formals.start + k
         let cell: Cell = w.cells[usize(binding)]
-        let incoming = ValueId{ index: k }
+        let input: usize = usize(k) + plan.first_formal()
+        let incoming = ValueId{ index: u32(input) }
         let address: ?ValueId = cell.address
-        match cell.layout {
-            Layout.Object => {
-                if plan.inputs[usize(k)] != Lane.Ptr {
-                    // Lane transport passes a small home in lanes.
-                    return Form.Transport.unsupported()
-                }
-            }
-            _ => {}
-        }
         let lane: ?Lane = cell.layout.entry_lane()
-        if lane == null || lane != plan.inputs[usize(k)] {
+        if lane == null || lane != plan.inputs[input] {
             return LowerFault.BadPlan
         }
         // A read-only formal's bytes don't change during the call.
@@ -302,11 +294,11 @@ fn (w: mut BodyLowering)->item_address(base: ValueId, bytes: u32) ValueId {
 
 /// Field `index` of the record at `base`: a distinct address even at offset
 /// zero, recorded as that field's projection.
-fn (w: mut BodyLowering)->field_address(base: ValueId, bytes: u32, index: u32) ValueId {
+fn (w: mut BodyLowering)->field_address(base: ValueId, bytes: u32, index: u32, arm: ?u32) ValueId {
     let offset: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(bytes) })
     let at: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [base, offset] })
     w.graph->add_projection(
-        ProjectionRow{ value: at, part: Projection.Field{ index: index, arm: null } },
+        ProjectionRow{ value: at, part: Projection.Field{ index: index, arm: arm } },
     )
     return at
 }
@@ -361,7 +353,7 @@ fn (w: mut BodyLowering)->copy_object(
     }
     let decl: ?checked::TypeDecl = declaration(m, ty)
     if decl != null && decl.variants != null {
-        let offset: u32 = extent.size - extent.alignment
+        let offset: u32 = extent.tag_offset()
         w->copy_bytes(dest, source, Extent{ size: offset, alignment: extent.alignment })
         w->copy_lane(dest, source, offset, ENUM_TAG)
         return
@@ -512,6 +504,7 @@ fn (w: mut BodyLowering)->snapshot(
     ty: checked::ValueType,
     layout: Layout,
     source: ValueId,
+    forward: bool,
 ) Repr!LowerFault {
     match layout {
         Layout.Unit => return Repr.Unit
@@ -521,14 +514,19 @@ fn (w: mut BodyLowering)->snapshot(
             let home: ValueId = w->reserve(ty, layout)
             let reusable: bool = plain_object(m, plan, value_mode(ty), layout)
             let extent: Extent = layout.extent()
-            if w.graph.snapshot_copies && reusable && plain_snapshot(m, ty.source, extent) {
+            if (
+                forward
+                && w.graph.snapshot_copies
+                && reusable
+                && plain_snapshot(m, ty.source, extent)
+            ) {
                 w.graph->effect(
                     Op.MemCopy{ dest: home, source: source, bytes: extent.size, snapshot: true },
                 )
             } else {
                 try w->copy_object(m, home, source, ty.source, extent)
             }
-            return Repr.Object{ address: home, reusable: reusable }
+            return Repr.Object{ address: home, reusable: reusable, snapshot: reusable }
         }
     }
 }
@@ -600,7 +598,7 @@ fn (w: mut BodyLowering)->read_local(
             _ => return Form.Aggregate.unsupported()
         }
     }
-    return try w->snapshot(m, plan, ty, layout, source)
+    return try w->snapshot(m, plan, ty, layout, source, true)
 }
 
 /// Whether the operand at `id` of a field read is read where it lies: a
@@ -642,6 +640,7 @@ fn (w: mut BodyLowering)->place_read(
                 let step: checked::Step = p.step
                 match step {
                     checked::Step.Field => {}
+                    checked::Step.VariantField => {}
                     _ => return false
                 }
                 let child = checked::OccId{ index: id.index + 1 }
@@ -687,6 +686,7 @@ fn (w: mut BodyLowering)->field_read(
     plan: BodyPlan,
     id: checked::OccId,
     index: u32,
+    arm: ?u32,
     place: bool,
     object: Repr,
 ) Repr!LowerFault {
@@ -700,8 +700,8 @@ fn (w: mut BodyLowering)->field_read(
         body,
         checked::OccId{ index: id.index + 1 },
     )
-    let member: ?Member = w.types->field(m, record.source, index)
-    if member == null || member.type != fact.source {
+    let member: ?Member = w.types->aggregate_field(m, record.source, arm, index)
+    if member == null || member.boxed || member.type != fact.source {
         return Form.Aggregate.unsupported()
     }
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
@@ -715,7 +715,7 @@ fn (w: mut BodyLowering)->field_read(
     }
     let v: Repr
     if addressed {
-        let at: ValueId = w->field_address(base, member.offset, index)
+        let at: ValueId = w->field_address(base, member.offset, index, arm)
         v = Repr.Place{ address: at }
     } else {
         let at: ValueId = w->item_address(base, member.offset)
@@ -730,6 +730,9 @@ fn (w: mut BodyLowering)->field_read(
             checked::ValueType{ source: fact.source, mode: fact.mode },
             layout,
             at,
+            arm == null
+            && fact.backing == checked::Backing.Place
+            && inline_place(m.bodies.fact_rows(), body.facts, fact.place),
         )
     }
     try w->finish_expression(m.bodies, body, mut cursor, id, plan)
@@ -754,12 +757,14 @@ fn (w: mut BodyLowering)->record_field(
 ) ?Repr!LowerFault {
     let occurrence: checked::OccId
     let fields: checked::ExprRun
+    let arm: ?u32
     let next: u32
     let base: u32
     match frame {
         LowerFrame.Record => {
             occurrence = frame.occurrence
             fields = frame.fields
+            arm = frame.arm
             next = frame.next
             base = frame.base
         }
@@ -768,7 +773,13 @@ fn (w: mut BodyLowering)->record_field(
     let items: []checked::ExprId = m.bodies.item_run(fields)
     if usize(next) < items.len() {
         w.frames->push(
-            LowerFrame.Record{ occurrence: occurrence, fields: fields, next: next, base: base },
+            LowerFrame.Record{
+                occurrence: occurrence,
+                fields: fields,
+                arm: arm,
+                next: next,
+                base: base,
+            },
         )
         w.frames->push(LowerFrame.Expr{ expr: items[usize(next)], place: false })
         return null
@@ -788,15 +799,17 @@ fn (w: mut BodyLowering)->record_field(
     // A release record writes each byte once: zero padding between its
     // fields, and each scalar widened over the padding after it, so a word
     // is one store.
-    let split: bool = plan.split_record_init
+    let split: bool = arm == null && plan.split_record_init
     let decl: ?checked::TypeDecl = declaration(m, ty.source)
-    let widens: bool = !plan.compact_copies && decl != null && field_wise(m, decl)
+    let wide_record: bool = (
+        arm == null && !plan.compact_copies && decl != null && field_wise(m, decl)
+    )
     if !split {
         w->zero_bytes(home, extent)
     }
     var cleared: u32 = 0
     for k in 0..<items.len() {
-        let member: ?Member = w.types->field(m, ty.source, u32(k))
+        let member: ?Member = w.types->aggregate_field(m, ty.source, arm, u32(k))
         if member == null {
             return Form.Aggregate.unsupported()
         }
@@ -813,7 +826,7 @@ fn (w: mut BodyLowering)->record_field(
         cleared = member.offset + field_layout.extent().size
         let input: Repr = w.fields[usize(base) + k]
         let lane: ?Lane = scalar_lane(member.type)
-        if widens && lane != null {
+        if lane != null && (wide_record || (arm != null && lane.widens_arm())) {
             let value: ValueId = try w->lane_of(lane, input)
             if split {
                 w->write_zero_padded_lane(
@@ -843,10 +856,28 @@ fn (w: mut BodyLowering)->record_field(
     if split {
         w->zero_padding(home, cleared, extent.size, extent.alignment)
     }
+    if arm != null {
+        let tag: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(arm) })
+        let address: ValueId = w->item_address(home, extent.tag_offset())
+        w->write(address, tag)
+    }
     w.fields->keep_first(usize(base))
-    let v = Repr.Object{ address: home, reusable: plain_object(m, plan, ty, layout) }
+    let v = Repr.Object{
+        address: home,
+        reusable: plain_object(m, plan, ty, layout),
+        snapshot: false,
+    }
     try w->finish_expression(m.bodies, body, mut cursor, occurrence, plan)
     return v
+}
+
+/// In a variant's shared payload, only unsigned bits can widen a store.
+fn (lane: Lane).widens_arm() bool {
+    match lane {
+        Lane.Bool => return true
+        Lane.Int => return !lane.signed
+        _ => return false
+    }
 }
 
 /// The lane `install` would store for `v`.
@@ -1132,7 +1163,7 @@ fn (w: mut BodyLowering)->written_place(
         if member == null || member.boxed {
             return Form.Aggregate.unsupported()
         }
-        address = w->field_address(address, member.offset, index)
+        address = w->field_address(address, member.offset, index, null)
         store = null
         let decl: ?checked::TypeDecl = declaration(m, record)
         let lane: ?Lane = scalar_lane(member.type)

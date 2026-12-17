@@ -52,6 +52,7 @@ pub enum DisplayStep {
     /// The type's written `format`.
     Custom {
         function: u32,
+        formal: checked::ValueType,
     },
     /// An interface value: the display entry of its witness table's word.
     Dynamic {
@@ -237,10 +238,11 @@ fn (p: mut Plan)->plan_display(m: checked::Module, shown: Shown) ?DisplayStep!Pl
     match how {
         TextRecipe.Custom => {
             p->request(how.function)
-            if try p.reads_display_operands(m, how.function, ty) {
-                return DisplayStep.Custom{ function: how.function }
+            let formal: ?checked::ValueType = try p.display_formal(m, how.function, ty)
+            if formal == null {
+                return null
             }
-            return null
+            return DisplayStep.Custom{ function: how.function, formal: formal }
         }
         _ => {}
     }
@@ -339,15 +341,15 @@ fn display_style(literal: bool) String {
 
 /// Whether `format` takes the displayed value as its first formal and the
 /// text it writes as its second.
-fn (p: Plan).reads_display_operands(
+fn (p: Plan).display_formal(
     m: checked::Module,
     format: u32,
     ty: checked::ValueType,
-) bool!PlanFault {
+) ?checked::ValueType!PlanFault {
     let f: checked::Function = try p.function_row(m, format)
     let at: ?checked::FactsId = m.bodies.body(f.body).facts
     if at == null {
-        return false
+        return null
     }
     let rows: checked::FactRows = m.bodies.fact_rows()
     let facts: checked::Facts = rows.facts(at)
@@ -361,33 +363,41 @@ fn (p: Plan).reads_display_operands(
         return p.bad()
     }
     if out.source != checked::STRING || out.mode != checked::Mode.WritePlace {
-        return false
+        return null
     }
     let formal = checked::ValueType{ source: first.source, mode: first.mode }
     if formal.source != ty.source {
-        return false
+        return null
     }
     let dest: ?ValueLayout = try p.value_layout(m, formal)
     if dest == null {
-        return false
+        return null
     }
     match dest {
         // A view of the value's own storage reads it in place.
-        ValueLayout.Address => return ty.mode == checked::Mode.Value
-        ValueLayout.Lane => return true
+        ValueLayout.Address => {
+            if ty.mode == checked::Mode.Value {
+                return formal
+            }
+            return null
+        }
+        ValueLayout.Lane => return formal
         // A home takes a copy of the value's bytes.
         ValueLayout.Home => {
             let given: ?ValueLayout = try p.value_layout(m, ty)
             if given == null {
-                return false
+                return null
             }
-            if given.is_home() {
-                return given == dest
+            if given == dest {
+                return formal
             }
-            if given == ValueLayout.Address {
-                return try p.value_layout(m, checked::ValueType{ source: ty.source, .. }) == dest
+            if (
+                given == ValueLayout.Address
+                && try p.value_layout(m, checked::ValueType{ source: ty.source, .. }) == dest
+            ) {
+                return formal
             }
-            return false
+            return null
         }
         _ => return p.unported(PlanForm.Display)
     }

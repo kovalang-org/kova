@@ -20,6 +20,8 @@ pub enum Repr {
     Object {
         address: ValueId,
         reusable: bool,
+        /// This detached read can supply the call argument's own copy.
+        snapshot: bool,
     },
 }
 
@@ -73,19 +75,18 @@ pub fn (l: Layout).extent() Extent {
 /// The tag of an enum, at the end of its storage.
 pub const ENUM_TAG: Lane = Lane.Int{ bits: 32, signed: false }
 
-/// The declarations a body's types name, and the extents of the named ones
-/// it has used, kept for the body.
+/// Lazy layout state for lowering one body. Physical extents and member
+/// offsets are shared with image planning.
 pub struct Types {
-    /// Per local named type: its extent, once known; whether it has none.
-    extents: List<?Extent> = List<?Extent>.new(),
-    known: List<bool> = List<bool>.new(),
-    work: List<u32> = List<u32>.new(),
+    plan: Plan,
+}
+
+pub fn Types.new() Types {
+    return Types{ plan: Plan.new() }
 }
 
 pub fn (t: mut Types)->reset() {
-    t.extents->clear()
-    t.known->clear()
-    t.work->clear()
+    t.plan->reset_extents()
 }
 
 /// The declaration of a named type, when the image has it: the package's
@@ -165,33 +166,57 @@ pub struct Member {
 
 /// Field `index` of the record `ty`, laid out in declaration order.
 pub fn (t: mut Types)->field(m: checked::Module, ty: checked::Type, index: u32) ?Member {
+    return t->aggregate_field(m, ty, null, index)
+}
+
+/// The field of a record or active enum arm. Its trailing bytes end at the
+/// next field, or before the enum tag when this is the arm's last field.
+fn (t: mut Types)->aggregate_field(
+    m: checked::Module,
+    ty: checked::Type,
+    arm: ?u32,
+    index: u32,
+) ?Member {
     let decl: ?checked::TypeDecl = declaration(m, ty)
-    if decl == null || decl.variants != null || index >= decl.fields.count {
+    if decl == null {
         return null
     }
-    var end: u32 = 0
-    var found: ?Member = null
-    for k, f in m.field_run(decl.fields) {
-        let x: ?Extent = t->member_extent(m, f)
-        if x == null {
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    let fields: checked::Run<checked::Field>
+    if arm != null {
+        if variants == null || arm >= variants.count {
             return null
         }
-        let offset: u32 = align_up(end, x.alignment)
-        if found != null {
-            found.end = offset
-            return found
+        fields = m.variant_run(variants)[usize(arm)].fields
+    } else {
+        if variants != null {
+            return null
         }
-        if u32(k) == index {
-            found = Member{ type: f.type, offset: offset, end: 0, boxed: f.indirect_ }
-        }
-        end = offset + x.size
+        fields = decl.fields
     }
-    let record: ?Extent = t->extent(m, ty)
-    if found == null || record == null {
+    if index >= fields.count {
         return null
     }
-    found.end = record.size
-    return found
+    let bytes: ?Extent = t->extent(m, ty)
+    if bytes == null {
+        return null
+    }
+    let offset: u32!PlanFault = t.plan.member_offset(m, ty, arm, index)
+    if offset.error != null {
+        return null
+    }
+    var end: u32 = bytes.size
+    if index + 1 < fields.count {
+        let next: u32!PlanFault = t.plan.member_offset(m, ty, arm, index + 1)
+        if next.error != null {
+            return null
+        }
+        end = next
+    } else if arm != null {
+        end = bytes.tag_offset()
+    }
+    let f: checked::Field = m.field_run(fields)[usize(index)]
+    return Member{ type: f.type, offset: offset, end: end, boxed: f.indirect_ }
 }
 
 /// A Kova record, whose fields a copy reads and a literal writes one by one.
@@ -207,201 +232,24 @@ pub fn field_wise(m: checked::Module, decl: checked::TypeDecl) bool {
     return true
 }
 
-fn align_up(n: u32, alignment: u32) u32 {
-    return (n + alignment - 1) / alignment * alignment
-}
-
-/// A field's extent, when it has one without a named type still unknown.
-fn (t: Types).known_member(m: checked::Module, f: checked::Field) ?Extent {
-    if f.indirect_ {
-        return Extent{ size: 8, alignment: 8 }
-    }
-    if f.c_at != null {
-        return null
-    }
-    let lane: ?Lane = scalar_lane(f.type)
-    if lane != null {
-        let n: u32 = lane.bytes()
-        return Extent{ size: n, alignment: n }
-    }
-    let leaf: ?Extent = leaf_extent(m, f.type)
-    if leaf != null {
-        return leaf
-    }
-    return t.known_extent(m, f.type)
-}
-
-/// The extent of a value that is not a record or an enum of its own: a
-/// string's pointer, length and capacity; a slice's or a witness pair's
-/// two words; a raw pointer's or a function's address.
-fn leaf_extent(m: checked::Module, ty: checked::Type) ?Extent {
-    if ty == checked::STRING {
-        return Extent{ size: 24, alignment: 8 }
-    }
-    let decl: ?checked::TypeDecl = declaration(m, ty)
-    if decl == null {
-        return null
-    }
-    if decl.slice != null || decl.interface_ != null {
-        return Extent{ size: 16, alignment: 8 }
-    }
-    if (
-        decl.pointee != null
-        || decl.c_signature != null
-        || decl.export_fn != null
-        || decl.func != null
-    ) {
-        return Extent{ size: 8, alignment: 8 }
-    }
-    return null
-}
-
-fn (t: Types).known_extent(m: checked::Module, ty: checked::Type) ?Extent {
-    let slot: ?usize = Types.slot(m, ty)
-    if slot == null || slot >= t.known.len() || !t.known[slot] {
-        return null
-    }
-    return t.extents[slot]
-}
-
-fn (t: mut Types)->member_extent(m: checked::Module, f: checked::Field) ?Extent {
-    if (
-        f.indirect_
-        || f.c_at != null
-        || scalar_lane(f.type) != null
-        || leaf_extent(m, f.type) != null
-    ) {
-        return t.known_member(m, f)
-    }
-    return t->extent(m, f.type)
-}
-
-/// The position of a local named type in the memo.
-fn Types.slot(m: checked::Module, ty: checked::Type) ?usize {
-    let index: ?u32 = ty.named_index()
-    let image: ?checked::Image = m.image
-    if index == null || image == null || index < image.prefix_types {
-        return null
-    }
-    let local = usize(index - image.prefix_types)
-    if local >= m.type_rows().len() {
-        return null
-    }
-    return local
-}
-
-/// The extent of a local named record or enum. Fields are realised from a
-/// work list, not by recursion along nested records; a record that holds
-/// itself has no extent.
+/// The realised core extent of an object this lowering supports.
 pub fn (t: mut Types)->extent(m: checked::Module, ty: checked::Type) ?Extent {
-    let first: ?usize = Types.slot(m, ty)
-    if first == null {
+    let named: ?u32 = ty.named_index()
+    let decl: ?checked::TypeDecl = declaration(m, ty)
+    if named == null || decl == null || decl.array != null || decl.c_record != null {
         return null
     }
-    for t.known.len() < m.type_rows().len() {
-        t.extents->push(null)
-        t.known->push(false)
+    t.plan->realize(m, named)
+    let known: ?Realized = t.plan.extents.known.get(named)
+    if known == null {
+        return null
     }
-    if t.known[first] {
-        return t.extents[first]
+    match known {
+        Realized.Extent => return Extent{ size: u32(known.size), alignment: u32(known.alignment) }
+        _ => return null
     }
-    t.work->clear()
-    t.work->push(u32(first))
-    for t.work.len() != 0 {
-        let at = usize(t.work[t.work.len() - 1])
-        if t.known[at] {
-            t.work->pop()
-            continue
-        }
-        if t.work.len() > m.type_rows().len() {
-            // A record inside itself.
-            t.work->clear()
-            return null
-        }
-        let decl: checked::TypeDecl = m.type_rows()[at]
-        var pending: ?u32 = null
-        var none: bool = false
-        var size: u32 = 0
-        var alignment: u32 = 1
-        if decl.array != null || decl.c_record != null {
-            none = true
-        } else if decl.variants != null {
-            alignment = 4
-            for variant in m.variant_run(decl.variants) {
-                let x: ?Extent = t.fields_extent(m, variant.fields)
-                if x == null {
-                    pending = t.unknown_field(m, variant.fields)
-                    if pending == null {
-                        none = true
-                    }
-                    break
-                }
-                if x.size > size {
-                    size = x.size
-                }
-                if x.alignment > alignment {
-                    alignment = x.alignment
-                }
-            }
-            size = align_up(size, alignment) + alignment
-        } else {
-            let x: ?Extent = t.fields_extent(m, decl.fields)
-            if x == null {
-                pending = t.unknown_field(m, decl.fields)
-                if pending == null {
-                    none = true
-                }
-            } else {
-                size = x.size
-                alignment = x.alignment
-            }
-        }
-        if pending != null {
-            t.work->push(pending)
-            continue
-        }
-        t.known[at] = true
-        if none {
-            t.extents[at] = null
-        } else {
-            t.extents[at] = Extent{ size: size, alignment: alignment }
-        }
-        t.work->pop()
-    }
-    return t.extents[first]
 }
 
-fn (t: Types).fields_extent(m: checked::Module, fields: checked::Run<checked::Field>) ?Extent {
-    var size: u32 = 0
-    var alignment: u32 = 1
-    for f in m.field_run(fields) {
-        let x: ?Extent = t.known_member(m, f)
-        if x == null {
-            return null
-        }
-        if x.alignment > alignment {
-            alignment = x.alignment
-        }
-        size = align_up(size, x.alignment) + x.size
-    }
-    return Extent{ size: align_up(size, alignment), alignment: alignment }
-}
-
-/// The first field whose local named type is not realised yet; null when a
-/// field has no extent at all.
-fn (t: Types).unknown_field(m: checked::Module, fields: checked::Run<checked::Field>) ?u32 {
-    for f in m.field_run(fields) {
-        if t.known_member(m, f) != null {
-            continue
-        }
-        if f.indirect_ || f.c_at != null {
-            return null
-        }
-        let slot: ?usize = Types.slot(m, f.type)
-        if slot == null || slot >= t.known.len() || t.known[slot] {
-            return null
-        }
-        return u32(slot)
-    }
-    return null
+fn (x: Extent).tag_offset() u32 {
+    return sum_tag_offset(checked::Layout{ size: u64(x.size), align: u64(x.alignment) })
 }

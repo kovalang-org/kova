@@ -18,11 +18,12 @@ pub struct EmptyOwnerLayout {
 }
 
 /// Plan's choices for one ordinary private entry: its ABI lanes (the
-/// formals', then the inherited site), its result lane (null when it returns
-/// nothing), the cleanup bindings it chose and the build's settings.
+/// optional result address, then formals and the inherited site), its result
+/// lane (if any), cleanup bindings and build settings.
 pub struct BodyPlan {
     pub inputs: List<Lane>,
     pub result: ?Lane,
+    pub result_home: ?checked::ValueType = null,
     pub empty_owners: List<EmptyOwnerLayout>,
     pub checked: bool,
     pub compact_copies: bool,
@@ -41,6 +42,13 @@ pub struct BodyPlan {
     pub input_views: bool = false,
     /// Invariant hoisting runs: every by-value home formal is recorded.
     pub hoist_invariants: bool = false,
+}
+
+fn (p: BodyPlan).first_formal() usize {
+    if p.result_home != null {
+        return 1
+    }
+    return 0
 }
 
 pub enum LowerFault implements std::Error {
@@ -89,6 +97,8 @@ pub enum Form implements std::Equality {
     CallOperand,
     /// A function value as a formal, which travels as two lanes.
     Callback,
+    /// A generated display that does not call a written formatter.
+    Display,
 }
 
 pub fn (f: Form).text() String {
@@ -109,6 +119,7 @@ pub fn (f: Form).text() String {
         Form.Call => return "a call through a value or to a callee without a lane entry"
         Form.CallOperand => return "a call operand not passed by value"
         Form.Callback => return "a function value as a formal"
+        Form.Display => return "a display recipe other than a written formatter"
     }
 }
 
@@ -122,7 +133,6 @@ struct Lowered {
     locals: checked::Run<checked::Local>,
     bindings: u32,
     formals: checked::Range,
-    result: ?Lane,
     facts: checked::Facts,
     /// The template's occurrence count.
     occurrences: u32,
@@ -203,9 +213,7 @@ struct LoopTarget {
 }
 
 enum Output {
-    Return {
-        lane: ?Lane,
-    },
+    Return,
     Install {
         binding: u32,
     },
@@ -220,6 +228,7 @@ struct CallTurn {
     target: CallTarget,
     args: checked::ExprRun,
     loc: ?checked::LocId,
+    home: ?Repr,
 }
 
 enum LowerFrame {
@@ -334,13 +343,15 @@ enum LowerFrame {
     Field {
         occurrence: checked::OccId,
         index: u32,
+        arm: ?u32,
         place: bool,
     },
-    /// A record literal's fields, in order, from `next`; the values so far
+    /// An aggregate literal's fields, in order, from `next`; the values so far
     /// are `fields[base..]`.
     Record {
         occurrence: checked::OccId,
         fields: checked::ExprRun,
+        arm: ?u32,
         next: u32,
         base: u32,
     },
@@ -365,6 +376,7 @@ pub struct BodyLowering {
     frames: work::Work<LowerFrame>,
     /// Finished call operands, innermost call last.
     operands: List<ValueId> = List<ValueId>.new(),
+    call_homes: List<CallHome> = List<CallHome>.new(),
     /// The values of record fields evaluated so far, innermost record last.
     fields: List<Repr> = List<Repr>.new(),
     files: List<FilePath> = List<FilePath>.new(),
@@ -373,7 +385,7 @@ pub struct BodyLowering {
     chosen: List<u32> = List<u32>.new(),
     /// Open `match` statements, innermost last.
     matches: List<MatchState> = List<MatchState>.new(),
-    types: Types = Types{ .. },
+    types: Types,
     /// An assignment destination's field steps, outermost first.
     path: List<u32> = List<u32>.new(),
     loop: ?LoopTarget = null,
@@ -386,6 +398,7 @@ pub fn BodyLowering.new() BodyLowering {
         payloads: Payloads.new(),
         index: Index.new(),
         frames: work::Work<LowerFrame>.new(),
+        types: Types.new(),
         ..
     }
 }
@@ -446,7 +459,11 @@ pub fn (w: mut BodyLowering)->lower(
     if row.anons.count != 0 {
         return Form.Anonymous.unsupported()
     }
-    if plan.result == null && template.signature.result.source != checked::VOID {
+    if (
+        plan.result == null
+        && plan.result_home == null
+        && template.signature.result.source != checked::VOID
+    ) {
         // The caller passes the result's home first.
         return Form.ResultHome.unsupported()
     }
@@ -455,7 +472,6 @@ pub fn (w: mut BodyLowering)->lower(
         locals: row.locals,
         bindings: template.binding_count,
         formals: template.signature.formals,
-        result: plan.result,
         facts: facts,
         occurrences: template.occurrences.count,
     }
@@ -481,6 +497,7 @@ fn (w: mut BodyLowering)->clear_job() {
         w.cells->clear()
     }
     w.operands->clear()
+    w.call_homes->clear()
     w.fields->clear()
     w.files->clear()
     w.chosen->clear()
@@ -513,9 +530,11 @@ fn (w: mut BodyLowering)->lower_body(
             return Form.Callback.unsupported()
         }
     }
+    let site: usize = plan.first_formal() + usize(body.formals.len)
     if (
-        plan.inputs.len() != usize(body.formals.len) + 1
-        || plan.inputs[usize(body.formals.len)] != Lane.Ptr
+        plan.inputs.len() != site + 1
+        || plan.inputs[site] != Lane.Ptr
+        || (plan.result_home != null && (plan.inputs[0] != Lane.Ptr || plan.result != null))
     ) {
         return LowerFault.BadPlan
     }
@@ -556,7 +575,7 @@ fn (w: mut BodyLowering)->lower_body(
     }
     try cursor->finish(m.bodies, body, checked::ROOT)
     if w.graph.current != null {
-        if body.result != null {
+        if plan.result != null || plan.result_home != null {
             // A body with a result leaves only through `return`.
             return LowerFault.BadFacts
         }
@@ -586,16 +605,7 @@ fn (w: mut BodyLowering)->turn(
             return try w->expression(m, body, mut cursor, frame.expr, frame.place, plan, targets)
         }
         LowerFrame.Call => {
-            let out: ?ValueId = try w->call_turn(
-                b,
-                body,
-                mut cursor,
-                frame.call,
-                frame.next,
-                frame.base,
-                plan,
-            )
-            return lane_repr(out)
+            return try w->call_turn(b, body, mut cursor, frame.call, frame.next, frame.base, plan)
         }
         LowerFrame.Stmts => {
             if frame.next == frame.run.count {
@@ -625,6 +635,9 @@ fn (w: mut BodyLowering)->turn(
         LowerFrame.EndStmt => {
             if w.graph.current != null {
                 try w->actions(b, body, frame.id, checked::PointRole.ExpressionEnd, plan, null)
+                if w.call_homes.len() != 0 {
+                    try w->end_call_homes(b, body, frame.id)
+                }
             }
             try cursor->finish(b, body, frame.id)
         }
@@ -642,13 +655,6 @@ fn (w: mut BodyLowering)->turn(
         _ => panic("a lowering frame waiting for a value ran without one")
     }
     return null
-}
-
-fn lane_repr(v: ?ValueId) ?Repr {
-    if v == null {
-        return null
-    }
-    return Repr.Lane{ value: v }
 }
 
 /// Hand `v` to the frame waiting for it; it may finish a value of its own.
@@ -717,17 +723,16 @@ fn (w: mut BodyLowering)->resume(
             return Repr.Lane{ value: out }
         }
         LowerFrame.Call => {
-            w.operands->push(try v.lane())
-            let out: ?ValueId = try w->call_turn(
-                b,
+            let operand: ValueId = try w->call_operand(
+                m,
                 body,
-                mut cursor,
-                frame.call,
-                frame.next,
-                frame.base,
+                frame.call.site,
+                frame.next - 1,
+                v,
                 plan,
             )
-            return lane_repr(out)
+            w.operands->push(operand)
+            return try w->call_turn(b, body, mut cursor, frame.call, frame.next, frame.base, plan)
         }
         LowerFrame.Discard => {}
         LowerFrame.Field => {
@@ -738,6 +743,7 @@ fn (w: mut BodyLowering)->resume(
                 plan,
                 frame.occurrence,
                 frame.index,
+                frame.arm,
                 frame.place,
                 v,
             )
@@ -751,6 +757,7 @@ fn (w: mut BodyLowering)->resume(
                 LowerFrame.Record{
                     occurrence: frame.occurrence,
                     fields: frame.fields,
+                    arm: frame.arm,
                     next: frame.next + 1,
                     base: frame.base,
                 },
@@ -794,6 +801,10 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.Call => {
+            try w->call(m, body, mut cursor, at, node.kind.call, plan, targets)
+            return null
+        }
         checked::ExprKind.Local => {
             if layout == null {
                 return Form.Layout.unsupported()
@@ -806,10 +817,16 @@ fn (w: mut BodyLowering)->expression(
             if layout == null {
                 return Form.Layout.unsupported()
             }
-            if node.kind.arm != null {
-                return Form.Aggregate.unsupported()
+            let key: ?checked::ArmId = node.kind.arm
+            let arm: ?u32
+            if key == null {
+                arm = null
+            } else {
+                arm = b.arm(key).index
             }
-            w.frames->push(LowerFrame.Field{ occurrence: at, index: node.kind.index, place: place })
+            w.frames->push(
+                LowerFrame.Field{ occurrence: at, index: node.kind.index, arm: arm, place: place },
+            )
             // A lane or a home of a member reads its own bytes where they
             // lie: copying the whole record first would copy every member.
             var in_place: bool = false
@@ -832,6 +849,19 @@ fn (w: mut BodyLowering)->expression(
                 LowerFrame.Record{
                     occurrence: at,
                     fields: node.kind.fields,
+                    arm: null,
+                    next: 0,
+                    base: u32(w.fields.len()),
+                },
+            )
+            return null
+        }
+        checked::ExprKind.Variant => {
+            w.frames->push(
+                LowerFrame.Record{
+                    occurrence: at,
+                    fields: node.kind.fields,
+                    arm: node.kind.index,
                     next: 0,
                     base: u32(w.fields.len()),
                 },
@@ -899,10 +929,6 @@ fn (w: mut BodyLowering)->expression(
             w->unary_turn(at, Unary.Bits, lane, node.kind.operand)
             return null
         }
-        checked::ExprKind.Call => {
-            try w->call(b, body, mut cursor, at, node.kind.call, targets)
-            return null
-        }
         _ => return Form.Expression.unsupported()
     }
     try w->finish_expression(b, body, mut cursor, at, plan)
@@ -948,112 +974,6 @@ fn (w: mut BodyLowering)->finish_expression(
     try cursor->finish(b, body, at)
 }
 
-/// Start a direct call: `value` is its expression occurrence, already taken,
-/// or null for a call statement.
-fn (w: mut BodyLowering)->call(
-    b: checked::Bodies,
-    body: Lowered,
-    cursor: mut Cursor,
-    value: ?checked::OccId,
-    c: checked::Call,
-    targets: CallTargets,
-) !LowerFault {
-    let site: checked::OccId = try cursor->take(b, body, checked::Role.Call)
-    if c.through != null || c.reversed {
-        return Form.Call.unsupported()
-    }
-    let target: ?CallTarget = targets.get(c.func)
-    if target == null {
-        return Form.Call.unsupported()
-    }
-    if value != null && target.result == null {
-        return Form.Call.unsupported()
-    }
-    let turn = CallTurn{ value: value, site: site, target: target, args: c.args, loc: c.loc }
-    w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: u32(w.operands.len()) })
-}
-
-/// The next turn of a call: lower operand `next`, or, with every operand on
-/// the operand stack, the call itself. Returns the call's value when it
-/// stands in an expression.
-fn (w: mut BodyLowering)->call_turn(
-    b: checked::Bodies,
-    body: Lowered,
-    cursor: mut Cursor,
-    c: CallTurn,
-    next: u32,
-    base: u32,
-    plan: BodyPlan,
-) ?ValueId!LowerFault {
-    let args: []checked::ExprId = b.item_run(c.args)
-    if usize(next) < args.len() {
-        // A by-value operand of a scalar formal: one lane, no item run,
-        // write-back or borrow that outlives the call.
-        let rows: []checked::Boundary = b.fact_rows().boundaries_at(body.facts, c.site)
-        if usize(next) >= rows.len() || rows[usize(next)].ordinal != next {
-            return LowerFault.BadFacts
-        }
-        let row: checked::Boundary = rows[usize(next)]
-        if (
-            row.role != checked::BoundaryRole.Argument
-            || row.items != null
-            || row.write_back
-            || row.copied_at_turn
-            || row.borrow_result != null
-            || row.borrow_group != null
-            || row.input.index != cursor.next
-        ) {
-            return Form.CallOperand.unsupported()
-        }
-        w.frames->push(LowerFrame.Call{ call: c, next: next + 1, base: base })
-        w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: false })
-        return null
-    }
-    try w->actions(b, body, c.site, checked::PointRole.CallInvoke, plan, null)
-    try cursor->finish(b, body, c.site)
-    let operands: []ValueId = w.operands[usize(base)..<w.operands.len()]
-    let result: ?Lane = c.target.result
-    var out: ?ValueId = null
-    if c.target.sqrt {
-        if result == null || operands.len() != 1 {
-            return LowerFault.BadPlan
-        }
-        out = w.graph->emit(result, Op.FloatSqrt{ value: operands[0] })
-    } else {
-        let values: Run<ValueId> = w.payloads->add_values(operands)
-        let loc: ?checked::LocId = c.loc
-        let site: ?SiteId
-        if loc != null {
-            site = w->site(b, b.loc(loc))
-        } else {
-            site = null
-        }
-        let call: CallId = w.payloads->add_call(
-            CallRow{ callee: c.target.entry, args: values, site: site, .. },
-        )
-        if result != null {
-            out = w.graph->emit(result, Op.Call{ call: call })
-        } else {
-            w.graph->effect(Op.Call{ call: call })
-        }
-    }
-    w.operands->keep_first(usize(base))
-    try w->actions(b, body, c.site, checked::PointRole.CallReturn, plan, null)
-    if result == null {
-        // A call that returns nothing acquires its unit at the call itself.
-        try w->actions(b, body, c.site, checked::PointRole.Acquisition, plan, null)
-    }
-    let value: ?checked::OccId = c.value
-    if value == null {
-        return null
-    }
-    try w->finish_expression(b, body, mut cursor, value, plan)
-    return out
-}
-
-/// An assignment to a scalar binding. A plain store evaluates its value
-/// first; a compound update reads the old value first.
-
 /// One statement whose occurrence `at` was just taken: it pushes its turns,
 /// or finishes at once.
 fn (w: mut BodyLowering)->statement(
@@ -1067,7 +987,7 @@ fn (w: mut BodyLowering)->statement(
 ) !LowerFault {
     let b: checked::Bodies = m.bodies
     match stmt {
-        checked::Stmt.Call => try w->call(b, body, mut cursor, null, stmt.call, targets)
+        checked::Stmt.Call => try w->call(m, body, mut cursor, null, stmt.call, plan, targets)
         checked::Stmt.Eval => {
             w.frames->push(LowerFrame.Discard)
             w.frames->push(LowerFrame.Expr{ expr: stmt.value, place: false })
@@ -1156,6 +1076,9 @@ fn (w: mut BodyLowering)->actions_at(
             next = link.parent
         }
         try w->run_actions(b, body, b.fact_rows().action_run(body.facts, row.after), plan, at)
+        if role == checked::PointRole.ExpressionEnd && w.call_homes.len() != 0 {
+            try w->end_call_homes(b, body, site)
+        }
         return
     }
 }

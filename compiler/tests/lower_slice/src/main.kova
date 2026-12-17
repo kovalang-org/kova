@@ -17,8 +17,8 @@ fn main(args: []String, io: std::Io) !std::IoError {
 
 /// `lower_slice receipt DIR...`: each `DIR` holds one accepted capture's
 /// `core-0.ksc`, `graphs.tsv` and `graphs.rows`. Every pre-optimisation
-/// frame of lane 0 is counted once: equal, different, failed, skipped with
-/// its reason, or unmatched; the receipt fails unless none differs, failed
+/// frame of lane 0 is counted once: equal, matched with recorded inputs,
+/// differing, failed, skipped with its reason, or unmatched. The receipt fails unless none differs, failed
 /// or is unmatched. `lower_slice walk DIR...` lowers without comparing.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 3 || (args[1] != "walk" && args[1] != "receipt") {
@@ -27,14 +27,42 @@ fn replay(args: []String, io: std::Io) !std::IoError {
     let receipt: bool = args[1] == "receipt"
     var lower = core::BodyLowering.new()
     var cleanup = Cleanup{ plan: core::Plan.new(), lower: core::CleanupLowering.new() }
+    var entries = EntryInputs{ plan: core::Plan.new(), .. }
     var total = Tally{ .. }
+    var required = Map<String, u32>.new()
+    var missing_witness = false
     for dir in args[2..] {
+        if dir.starts_with("--require=") {
+            if !receipt || required.len() != 0 {
+                panic("--require must precede one capture in receipt mode")
+            }
+            for name in dir[10..].split(",") {
+                required->put(name.clone(), 0)
+            }
+            continue
+        }
         var tally = Tally{ .. }
-        try one(mut lower, mut cleanup, dir, receipt, mut tally, io)
+        try one(mut lower, mut cleanup, mut entries, dir, receipt, mut required, mut tally, io)
+        for row in required.entries() {
+            if row.value != 1 {
+                missing_witness = true
+                try stdout::print(
+                    "${dir}: required witness ${row.key} matched ${row.value} times\n",
+                    io,
+                )
+            }
+        }
+        required->clear()
         try stdout::print("${dir}: ${tally.line()}\n", io)
         total->add(tally)
     }
+    if required.len() != 0 {
+        panic("--require needs a capture directory")
+    }
     try stdout::print("total: ${total.line()}\n", io)
+    if missing_witness {
+        panic("one or more required witnesses did not compare exactly once")
+    }
     if receipt && total.differ + total.failed + total.unmatched != 0 {
         panic("receipt differs: ${total.differ + total.failed + total.unmatched} differing, failed or unmatched")
     }
@@ -49,6 +77,7 @@ fn load(path: String, io: std::Io) String!std::IoError {
 struct Tally {
     frames: usize = 0,
     equal: usize = 0,
+    recorded: usize = 0,
     differ: usize = 0,
     /// Lowering refused a body it should take: a fault on recorded input.
     failed: usize = 0,
@@ -61,7 +90,8 @@ struct Reason {
     count: usize,
 }
 
-fn (t: mut Tally)->skip(why: String) {
+fn (t: mut Tally)->skip(where: String, why: String, io: std::Io) !std::IoError {
+    try stdout::print("${where} skipped: ${why}\n", io)
     for k in 0..<t.skipped.len() {
         if t.skipped[k].why == why {
             t.skipped[k].count += 1
@@ -80,7 +110,7 @@ fn (t: Tally).skips() usize {
 }
 
 fn (t: Tally).line() String {
-    var out = "${t.frames} pre-opt frames: ${t.equal} equal, ${t.differ} differ, ${t.failed} failed, ${t.unmatched} unmatched, ${t.skips()} skipped"
+    var out = "${t.frames} pre-opt frames: ${t.equal} equal, ${t.recorded} matched with recorded inputs, ${t.skips()} skipped, ${t.differ} differing, ${t.unmatched} unmatched, ${t.failed} failed"
     if t.skipped.len() != 0 {
         out->append(" (")
         for k, r in t.skipped {
@@ -97,6 +127,7 @@ fn (t: Tally).line() String {
 fn (t: mut Tally)->add(other: Tally) {
     t.frames += other.frames
     t.equal += other.equal
+    t.recorded += other.recorded
     t.differ += other.differ
     t.failed += other.failed
     t.unmatched += other.unmatched
@@ -120,11 +151,21 @@ fn (t: mut Tally)->add(other: Tally) {
 struct Frame {
     ordinal: u32,
     key: ?String,
-    /// The frame lowers the body itself, not a variant of it.
-    base: bool,
+    /// The graph variant; `base` lowers the body itself.
+    variant: String,
+    /// A lexical closure has a body key but no ordinary function slot.
+    closure: bool = false,
     /// A generated entry's scope and name.
     scope: String = "",
     name: String = "",
+}
+
+fn (f: Frame).label(dir: String) String {
+    let key: ?String = f.key
+    if key == null {
+        return "${dir}: ${f.scope}/${f.name} frame ${f.ordinal}"
+    }
+    return "${dir}: ${key} (${f.variant}) frame ${f.ordinal}"
 }
 
 /// A recorded internal name's half: its bytes from hex.
@@ -166,11 +207,99 @@ fn key_text(cols: []String, at: usize) String {
     return out
 }
 
+/// Entry information is from Plan for the whole admitted image, or from
+/// the recording for an image that still needs an unported planning form.
+struct EntryInputs {
+    plan: core::Plan,
+    admitted: bool = false,
+    recorded: Map<String, u32> = Map<String, u32>.new(),
+    prototypes: Map<u32, core::PlanEntry> = Map<u32, core::PlanEntry>.new(),
+}
+
+fn (e: mut EntryInputs)->prepare(m: checked::Module, o: seam::OptionsRow, warm: bool) ?String {
+    e.recorded->clear()
+    e.prototypes->clear()
+    e.admitted = false
+    var settings: core::PlanSettings = plan_settings(o)
+    settings.summaries = warm
+    if o.action == 2 || !o.program {
+        let init: !core::PlanFault = e.plan->plan_cleanups(m, settings, [])
+        if init.error != null {
+            panic("could not prepare image layouts")
+        }
+        return core::PlanForm.ImageKind.text()
+    }
+    let made: !core::PlanFault = e.plan->program(m, settings)
+    if made.error != null {
+        match made.error {
+            core::PlanFault.Unported => return made.error.form.text()
+            core::PlanFault.BadImage => {
+                panic("the checked image contradicts itself during planning")
+            }
+        }
+    }
+    let gaps: []core::PlanGap = e.plan.gap_rows()
+    if gaps.len() != 0 {
+        panic("planning found a gap in the recorded build: ${gaps[0].reason.text()}")
+    }
+    e.admitted = true
+    return null
+}
+
+fn (e: EntryInputs).planned(slot: u32) ?core::PlanEntry {
+    if !e.admitted {
+        return e.prototypes.get(slot)
+    }
+    let at: ?u32 = e.plan.entry_of(slot)
+    if at == null {
+        return null
+    }
+    return e.plan.entry_rows()[usize(at)]
+}
+
+/// Recover a written entry's ABI without using its recorded lanes, even when
+/// an unrelated body prevented image planning from completing.
+fn (e: mut EntryInputs)->prototype(
+    m: checked::Module,
+    f: checked::Function,
+    slot: u32,
+    transport: bool,
+) {
+    let body: checked::Body = m.bodies.body(f.body)
+    let id: ?checked::FactsId = body.facts
+    if id == null || f.runtime != null {
+        return
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let facts: checked::Facts = rows.facts(id)
+    let template: checked::Template = rows.template(facts.template)
+    let abi: core::PlanEntry!core::PlanFault = e.plan->written_prototype(
+        m,
+        slot,
+        facts,
+        template,
+        f.ret ?? checked::VOID,
+        transport,
+    )
+    if abi.error != null {
+        match abi.error {
+            core::PlanFault.BadImage => {
+                panic("bad checked signature for ${String.over(m.text(f.name))}")
+            }
+            _ => {}
+        }
+        return
+    }
+    e.prototypes->put(slot, abi)
+}
+
 fn one(
     lower: mut core::BodyLowering,
     cleanup: mut Cleanup,
+    entries: mut EntryInputs,
     dir: String,
     receipt: bool,
+    required: mut Map<String, u32>,
     tally: mut Tally,
     io: std::Io,
 ) !std::IoError {
@@ -183,29 +312,59 @@ fn one(
     }
     let image: seam::CheckedImage = own read
     let m: checked::Module = image.module
-    // `KOVA_SLICE_VERBOSE` names each body skipped for a form lowering refuses.
-    let verbose: bool = env::get("KOVA_SLICE_VERBOSE", io) != null
     let index: String = try load("${dir}/graphs.tsv", io)
     let rows: String = try load("${dir}/graphs.rows", io)
-    // Plan's entry ordinals by body key, and lane 0's pre-opt frames in order.
-    var entries = Map<String, u32>.new()
+    let warm_path: String = "${dir}/warm-0.ksw"
+    let warm: bool = try fs::stat(warm_path, io) != null
+    let summaries: Set<String> = try summary_keys(warm_path, warm, io)
+    let reason: ?String = entries->prepare(m, options, warm)
+    if reason != null {
+        try stdout::print("${dir}: using recorded entries; planning still needs ${reason}\n", io)
+    }
+    // Lane 0's pre-opt frames in order. Only a fallback image reads entry rows.
     var frames = List<Frame>.new()
+    var binary = Set<u32>.new()
+    for ordinal in core::pre_opt_ordinals(rows, 0) {
+        if binary.contains(ordinal) {
+            panic("${dir}: repeated binary pre-opt frame ${ordinal}")
+        }
+        binary->add(ordinal)
+    }
+    var keyed = Set<String>.new()
+    var transported = Set<String>.new()
     for line in index.lines() {
-        if line.starts_with("entry\t0\t") {
+        if !entries.admitted && line.starts_with("entry\t0\t") {
             let cols: List<String> = fields(line)
             if cols.len() >= 12 && cols[10] == "base" {
                 let ordinal: ?u32 = u32.parse(cols[3])
-                if ordinal != null {
-                    entries->put(key_text(cols[0..], 4), ordinal)
+                let key: String = key_text(cols[0..], 4)
+                if ordinal == null || entries.recorded.get(key) != null {
+                    panic("${dir}: invalid or repeated base entry ${key}")
                 }
+                entries.recorded->put(own key, ordinal)
             }
         } else if line.starts_with("graph\t0\t") {
             let cols: List<String> = fields(line)
-            if cols.len() >= 12 && cols[10] == "pre-opt" {
+            if cols.len() < 12 {
+                panic("${dir}: truncated graph row")
+            }
+            if cols[10] == "transport" {
+                transported->add("${key_text(cols[0..], 3)}\t${cols[9]}")
+            }
+            if cols[10] == "pre-opt" {
+                let full: String = "${key_text(cols[0..], 3)}\t${cols[9]}"
                 let ordinal: ?u32 = u32.parse(cols[2])
                 if ordinal == null {
                     panic("invalid graph row in ${dir}/graphs.tsv")
                 }
+                if keyed.contains(full) || !binary.contains(ordinal) {
+                    tally.unmatched += 1
+                    tally.frames += 1
+                    try stdout::print("${dir}: ${full} frame ${ordinal} absent or repeated\n", io)
+                    continue
+                }
+                keyed->add(own full)
+                binary->remove(ordinal)
                 if cols[7] == "generated" {
                     var scope: String = ""
                     var name: String = ""
@@ -220,58 +379,171 @@ fn one(
                         Frame{
                             ordinal: ordinal,
                             key: null,
-                            base: true,
+                            variant: cols[9].clone(),
                             scope: own scope,
                             name: own name,
+                            ..
                         },
                     )
                 } else {
                     let key: String = key_text(cols[0..], 3)
                     frames->push(
-                        Frame{ ordinal: ordinal, key: own key, base: cols[9] == "base", .. },
+                        Frame{
+                            ordinal: ordinal,
+                            key: own key,
+                            variant: cols[9].clone(),
+                            closure: cols[7].starts_with("closure/"),
+                            ..
+                        },
                     )
                 }
             }
         }
     }
+    for ordinal in binary.items() {
+        tally.unmatched += 1
+        tally.frames += 1
+        try stdout::print("${dir}: binary frame ${ordinal} has no pre-opt graph row\n", io)
+    }
+    if tally.unmatched != 0 {
+        return
+    }
     // The checked functions by body key, and what a call to each lowers to.
     let prefix: u32 = image_prefix(m)
     var by_key = Map<String, u32>.new()
     var targets = core::CallTargets.new()
+    var types = core::Types.new()
+    let transport: bool = plan_settings(options).transport
     for i, f in m.function_rows() {
-        add_function(m, f, prefix + u32(i), entries, mut by_key, mut targets)
+        add_function(
+            m,
+            f,
+            prefix + u32(i),
+            mut entries,
+            mut by_key,
+            mut targets,
+            mut types,
+            transport,
+        )
     }
     for row in m.prefix_function_rows() {
-        add_function(m, row.function, row.slot, entries, mut by_key, mut targets)
+        add_function(
+            m,
+            row.function,
+            row.slot,
+            mut entries,
+            mut by_key,
+            mut targets,
+            mut types,
+            transport,
+        )
     }
-    let owners: List<core::EmptyOwnerLayout> = held_owners(m, index)
-    let book: Book = replay_book(mut cleanup.plan, m, options, index)
+    let book: Book
+    let cleanup_plan: core::Plan
+    if entries.admitted {
+        cleanup_plan = entries.plan
+        book = planned_book(cleanup_plan)
+    } else {
+        book = replay_book(mut cleanup.plan, m, options, index)
+        cleanup_plan = cleanup.plan
+    }
+    let owners: List<core::EmptyOwnerLayout> = held_owners(m, cleanup_plan.cleanup, book.runner)
     var saw_cleanup = false
     for frame in frames {
         tally.frames += 1
         let key: ?String = frame.key
+        let what: String = frame.label(dir)
         if key == null && frame.scope == core::CLEANUP_SCOPE {
             saw_cleanup = true
-            try cleanup->one_cleanup(m, book, targets, rows, frame, receipt, mut tally, dir, io)
+            try one_cleanup(
+                mut cleanup.lower,
+                cleanup_plan,
+                m,
+                book,
+                targets,
+                rows,
+                frame,
+                receipt,
+                mut tally,
+                what,
+                io,
+            )
+            continue
+        }
+        if key == null && frame.scope == core::DISPLAY_SCOPE {
+            try one_display(
+                mut lower,
+                m,
+                entries,
+                targets,
+                options,
+                rows,
+                frame,
+                receipt,
+                mut required,
+                mut tally,
+                what,
+                io,
+            )
             continue
         }
         if key == null {
-            tally->skip("generated entries other than cleanup (no checked body)")
+            try tally->skip(
+                what,
+                "generated entries other than cleanup and display (no checked body)",
+                io,
+            )
             continue
         }
-        if !frame.base {
-            tally->skip("variants of a body")
+        if frame.variant != "base" {
+            try tally->skip(what, "variants of a body", io)
+            continue
+        }
+        if summaries.contains(key) {
+            try tally->skip(what, "body backed by a warm summary (materialization not ported)", io)
+            continue
+        }
+        if frame.closure {
+            try tally->skip(what, "lexical closure entries (lowering not ported)", io)
             continue
         }
         let slot: ?u32 = by_key.get(key)
         if slot == null {
-            tally->skip("bodies of the installed std prefix (no row in the image)")
+            if !key.starts_with("737464\t") {
+                tally.unmatched += 1
+                try stdout::print("${what} has no checked body row\n", io)
+            } else {
+                try tally->skip(
+                    what,
+                    "bodies of the installed std prefix (no row in the image)",
+                    io,
+                )
+            }
             continue
         }
         let f: checked::Function = function_at(m, prefix, slot)
+        let planned: ?core::PlanEntry = entries.planned(slot)
+        let shape: ?u32
+        if planned == null {
+            shape = null
+        } else {
+            shape = planned.shape
+        }
+        if entries.admitted && shape == null {
+            tally.failed += 1
+            try stdout::print(
+                "${what}: ${String.over(m.text(f.name))} has a frame but no entry shape in Plan\n",
+                io,
+            )
+            continue
+        }
+        if shape != null && entries.plan.transports(shape) {
+            try tally->skip(what, "entry's Plan prototype carries a home in lanes", io)
+            continue
+        }
         if f.iterator_ {
             // A producer's entry takes its consumer's code and context too.
-            tally->skip("iterator bodies (producer entries not ported)")
+            try tally->skip(what, "iterator bodies (producer entries not ported)", io)
             continue
         }
         // A recipe entry's body is Plan's, not its declaration's.
@@ -279,12 +551,20 @@ fn one(
         let lowered: !core::LowerFault
         let sig: core::Signature
         if recipe != null {
-            let entry: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
-            if entry == null {
-                tally->skip(
+            let supported: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
+            if supported == null {
+                try tally->skip(
+                    what,
                     "vector intrinsics and results not in one lane (recipe bodies not ported)",
+                    io,
                 )
                 continue
+            }
+            let entry: core::RecipeEntry
+            if shape != null {
+                entry = plan_recipe_entry(entries.plan, shape)
+            } else {
+                entry = own supported
             }
             sig = core::Signature{ inputs: u32(entry.inputs.len()), result: entry.result }
             lowered = lower->lower_recipe(
@@ -295,21 +575,20 @@ fn one(
         } else {
             if f.runtime != null {
                 // Plan has no recipe for it: an entry gap, never lowered.
-                tally->skip("runtime-bound std functions without a recipe")
+                try tally->skip(what, "runtime-bound std functions without a recipe", io)
                 continue
             }
-            let plan: ?core::BodyPlan = body_plan(m, f, options, owners)
-            if plan == null {
-                tally->skip("results that are not one scalar lane")
+            if planned == null || shape == null {
+                try tally->skip(what, "written entry without a supported checked ABI", io)
                 continue
             }
-            // Lane transport passes a small home in lanes, which this
-            // stand-in does not derive: such an entry's recorded lanes differ.
-            let recorded: ?core::RecordedEntry = core::recorded_entry(rows, 0, frame.ordinal)
-            if recorded != null && recorded.inputs != plan.inputs {
-                tally->skip("entries whose homes travel in lanes")
+            let entry: core::RecipeEntry = plan_recipe_entry(entries.plan, shape)
+            let home: ?checked::ValueType = result_home(m, f, planned, mut types)
+            if (planned.result_home && home == null) || f.place != checked::ResultPlace.None {
+                try tally->skip(what, "result home is not a supported plain value", io)
                 continue
             }
+            let plan: core::BodyPlan = body_plan(m, f, options, owners, own entry, home)
             sig = core::Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
             lowered = lower->lower(m, f.body, plan, targets)
         }
@@ -317,31 +596,32 @@ fn one(
             match lowered.error {
                 core::LowerFault.Unsupported => {
                     let why: String = "bodies with ${lowered.error.form.text()} (lowering not ported)"
-                    if verbose {
-                        try stdout::print(
-                            "${dir}: ${String.over(m.text(f.name))} skipped: ${why}\n",
-                            io,
-                        )
-                    }
-                    tally->skip(why)
-                    continue
+                    try tally->skip(what, why, io)
                 }
                 _ => {
                     tally.failed += 1
                     try stdout::print(
-                        "${dir}: ${String.over(m.text(f.name))} FAILED: ${lowered.error}\n",
+                        "${what}: ${String.over(m.text(f.name))} FAILED: ${lowered.error}\n",
                         io,
                     )
-                    continue
                 }
             }
+            continue
         }
         if !lower.has_graph() {
-            tally->skip("bodies without facts")
+            tally.failed += 1
+            try stdout::print("${what}: pre-opt body has no lowered graph\n", io)
             continue
         }
         if !receipt {
-            tally.equal += 0
+            continue
+        }
+        if transported.contains("${key}\t${frame.variant}") {
+            try tally->skip(
+                what,
+                "recorded lane transport rewrote this graph's entry or a call",
+                io,
+            )
             continue
         }
         let graph: core::Graph = lower.verified_graph()
@@ -354,8 +634,10 @@ fn one(
             lower.payload_rows(),
             lower.verified_index(),
         )
-        let what: String = "${dir}: ${String.over(m.text(f.name))} frame ${frame.ordinal}"
-        try tally->compared(compared, what, io)
+        let recorded: bool = !entries.admitted && lower.payload_rows().has_calls()
+        if try tally->compared(compared, what, recorded, io) {
+            matched(mut required, String.over(m.text(f.name)))
+        }
     }
     if receipt && !saw_cleanup {
         if book.failed != null {
@@ -367,12 +649,108 @@ fn one(
     }
 }
 
+fn matched(required: mut Map<String, u32>, name: String) {
+    let count: ?u32 = required.get(name)
+    if count != null {
+        required->put(name.clone(), count + 1)
+    }
+}
+
+/// Read only the keys of warm sources. Those bodies must be materialized
+/// from the summary and declarations, not lowered from their KSC stubs.
+fn summary_keys(path: String, warm: bool, io: std::Io) Set<String>!std::IoError {
+    var keys = Set<String>.new()
+    if !warm {
+        return keys
+    }
+    let open: seam::Fixture!seam::WireError = seam::Fixture.open(try load(path, io), "KSW\x03")
+    if open.error != null {
+        panic("invalid warm fixture ${path}")
+    }
+    let count: usize!seam::WireError = open.rows(0)
+    if count.error != null {
+        panic("invalid warm source section in ${path}")
+    }
+    for k in 0..<count {
+        let row: []u8!seam::WireError = open.row(0, 0x748b81db212146b0, k)
+        if row.error != null {
+            panic("invalid warm source row in ${path}")
+        }
+        var c = seam::Cursor{ .. }
+        let key: []u8!seam::WireError = c->text(row)
+        if key.error != null {
+            panic("invalid warm source key in ${path}")
+        }
+        keys->add(String.over(key).clone())
+    }
+    return keys
+}
+
+/// Lower a generated display using the recipe Plan discovered. Even a plan
+/// that later declines the image can have discovered this explicit recipe.
+fn one_display(
+    lower: mut core::BodyLowering,
+    m: checked::Module,
+    entries: EntryInputs,
+    targets: core::CallTargets,
+    options: seam::OptionsRow,
+    rows: String,
+    frame: Frame,
+    receipt: bool,
+    required: mut Map<String, u32>,
+    tally: mut Tally,
+    what: String,
+    io: std::Io,
+) !std::IoError {
+    for entry in entries.plan.display.entry_rows() {
+        if entry.name != frame.name {
+            continue
+        }
+        let lowered: !core::LowerFault = lower->lower_display(
+            m,
+            entries.plan,
+            entry,
+            targets,
+            options.sanitizer,
+        )
+        if lowered.error != null {
+            match lowered.error {
+                core::LowerFault.Unsupported => {
+                    try tally->skip(what, "display with ${lowered.error.form.text()}", io)
+                }
+                _ => {
+                    tally.failed += 1
+                    try stdout::print("${what} FAILED: ${lowered.error}\n", io)
+                }
+            }
+            return
+        }
+        if receipt {
+            let compared: core::FrameComparison = core::compare_frame(
+                rows,
+                0,
+                frame.ordinal,
+                lower.verified_graph(),
+                core::display_signature(),
+                lower.payload_rows(),
+                lower.verified_index(),
+            )
+            if try tally->compared(compared, what, !entries.admitted, io) {
+                matched(mut required, "${frame.scope}/${frame.name}")
+            }
+        }
+        return
+    }
+    try tally->skip(what, "display recipes not reached by planning", io)
+}
+
 /// Count a compared frame, naming it as `what` where it isn't equal.
 fn (tally: mut Tally)->compared(
     compared: core::FrameComparison,
     what: String,
+    recorded: bool,
     io: std::Io,
-) !std::IoError {
+) bool!std::IoError {
     if !compared.found {
         tally.unmatched += 1
         try stdout::print("${what} UNMATCHED\n", io)
@@ -385,8 +763,14 @@ fn (tally: mut Tally)->compared(
         }
         try stdout::print("${what} DIFFERS at byte ${compared.first} of ${compared.bytes}\n", io)
     } else {
-        tally.equal += 1
+        if recorded {
+            tally.recorded += 1
+        } else {
+            tally.equal += 1
+        }
+        return true
     }
+    return false
 }
 
 /// The cleanup entries' work area: the plan that books an image's cleanup
@@ -405,8 +789,22 @@ struct Book {
     differs: ?String = null,
     /// The runner's entry ordinal.
     runner: ?u32 = null,
-    /// The recorded cleanup entries' ordinals, by name.
+    recorded: bool = false,
+    /// The cleanup entries' ordinals, by name.
     entries: Map<String, u32> = Map<String, u32>.new(),
+}
+
+fn planned_book(plan: core::Plan) Book {
+    var book = Book{ runner: plan.cleanup_runner(), .. }
+    let runner: ?u32 = book.runner
+    if runner != null {
+        book.entries->put("run", runner)
+        book.entries->put("push", runner + 1)
+        for k, step in plan.cleanup.step_rows() {
+            book.entries->put(step.name.clone(), runner + 2 + u32(k))
+        }
+    }
+    return book
 }
 
 /// Plan's cleanup book for `m`, from the recorded recipe rows: the type of
@@ -421,7 +819,7 @@ fn replay_book(
     options: seam::OptionsRow,
     index: String,
 ) Book {
-    var book = Book{ .. }
+    var book = Book{ recorded: true, .. }
     let scope: String = "(\"core cleanup\",\""
     var recorded = List<String>.new()
     for line in index.lines() {
@@ -518,7 +916,9 @@ fn plan_settings(o: seam::OptionsRow) core::PlanSettings {
 }
 
 /// A cleanup entry's frame: lowered from the replayed book and compared.
-fn (cleanup: mut Cleanup)->one_cleanup(
+fn one_cleanup(
+    lower: mut core::CleanupLowering,
+    plan: core::Plan,
     m: checked::Module,
     book: Book,
     targets: core::CallTargets,
@@ -526,10 +926,9 @@ fn (cleanup: mut Cleanup)->one_cleanup(
     frame: Frame,
     receipt: bool,
     tally: mut Tally,
-    dir: String,
+    what: String,
     io: std::Io,
 ) !std::IoError {
-    let what: String = "${dir}: cleanup ${frame.name} frame ${frame.ordinal}"
     if book.failed != null {
         tally.failed += 1
         try stdout::print("${what} FAILED: ${book.failed}\n", io)
@@ -548,7 +947,7 @@ fn (cleanup: mut Cleanup)->one_cleanup(
         return
     }
     let k: u32 = ordinal - runner
-    let lowered: !core::LowerFault = cleanup.lower->lower(cleanup.plan, m, k, runner, targets)
+    let lowered: !core::LowerFault = lower->lower(plan, m, k, runner, targets)
     if lowered.error != null {
         tally.failed += 1
         try stdout::print("${what} FAILED: ${lowered.error}\n", io)
@@ -561,12 +960,12 @@ fn (cleanup: mut Cleanup)->one_cleanup(
         rows,
         0,
         frame.ordinal,
-        cleanup.lower.verified_graph(),
+        lower.verified_graph(),
         core::cleanup_signature(k),
-        cleanup.lower.payload_rows(),
-        cleanup.lower.verified_index(),
+        lower.payload_rows(),
+        lower.verified_index(),
     )
-    try tally->compared(compared, what, io)
+    try tally->compared(compared, what, book.recorded, io)
 }
 
 /// The image's planning options, read apart so the file's bytes are held
@@ -608,28 +1007,57 @@ fn add_function(
     m: checked::Module,
     f: checked::Function,
     slot: u32,
-    entries: Map<String, u32>,
+    entries: mut EntryInputs,
     by_key: mut Map<String, u32>,
     targets: mut core::CallTargets,
+    types: mut core::Types,
+    transport: bool,
 ) {
     let key: ?checked::BodyKey = f.key
+    let text: String
     if key == null {
-        return
+        text = ""
+    } else {
+        text = String.over(m.text(key.text)).clone()
+        by_key->put(text.clone(), slot)
     }
-    let text: String = String.over(m.text(key.text)).clone()
-    let entry: ?u32 = entries.get(text)
-    by_key->put(text.clone(), slot)
+    let entry: ?u32
+    if entries.admitted {
+        entry = entries.plan.entry_of(slot)
+    } else {
+        entry = entries.recorded.get(text)
+    }
     if entry == null {
         return
     }
-    let ret: ?checked::Type = f.ret
-    if ret == null {
-        targets->put(slot, core::CallTarget{ entry: entry, result: null, .. })
-        return
+    if !entries.admitted {
+        entries->prototype(m, f, slot, transport)
     }
-    let lane: ?core::Lane = core::scalar_lane(ret)
-    if lane == null {
-        return
+    let planned: ?core::PlanEntry = entries.planned(slot)
+    let home: ?checked::ValueType = result_home(m, f, planned, mut types)
+    let lane: ?core::Lane
+    var transported: bool = false
+    if planned != null {
+        let shape: ?u32 = planned.shape
+        if (
+            shape == null
+            || (planned.result_home && home == null)
+            || f.place != checked::ResultPlace.None
+        ) {
+            return
+        }
+        lane = entries.plan.shapes.shape(shape).result
+        transported = entries.plan.transports(shape)
+    } else {
+        let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
+        if recipe == null {
+            return
+        }
+        let supported: ?core::RecipeEntry = core::recipe_entry(m, f, recipe)
+        if supported == null {
+            return
+        }
+        lane = supported.result
     }
     // Plan's math recipe for a float square root.
     let sqrt: bool = (
@@ -639,42 +1067,72 @@ fn add_function(
         && m.text(f.name) == "sqrt".bytes()
         && (lane == core::Lane.F32 || lane == core::Lane.F64)
     )
-    targets->put(slot, core::CallTarget{ entry: entry, result: lane, sqrt: sqrt })
+    targets->put(
+        slot,
+        core::CallTarget{
+            entry: entry,
+            result: lane,
+            result_home: home,
+            transported: transported,
+            sqrt: sqrt,
+        },
+    )
 }
 
-/// Plan's stand-in: the ordinary private entry passes each scalar formal in
-/// its lane and any other by its home's address, then the caller's site; a
-/// scalar result comes back in its lane.
+/// The plain record results this lowering takes. Both sides of a call use
+/// the same result type from the declaration and the checked signature.
+fn result_home(
+    m: checked::Module,
+    f: checked::Function,
+    planned: ?core::PlanEntry,
+    types: mut core::Types,
+) ?checked::ValueType {
+    let ret: ?checked::Type = f.ret
+    if (
+        planned == null
+        || !planned.result_home
+        || ret == null
+        || f.place != checked::ResultPlace.None
+    ) {
+        return null
+    }
+    let facts_id: ?checked::FactsId = m.bodies.body(f.body).facts
+    if facts_id == null {
+        return null
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let sig: checked::Signature = rows.template(rows.facts(facts_id).template).signature
+    let layout: ?core::Layout = types->layout(m, ret, sig.result.mode)
+    let decl: ?checked::TypeDecl = core::declaration(m, ret)
+    if layout == null || decl == null || decl.needs_drop || sig.result.mode != checked::Mode.Value {
+        return null
+    }
+    match layout {
+        core::Layout.Object => return checked::ValueType{ source: ret, mode: sig.result.mode }
+        _ => return null
+    }
+}
+
+/// The graph's entry parameters include one more lane than its calls: the
+/// inherited site. Both recipe and written bodies use this convention.
+fn plan_recipe_entry(p: core::Plan, id: u32) core::RecipeEntry {
+    let shape: core::Shape = p.shapes.shape(id)
+    var inputs: List<core::Lane> = p.shapes.param_lanes(shape).clone()
+    if !shape.foreign {
+        inputs->push(core::Lane.Ptr)
+    }
+    return core::RecipeEntry{ inputs: own inputs, result: shape.result }
+}
+
+/// The lowering settings and the same ABI the caller uses.
 fn body_plan(
     m: checked::Module,
     f: checked::Function,
     options: seam::OptionsRow,
     owners: []core::EmptyOwnerLayout,
-) ?core::BodyPlan {
-    let body: checked::Body = m.bodies.body(f.body)
-    if f.params > body.locals.count {
-        return null
-    }
-    var lanes = List<core::Lane>.new()
-    for local in m.bodies.local_run(body.locals)[0..<usize(f.params)] {
-        let lane: ?core::Lane = core::scalar_lane(local.type)
-        if lane == null {
-            lanes->push(core::Lane.Ptr)
-        } else {
-            lanes->push(lane)
-        }
-    }
-    lanes->push(core::Lane.Ptr)
-    let ret: ?checked::Type = f.ret
-    let result: ?core::Lane
-    if ret == null {
-        result = null
-    } else {
-        result = core::scalar_lane(ret)
-        if result == null {
-            return null
-        }
-    }
+    entry: own core::RecipeEntry,
+    home: ?checked::ValueType,
+) core::BodyPlan {
     let trace_name: ?String
     if f.in_std && !f.own_lines {
         trace_name = null
@@ -692,9 +1150,11 @@ fn body_plan(
             trace_name = "${String.over(m.text(owner))}.${String.over(m.text(f.name))}${twin}"
         }
     }
+    let result: ?core::Lane = entry.result
     return core::BodyPlan{
-        inputs: own lanes,
+        inputs: own entry.inputs,
         result: result,
+        result_home: home,
         empty_owners: owners.clone(),
         checked: options.checks,
         compact_copies: !options.release,
@@ -716,9 +1176,12 @@ fn body_plan(
 
 /// Records of the package with no fields but a cleanup to run, and the
 /// cleanup bindings Plan gave them.
-fn held_owners(m: checked::Module, index: String) List<core::EmptyOwnerLayout> {
+fn held_owners(
+    m: checked::Module,
+    book: core::DropBook,
+    runner: ?u32,
+) List<core::EmptyOwnerLayout> {
     var owners = List<core::EmptyOwnerLayout>.new()
-    let runner: ?u32 = binding(index, "(\"core cleanup\",\"run\")")
     let image: ?checked::Image = m.image
     if runner == null || image == null {
         return owners
@@ -727,12 +1190,8 @@ fn held_owners(m: checked::Module, index: String) List<core::EmptyOwnerLayout> {
         if !row.needs_drop || row.fields.count != 0 || row.variants != null {
             continue
         }
-        let name: []u8 = m.text(row.name)
-        let type_id: String = "NA0:${name.len()}:${String.over(name)}0:"
-        let step: ?u32 = binding(
-            index,
-            "(\"core cleanup\",\"drop.value.${type_id.len()}:${type_id}\")",
-        )
+        let source: checked::Type = checked::Type.of_named(image.prefix_types + u32(k))
+        let step: ?u32 = book.value_step(source)
         let layout: ?checked::Layout = row.layout
         if step != null {
             let alignment: u32
@@ -743,33 +1202,13 @@ fn held_owners(m: checked::Module, index: String) List<core::EmptyOwnerLayout> {
             }
             owners->push(
                 core::EmptyOwnerLayout{
-                    type: checked::Type.of_named(image.prefix_types + u32(k)),
+                    type: source,
                     align_bytes: alignment,
                     drop_runner: runner,
-                    drop_step: step,
+                    drop_step: runner + 2 + step,
                 },
             )
         }
     }
     return owners
-}
-
-/// The ordinal of a `graphs.tsv` binding row naming `name`.
-fn binding(index: String, name: String) ?u32 {
-    for line in index.lines() {
-        if !line.starts_with("binding\t0\t") {
-            continue
-        }
-        var field: usize = 0
-        for part in line.split("\t") {
-            if field == 3 && part.contains(",${name},") {
-                let open: String = part.trim_prefix("(")
-                for number in open.split(",") {
-                    return u32.parse(number)
-                }
-            }
-            field += 1
-        }
-    }
-    return null
 }

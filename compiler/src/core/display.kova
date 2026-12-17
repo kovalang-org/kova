@@ -1,0 +1,108 @@
+//! Generated display entries. They borrow the value to show and append to
+//! the caller's String; the original value remains owned by the caller.
+
+import kova_selfhost::checked
+
+const DISPLAY_INPUTS: [3]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr]
+
+pub fn display_signature() Signature {
+    return Signature{ inputs: u32(DISPLAY_INPUTS.len()), .. }
+}
+
+/// Lower a display which calls a written formatter. The operand order of
+/// the wrapper (output, input, inherited site) is not the formatter's.
+pub fn (w: mut BodyLowering)->lower_display(
+    m: checked::Module,
+    plan: Plan,
+    entry: DisplayEntry,
+    targets: CallTargets,
+    sanitizer: u8,
+) !LowerFault {
+    w->clear_job()
+    if sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    let step: ?DisplayStep = entry.step
+    if step == null {
+        return Form.Display.unsupported()
+    }
+    match step {
+        DisplayStep.Custom => {
+            let target: ?CallTarget = targets.get(step.function)
+            if target == null || target.result != null || target.result_home != null {
+                return Form.Call.unsupported()
+            }
+            if target.transported {
+                return Form.Transport.unsupported()
+            }
+            w.graph->start(DISPLAY_INPUTS[0..])
+            let out = ValueId{ index: 0 }
+            let input = ValueId{ index: 1 }
+            let self: ValueId = try w->display_operand(m, plan, entry.ty, step.formal, input)
+            let call: CallId = w.payloads->add_call(
+                CallRow{ callee: target.entry, args: w.payloads->add_values([self, out]), .. },
+            )
+            w.graph->effect(Op.Call{ call: call })
+            try w->finish_recipe(display_signature(), null)
+        }
+        _ => return Form.Display.unsupported()
+    }
+}
+
+fn (w: mut BodyLowering)->display_operand(
+    m: checked::Module,
+    plan: Plan,
+    shown: checked::ValueType,
+    formal: checked::ValueType,
+    input: ValueId,
+) ValueId!LowerFault {
+    let stored: ?ValueLayout!PlanFault = plan.value_layout(m, shown)
+    let layout: ?ValueLayout!PlanFault = plan.value_layout(m, formal)
+    if layout.error != null || stored.error != null || layout == null || stored == null {
+        // Display planning already checked both representations.
+        return LowerFault.BadPlan
+    }
+    let source: ValueId
+    match stored {
+        ValueLayout.Address => source = w->read(Lane.Ptr, input)
+        _ => source = input
+    }
+    match layout {
+        ValueLayout.Address => return input
+        ValueLayout.Lane => return w->read(layout.lane, source)
+        ValueLayout.Home => {
+            // Equal extents do not make copy views representation-compatible.
+            // Typed installation is needed for a view that normalizes fields.
+            if !plain_formatter_home(m, shown, formal) {
+                return Form.Display.unsupported()
+            }
+            // Unlike a detached argument snapshot, the incoming address
+            // belongs to the display's caller. A value formal takes a copy.
+            let extent = Extent{ size: u32(layout.size), alignment: u32(layout.alignment) }
+            let home: ValueId = w->reserve(formal, Layout.Object{ extent: extent })
+            try w->copy_object(m, home, source, formal.source, extent)
+            return home
+        }
+        _ => return Form.Display.unsupported()
+    }
+}
+
+/// A record made only of inline scalar lanes has the same bytes in a value
+/// and a read view. Other homes need typed installation, even when their
+/// size and alignment happen to agree.
+fn plain_formatter_home(
+    m: checked::Module,
+    shown: checked::ValueType,
+    formal: checked::ValueType,
+) bool {
+    let decl: ?checked::TypeDecl = declaration(m, formal.source)
+    if decl == null || decl.needs_drop || !field_wise(m, decl) || shown.source != formal.source {
+        return false
+    }
+    for field in m.field_run(decl.fields) {
+        if field.indirect_ || scalar_lane(field.type) == null {
+            return false
+        }
+    }
+    return true
+}
