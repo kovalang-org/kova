@@ -1,0 +1,295 @@
+//! Private linkage names of the native code a system link takes, apart from the C names a
+//! program's C reserves; the runtime keeps its own names.
+//!
+//! Checked names are logical names: changing their C spelling must not change sort keys,
+//! traversal or specialization IDs. Aliases apply only to compiler-owned names. A side file
+//! still uses the names its C header declares and the original foreign linkage symbols.
+
+import kova_selfhost::c_table
+import kova_selfhost::checked
+
+/// Each `kova_` spelling the program's C takes, gathered before the namespace is fixed.
+pub struct Reserved {
+    names: Set<String> = Set<String>.new(),
+}
+
+/// The names generated code avoids: each reserved spelling is written under `prefix`.
+pub struct Namespace {
+    names: Set<String> = Set<String>.new(),
+    prefix: String = "",
+}
+
+/// Reserves `spelling` where it is a `kova_` identifier. The symbols of a separately
+/// compiled C object come here too: it shares the linker's namespace, not the C identifier
+/// namespace, so its weak symbols and undefined references count as well, as either could
+/// otherwise bind silently to a generated definition.
+pub fn (r: mut Reserved)->add(spelling: []u8) {
+    if !String.over(spelling).starts_with("kova_") {
+        return
+    }
+    for b in spelling {
+        if !ident(b) {
+            return
+        }
+    }
+    let s = String.over(spelling)
+    if !r.names.contains(s) {
+        r.names->add(s.clone())
+    }
+}
+
+/// The spellings `m` and the C tables of `headers`, those of its headers the build compiles
+/// side files of, hold: each header-exported function's name, and each name of a table, its
+/// functions' symbols and its tags.
+pub fn Reserved.of(
+    m: checked::Module,
+    headers: []checked::HeaderUse,
+    tables: []c_table::Table,
+) Reserved {
+    var r = Reserved{ .. }
+    for f in m.function_rows() {
+        let x: ?checked::Export = f.exported
+        if x != null && x.header {
+            r->add(m.text(f.name))
+        }
+    }
+    for h in headers {
+        let t: c_table::Table = tables[usize(h.table)]
+        for row in t.functions() {
+            r->add(t.bytes(row.name))
+        }
+        for row in t.typedefs() {
+            r->add(t.bytes(row.name))
+        }
+        for row in t.constants() {
+            r->add(t.bytes(row.name))
+        }
+        for row in t.macros() {
+            r->add(t.bytes(row.name))
+        }
+        for row in t.globals() {
+            r->add(t.bytes(row.name))
+        }
+        for row in t.functions() {
+            r->add(t.bytes(row.value.symbol))
+        }
+        for s in t.symbols() {
+            r->add(t.bytes(s))
+        }
+        // Tags live in a namespace of their own, but a side file avoids them too.
+        for row in t.records() {
+            r->add_tag(t.bytes(row.name))
+        }
+        for row in t.enums() {
+            r->add_tag(t.bytes(row.name))
+        }
+    }
+    return r
+}
+
+/// A tag's name after its keyword: `struct kova_x` reserves `kova_x`.
+fn (r: mut Reserved)->add_tag(spelling: []u8) {
+    for i, b in spelling {
+        if b == ' ' {
+            r->add(spelling[(i + 1)..])
+            return
+        }
+    }
+}
+
+/// Also reserves the spellings the real C compiler sees in a side file, `text` its
+/// preprocessed output. Its preprocessor can take branches the reader did not (and paste
+/// names). Over-approximate: a private name in a literal or a macro's replacement list can
+/// reserve a spelling without declaring it.
+pub fn (r: mut Reserved)->add_preprocessed(text: []u8) {
+    r->add_words(text)
+    // GCC and Clang keep assembler strings as source literals in -E output. A declaration
+    // can spell a linker name with escapes or adjacent literals, so reserve the decoded
+    // spelling as well.
+    var label = List<u8>.new()
+    var from: usize = 0
+    for {
+        let found: ?usize = index_from(text, from, "asm")
+        if found == null {
+            break
+        }
+        let pos: usize = found
+        let start: usize
+        if pos >= 2 && text[(pos - 2)..<pos] == "__".bytes() {
+            start = pos - 2
+        } else {
+            start = pos
+        }
+        from = pos + 3
+        if start > 0 && ident(text[start - 1]) {
+            continue
+        }
+        if start != pos && String.over(text[from..]).starts_with("__") {
+            from += 2
+        }
+        var at: usize = skip_space(text, from)
+        if at == text.len() || text[at] != '(' {
+            continue
+        }
+        at = skip_space(text, at + 1)
+        label->clear()
+        for at < text.len() && text[at] == '"' {
+            at += 1
+            for at < text.len() && text[at] != '"' {
+                let c: u8 = text[at]
+                at += 1
+                if c == '\\' {
+                    label->push(escape(text, mut at))
+                } else {
+                    label->push(c)
+                }
+            }
+            if at == text.len() {
+                break
+            }
+            at = skip_space(text, at + 1)
+        }
+        // The assembler sees no bytes after a NUL in a C string.
+        var end: usize = 0
+        for end < label.len() && label[end] != 0 {
+            end += 1
+        }
+        r->add_words(label[..<end])
+    }
+}
+
+/// The byte a C escape gives, its backslash before `text[at]`, with `at` moved past it: an
+/// octal or hex escape's value, wrapping as a byte; a space for any other, which can't be
+/// part of an identifier.
+fn escape(text: []u8, at: mut usize) u8 {
+    if at == text.len() {
+        return ' '
+    }
+    let c: u8 = text[at]
+    at.* = at + 1
+    let base: u8
+    var value: u8 = 0
+    var count: usize = 2
+    if c == 'x' {
+        base = 16
+        count = text.len() - at
+    } else if c >= '0' && c <= '7' {
+        base = 8
+        value = c - '0'
+    } else {
+        return ' '
+    }
+    for count > 0 && at < text.len() {
+        let digit: ?u8 = digit_of(text[at], base)
+        if digit == null {
+            break
+        }
+        value = value *% base +% digit
+        at.* = at + 1
+        count -= 1
+    }
+    return value
+}
+
+fn digit_of(b: u8, base: u8) ?u8 {
+    let d: u8
+    if b >= '0' && b <= '9' {
+        d = b - '0'
+    } else if b >= 'a' && b <= 'z' {
+        d = b - 'a' + 10
+    } else if b >= 'A' && b <= 'Z' {
+        d = b - 'A' + 10
+    } else {
+        return null
+    }
+    if d >= base {
+        return null
+    }
+    return d
+}
+
+fn (r: mut Reserved)->add_words(text: []u8) {
+    var from: usize = 0
+    for {
+        let found: ?usize = index_from(text, from, "kova_")
+        if found == null {
+            return
+        }
+        let start: usize = found
+        from = start + 5
+        if start > 0 && ident(text[start - 1]) {
+            continue
+        }
+        for from < text.len() && ident(text[from]) {
+            from += 1
+        }
+        r->add(text[start..<from])
+    }
+}
+
+/// The namespace of the reserved spellings: each is written under the first
+/// `kova_private_N_` no reserved spelling starts with. `private_` is neither a role nor a
+/// prefix of any runtime or generated name, and putting the whole name after the prefix keeps
+/// aliases apart even where C or a public export already uses an escaped spelling.
+pub fn (r: own Reserved).finish() Namespace {
+    if r.names.len() == 0 {
+        return Namespace{ .. }
+    }
+    var i: usize = 0
+    for {
+        let prefix = "kova_private_${i}_"
+        var taken = false
+        for n in r.names.items() {
+            if n.starts_with(prefix) {
+                taken = true
+                break
+            }
+        }
+        if !taken {
+            return Namespace{ names: own r.names, prefix: own prefix }
+        }
+        i += 1
+    }
+}
+
+/// Writes the symbol generated code defines for `spelling` to `out`.
+pub fn (ns: Namespace).write_private(out: mut String, spelling: []u8) {
+    let s = String.over(spelling)
+    if ns.names.contains(s) {
+        out->append(ns.prefix)
+    }
+    out->append(s)
+}
+
+/// The symbol generated code defines for `spelling`.
+pub fn (ns: Namespace).private(spelling: []u8) String {
+    var out = ""
+    ns.write_private(mut out, spelling)
+    return out
+}
+
+fn ident(b: u8) bool {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// The first position from `at` past spaces, tabs and line ends.
+fn skip_space(text: []u8, at: usize) usize {
+    var i: usize = at
+    for (
+        i < text.len() && (text[i] == ' ' || text[i] == '\r' || text[i] == '\t' || text[i] == '\n')
+    ) {
+        i += 1
+    }
+    return i
+}
+
+fn index_from(text: []u8, from: usize, part: String) ?usize {
+    if from > text.len() {
+        return null
+    }
+    let found: ?usize = String.over(text[from..]).index_of(part)
+    if found == null {
+        return null
+    }
+    return from + found
+}

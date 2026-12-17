@@ -1,0 +1,170 @@
+//! The macOS SDK whose `usr/include` holds the C library's headers when `SDKROOT` names
+//! none: the one `xcrun --show-sdk-path` gives, found once per reader. With neither
+//! `DEVELOPER_DIR` nor `SDKROOT` set and Apple's `/usr/bin/xcrun` the one on the `PATH`, that
+//! is the default SDK of the developer directory `xcode-select` chose, taken where it exists
+//! without starting `xcrun`, which costs about 5 ms; and without a developer directory there
+//! is none, and `xcrun` isn't started either: without Xcode or the Command Line Tools,
+//! Apple's would only ask the user to install them, in a dialog, on every command. (An Xcode
+//! whose license isn't accepted yet may differ: where `xcrun` refuses, its SDK's headers still
+//! read here, and a build's C driver names the fix.) Otherwise `xcrun` is asked: none where
+//! it fails, takes over 20 s, or gives no absolute path.
+
+import std
+import std::fs
+import std::path
+import kova_selfhost::host
+
+/// The SDK, looked for the first time a read needs it and kept for every read after.
+pub struct MacosSdk {
+    found: std::Mutex<SdkLookup>,
+}
+
+struct SdkLookup {
+    asked: bool = false,
+    path: ?String = null,
+}
+
+pub fn MacosSdk.new() MacosSdk {
+    return MacosSdk{ found: std::Mutex<SdkLookup>.new(SdkLookup{ .. }) }
+}
+
+/// The SDK's path, or null where there is none; looked for once, as `inputs` give the
+/// environment then.
+pub fn (s: MacosSdk).path(inputs: Inputs, io: std::Io) ?String {
+    let found: std::Mutex<SdkLookup> = s.found
+    let out: ?String
+    lock mut found {
+        if !found.asked {
+            found.asked = true
+            let selected: Selected = inputs.selected_sdk(io)
+            match selected {
+                Selected.Sdk => found.path = selected.path.clone()
+                Selected.Ask => found.path = xcrun_sdk()
+                Selected.None => {}
+            }
+        }
+        out = found.path.clone()
+    }
+    return out
+}
+
+/// What `xcrun --show-sdk-path` would give, where it can be known without starting it.
+pub enum Selected implements std::Equality {
+    /// The SDK.
+    Sdk {
+        path: String,
+    },
+    /// None: no `xcrun` on the `PATH`, or Apple's without a developer directory.
+    None,
+    /// Unknown: `xcrun` is asked.
+    Ask,
+}
+
+/// What Apple's `xcrun` would give as the SDK (`selected_in`), unless it might give another,
+/// as with `DEVELOPER_DIR` or `SDKROOT` set or another `xcrun` first on the `PATH` (Nix's
+/// finds its own SDK).
+fn (inputs: Inputs).selected_sdk(io: std::Io) Selected {
+    if inputs.developer_dir != null || inputs.sdkroot != null {
+        return Selected.Ask
+    }
+    let xcrun: ?String = host::find_program(host::environment(), "xcrun", io)
+    if xcrun == null {
+        return Selected.None
+    }
+    if xcrun != "/usr/bin/xcrun" {
+        return Selected.Ask
+    }
+    return selected_in("", io)
+}
+
+/// The default SDK of the developer directory `xcode-select` chose, found as Apple's `xcrun`
+/// finds that directory, with every path it looks at under `root` (empty but in a test): the
+/// first of the links `/var/select/developer_dir` and the older `/var/db/xcode_select_link`
+/// (made by `xcode-select --switch` and the installers) that names a directory that exists,
+/// else the first of Xcode's, the Command Line Tools' and Xcode beta's directories that has
+/// `xcrun`'s library, `usr/lib/libxcrun.dylib`. A link to a directory that is gone, as after
+/// the Command Line Tools are removed, is passed over as `xcrun` passes it over. `None` where
+/// there is no such directory: Apple's `xcrun` then fails, or asks the user in a dialog to
+/// install the Command Line Tools. `Ask` where the directory has no SDK where
+/// `developer_sdk` looks, or a link names a relative path.
+pub fn selected_in(root: String, io: std::Io) Selected {
+    var developer: ?String = null
+    for link in ["/var/select/developer_dir", "/var/db/xcode_select_link"] {
+        let target: ?String!std::IoError = fs::readlink("${root}${link}", io)
+        if target.error != null || target == null {
+            continue
+        }
+        if !path::is_absolute(target) {
+            return Selected.Ask
+        }
+        if exists(target, io) {
+            developer = target.clone()
+            break
+        }
+    }
+    if developer == null {
+        for default in [
+            "/Applications/Xcode.app/Contents/Developer",
+            "/Library/Developer/CommandLineTools",
+            "/Applications/Xcode-beta.app/Contents/Developer",
+        ] {
+            let at = "${root}${default}"
+            if exists("${at}/usr/lib/libxcrun.dylib", io) {
+                developer = own at
+                break
+            }
+        }
+    }
+    if developer == null {
+        return Selected.None
+    }
+    let sdk: ?String = developer_sdk(developer, io)
+    if sdk == null {
+        return Selected.Ask
+    }
+    return Selected.Sdk{ path: sdk.clone() }
+}
+
+/// The default SDK `xcrun` takes in the developer directory `developer`, where it exists.
+fn developer_sdk(developer: String, io: std::Io) ?String {
+    if !path::is_absolute(developer) {
+        return null
+    }
+    for sdk in ["Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk", "SDKs/MacOSX.sdk"] {
+        let at = "${developer}/${sdk}"
+        if exists(at, io) {
+            return at
+        }
+    }
+    return null
+}
+
+/// Whether something is at `p`, through links.
+fn exists(p: String, io: std::Io) bool {
+    let st: ?fs::Stat!std::IoError = fs::stat(p, io)
+    return st.error == null && st != null
+}
+
+/// The longest path the system takes, the most of `xcrun`'s answer read.
+const MAX_PATH: usize = 1024
+
+/// The SDK `xcrun --show-sdk-path` gives, in this process's environment, or null where it
+/// fails, takes over 20 s, or gives no absolute path.
+fn xcrun_sdk() ?String {
+    let ran: host::RunResult!host::RunError = host::run(
+        ["xcrun", "--show-sdk-path"],
+        host::RunOptions{ program: true, test_timeout: 20, .. },
+    )
+    if (
+        ran.error != null
+        || ran.term != host::Term.Exited{ code: 0 }
+        || ran.stdout.len() > MAX_PATH + 1
+    ) {
+        return null
+    }
+    let got: String = String.over(ran.stdout).trim()
+    if !path::is_absolute(got) || got.len() > MAX_PATH {
+        return null
+    }
+    return got.clone()
+}

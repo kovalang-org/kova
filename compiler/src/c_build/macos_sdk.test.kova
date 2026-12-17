@@ -1,0 +1,80 @@
+import std
+import std::fs
+import std::path
+import std::testing
+
+fn make_dirs(p: String, io: std::Io) !std::IoError {
+    if try fs::stat(p, io) != null {
+        return
+    }
+    try make_dirs(path::dirname(p), io)
+    try fs::mkdir(p, io)
+}
+
+fn (s: Selected).sdk_path() String {
+    match s {
+        Selected.Sdk => return s.path.clone()
+        _ => return ""
+    }
+}
+
+test "the developer directory xcode-select chose gives the SDK, as xcrun finds it" (io: std::Io) {
+    let root: String = try fs::mkdtemp(io)
+    let xcode = "Applications/Xcode.app/Contents/Developer"
+    let beta = "Applications/Xcode-beta.app/Contents/Developer"
+    let tools = "Library/Developer/CommandLineTools"
+    let xcode_sdk = "${root}/${xcode}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    let beta_sdk = "${root}/${beta}/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+    let tools_sdk = "${root}/${tools}/SDKs/MacOSX.sdk"
+    try make_dirs("${root}/var/select", io)
+    try make_dirs("${root}/var/db", io)
+
+    // Neither Xcode nor the Command Line Tools: no developer directory, and `xcrun` isn't asked.
+    testing::expect(selected_in(root, io) == Selected.None)
+    // No link: a default counts where it has `xcrun`'s library, each installed in turn
+    // taking over: Xcode beta's, then the Command Line Tools', then Xcode's.
+    var before = ""
+    let developers: [_]String = [beta.clone(), tools.clone(), xcode.clone()]
+    let sdks: [_]String = [beta_sdk.clone(), tools_sdk.clone(), xcode_sdk.clone()]
+    for i, developer in developers {
+        try make_dirs(sdks[i], io)
+        try make_dirs("${root}/${developer}/usr/lib", io)
+        testing::expect(selected_in(root, io).sdk_path() == before)
+        var lib = try fs::FileWriter.open(
+            "${root}/${developer}/usr/lib/libxcrun.dylib",
+            fs::IfExists.Truncate,
+            io,
+        )
+        try lib->write("", io)
+        testing::expect(selected_in(root, io).sdk_path() == sdks[i])
+        before = sdks[i].clone()
+    }
+    // A link chooses, `/var/select`'s before `/var/db`'s.
+    try fs::symlink("${root}/${tools}", "${root}/var/db/xcode_select_link", io)
+    testing::expect(selected_in(root, io).sdk_path() == tools_sdk)
+    try fs::symlink("${root}/${beta}", "${root}/var/select/developer_dir", io)
+    testing::expect(selected_in(root, io).sdk_path() == beta_sdk)
+    // A link to a directory that is gone is passed over: the next link, then the defaults.
+    try fs::remove_tree("${root}/Applications/Xcode-beta.app", io)
+    testing::expect(selected_in(root, io).sdk_path() == tools_sdk)
+    try fs::remove_tree("${root}/Library", io)
+    testing::expect(selected_in(root, io).sdk_path() == xcode_sdk)
+    try fs::remove_tree("${root}/Applications", io)
+    testing::expect(selected_in(root, io) == Selected.None)
+    // A developer directory without the SDK where it is looked for: `xcrun` is asked.
+    try make_dirs("${root}/${tools}", io)
+    testing::expect(selected_in(root, io) == Selected.Ask)
+    // So is it for a link that names a relative path.
+    try fs::remove("${root}/var/select/developer_dir", io)
+    try fs::symlink(tools, "${root}/var/select/developer_dir", io)
+    testing::expect(selected_in(root, io) == Selected.Ask)
+    try fs::remove_tree(root, io)
+}
+
+test "SDKROOT or DEVELOPER_DIR set asks xcrun" (io: std::Io) {
+    testing::expect(Inputs{ sdkroot: "relative", .. }.selected_sdk(io) == Selected.Ask)
+    testing::expect(
+        Inputs{ developer_dir: "/Applications/Xcode.app/Contents/Developer", .. }.selected_sdk(io)
+        == Selected.Ask,
+    )
+}

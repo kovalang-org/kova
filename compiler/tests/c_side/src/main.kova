@@ -1,0 +1,288 @@
+//! Writes the side files of a build's C headers with the Kova port (`c_build::Side`,
+//! `c_build::Reserved`) and compares them, byte for byte, with those the existing compiler
+//! gives its C compiler in the same build. See README.md.
+
+import std
+import std::fs
+import std::path
+import std::stdout
+import kova_selfhost::c_build
+import kova_selfhost::c_table
+import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::host
+import kova_selfhost::seam
+
+fn main(args: []String, io: std::Io) !std::IoError {
+    taskgroup (io) {
+        try spawn run(args, io)
+    }
+}
+
+/// `c_side compare KOVA SCRATCH DIR...`: builds each package `DIR` with `KOVA`, keeping what
+/// it gives its C compiler under `SCRATCH` (whose `cc_keep` is that C compiler), and compares
+/// each side file with the port's. `c_side receipt ...` does the same and fails if any row is
+/// unmatched.
+fn run(args: []String, io: std::Io) !std::IoError {
+    if args.len() < 5 || (args[1] != "receipt" && args[1] != "compare") {
+        panic("usage: c_side (receipt | compare) KOVA SCRATCH DIR...")
+    }
+    var unmatched: usize = 0
+    for dir in args[4..] {
+        unmatched += try program(args[2], args[3], dir, io)
+    }
+    if args[1] == "receipt" && unmatched != 0 {
+        panic("${unmatched} rows unmatched")
+    }
+}
+
+fn load(p: String, io: std::Io) String!std::IoError {
+    var input = try fs::FileReader.open(p, io)
+    return try input->read_all(usize(u32.MAX), io)
+}
+
+/// The file at `p`, or null where there is none.
+fn load_if(p: String, io: std::Io) ?String!std::IoError {
+    if try fs::stat(p, io) == null {
+        return null
+    }
+    return try load(p, io)
+}
+
+/// Row tallies for one comparison.
+struct Tally {
+    expected: usize = 0,
+    matched: usize = 0,
+    skipped: usize = 0,
+    unmatched: usize = 0,
+    first: ?String = null,
+}
+
+fn (t: mut Tally)->miss(what: String) {
+    t.unmatched += 1
+    if t.first == null {
+        t.first = what.clone()
+    }
+}
+
+fn (t: Tally).print(what: String, io: std::Io) !std::IoError {
+    var line = "${what}: ${t.expected} expected, ${t.matched} matched, ${t.skipped} skipped, ${t.unmatched} unmatched"
+    let first: ?String = t.first
+    if first != null {
+        line->append("; first unmatched: ${first}")
+    }
+    try stdout::print("${line}\n", io)
+}
+
+/// This process's environment without what the build takes from it, then `set`.
+fn environment(set: []String) List<String> {
+    var out = List<String>.new()
+    let all: List<String> = host::environment()
+    for entry in all {
+        let cut: ?std::Cut = entry.cut("=")
+        if cut != null {
+            let name: String = cut.before
+            if (
+                name == "CC"
+                || name == "XDG_CACHE_HOME"
+                || name == "KOVA_CACHE"
+                || name.starts_with("KOVA_INTERNAL_")
+                || name.starts_with("KOVA_SIDE_")
+            ) {
+                continue
+            }
+        }
+        out->push(entry.clone())
+    }
+    for s in set {
+        out->push(s.clone())
+    }
+    return out
+}
+
+/// The C compiler the build would have run: `CC`'s words, else `cc`.
+fn real_cc() String {
+    for entry in host::environment() {
+        if entry.starts_with("CC=") {
+            return entry[3..].clone()
+        }
+    }
+    return "cc"
+}
+
+/// Builds `dir` with `kova`, its C compiler `SCRATCH/cc_keep` and a cache of its own, then
+/// compares each side file the build compiled with the port's. Returns the rows unmatched.
+fn program(kova: String, scratch: String, dir: String, io: std::Io) usize!std::IoError {
+    let work = "${scratch}/runs/${path::basename(dir)}"
+    if fs::remove_tree(work, io).error != null {}
+    let keep = "${work}/keep"
+    let fixtures = "${work}/fixtures"
+    try mkdir_all(fixtures, io)
+    let env: List<String> = environment([
+        "CC=${scratch}/cc_keep",
+        "KOVA_SIDE_CC=${real_cc()}",
+        "KOVA_SIDE_KEEP=${keep}",
+        "XDG_CACHE_HOME=${work}/cache",
+        "KOVA_INTERNAL_SEAM_FIXTURES=${fixtures}",
+        // The checked image is written only with the recorders a recording runs beside it.
+        "KOVA_INTERNAL_CHECKED_BODIES=${fixtures}/bodies.tsv",
+        "KOVA_INTERNAL_CORE_GRAPHS=${fixtures}/graphs.tsv",
+        "KOVA_INTERNAL_CORE_GRAPH_ROWS=${fixtures}/graphs.rows",
+    ])
+    // A package of tests alone has nothing to build: its tests are built instead.
+    var ran: host::RunResult = try_run([kova, "build", dir], env.clone())
+    if String.over(ran.stderr).contains("nothing to build") {
+        ran = try_run([kova, "test", dir], env.clone())
+    }
+    var rows = Tally{ .. }
+    let label = "side ${dir}"
+    // A command that fails, as on a C error of a side file, is compared where it wrote its
+    // checked image; one that stopped before it gave its C compiler no side file either.
+    if try fs::stat("${fixtures}/core-0.ksc", io) == null {
+        rows.expected += 1
+        if ran.term != host::Term.Exited{ code: 0 } && try fs::stat(keep, io) == null {
+            rows.skipped += 1
+        } else {
+            rows->miss("no checked image: ${String.over(ran.stderr)}")
+        }
+        try rows.print(label, io)
+        return rows.unmatched
+    }
+    let opened: seam::CheckedImage!seam::WireError = seam::read_checked_image(
+        try load("${fixtures}/core-0.ksc", io),
+    )
+    if opened.error != null {
+        panic("invalid checked image of ${dir}")
+    }
+    let image: seam::CheckedImage = own opened
+    let m: checked::Module = image.module
+    let tables: List<c_table::Table> = tables_of(image.passed[1])
+    // The headers the build compiled side files of. A module of std whose C the program
+    // doesn't call is left out of the build's C; a command that ran no C compiler at all
+    // (tests run without a system link) compiled none.
+    let compiled_any: bool = try fs::stat(keep, io) != null
+    var headers = List<checked::HeaderUse>.new()
+    for h in m.header_rows() {
+        let shown: []u8 = m.text(h.shown)
+        rows.expected += 1
+        if try fs::stat("${keep}/${c_build::side_file_name(shown)}", io) != null {
+            headers->push(h)
+        } else if !compiled_any || h.in_std {
+            rows.skipped += 1
+        } else {
+            rows->miss("${String.over(shown)}: the build compiled no side file of it")
+        }
+    }
+    // The namespace takes the C names of the module and its tables, those of each C source's
+    // object, and the words the C compiler's preprocessor sees in each side file's prologue.
+    var reserved: c_build::Reserved = c_build::Reserved.of(m, headers, tables)
+    let sources = "${keep}/sources"
+    if try fs::stat(sources, io) != null {
+        let d: fs::Dir = try fs::Dir.open(sources, io)
+        let entries: List<fs::DirEntry> = try d.readdir(io)
+        for e in entries {
+            let names: String = try load("${sources}/${e.name}", io)
+            for name in names.split("\n") {
+                reserved->add(name)
+            }
+        }
+    }
+    for h in headers {
+        if c_build::has_wrappers(m, h, tables[usize(h.table)]) {
+            let shown: []u8 = m.text(h.shown)
+            let pre: ?String = try load_if("${keep}/${c_build::side_file_name(shown)}.E", io)
+            if pre == null {
+                panic("no preprocessed prologue kept of a side file with a wrapper")
+            }
+            reserved->add_preprocessed(pre)
+        }
+    }
+    let ns: c_build::Namespace = (own reserved).finish()
+    for h in headers {
+        let shown: []u8 = m.text(h.shown)
+        let name: String = c_build::side_file_name(shown)
+        let theirs: String = try load("${keep}/${name}", io)
+        let include: String = c_build::side_include(shown, m.text(h.path))
+        let mine: c_build::Side = c_build::Side.of(m, h, tables[usize(h.table)], include, ns)
+        if mine.text != theirs {
+            rows->miss(
+                "${String.over(shown)}: another side file, from byte ${first_difference(mine.text, theirs)}",
+            )
+            try put("${work}/${name}.port", mine.text, io)
+            continue
+        }
+        rows.matched += 1
+    }
+    try rows.print(label, io)
+    return rows.unmatched
+}
+
+fn try_run(argv: []String, env: own List<String>) host::RunResult {
+    let ran: host::RunResult!host::RunError = host::run(argv, host::RunOptions{ env: env, .. })
+    if ran.error != null {
+        panic("can't run kova")
+    }
+    return ran
+}
+
+/// The C tables of a checked image, each a counted text row of section `data`, read for this
+/// machine, which made them.
+fn tables_of(data: String) List<c_table::Table> {
+    var out = List<c_table::Table>.new()
+    let count: usize!seam::WireError = seam::section_rows(data)
+    if count.error != null {
+        panic("a checked image without C tables")
+    }
+    for i in 0..<count {
+        let row: []u8!seam::WireError = seam::section_row(data, checker::row_kind("[]const u8"), i)
+        if row.error != null {
+            panic("a malformed C table row")
+        }
+        var c = seam::Cursor{ .. }
+        let blob: []u8!seam::WireError = c->text(row)
+        if blob.error != null {
+            panic("a malformed C table row")
+        }
+        let bytes = List<u8>.from(blob)
+        let len: usize = bytes.len()
+        let table: c_table::Table!c_table::ReadError = c_table::decode(
+            ".",
+            c_build::host_target(),
+            own bytes,
+            len,
+        )
+        if table.error != null {
+            panic("a C table the port can't read")
+        }
+        out->push(own table)
+    }
+    return out
+}
+
+fn first_difference(a: String, b: String) usize {
+    var i: usize = 0
+    for i < a.len() && i < b.len() && a[i] == b[i] {
+        i += 1
+    }
+    return i
+}
+
+/// Makes the directory `p` and those above it that are missing.
+fn mkdir_all(p: String, io: std::Io) !std::IoError {
+    if try fs::stat(p, io) != null {
+        return
+    }
+    let parent: String = path::dirname(p)
+    if parent != p {
+        try mkdir_all(parent, io)
+    }
+    let made: !std::IoError = fs::mkdir(p, io)
+    if made.error != null && made.error != std::IoError.AlreadyExists {
+        return made.error
+    }
+}
+
+fn put(p: String, text: String, io: std::Io) !std::IoError {
+    var out = try fs::FileWriter.open(p, fs::IfExists.Truncate, io)
+    try out->write(text, io)
+}
