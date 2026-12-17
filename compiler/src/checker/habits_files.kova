@@ -185,8 +185,11 @@ fn (w: mut BodyWorkspace)->exit_habit(
 fn (w: mut BodyWorkspace)->private_open_habit(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     s: HabitShape,
     args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
 ) ?CallStart!BodyError {
     let mode: usize
     if s.name == "mode" {
@@ -207,8 +210,30 @@ fn (w: mut BodyWorkspace)->private_open_habit(
     if !go_octal && (given == null || given.negative || given.magnitude != 0o600) {
         return null
     }
-    w.refused = s.whose("fix opens a private `fs::Draft` through `io`, which the body would take")
-    return BodyError.OutsideSlice
+    let path: String
+    if mode == 0 {
+        path = "path"
+    } else {
+        path = source_of(src, arena, alone_operand(arena, args[0]))
+    }
+    let fs: FixModule = input.scope.fix_module(input.modules, "std::fs")
+    let cap_hint: String = try w->habit_io_advice(src, input)
+    let error: diag::Diagnostic = habit_error(
+        src,
+        arena.expr(args[mode]).start,
+        "file-habit",
+        "a mode on open would not make an existing file private",
+        "open `${fs.name}::Draft.open_private(${path}, io)`, write the bytes and finish the draft to replace the path with a `0o600` file${fs.hint()}${cap_hint}",
+    )
+    let alone = AloneArgs{
+        node: s.node,
+        next: 0,
+        line: line,
+        then: AloneThen.Held{ report: null },
+        io_text: true,
+        ..
+    }
+    return try w->start_held_habit(arena, args, alone, own error, mut diags)
 }
 
 // C's and Python's update mode, `"r+"`, given second: its fix opens an
@@ -453,9 +478,8 @@ fn has_name(text: String, name: String) bool {
     return false
 }
 
-// The print rows whose repair needs no signature change: a plain call
-// with no text or one quoted string, in a function that can already pass
-// `io` and propagate the stream's error.
+// A print line with zero or one text argument and an optional explicit `io`.
+// Start-up can pass a new capability to `main` and receive its error.
 fn (w: mut BodyWorkspace)->print_habit(
     src: diag::Source,
     arena: ast::Arena,
@@ -465,14 +489,32 @@ fn (w: mut BodyWorkspace)->print_habit(
     line: bool,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    let cap_local: ?usize = w.find_local(src, "io")
     let to_stderr: bool = s.name.starts_with("e") || s.name.starts_with("E")
-    if (
-        !line
-        || cap_local == null
-        || input.types.capability(w.decls[cap_local].type) != "std::Io"
-        || (!to_stderr && !input.passes_io(input.result))
-    ) {
+    let passes: bool = to_stderr || input.passes_io(input.result)
+    let add_result: bool = !passes && w.can_add_main_io_result(input.result)
+    if !line || (!passes && !add_result) {
+        w.refused = "another language's `${s.what()}`, which the habit `io.print_call` reads"
+        return BodyError.OutsideSlice
+    }
+    var text_count: usize = args.len()
+    var given_io: String = "io"
+    var needs_io: bool = true
+    if args.len() != 0 {
+        let last: ast::ExprRef = args[args.len() - 1]
+        let kind: ast::ExprKind = arena.expr(last.strip_parens(arena)).kind
+        match kind {
+            ast::ExprKind.Name => {
+                let local: ?usize = w.find_local(src, src.spelling(kind.text))
+                if local != null && input.types.capability(w.decls[local].type) == "std::Io" {
+                    given_io = source_of(src, arena, last)
+                    needs_io = false
+                    text_count -= 1
+                }
+            }
+            _ => {}
+        }
+    }
+    if needs_io && !w.has_named_io(src, input) && w.main_io_at == null {
         w.refused = "another language's `${s.what()}`, which the habit `io.print_call` reads"
         return BodyError.OutsideSlice
     }
@@ -484,9 +526,13 @@ fn (w: mut BodyWorkspace)->print_habit(
     } else {
         ending = ""
     }
-    if args.len() == 0 && newline {
-        text = "\"${ending}\""
-    } else if args.len() == 1 && !s.name.ends_with("!") && !s.name.ends_with("f") {
+    if text_count == 0 {
+        if newline {
+            text = "\"${ending}\""
+        } else {
+            text = "\"…\""
+        }
+    } else if text_count == 1 && !s.name.ends_with("!") && !s.name.ends_with("f") {
         let literal: ast::ExprRef = args[0].strip_parens(arena)
         match arena.expr(literal).kind {
             ast::ExprKind.String => {}
@@ -521,23 +567,38 @@ fn (w: mut BodyWorkspace)->print_habit(
     }
     try w->habit_edit_here(arena, s.node)
     let bind: FixModule = input.scope.fix_module(input.modules, "std::${stream}")
-    var fix: HabitFix = HabitFix.whole(
+    let fix: HabitFix = HabitFix.whole(
         src,
         arena,
         s.node,
-        "${lead}${bind.name}::print(${text}, io)",
+        "${lead}${bind.name}::print(${text}, ${given_io})",
     )
-    fix->add_import(src, input.scope, bind)
-    // There is no other argument to check once the parser has supplied the literal.
-    diags->add_edit(
+    let error: diag::Diagnostic = habit_error(
         src,
         s.at,
         "print",
         "there is no `${s.what()}`: the standard streams are written with `stdout::print(text, io)` and `stderr::print(text, io)`, which take the program's `io`, and a newline is `\\n` in the text",
-        own fix.words,
-        own fix.edit,
+        "",
     )
-    return CallStart.Failed
+    let diagnostic: diag::Diagnostic = try w->habit_io_fix(
+        src,
+        input,
+        own fix,
+        "",
+        bind,
+        needs_io,
+        add_result,
+        own error,
+    )
+    let alone = AloneArgs{
+        node: s.node,
+        next: 0,
+        line: line,
+        then: AloneThen.Held{ report: null },
+        io_text: true,
+        ..
+    }
+    return try w->start_held_habit(arena, args, alone, own diagnostic, mut diags)
 }
 
 // Tests can pass any error. An ordinary function must return this exact error type.
