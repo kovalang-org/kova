@@ -341,32 +341,70 @@ fn (p: Plan).closure_captures(m: checked::Module, entry: u32) []checked::Capture
     return capture_entries(rows, rows.template(lexical.enclosing.template), lexical.occurrence)
 }
 
-struct CaptureBindings {
-    source: checked::BindingId,
-    target: checked::BindingId,
-}
-
-fn scalar_capture(cap: checked::Capture) ?CaptureBindings {
-    if (
-        cap.action != checked::CaptureAction.Snapshot
-        && cap.action != checked::CaptureAction.Forward
-    ) {
-        return null
+/// Each context word is either a borrowed backing address, or the address
+/// of a cell holding the captured value. Neither transfers ownership; the
+/// enclosing body's checked actions still govern the original storage.
+fn (w: mut BodyLowering)->capture_cell(
+    m: checked::Module,
+    plan: BodyPlan,
+    binding: checked::BindingId,
+    target: checked::ValueType,
+    action: checked::CaptureAction,
+) ValueId!LowerFault {
+    let i: u32 = binding.index
+    if i >= u32(w.cells.len()) {
+        return LowerFault.BadFacts
     }
-    let source: checked::CaptureSource = cap.source
-    let role: checked::CaptureRole = cap.role
-    match source {
-        checked::CaptureSource.Binding => {
-            match role {
-                checked::CaptureRole.Lexical => {
-                    return CaptureBindings{ source: source.binding, target: role.binding }
-                }
-                _ => {}
-            }
+    let cell: Cell = w.cells[usize(i)]
+    let address: ?ValueId = cell.address
+    if address == null {
+        return LowerFault.BadFacts
+    }
+    let layout: ?Layout = w->value_layout(m, plan, target.source, target.mode)
+    if layout == null || target.source != cell.stored.source || !lexical_capture_action(action) {
+        return Form.Capture.unsupported()
+    }
+    if layout.is_address() {
+        // A place points at the held bytes, not at another address cell.
+        if !cell.layout.is_address() {
+            try w.capture_same_repr(m, value_mode(target), cell.stored)
         }
+        return try w->selected(i)
+    }
+    if action == checked::CaptureAction.Forward && layout == cell.layout {
+        let same: bool!PlanFault = w.types.plan.same_repr(m, target, cell.stored)
+        if same.error == null && same {
+            return address
+        }
+    }
+    var held: checked::ValueType = cell.stored
+    if cell.layout.is_address() {
+        held = value_mode(held)
+    }
+    try w.capture_same_repr(m, target, held)
+    let source: ValueId = try w->selected(i)
+    // A detached object already has a cell. Other representations are
+    // read first, then installed in a fresh, untyped capture cell.
+    let copy: Repr = try w->snapshot(m, plan, target, layout, source, false)
+    match copy {
+        Repr.Object => return copy.address
         _ => {}
     }
-    return null
+    let extent: Extent = layout.extent()
+    let home: ValueId = w.graph->storage(extent.size, extent.alignment)
+    try w->install(m, target, layout, home, copy)
+    return home
+}
+
+fn (w: BodyLowering).capture_same_repr(
+    m: checked::Module,
+    a: checked::ValueType,
+    b: checked::ValueType,
+) !LowerFault {
+    let same: bool!PlanFault = w.types.plan.same_repr(m, a, b)
+    if same.error != null || !same {
+        return Form.Capture.unsupported()
+    }
 }
 
 fn (w: mut BodyLowering)->make_context(
@@ -390,34 +428,12 @@ fn (w: mut BodyLowering)->make_context(
     let facts: checked::Facts = rows.facts(at)
     let context: ValueId = w.graph->storage(u32(captures.len()) * 8, 8)
     for i, cap in captures {
-        let pair: ?CaptureBindings = scalar_capture(cap)
+        let pair: ?CaptureBindings = capture_bindings(cap)
         if pair == null {
-            return Form.Anonymous.unsupported()
+            return LowerFault.BadFacts
         }
         let target: checked::ValueType = binding_type(rows, facts, pair.target)
-        let cell: Cell = w.cells[usize(pair.source.index)]
-        let source: ?ValueId = cell.address
-        let layout: ?Layout = w->value_layout(m, plan, target.source, target.mode)
-        if (
-            source == null
-            || layout == null
-            || !layout.is_lane()
-            || layout != cell.layout
-            || target.source != cell.stored.source
-        ) {
-            return Form.Anonymous.unsupported()
-        }
-        var value: ValueId = source
-        if cap.action == checked::CaptureAction.Snapshot {
-            let lane: ?Lane = layout.entry_lane()
-            if lane == null {
-                return LowerFault.BadPlan
-            }
-            let saved: ValueId = w->read(lane, source)
-            let extent: Extent = layout.extent()
-            value = w.graph->storage(extent.size, extent.alignment)
-            w->write(value, saved)
-        }
+        let value: ValueId = try w->capture_cell(m, plan, pair.source, target, cap.action)
         let field: ValueId = w->item_address(context, u32(i) * 8)
         w->write(field, value)
     }
@@ -432,17 +448,22 @@ fn (w: mut BodyLowering)->bind_captures(
 ) !LowerFault {
     let context = ValueId{ index: u32(w.first_formal(plan) - 1) }
     for i, cap in w.types.plan.closure_captures(m, entry) {
-        let pair: ?CaptureBindings = scalar_capture(cap)
-        if pair == null {
-            return Form.Anonymous.unsupported()
+        let pair: ?CaptureBindings = capture_bindings(cap)
+        if pair == null || pair.target.index >= body.bindings {
+            return LowerFault.BadFacts
         }
-        let binding: u32 = pair.target.index
-        if binding >= body.bindings || !w.cells[usize(binding)].layout.is_lane() {
-            return Form.Anonymous.unsupported()
+        if !lexical_capture_action(cap.action) {
+            return Form.Capture.unsupported()
         }
+        let binding: usize = usize(pair.target.index)
         let field: ValueId = w->item_address(context, u32(i) * 8)
-        let address: ValueId = w->read(Lane.Ptr, field)
-        w.cells[usize(binding)].address = address
+        // For a place, the context word *is* its address-holding cell.
+        // Other representations use a cell elsewhere, named by the word.
+        var address: ValueId = field
+        if !w.cells[binding].layout.is_address() {
+            address = w->read(Lane.Ptr, field)
+        }
+        w.cells[binding].address = address
     }
 }
 

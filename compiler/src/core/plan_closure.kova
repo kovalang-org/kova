@@ -341,6 +341,32 @@ fn (p: mut Plan)->lexical_entry(
     return entry
 }
 
+struct CaptureBindings {
+    source: checked::BindingId,
+    target: checked::BindingId,
+}
+
+fn capture_bindings(cap: checked::Capture) ?CaptureBindings {
+    let source: checked::CaptureSource = cap.source
+    let role: checked::CaptureRole = cap.role
+    match source {
+        checked::CaptureSource.Binding => {
+            match role {
+                checked::CaptureRole.Lexical => {
+                    return CaptureBindings{ source: source.binding, target: role.binding }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+fn lexical_capture_action(action: checked::CaptureAction) bool {
+    return action == checked::CaptureAction.Snapshot || action == checked::CaptureAction.Forward
+}
+
 fn (p: mut Plan)->lexical_captures(
     m: checked::Module,
     s: Scanned,
@@ -349,45 +375,28 @@ fn (p: mut Plan)->lexical_captures(
 ) bool!PlanFault {
     let rows: checked::FactRows = m.bodies.fact_rows()
     for cap in capture_entries(rows, s.template, id) {
-        let src: checked::CaptureSource = cap.source
-        let role: checked::CaptureRole = cap.role
-        match src {
-            checked::CaptureSource.Binding => {
-                match role {
-                    checked::CaptureRole.Lexical => {
-                        let target: checked::ValueType = binding_type(rows, child, role.binding)
-                        let stored: checked::ValueType = binding_type(rows, s.facts, src.binding)
-                        let to: ?ValueLayout = try p.value_layout(m, target)
-                        let from: ?ValueLayout = try p.value_layout(m, stored)
-                        if (
-                            from == null
-                            || to == null
-                            || target.source != stored.source
-                            || (
-                                cap.action != checked::CaptureAction.Snapshot
-                                && cap.action != checked::CaptureAction.Forward
-                            )
-                            || (
-                                to == ValueLayout.Address
-                                && from != ValueLayout.Address
-                                && !try p.same_repr(
-                                    m,
-                                    checked::ValueType{ source: target.source, .. },
-                                    stored,
-                                )
-                            )
-                        ) {
-                            p->gap(s, id, GapReason.CallbackCaptureLayout)
-                        }
-                        continue
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
+        let pair: ?CaptureBindings = capture_bindings(cap)
+        if pair == null {
+            p->gap(s, id, GapReason.CallbackCaptureFacts)
+            return false
         }
-        p->gap(s, id, GapReason.CallbackCaptureFacts)
-        return false
+        let target: checked::ValueType = binding_type(rows, child, pair.target)
+        let stored: checked::ValueType = binding_type(rows, s.facts, pair.source)
+        let to: ?ValueLayout = try p.value_layout(m, target)
+        let from: ?ValueLayout = try p.value_layout(m, stored)
+        if (
+            from == null
+            || to == null
+            || target.source != stored.source
+            || !lexical_capture_action(cap.action)
+            || (
+                to == ValueLayout.Address
+                && from != ValueLayout.Address
+                && !try p.same_repr(m, value_mode(target), stored)
+            )
+        ) {
+            p->gap(s, id, GapReason.CallbackCaptureLayout)
+        }
     }
     return true
 }

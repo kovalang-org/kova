@@ -33,3 +33,16 @@ for symbol in 'd26:F1:R6:borrow2:B3:u32B3:u32' 'a57:F2:R3:own6:borrow3:F1:R6:bor
   controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - "core closure/$symbol" CALLABLES_DEV_ONE CALLABLES_RELEASE_ONE
 done
 ```
+
+`input/captures.kova` requires both sides of each capture: a detached record snapshot, a borrow of an owning record in its original home, a borrow through a writable formal's backing address, a forwarded `String` descriptor cell, and a scalar snapshot from a writable place. The caller writes through the formal before and after the callback; the callback reads it. The captured record drops on the early return or, after the borrow ends, moves and drops under its new binding. Run each paired deletion in development and release:
+
+```sh
+source=compiler/tests/lower_slice/input/captures.kova
+for name in snapshot_pair capture_owner capture_place capture_descriptor snapshot_place; do
+  for witness in "$name" "closure/$name"; do
+    controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$witness" CAPTURES_DEV_ONE CAPTURES_RELEASE_ONE
+  done
+done
+```
+
+The sort callback in `bench/loc/kova` also checks that the lexical entry reserves the pointer-sized inherited task-group binding even though it captures nothing. Its control is `controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness bench/loc/kova/src/main.kova closure/collect LOC_DEV_ONE`.
