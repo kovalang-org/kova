@@ -1147,36 +1147,24 @@ fn (w: mut BodyWorkspace)->check_call_result(
         w.refused = "a task result without supported storage or error transport"
         return BodyError.OutsideSlice
     }
-    // Pointer expressions can be checked even where standalone call facts
-    // for transporting the result are not emitted yet.
-    if (
-        input.pointer_data(result)
-        || (!(line && result == checked::STRING) && input.ordinary_call_result(callee, result))
-        || (!line && input.transport_call_result(callee, result))
-    ) {
-        return
-    }
-    if callee != null {
-        if (
-            target.skipped() == 0
-            && callee.owner != null
-            && (constraint_self_result(callee, result) || input.record_row(result) != null)
-            && (!line || input.plain_type(result))
-        ) {
-            return
-        }
-        if !line && callee.view == null && !generic {
-            if input.part_owner(result) || input.types.mutex_info(result) != null {
-                return
-            }
-        }
-    }
     if (
         input.types.file_handle(result) == FileHandle.Reader
         && w.read_habit_receiver(src, arena, node)
     ) {
         // The type chooses a repair; this does not admit temporary file storage.
         w->note_fact_gap("a returned file reader used by a rejected method call")
+        return
+    }
+    if input.pointer_data(result) || input.call_result_owner(callee, result) {
+        return
+    }
+    if (
+        callee != null
+        && target.skipped() == 0
+        && callee.owner != null
+        && (constraint_self_result(callee, result) || input.record_row(result) != null)
+        && (!line || input.plain_type(result))
+    ) {
         return
     }
     if callee != null && callee.view != null {
@@ -1187,8 +1175,11 @@ fn (w: mut BodyWorkspace)->check_call_result(
         }
     } else if result.is_union() {
         w.refused = "a fallible call without supported success or error storage"
+    } else if input.types.is_slice(result) {
+        w.refused = "a call returning a slice without an `in` origin"
     } else {
-        w.refused = "a call returning `${input.type_text(result)}` without supported value transport"
+        // An iterator's call makes its items, not a value; an unread type has no row yet.
+        w.refused = "an iterator call, or a result type not yet read, used as a value"
     }
     return BodyError.OutsideSlice
 }
@@ -2013,7 +2004,14 @@ fn (w: mut BodyWorkspace)->call_started(
                     mut diags,
                 )
             } else if line {
-                w->append(base, checked::Stmt.Call{ call: start.call })
+                let kept: checked::Call = input.discarded_call(
+                    src,
+                    arena,
+                    node,
+                    start.target,
+                    start.call,
+                )
+                w->append(base, checked::Stmt.Call{ call: kept })
             } else {
                 value.* = try w->call_value(
                     mut out,
@@ -2572,7 +2570,8 @@ fn (w: mut BodyWorkspace)->call_argument(
         return
     }
     if rest.line {
-        w->append(base, checked::Stmt.Call{ call: made })
+        let kept: checked::Call = input.discarded_call(src, arena, call.node, call.target, made)
+        w->append(base, checked::Stmt.Call{ call: kept })
         return
     }
     value.* = try w->call_value(
