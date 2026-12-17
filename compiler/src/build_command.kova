@@ -24,6 +24,8 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
     var given: ?String = null
     var out: ?String = null
     var release = false
+    var sanitizer = core::Sanitizer.None
+    var cross: ?target::Target = null
     for arg in args {
         if arg == "--release" {
             release = true
@@ -35,6 +37,17 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
             || (command == "run" && arg == "--internal-report-run-fault")
         ) {
             continue
+        }
+        let mode: core::Sanitizer = sanitizer_option(arg)
+        if mode != core::Sanitizer.None && sanitizer == core::Sanitizer.None {
+            sanitizer = mode
+            continue
+        }
+        if command == "build" && arg.starts_with("--target=") && cross == null {
+            cross = target::Target.parse(arg.trim_prefix("--target="))
+            if cross != null && cross.codegen() {
+                continue
+            }
         }
         if command == "build" && arg.starts_with("--out-dir=") && out == null {
             let dir: String = arg.trim_prefix("--out-dir=")
@@ -50,8 +63,19 @@ pub fn build_command(command: String, args: []String, started: Started, io: std:
             given = arg.clone()
         }
     }
+    if cross != null {
+        return cross_sanitizer(command, cross, sanitizer, io)
+    }
     let input: String = own given ?? "."
-    let result: u8!std::IoError = build_selected(command, input, out, release, started, io)
+    let result: u8!std::IoError = build_selected(
+        command,
+        input,
+        out,
+        release,
+        sanitizer,
+        started,
+        io,
+    )
     if result.error != null {
         let failure: host::FileFailure = host::FileFailure.at(
             host::Doing.ReadPackage{ path: input.clone() },
@@ -68,6 +92,7 @@ fn build_selected(
     input: String,
     out: ?String,
     release: bool,
+    sanitizer: core::Sanitizer,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
@@ -84,7 +109,7 @@ fn build_selected(
         if (
             cut != null
             && cut.before != "KOVA_INTERNAL_TEST_NOTICE_SECONDS"
-            && !(release && release_control(cut.before))
+            && !(release && sanitizer == core::Sanitizer.None && release_control(cut.before))
         ) {
             return print_refusal("compiler control `${cut.before}`", input, io)
         }
@@ -108,7 +133,8 @@ fn build_selected(
         release: release,
         report_format: release,
         inputs: SourceInputs.new(),
-        program: !package_c,
+        program: !package_c || sanitizer != core::Sanitizer.None,
+        sanitized: sanitizer != core::Sanitizer.None,
         ..
     }
     let file: ?String = env::get("KOVA_SELFHOST_INVENTORY", io)
@@ -135,7 +161,12 @@ fn build_selected(
                     io,
                 )
             }
-            if package_c && manifest != null && attempt.has_main {
+            if (
+                package_c
+                && manifest != null
+                && attempt.has_main
+                && sanitizer == core::Sanitizer.None
+            ) {
                 if chosen.banner != null {
                     stderr::print(chosen.banner, io)
                 }
@@ -143,12 +174,14 @@ fn build_selected(
             }
             let m: ?checked::Module = attempt.module
             if m == null {
+                if sanitizer != core::Sanitizer.None {
+                    return print_refusal("sanitized C library output", input, io)
+                }
                 return print_refusal("executable needs `fn main`", input, io)
             }
             if chosen.banner != null {
                 stderr::print(chosen.banner, io)
             }
-            let checks: bool = manifest == null || manifest.checks
             return try build_image(
                 command,
                 m,
@@ -157,7 +190,8 @@ fn build_selected(
                 chosen.name,
                 out,
                 release,
-                checks,
+                sanitizer,
+                manifest,
                 started,
                 io,
             )
@@ -224,12 +258,19 @@ fn build_image(
     name: String,
     out: ?String,
     release: bool,
-    checks: bool,
+    sanitizer: core::Sanitizer,
+    manifest: ?package::Manifest,
     started: Started,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings: NativeSettings!core::ParseError = cold_native_settings(release, checks, io)
+    let checks: bool = manifest == null || manifest.checks
+    let settings: NativeSettings!core::ParseError = command_native_settings(
+        release,
+        sanitizer,
+        checks,
+        io,
+    )
     if settings.error != null {
         return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", name, io)
     }
@@ -244,6 +285,33 @@ fn build_image(
     let fault: ?NativeLinkFault = probe.link_fault()
     if fault != null {
         return print_refusal("native link: ${fault}", site, io)
+    }
+    if sanitizer != core::Sanitizer.None {
+        let request = SanitizedLink{
+            fragments: own probe.emitted,
+            sanitizer: sanitizer,
+            release: release,
+            site: site.clone(),
+            ..
+        }
+        let product: SanitizedProduct = try request.link_image(m, manifest, io)
+        match product {
+            SanitizedProduct.Stopped => return product.status
+            SanitizedProduct.Made => {
+                return try finish_executable(
+                    command,
+                    dir,
+                    name,
+                    out,
+                    release,
+                    sanitizer,
+                    product.contents,
+                    true,
+                    started,
+                    io,
+                )
+            }
+        }
     }
     if command == "run" {
         let gap: ?String = probe.run_image_gap()
@@ -274,20 +342,49 @@ fn build_image(
     if product.error != null {
         return print_refusal("native link: ${product.error}", site, io)
     }
+    return try finish_executable(
+        command,
+        dir,
+        name,
+        out,
+        release,
+        sanitizer,
+        product,
+        m.prefix_function_rows().len() != 0,
+        started,
+        io,
+    )
+}
+
+fn finish_executable(
+    command: String,
+    dir: String,
+    name: String,
+    out: ?String,
+    release: bool,
+    sanitizer: core::Sanitizer,
+    product: []u8,
+    stream: bool,
+    started: Started,
+    io: std::Io,
+) u8!std::IoError {
+    let site = "${name}.kova"
     if command == "run" {
-        let ran: u8!std::IoError = run_written(
-            name,
-            product,
-            started,
-            m.prefix_function_rows().len() != 0,
-            io,
-        )
+        let ran: u8!std::IoError = run_written(name, product, started, stream, io)
         if ran.error != null {
             return print_refusal("written program launch: ${ran.error}", site, io)
         }
         return ran
     }
-    let written: String!host::FileFailure = publish_executable(dir, name, out, release, product, io)
+    let written: String!host::FileFailure = publish_executable(
+        dir,
+        name,
+        out,
+        release,
+        sanitizer,
+        product,
+        io,
+    )
     if written.error != null {
         stderr::print("${written.error.message(command)}\n", io)
         return 1
@@ -401,6 +498,7 @@ fn publish_executable(
     name: String,
     out: ?String,
     release: bool,
+    sanitizer: core::Sanitizer,
     bytes: []u8,
     io: std::Io,
 ) String!host::FileFailure {
@@ -411,7 +509,7 @@ fn publish_executable(
         target::LINUX_X86_64,
         target::LINUX_X86_64,
         release,
-        core::Sanitizer.None,
+        sanitizer,
         [name.clone()],
         stop,
         io,

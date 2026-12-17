@@ -13,9 +13,17 @@ fn is_test_image(m: checked::Module) bool {
     return meta != null && meta.main == null && m.test_rows().len() != 0
 }
 
-fn (b: mut NativeBackend)->emit_test_startup(m: checked::Module, out: mut ImageBuild) !NativeFault {
+fn (b: mut NativeBackend)->emit_test_startup(
+    m: checked::Module,
+    plan: core::Plan,
+    settings: NativeSettings,
+    out: mut ImageBuild,
+) !NativeFault {
     let tests: []checked::Test = m.test_rows()
-    let table: !image::WireError = test_table(mut out.out, m, tests)
+    if out.system_link {
+        try b->emit_written_test_roots(m, plan, settings, mut out)
+    }
+    let table: !image::WireError = test_table(mut out.out, m, tests, out.system_link)
     if table.error != null {
         return NativeFault.PackWire{ fault: table.error }
     }
@@ -28,12 +36,54 @@ fn (b: mut NativeBackend)->emit_test_startup(m: checked::Module, out: mut ImageB
     try b->compile(g, p, core::NoLayouts{}, id, core::BindingSpace.Private, STARTUP, null, mut out)
 }
 
+fn (b: mut NativeBackend)->emit_written_test_roots(
+    m: checked::Module,
+    plan: core::Plan,
+    settings: NativeSettings,
+    out: mut ImageBuild,
+) !NativeFault {
+    let id: u32 = b.inputs->bind_written_test()
+    b.bindings->open(core::BindingSpace.Copies)
+    for i, row in m.test_rows() {
+        let loc: ?checked::Loc = row.loc
+        if loc == null || row.io != checked::TestIo.None {
+            return NativeFault.Refused{
+                row: STARTUP,
+                reason: "sanitized test root location or capability",
+            }
+        }
+        b.bindings->add(core::BindingSpace.Copies, "runtime", "kova_native_test_${i}")
+        var g = core::Graph.new()
+        var p = core::Payloads.new()
+        core::lower_written_test(
+            plan.test_entry(i),
+            m.text(loc.file),
+            loc.line,
+            loc.col,
+            settings.plan,
+            mut g,
+            mut p,
+        )
+        try b->compile(
+            g,
+            p,
+            core::NoLayouts{},
+            id,
+            core::BindingSpace.Copies,
+            u32(i),
+            null,
+            mut out,
+        )
+    }
+}
+
 // The runtime's table has a plain and a simulated function pointer per root.
 // Only the first word is relocated for a plain test; the second stays null.
 fn test_table(
     packet: mut image::Packet<image::Image>,
     m: checked::Module,
     tests: []checked::Test,
+    system_link: bool,
 ) !image::WireError {
     if tests.len() > usize(u32.MAX) / 16 {
         return image::WireError.TooLarge
@@ -59,7 +109,12 @@ fn test_table(
         if id == null || row.io != checked::TestIo.None {
             return image::WireError.BadWire
         }
-        let target: image::Name = try packet->name("kova", m.text(id))
+        let target: image::Name
+        if system_link {
+            target = try packet->name("runtime", "kova_native_test_${i}")
+        } else {
+            target = try packet->name("kova", m.text(id))
+        }
         fixups->push(
             image::Fixup{
                 section: 0,

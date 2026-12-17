@@ -23,13 +23,18 @@ struct TestOptions {
     list: bool = false,
     name: ?String = null,
     internals: List<String> = List<String>.new(),
+    sanitizer: core::Sanitizer = core::Sanitizer.None,
 }
 
 pub fn test_command(exe: String, args: []String, started: Started, io: std::Io) u8 {
     var given: ?String = null
     var opts = TestOptions{ fresh: env::get("KOVA_TEST_FRESH", io) == "1", .. }
     for arg in args {
-        if arg == "--no-cache" {
+        let mode: core::Sanitizer = sanitizer_option(arg)
+        if mode != core::Sanitizer.None && opts.sanitizer == core::Sanitizer.None {
+            opts.sanitizer = mode
+            opts.fresh = true
+        } else if arg == "--no-cache" {
             opts.fresh = true
         } else if arg == "--fixes" || arg == "--target=linux-x86_64" {
             continue
@@ -170,16 +175,28 @@ fn test_selected(
     for entry in entries {
         if entry.starts_with("KOVA_INTERNAL_") && entry != "KOVA_INTERNAL_TEST_NOTICE_SECONDS=0" {
             let cut: ?std::Cut = entry.cut("=")
-            if cut != null && !(opts.release && release_control(cut.before)) {
+            if (
+                cut != null
+                && !(
+                    opts.release
+                    && opts.sanitizer == core::Sanitizer.None
+                    && release_control(cut.before)
+                )
+            ) {
                 return print_refusal("compiler control `${cut.before}`", input, io)
             }
         }
     }
-    let manifest: ?package::Manifest = chosen.local.manifest
+    let manifest: ?package::Manifest = chosen.local.manifest.clone()
     if manifest != null && manifest.requires.len() != 0 {
         return print_refusal("test package dependency selection", input, io)
     }
-    if manifest != null && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0) {
+    // Only the instrumented system link builds package C into a test image.
+    if (
+        opts.sanitizer == core::Sanitizer.None
+        && manifest != null
+        && (manifest.c.sources.len() != 0 || manifest.c.libs.len() != 0)
+    ) {
         return print_refusal("test package C linking", input, io)
     }
     // The installed declaration rows can grant access without changing layout.
@@ -196,6 +213,7 @@ fn test_selected(
         program: true,
         tests: true,
         internals: opts.internals.clone(),
+        sanitized: opts.sanitizer != core::Sanitizer.None,
         ..
     }
     if discovery != null {
@@ -243,6 +261,7 @@ fn test_selected(
                 exe: exe.clone(),
                 dir: absolute.clone(),
                 release: opts.release,
+                sanitizer: opts.sanitizer,
             }
             return try execute_test_image(
                 m,
@@ -250,6 +269,7 @@ fn test_selected(
                 input,
                 replay,
                 discovery,
+                manifest,
                 started.program_env,
                 io,
             )
@@ -263,11 +283,17 @@ fn execute_test_image(
     site: String,
     replay: TestReplay,
     discovery: ?TestDiscovery,
+    manifest: ?package::Manifest,
     program_env: []String,
     io: std::Io,
 ) u8!std::IoError {
     var pipeline = NativePipeline.new()
-    let settings: NativeSettings!core::ParseError = cold_native_settings(replay.release, true, io)
+    let settings: NativeSettings!core::ParseError = command_native_settings(
+        replay.release,
+        replay.sanitizer,
+        true,
+        io,
+    )
     if settings.error != null {
         return print_refusal("compiler control `KOVA_INTERNAL_OPT`: ${settings.error}", site, io)
     }
@@ -277,6 +303,30 @@ fn execute_test_image(
     }
     for hole in probe.holes {
         return print_refusal("native test body ${hole.key}: ${hole.fault}", site, io)
+    }
+    if replay.sanitizer != core::Sanitizer.None {
+        let request = SanitizedLink{
+            fragments: own probe.emitted,
+            sanitizer: replay.sanitizer,
+            release: replay.release,
+            tests: true,
+            site: site.clone(),
+        }
+        let product: SanitizedProduct = try request.link_image(m, manifest, io)
+        match product {
+            SanitizedProduct.Stopped => return product.status
+            SanitizedProduct.Made => {
+                return try run_test_image(
+                    m,
+                    product.contents,
+                    replay,
+                    site,
+                    discovery,
+                    program_env,
+                    io,
+                )
+            }
+        }
     }
     let bin: ?String = env::get("KOVA_SELFHOST_RUNTIME_BIN", io)
     let digest: ?[32]u8 = bootstrap_runtime_digest(io)
@@ -298,6 +348,18 @@ fn execute_test_image(
     if bytes.error != null {
         return print_refusal("native test link: ${bytes.error}", site, io)
     }
+    return try run_test_image(m, bytes, replay, site, discovery, program_env, io)
+}
+
+fn run_test_image(
+    m: checked::Module,
+    bytes: []u8,
+    replay: TestReplay,
+    site: String,
+    discovery: ?TestDiscovery,
+    program_env: []String,
+    io: std::Io,
+) u8!std::IoError {
     let temp: host::Temp = try host::Temp.make(program_env, "kova-test", io)
     let result: u8!std::IoError = test_temporary(
         m,

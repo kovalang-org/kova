@@ -1,0 +1,317 @@
+//! Cold system-linked executables with the same instrumented C support as
+//! the reference toolchain. Do not use the install's plain runtime objects.
+
+import std
+import std::env
+import std::fs
+import std::path
+import std::stderr
+import std::stdout
+import kova_selfhost::c_build
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::host
+import kova_selfhost::image
+import kova_selfhost::link
+import kova_selfhost::package
+import kova_selfhost::target
+
+fn sanitizer_option(arg: String) core::Sanitizer {
+    if arg == "--sanitize" {
+        return core::Sanitizer.Address
+    }
+    if arg == "--sanitize=thread" {
+        return core::Sanitizer.Thread
+    }
+    return core::Sanitizer.None
+}
+
+fn cross_sanitizer(
+    command: String,
+    build_for: target::Target,
+    sanitizer: core::Sanitizer,
+    io: std::Io,
+) u8 {
+    let name: String = build_for.name()
+    if sanitizer == core::Sanitizer.None {
+        return print_refusal("${command} option `--target=${name}`", "command line", io)
+    }
+    stderr::print(
+        "error: `kova ${command}` makes sanitized code for `${name}` on a `${name}` machine alone, as it links with that machine's sanitizer runtime and C library: build it on one, or leave out the sanitizer flag\n",
+        io,
+    )
+    return 2
+}
+
+fn command_native_settings(
+    release: bool,
+    sanitizer: core::Sanitizer,
+    checks: bool,
+    io: std::Io,
+) NativeSettings!core::ParseError {
+    if sanitizer == core::Sanitizer.None {
+        return try cold_native_settings(release, checks, io)
+    }
+    let tag: u8
+    if sanitizer == core::Sanitizer.Thread {
+        tag = 2
+    } else {
+        tag = 1
+    }
+    return NativeSettings{
+        plan: core::PlanSettings{
+            release: release,
+            trace: !release,
+            checks: !release || checks,
+            sanitizer: tag,
+            system_link: true,
+            ..
+        },
+        checked_heap: false,
+        literal_switches: true,
+        ..
+    }
+}
+
+struct SanitizedLink {
+    fragments: image::Packet<image::Image>,
+    sanitizer: core::Sanitizer,
+    release: bool,
+    tests: bool = false,
+    site: String,
+}
+
+enum SanitizedProduct {
+    Made {
+        contents: String,
+    },
+    Stopped {
+        status: u8,
+    },
+}
+
+fn (request: SanitizedLink).refuse(reason: String, io: std::Io) SanitizedProduct {
+    return SanitizedProduct.Stopped{ status: print_refusal(reason, request.site, io) }
+}
+
+fn (request: SanitizedLink).diagnostic(text: String, io: std::Io) SanitizedProduct!std::IoError {
+    if request.tests {
+        try stdout::print(text, io)
+    } else {
+        stderr::print(text, io)
+    }
+    return SanitizedProduct.Stopped{ status: 1 }
+}
+
+fn (request: SanitizedLink).link_image(
+    m: checked::Module,
+    manifest: ?package::Manifest,
+    io: std::Io,
+) SanitizedProduct!std::IoError {
+    let std_root: ?String = env::get("KOVA_SELFHOST_STD_SOURCE", io)
+    if std_root == null {
+        return request.refuse("sanitizer runtime source; set KOVA_SELFHOST_STD_SOURCE", io)
+    }
+    let lib_dir: String = path::dirname(std_root)
+    let root = "${lib_dir}/runtime"
+    if try fs::stat("${root}/object.c", io) == null {
+        return request.refuse("sanitizer runtime source beside the standard library", io)
+    }
+    let entries: List<String> = host::environment()
+    let temp: host::Temp = try host::Temp.make(entries, "kova-objects", io)
+    let product: SanitizedProduct!std::IoError = request.compile(
+        m,
+        manifest,
+        root,
+        std_root,
+        temp.path,
+        entries,
+        io,
+    )
+    (own temp).finish(io)
+    if product.error != null {
+        return product.error
+    }
+    return product
+}
+
+fn (request: SanitizedLink).compile(
+    m: checked::Module,
+    manifest: ?package::Manifest,
+    root: String,
+    std_root: String,
+    dir: String,
+    entries: []String,
+    io: std::Io,
+) SanitizedProduct!std::IoError {
+    let words: List<String> = try host::c_command(
+        entries,
+        request.release,
+        request.sanitizer == core::Sanitizer.Thread,
+        true,
+        io,
+    )
+    if host::find_program(entries, words[0], io) == null {
+        return try request.diagnostic(
+            "error: the native sanitizer runtime needs `${words[0]}` on the PATH: install clang, or leave out the sanitizer flag\n",
+            io,
+        )
+    }
+    let flags = c_build::Flags{
+        cc: words.clone(),
+        release: request.release,
+        sanitizer: request.sanitizer,
+        ..
+    }
+    var objects: c_build::Objects = c_build::Objects.new(dir.clone(), entries.clone())
+    var packages = List<String>.new()
+    var libs = List<String>.new()
+    if manifest != null {
+        let result: c_build::BatchResult!c_build::CompileError = compile_package_sources(
+            manifest,
+            flags,
+            mut objects,
+            io,
+        )
+        if result.error != null {
+            return request.refuse("sanitized package C inputs: ${result.error}", io)
+        }
+        match result {
+            c_build::BatchResult.Rejected => return try request.diagnostic(result.text, io)
+            c_build::BatchResult.Made => {
+                for obj in result.objects {
+                    packages->push(obj.path.clone())
+                }
+            }
+        }
+        for lib in manifest.c.libs {
+            libs->push(lib.value.clone())
+        }
+    }
+    var source = ""
+    try runtime_include(root, "object.c", mut source, io)
+    if request.sanitizer == core::Sanitizer.Address {
+        try runtime_include(root, "core/native_asan.h", mut source, io)
+    } else {
+        try runtime_include(root, "core/native_tsan.h", mut source, io)
+    }
+    let name = "native-runtime.c"
+    try c_build::write_link_input("${dir}/${name}", source, io)
+    var argv: List<String> = flags.object_words(c_build::Flavor.Side)
+    argv->push("-fvisibility=hidden")
+    if !request.release {
+        argv->push("-DKOVA_TRACE=1")
+    }
+    let entry: Entry
+    if request.tests {
+        entry = Entry.Tests
+    } else {
+        entry = Entry.Program
+    }
+    let eligibility: Eligibility = select(m, entry, target::LINUX_X86_64, false)
+    if eligibility.runtime_backend() == host::IoBackend.Auto {
+        argv->push("-DKOVA_INTERNAL_IO_AUTO=1")
+    } else {
+        return request.refuse("sanitized runtime for a simulated or thread-bound image", io)
+    }
+    let runtime: c_build::CompileResult!c_build::CompileError = objects->one(
+        argv,
+        c_build::SourceJob{ dir: dir.clone(), path: name, generated: true, .. },
+        io,
+    )
+    if runtime.error != null {
+        return request.refuse("instrumented C runtime: ${runtime.error}", io)
+    }
+    let runtime_file: String
+    match runtime {
+        c_build::CompileResult.Rejected => {
+            return try request.diagnostic(
+                "error[c-link]: cannot compile native runtime support with `${words[0]}`\n${runtime.text}",
+                io,
+            )
+        }
+        c_build::CompileResult.Made => runtime_file = runtime.object.path.clone()
+    }
+    let called: List<String> = c_build::std_c_imports(request.fragments)
+    let built: c_build::StdBuild!c_build::CompileError = objects->std_c(std_root, called, flags, io)
+    if built.error != null {
+        return request.refuse("sanitized std C: ${built.error}", io)
+    }
+    let support: List<c_build::StdObject>
+    match built {
+        c_build::StdBuild.Rejected => {
+            return request.refuse("sanitized std C at ${built.at}: ${built.text}", io)
+        }
+        c_build::StdBuild.Made => support = own built.objects
+    }
+    let program = c_build::SystemProgram{
+        output: "${dir}/program",
+        kova_object: "${dir}/kova-code.o",
+        inputs: c_build::LinkObjects{
+            runtime: own runtime_file,
+            package_objects: own packages,
+            std_objects: own support,
+        },
+        libraries: own libs,
+    }
+    let linked: host::RunResult!c_build::SystemLinkError
+    if manifest != null {
+        linked = program.link_plain_package(
+            manifest,
+            target::LINUX_X86_64,
+            flags,
+            request.fragments,
+            link::ObjectNames.new(),
+            entries.clone(),
+            io,
+        )
+    } else {
+        linked = program.system_link(
+            target::LINUX_X86_64,
+            flags,
+            request.fragments,
+            link::ObjectNames.new(),
+            entries.clone(),
+            io,
+        )
+    }
+    if linked.error != null {
+        match linked.error {
+            c_build::SystemLinkError.Diagnostic => {
+                return try request.diagnostic(linked.error.text, io)
+            }
+            _ => return request.refuse("sanitized system C link: ${linked.error}", io)
+        }
+    }
+    if linked.term != host::Term.Exited{ code: 0 } {
+        return try request.diagnostic(
+            "error[c-link]: cannot link the native program\n${String.over(linked.stdout)}${String.over(linked.stderr)}",
+            io,
+        )
+    }
+    var file = try fs::FileReader.open(program.output, io)
+    return SanitizedProduct.Made{ contents: try file->read_all(256 << 20, io) }
+}
+
+// Flatten the same runtime-owned quotes as the embedded C translation unit.
+// In particular, keep line numbers and source spellings in compiler-rt metadata.
+fn runtime_include(root: String, file: String, out: mut String, io: std::Io) !std::IoError {
+    let text: String = try package::read_file("${root}/${file}", io)
+    var offset: usize = 0
+    for {
+        let rest: String = text[offset..]
+        let next: ?std::Cut = rest.cut("\n")
+        if next == null {
+            out->append(rest)
+            return
+        }
+        let line: String = next.before
+        if line.starts_with("#include \"") && line.ends_with("\"") {
+            try runtime_include(root, line[10..<(line.len() - 1)], mut out, io)
+        } else {
+            out->append(line)
+            out->append("\n")
+        }
+        offset += line.len() + 1
+    }
+}

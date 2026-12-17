@@ -104,6 +104,7 @@ struct ImageBuild {
     pool: mir::Constants,
     pack_link: std_assets::PackLink,
     release: bool,
+    system_link: bool = false,
     optimise: ?core::Config = null,
     demand: ReleaseDemand,
     release_entries: u32 = 0,
@@ -478,6 +479,7 @@ fn (settings: NativeSettings).body_settings() core::BodyPlan {
         compact_copies: !settings.plan.release,
         snapshot_copies: settings.snapshot_copies,
         split_record_init: settings.split_record_init,
+        sanitizer: settings.plan.sanitizer,
         trace: settings.plan.trace,
         tagged_return_home: settings.tagged_return_home,
         owner_result_home: settings.owner_result_home,
@@ -615,7 +617,7 @@ fn (b: mut NativeBackend)->emit_startup(
 ) !NativeFault {
     if is_test_image(m) {
         b.inputs->bind_test_edges(plan)
-        return try b->emit_test_startup(m, mut out)
+        return try b->emit_test_startup(m, plan, settings, mut out)
     }
     let spec: ?core::Startup!core::PlanFault = plan.startup_spec(m)
     if spec.error != null {
@@ -650,6 +652,7 @@ fn (b: mut NativeBackend)->emit_startup(
         root.result,
         settings.plan.trace,
         settings.checked_heap,
+        settings.plan.system_link,
         needs_hash_seed(plan, m),
         display_entry,
         mut g,
@@ -714,6 +717,17 @@ fn (b: mut NativeBackend)->compile(
     if verified.error != null {
         return NativeFault.Verify{ row: row, fault: verified.error }
     }
+    if g.sanitizer != core::Sanitizer.None {
+        b.index->analyse(g, payloads)
+        for i, slot in g.slot_rows() {
+            if !slot.exposed && b.index.slot_use(u32(i)) == core::SlotUse.Escaping {
+                return NativeFault.Refused{
+                    row: row,
+                    reason: "sanitizer instrumentation of exposed stack slots and their lifetimes",
+                }
+            }
+        }
+    }
     let optimise: ?core::Config = out.optimise
     if optimise != null {
         let saved: ReleaseJob = release_job(g, payloads, b.inputs, id, row, key)
@@ -759,7 +773,12 @@ fn (b: mut NativeBackend)->emit_verified_core(
         b.events->push(NativeEvent.Verified{ key: own body, parts: own parts })
     }
     // Cold path: selection consumes the very graph just verified above.
-    let options: mir::Options = mir::Options.of(out.release, false, out.release, true)
+    let options: mir::Options = mir::Options.of(
+        out.release,
+        false,
+        out.release && !out.system_link,
+        true,
+    )
     var emitted_shapes = List<u32>.new()
     if has_call_parts(g) {
         emitted_shapes = List<u32>.filled(usize(b.inputs.entry_count), 0)
