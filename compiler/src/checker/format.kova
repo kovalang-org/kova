@@ -14,8 +14,10 @@ struct PendingFormat {
     base: usize,
     next: usize = 0,
     erred: bool = false,
-    // A string read in place still has to be there when the string is written.
-    reads_string: bool = false,
+    // The moves and call borrows before the first value, which a later
+    // value's change of an earlier value's place is told from.
+    take_mark: usize = 0,
+    borrow_mark: usize = 0,
     value: ?checked::ExprId = null,
     width: ?checked::ExprId = null,
 }
@@ -26,12 +28,33 @@ enum FormatTurn implements std::Equality {
     Places,
 }
 
+// The string keeps the borrows its values' calls make until its end, as a
+// call keeps its arguments' (`format_later_reads`).
+fn (w: mut BodyWorkspace)->format_start(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pieces: ast::Run<ast::Piece>,
+) ?checked::ExprId!BodyError {
+    w.open_arg_calls += 1
+    let state = PendingFormat{
+        pieces: pieces,
+        base: w.format_pieces.len(),
+        take_mark: w.moves.takes,
+        borrow_mark: w.call_borrows.len(),
+        ..
+    }
+    return try w->format_next(mut out, src, arena, input, state)
+}
+
 // Take literal pieces until the next expression. At the end, publish the
 // run together, leaving the staged pieces of any enclosing string alone.
 fn (w: mut BodyWorkspace)->format_next(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     state: PendingFormat,
 ) ?checked::ExprId!BodyError {
     var s: PendingFormat = state
@@ -45,27 +68,18 @@ fn (w: mut BodyWorkspace)->format_next(
                 s.next += 1
             }
             ast::Piece.Value => {
-                if s.reads_string {
-                    // The later-use check for reads of a place is not ported
-                    // here. Plain reads and literals have no side effects.
-                    let value: ast::ExprKind = arena.expr(piece.expr.strip_parens(arena)).kind
-                    match value {
-                        ast::ExprKind.Name, ast::ExprKind.String, ast::ExprKind.Bool => {}
-                        _ => {
-                            w.refused = "a later interpolation value after a read of a String place"
-                            return BodyError.OutsideSlice
-                        }
-                    }
-                }
                 w->format_child(s, FormatTurn.Value, piece.expr)
                 return null
             }
         }
     }
     if s.erred {
+        w->close_arg_call()
         w.format_pieces->cut(s.base)
         return w->err(mut out)
     }
+    try w->format_later_reads(out, arena, input, s)
+    w->close_arg_call()
     return w->interpolation(mut out, s.base)
 }
 
@@ -76,6 +90,7 @@ fn (w: mut BodyWorkspace)->debug_line(
     input: BodyInput,
     d: ast::DebugPrint,
     value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let expr: checked::Expr = out.expr(value)
     if expr.type == checked::ERR {
@@ -112,13 +127,9 @@ fn (w: mut BodyWorkspace)->debug_line(
         _ => {
             let t: checked::Type = expr.type
             if (
-                !t.is_number()
-                && t != checked::BOOL
-                && t != checked::STRING
-                && input.types.pointee(t) == null
+                !try w->format_value(src, arena, input, d.value, t, FormatUse.DebugPrint, mut diags)
             ) {
-                w.refused = "debug printing a value outside the primitive formatting slice"
-                return BodyError.OutsideSlice
+                return null
             }
             let shown: String = parser::one_line(source_of(src, arena, d.value))
             w.format_pieces->push(
@@ -180,32 +191,31 @@ fn (w: mut BodyWorkspace)->format_resume(
                 match turn {
                     FormatTurn.Value => {
                         let ptr: bool = input.types.pointee(t) != null
-                        if !t.is_number() && t != checked::BOOL && t != checked::STRING && !ptr {
-                            w.refused = "interpolation of a value other than a number, bool, String or raw pointer"
-                            return BodyError.OutsideSlice
+                        let use: FormatUse
+                        if p.spec.literal {
+                            use = FormatUse.Literal
+                        } else {
+                            use = FormatUse.Interp
                         }
-                        if t == checked::STRING && !w.seal.owned_text_result(out, out.expr(v)) {
-                            match out.expr(v).kind {
-                                checked::ExprKind.String,
-                                checked::ExprKind.Interp,
-                                checked::ExprKind.Local,
-                                checked::ExprKind.Field => {}
-                                _ => {
-                                    w.refused = "interpolation of text with unported ownership or provenance"
-                                    return BodyError.OutsideSlice
-                                }
-                            }
-                        }
-                        ok = format_spec(
-                            src,
-                            arena,
-                            p.expr,
-                            p.spec,
-                            p.spec_start,
-                            input,
-                            t,
-                            ptr,
-                            mut diags,
+                        ok = (
+                            try w->format_value(src, arena, input, p.expr, t, use, mut diags)
+                            && try w->format_spec(
+                                out,
+                                src,
+                                arena,
+                                input,
+                                p.expr,
+                                v,
+                                p.spec,
+                                p.spec_start,
+                                t,
+                                ptr,
+                                mut diags,
+                            )
+                            && (
+                                p.spec.literal
+                                || !w.recursive_format(src, arena, input, p.expr, mut diags)
+                            )
                         )
                         s.value = v
                         if ok && p.spec.width_name != null {
@@ -262,12 +272,6 @@ fn (w: mut BodyWorkspace)->format_resume(
                 if !w.formats.contains(ty) {
                     w.formats->push(ty)
                 }
-                if ty == checked::STRING {
-                    match out.expr(value).kind {
-                        checked::ExprKind.Interp, checked::ExprKind.String => {}
-                        _ => s.reads_string = true
-                    }
-                }
                 var at: u32 = p.spec_start
                 if at == 0 {
                     at = arena.expr(p.expr).start
@@ -291,7 +295,7 @@ fn (w: mut BodyWorkspace)->format_resume(
         }
         _ => panic("an interpolation value turn for literal bytes")
     }
-    return try w->format_next(mut out, src, arena, s)
+    return try w->format_next(mut out, src, arena, input, s)
 }
 
 fn resolved_spec(
@@ -401,17 +405,19 @@ fn format_count(
     }
 }
 
-fn format_spec(
+fn (w: mut BodyWorkspace)->format_spec(
+    out: checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     e: ast::ExprRef,
+    value: checked::ExprId,
     s: ast::Spec,
     at: u32,
-    input: BodyInput,
     t: checked::Type,
     pointer: bool,
     diags: mut diag::DiagnosticList,
-) bool {
+) bool!BodyError {
     if at == 0 {
         return true
     }
@@ -419,6 +425,13 @@ fn format_spec(
     let source: ast::ExprRef = e.strip_parens(arena)
     let node: ast::Expr = arena.expr(source)
     let x: String = src.text[usize(node.start)..<usize(node.end)]
+    if (
+        !s.literal
+        && s.form == ast::SpecForm.Hex
+        && format_hex(src, arena, input, e, t, at, at + u32(options.len()), mut diags)
+    ) {
+        return false
+    }
     if s.literal {
         if s.form == ast::SpecForm.Plain || !t.is_signed() {
             return true
@@ -451,7 +464,7 @@ fn format_spec(
                     at,
                     "format-spec",
                     "`${letter}` writes an unsigned integer in ${base}, and ${input.format_what(x, t)}",
-                    own fix,
+                    try w->optional_format_fix(out, src, arena, input, e, value, t, own fix),
                 )
                 return false
             }
@@ -474,7 +487,16 @@ fn format_spec(
                     at,
                     "format-spec",
                     "`${letter}` writes a number with an exponent, and ${input.format_what(x, t)}",
-                    "remove `${letter}`",
+                    try w->optional_format_fix(
+                        out,
+                        src,
+                        arena,
+                        input,
+                        e,
+                        value,
+                        t,
+                        "remove `${letter}`",
+                    ),
                 )
                 return false
             }
@@ -546,7 +568,7 @@ fn format_spec(
             at,
             "format-spec",
             "`+` writes a sign before a number that isn't negative, and ${input.format_what(x, t)}",
-            "remove `+`",
+            try w->optional_format_fix(out, src, arena, input, e, value, t, "remove `+`"),
         )
         return false
     }
@@ -558,7 +580,16 @@ fn format_spec(
             at,
             "format-spec",
             "`0` pads a number with zeros after its sign, and ${input.format_what(x, t)}",
-            "write a side in place of the `0`, as in `\${${x}:<${spaced}}` or `\${${x}:>${spaced}}`: a width pads any other value with spaces",
+            try w->optional_format_fix(
+                out,
+                src,
+                arena,
+                input,
+                e,
+                value,
+                t,
+                "write a side in place of the `0`, as in `\${${x}:<${spaced}}` or `\${${x}:>${spaced}}`: a width pads any other value with spaces",
+            ),
         )
         return false
     }
@@ -583,7 +614,7 @@ fn format_spec(
                 at,
                 "format-spec",
                 "`${places}` sets the places after the point of a float, or the columns of a `String` to keep, and ${input.format_what(x, t)}",
-                own fix,
+                try w->optional_format_fix(out, src, arena, input, e, value, t, own fix),
             )
             return false
         }

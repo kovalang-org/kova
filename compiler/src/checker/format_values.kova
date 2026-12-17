@@ -1,0 +1,417 @@
+//! What `${…}` and `debug_print` write, for a value of any type: every type
+//! has `std::Format`. A value is written as its type's own `format` or the
+//! compiler's, except a mutex, which only `lock` reaches, and the parameter a
+//! type's own `format` is called on, which would recurse. A value read in
+//! place must still be there once the later values are worked out.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import std
+
+// What writes the value: `${x}`, `${x:?}` or `debug_print(x)`.
+enum FormatUse implements std::Equality {
+    Interp,
+    Literal,
+    DebugPrint,
+}
+
+fn (use: FormatUse).word() String {
+    match use {
+        FormatUse.Interp => return "`\${…}`"
+        FormatUse.Literal => return "`\${…:?}`"
+        FormatUse.DebugPrint => return "`debug_print`"
+    }
+}
+
+fn (use: FormatUse).written(x: String) String {
+    match use {
+        FormatUse.Interp => return "`\${${x}}`"
+        FormatUse.Literal => return "`\${${x}:?}`"
+        FormatUse.DebugPrint => return "`debug_print(${x})`"
+    }
+}
+
+// Checks that `e`, of type `t`, can be written as `use` says, before its
+// options: a value that may hold an error has its own checks, not ported,
+// and a mutex, or a value holding one, can't be written. Whether it can.
+fn (w: mut BodyWorkspace)->format_value(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+    use: FormatUse,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    if t.base().is_union() {
+        w.refused = "interpolation of a value that may hold an error"
+        return BodyError.OutsideSlice
+    }
+    var seen = List<u32>.new()
+    let mutex: ?MutexAt = input.types.formatted_mutex(t, false, mut seen)
+    if mutex == null {
+        return true
+    }
+    if mutex.inside || mutex.type != t {
+        w.refused = "interpolation of a value that holds a mutex"
+        return BodyError.OutsideSlice
+    }
+    let x: String = source_of(src, arena, e.strip_parens(arena))
+    diags->add(
+        src,
+        arena.expr(e).start,
+        "format-mutex",
+        "`${x}` is ${diag::an(input.types.type_name(t))}, which ${use.word()} can't write: the data of a `${mutex.name}` is reached only by the `lock` statement",
+        "write it inside `lock ${x} { … }`, where ${use.written(x)} writes the data",
+    )
+    return false
+}
+
+// The mutex a value of type `t` holds, for `format_mutex`: the value itself,
+// or one in a field, an item, a variant or a type argument (`inside`). A raw
+// pointer, an interface value, a function and a type parameter hold none.
+// A type with a `format` of its own may leave it out; that is not told apart.
+struct MutexAt {
+    type: checked::Type,
+    name: String,
+    inside: bool,
+}
+
+fn (types: TypeStore).formatted_mutex(
+    t: checked::Type,
+    inside: bool,
+    seen: mut List<u32>,
+) ?MutexAt {
+    let b: checked::Type = t.base()
+    let within: bool = inside || b != t
+    if b.is_union() {
+        let value: ?MutexAt = types.formatted_mutex(b.union_value(), true, mut seen)
+        if value != null {
+            return value
+        }
+        return types.formatted_mutex(b.union_error(), true, mut seen)
+    }
+    let m: ?MutexInfo = types.mutex_info(b)
+    if m != null {
+        return MutexAt{ type: b, name: m.name(), inside: within }
+    }
+    let i: ?u32 = b.named_index()
+    if i == null || seen.contains(i) {
+        return null
+    }
+    seen->push(i)
+    let row: TypeRow = types.row(i)
+    if row.param || row.iface != null || row.pointer || row.func != null {
+        return null
+    }
+    for a in row.args {
+        let found: ?MutexAt = types.formatted_mutex(a, true, mut seen)
+        if found != null {
+            return found
+        }
+    }
+    for f in row.fields {
+        let found: ?MutexAt = types.formatted_mutex(f.type, true, mut seen)
+        if found != null {
+            return found
+        }
+    }
+    let variants: ?List<Variant> = row.variants
+    if variants != null {
+        for v in variants {
+            for f in v.fields {
+                let found: ?MutexAt = types.formatted_mutex(f.type, true, mut seen)
+                if found != null {
+                    return found
+                }
+            }
+        }
+    }
+    return null
+}
+
+// Reports `e`, written as `${e}` in the `format` a type writes for itself,
+// when it is the parameter that `format` is called on, or its `.clone()`: it
+// would call that `format` again, until the stack overflows.
+fn (w: BodyWorkspace).recursive_format(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if input.fixed_by != "std::Format" || input.params.len() != 2 || w.decls.len() < 2 {
+        return false
+    }
+    var inner: ast::ExprRef = e.strip_parens(arena)
+    for {
+        let kind: ast::ExprKind = arena.expr(inner).kind
+        match kind {
+            ast::ExprKind.MethodCall => {
+                if kind.arrow || kind.args.count != 0 || kind.name.text(src) != "clone" {
+                    break
+                }
+                inner = kind.object.strip_parens(arena)
+            }
+            _ => break
+        }
+    }
+    let named: ast::ExprKind = arena.expr(inner).kind
+    let name: String
+    match named {
+        ast::ExprKind.Name => name = src.spelling(named.text)
+        _ => return false
+    }
+    let self: LocalDecl = w.decls[0]
+    let local: ?usize = w.find_local(src, name)
+    if (local ?? 1) != 0 || self.param == null || local_name(src, self) != name {
+        return false
+    }
+    let i: ?u32 = self.type.named_index()
+    if i == null {
+        return false
+    }
+    let row: TypeRow = input.types.row(i)
+    let out: String = local_name(src, w.decls[1])
+    let variants: ?List<Variant> = row.variants
+    let fix: String
+    if variants != null && variants.len() > 0 {
+        fix = "write what each variant is: a `match` on `${name}` whose arms write text, as `${out}->append(\"${variants[0].name.text}\")`"
+    } else if row.fields.len() == 0 || variants != null {
+        fix = "write its name, `${out}->append(\"${input.types.type_name(self.type)}{}\")`, and name the parameter `${name}` `_`, which it then doesn't read"
+    } else {
+        fix = "write its fields, as in `\${${name}.${row.fields[0].name}}`"
+    }
+    let shown: String
+    if inner == e.strip_parens(arena) {
+        shown = "`${name}`"
+    } else {
+        shown = "`${source_of(src, arena, e.strip_parens(arena))}`, a copy of `${name}`"
+    }
+    diags->add(
+        src,
+        arena.expr(e).start,
+        "recursive-format",
+        "`\${…}` on ${shown}, a parameter of `${input.name}`, calls `${input.name}` itself, so it would recurse until the stack overflows",
+        own fix,
+    )
+    return true
+}
+
+// The fix for options that need a number or a string, given `e` of type `t`:
+// for an optional of one, a test for null first, then `fix`.
+fn (w: mut BodyWorkspace)->optional_format_fix(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    value: ?checked::ExprId,
+    t: checked::Type,
+    fix: own String,
+) String!BodyError {
+    let b: checked::Type = t.base()
+    if !t.is_optional() || !(b.is_number() || b == checked::STRING) {
+        return fix
+    }
+    let what: String
+    if b == checked::STRING {
+        what = "string"
+    } else {
+        what = "number"
+    }
+    let x: String = source_of(src, arena, e)
+    var place: ?ReferencePlace = null
+    if value != null {
+        place = inline_place(out, value, false)
+        if w.place_call_under(out, value) != null {
+            place = null
+        }
+    }
+    let guard: String
+    if t.depth() > 1 {
+        w.refused = "options for a value of a nested optional type"
+        return BodyError.OutsideSlice
+    } else if place != null {
+        let leave: String = w.guard_leave(input, x, "is null", "unexpected null")
+        guard = "test it first, as in `if ${x} == null { ${leave} }`, then use `${x}`"
+    } else {
+        let y: String = w.fresh_name(src, input, "y")
+        let leave: String = w.guard_leave(input, y, "is null", "unexpected null")
+        guard = "bind it and test it first, as in `let ${y} = ${x}`, then `if ${y} == null { ${leave} }`, then use `${y}`"
+    }
+    return "${guard}: the options for a ${what} take the ${what}, not an optional"
+}
+
+// `${b:x}` on bytes: `hex::encode` writes them two digits at a time.
+fn (types: TypeStore).byte_run(t: checked::Type) bool {
+    let run: ?RunItems = types.run_items(t)
+    return run != null && run.item == checked::TYPE_U8
+}
+
+fn format_hex(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+    at: u32,
+    end: u32,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if !input.types.byte_run(t) {
+        return false
+    }
+    let hex: FixModule = input.scope.fix_module(input.modules, "std::hex")
+    let text: String = "${hex.name}::encode(${source_of(src, arena, e)})"
+    var fix = HabitFix{
+        words: "interpolate the result of `${text}` inside `\${…}`",
+        edit: List<diag::Piece>.from([
+            diag::Piece{ start: arena.expr(e).start, end: end, text: text.clone(), .. },
+        ]),
+        ..
+    }
+    fix->add_import(src, input.scope, hex)
+    diags->add_edit(
+        src,
+        at,
+        "hex-bytes",
+        "`x` writes one unsigned integer in hex; bytes are written two digits at a time by `hex::encode`",
+        own fix.words,
+        own fix.edit,
+    )
+    return true
+}
+
+// Each value read in place, of a type other than plain data, is read only
+// once the string works out every value after it: a later value that moves
+// or changes its place would leave it read changed or freed. Zig reports
+// those (`laterUse`); their fixes are not ported here.
+fn (w: mut BodyWorkspace)->format_later_reads(
+    out: checked::Bodies,
+    arena: ast::Arena,
+    input: BodyInput,
+    state: PendingFormat,
+) !BodyError {
+    if w.moves.dead {
+        return
+    }
+    let written: []ast::Piece = arena.pieces.get(state.pieces)
+    let checked_pieces: []checked::Piece = w.format_pieces.items()[state.base..]
+    var last: u32 = 0
+    for p in written {
+        match p {
+            ast::Piece.Value => last = arena.expr(p.expr).end
+            _ => {}
+        }
+    }
+    let moved: bool = w.moves.takes != state.take_mark
+    var k: usize = 0
+    for p in written {
+        match p {
+            ast::Piece.Value => {
+                // The checked run keeps the literal bytes in between.
+                for k < checked_pieces.len() {
+                    match checked_pieces[k] {
+                        checked::Piece.Value => break
+                        _ => k += 1
+                    }
+                }
+                let piece: checked::Piece = checked_pieces[k]
+                k += 1
+                let value: checked::ExprId
+                match piece {
+                    checked::Piece.Value => value = piece.expr
+                    _ => panic("a checked interpolation lost a value")
+                }
+                let end: u32 = arena.expr(p.expr).end
+                if end >= last || input.types.primitive(out.expr(value).type) {
+                    continue
+                }
+                if w.format_read_changed(out, input, value, state, end, last, moved) {
+                    w.refused = "a later interpolation value that moves or changes an earlier value's place"
+                    return BodyError.OutsideSlice
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// Whether a value after `end`, up to `last`, may move or change what
+// `value` reads; any later move or change of a value read from no known
+// place counts.
+fn (w: BodyWorkspace).format_read_changed(
+    out: checked::Bodies,
+    input: BodyInput,
+    value: checked::ExprId,
+    state: PendingFormat,
+    end: u32,
+    last: u32,
+    moved: bool,
+) bool {
+    let through: usize = w.call_borrows.len()
+    let read: ?ReferencePlace
+    let returned: ?PlaceCall = w.place_call_under(out, value)
+    if returned != null {
+        read = returned.backing(out)
+    } else {
+        read = inline_place(out, value, true)
+    }
+    if read == null {
+        // A new owner is made as its value is worked out, and read where it is.
+        if w.new_owner(out, input, value) {
+            return false
+        }
+        if moved {
+            return true
+        }
+        for b in w.call_borrows.items()[state.borrow_mark..<through] {
+            if b.at >= end {
+                return true
+            }
+        }
+        return false
+    }
+    if (
+        w.later_take(read.local, read.path, end, last) != null
+        || w.overlapping_call_borrow(out, input.types, read, state.borrow_mark, through, end)
+            != null
+    ) {
+        return true
+    }
+    let l: LocalDecl = w.decls[usize(read.local)]
+    for place in w.views.at(l.lies) {
+        match place {
+            Within.Place => {
+                let whole = ReferencePlace{
+                    local: place.local,
+                    path: List<checked::PathStep>.new(),
+                }
+                if (
+                    w.later_take(place.local, [], end, last) != null
+                    || w.overlapping_call_borrow(
+                            out,
+                            input.types,
+                            whole,
+                            state.borrow_mark,
+                            through,
+                            end,
+                        )
+                        != null
+                ) {
+                    return true
+                }
+            }
+            _ => {}
+        }
+    }
+    if l.writable_in != null {
+        let backing: ReferencePlace = w.storage_place(out, read.local, read.path)
+        if w.later_take(backing.local, backing.path, end, last) != null {
+            return true
+        }
+    }
+    return false
+}
