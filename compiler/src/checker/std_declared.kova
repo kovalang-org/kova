@@ -1,0 +1,165 @@
+// The installed std functions that aren't generic, loaded into the walk
+// where the build reaches them, as the existing compiler's check walk
+// demands them (`Unchecked.check`) before `instantiate`: from `main` or the
+// tests, through every call a body writes, a std body's included. A
+// function the written pack links is its boundary and calls nothing more; a
+// generic one is followed only without a pack, as Zig's walk does. Each
+// loaded body is a row of the walk, visited before the package's own
+// functions, by slot (Zig's `demanded`), so the instances it calls are made
+// and its call sites name them; `publish_std_bodies` then lowers that body
+// instead of the template's.
+
+import kova_selfhost::checked
+import kova_selfhost::image
+import kova_selfhost::std_assets
+
+fn (w: WitnessReplay).called_slots(run: checked::Range, out: mut List<u32>) {
+    for i in run.start..<(run.start + run.len) {
+        let d: WitnessDemand = w.demands[usize(i)]
+        match d {
+            WitnessDemand.Call => out->push(d.call.slot)
+            _ => {}
+        }
+    }
+}
+
+fn (image: mut PackageImage)->load_std_declared(
+    reach: mut WitnessReplay,
+    library: Prefix,
+    templates: mut StdTemplates,
+    roots: []usize,
+) {
+    var from = List<u32>.new()
+    for k in roots {
+        from->push(reach.prefix + u32(k))
+    }
+    for row in reach.tests {
+        reach.called_slots(row.demands, mut from)
+    }
+    var seen = Set<u32>.new()
+    for {
+        let next: ?u32 = from->pop()
+        if next == null {
+            return
+        }
+        let slot: u32 = next
+        if seen.contains(slot) {
+            continue
+        }
+        seen->add(slot)
+        if slot >= reach.prefix {
+            let k = usize(slot - reach.prefix)
+            if k < reach.declared {
+                reach.called_slots(reach.rows[k].demands, mut from)
+            }
+            continue
+        }
+        var row: ?usize = reach.std_rows.get(slot)
+        if row == null {
+            row = image->load_declared(mut reach, library, mut templates, slot)
+        }
+        if row == null || (image.pack != null && image.sigs[row].type_params.len() != 0) {
+            continue
+        }
+        reach.called_slots(reach.rows[row].demands, mut from)
+    }
+}
+
+// Load std function `slot` as a row of the walk: a template, without a
+// pack, or a body the build lowers. Null for one the pack links, the
+// compiler writes, or that calls C.
+fn (image: mut PackageImage)->load_declared(
+    reach: mut WitnessReplay,
+    library: Prefix,
+    templates: mut StdTemplates,
+    slot: u32,
+) ?usize {
+    let read: ?PublishedSignature!RowError = library.std_signature(slot)
+    if read.error != null {
+        return null
+    }
+    let sig: ?PublishedSignature = own read
+    if sig == null {
+        return null
+    }
+    if sig.type_params.len() != 0 {
+        if image.pack != null {
+            return null
+        }
+        image->load_templates(mut reach, library, mut templates, List<u32>.from([slot]))
+        return reach.std_rows.get(slot)
+    }
+    let loaded: ?checked::Function = templates->load(mut image.module, library, slot)
+    if loaded == null {
+        return null
+    }
+    let f: checked::Function = loaded
+    if f.generic || f.dispatch || f.runtime != null || f.pack_flags != null {
+        return null
+    }
+    let body: checked::Body = image.module.bodies.body(f.body)
+    if body.facts == null || body.calls_c || image.pack_links(f) {
+        return null
+    }
+    let signature: usize = image.sigs.len()
+    reach.std_links->push(image.std_link(slot, f, sig))
+    image.sigs->push(own sig)
+    image.std_templates->push(StdTemplate{ slot: slot, function: f, owner: null })
+    reach.rows->push(VisitRow{ .. })
+    reach.std_rows->put(slot, signature)
+    reach.std_declared->push(slot)
+    reach->add_body(signature, image.module.bodies, f.body, true)
+    var calls = List<u32>.new()
+    reach.std_template_calls(reach.rows[signature].demands, mut calls)
+    if calls.len() != 0 {
+        image.generic = true
+        image->load_templates(mut reach, library, mut templates, own calls)
+    }
+    return signature
+}
+
+// Whether the written pack links `f` (`link_packed`): a declared function
+// that isn't an operator, by its identity.
+fn (image: PackageImage).pack_links(f: checked::Function) bool {
+    let pack: ?std_assets::Pack = image.pack
+    let name: ?checked::Text = f.identity
+    if pack == null || name == null || f.declared_operator {
+        return false
+    }
+    let spelling: []u8 = image.module.text(name)
+    return pack.find("kova", spelling, image::spelling_hash(spelling)) != null
+}
+
+// The loaded std functions, by slot, visited before the package's own.
+fn (w: mut WitnessReplay)->visit_std_declared(
+    out: mut checked::Bodies,
+    types: mut TypeStore,
+    sigs: []PublishedSignature,
+) {
+    var slots: List<u32> = w.std_declared.clone()
+    slots->sort()
+    for slot in slots {
+        let i: ?usize = w.std_rows.get(slot)
+        if i != null && w.reached(i) {
+            w->visit(mut out, types, sigs, i)
+            w->visit_instances(mut out, mut types, sigs)
+        }
+    }
+}
+
+// Std function `slot` as the walk loaded and specialized it, if it did.
+pub fn (image: PackageImage).std_declared(slot: u32) ?checked::Function {
+    let walk: ?WitnessReplay = image.walk
+    if walk == null {
+        return null
+    }
+    let signature: ?usize = walk.std_rows.get(slot)
+    if (
+        signature == null
+        || !walk.reached(signature)
+        || image.sigs[signature].type_params.len() != 0
+    ) {
+        return null
+    }
+    return image.std_templates[signature - image.functions.len()].function
+}
