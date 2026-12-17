@@ -1,0 +1,166 @@
+// The fields of a variant, read through a local that a `match` arm narrows
+// to it: `shape.radius` in the `Shape.Circle` arm of `match shape`. The read
+// doesn't change the enum's type; the field edge names the arm that proves
+// the variant. A borrowed formal lends any of its fields, as a borrowed
+// record does. A local that owns its value gives copies of plain payloads;
+// a view or a move of an owned payload, and a local that can change under
+// its narrowing, are outside this slice.
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// Whether a `match` arm on the local `l` narrows it to the arm's variant:
+// one no write can change while the arm runs.
+fn (l: LocalDecl).narrows_variant() bool {
+    if l.param == null {
+        return !l.mutable
+    }
+    return l.param == ParamMode.Borrow || l.param == ParamMode.Own
+}
+
+// The local or parameter `e` names, inside any parentheses.
+fn (w: BodyWorkspace).named_local(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) ?usize {
+    let node: ast::Expr = arena.expr(e.strip_parens(arena))
+    match node.kind {
+        ast::ExprKind.Name => return w.find_local(source, source.spelling(node.kind.text))
+        _ => return null
+    }
+}
+
+// The local a `match` on `e`, of the enum type `t`, narrows in each arm
+// whose sole pattern is a variant.
+fn (w: BodyWorkspace).variant_local(
+    source: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    e: ast::ExprRef,
+    t: checked::Type,
+) ?usize {
+    let i: ?usize = w.named_local(source, arena, e)
+    if i == null || input.match_enum(t) == null || !w.decls[i].narrows_variant() {
+        return null
+    }
+    return i
+}
+
+// Whether the payload `node`, of type `t`, is read where it is written and
+// kept by nothing: the value of a `match`, a piece of a string, or a side of
+// a comparison with a literal. Its owner holds it throughout.
+fn (w: BodyWorkspace).payload_read_now(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    t: checked::Type,
+) bool {
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent != null && t == checked::STRING {
+        match parent {
+            CheckFrame.MatchHead, CheckFrame.FormatPiece => return true
+            _ => {}
+        }
+    }
+    return w.reads_view_now(src, arena, node, t)
+}
+
+// Resolve the field `node`, read from `value`, a value of the enum of row
+// `ty`. Null for a field of an enum of `std` that no arm proves, which the
+// ordinary field lookup reads, with the habits of the fields it lacks.
+fn (w: mut BodyWorkspace)->variant_field(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    value: checked::ExprId,
+    ty: u32,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let e: ast::Expr = arena.expr(node)
+    let object: ast::ExprRef
+    let name: ast::Name
+    match e.kind {
+        ast::ExprKind.Field => {
+            object = e.kind.object
+            name = e.kind.name
+        }
+        _ => panic("a variant member that is not a field")
+    }
+    let row: TypeRow = input.types.row(ty)
+    let variants: ?List<Variant> = row.variants
+    if variants == null {
+        panic("a variant member of a non-enum")
+    }
+    let field: String = name.text(src)
+    let local: ?usize = w.named_local(src, arena, object)
+    if local != null && w.decls[local].narrows_variant() {
+        let root: LocalDecl = w.decls[local]
+        let arm: ?checked::ArmId = root.variant_arm
+        if arm != null {
+            let selected: u32 = out.arm(arm).index
+            for position, member in variants[usize(selected)].fields {
+                if member.name != field {
+                    continue
+                }
+                if (
+                    root.param != ParamMode.Borrow
+                    && !scalar(member.type)
+                    && !input.plain_type(member.type)
+                    && !w.payload_read_now(src, arena, node, member.type)
+                ) {
+                    w.refused = "a payload that isn't plain data, read from an enum a local owns"
+                    return BodyError.OutsideSlice
+                }
+                return out->add_expr(
+                    checked::Expr{
+                        type: member.type,
+                        kind: checked::ExprKind.Field{
+                            object: value,
+                            index: u32(position),
+                            arm: arm,
+                        },
+                        ..
+                    },
+                )
+            }
+        }
+    }
+    if row.src.in_std() {
+        return null
+    }
+    // No arm narrows anything outside a `match`: a variant's field, or a
+    // name no variant has, is the writer's mistake.
+    if !w.inside_match() {
+        let t: checked::Type = out.expr(value).type
+        return (
+            try w->unnarrowed_variant_field(mut out, src, arena, input, e, t, mut diags)
+            ?? w->err(mut out)
+        )
+    }
+    if local == null {
+        w.refused = "a variant member of a value other than a local or a parameter"
+        return BodyError.OutsideSlice
+    }
+    if !w.decls[local].narrows_variant() {
+        // A write ends the narrowing, which has its own error.
+        w.refused = "a variant member of a local or a parameter that can change"
+        return BodyError.OutsideSlice
+    }
+    let name_of: String = input.types.type_name(checked::Type.of_named(ty))
+    for v in variants {
+        for member in v.fields {
+            if member.name == field {
+                let x: String = expr_text(src, arena, object)
+                diags->add(
+                    src,
+                    name.start,
+                    "enum-field",
+                    "`${x}` is ${diag::an(name_of)}, an enum, and the fields of its variants are reached with a `match`",
+                    "read `${x}.${field}` in a `match ${x}` arm whose sole pattern is `${name_of}.${v.name.text}`",
+                )
+                return w->err(mut out)
+            }
+        }
+    }
+    w.refused = "an enum member other than a declared variant field"
+    return BodyError.OutsideSlice
+}

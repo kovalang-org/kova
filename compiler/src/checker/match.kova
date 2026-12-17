@@ -170,6 +170,108 @@ fn (input: BodyInput).variants_of(t: checked::Type) ?Domain {
     return input.variants_at(i)
 }
 
+// The declaration row of the enum a `match` on `t` takes the variants of:
+// any enum, of the package, of `std` or generic, whatever its variants hold.
+// A type parameter or an interface has no variants to list.
+fn (input: BodyInput).match_enum(t: checked::Type) ?u32 {
+    let i: ?u32 = t.named_index()
+    if i == null || t.depth() != 0 {
+        return null
+    }
+    let r: TypeRow = input.types.row(i)
+    if r.param || r.iface != null || r.variants == null {
+        return null
+    }
+    return i
+}
+
+// Whether a `match` works on a value of `t`: an integer, a `String` or an enum.
+fn (input: BodyInput).matchable(t: checked::Type) bool {
+    return t.is_int() || t == checked::STRING || input.match_enum(t) != null
+}
+
+// Report the `match` at `at` on `text`, of the named type `t`, which is no
+// enum: a type parameter, an interface or a struct.
+fn (w: mut BodyWorkspace)->unmatchable(
+    source: diag::Source,
+    input: BodyInput,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    diagnostics: mut diag::DiagnosticList,
+) !BodyError {
+    let i: ?u32 = t.named_index()
+    if i == null {
+        w.refused = "a `match` on a value of a type with no name"
+        return BodyError.OutsideSlice
+    }
+    let r: TypeRow = input.types.row(i)
+    let name: String = input.types.type_name(t)
+    let caller: String = "match on the value where its type is known, in the caller, and pass the result in"
+    if r.param {
+        diagnostics->add(
+            source,
+            at,
+            "type-parameter",
+            "`${text}` is ${diag::an(name)}, a type parameter, which may be any type, and a `match` works on an enum, an integer or a `String`",
+            own caller,
+        )
+        return
+    }
+    if r.iface != null {
+        if i < input.types.frozen_len() && name != "std::Error" {
+            // The functions of an interface of `std` aren't the package's to count.
+            w.refused = "a `match` on an interface of `std` with functions"
+            return BodyError.OutsideSlice
+        }
+        let fix: String
+        if i < input.types.frozen_len() || input.own_functions(i) == 0 {
+            fix = own caller
+        } else {
+            fix = "match on what a function of `${name}` gives, or on the value where its type is known, in the caller"
+        }
+        diagnostics->add(
+            source,
+            at,
+            "match-type",
+            "`${text}` is ${diag::an(name)}, an interface, which has only its functions, and a `match` works on an enum, an integer or a `String`",
+            own fix,
+        )
+        return
+    }
+    let std_type: bool = r.src.in_std()
+    let fix: String
+    if std_type && name == "std::Duration" {
+        fix = "compare it in an `if`, as in `if ${text} < 5s {`, or match on its count in a unit, `match ${text} / 1ms {`"
+    } else if std_type && (name == "std::Instant" || name == "std::Timestamp") {
+        fix = "compare it with another point in an `if`, as in `if ${text} < deadline {`, or the span since one, `if ${text} - start < 5s {`"
+    } else if !input.sees_module(source, r.src) && r.hides_fields() {
+        // Its fix lists the functions of the type, declared in another module.
+        w.refused = "a `match` on a struct of another module with hidden fields"
+        return BodyError.OutsideSlice
+    } else if r.fields.len() > 0 {
+        fix = "compare its fields with `if`, as in `if ${text}.${r.fields[0].name} == … {`"
+    } else {
+        fix = "compare it with `if`, as in `if ${text} == … {`"
+    }
+    diagnostics->add(
+        source,
+        at,
+        "match-type",
+        "`${text}` is ${diag::an(name)}, a struct, and a `match` works on an enum, an integer or a `String`",
+        own fix,
+    )
+}
+
+fn (r: TypeRow).hides_fields() bool {
+    for f in r.fields {
+        if !f.public {
+            return true
+        }
+    }
+    return false
+}
+
 // The enum of the package named `name`, as the file writes it.
 fn (input: BodyInput).enum_named(name: String) ?Domain {
     for i in input.types.frozen_len()..<input.types.published_len() {
@@ -228,6 +330,57 @@ fn (v: Domain).find(name: String) ?usize {
         }
     }
     return null
+}
+
+// Report the variant `name`, which the enum of `std` whose variants are
+// `domain` lacks, where another language's word for one of them has a fix
+// of its own. Whether it did.
+fn (w: mut BodyWorkspace)->std_variant_habit(
+    source: diag::Source,
+    input: BodyInput,
+    name: ast::Name,
+    domain: Domain,
+    diagnostics: mut diag::DiagnosticList,
+) bool!BodyError {
+    let i: ?u32 = domain.enum_index
+    if i == null || !input.types.row(i).src.in_std() {
+        return false
+    }
+    let text: String = name.text(source)
+    match domain.name {
+        "flags::Argument" => {
+            if text != "Long" && text != "Short" {
+                return false
+            }
+            diagnostics->add_edit(
+                source,
+                name.start,
+                "unknown-variant",
+                "`flags::Argument` has no variant `${text}`: `Flag.name` keeps its leading dashes",
+                "write `flags::Argument.Flag`",
+                List<diag::Piece>.from([
+                    diag::Piece{
+                        start: name.start,
+                        end: name.start + u32(text.len()),
+                        text: "Flag",
+                        ..
+                    },
+                ]),
+            )
+            return true
+        }
+        "fs::IfExists",
+        "std::Signal",
+        "crypto::HashAlgorithm",
+        "crypto::SignatureAlgorithm",
+        "process::Stdin",
+        "process::Stdout",
+        "process::Stderr" => {
+            w.refused = "an unknown variant of an enum of `std` with fixes of its own"
+            return BodyError.OutsideSlice
+        }
+        _ => return false
+    }
 }
 
 // The variants for a fix: ``the variants of `Op` are `Op.Add` and `Op.Sub` ``.
@@ -648,14 +801,40 @@ fn (w: mut BodyWorkspace)->pattern_part(
     }
 }
 
-// A word already refused by `reject_pattern_own` does not get a second
-// pattern-type error at the same position.
-fn owned_pattern_value(source: diag::Source, arena: ast::Arena, e: ast::ExprRef) bool {
-    let node: ast::Expr = arena.expr(e.strip_parens(arena))
-    match node.kind {
-        ast::ExprKind.Give => return source.text[usize(node.start)..].starts_with("own")
-        _ => return false
+// `e` inside any parentheses and any `own`: a pattern that `reject_pattern_own`
+// has reported for its `own` is checked as the pattern without it.
+fn pattern_expr(arena: ast::Arena, e: ast::ExprRef) ast::ExprRef {
+    var x: ast::ExprRef = e.strip_parens(arena)
+    for {
+        let k: ast::ExprKind = arena.expr(x).kind
+        match k {
+            ast::ExprKind.Give => x = k.value.strip_parens(arena)
+            _ => return x
+        }
     }
+}
+
+// `pat` with each of its values as `pattern_expr` reads it.
+fn without_own(arena: ast::Arena, pat: ast::Pattern) ast::Pattern {
+    var out: ast::Pattern = pat
+    match pat.kind {
+        ast::PatternKind.Value => {
+            out.kind = ast::PatternKind.Value{ value: pattern_expr(arena, pat.kind.value) }
+        }
+        ast::PatternKind.Range => {
+            var r: ast::PatternRange = pat.kind.value
+            let start: ?ast::ExprRef = r.start
+            if start != null {
+                r.start = pattern_expr(arena, start)
+            }
+            let end: ?ast::ExprRef = r.end
+            if end != null {
+                r.end = pattern_expr(arena, end)
+            }
+            out.kind = ast::PatternKind.Range{ value: r }
+        }
+    }
+    return out
 }
 
 // A pattern can contain `own` without the ordinary body walk seeing it.
@@ -779,7 +958,10 @@ fn (w: mut BodyWorkspace)->match_head(
         w.frames->push(CheckFrame.Scope{ scope: parent })
         return
     }
-    let local: ?usize = w.match_proof_local(source, arena, m.subject)
+    var local: ?usize = w.match_proof_local(source, arena, m.subject)
+    if local == null {
+        local = w.variant_local(source, arena, input, m.subject, out.expr(subject).type)
+    }
     let result: ?usize = w.matched_result(source, arena, m.subject)
     let non_null: ?NonNull
     if local != null && w.decls[local].type.is_optional() {
@@ -866,7 +1048,7 @@ fn (w: mut BodyWorkspace)->match_head(
             w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
             return
         }
-        if !t.is_int() && t != checked::STRING && input.enum_row(t, true) == null {
+        if !input.matchable(t) {
             diagnostics->add(
                 source,
                 node.start,
@@ -881,53 +1063,45 @@ fn (w: mut BodyWorkspace)->match_head(
     } else {
         optional = null
     }
-    let variants: ?Domain = input.variants_of(t)
+    if t.is_float() {
+        diagnostics->add(
+            source,
+            node.start,
+            "match-type",
+            "`${text}` is ${diag::an(input.types.type_name(t))}, and a `match` works on an enum, an integer or a `String`, not a float",
+            "compare it with `if`, as in `if ${text} < 0 {` … `} else if ${text} == 0 {` … `} else {` … `}`",
+        )
+        w->unchecked_arms(source, arena, m, mut diagnostics)
+        w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
+        return
+    }
+    let enum_index: ?u32 = input.match_enum(t)
     var domain = Domain{ kind: DomainKind.Number, .. }
     let all: ValueSpan
     if t == checked::STRING {
         domain = Domain{ kind: DomainKind.Strings, name: "String", .. }
         all = ValueSpan{ lo: Exact.of_u64(0), hi: Exact.magnitude(I128_MAX_HIGH, ~u64(0)) }
-    } else if variants != null {
+    } else if enum_index != null {
+        let variants: Domain = input.variants_at(enum_index)
         if variants.names.len() == 0 {
             w.refused = "a `match` on an enum with no variants"
             return BodyError.OutsideSlice
         }
         all = ValueSpan{ lo: Exact.of_u64(0), hi: Exact.of_u64(u64(variants.names.len() - 1)) }
-        domain = variants.clone()
+        domain = own variants
     } else if t.is_int() {
         all = ValueSpan{ lo: Exact.of_bound(t.min()), hi: Exact.of_bound(t.max()) }
-    } else if input.record_row(t) != null {
-        let r: TypeRow = input.types.row(input.record_row(t) ?? 0)
-        let name: String = input.types.type_name(t)
-        let fix: String
-        if r.fields.len() > 0 {
-            fix = "compare its fields with `if`, as in `if ${text}.${r.fields[0].name} == … {`"
-        } else {
-            fix = "compare it with `if`, as in `if ${text} == … {`"
-        }
-        diagnostics->add(
-            source,
-            node.start,
-            "match-type",
-            "`${text}` is ${diag::an(name)}, a struct, and a `match` works on an enum, an integer or a `String`",
-            own fix,
-        )
+    } else {
+        try w->unmatchable(source, input, node.start, text, t, mut diagnostics)
         w->unchecked_arms(source, arena, m, mut diagnostics)
         w->start_match_blocks(mut out, source, arena, base, state, diagnostics.items.len())
         return
-    } else {
-        w.refused = "a `match` on a value of a type other than an integer or an enum of the package"
-        return BodyError.OutsideSlice
     }
     // A non-plain subject that isn't already in a place needs a storage
-    // home for the arms. This slice only seals those backed by a binding.
-    match out.expr(subject).kind {
-        checked::ExprKind.Local => {}
-        _ => {
-            if !input.types.is_plain(subject_type) {
-                w->note_fact_gap("a match subject needing its own storage")
-            }
-        }
+    // home for the arms. This slice only seals those backed by a binding,
+    // or read in place from one, as a narrowed variant's field.
+    if !input.types.is_plain(subject_type) && !in_local(out, subject) {
+        w->note_fact_gap("a match subject needing its own storage")
     }
     try w->scan_match(
         mut out,
@@ -940,6 +1114,20 @@ fn (w: mut BodyWorkspace)->match_head(
         mut diagnostics,
         io,
     )
+}
+
+// Whether `e` is a local, or a field or payload read in place from one.
+fn in_local(out: checked::Bodies, e: checked::ExprId) bool {
+    var x: checked::ExprId = e
+    for {
+        let kind: checked::ExprKind = out.expr(x).kind
+        match kind {
+            checked::ExprKind.Local => return true
+            checked::ExprKind.Field => x = kind.object
+            checked::ExprKind.Payload => x = kind.operand
+            _ => return false
+        }
+    }
 }
 
 // Work for the exit summary of arms that the checker doesn't enter.
@@ -2025,18 +2213,16 @@ fn (w: mut BodyWorkspace)->pattern(
     source: diag::Source,
     arena: ast::Arena,
     input: BodyInput,
-    pat: ast::Pattern,
+    given: ast::Pattern,
     t: checked::Type,
     domain: mut Domain,
     subject: ast::ExprRef,
     diagnostics: mut diag::DiagnosticList,
 ) PatternValue!BodyError {
+    let pat: ast::Pattern = without_own(arena, given)
     match pat.kind {
         ast::PatternKind.Value => {
             let value: ast::ExprRef = pat.kind.value
-            if owned_pattern_value(source, arena, value) {
-                return PatternValue.Bad
-            }
             match arena.expr(value.strip_parens(arena)).kind {
                 ast::ExprKind.Bad => return PatternValue.Bad
                 _ => {}
@@ -2268,6 +2454,15 @@ fn (w: mut BodyWorkspace)->variant_pattern(
                     let v: ?usize = domain.find(name)
                     if v != null {
                         return one_variant(v)
+                    }
+                    if try w->std_variant_habit(
+                        source,
+                        input,
+                        x.kind.name,
+                        domain,
+                        mut diagnostics,
+                    ) {
+                        return PatternValue.Bad
                     }
                     var near = Nearest.of(name)
                     for k, n in domain.names {
@@ -2882,9 +3077,6 @@ fn (w: mut BodyWorkspace)->range_pattern(
     }
     var bounds = List<Exact>.new()
     for bound in [rs, re] {
-        if owned_pattern_value(source, arena, bound) {
-            return PatternValue.Bad
-        }
         let k: ast::ExprRef = bound.strip_parens(arena)
         let x: ast::Expr = arena.expr(k)
         match x.kind {
@@ -3555,7 +3747,7 @@ fn (w: mut BodyWorkspace)->next_match_arm(
             w.moves.flows[local].non_null = NonNull{ at: state.at, kind: NonNullKind.Arm }
         }
         let variant: ?u32 = info.variant
-        if variant != null && declared.param == ParamMode.Borrow {
+        if variant != null && declared.narrows_variant() {
             w.decls[local].variant_arm = out->add_arm(checked::VariantArm{ index: variant })
         }
     }
