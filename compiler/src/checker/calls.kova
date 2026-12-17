@@ -50,6 +50,14 @@ enum CallRef {
         k: u32,
         receiver: bool,
     },
+    /// A static constructor with one bound owner parameter. An optional
+    /// formal takes an owning run of that item type.
+    Applied {
+        slot: u32,
+        item: checked::Type,
+        param: ?checked::Type,
+        result: checked::Type,
+    },
     /// The function value `value`, of the function type `func` (its row).
     Through {
         value: checked::ExprId,
@@ -206,7 +214,7 @@ fn (input: BodyInput).callee(
     match target {
         CallRef.Named => return input.callees.get(callee_text(src, arena, node))
         CallRef.Attached => return input.attached[usize(target.k)]
-        CallRef.Through => return null
+        CallRef.Applied, CallRef.Through => return null
     }
 }
 
@@ -234,6 +242,10 @@ fn (input: BodyInput).formal_count(
     node: ast::ExprRef,
     target: CallRef,
 ) usize {
+    match target {
+        CallRef.Applied => return usize(target.param != null)
+        _ => {}
+    }
     let callee: ?Callee = input.callee(src, arena, node, target)
     if callee != null {
         return callee.types.params.len()
@@ -253,6 +265,12 @@ fn (input: BodyInput).formal(
 }
 
 fn (input: BodyInput).resolved_formal(callee: ?Callee, target: CallRef, k: usize) Formal {
+    match target {
+        CallRef.Applied => {
+            return Formal{ type: target.param ?? checked::ERR, writable: false, owned: true }
+        }
+        _ => {}
+    }
     if callee != null {
         let p: ParamType = callee.types.params[k]
         return Formal{ type: p.type, writable: p.writable, owned: p.owned }
@@ -275,6 +293,10 @@ fn (input: BodyInput).formal_name(
     target: CallRef,
     k: usize,
 ) String {
+    match target {
+        CallRef.Applied => return "items"
+        _ => {}
+    }
     let callee: ?Callee = input.callee(src, arena, node, target)
     if callee != null {
         return callee.types.params[k].name.clone()
@@ -293,6 +315,10 @@ fn (input: BodyInput).result_of(
 }
 
 fn (input: BodyInput).resolved_result(callee: ?Callee, target: CallRef) ?checked::Type {
+    match target {
+        CallRef.Applied => return target.result
+        _ => {}
+    }
     if callee != null {
         return callee.types.ret
     }
@@ -313,6 +339,7 @@ fn (input: BodyInput).call_name(
     target: CallRef,
 ) String {
     match target {
+        CallRef.Applied => return "List<T>.${callee_text(src, arena, node)}"
         CallRef.Attached => {
             let callee: Callee = input.attached[usize(target.k)]
             let owner: ?u32 = callee.owner
@@ -551,7 +578,15 @@ fn (w: mut BodyWorkspace)->call_target(
     }
     var writable_args: bool = false
     var owning_args: bool = false
+    let applied: bool
+    match target {
+        CallRef.Applied => applied = true
+        _ => applied = false
+    }
     for k in skip..<count {
+        if applied {
+            continue
+        }
         let p: Formal = input.formal(src, arena, node, target, k)
         let k_param: ?usize = scalar_parameter(p.type, params)
         if k_param != null && (scalar_generic || !p.type.is_optional()) && !p.writable && !p.owned {
@@ -650,7 +685,9 @@ fn (w: mut BodyWorkspace)->call_target(
         w.refused = "an open call result"
         return BodyError.OutsideSlice
     }
-    if result != null && !input.passes(result, false) && !place_call && missing == null {
+    if (
+        result != null && !applied && !input.passes(result, false) && !place_call && missing == null
+    ) {
         let task_result_type: bool = (
             (w.is_task(node) || w.task_probe == node)
             && result.is_union()
@@ -1317,7 +1354,11 @@ fn (w: mut BodyWorkspace)->made_call(
     if callee != null && input.fixed_place_call(callee) {
         w->note_fact_gap("a call handing out a writable place")
     }
-    let types: checked::Run<checked::Type> = out->add_types(w.call_bindings(bindings))
+    let types: checked::Run<checked::Type>
+    match target {
+        CallRef.Applied => types = out->add_types([target.item])
+        _ => types = out->add_types(w.call_bindings(bindings))
+    }
     if bindings.len != 0 {
         w.type_bindings->cut(usize(bindings.start))
     }
@@ -1334,6 +1375,9 @@ fn (w: mut BodyWorkspace)->made_call(
     }
     let loc: ?checked::LocId = out->add_loc(w.loc(src, at))
     match target {
+        CallRef.Applied => {
+            return checked::Call{ func: target.slot, args: items, type_args: types, loc: loc, .. }
+        }
         CallRef.Through => {
             return checked::Call{ func: 0, args: items, loc: loc, through: target.value, .. }
         }
@@ -1675,6 +1719,9 @@ fn (w: mut BodyWorkspace)->call_argument(
         }
     } else if t == checked::ERR || (given && diags.items.len() != call.arg_errors) {
         rest.ok = false
+    } else if call.target.item_argument() != null {
+        arg = try w->list_argument(mut out, src, arena, input, call, p.type, v, mut diags)
+        rest.ok = out.expr(arg).type != checked::ERR
     } else if (p.writable && !given) || borrow != null {
         match operand.kind {
             checked::ExprKind.Ref => {}
@@ -1959,6 +2006,19 @@ fn (w: BodyWorkspace).missing_call_types(
             "write them, in the order it declares them: `${name}<${types}>(…)`, with a type for each",
         )
     }
+}
+
+/// The item type for a constructor's owning run operand, if it takes one.
+fn (target: CallRef).item_argument() ?checked::Type {
+    match target {
+        CallRef.Applied => {
+            if target.param != null {
+                return target.item
+            }
+        }
+        _ => {}
+    }
+    return null
 }
 
 /// Check the interface bound only after all arguments fit the inferred type.

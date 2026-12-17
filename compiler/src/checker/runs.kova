@@ -40,8 +40,227 @@ fn (s: TypeStore).fresh_list(v: checked::Expr) bool {
         checked::ExprKind.StructLit => {
             return !v.kind.view && !v.kind.borrowed && s.scalar_list(v.type)
         }
+        checked::ExprKind.Call => {
+            if v.kind.call.type_args.count != 1 || !s.scalar_list(v.type) {
+                return false
+            }
+            let name: String
+            match v.kind.call.args.count {
+                0 => name = "new"
+                1 => name = "from"
+                _ => return false
+            }
+            let slot: ?u32!RowError = s.list_template_slot(name)
+            return slot.error == null && slot == v.kind.call.func
+        }
         _ => return false
     }
+}
+
+/// Only this receiver spelling enters the scalar constructor slice. Bare
+/// generic owners, value methods and other applied types use ordinary lookup.
+fn list_constructor_object(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) ?String in src {
+    let kind: ast::ExprKind = arena.expr(node.strip_parens(arena)).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            let name: String = kind.name.text(src)
+            if name == "new" || name == "from" {
+                let receiver: ast::ExprKind = arena.expr(kind.object.strip_parens(arena)).kind
+                match receiver {
+                    ast::ExprKind.Name => {
+                        let text: String = src.spelling(receiver.text)
+                        if text.starts_with("List<") {
+                            return text
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// Resolve the attached template from the prefix and bind its owner
+/// parameter. The checked call names both the template and its type argument.
+fn (w: mut BodyWorkspace)->list_constructor(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    line: bool,
+) ?CallRef!BodyError {
+    let spelling: ?String = list_constructor_object(src, arena, node)
+    if spelling == null || input.local_type_named("List") != null {
+        return null
+    }
+    let kind: ast::ExprKind = arena.expr(node).kind
+    let name: String
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.arrow || kind.type_args != null || line || w.open_groups.len() != 0 {
+                w.refused = "a scalar List constructor outside a plain value expression"
+                return BodyError.OutsideSlice
+            }
+            name = kind.name.text(src)
+        }
+        _ => panic("constructor lookup on another expression")
+    }
+    let result: ?checked::Type = try input.types->local_list_type(spelling)
+    if result == null {
+        w.refused = "a List constructor without a written scalar item type"
+        return BodyError.OutsideSlice
+    }
+    let row: TypeRow = input.types.row(result.named_index() ?? 0)
+    let owner: u32 = row.generic ?? 0
+    let item: checked::Type = row.args[0]
+    let template: ?ListConstructor!RowError = input.types.list_constructor_at(owner, name)
+    if template.error != null {
+        return BodyError.PrefixDamage
+    }
+    if template == null {
+        w.refused = "a List constructor without a recognized installed signature"
+        return BodyError.OutsideSlice
+    }
+    let open_type: checked::Type = input.types->demand_type(template.result)
+    let arg: ?checked::Type = template.param
+    if arg != null {
+        input.types->demand_type(arg)
+    }
+    if input.types.damaged() != null {
+        return BodyError.PrefixDamage
+    }
+    let open: ?TypeRow = input.types.at(open_type)
+    if open == null || open.generic != owner || open.args.len() != 1 {
+        w.refused = "a List constructor whose signature does not return its owner type"
+        return BodyError.OutsideSlice
+    }
+    let formal: ?checked::Type
+    if arg != null {
+        if input.types.slice_item(arg) != open.args[0] {
+            w.refused = "a List constructor that does not take an owning run of its item type"
+            return BodyError.OutsideSlice
+        }
+        formal = input.types->slice(item)
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+    } else {
+        formal = null
+    }
+    return CallRef.Applied{ slot: template.slot, item: item, param: formal, result: result }
+}
+
+struct ListConstructor {
+    slot: u32,
+    param: ?checked::Type,
+    result: checked::Type,
+}
+
+/// The installed declaration identity of a scalar List constructor.
+pub fn (types: TypeStore).list_template_slot(name: String) ?u32!RowError {
+    let owner: ?u32 = try types.std_decl("List")
+    if owner == null {
+        return null
+    }
+    let template: ?ListConstructor = try types.list_constructor_at(owner, name)
+    if template == null {
+        return null
+    }
+    return template.slot
+}
+
+fn (types: TypeStore).list_constructor_at(owner: u32, name: String) ?ListConstructor!RowError {
+    let prefix: ?Prefix = types.installed()
+    if prefix == null {
+        return null
+    }
+    return try prefix.list_constructor(owner, name)
+}
+
+fn (p: Prefix).list_constructor(owner: u32, name: String) ?ListConstructor!RowError {
+    let slot: ?u32 = try p.attached_slot(owner, name)
+    if slot == null {
+        return null
+    }
+    let bytes: []u8 = try p.signature_bytes(slot)
+    var cursor = In{ form: RefForm.Image, .. }
+    let header: AttachedHeader = try cursor->attached_header(bytes, owner, name)
+    if !header.static_ || !header.access.public || !header.access.src.in_std() {
+        return null
+    }
+    let count: usize = try cursor->count(bytes)
+    let param: ?checked::Type
+    if name == "new" && count == 0 {
+        param = null
+    } else if name == "from" && count == 1 {
+        if try cursor->bytes(bytes) != "items".bytes() {
+            return null
+        }
+        param = try cursor->type(bytes)
+        let writable: bool = try cursor->flag(bytes)
+        let owned: bool = try cursor->flag(bytes)
+        try cursor->maybe_word(bytes)  // start
+        if writable || !owned {
+            return null
+        }
+    } else {
+        return null
+    }
+    if !try cursor->flag(bytes) {
+        return null
+    }
+    return ListConstructor{ slot: slot, param: param, result: try cursor->type(bytes) }
+}
+
+/// `own []T` takes the items of a fixed array, but snapshots a borrowed
+/// scalar slice. A plain array leaves no ownership duty behind.
+fn (w: mut BodyWorkspace)->list_argument(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    param: checked::Type,
+    value: checked::ExprId,
+    diags: mut diag::DiagnosticList,
+) checked::ExprId!BodyError {
+    let arg: checked::Expr = out.expr(value)
+    if arg.type == param {
+        return value
+    }
+    let item: ?checked::Type = input.types.slice_item(param)
+    if item != null && input.types.array_item(arg.type) == item {
+        return out->add_expr(
+            checked::Expr{
+                type: param,
+                kind: checked::ExprKind.OwnItems{ operand: value },
+                intent: checked::Intent{ items: checked::ItemsIntent.Array, .. },
+                ..
+            },
+        )
+    }
+    if arg.type == item {
+        let e: ast::Expr = arena.expr(call.node)
+        let written: ast::Expr = arena.expr(call.operand(arena, 0))
+        let x: String = src.text[usize(written.start)..<usize(written.end)]
+        let fixed: String = in_call(src, e, written, "[${x}]")
+        diags->add(
+            src,
+            written.start,
+            "type-mismatch",
+            "`${input.call_name(src, arena, call.node, call.target)}` takes the items of an array, a list or a slice for `items`, and `${x}` is one `${input.types.type_name(arg.type)}`",
+            "give it in an array: `${fixed}`",
+        )
+        return w->err(mut out)
+    }
+    w.refused = "a mismatched List item run outside the scalar constructor diagnostics"
+    return BodyError.OutsideSlice
 }
 
 /// The empty list descriptor follows its declared layout: nowhere for the
@@ -93,32 +312,51 @@ struct ArrayRun {
     errors: usize = 0,
 }
 
+enum ArrayRunWant {
+    Array {
+        type: ?checked::Type,
+    },
+    Items {
+        type: checked::Type,
+    },
+}
+
 fn (w: mut BodyWorkspace)->start_array_run(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
     input: mut BodyInput,
     node: ast::ExprRef,
-    wanted: ?checked::Type,
+    want: ArrayRunWant,
     borrowed: bool,
     diags: mut diag::DiagnosticList,
 ) ?checked::ExprId!BodyError {
     let items: []ast::ExprRef = array_run_items(arena, node)
     let item: ?checked::Type
-    if wanted == null {
-        item = null
-    } else {
-        item = input.types.array_item(wanted)
-        if item == null || !scalar(item) {
-            w.refused = "an array literal whose context isn't a scalar array"
-            return BodyError.OutsideSlice
+    let fixed: ?checked::Type
+    match want {
+        ArrayRunWant.Array => {
+            fixed = want.type
+            if fixed == null {
+                item = null
+            } else {
+                item = input.types.array_item(fixed)
+                if item == null || !scalar(item) {
+                    w.refused = "an array literal whose context isn't a scalar array"
+                    return BodyError.OutsideSlice
+                }
+            }
+        }
+        ArrayRunWant.Items => {
+            fixed = null
+            item = want.type
         }
     }
     let base: usize = w.args.len()
     for _ in items {
         w.args->push(checked::ExprId{ index: 0 })
     }
-    let run = ArrayRun{ node: node, base: base, item: item, wanted: wanted, borrowed: borrowed, .. }
+    let run = ArrayRun{ node: node, base: base, item: item, wanted: fixed, borrowed: borrowed, .. }
     return try w->next_array_item(mut out, src, arena, mut input, run, mut diags)
 }
 
@@ -273,7 +511,7 @@ fn (w: mut BodyWorkspace)->array_item_ready(
 }
 
 enum RunSliceUse {
-    Loop,
+    ReadRun,
     Foreign,
     ForeignWrite {
         call: PendingForeign,
@@ -299,7 +537,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
 ) !BodyError {
     var foreign = true
     match use {
-        RunSliceUse.Loop => foreign = false
+        RunSliceUse.ReadRun => foreign = false
         _ => {}
     }
     let form: ast::ExprKind = arena.expr(node).kind
@@ -310,7 +548,7 @@ fn (w: mut BodyWorkspace)->start_run_slice(
                 ast::ExprKind.Name => {}
                 ast::ExprKind.Field => {
                     if !foreign {
-                        w.refused = "a loop slice not taken from a named run"
+                        w.refused = "a scalar slice not taken from a named run"
                         return BodyError.OutsideSlice
                     }
                 }

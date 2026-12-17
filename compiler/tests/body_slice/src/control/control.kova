@@ -82,8 +82,67 @@ pub fn iterator_outline(variant: String) bool {
     return variant.starts_with("outline:") && u32.parse(variant.trim_prefix("outline:")) != null
 }
 
-/// Require the designated tag in each scalar-run witness and change just
-/// that byte. The comparator must name it, not an unrelated difference.
+/// Interpret the reference's concrete std slots through declaration
+/// identities. The checker encodes its own template slot and type argument.
+pub fn list_reference_calls(
+    types: checker::TypeStore,
+    recorded: checked::Module,
+) Map<u32, seam::CallSymbol> {
+    let meta: ?checked::Image = recorded.image
+    if meta == null {
+        panic("a constructor image without its prefix count")
+    }
+    let new_slot: ?u32!checker::RowError = types.list_template_slot("new")
+    let from_slot: ?u32!checker::RowError = types.list_template_slot("from")
+    if new_slot.error != null || from_slot.error != null || new_slot == null || from_slot == null {
+        panic("installed prefix has no List constructors")
+    }
+    var out = Map<u32, seam::CallSymbol>.new()
+    for i, target in recorded.function_rows() {
+        let key: ?checked::BodyKey = target.key
+        if key == null || key.arguments == null || !target.in_std || target.on_value {
+            continue
+        }
+        if (
+            recorded.text(key.package) != "std".bytes()
+            || recorded.text(key.path) != "list.kova".bytes()
+        ) {
+            continue
+        }
+        let name: String = String.over(recorded.text(target.name))
+        let template: u32
+        match name {
+            "new" => template = new_slot
+            "from" => template = from_slot
+            _ => continue
+        }
+        let identity: String = "FS3:stdMS3:std4:List${name.len()}:${name}"
+        let args: String = String.over(recorded.text(key.arguments))
+        if (
+            !args.starts_with("1:B")
+            || target.identity == null
+            || recorded.text(target.identity) != "I${identity.len()}:${identity}${args}".bytes()
+        ) {
+            continue
+        }
+        let split: ?usize = args[3..].index_of(":")
+        if split == null {
+            continue
+        }
+        let word: String = args[(split + 4)..]
+        let item: ?checked::Type = checked::Type.from_name(word)
+        if item != null && args == "1:B${word.len()}:${word}" {
+            out->put(
+                meta.prefix_functions + u32(i),
+                seam::CallSymbol{ template: template, argument: item },
+            )
+        }
+    }
+    return out
+}
+
+/// Change the designated expression byte in each scalar-run witness. The
+/// comparator must name it, not an unrelated difference.
 pub fn run_encoding_control(
     mine: mut seam::Encoded,
     f: seam::Fixture,
@@ -93,9 +152,22 @@ pub fn run_encoding_control(
     fixture: String,
 ) bool {
     if fixture == "for-empty-lists" && (name == "empty_sum" || name == "empty_flags") {
-        require_changed_run_tag(mut mine, f, row_key, row, 42)  // StructLit
-        require_changed_run_tag(mut mine, f, row_key, row, 62)  // PtrNull
+        require_changed_run_byte(mut mine, f, row_key, row, 42, 8)  // StructLit
+        require_changed_run_byte(mut mine, f, row_key, row, 62, 8)  // PtrNull
         return true
+    }
+    if fixture == "for-list-constructors" {
+        match name {
+            "empty", "literal", "copy_items" => {
+                require_changed_run_byte(mut mine, f, row_key, row, 36, 9)  // Call target
+                require_changed_run_byte(mut mine, f, row_key, row, 36, 21)  // Call type argument
+                if name == "literal" {
+                    require_changed_run_byte(mut mine, f, row_key, row, 11, 8)  // OwnItems
+                }
+                return true
+            }
+            _ => return false
+        }
     }
     if fixture != "for-scalar-runs" {
         return false
@@ -107,35 +179,43 @@ pub fn run_encoding_control(
         "sliced_run" => tag = 8
         _ => return false
     }
-    require_changed_run_tag(mut mine, f, row_key, row, tag)
+    require_changed_run_byte(mut mine, f, row_key, row, tag, 8)
     return true
 }
 
-fn require_changed_run_tag(
+fn require_changed_run_byte(
     mine: mut seam::Encoded,
     f: seam::Fixture,
     row_key: u64,
     row: usize,
     tag: u8,
+    offset: usize,
 ) {
     let kind: u64 = checker::row_kind("checked.Expr")
     for i, object in mine.objects {
         if object.kind != kind {
             continue
         }
-        let at: usize = usize(object.start) + 8  // type word, then kind
-        if mine.bytes[at] != tag {
+        let start: usize = usize(object.start)
+        if mine.bytes[start + 8] != tag {
             continue
         }
-        mine.bytes[at] = tag ^ 1
-        let control: seam::Comparison!seam::WireError = mine.compare_row(f, seam::SECTION_FUNCTIONS, row_key, row)
-        mine.bytes[at] = tag
+        let at: usize = start + offset
+        let byte: u8 = mine.bytes[at]
+        mine.bytes[at] = byte ^ 1
+        let control: seam::Comparison!seam::WireError = mine.compare_row(
+            f,
+            seam::SECTION_FUNCTIONS,
+            row_key,
+            row,
+        )
+        mine.bytes[at] = byte
         if control.error != null {
             panic("cannot compare the changed run expression")
         }
         let first: ?seam::Departure = control.first
-        if first == null || first.object != u32(i) || first.kind != kind || first.offset != 8 {
-            panic("the checked row must differ at the changed run expression tag")
+        if first == null || first.object != u32(i) || first.kind != kind || first.offset != offset {
+            panic("the checked row must differ at the changed run expression byte")
         }
         return
     }

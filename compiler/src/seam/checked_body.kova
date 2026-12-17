@@ -81,12 +81,21 @@ pub struct Object {
     pub opaque: bool = false,
 }
 
+/// A concrete reference compared by its template declaration and item type
+/// when the port has not assigned the image's specialization slot.
+pub struct CallSymbol {
+    pub template: u32,
+    pub argument: checked::Type,
+}
+
 /// The row's bytes, then each object's, back to back; `refs` in byte order.
 pub struct Encoded {
     pub bytes: List<u8> = List<u8>.new(),
     pub row_end: u32 = 0,
     /// Exclude reach from a function receipt that has not computed it.
     pub exclude_reach: bool = false,
+    /// Reference-image call slots interpreted by declaration identity.
+    pub reference_calls: Map<u32, CallSymbol> = Map<u32, CallSymbol>.new(),
     pub objects: List<Object> = List<Object>.new(),
     pub refs: List<Ref> = List<Ref>.new(),
 }
@@ -686,7 +695,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
         }
         checked::Stmt.Call => {
             e->byte(2)
-            e->call(stmt.call)
+            e->call(b, stmt.call)
         }
         checked::Stmt.Ret => {
             e->byte(4)
@@ -789,7 +798,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             let x: checked::Iterate = stmt.iterate
             e->byte(11)
             e->word(x.occurrence)
-            e->call(x.call)
+            e->call(b, x.call)
             e->maybe_word(x.item)
             e->maybe_word(x.index)
             e->word(x.first)
@@ -843,7 +852,7 @@ fn (e: mut Enc)->statement(b: checked::Bodies, stmt: checked::Stmt) {
             let sp: checked::Spawn = stmt.spawn_
             e->byte(23)
             e->word(sp.group)
-            e->call(sp.call)
+            e->call(b, sp.call)
             for flags in [sp.given, sp.caps] {
                 e->word(flags.count)
                 for x in b.flag_run(flags) {
@@ -896,6 +905,10 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
         }
         checked::ExprKind.ArraySlice => {
             e->byte(10)
+            e->ref(Pending.Expr{ id: node.kind.operand })
+        }
+        checked::ExprKind.OwnItems => {
+            e->byte(11)
             e->ref(Pending.Expr{ id: node.kind.operand })
         }
         checked::ExprKind.Int => {
@@ -998,7 +1011,7 @@ fn (e: mut Enc)->expression(b: checked::Bodies, id: checked::ExprId) {
         }
         checked::ExprKind.Call => {
             e->byte(36)
-            e->call(node.kind.call)
+            e->call(b, node.kind.call)
         }
         checked::ExprKind.ZeroRecord => e->byte(40)
         checked::ExprKind.Field => {
@@ -1129,15 +1142,14 @@ fn (e: mut Enc)->format_spec(s: checked::Spec) {
     e->flag(s.literal)
 }
 
-/// A call of a function by its slot, or through a function value: no type
-/// arguments.
-fn (e: mut Enc)->call(call: checked::Call) {
-    if call.type_args.count != 0 {
-        panic("a call outside this row writer")
-    }
+/// A call of a function by its slot, or through a function value.
+fn (e: mut Enc)->call(b: checked::Bodies, call: checked::Call) {
     e->word(call.func)
     e->ref(Pending.Items{ run: call.args })
-    e->word(0)  // type_args
+    e->word(call.type_args.count)
+    for arg in b.type_run(call.type_args) {
+        e->wide(arg.word())
+    }
     let at: ?checked::LocId = call.loc
     if at == null {
         e->flag(false)

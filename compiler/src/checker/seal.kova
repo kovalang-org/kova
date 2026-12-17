@@ -770,7 +770,7 @@ fn (w: mut SealWork)->body(
                 }
             }
             SealFrame.ArgumentEnd => {
-                s.call_argument(
+                s->call_argument(
                     mut out,
                     types,
                     frame.site,
@@ -1301,7 +1301,12 @@ fn (w: mut SealWork)->prepare_call_flow(
     if !sealable_result_place(place, result) {
         return "a call returning a writable place outside the whole scalar subset"
     }
-    if result != null && !scalar(result) {
+    let constructor: bool
+    match target {
+        CallRef.Applied => constructor = true
+        _ => constructor = false
+    }
+    if !constructor && result != null && !scalar(result) {
         if origin == null {
             if !kind.admits_plain_result(input.types, result) {
                 return "a call with a non-scalar result"
@@ -1314,7 +1319,7 @@ fn (w: mut SealWork)->prepare_call_flow(
     for k, id in out.item_run(args) {
         let formal: Formal = input.resolved_formal(callee, target, kind.formal_index(k))
         let arg: checked::Expr = out.expr(id)
-        if formal.owned {
+        if formal.owned && !constructor {
             return "an owning call argument"
         }
         var generic_formal: bool = false
@@ -1339,7 +1344,9 @@ fn (w: mut SealWork)->prepare_call_flow(
             _ => {}
         }
         let mode: checked::Mode
-        if formal.writable {
+        if constructor {
+            mode = checked::Mode.ItemRun
+        } else if formal.writable {
             if input.interface_of(formal.type) != null {
                 return "a writable interface argument"
             }
@@ -1411,7 +1418,7 @@ fn (w: SealWork).call_result_mode(call: checked::Call) checked::Mode {
 /// A call argument's place is known only after its owning edges have run.
 /// A place-less lane (or descriptor) can be materialized at its turn. A
 /// borrowed aggregate needs an explicit cell for its copy instead.
-fn (s: Seal).call_argument(
+fn (s: mut Seal)->call_argument(
     out: mut checked::Bodies,
     types: TypeStore,
     site: checked::OccId,
@@ -1437,6 +1444,10 @@ fn (s: Seal).call_argument(
     match mode {
         checked::Mode.Copy => edge.adjustment = checked::Adjustment.Copy
         checked::Mode.Callback => edge.adjustment = checked::Adjustment.AdaptCallback
+        checked::Mode.ItemRun => {
+            edge.adjustment = checked::Adjustment.Take
+            edge.items = s->scalar_item_argument(mut out, site, input, arg.intent.items)
+        }
         _ => edge.adjustment = checked::Adjustment.Borrow
     }
     if origin {
@@ -1615,6 +1626,67 @@ fn (w: mut SealWork)->argument(
     )
 }
 
+/// An array of plain items has no drop duty. A borrowed slice needs a
+/// backing allocation from the argument turn until the owning call returns.
+/// The constructor has just one operand: no other argument can add duties
+/// between this acquisition and invocation.
+fn (s: mut Seal)->scalar_item_argument(
+    out: mut checked::Bodies,
+    call: checked::OccId,
+    input: checked::OccId,
+    intent: checked::ItemsIntent,
+) checked::ItemAdaptation {
+    match intent {
+        checked::ItemsIntent.Array => {
+            return checked::ItemAdaptation.Array{
+                items: checked::ArrayItems{
+                    source: checked::OccId{ index: input.index + 1 },
+                    owner: null,
+                },
+            }
+        }
+        checked::ItemsIntent.Snapshot => {
+            let place: checked::PlaceId = (
+                out
+                ->fact_rows()
+                ->add_place(
+                    s.mark,
+                    s.locals.count,
+                    checked::Place.Synthetic{
+                        synthetic: checked::Synthetic{
+                            value: input,
+                            role: checked::SyntheticRole.ItemBacking,
+                        },
+                    },
+                )
+            )
+            out->fact_rows()->add_storage(
+                checked::Storage{
+                    place: place,
+                    begin: checked::Point{
+                        site: input,
+                        role: checked::PointRole.Acquisition,
+                        ordinal: 0,
+                    },
+                    extent: checked::Extent.Expression,
+                    acquisition: checked::Acquisition.SnapshotBacking{ site: input },
+                },
+            )
+            let release = checked::Action{
+                target: checked::Target.Storage{ place: place },
+                kind: checked::ActionKind.ReleaseStorage,
+                ..
+            }
+            let before: ?checked::TailId = s.tail
+            s->keep(mut out, release)
+            s.tail = before
+            s.point(mut out, call, checked::PointRole.CallReturn, 0, [release], s.tail)
+            return checked::ItemAdaptation.Snapshot{ place: place }
+        }
+        _ => panic("a scalar constructor with another item intent")
+    }
+}
+
 /// The call is an occurrence of its own under either a statement or an
 /// expression. Number its written arguments before the indirect callee,
 /// even though execution evaluates the callee first.
@@ -1732,6 +1804,7 @@ fn (w: mut SealWork)->expression(
                 mode = checked::Mode.ReadPlace
             }
         }
+        checked::ExprKind.OwnItems => mode = checked::Mode.ItemRun
         checked::ExprKind.ArraySlice, checked::ExprKind.ListSlice, checked::ExprKind.AsSlice => {
             mode = w.item_view(expr)
         }
@@ -1916,6 +1989,7 @@ fn (w: mut SealWork)->expression(
             }
             w->borrow_run(out, types, slice.object, first)
         }
+        checked::ExprKind.OwnItems => w->operand(id, node.kind.operand)
         checked::ExprKind.ArraySlice => w->operand(id, node.kind.operand)
         checked::ExprKind.AsSlice => w->operand(id, node.kind.operand)
         _ => s->close(mut out, id)

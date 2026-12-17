@@ -60,19 +60,30 @@ fn checked_receipt(
     }
     var equal: u32 = 0
     var fact_equal: u32 = 0
+    var projected_equal: u32 = 0
     var facts_excluded: u32 = 0
     var differ: u32 = 0
     var mine_unmatched: u32 = 0
     var skipped: u32 = 0
     var recorded: ?seam::CheckedImage = null
-    if instance_keys.len() != 0 {
+    let list_fixture: bool = fixture == "for-list-constructors"
+    if instance_keys.len() != 0 || list_fixture {
         let image: seam::CheckedImage!seam::WireError = f.read_checked()
         if image.error != null {
             panic("invalid image for generic witness receipt")
         }
         recorded = own image
     }
+    let reference_calls: Map<u32, seam::CallSymbol>
+    if list_fixture && recorded != null {
+        reference_calls = control::list_reference_calls(input.types, recorded.module)
+    } else {
+        reference_calls = Map<u32, seam::CallSymbol>.new()
+    }
     for fn_index, fn_ in fns {
+        let target: String = fn_.expectation_name()
+        let needs_facts: ?bool = expect.targets.get(target)
+        let constructor_witness: bool = list_fixture && needs_facts == true
         let label: String
         if fn_.role == checked::BodyRole.Writable {
             label = "${fn_.owner}->${fn_.name}"
@@ -113,7 +124,10 @@ fn checked_receipt(
                 panic("duplicate function row for ${base_key}")
             }
             claimed[found] = true
-            if (template || caller_gap != null) && common::function_reached(f, found) != fn_.reached {
+            if (
+                (template || caller_gap != null)
+                && common::function_reached(f, found) != fn_.reached
+            ) {
                 differ += 1
                 try stdout::print("${dir}: ${label} function reach DIFFERS\n", io)
                 continue
@@ -218,6 +232,9 @@ fn checked_receipt(
             ..
         }
         var mine: seam::Encoded = seam::encode_function(module.bodies, id, decl)
+        if constructor_witness {
+            mine.reference_calls = reference_calls.clone()
+        }
         let compared: seam::Comparison!seam::WireError = mine.compare_row(
             f,
             seam::SECTION_FUNCTIONS,
@@ -266,19 +283,24 @@ fn checked_receipt(
                     panic("sealed facts encoded as opaque rows")
                 }
                 fact_equal += 1
-                equal += 1
+                if compared.projected_calls == 0 {
+                    equal += 1
+                } else {
+                    projected_equal += 1
+                }
             } else {
                 facts_excluded += 1
             }
-            let target: String = fn_.expectation_name()
             if !sealed && gap != null {
                 seal::match_refusal(module.bodies, gap, target, mut expect.fact_refusals)
             }
-            let needs_facts: ?bool = expect.targets.get(target)
             if expect.independent && needs_facts != null {
                 control::check_reach(mut decl, module.bodies, id, f, row_key, found, target)
             }
             if needs_facts == true && facts != null {
+                if constructor_witness && compared.projected_calls != 1 {
+                    panic("a constructor witness must compare exactly one concrete call key")
+                }
                 try seal::check_required_packet(
                     mut mine,
                     module.bodies.fact_rows(),
@@ -299,8 +321,14 @@ fn checked_receipt(
                 expect.targets->remove(target)
             }
             if sealed {
+                let equality: String
+                if compared.projected_calls == 0 {
+                    equality = "equal"
+                } else {
+                    equality = "equal by concrete call identity"
+                }
                 try stdout::print(
-                    "${dir}: ${label} checked row and facts equal (${compared.bytes} bytes, ${compared.objects} objects)\n",
+                    "${dir}: ${label} checked row and facts ${equality} (${compared.bytes} bytes, ${compared.objects} objects)\n",
                     io,
                 )
             } else {
@@ -482,7 +510,7 @@ fn checked_receipt(
         carried = 0
     }
     try stdout::print(
-        "${dir}: function rows: ${count} recorded, ${independent} fully equal, ${carried} matched with recorded body inputs, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
+        "${dir}: function rows: ${count} recorded, ${independent} fully equal, ${projected_equal} equal by concrete call identity, ${carried} matched with recorded body inputs, ${facts_excluded} checked trees only, ${differ} differ, ${skipped} skipped (not checked here), ${elsewhere} skipped (concrete std instances), ${recorded_unmatched} unmatched; ${mine_unmatched} published bodies or dispatch slots with no recorded row; ${fact_equal} sealed fact packets equal\n",
         io,
     )
     let failures: u32 = differ + recorded_unmatched + mine_unmatched

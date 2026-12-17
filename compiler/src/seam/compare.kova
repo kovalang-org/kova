@@ -21,6 +21,7 @@ pub struct Comparison {
     pub objects: u32 = 0,
     /// Opaque objects, whose kind alone matched.
     pub opaque: u32 = 0,
+    pub projected_calls: u32 = 0,
     pub bytes: usize = 0,
     pub first: ?Departure = null,
 }
@@ -73,13 +74,13 @@ pub fn (mine: Encoded).compare_row(
         let end: usize
         let object: ?u32
         let key: u64
-        let recorded: []u8
+        let raw: []u8
         if segment == 0 {
             start = 0
             end = usize(mine.row_end)
             object = null
             key = row_key
-            recorded = try f.row(section, row_key, row)
+            raw = try f.row(section, row_key, row)
         } else {
             let k: usize = segment - 1
             let o: Object = mine.objects[k]
@@ -96,12 +97,25 @@ pub fn (mine: Encoded).compare_row(
                 out.first = depart(object, key, [], [], 0)
                 return out
             }
-            recorded = found
+            raw = found
             if o.opaque {
                 out.opaque += 1
                 segment += 1
                 continue
             }
+        }
+        let projected: ?List<u8>
+        if mine.reference_calls.len() != 0 && object != null && key == checker::row_kind(EXPR) {
+            projected = reference_call(raw, mine.reference_calls)
+        } else {
+            projected = null
+        }
+        let recorded: []u8
+        if projected != null {
+            recorded = projected[0..]
+            out.projected_calls += 1
+        } else {
+            recorded = raw
         }
         let bytes: []u8 = mine.bytes[start..<end]
         var at: usize = 0
@@ -158,6 +172,29 @@ pub fn (mine: Encoded).compare_row(
         }
         segment += 1
     }
+    return out
+}
+
+/// Interpret only the reference's target columns. Preserve its argument
+/// object, locations and all other bytes. The port encodes its own target
+/// and type arguments and never reads the reference's slot.
+fn reference_call(raw: []u8, calls: Map<u32, CallSymbol>) ?List<u8> {
+    let target: usize = 9  // expression type word and kind tag
+    let type_args: usize = 17  // target slot and argument object reference
+    let tail: usize = 21  // number of type arguments
+    if raw.len() < tail || raw[8] != 36 || u32.from_little_endian(raw[type_args..<tail]) != 0 {
+        return null
+    }
+    let symbol: ?CallSymbol = calls.get(u32.from_little_endian(raw[target..<(target + 4)]))
+    if symbol == null {
+        return null
+    }
+    var out = List<u8>.from(raw[..<target])
+    out->append(u32.to_little_endian(symbol.template))
+    out->append(raw[(target + 4)..<type_args])
+    out->append(u32.to_little_endian(1))
+    out->append(u64.to_little_endian(symbol.argument.word()))
+    out->append(raw[tail..])
     return out
 }
 

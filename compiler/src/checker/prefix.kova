@@ -222,9 +222,8 @@ pub fn (p: Prefix).name(s: std_assets::PrefixSection, key: []u8) ?u32!RowError {
     return found
 }
 
-/// The signature access flags of the first function attached to `owner`,
-/// read through the closed index by declaration ID.
-fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError {
+/// The template function slot in the closed index, keyed by declaration ID.
+fn (p: Prefix).attached_slot(owner: u32, name: String) ?u32!RowError {
     let section: std_assets::PrefixSection = std_assets::PrefixSection.Attached
     let n: usize = try p.count(section)
     if n == 0 {
@@ -251,15 +250,24 @@ fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError 
     if c.at != bucket.len() {
         return RowError.Malformed
     }
-    if slot == null {
-        return null
-    }
-    let row: []u8 = try p.row(
+    return slot
+}
+
+fn (p: Prefix).signature_bytes(slot: u32) []u8!RowError in p {
+    return try p.row(
         std_assets::PrefixSection.Signatures,
         usize(slot),
         row_kind("checker.tables.Signature"),
     )
-    var sig = In{ form: RefForm.Image, .. }
+}
+
+struct AttachedHeader {
+    access: MemberAccess,
+    static_: bool,
+}
+
+/// Read the fields common to access-only lookups and signature consumers.
+fn (sig: mut In)->attached_header(row: []u8, owner: u32, name: String) AttachedHeader!RowError {
     try sig->bytes(row)  // name
     let public: bool = try sig->flag(row)
     try sig->flag(row)  // exported
@@ -276,19 +284,31 @@ fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError 
     if try sig->flag(row) {  // owner_text
         try sig->bytes(row)
     }
-    try sig->flag(row)  // on_value
-    try sig->flag(row)  // misdeclared
-    try sig->flag(row)  // shape_error
+    let on_value: bool = try sig->flag(row)
+    let misdeclared: bool = try sig->flag(row)
+    let shape_error: bool = try sig->flag(row)
     let src: SourceRef = try sig->source(row)
     try sig->word(row)  // name_start
     try sig->word(row)  // line
     let in_test_file: bool = try sig->flag(row)
+    return AttachedHeader{
+        access: MemberAccess{ src: src, public: public, in_test_file: in_test_file },
+        static_: !on_value && !misdeclared && !shape_error,
+    }
+}
+
+fn (p: Prefix).attached_access(owner: u32, name: String) ?MemberAccess!RowError {
+    let slot: ?u32 = try p.attached_slot(owner, name)
+    if slot == null {
+        return null
+    }
+    let bytes: []u8 = try p.signature_bytes(slot)
+    var cursor = In{ form: RefForm.Image, .. }
+    let header: AttachedHeader = try cursor->attached_header(bytes, owner, name)
+    var access: MemberAccess = header.access
     // The entries attached to an interface or its type parameter are
     // generated signatures; they need no `pub`, like local dispatch rows.
     let typ: TypeRow = try p.type_row(owner)
-    return MemberAccess{
-        src: src,
-        public: public || typ.iface != null || typ.param,
-        in_test_file: in_test_file,
-    }
+    access.public = access.public || typ.iface != null || typ.param
+    return access
 }
