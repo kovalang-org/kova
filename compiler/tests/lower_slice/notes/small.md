@@ -75,3 +75,12 @@ done
 controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - \
   'core closure/a54:F2:R3:own3:own3:NS3:std4:List1:B2:u8B6:stringB6:string.FA0:N11:consume_one' RECORDS_DEV_ONE RECORDS_RELEASE_ONE
 ```
+
+`input/callable_hash.kova` requires comparing both sides of a capture-free callback over a record. The lexical body hashes the projected key through the planned integer helper; `signed_key` verifies widening a signed lane before calling that same helper. `visit` calls the callback through its scoped prototype. Run the graph deletion control for each named witness in development and release:
+
+```sh
+source=compiler/tests/lower_slice/input/callable_hash.kova
+for name in rebuild_key closure/rebuild_key signed_key visit; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" HASH_DEV_ONE HASH_RELEASE_ONE
+done
+```

@@ -1,0 +1,109 @@
+//! Native callable definitions have a separate ordinal space. Name every
+//! closure before compiling any of them: adapters can address one another.
+
+import kova_selfhost::checked
+import kova_selfhost::core
+
+fn (b: mut NativeBackend)->bind_closures(p: core::Plan) {
+    b.bindings->open(core::BindingSpace.Closures)
+    b.inputs.closures = p.closure_count()
+    for i in 0..<b.inputs.closures {
+        b.bindings->add(core::BindingSpace.Closures, core::CLOSURE_SCOPE, p.closure_name(i))
+    }
+}
+
+fn (w: mut NativePipeline)->compile_closure(
+    m: checked::Module,
+    settings: NativeSettings,
+    targets: core::CallTargets,
+    row: u32,
+    out: mut ImageBuild,
+) !NativeFault {
+    let lowered: !core::LowerFault = w.lower->lower_closure(
+        m,
+        row,
+        settings.body_settings(),
+        targets,
+        mut w.plan,
+    )
+    if lowered.error != null {
+        return NativeFault.Lower{ row: row, fault: lowered.error }
+    }
+    if !w.lower.has_graph() {
+        return NativeFault.Refused{ row: row, reason: "no materialised closure body" }
+    }
+    let shape: u32 = w.plan.closure_shape(row)
+    let id: u32 = w.native.inputs.shapes->copy_shape(w.plan.shapes, shape)
+    let key: ?String
+    if settings.record_graphs {
+        key = w.plan.closure_key(m, row)
+    } else {
+        key = null
+    }
+    let text: ?[]u8
+    if key == null {
+        text = null
+    } else {
+        text = key
+    }
+    // Closure ABI stays fixed, but a direct callee can transport its homes.
+    let rewritten: bool = w.lower->transport_to(w.plan, null, mut w.physical)
+    w.native.inputs.rules.after_pass = false
+    let graph: core::Graph
+    if rewritten {
+        graph = w.physical
+    } else {
+        graph = w.lower.verified_graph()
+    }
+    let compiled: !NativeFault = w.native->compile_body(
+        graph,
+        w.lower.payload_rows(),
+        w.lower.call_prototypes(),
+        id,
+        core::BindingSpace.Closures,
+        row,
+        text,
+        mut out,
+    )
+    if rewritten {
+        w.physical->reset()
+    }
+    if compiled.error != null {
+        return compiled.error
+    }
+}
+
+/// Bind graph-local prototypes only for this body. Their ordinals can name
+/// different shapes in the next one, including in the cleanup runner.
+fn (b: mut NativeBackend)->compile_body(
+    g: core::Graph,
+    payloads: core::Payloads,
+    calls: core::Prototypes,
+    id: u32,
+    space: core::BindingSpace,
+    row: u32,
+    key: ?[]u8,
+    out: mut ImageBuild,
+) !NativeFault {
+    if calls.rows.len() == 0 {
+        try b->compile(g, payloads, id, space, row, key, mut out)
+        return
+    }
+    let shapes: usize = b.inputs.shapes.rows.len()
+    let lanes: usize = b.inputs.shapes.lanes.len()
+    let records: usize = b.inputs.shapes.records.len()
+    let leaves: usize = b.inputs.shapes.leaves.len()
+    for i in 0..<calls.rows.len() {
+        let proto: u32 = b.inputs.shapes->copy_shape(calls, u32(i))
+        b.inputs.prototypes->push(proto)
+    }
+    let compiled: !NativeFault = b->compile(g, payloads, id, space, row, key, mut out)
+    b.inputs.prototypes->clear()
+    b.inputs.shapes.rows->keep_first(shapes)
+    b.inputs.shapes.lanes->keep_first(lanes)
+    b.inputs.shapes.records->keep_first(records)
+    b.inputs.shapes.leaves->keep_first(leaves)
+    if compiled.error != null {
+        return compiled.error
+    }
+}

@@ -373,6 +373,12 @@ enum LowerFrame {
         lane: Lane,
         home: ?ValueId,
     },
+    ScalarHash {
+        occurrence: checked::OccId,
+        callee: u32,
+        lane: Lane,
+        loc: checked::Loc,
+    },
     /// A binary operator: its left operand, then its right.
     Binary {
         occurrence: checked::OccId,
@@ -1145,6 +1151,27 @@ fn (w: mut BodyLowering)->resume(
                 Repr.Lane{ value: out },
             )
         }
+        LowerFrame.ScalarHash => {
+            let address: ?ValueId = v.address()
+            let bits: ValueId
+            if address == null {
+                bits = try v.lane()
+            } else {
+                bits = w->read(frame.lane, address)
+            }
+            let arg: ValueId = w.graph->emit(WORD, Op.Convert{ value: bits })
+            let args: Run<ValueId> = w.payloads->add_values([arg])
+            let site: SiteId = w->site(b, frame.loc)
+            let out: ?Repr = w->emit_callable_call(frame.callee, args, site, null, null, WORD, null)
+            return try w->finish_expression(
+                m,
+                body,
+                mut cursor,
+                frame.occurrence,
+                plan,
+                out ?? Repr.Unit,
+            )
+        }
         LowerFrame.Callee => {
             return try w->resume_callee(m, body, mut cursor, frame.turn, frame.operands, v, plan)
         }
@@ -1247,6 +1274,36 @@ fn (w: mut BodyLowering)->expression(
     let node: checked::Expr = b.expr(expr)
     let layout: ?Layout = w->value_layout(m, plan, fact.source, fact.mode)
     match node.kind {
+        checked::ExprKind.Hash => {
+            let operand = checked::OccId{ index: cursor.next }
+            let input: checked::ValueRow = try value_of(b, body, operand)
+            let lane: ?Lane = scalar_lane(input.source)
+            if lane == null || (!input.source.is_int() && input.source != checked::BOOL) {
+                return Form.Expression.unsupported()
+            }
+            let image: ?checked::Image = m.image
+            if image == null {
+                return Form.Expression.unsupported()
+            }
+            let hashing: ?checked::Hashing = image.hashing
+            if hashing == null {
+                return LowerFault.BadPlan
+            }
+            let target: ?CallTarget = targets.get(hashing.int)
+            if target == null || target.result != WORD || target.result_home != null {
+                return Form.Call.unsupported()
+            }
+            w.frames->push(
+                LowerFrame.ScalarHash{
+                    occurrence: at,
+                    callee: target.entry,
+                    lane: lane,
+                    loc: node.kind.loc,
+                },
+            )
+            w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+            return null
+        }
         checked::ExprKind.ErrorOf => {
             if !node.intent.take || fact.mode != checked::Mode.Value {
                 return Form.Expression.unsupported()

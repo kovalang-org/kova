@@ -85,6 +85,7 @@ struct NativeBackend {
     events: List<NativeEvent> = List<NativeEvent>.new(),
     record_graphs: bool = false,
     inputs: core::VerifyInputs,
+    selection_shapes: core::Prototypes = core::Prototypes{ .. },
     bindings: core::Bindings,
     index: core::Index,
     selector: mir::Selector,
@@ -233,9 +234,21 @@ pub fn (w: mut NativePipeline)->written(
     }
     w.native->name_cleanups(w.plan)
     w.native->bind_displays(w.plan)
+    w.native->bind_closures(w.plan)
     w.native->bind_body_runtime()
     var result: ImageBuild = new_image(settings.plan.release)
     try w.native->emit_startup(w.plan, m, settings, false, mut result)
+    // The closure run follows startup (and any earlier operator or C
+    // entries, which this route refuses) and precedes displays and jobs.
+    for i in 0..<w.plan.closure_count() {
+        if (
+            pack != null
+            && w.native->request_pack(pack, core::BindingSpace.Closures, i, mut result.pack_link)
+        ) {
+            continue
+        }
+        try w->compile_closure(m, settings, targets, i, mut result)
+    }
     for i in 0..<displays {
         try w->compile_display(m, settings, targets, i, mut result)
     }
@@ -243,7 +256,12 @@ pub fn (w: mut NativePipeline)->written(
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
         let f: checked::Function = planned_function(w.plan, m, job.function)
         if pack != null {
-            let hit: bool = w.native->request_pack(pack, row, mut result.pack_link)
+            let hit: bool = w.native->request_pack(
+                pack,
+                core::BindingSpace.Private,
+                row,
+                mut result.pack_link,
+            )
             if hit != (f.pack_flags != null) {
                 return NativeFault.Refused{
                     row: row,
@@ -342,7 +360,7 @@ fn (w: mut NativePipeline)->compile_private(
         if target == null {
             panic("an admitted body lost its call target")
         }
-        lowered = w->lower_written(m, settings, targets, f, shape, target)
+        lowered = w->lower_written(m, settings, targets, job.function, f, shape, target)
     }
     if lowered.error != null {
         return NativeFault.Lower{ row: row, fault: lowered.error }
@@ -360,8 +378,23 @@ fn (w: mut NativePipeline)->compile_private(
     let rewritten: bool = w.lower->transport_to(w.plan, row, mut w.physical)
     let payloads: core::Payloads = w.lower.payload_rows()
     w.native.inputs.rules.after_pass = rewritten && w.plan.transports(logical)
+    let graph: core::Graph
     if rewritten {
-        try w.native->compile(w.physical, payloads, id, row, text, mut out)
+        graph = w.physical
+    } else {
+        graph = w.lower.verified_graph()
+    }
+    try w.native->compile_body(
+        graph,
+        payloads,
+        w.lower.call_prototypes(),
+        id,
+        core::BindingSpace.Private,
+        row,
+        text,
+        mut out,
+    )
+    if rewritten {
         if settings.record_transport {
             let translated: List<u8> = (
                 w.lower
@@ -382,8 +415,6 @@ fn (w: mut NativePipeline)->compile_private(
             )
         }
         w.physical->reset()
-    } else {
-        try w.native->compile(w.lower.verified_graph(), payloads, id, row, text, mut out)
     }
 }
 
@@ -391,23 +422,32 @@ fn (w: mut NativePipeline)->lower_written(
     m: checked::Module,
     settings: NativeSettings,
     targets: core::CallTargets,
+    function: u32,
     f: checked::Function,
     shape: core::Shape,
     target: core::CallTarget,
 ) !core::LowerFault {
-    let plan = core::BodyPlan{
-        inputs: w.plan.shapes.entry_inputs(shape),
-        result: target.result,
-        result_home: target.result_home,
+    var plan: core::BodyPlan = settings.body_settings()
+    plan.inputs = w.plan.shapes.entry_inputs(shape)
+    plan.result = target.result
+    plan.result_home = target.result_home
+    plan.function = function
+    plan.trace_name = core::trace_name(m, f)
+    plan.entry_loc = f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. }
+    plan.own_lines = !f.in_std || f.own_lines
+    try w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
+}
+
+fn (settings: NativeSettings).body_settings() core::BodyPlan {
+    return core::BodyPlan{
+        inputs: List<core::Lane>.new(),
+        result: null,
         empty_owners: List<core::EmptyOwnerLayout>.new(),
         checked: settings.plan.checks,
         compact_copies: !settings.plan.release,
         snapshot_copies: settings.snapshot_copies,
         split_record_init: settings.split_record_init,
         trace: settings.plan.trace,
-        trace_name: core::trace_name(m, f),
-        entry_loc: f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. },
-        own_lines: !f.in_std || f.own_lines,
         tagged_return_home: settings.tagged_return_home,
         owner_result_home: settings.owner_result_home,
         raw_access_lines: settings.checked_heap && settings.raw_access_lines,
@@ -416,7 +456,6 @@ fn (w: mut NativePipeline)->lower_written(
         hoist_invariants: settings.hoist_invariants,
         ..
     }
-    try w.lower->lower_with_plan(m, f.body, plan, targets, mut w.plan)
 }
 
 fn planned_function(p: core::Plan, m: checked::Module, slot: u32) checked::Function {
@@ -509,10 +548,11 @@ fn (b: mut NativeBackend)->bind_private(p: core::Plan, name: []u8, shape: u32, r
 /// closure. Record the same qualified name whether it is a body or a recipe.
 fn (b: mut NativeBackend)->request_pack(
     pack: std_assets::Pack,
+    space: core::BindingSpace,
     row: u32,
     link: mut std_assets::PackLink,
 ) bool {
-    let name: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+    let name: core::BindingName = b.bindings.name(space, row)
     let scope: []u8 = b.bindings.text_of(name.scope)
     let spelling: []u8 = b.bindings.text_of(name.spelling)
     let hit: bool = link->request(pack, scope, spelling, image::spelling_hash(spelling))
@@ -568,7 +608,7 @@ fn (b: mut NativeBackend)->emit_startup(
         mut g,
         mut p,
     )
-    try b->compile(g, p, id, STARTUP, null, mut out)
+    try b->compile(g, p, id, core::BindingSpace.Private, STARTUP, null, mut out)
 }
 
 fn needs_hash_seed(p: core::Plan, m: checked::Module) bool {
@@ -592,6 +632,7 @@ fn (b: mut NativeBackend)->compile(
     g: core::Graph,
     payloads: core::Payloads,
     id: u32,
+    space: core::BindingSpace,
     row: u32,
     key: ?[]u8,
     out: mut ImageBuild,
@@ -615,7 +656,7 @@ fn (b: mut NativeBackend)->compile(
         scope = core::WRITTEN_MAIN_SCOPE
         name = core::WRITTEN_MAIN_NAME
     } else {
-        let symbol: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+        let symbol: core::BindingName = b.bindings.name(space, row)
         scope = b.bindings.text_of(symbol.scope)
         name = b.bindings.text_of(symbol.spelling)
     }
@@ -633,16 +674,21 @@ fn (b: mut NativeBackend)->compile(
     }
     // Cold path: selection consumes the very graph just verified above.
     let options: mir::Options = mir::Options.of(out.release, false, out.release, true)
-    b.selector->select(
-        g,
-        payloads,
-        b.inputs.shapes,
-        id,
-        [],
-        mir::Isa.X8664,
-        options,
-        mut b.selected,
-    )
+    let selection: core::Prototypes
+    let entry: u32
+    if b.inputs.prototypes.len() == 0 {
+        selection = b.inputs.shapes
+        entry = id
+    } else {
+        // Selection reads graph-local prototype ordinals directly.
+        b.selection_shapes->clear()
+        for proto in b.inputs.prototypes {
+            b.selection_shapes->copy_shape(b.inputs.shapes, proto)
+        }
+        entry = b.selection_shapes->copy_shape(b.inputs.shapes, id)
+        selection = b.selection_shapes
+    }
+    b.selector->select(g, payloads, selection, entry, [], mir::Isa.X8664, options, mut b.selected)
     let mode: mir::Mode
     if out.release {
         mode = mir::Mode.Full
