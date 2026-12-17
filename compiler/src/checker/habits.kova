@@ -750,6 +750,7 @@ fn (s: HabitShape).qualified_by(row: [5]String) bool {
 fn (w: mut BodyWorkspace)->habit_call(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     s: HabitShape,
     line: bool,
     diags: mut diag::DiagnosticList,
@@ -765,7 +766,7 @@ fn (w: mut BodyWorkspace)->habit_call(
             type_path = type_path || s.form == HabitForm.Path
             continue
         }
-        let turn: ?CallStart = try w->habit_turn(src, arena, row[0], s, line, mut diags)
+        let turn: ?CallStart = try w->habit_turn(src, arena, input, row[0], s, line, mut diags)
         if turn != null {
             return turn
         }
@@ -781,6 +782,7 @@ fn (w: mut BodyWorkspace)->habit_call(
 fn (w: mut BodyWorkspace)->habit_turn(
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     handler: String,
     s: HabitShape,
     line: bool,
@@ -816,6 +818,40 @@ fn (w: mut BodyWorkspace)->habit_turn(
         "pointers.view" => return try w->view_habit(src, arena, s, args, line, mut diags)
         "math.min_max" => return try w->min_max_habit(src, arena, s, args, line, mut diags)
         "math.other_name" => return try w->other_name_habit(arena, s, args)
+        "process.run_call" => return try w->run_habit(src, arena, s, args, line, mut diags)
+        "process.setenv_call" => return try w->setenv_habit(src, arena, s, args, line, mut diags)
+        "process.pid_call" => return try w->pid_habit(src, arena, s, args, line, mut diags)
+        "tty.fd_call" => return try w->tty_fd_habit(src, arena, s, args, line, mut diags)
+        "tty.secret_call", "tty.size_call", "tty.raw_call" => {
+            return try w->terminal_habit(src, arena, handler, s, args, line, mut diags)
+        }
+        "paths.chdir_call" => return try w->chdir_habit(src, arena, s, args, line, mut diags)
+        "paths.realpath_call" => return try w->realpath_habit(src, arena, s, args, line, mut diags)
+        "locks.lock_call" => return try w->lock_habit(src, arena, input, s, args, line, mut diags)
+        "io.exit_call" => return try w->exit_habit(src, arena, s, args, line, mut diags)
+        "io.private_open_call" => return try w->private_open_habit(src, arena, s, args)
+        "io.random_open_call" => return try w->random_open_habit(src, arena, s, args)
+        "io.positional_call" => return try w->positional_habit(src, arena, s, args, line, mut diags)
+        "io.file_call" => return try w->file_habit(src, arena, s, args, line, mut diags)
+        "io.random_call" => return try w->random_habit(src, arena, input, s, args, line, mut diags)
+        "io.secret_call" => return try w->secret_habit(src, arena, input, s, args, line, mut diags)
+        "io.stream_write_call" => return try w->stream_write_habit(src, arena, s, args)
+        "net.urlencode_call" => return try w->urlencode_habit(src, arena, s, args, line, mut diags)
+        "net.limit_reader_call" => {
+            return try w->limit_reader_habit(src, arena, s, args, line, mut diags)
+        }
+        "checksum.stable" => return try w->stable_hash_habit(src, arena, s, args, line, mut diags)
+        "crypto.constant_time_call" => {
+            return try w->constant_time_habit(src, arena, s, args, line, mut diags)
+        }
+        "crypto.openssl_stream_call" => {
+            return try w->openssl_stream_habit(src, arena, s, args, line, mut diags)
+        }
+        "containers.heap_call" => return try w->heap_habit(src, arena, s, args, line, mut diags)
+        "containers.binary_search_call" => {
+            return try w->binary_search_habit(src, arena, s, args, line, mut diags)
+        }
+        "containers.copy_call" => return try w->copy_habit(src, arena, s, args, line, mut diags)
         "time.clock_read" => {
             // Bare, only Python's `perf_counter()` reads a clock.
             if (
@@ -910,7 +946,25 @@ fn (w: mut BodyWorkspace)->habit_after_args(
     error: own diag::Diagnostic,
     diags: mut diag::DiagnosticList,
 ) CallStart!BodyError {
-    if args.len() == 0 {
+    return try w->habit_after_args_but(arena, s, args, line, 0, own error, mut diags)
+}
+
+/// `habit_after_args`, the arguments in the bits of `skip` left unchecked
+/// (bit `k` for argument `k`): another language's flag the fix leaves out.
+fn (w: mut BodyWorkspace)->habit_after_args_but(
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    skip: u64,
+    error: own diag::Diagnostic,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var first: usize = 0
+    for first < args.len() && skips_argument(skip, first) {
+        first += 1
+    }
+    if first == args.len() {
         diags.items->push(own error)
         return CallStart.Failed
     }
@@ -935,11 +989,12 @@ fn (w: mut BodyWorkspace)->habit_after_args(
     return CallStart.Alone{
         alone: AloneArgs{
             node: s.node,
-            next: 0,
+            next: u32(first),
             line: line,
             then: AloneThen.Held{ report: held_at },
+            skip: skip,
         },
-        first: args[0],
+        first: args[first],
     }
 }
 
@@ -1017,6 +1072,7 @@ fn (w: mut BodyWorkspace)->pointer_habit(
     out: mut checked::Bodies,
     src: diag::Source,
     arena: ast::Arena,
+    input: BodyInput,
     node: ast::ExprRef,
     line: bool,
     diags: mut diag::DiagnosticList,
@@ -1038,7 +1094,7 @@ fn (w: mut BodyWorkspace)->pointer_habit(
         }
         _ => panic("a pointer call's turn on something not a call")
     }
-    var turn: ?CallStart = try w->habit_call(src, arena, s, line, mut diags)
+    var turn: ?CallStart = try w->habit_call(src, arena, input, s, line, mut diags)
     if turn == null {
         let error: diag::Diagnostic = habit_error(
             src,

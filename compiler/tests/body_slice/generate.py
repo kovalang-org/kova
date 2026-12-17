@@ -10,7 +10,11 @@ checks, and optionally a `fixture.toml`:
   flags = ["--invalid"]   # seam_fixtures.py's flags for recording it; default none
   fast = false            # leave it out of `tools/test.py fast`'s receipt; default in
 
-Each program is written to OUT/<fixture>/NAME.kova, with `--fast` only those of fast's receipt. OUT/record.toml
+  [diagnostic_exclusions] # bodies whose recorded diagnostics may be skipped, and why
+  func = "outside the slice: …"
+
+Each program is written to OUT/<fixture>/NAME.kova and its exclusions to OUT/<fixture>/exclusions.tsv,
+with `--fast` only those of fast's receipt. OUT/record.toml
 declares their recordings for tools/selfhost/receipts.py, and each is printed as a line `FIXTURE PROGRAM FLAGS...`
 for recording by hand."""
 
@@ -52,14 +56,24 @@ def main():
     for fixture in sorted(p for p in FIXTURES.iterdir() if p.is_dir() and p.name != '__pycache__'):
         declared = fixture / 'fixture.toml'
         spec = tomllib.loads(declared.read_text()) if declared.exists() else {}
-        if set(spec) - {'flags', 'fast'}:
-            sys.exit(f'{declared}: unknown keys {sorted(set(spec) - {"flags", "fast"})}')
+        unknown = set(spec) - {'flags', 'fast', 'diagnostic_exclusions'}
+        if unknown:
+            sys.exit(f'{declared}: unknown keys {sorted(unknown)}')
         if args.fast and not spec.get('fast', True):
             continue
         name, text = program(fixture, args.depth)
         path = out / fixture.name / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding='utf-8')
+        exclusions = spec.get('diagnostic_exclusions', {})
+        if not isinstance(exclusions, dict) or any(
+            not isinstance(reason, str) or not body or not reason
+            or any(c in body or c in reason for c in '\t\r\n')
+            for body, reason in exclusions.items()
+        ):
+            sys.exit(f'{declared}: diagnostic_exclusions must map body names to single-line reasons')
+        path.with_name('exclusions.tsv').write_text(
+            ''.join(f'{body}\t{reason}\n' for body, reason in exclusions.items()), encoding='utf-8')
         flags = spec.get('flags', [])
         records.append(f'{json.dumps(fixture.name)} = {{ source = {json.dumps(str(path))}, flags = {json.dumps(flags)} }}\n')
         print(fixture.name, path, *flags)

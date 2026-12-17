@@ -1,0 +1,540 @@
+//! Path, lock and I/O habits, the handlers of the call hook's rows for them
+//! (`habit_turn`): C's `chdir(dir)`, which nothing does, and `realpath()`;
+//! C's `flock(fd, LOCK_EX)`, a lock across processes by the file's path,
+//! `fs::Lock.open(path, io)`; C's `exit(1)`, which no function does; a
+//! positional read or a resize, on an open file; `fclose(f)`, which a scope
+//! does; and a random draw, of `std::random`. A fix that passes `io`, which
+//! a body here would declare, takes the body outside the slice.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::parser
+
+/// C's `chdir(dir)`, `s`: nothing changes the working directory. The path
+/// is the first value given, as no value this slice checks is `io`.
+fn (w: mut BodyWorkspace)->chdir_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    if s.module == "std::os" {
+        w.refused = s.whose("module only `std` imports is read as another language's")
+        return BodyError.OutsideSlice
+    }
+    let dir: String
+    if args.len() > 0 {
+        dir = given_text(src, arena, args[0])
+    } else {
+        dir = "dir"
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.missing_at(),
+        "unknown-function",
+        "${s.missing()}: the working directory is the world's, set by whoever started the program, and nothing changes it: a change would change, at a distance, what every relative path in every task means",
+        "resolve each path against that directory instead, `path::resolve(name, ${dir})`, and open what it gives",
+        mut diags,
+    )
+}
+
+/// C's `realpath(p)`, `s`: `fs::realpath(p, io)`, whose fix passes `io`
+/// where a path is given; else in words.
+fn (w: mut BodyWorkspace)->realpath_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    if s.module == "std::os" || args.len() > 0 {
+        w.refused = s.whose("fix calls `fs::realpath` with `io`, which the body would take")
+        return BodyError.OutsideSlice
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.missing_at(),
+        "unknown-function",
+        "${s.missing()}: a path absolute, clean and with every link resolved is `fs::realpath(p, io)`, a `?String`, null where a part of it is missing",
+        "write `fs::realpath(p, io)`",
+        mut diags,
+    )
+}
+
+/// Names that ask whether another holds a lock.
+const LOCK_ASKS: [8]String = [
+    "locked",
+    "is_locked",
+    "isLocked",
+    "is_free",
+    "isFree",
+    "is_held",
+    "isHeld",
+    "held",
+]
+
+/// C's `flock(fd, LOCK_EX)` and `lockf(fd, F_LOCK, 0)`, `s`: the lock is
+/// opened by the file's path. Another language's flag, as `LOCK_EX`, is left
+/// unchecked: an error that it names nothing would be noise. No value this
+/// slice checks is a path or `io`, so the fix is in words, through `io`.
+fn (w: mut BodyWorkspace)->lock_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    if args.len() > 64 {
+        w.refused = s.whose("arguments are too many to leave its flags unchecked")
+        return BodyError.OutsideSlice
+    }
+    var skip: u64 = 0
+    var once: bool = (
+        s.name.starts_with("try")
+        || s.name.starts_with("Try")
+        || parser::is_one_of(s.name, LOCK_ASKS)
+    )
+    let name: String = lowered(s.name)
+    if name.contains("nonblock") || name.contains("non_block") {
+        once = true
+    }
+    for k, a in args {
+        let text: String = source_of(src, arena, a)
+        if text.contains("LOCK_") || text.contains("F_LOCK") || text.contains("F_TLOCK") {
+            skip |= u64(1) << u64(k)
+        }
+        if text.contains("LOCK_NB") || text.contains("F_TLOCK") {
+            once = true
+        }
+    }
+    let import_fs: String
+    if input.imports("std::fs") {
+        import_fs = ""
+    } else {
+        import_fs = ", with `import std::fs` at the top of the file"
+    }
+    let fix: String
+    if once {
+        fix = "open the lock by the file's path, through `io` narrowed to one try, and hold it by a block around the lines that need it: `hold try fs::Lock.open(path, io.within(0s)) { … }`, which fails with `TimedOut` while another holds it, and lets go at its `}`${import_fs}"
+    } else {
+        fix = "open the lock by the file's path, and hold it by a block around the lines that need it: `hold try fs::Lock.open(path, io) { … }`, which waits for it, and lets go at its `}`${import_fs}"
+    }
+    let error: diag::Diagnostic = habit_error(
+        src,
+        s.missing_at(),
+        "unknown-function",
+        "${s.missing()}: a file is locked across processes by its path, `fs::Lock.open(path, io)`, which waits for the lock and holds it until it is dropped",
+        fix,
+    )
+    return try w->habit_after_args_but(arena, s, args, line, skip, own error, mut diags)
+}
+
+/// C's `exit(status)`, Go's `os.Exit(status)`, `s`: there is no such call.
+/// The fix returns the status given, a literal a `u8` holds, else 1.
+fn (w: mut BodyWorkspace)->exit_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var status: String = "1"
+    if args.len() == 1 {
+        let given: ast::ExprRef = args[0].strip_parens(arena)
+        let kind: ast::ExprKind = arena.expr(given).kind
+        match kind {
+            ast::ExprKind.Int => {
+                if (!kind.negative || kind.magnitude == 0) && kind.magnitude <= 255 {
+                    status = source_of(src, arena, given)
+                }
+            }
+            _ => {}
+        }
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.at,
+        "exit",
+        "there is no `${s.what()}`: a program ends when `main` returns, so each value is dropped on the way out",
+        "return the exit status from `main`, as `fn main() u8` and `return ${status}`; from deeper down, return an error: `main` returning it too ends the program with status 1, and `main` testing it can return another; to stop on a bug, write `panic(\"…\")`",
+        mut diags,
+    )
+}
+
+/// Go's and Python's open given the mode `0o600`, which would not make an
+/// existing file private: its fix opens an `fs::Draft` through `io`. Null,
+/// to let the next row try, for another mode.
+fn (w: mut BodyWorkspace)->private_open_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+) ?CallStart!BodyError {
+    let mode: usize
+    if s.name == "mode" {
+        mode = 0
+    } else {
+        mode = 2
+    }
+    if args.len() != mode + 1 {
+        return null
+    }
+    let given: ?Literal = whole_literal(src, arena, args, mode)
+    if given == null || (given.negative && given.magnitude != 0) || given.magnitude != 384 {
+        return null
+    }
+    w.refused = s.whose("fix opens a private `fs::Draft` through `io`, which the body would take")
+    return BodyError.OutsideSlice
+}
+
+/// C's and Python's update mode, `"r+"`, given second: its fix opens an
+/// `fs::RandomAccessFile` through `io`. Null, to let the next row try, for
+/// another mode.
+fn (w: mut BodyWorkspace)->random_open_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+) ?CallStart!BodyError {
+    if args.len() < 2 {
+        return null
+    }
+    let mode: ast::ExprKind = arena.expr(args[1].strip_parens(arena)).kind
+    match mode {
+        ast::ExprKind.String => {
+            let text: String = src.spelling(mode.bytes)
+            if text == "r+" || text == "rb+" || text == "r+b" {
+                w.refused = s.whose(
+                    "fix opens an `fs::RandomAccessFile` through `io`, which the body would take",
+                )
+                return BodyError.OutsideSlice
+            }
+        }
+        _ => {}
+    }
+    return null
+}
+
+/// C's `pread(fd, buf, n, at)` and `truncate(path, n)`, `s`: a positional
+/// read, or a resize, of an open file.
+fn (w: mut BodyWorkspace)->positional_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let message: String
+    let fix: String
+    if parser::eql_loose(s.name, "pread") {
+        let head: String
+        if args.len() > 0 {
+            head = source_of(src, arena, args[0])
+        } else {
+            head = "file"
+        }
+        message = "a positional read fills the buffer or gives `UnexpectedEof`"
+        fix = "write `${head}.read_exact_at(offset, mut buf, io)` on an `fs::FileReader` or `fs::RandomAccessFile`"
+    } else {
+        message = "resizing a file acts on an open `fs::RandomAccessFile`, not its path"
+        fix = "open it with `fs::RandomAccessFile.open(path, fs::IfMissing.Fail, io)`, then write `file->set_size(size, io)`"
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.missing_at(),
+        "file-habit",
+        "${s.missing()}: ${message}",
+        fix,
+        mut diags,
+    )
+}
+
+const CLOSE_NAMES: [3]String = ["close", "fclose", "closefile"]
+
+/// C's `fclose(f)`, `s`: a file closes when its owner goes out of scope. No
+/// value this slice checks is a file that writes, which would sync first.
+/// The dispatch table's other names for whole-file jobs open through `io`.
+fn (w: mut BodyWorkspace)->file_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    var close = false
+    for n in CLOSE_NAMES {
+        if parser::eql_loose(s.name, n) {
+            close = true
+            break
+        }
+    }
+    if !close {
+        w.refused = s.whose("fix opens the file through `io`, which the body would take")
+        return BodyError.OutsideSlice
+    }
+    let named: String
+    if args.len() > 0 {
+        named = "`${source_of(src, arena, args[0])}`"
+    } else {
+        named = "the file"
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.at,
+        "close",
+        "there is no `${s.what()}`: a file closes when its owner goes out of scope, as memory is freed, and closing can't fail",
+        "remove the call, and let ${named} go out of scope",
+        mut diags,
+    )
+}
+
+/// C's `rand()`, Go's `rand.Intn(n)`, Rust's `thread_rng()`, `s`: a draw is
+/// `std::random`'s.
+fn (w: mut BodyWorkspace)->random_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let name: String = s.name
+    let fix: String
+    if parser::is_one_of(name, ["thread_rng", "rng", "srand", "init", "New", "NewPCG"]) {
+        fix = "construct `random::PredictableGenerator.new(seed)` once; use `random::seed(io)` for a fresh seed"
+    } else if parser::is_one_of(name, ["Intn", "IntN", "N", "randrange", "randint"]) {
+        fix = "for a predictable integer in [0, n), use `rng->below(n)`; if prediction is unsafe, use `random::below(n, io)` with live `io`. For other intervals, draw a positive span that fits the type and add the lower bound; include the last value in the span for an inclusive range"
+    } else if (
+        name == "Float64"
+        || name == "Float32"
+        || (has_name(s.qualifier, "random") && has_name(name, "random"))
+    ) {
+        fix = "for a predictable draw in [0, 1), use `rng->next_f64()` or `rng->next_f32()` on a `random::PredictableGenerator`"
+    } else if parser::is_one_of(name, ["shuffle", "Shuffle", "choice", "Choice", "sample"]) {
+        fix = "on a `random::PredictableGenerator`, use `rng->shuffle(mut xs)` to reorder in place or `rng->choose(xs)` for an optional view. For sampling without replacement, shuffle and take a prefix"
+    } else {
+        fix = "for a predictable draw, make `random::PredictableGenerator.new(seed)` and use `rng->next_u64()` or `rng->below(n)`; if prediction is unsafe, use `random::below(n, io)` or `random::fill(mut buf, io)` with live `io`"
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.missing_at(),
+        "unknown-function",
+        s.missing(),
+        input.random_fix(fix),
+        mut diags,
+    )
+}
+
+/// Linux's `getrandom(…)`, BSD's `arc4random()`, Python's
+/// `secrets.token_hex(16)`, `s`: secure bytes are `std::random`'s, through
+/// `io`.
+fn (w: mut BodyWorkspace)->secret_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    let name: String = s.name
+    let fix: String
+    if name == "randomUUID" || name == "uuid" {
+        fix = "use a UUID library for a UUID; `random::token(io)` is opaque text, not a UUID"
+    } else if parser::is_one_of(
+        name,
+        ["randbelow", "randomInt", "arc4random_uniform", "Int", "choice"],
+    ) {
+        fix = "use `random::below(n, io)` with live `io` and the exclusive bound; for a choice, check for an empty collection and draw an index"
+    } else if parser::is_one_of(
+        name,
+        ["Text", "token", "token_hex", "token_bytes", "token_urlsafe"],
+    ) {
+        fix = "use `random::token(io)` when its 32 lowercase hex digits fit the job; for a prescribed size or format, use `random::fill(mut buf, io)` and the required encoder, or `crypto::Secret.random(n, io)` for wiped storage"
+    } else if has_name(s.qualifier, "rand") && has_name(name, "Read") {
+        fix = "if the bytes must be secure, use `random::fill(mut buf, io)` with live `io`; check which Go rand package and error handling the call uses before changing it"
+    } else {
+        fix = "use `random::fill(mut buf, io)` with live `io` for secure bytes; for a full raw word, fill eight bytes and decode with `u64.from_little_endian(buf)`"
+    }
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.missing_at(),
+        "unknown-function",
+        s.missing(),
+        input.random_fix(fix),
+        mut diags,
+    )
+}
+
+/// `fix` for a draw, with the import of `std::random` where the file has
+/// none.
+fn (input: BodyInput).random_fix(fix: String) String {
+    if input.imports("std::random") {
+        return fix.clone()
+    }
+    return "${fix}. Add `import std::random`"
+}
+
+/// Go's `fmt.Fprintln(os.Stderr, …)` and C's `fprintf(stderr, …)`, `s`,
+/// which name the stream first or last, or `sys.stderr.write(…)`, which
+/// names it before the call: its fix writes `stdout::print` or
+/// `stderr::print` with `io`. Null, to let the next row try, where no stream
+/// is named.
+fn (w: mut BodyWorkspace)->stream_write_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+) ?CallStart!BodyError {
+    let receivers: [7]String = [
+        "process.stdout",
+        "process.stderr",
+        "sys.stdout",
+        "sys.stderr",
+        "System.out",
+        "System.err",
+        "std.debug",
+    ]
+    let named: bool = (
+        parser::is_one_of(s.qualifier, receivers)
+        || (
+            args.len() > 0
+            && (
+                names_std_stream(given_text(src, arena, args[0]))
+                || names_std_stream(given_text(src, arena, args[args.len() - 1]))
+            )
+        )
+    )
+    if !named {
+        return null
+    }
+    w.refused = s.whose(
+        "fix calls `stdout::print` or `stderr::print` with `io`, which the body would take",
+    )
+    return BodyError.OutsideSlice
+}
+
+/// Whether `x`, an argument as written, names a standard stream by its last
+/// name, as `os.Stderr`, `stderr` or `io::stderr()`.
+fn names_std_stream(x: String) bool {
+    var n: usize = x.len()
+    for n > 0 && (x[n - 1] == '(' || x[n - 1] == ')') {
+        n -= 1
+    }
+    var k: usize = n
+    for k > 0 && x[k - 1] != '.' && x[k - 1] != ':' {
+        k -= 1
+    }
+    let last: String = lowered(x[k..<n])
+    return last == "stderr" || last == "stdout"
+}
+
+/// `e`, an argument, as written, inside any parentheses round it.
+fn given_text(src: diag::Source, arena: ast::Arena, e: ast::ExprRef) String {
+    return source_of(src, arena, e.strip_parens(arena))
+}
+
+/// Whether `text` holds `name` as a name of its own: not part of a longer
+/// one.
+fn has_name(text: String, name: String) bool {
+    var from: usize = 0
+    for from + name.len() <= text.len() {
+        let found: ?usize = text[from..].index_of(name)
+        if found == null {
+            return false
+        }
+        let k: usize = from + found
+        let at_start: bool = k == 0 || !name_byte(text[k - 1])
+        let ends: bool = k + name.len() == text.len() || !name_byte(text[k + name.len()])
+        if at_start && ends {
+            return true
+        }
+        from = k + 1
+    }
+    return false
+}
+
+/// Python's `urlencode(pairs)`, `s`: pairs are encoded where they are used.
+fn (w: mut BodyWorkspace)->urlencode_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.name_at,
+        "unknown-function",
+        "there is no `${s.what()}`: a path segment, a query and a form are encoded where they are used",
+        "for a query, build `http::Params` and write `request->set_query(params)`; for a form body write `http::ClientRequest.form(method, url, params)`; for one path segment write `http::percent_encode(text)`",
+        mut diags,
+    )
+}
+
+/// Go's `io.LimitReader(r, n)`, `s`: an HTTP body's read takes its limit.
+/// No value this slice checks is an `http::Body`.
+fn (w: mut BodyWorkspace)->limit_reader_habit(
+    src: diag::Source,
+    arena: ast::Arena,
+    s: HabitShape,
+    args: []ast::ExprRef,
+    line: bool,
+    diags: mut diag::DiagnosticList,
+) CallStart!BodyError {
+    return try w->habit_words(
+        src,
+        arena,
+        s,
+        args,
+        line,
+        s.name_at,
+        "unknown-function",
+        "there is no `${s.what()}`: an HTTP body's read takes its byte limit directly",
+        "for an HTTP body, write `try body->read_up_to(n, io_request)` for a prefix, or `read_all(limit, io_request)` if a longer body should be an error",
+        mut diags,
+    )
+}

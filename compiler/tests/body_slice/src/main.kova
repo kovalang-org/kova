@@ -5,6 +5,7 @@ import std
 import std::env
 import std::fs
 import std::hex
+import std::path
 import std::stderr
 import std::stdout
 import kova_selfhost::ast
@@ -32,22 +33,34 @@ fn main(args: []String, io: std::Io) !std::IoError {
 /// recording install's `std-prefix.image`, written from the `std` sources in
 /// `STD`, whose types precede the package's. A refused build's first check
 /// stops at the first body with an error; its second checks every body.
-/// `body_slice receipt IMAGE STD DIR...` does the same, then compares each
-/// check's diagnostics with its `front-N.tsv`, an accepted check's types
+/// `body_slice receipt IMAGE STD INPUTS DIR...` does the same, then compares
+/// each check's diagnostics with its `front-N.tsv`, subject to exclusions
+/// generated in `INPUTS`, an accepted check's types
 /// for untyped locals with the next check's source, each checked function row
 /// with `core-0.ksc` and each verified graph with `graphs.rows`, and fails if
 /// any comparison differs or a row is unmatched.
 fn replay(args: []String, io: std::Io) !std::IoError {
     if args.len() < 5 || (args[1] != "walk" && args[1] != "receipt") {
-        panic("usage: body_slice walk|receipt STD_PREFIX_IMAGE STD_DIR FIXTURE_DIR...")
+        panic("usage: body_slice walk IMAGE STD DIR... | receipt IMAGE STD INPUTS DIR...")
     }
     let receipt: bool = args[1] == "receipt"
+    let first: usize = 4 + usize(receipt)
+    if args.len() <= first {
+        panic("no fixture directories")
+    }
     let image = Installed{ bytes: try load(args[2], io), std_paths: try std_paths(args[3], io) }
     var module = checked::Module.new()
     var workspace = checker::BodyWorkspace.new()
     var lower = core::BodyLowering.new()
     var failures: u32 = 0
-    for dir in args[4..] {
+    for dir in args[first..] {
+        let exclusions: ?Map<String, String>
+        if receipt {
+            let fixture: String = path::basename(path::dirname(dir))
+            exclusions = try read_exclusions("${args[4]}/${fixture}/exclusions.tsv", io)
+        } else {
+            exclusions = null
+        }
         var check: u32 = 0
         for try exists("${dir}/front-${check}.ksf", io) {
             failures += try one(
@@ -58,7 +71,7 @@ fn replay(args: []String, io: std::Io) !std::IoError {
                 dir,
                 check,
                 !try exists("${dir}/front-${check + 1}.ksf", io),
-                receipt,
+                exclusions,
                 io,
             )
             check += 1
@@ -160,6 +173,23 @@ fn load(path: String, io: std::Io) String!std::IoError {
     return try input->read_all(usize(u32.MAX), io)
 }
 
+/// The fixture's diagnostic exclusions, written by generate.py.
+fn read_exclusions(file: String, io: std::Io) Map<String, String>!std::IoError {
+    let rows: String = try load(file, io)
+    var out = Map<String, String>.new()
+    for row in rows.split("\n") {
+        if row == "" {
+            continue
+        }
+        let sep: ?usize = row.index_of("\t")
+        if sep == null {
+            panic("invalid diagnostic exclusion in ${file}: ${row}")
+        }
+        out->put(row[..<sep].clone(), row[(sep + 1)..].clone())
+    }
+    return out
+}
+
 fn exists(path: String, io: std::Io) bool!std::IoError {
     return try fs::stat(path, io) != null
 }
@@ -193,6 +223,8 @@ struct Checked {
     /// Its result is a view, marked `in`.
     view: bool = false,
     span: checked::Span,
+    /// The opening brace of the body, if checked.
+    body_open: ?u32 = null,
     /// The operator it declares.
     operator: ?ast::Operator = null,
     fate: Fate,
@@ -212,9 +244,10 @@ fn one(
     dir: String,
     check: u32,
     last: bool,
-    receipt: bool,
+    exclusions: ?Map<String, String>,
     io: std::Io,
 ) u32!std::IoError {
+    let receipt: bool = exclusions != null
     let front_path: String = "${dir}/front-${check}.ksf"
     let read_front: seam::Front!seam::WireError = seam::read_front(try load(front_path, io))
     if read_front.error != null {
@@ -293,6 +326,12 @@ fn one(
                 ptr_bound = bind.clone()
             }
         }
+    }
+    // The modules the file's import lines name, which a fix's import line
+    // is written for where the file lacks it.
+    var import_paths = List<String>.new()
+    for imp in file.imports {
+        import_paths->push(imp.path.clone())
     }
     // The first function declared on each type's value, other than its
     // `cleanup`, in the order declaration collection recorded them.
@@ -431,6 +470,7 @@ fn one(
         attached: own attached,
         ptr_bound: own ptr_bound,
         operators: own operators,
+        import_paths: own import_paths,
         ..
     }
     // The file's constants are worked out first, in declaration order. The
@@ -467,6 +507,7 @@ fn one(
         let d: ast::Decl = file.decls[i]
         let name_at: u32
         let span: checked::Span
+        let body_open: ?u32
         var name: String = ""
         var owner: ?String = null
         let on_value: bool
@@ -474,6 +515,11 @@ fn one(
             ast::Decl.Func => {
                 name_at = d.value.name.start
                 span = checked::Span{ start: d.value.start, end: d.value.end + 1 }
+                if d.value.bodyless {
+                    body_open = null
+                } else {
+                    body_open = d.value.open
+                }
                 name = src.spelling(d.value.name.spelling).clone()
                 let written: ?ast::Name = d.value.owner
                 if written != null {
@@ -497,10 +543,12 @@ fn one(
             checked_fns->push(
                 Checked{
                     name: own name,
+                    owner: own owner,
                     name_at: name_at,
                     params: List<checked::Type>.new(),
                     result: null,
                     span: span,
+                    body_open: body_open,
                     fate: Fate.Skipped{ why: "no recorded signature" },
                     ..
                 },
@@ -590,6 +638,7 @@ fn one(
                 result: sig.result,
                 view: sig.view != null,
                 span: span,
+                body_open: body_open,
                 operator: sig.operator,
                 fate: own fate,
                 peaks: peaks,
@@ -601,18 +650,29 @@ fn one(
         io,
     )
     var failures: u32 = 0
-    if receipt {
-        let expected: String = try load("${dir}/front-${check}.tsv", io)
+    if exclusions != null {
+        let tsv: String = try load("${dir}/front-${check}.tsv", io)
+        let kept: Kept = kept_rows(tsv, src, checked_fns, exclusions)
+        if kept.format > 0 {
+            try stdout::print(
+                "${dir} check ${check}: format diagnostics: ${kept.format} (command, not checker)\n",
+                io,
+            )
+        }
+        if kept.skipped > 0 {
+            try stdout::print("${dir} check ${check}: skipped diagnostics:\n${kept.reasons}", io)
+        }
+        let expected: String = kept.rows
         let mine: String = seam::diagnostic_rows(!erred, diagnostics.items)
         if mine == expected {
             try stdout::print(
-                "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows)\n",
+                "${dir} check ${check}: diagnostics equal (${diagnostics.items.len()} rows; ${kept.skipped} recorded skipped in bodies outside the slice)\n",
                 io,
             )
         } else {
             failures += 1
             try stdout::print(
-                "${dir} check ${check}: diagnostics DIFFER\n--- mine\n${mine}--- recorded\n${expected}",
+                "${dir} check ${check}: diagnostics DIFFER (${kept.skipped} recorded skipped in bodies outside the slice)\n--- mine\n${mine}--- recorded\n${expected}",
                 io,
             )
         }
@@ -901,6 +961,119 @@ fn skip_reasons(fns: []Checked) String {
         }
     }
     return out
+}
+
+/// The recorded rows to compare, plus the count and reasons for exclusions.
+struct Kept {
+    rows: String,
+    skipped: u32,
+    format: u32,
+    reasons: String,
+}
+
+/// Compare checker diagnostics, not the command's formatting report. Drop
+/// a checker's diagnostic and its edits only when its body left the slice
+/// for the reason declared by the fixture. Renumber the remaining rows.
+fn kept_rows(tsv: String, src: diag::Source, fns: []Checked, exclusions: Map<String, String>) Kept {
+    var out = ""
+    var reasons = ""
+    let file: String = hex::encode(src.name)
+    let format_code: String = hex::encode("format")
+    var formats: u32 = 0
+    var skipped: u32 = 0
+    var index: u32 = 0
+    var dropping = false
+    for line in tsv.split("\n") {
+        if line.len() == 0 {
+            continue
+        }
+        var cells = List<String>.new()
+        for c in line.split("\t") {
+            cells->push(c.clone())
+        }
+        if cells[0] == "diagnostic" {
+            dropping = false
+            if cells.len() > 5 && cells[5] == format_code {
+                dropping = true
+                formats += 1
+                continue
+            }
+            if cells.len() > 4 && cells[2] == file {
+                let reason: ?String = skipped_body(cells[3], cells[4], src, fns, exclusions)
+                if reason != null {
+                    reasons->append("  row ${cells[1]} at ${cells[3]}:${cells[4]}: ${reason}\n")
+                    dropping = true
+                    skipped += 1
+                    continue
+                }
+            }
+            index += 1
+        }
+        if cells[0] == "edit" && dropping {
+            continue
+        }
+        if cells[0] == "diagnostic" || cells[0] == "edit" {
+            cells[1] = "${index - 1}"
+        }
+        for k, c in cells {
+            if k > 0 {
+                out->append("\t")
+            }
+            out->append(c)
+        }
+        out->append("\n")
+    }
+    return Kept{ rows: own out, skipped: skipped, format: formats, reasons: own reasons }
+}
+
+/// The authorized reason for skipping a diagnostic inside a refused body.
+/// A diagnostic in its header or elsewhere in the file is not skipped.
+fn skipped_body(
+    line: String,
+    col: String,
+    src: diag::Source,
+    fns: []Checked,
+    exclusions: Map<String, String>,
+) ?String {
+    let row: ?u32 = u32.parse(line)
+    let column: ?u32 = u32.parse(col)
+    if (
+        row == null
+        || row == 0
+        || usize(row) > src.line_starts.len()
+        || column == null
+        || column == 0
+    ) {
+        return null
+    }
+    let at: u32 = src.line_starts[usize(row - 1)] + column - 1
+    for f in fns {
+        let open: ?u32 = f.body_open
+        if open != null && at >= open && at < f.span.end {
+            let fate: Fate = f.fate
+            match fate {
+                Fate.Skipped => {
+                    let name: String
+                    if f.owner != null {
+                        name = "${f.owner}.${f.name}"
+                    } else {
+                        name = f.name.clone()
+                    }
+                    let site: String = "${src.name}:${line}:${col}"
+                    let allowed: ?String = exclusions.get(name)
+                    if allowed == null {
+                        panic("${site}: unexpected diagnostic skip in `${name}`: ${fate.why}")
+                    }
+                    if allowed != fate.why {
+                        panic("${site}: diagnostic skip in `${name}`: expected `${allowed}`, got `${fate.why}`")
+                    }
+                    return "`${name}`: ${fate.why}"
+                }
+                _ => return null
+            }
+        }
+    }
+    return null
 }
 
 /// A plan for a body that is never lowered.

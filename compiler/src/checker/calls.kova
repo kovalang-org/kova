@@ -101,6 +101,8 @@ struct AloneArgs {
     /// On a line of its own: the call has no value to give.
     line: bool,
     then: AloneThen,
+    /// Arguments left unchecked, by position (bit `k` for argument `k`).
+    skip: u64 = 0,
 }
 
 /// What follows the arguments of a call checked alone.
@@ -285,6 +287,24 @@ fn names_no_function(name: String) bool {
     return (first >= 'A' && first <= 'Z') || first == '['
 }
 
+/// A known type or conversion spelling. For an unresolved capitalized name,
+/// the habit table gets a turn before treating it as a constructor.
+fn (input: BodyInput).type_call_name(name: String) bool {
+    if checked::Type.from_name(name) != null || name.len() == 0 || name[0] == '[' {
+        return true
+    }
+    if !ast::is_type_shaped(name) {
+        return false
+    }
+    for i in input.types.frozen_len()..<input.types.published_len() {
+        let row: TypeRow = input.types.row(i)
+        if row.name == name && row.is_decl(i) {
+            return true
+        }
+    }
+    return false
+}
+
 /// Whether the call written `node` runs a function: one by its name, not a
 /// conversion or a type's name, or one on a value, but the compiler's
 /// `copy` and `clone`. A line of its own and a `let` keep it.
@@ -343,7 +363,7 @@ fn (w: mut BodyWorkspace)->call_head(
     let args: []ast::ExprRef = call_args(arena, node)
     let name: String = callee_text(src, arena, node)
     // `Some(x)`, `Ok(x)`, conversions and a type's name are no function's.
-    if names_no_function(name) || name == "Some" || name == "Ok" || name == "Err" {
+    if input.type_call_name(name) || name == "Some" || name == "Ok" || name == "Err" {
         w.refused = "a call of a conversion, a type's name, `Some`, `Ok` or `Err`"
         return BodyError.OutsideSlice
     }
@@ -363,6 +383,7 @@ fn (w: mut BodyWorkspace)->call_head(
         let habit: ?CallStart = try w->habit_call(
             src,
             arena,
+            input,
             HabitShape.bare(src, arena, node),
             line,
             mut diags,
@@ -578,6 +599,7 @@ fn (w: mut BodyWorkspace)->through_head(
         next: 0,
         line: line,
         then: AloneThen.NotCallable{ decl: u32(decl) },
+        ..
     }
     if args.len() == 0 {
         w.not_callable(src, arena, alone.node, u32(decl), mut diags)
@@ -608,6 +630,9 @@ fn (w: mut BodyWorkspace)->alone_argument(
     let args: []ast::ExprRef = call_args(arena, alone.node)
     var rest: AloneArgs = alone
     rest.next += 1
+    for usize(rest.next) < args.len() && skips_argument(rest.skip, usize(rest.next)) {
+        rest.next += 1
+    }
     if usize(rest.next) < args.len() {
         let next: ast::ExprRef = args[usize(rest.next)]
         w.frames->push(CheckFrame.Alone{ alone: rest })
@@ -622,6 +647,11 @@ fn (w: mut BodyWorkspace)->alone_argument(
     if !rest.line {
         value.* = w->err(mut out)
     }
+}
+
+/// Whether the mask leaves argument `k` unchecked.
+fn skips_argument(mask: u64, k: usize) bool {
+    return k < 64 && ((mask >> u64(k)) & 1) == 1
 }
 
 /// Report the call of a local that holds no function; a local whose type
