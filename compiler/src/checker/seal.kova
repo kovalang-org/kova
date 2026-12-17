@@ -111,6 +111,20 @@ enum SealFrame {
         outer: ?checked::TailId,
         iterator_call: ?checked::OccId,
     },
+    GroupBody {
+        stmt: checked::StmtId,
+    },
+    GroupEnd {
+        scope: checked::OccId,
+        local: u32,
+        caller: ?checked::TailId,
+        opened: ?checked::TailId,
+    },
+    SpawnEnd {
+        stmt: checked::StmtId,
+        call: checked::OccId,
+        before: ?checked::TailId,
+    },
     StructFields {
         object: checked::OccId,
         fields: checked::ExprRun,
@@ -121,6 +135,7 @@ enum SealFrame {
         site: checked::OccId,
         args: checked::ExprRun,
         next: u32,
+        group: ?checked::BindingId,
     },
     ArgumentEnd {
         site: checked::OccId,
@@ -129,6 +144,7 @@ enum SealFrame {
         ordinal: u32,
         mode: checked::Mode,
         origin: bool,
+        group: ?checked::BindingId,
     },
     ForeignArgs {
         site: checked::OccId,
@@ -444,7 +460,12 @@ fn (w: mut SealWork)->body(
     let root: checked::OccId = s->open(mut out, checked::Role.Root, null)
     for i in 0..<locals.count {
         let local: checked::Local = out.local_run(locals)[usize(i)]
-        let mode: checked::Mode = modes[usize(i)]
+        let mode: checked::Mode
+        if local.group {
+            mode = checked::Mode.GroupHandle
+        } else {
+            mode = modes[usize(i)]
+        }
         let value = checked::ValueType{ source: local.type, mode: mode }
         let id: checked::OccId = s->open(mut out, checked::Role.Binding, value)
         let plain: bool = types.is_plain(local.type)
@@ -629,6 +650,12 @@ fn (w: mut SealWork)->body(
                 s.point(mut out, frame.site, checked::PointRole.ScopeEnd, 0, [], frame.before)
                 s.tail = frame.before
             }
+            SealFrame.GroupBody => w->group_body(mut out, mut s, frame.stmt)
+            SealFrame.GroupEnd => {
+                s->close(mut out, frame.scope)
+                s->join_group(mut out, frame.local, frame.caller, frame.opened)
+            }
+            SealFrame.SpawnEnd => s->end_spawn(mut out, frame.stmt, frame.call, frame.before)
             SealFrame.StructFields => {
                 if frame.component != null {
                     out->fact_rows()->push_component(
@@ -667,6 +694,7 @@ fn (w: mut SealWork)->body(
                             site: frame.site,
                             args: frame.args,
                             next: frame.next + 1,
+                            group: frame.group,
                         },
                     )
                     let flow: ?CallFlow = w.calls.get(frame.args.start)
@@ -684,6 +712,7 @@ fn (w: mut SealWork)->body(
                             ordinal: frame.next,
                             mode: mode,
                             origin: flow != null && flow.origin == frame.next,
+                            group: frame.group,
                         },
                     )
                     w.frames->push(SealFrame.Expr{ expr: arg })
@@ -699,6 +728,7 @@ fn (w: mut SealWork)->body(
                     frame.value,
                     frame.mode,
                     frame.origin,
+                    frame.group,
                 )
             }
             SealFrame.ForeignArgs => {
@@ -917,9 +947,25 @@ fn (w: mut SealWork)->statement(
                     iterator_call: call,
                 },
             )
-            w->call(mut out, mut s, pass.call)
+            w->call(mut out, mut s, pass.call, null)
         }
-        checked::Stmt.Call => w->call(mut out, mut s, row.call)
+        checked::Stmt.Group => {
+            let group: checked::Group = row.group
+            w.frames->push(SealFrame.GroupBody{ stmt: stmt })
+            if group.limit != null {
+                w.frames->push(SealFrame.Expr{ expr: group.limit })
+            }
+            w.frames->push(SealFrame.Expr{ expr: group.cap })
+        }
+        checked::Stmt.Spawn => {
+            let task: checked::Spawn = row.spawn_
+            w.frames->push(SealFrame.SpawnEnd{ stmt: stmt, call: input, before: s.tail })
+            if task.write != null {
+                w.frames->push(SealFrame.Stmt{ stmt: task.write })
+            }
+            w->call(mut out, mut s, task.call, binding_id(task.group))
+        }
+        checked::Stmt.Call => w->call(mut out, mut s, row.call, null)
         checked::Stmt.Eval => w.frames->push(SealFrame.Expr{ expr: row.value })
         checked::Stmt.PtrWrite => {
             w.frames->push(SealFrame.Expr{ expr: row.value })
@@ -1295,6 +1341,7 @@ fn (s: Seal).call_argument(
     value: checked::ExprId,
     mode: checked::Mode,
     origin: bool,
+    group: ?checked::BindingId,
 ) {
     let arg: checked::Expr = out.expr(value)
     var edge = checked::Boundary{
@@ -1305,6 +1352,7 @@ fn (s: Seal).call_argument(
         destination: checked::Destination.Mode{ mode: mode },
         write_back: arg.intent.write_back,
         copied_at_turn: arg.intent.copied_at_turn,
+        borrow_group: group,
         ..
     }
     match mode {
@@ -1491,7 +1539,12 @@ fn (w: mut SealWork)->argument(
 /// The call is an occurrence of its own under either a statement or an
 /// expression. Number its written arguments before the indirect callee,
 /// even though execution evaluates the callee first.
-fn (w: mut SealWork)->call(out: mut checked::Bodies, s: mut Seal, call: checked::Call) {
+fn (w: mut SealWork)->call(
+    out: mut checked::Bodies,
+    s: mut Seal,
+    call: checked::Call,
+    group: ?checked::BindingId,
+) {
     let result: ?checked::Type = call.facts_result
     let value: ?checked::ValueType
     if result != null {
@@ -1505,7 +1558,7 @@ fn (w: mut SealWork)->call(out: mut checked::Bodies, s: mut Seal, call: checked:
     if through != null {
         w.frames->push(SealFrame.Expr{ expr: through })
     }
-    w.frames->push(SealFrame.CallArgs{ site: id, args: call.args, next: 0 })
+    w.frames->push(SealFrame.CallArgs{ site: id, args: call.args, next: 0, group: group })
 }
 
 /// A conversion has its own occurrence but borrows or injects its input
@@ -1678,7 +1731,7 @@ fn (w: mut SealWork)->expression(
         }
         checked::ExprKind.Call => {
             w.frames->push(SealFrame.ExprEnd{ id: id })
-            w->call(mut out, mut s, node.kind.call)
+            w->call(mut out, mut s, node.kind.call, null)
         }
         checked::ExprKind.ForeignCall => {
             w.frames->push(SealFrame.ExprEnd{ id: id })

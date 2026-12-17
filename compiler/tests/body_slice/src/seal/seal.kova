@@ -1,8 +1,10 @@
-//! Compare the first sealing refusal for a published body against its fixture.
+//! Required fact packets and first sealing refusals.
 
 import std
 import std::stdout
 import kova_selfhost::checked
+import kova_selfhost::checker
+import kova_selfhost::seam
 
 pub fn fact_refusal(
     bodies: checked::Bodies,
@@ -31,6 +33,90 @@ pub fn match_refusal(
         }
         consume_fact_refusal(mut refusals, target, reason)
     }
+}
+
+pub fn check_required_packet(
+    mine: mut seam::Encoded,
+    rows: checked::FactRows,
+    facts: checked::FactsId,
+    f: seam::Fixture,
+    key: u64,
+    row: usize,
+    fixture: String,
+    target: String,
+    dir: String,
+    io: std::Io,
+) !std::IoError {
+    mine->require_fact_control(f, seam::SECTION_FUNCTIONS, key, row)
+    if fixture == "task-transport" && target == "main" {
+        require_task_cleanup_controls(mut mine, rows, facts, f, key, row)
+        try stdout::print("${dir}: group cancel and publish action tampering refused\n", io)
+    }
+}
+
+/// Actions are the template's final column. Walk it backwards using the
+/// produced action rows to find the tags, not the recording's byte values.
+fn require_task_cleanup_controls(
+    mine: mut seam::Encoded,
+    rows: checked::FactRows,
+    facts: checked::FactsId,
+    f: seam::Fixture,
+    key: u64,
+    row: usize,
+) {
+    let kind: u64 = checker::row_kind("facts.Template")
+    let actions: []checked::Action = rows.action_rows(rows.template(rows.facts(facts).template))
+    for i_object, object in mine.objects {
+        if object.kind != kind {
+            continue
+        }
+        var end: usize = usize(object.end)
+        var cancelled: bool = false
+        var published: bool = false
+        var i: usize = actions.len()
+        for i > 0 {
+            i -= 1
+            let action: checked::Action = actions[i]
+            let at: usize = end - 2  // action tag, then guard
+            match action.target {
+                checked::Target.Part => end -= 11
+                _ => end -= 7
+            }
+            if (
+                (action.kind == checked::ActionKind.Cancel && !cancelled)
+                || (action.kind == checked::ActionKind.Publish && !published)
+            ) {
+                let tag: u8 = checked::tag_of(checked::ACTION_KINDS, action.kind)
+                if mine.bytes[at] != tag {
+                    panic("cleanup did not encode its action")
+                }
+                mine.bytes[at] = checked::tag_of(checked::ACTION_KINDS, checked::ActionKind.Wait)
+                let bad: seam::Comparison!seam::WireError = mine.compare_row(
+                    f,
+                    seam::SECTION_FUNCTIONS,
+                    key,
+                    row,
+                )
+                mine.bytes[at] = tag
+                if (
+                    bad.error != null
+                    || bad.first == null
+                    || bad.first.object != u32(i_object)
+                    || bad.first.kind != kind
+                    || bad.first.offset != at - usize(object.start)
+                ) {
+                    panic("changed group action did not differ at its template byte")
+                }
+                cancelled = cancelled || action.kind == checked::ActionKind.Cancel
+                published = published || action.kind == checked::ActionKind.Publish
+            }
+        }
+        if cancelled && published {
+            return
+        }
+        panic("task fixture did not seal both cancellation and publication")
+    }
+    panic("task fixture did not encode a template")
 }
 
 /// Consume a refusal only for the exact role-qualified body and reason.

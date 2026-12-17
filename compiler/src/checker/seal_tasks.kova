@@ -1,0 +1,183 @@
+//! Cold task transport for direct scalar calls. The record snapshots the
+//! operands at the spawn; only a successful join runs the delayed write.
+
+import kova_selfhost::checked
+
+fn task_call_gap(
+    out: checked::Bodies,
+    input: BodyInput,
+    callee: ?Callee,
+    target: CallRef,
+    args: checked::ExprRun,
+) ?String {
+    if callee == null || callee.type_params != 0 || callee.iterator_ || callee.view != null {
+        return "a task without a fixed direct call signature"
+    }
+    let result: checked::Type = input.resolved_result(callee, target) ?? checked::VOID
+    if result.is_union() {
+        return "a task carrying an error union"
+    }
+    if result != checked::VOID && !scalar(result) {
+        return "a task with a non-scalar result"
+    }
+    for i, id in out.item_run(args) {
+        let formal: Formal = input.resolved_formal(callee, target, i)
+        if formal.owned || formal.writable || !scalar(formal.type) || !scalar(out.expr(id).type) {
+            return "a task argument outside the scalar-copy subset"
+        }
+    }
+    return null
+}
+
+fn group_action(local: u32, kind: checked::ActionKind) checked::Action {
+    return checked::Action{
+        target: checked::Target.Binding{ binding: checked::BindingId{ index: local } },
+        kind: kind,
+        ..
+    }
+}
+
+fn (w: mut SealWork)->group_body(out: mut checked::Bodies, s: mut Seal, stmt: checked::StmtId) {
+    let row: checked::Stmt = out.stmt(stmt)
+    match row {
+        checked::Stmt.Group => {
+            let group: checked::Group = row.group
+            let caller: ?checked::TailId = s.tail
+            let local: u32 = group.local
+            s->keep_actions(
+                mut out,
+                [
+                    group_action(local, checked::ActionKind.Cancel),
+                    group_action(local, checked::ActionKind.Wait),
+                    group_action(local, checked::ActionKind.Close),
+                    group_action(local, checked::ActionKind.EndBorrow),
+                ],
+            )
+            let scope: checked::OccId = s->open(mut out, checked::Role.Block, null)
+            w.frames->push(
+                SealFrame.GroupEnd{ scope: scope, local: local, caller: caller, opened: s.tail },
+            )
+            w.frames->push(SealFrame.Stmts{ run: group.body, next: 0 })
+        }
+        _ => panic("group body outside a group statement")
+    }
+}
+
+fn (s: mut Seal)->join_group(
+    out: mut checked::Bodies,
+    local: u32,
+    caller: ?checked::TailId,
+    opened: ?checked::TailId,
+) {
+    // At `}`, wait and publish before dropping the block's locals. Close
+    // after those cleanups, without running the cancellation tail itself.
+    let after: checked::Range = (
+        out
+        ->fact_rows()
+        ->add_actions(
+            s.mark,
+            [
+                group_action(local, checked::ActionKind.Close),
+                group_action(local, checked::ActionKind.EndBorrow),
+            ],
+        )
+    )
+    let actions: checked::Range = (
+        out
+        ->fact_rows()
+        ->add_actions(
+            s.mark,
+            [
+                group_action(local, checked::ActionKind.Wait),
+                group_action(local, checked::ActionKind.Publish),
+            ],
+        )
+    )
+    out->fact_rows()->add_point(
+        checked::Cleanup{
+            point: checked::Point{ site: s.current, role: checked::PointRole.GroupSuccess, .. },
+            actions: actions,
+            head: s.tail,
+            stop: opened,
+            after: after,
+        },
+    )
+    s.tail = caller
+}
+
+fn (s: mut Seal)->end_spawn(
+    out: mut checked::Bodies,
+    stmt: checked::StmtId,
+    call: checked::OccId,
+    before: ?checked::TailId,
+) {
+    let row: checked::Stmt = out.stmt(stmt)
+    match row {
+        checked::Stmt.Spawn => {
+            let task: checked::Spawn = row.spawn_
+            let site: checked::OccId = s.current
+            var operand = checked::OccId{ index: call.index + 1 }
+            for i in 0..<task.call.args.count {
+                let arg: checked::ExprId = out.item_run(task.call.args)[usize(i)]
+                let source: checked::Type = out.expr(arg).type
+                out->fact_rows()->push_capture(
+                    checked::Capture{
+                        source: checked::CaptureSource.Operand{ operand: operand },
+                        role: checked::CaptureRole.Worker{ index: i },
+                        type: checked::ValueType{ source: source, mode: checked::Mode.Copy },
+                        action: checked::CaptureAction.Snapshot,
+                        uses: checked::Uses{ read: true, .. },
+                        ..
+                    },
+                )
+                operand = out.fact_rows().after_occurrence(s.mark, operand)
+            }
+            out->fact_rows()->push_capture_site(
+                checked::CaptureSite{
+                    site: site,
+                    entries: checked::Range{ start: s.capture_count, len: task.call.args.count },
+                },
+            )
+            s.capture_count += task.call.args.count
+            let publication: ?checked::OccId
+            if task.write == null {
+                publication = null
+            } else {
+                publication = out.fact_rows().after_occurrence(s.mark, call)
+            }
+            out->fact_rows()->push_task_record(
+                checked::TaskRecord{
+                    site: site,
+                    call: call,
+                    publication: publication,
+                    group: checked::BindingId{ index: task.group },
+                    propagates_error: task.fails,
+                    ..
+                },
+            )
+            // Copies owe no cleanup on enqueue or in the worker. The
+            // unstarted record keeps the path from before evaluation;
+            // it must not unwind that path or any operand cleanup.
+            let empty: checked::Range = out->fact_rows()->add_actions(s.mark, [])
+            out->fact_rows()->add_point(
+                checked::Cleanup{
+                    point: checked::Point{ site: site, role: checked::PointRole.TaskUnstarted, .. },
+                    actions: empty,
+                    head: before,
+                    stop: before,
+                    ..
+                },
+            )
+            for role in [checked::PointRole.TaskInvoked, checked::PointRole.TaskCompleted] {
+                out->fact_rows()->add_point(
+                    checked::Cleanup{
+                        point: checked::Point{ site: site, role: role, .. },
+                        actions: empty,
+                        ..
+                    },
+                )
+            }
+        }
+        _ => panic("task record outside a spawn statement")
+    }
+}

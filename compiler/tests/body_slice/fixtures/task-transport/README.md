@@ -1,0 +1,3 @@
+Compare every checked packet independently of recorded reach. The main packet covers compound publication, distinct snapshots of a compound operand and a local, a limited group with a local to retire, and `return`, `break` and `continue` across group boundaries. Changing a cancellation or publication action must differ in the fact template itself. The last group captures separate values of a changing local, uses an ordinary call as a spawn operand, stays open across exits from an inner loop, and leaves two writes for the join.
+
+`tasks` adds empty groups, zero-argument tasks, dynamic limits and a CPU group. `taskgroup-exits` and `task-branch-flow` compare the checked tree and require keyed fact refusals for task errors and non-scalar captures respectively.
