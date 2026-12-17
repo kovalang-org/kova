@@ -418,6 +418,11 @@ pub struct Inline {
     homes: Homes = Homes{ .. },
     params: List<ValueId> = List<ValueId>.new(),
     operands: List<ValueId> = List<ValueId>.new(),
+    // The prototypes of calls a splice copied, numbered after the caller's
+    // own (`base`): prototype numbers are per body, so the caller appends
+    // these rows to its own after the pass.
+    pub imported: core::Prototypes = core::Prototypes{ .. },
+    base: u32 = 0,
 }
 
 pub fn Inline.new() Inline {
@@ -449,6 +454,8 @@ pub fn (s: mut Inline)->run(
     s.redirects->clear()
     s.frames->clear()
     s.ranks->clear()
+    s.imported = core::Prototypes{ .. }
+    s.base = u32(calls.prototypes.len())
     let trace: core::Trace = g.trace
     match trace {
         core::Trace.None => {}
@@ -2094,7 +2101,7 @@ fn (s: mut Inline)->splice(
                 }
                 _ => {}
             }
-            var row: Op = splice_op(mut p, v, op, m, site, callee, slots)
+            var row: Op = splice_op(mut p, v, op, m, site, callee, slots, mut s.imported, s.base)
             match row {
                 Op.PtrAdd => {
                     if inst.result != null && v.early_items.len() != 0 {
@@ -2159,7 +2166,7 @@ fn (s: mut Inline)->splice(
 // Instruction `op` of variant `v` in the caller: operands through `m`,
 // payloads copied, slots after the caller's `slots`, a call without a
 // site of its own passing the spliced call's `site`, and a redirected
-// call naming `callee`.
+// call naming `callee`, its prototype one of `imported` after `base`.
 fn splice_op(
     p: mut Payloads,
     v: Variant,
@@ -2168,17 +2175,25 @@ fn splice_op(
     site: ?core::SiteId,
     callee: ?u32,
     slots: u32,
+    imported: mut core::Prototypes,
+    base: u32,
 ) Op {
     match op {
-        Op.Call => return Op.Call{ call: splice_call(mut p, v, op.call, m, site, callee) }
+        Op.Call => {
+            return Op.Call{
+                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
+            }
+        }
         Op.CallIndirect => {
             return Op.CallIndirect{
                 code: m.value(op.code),
-                call: splice_call(mut p, v, op.call, m, site, callee),
+                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
             }
         }
         Op.ForeignCall => {
-            return Op.ForeignCall{ call: splice_call(mut p, v, op.call, m, site, callee) }
+            return Op.ForeignCall{
+                call: splice_call(mut p, v, op.call, m, site, callee, mut imported, base),
+            }
         }
         Op.SlotAddr => return Op.SlotAddr{ slot: core::SlotId{ index: slots + op.slot.index } }
         Op.Lifetime => {
@@ -2196,8 +2211,17 @@ fn splice_call(
     m: SpliceMap,
     site: ?core::SiteId,
     callee: ?u32,
+    imported: mut core::Prototypes,
+    base: u32,
 ) core::CallId {
     let row: core::CallRow = v.p.call(id)
+    let own_prototype: ?u32 = row.prototype
+    let prototype: ?u32
+    if own_prototype != null {
+        prototype = base + imported->copy_shape(v.shapes, v.prototypes[usize(own_prototype)])
+    } else {
+        prototype = null
+    }
     let args: core::Run<ValueId> = p->import_values(v.p, row.args, m)
     let own_site: ?core::SiteId
     if !explicit(v.p, row.site) && explicit(p, site) {
@@ -2210,7 +2234,7 @@ fn splice_call(
     let copied = core::CallRow{
         callee: callee ?? row.callee,
         args: args,
-        prototype: row.prototype,
+        prototype: prototype,
         site: own_site,
     }
     return p->add_call(copied)
