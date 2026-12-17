@@ -1,0 +1,546 @@
+// View results: the value of a call marked `in`, as `s.trim()` or
+// `first_word(line)`, is a view that lies where its `in` argument does. A
+// `let` given one holds that argument's places until its last read, as a
+// `let` of the place itself would; nothing moves. A view of plain data is
+// copied where it is bound and holds nothing. A `return` in a function
+// marked `in` hands one back where its argument lies in that parameter
+// (`view_return`), and an operand, a receiver or a read-only argument
+// reads one before its statement ends.
+//
+// The call records which argument its view comes from as it is made
+// (`note_view_result`); the `let` that takes it reads what that argument
+// lies in (`bind_view_result`), or reports a view of a value nothing names
+// (`view-temp`). Any other use of such a call keeps its existing admission.
+
+import std
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+// A read-only view a call hands out, other than a place or an item.
+fn (callee: Callee).read_view_result() bool {
+    return (
+        callee.view != null
+        && callee.place == checked::ResultPlace.None
+        && !callee.iterator_
+        && callee.type_params.len() == 0
+        && callee.kind != SignatureKind.Constraint
+    )
+}
+
+// Where a call's view goes as it is made. A `let` holds it (`Bound`), a
+// function whose result is marked `in` hands it back (`Returned`), and an
+// operand, a receiver or a read-only argument reads it before its
+// statement ends (`Read`), in a call that changes nothing, so no other
+// operand can end it first.
+enum ViewUse implements std::Equality {
+    Elsewhere,
+    Bound,
+    Returned,
+    Read,
+}
+
+// The local a written place is rooted in, by its spelling: "" for a value
+// nothing names that holds no place either (a constructor given only
+// literals), null where that is not known from what is written.
+fn (w: BodyWorkspace).written_root(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+) ?String {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Name => return src.spelling(kind.text).clone()
+        ast::ExprKind.Paren => return w.written_root(src, arena, kind.value)
+        ast::ExprKind.Field => return w.written_root(src, arena, kind.object)
+        ast::ExprKind.Index => return w.written_root(src, arena, kind.object)
+        ast::ExprKind.Call, ast::ExprKind.PathCall, ast::ExprKind.MethodCall => {
+            // A function a type has, as `World.new(7)`, called on no value.
+            match kind {
+                ast::ExprKind.MethodCall => {
+                    let object: ast::ExprKind = arena.expr(kind.object.strip_parens(arena)).kind
+                    match object {
+                        ast::ExprKind.Name => {
+                            if w.find_local(src, src.spelling(object.text)) != null {
+                                return null
+                            }
+                        }
+                        ast::ExprKind.Field => {
+                            if !object.colons {
+                                return null
+                            }
+                        }
+                        _ => return null
+                    }
+                }
+                _ => {}
+            }
+            for arg in call_args(arena, node) {
+                match arena.expr(arg.strip_parens(arena)).kind {
+                    ast::ExprKind.Int,
+                    ast::ExprKind.String,
+                    ast::ExprKind.Bool,
+                    ast::ExprKind.Char => {}
+                    _ => return null
+                }
+            }
+            return ""
+        }
+        _ => return null
+    }
+}
+
+// Whether call `node` changes nothing a view rooted at `root` (see
+// `written_root`) lies in: no argument it borrows with `mut`, gives with
+// `own`, or calls `->` on names that place.
+fn (w: BodyWorkspace).changes_none(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    root: ?String,
+) bool {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    var changed = List<ast::ExprRef>.new()
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if kind.arrow {
+                changed->push(kind.object)
+            }
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall => {}
+        _ => return false
+    }
+    for arg in call_args(arena, node) {
+        let a: ast::ExprKind = arena.expr(arg.strip_parens(arena)).kind
+        match a {
+            ast::ExprKind.BorrowMut, ast::ExprKind.Give => changed->push(arg)
+            _ => {}
+        }
+    }
+    if changed.len() == 0 {
+        return true
+    }
+    if root == null {
+        return false
+    }
+    if root == "" {
+        return true
+    }
+    for c in changed {
+        let place: ast::ExprRef
+        let ck: ast::ExprKind = arena.expr(c.strip_parens(arena)).kind
+        match ck {
+            ast::ExprKind.BorrowMut => place = ck.value
+            ast::ExprKind.Give => place = ck.value
+            _ => place = c
+        }
+        let other: ?String = w.written_root(src, arena, place.strip_parens(arena))
+        if other == null || other == root {
+            return false
+        }
+    }
+    return true
+}
+
+// How `node`, a call of `callee` giving `result`, uses its view. A `T!E`
+// keeps its own transport, and a test world's `io` its narrowed binding.
+fn (w: BodyWorkspace).view_use(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    callee: ?Callee,
+    result: checked::Type,
+    line: bool,
+) ViewUse {
+    if (
+        line
+        || callee == null
+        || !callee.read_view_result()
+        || result.is_union()
+        || w.is_task(node)
+        || w.task_probe == node
+    ) {
+        return ViewUse.Elsewhere
+    }
+    let parent: ?CheckFrame = w.direct_operand_parent(arena, node)
+    if parent == null {
+        return ViewUse.Elsewhere
+    }
+    match parent {
+        CheckFrame.Local => {
+            let l: ast::Local = parent.local.decl
+            let value: ?ast::ExprRef = l.value
+            // A test world's `io` keeps its narrowed binding.
+            if (
+                input.types.world_io(callee.types, callee.view)
+                && w.world_io_origin(src, arena, input, node) != null
+            ) {
+                return ViewUse.Elsewhere
+            }
+            if (
+                !l.mutable
+                && !l.pull
+                && l.go == null
+                && value != null
+                && own_mark(arena, value) == null
+                && value.strip_parens(arena) == node.strip_parens(arena)
+            ) {
+                return ViewUse.Bound
+            }
+        }
+        CheckFrame.Ret => {
+            if (
+                input.view != null
+                && input.place == checked::ResultPlace.None
+                && !input.paired_view
+                && parent.value.strip_parens(arena) == node.strip_parens(arena)
+            ) {
+                return ViewUse.Returned
+            }
+        }
+        CheckFrame.Receiver => {
+            if (
+                !parent.borrow
+                && w.changes_none(
+                    src,
+                    arena,
+                    parent.node,
+                    w.view_root_written(src, arena, node, callee),
+                )
+            ) {
+                return ViewUse.Read
+            }
+        }
+        CheckFrame.Call => {
+            let call: PendingCall = parent.call
+            if w.changes_none(
+                src,
+                arena,
+                call.node,
+                w.view_root_written(src, arena, node, callee),
+            ) {
+                return ViewUse.Read
+            }
+        }
+        CheckFrame.FormatPiece => return ViewUse.Read
+        CheckFrame.Binary => {
+            let op: ast::BinOp = parent.binary.op
+            if (
+                op == ast::BinOp.Eq
+                || op == ast::BinOp.Ne
+                || op == ast::BinOp.Lt
+                || op == ast::BinOp.Le
+                || op == ast::BinOp.Gt
+                || op == ast::BinOp.Ge
+            ) {
+                return ViewUse.Read
+            }
+        }
+        _ => {}
+    }
+    return ViewUse.Elsewhere
+}
+
+// `written_root` of the argument call `node` gives its view of.
+fn (w: BodyWorkspace).view_root_written(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    callee: Callee,
+) ?String {
+    let k: ?u32 = callee.view
+    if k == null {
+        return null
+    }
+    let arg: ?ast::ExprRef = argument_written(arena, node.strip_parens(arena), k)
+    if arg == null {
+        return null
+    }
+    return w.written_root(src, arena, arg.strip_parens(arena))
+}
+
+fn (w: BodyWorkspace).view_result_bound(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    callee: ?Callee,
+    result: checked::Type,
+    line: bool,
+) bool {
+    return w.view_use(src, arena, input, node, callee, result, line) != ViewUse.Elsewhere
+}
+
+// Record the argument the view of call `value` comes from, where a `let`
+// takes it or a `return` hands it back.
+fn (w: mut BodyWorkspace)->note_view_result(
+    out: checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    callee: ?Callee,
+    value: checked::ExprId,
+) {
+    let used: ViewUse = w.view_use(src, arena, input, node, callee, out.expr(value).type, false)
+    if callee != null && (used == ViewUse.Bound || used == ViewUse.Returned) {
+        let k: ?u32 = callee.view
+        if k != null {
+            w.view_calls->put(value.index, k)
+        }
+    }
+}
+
+// What the view of `call`, a returned call recorded by `note_view_result`,
+// lies in, for `view_return`.
+fn (w: mut BodyWorkspace)->returned_view_within(
+    out: checked::Bodies,
+    call: checked::ExprId,
+) Lies!BodyError {
+    let k: ?u32 = w.view_calls.get(call.index)
+    let kind: checked::ExprKind = out.expr(call).kind
+    match kind {
+        checked::ExprKind.Call => {
+            if k != null {
+                let arg: checked::ExprId = out.item_run(kind.call.args)[usize(k)]
+                let within: ?Lies = w->argument_within(out, arg)
+                if within != null {
+                    return within
+                }
+            }
+        }
+        _ => {}
+    }
+    w.refused = "returning a view result whose `in` argument is a literal, a new value or a writable name"
+    return BodyError.OutsideSlice
+}
+
+// The local the place `v` is rooted in, through fields and items.
+fn viewed_root(out: checked::Bodies, v: checked::ExprId) ?usize {
+    var at: checked::ExprId = v
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.Local => return usize(kind.local)
+            checked::ExprKind.Field => {
+                if kind.arm != null {
+                    return null
+                }
+                at = kind.object
+            }
+            checked::ExprKind.ListIndex => at = kind.object
+            _ => return null
+        }
+    }
+}
+
+// What the view a call gives lies in: what its `in` argument `arg` lies
+// in. A place of a view lies in that view's backing. Null where the
+// argument is no named place, or one named through a writable name or a
+// lock, whose holding this does not track.
+fn (w: mut BodyWorkspace)->argument_within(out: checked::Bodies, arg: checked::ExprId) ?Lies {
+    let lies: ?Lies = w.view_of(out, arg)
+    if lies != null {
+        return lies
+    }
+    let root: ?usize = viewed_root(out, arg)
+    if root == null {
+        return null
+    }
+    let l: LocalDecl = w.decls[root]
+    if l.writable_in != null || l.locked != null {
+        return null
+    }
+    if l.lies.count != 0 {
+        return l.lies
+    }
+    return w.views->add([Within.Place{ local: u32(root) }])
+}
+
+// Bind the `let` waiting in `pending` to `v`, a call recorded by
+// `note_view_result`: a view of what its `in` argument lies in, or a copy
+// of plain data. False for any other value.
+fn (w: mut BodyWorkspace)->bind_view_result(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    v: checked::ExprId,
+    base: usize,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let k: ?u32 = w.view_calls.get(v.index)
+    if k == null {
+        return false
+    }
+    let value: checked::Expr = out.expr(v)
+    let call: checked::Call
+    match value.kind {
+        checked::ExprKind.Call => call = value.kind.call
+        _ => return false
+    }
+    let l: ast::Local = pending.decl
+    let declared: ?checked::Type = pending.declared
+    if declared != null && declared != value.type {
+        w.refused = "a view result bound with a different written type"
+        return BodyError.OutsideSlice
+    }
+    let copied: bool = input.types.is_plain(value.type)
+    let lies: Lies
+    if copied {
+        lies = Lies{ .. }
+    } else {
+        let arg: checked::ExprId = out.item_run(call.args)[usize(k)]
+        let within: ?Lies = w->argument_within(out, arg)
+        if within == null {
+            if !w.temporary_argument(out, arg) {
+                w.refused = "a view result whose `in` argument is a literal, a view or a writable name"
+                return BodyError.OutsideSlice
+            }
+            if (
+                !w.view_of_temporary(
+                    src,
+                    arena,
+                    input,
+                    pending,
+                    value.type,
+                    k,
+                    out.expr(arg).type,
+                    mut diags,
+                )
+            ) {
+                w.refused = "a view of a temporary whose argument is not written in the call"
+                return BodyError.OutsideSlice
+            }
+        }
+        lies = within ?? Lies{ .. }
+    }
+    try w->declare(mut out, src, input, l.name, value.type, false, null, mut diags)
+    if declared == null {
+        try w->type_local(src, arena, input, l, value.type, out, v)
+    }
+    let d: usize = w.decls.len() - 1
+    w.decls[d].lies = lies
+    let written: ?ast::ExprRef = l.value
+    if !copied && written != null {
+        // A view of a field holds that field, as `let` of the field would.
+        let written_arg: ?ast::ExprRef = argument_written(arena, written.strip_parens(arena), k)
+        if written_arg != null {
+            let arg: checked::ExprId = out.item_run(call.args)[usize(k)]
+            w.decls[d].projected_view = w.projected_view_at(out, arena, written_arg, arg)
+        }
+    }
+    w.decls[d].declared = LocalSpan{ start: l.start, end: pending.end }
+    w.decls[d].value = l.value
+    if !copied && (value.type == checked::STRING || input.types.slice_item(value.type) != null) {
+        if written != null {
+            let e: ast::Expr = arena.expr(written.strip_parens(arena))
+            w.decls[d].slice_source = LocalSpan{ start: e.start, end: e.end }
+        }
+    }
+    w->append(base, checked::Stmt.Local{ local: w.decls[d].local.index - w.locals_base, value: v })
+    return true
+}
+
+// Whether `arg`, through its fields and items, is a value nothing names:
+// a new value a call or a literal of a record makes. Text is a literal
+// the program holds, and a view's result lies elsewhere.
+fn (w: BodyWorkspace).temporary_argument(out: checked::Bodies, arg: checked::ExprId) bool {
+    var at: checked::ExprId = arg
+    for {
+        let kind: checked::ExprKind = out.expr(at).kind
+        match kind {
+            checked::ExprKind.Field => at = kind.object
+            checked::ExprKind.ListIndex => at = kind.object
+            checked::ExprKind.Call => {
+                return w.seal.call_result_mode(kind.call) == checked::Mode.Value
+            }
+            checked::ExprKind.StructLit, checked::ExprKind.Clone => return true
+            _ => return false
+        }
+    }
+}
+
+// `view-temp`: the `let` in `pending` would hold a view of `arg`, of type
+// `arg_type`, a value nothing names, dropped as the statement ends.
+fn (w: BodyWorkspace).view_of_temporary(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    pending: PendingLocal,
+    result: checked::Type,
+    k: u32,
+    arg_type: checked::Type,
+    diags: mut diag::DiagnosticList,
+) bool {
+    let l: ast::Local = pending.decl
+    let written: ?ast::ExprRef = l.value
+    if written == null {
+        return false
+    }
+    let node: ast::ExprRef = written.strip_parens(arena)
+    let e: ast::Expr = arena.expr(node)
+    let x: String = src.text[usize(e.start)..<usize(e.end)]
+    let written_arg: ?ast::ExprRef = argument_written(arena, node, k)
+    if written_arg == null {
+        return false
+    }
+    let a: ast::Expr = arena.expr(written_arg.strip_parens(arena))
+    let t: String = src.text[usize(a.start)..<usize(a.end)]
+    let name: String = l.name.text(src)
+    let y: String = w.fresh_name(src, input, "y")
+    if input.types.test_world_type(arg_type) {
+        diags->add(
+            src,
+            e.start,
+            "view-temp",
+            "`${x}` borrows the unnamed world `${t}`, which is dropped at the end of this statement",
+            "name the world first, `let ${y} = ${t}`, then bind the view: `let ${name}: std::Io = ${y}.io()`",
+        )
+        return true
+    }
+    let item: ?checked::Type = input.types.slice_item(result)
+    let owner: String
+    if item != null {
+        owner = "make an owner: `let ${name}: List<${input.type_text(item)}> = ${x}.clone()`"
+    } else if result == checked::STRING {
+        owner = "make an owner: `${x}.clone()`"
+    } else {
+        return false
+    }
+    diags->add(
+        src,
+        e.start,
+        "view-temp",
+        "`${x}` is a view of `${t}`, a value that nothing names, which is dropped at the end of this statement, so `${name}` can't hold it",
+        "name the value first, as in `let ${y}: ${input.type_text(arg_type)} = ${t}`, and take the view of `${y}`; or ${owner}",
+    )
+    return true
+}
+
+// The argument call `node` writes for its parameter `k`, the value it is
+// called on first for a method.
+fn argument_written(arena: ast::Arena, node: ast::ExprRef, k: u32) ?ast::ExprRef {
+    let args: []ast::ExprRef = call_args(arena, node)
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.MethodCall => {
+            if k == 0 {
+                return kind.object
+            }
+            if usize(k) <= args.len() {
+                return args[usize(k) - 1]
+            }
+            return null
+        }
+        ast::ExprKind.Call, ast::ExprKind.PathCall => {
+            if usize(k) < args.len() {
+                return args[usize(k)]
+            }
+            return null
+        }
+        _ => return null
+    }
+}
