@@ -18,6 +18,102 @@ import kova_selfhost::checked
 import kova_selfhost::diag
 import kova_selfhost::parser
 
+/// Locals and their initializers use the same plain-value transfer path.
+fn (input: BodyInput).local_value_type(t: checked::Type) bool {
+    return input.local_type(t) || t.is_float() || input.array_run_type(t)
+}
+
+/// Resolve qualified nominal types through the file's imports, not by
+/// stripping the qualifier. Bare spellings keep their established readers.
+fn (input: BodyInput).visible_nominal(src: diag::Source, text: String) ?checked::Type!BodyError {
+    let found: ?u32 = try input.habit_type_row(src, text)
+    if found == null || found < input.types.frozen_len() {
+        return null
+    }
+    let row: TypeRow = input.types.row(found)
+    if (
+        (row.in_test_file && !input.scope.is_test_file)
+        || (!row.public && !input.sees_module(src, row.src))
+    ) {
+        return null
+    }
+    return checked::Type.of_named(found)
+}
+
+fn (input: mut BodyInput)->written_local_name(
+    src: diag::Source,
+    text: String,
+) ?checked::Type!BodyError {
+    if text == "String" {
+        return checked::STRING
+    }
+    if !text.contains("::") {
+        let known: ?checked::Type = try input.local_named(text)
+        if known != null {
+            return known
+        }
+        // A local annotation is a type declaration site, not just a read
+        // of pointer instances another signature happened to request.
+        let bare: String = text.trim_prefix("?")
+        let to: ?checked::Type
+        if bare == "AnyPtr" {
+            to = checked::VOID
+        } else if bare.starts_with("Ptr<") && bare.ends_with(">") {
+            to = checked::Type.from_name(bare[4..<(bare.len() - 1)])
+        } else {
+            return null
+        }
+        if to == null || !(to == checked::VOID || scalar(to) || to.is_float()) {
+            return null
+        }
+        let pointer: checked::Type = input.types->pointer(to)
+        if input.types.damaged() != null {
+            return BodyError.PrefixDamage
+        }
+        if bare.len() != text.len() {
+            return pointer.optional()
+        }
+        return pointer
+    }
+    let bare: String = text.trim_prefix("?")
+    let ty: ?checked::Type = try input.visible_nominal(src, bare)
+    if ty == null {
+        return try input.local_named(text)
+    }
+    if input.enum_row(ty, true) != null {
+        if bare.len() != text.len() {
+            return ty.optional()
+        }
+        return ty
+    }
+    if bare.len() == text.len() && input.record_row(ty) != null {
+        return ty
+    }
+    return null
+}
+
+fn unresolved_local_type(text: String) String {
+    if text.contains("!") {
+        return "an unresolved local result type"
+    }
+    if text.starts_with("?") {
+        return "an unresolved local optional type"
+    }
+    if text.starts_with("[") {
+        return "an unresolved local array or slice type"
+    }
+    if text.starts_with("fn(") || text.starts_with("export fn(") {
+        return "an unresolved local function type"
+    }
+    if text.contains("<") {
+        return "an unresolved local generic type"
+    }
+    if text.contains("::") {
+        return "an unresolved local qualified type"
+    }
+    return "an unresolved local type name"
+}
+
 /// Records the type the check writes after the name of `l`, an untyped
 /// `let` or `var` just declared with type `ty`, where its value doesn't
 /// show it.
@@ -112,9 +208,8 @@ fn (input: BodyInput).shows_type(
     let call: ast::ExprKind = arena.expr(e).kind
     match call {
         ast::ExprKind.StructLit => {
-            if input.record_named(call.value.type_name.text(src)) == t {
-                return true
-            }
+            // A checked literal names the type it makes, including through an import.
+            return true
         }
         ast::ExprKind.Bool => return t == checked::BOOL
         ast::ExprKind.ArrayLit => return false

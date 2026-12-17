@@ -7,6 +7,7 @@ import kova_selfhost::diag
 
 struct PendingRecord {
     row: u32,
+    variant: ?u32,
     fields: ast::Run<ast::FieldInit>,
     start: u32,
     base: usize,
@@ -21,8 +22,8 @@ fn (w: mut BodyWorkspace)->record_literal(
     node: ast::ExprRef,
     lit: ast::StructLit,
 ) ?checked::ExprId!BodyError {
-    if lit.variant != null || lit.rest != null {
-        w.refused = "a variant literal or a record literal taking field defaults"
+    if lit.rest != null {
+        w.refused = "a record or variant literal taking field defaults"
         return BodyError.OutsideSlice
     }
     let name: String = lit.type_name.text(src)
@@ -30,32 +31,74 @@ fn (w: mut BodyWorkspace)->record_literal(
         w.refused = "a struct literal naming a type parameter"
         return BodyError.OutsideSlice
     }
-    let t: ?checked::Type = input.record_named(name)
-    if t == null {
-        w.refused = "a struct literal of no record of the package"
+    let tag: ?ast::Name = lit.variant
+    var ty: ?checked::Type = try input.visible_nominal(src, name)
+    if ty == null && tag == null && !name.contains("::") {
+        ty = input.record_named(name)
+    }
+    let row: ?u32
+    if ty == null {
+        row = null
+    } else if tag == null {
+        row = input.record_row(ty)
+    } else {
+        row = input.enum_row(ty, true)
+    }
+    if row == null || ty == null {
+        if tag != null {
+            w.refused = "a variant literal without a supported enum type"
+        } else if name.contains("<") {
+            w.refused = "a generic record literal without a checked instance"
+        } else if name.contains("::") {
+            w.refused = "a qualified record literal without a checked type"
+        } else {
+            w.refused = "a record literal without a checked type"
+        }
         return BodyError.OutsideSlice
     }
-    let row: ?u32 = t.named_index()
-    if row == null {
-        panic("a record is not a named type")
-    }
     let decl: TypeRow = input.types.row(row)
-    let fields: []Field = decl.fields
-    if fields.len() != 0 {
-        if !input.sees_module(src, decl.src) || (decl.in_test_file && !is_test_file(src.name)) {
-            w.refused = "a fielded literal of a record outside its own module or test scope"
+    let local: bool = input.sees_module(src, decl.src)
+    let variant: ?u32
+    let fields: []Field
+    if tag != null {
+        variant = decl.record_variant(tag.text(src))
+        if variant == null || !local {
+            w.refused = "a variant literal other than a local variant with one scalar field"
             return BodyError.OutsideSlice
         }
-        if input.ownership(t) != Ownership.Plain {
+        fields = decl.literal_members(variant)
+        if fields.len() != 1 {
+            w.refused = "a braced literal of a variant without a scalar field"
+            return BodyError.OutsideSlice
+        }
+    } else {
+        variant = null
+        fields = decl.fields
+        if fields.len() != 0 && input.ownership(ty) != Ownership.Plain {
             w.refused = "a struct literal of a record that does not copy as plain data"
             return BodyError.OutsideSlice
         }
-        // A call can borrow a literal's fields in place. Only check new
-        // values here, in a local initializer or another checked field.
-        if !w.owns_record_literal(arena, node) {
-            w.refused = "a fielded literal outside a local initializer or another literal"
+    }
+    if decl.in_test_file && !is_test_file(src.name) {
+        w.refused = "a literal of a type outside its test scope"
+        return BodyError.OutsideSlice
+    }
+    if !local {
+        if !decl.public {
+            w.refused = "a literal of a private type outside its module"
             return BodyError.OutsideSlice
         }
+        for field in fields {
+            if !field.public {
+                w.refused = "a literal of a record with private fields outside its module"
+                return BodyError.OutsideSlice
+            }
+        }
+    }
+    // Other consumers can borrow fields directly out of a literal.
+    if fields.len() != 0 && !w.owns_record_literal(arena, node) {
+        w.refused = "a fielded literal outside a local initializer or another literal"
+        return BodyError.OutsideSlice
     }
     // Admit only a complete, ordered field list. The reference checker walks
     // malformed lists in source order before it diagnoses omissions or fixes
@@ -73,12 +116,36 @@ fn (w: mut BodyWorkspace)->record_literal(
     }
     let pending = PendingRecord{
         row: row,
+        variant: variant,
         fields: lit.fields,
         start: arena.expr(node).start,
         base: w.args.len(),
         ..
     }
     return w->record_next(mut out, src, arena, input.types, pending)
+}
+
+fn (row: TypeRow).record_variant(name: String) ?u32 {
+    let variants: ?List<Variant> = row.variants
+    if variants != null {
+        for i, variant in variants {
+            if variant.name.text == name {
+                return u32(i)
+            }
+        }
+    }
+    return null
+}
+
+fn (row: TypeRow).literal_members(variant: ?u32) []Field in row {
+    if variant != null {
+        let variants: ?List<Variant> = row.variants
+        if variants == null {
+            panic("variant literal of a non-enum")
+        }
+        return variants[usize(variant)].fields
+    }
+    return row.fields
 }
 
 fn (w: BodyWorkspace).owns_record_literal(arena: ast::Arena, node: ast::ExprRef) bool {
@@ -88,6 +155,9 @@ fn (w: BodyWorkspace).owns_record_literal(arena: ast::Arena, node: ast::ExprRef)
     }
     match parent {
         CheckFrame.Local, CheckFrame.RecordField => return true
+        CheckFrame.Assign => {
+            return w.decls[usize(parent.assign.decl)].once_scope != null && parent.assign.op == null
+        }
         _ => return false
     }
 }
@@ -102,7 +172,7 @@ fn (w: mut BodyWorkspace)->record_next(
     if record.next < record.fields.count {
         let k: usize = usize(record.next)
         let arg: ast::ExprRef = arena.field_inits.get(record.fields)[k].value
-        let hint: checked::Type = types.row(record.row).fields[k].type
+        let hint: checked::Type = types.row(record.row).literal_members(record.variant)[k].type
         w.frames->push(CheckFrame.RecordField{ record: record })
         if types.scalar_array(hint) && is_array_lit(arena, arg) {
             w.frames->push(
@@ -119,6 +189,21 @@ fn (w: mut BodyWorkspace)->record_next(
     }
     let items: checked::ExprRun = out->add_items(w.args.items()[record.base..])
     w.args->cut(record.base)
+    let variant: ?u32 = record.variant
+    if variant != null {
+        return out->add_expr(
+            checked::Expr{
+                type: checked::Type.of_named(record.row),
+                kind: checked::ExprKind.Variant{
+                    index: variant,
+                    fields: items,
+                    loc: w.loc(src, record.start),
+                    borrowed: false,
+                },
+                ..
+            },
+        )
+    }
     return out->add_expr(
         checked::Expr{
             type: checked::Type.of_named(record.row),

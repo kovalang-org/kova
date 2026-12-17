@@ -156,6 +156,7 @@ struct LocalDecl {
     writes: u32 = 0,
     /// A `let` declared without a value, and the block that declares it.
     once_scope: ?u32 = null,
+    once_type: ?diag::Spelling = null,
     once_failed: bool = false,
     once_read: ?usize = null,
     declared: ?LocalSpan = null,
@@ -371,6 +372,10 @@ enum BinaryTurn {
 }
 
 enum CheckFrame {
+    DefaultValue {
+        optional: checked::ExprId,
+        item: checked::Type,
+    },
     Scope {
         scope: ScopeState,
     },
@@ -1773,7 +1778,7 @@ fn (w: mut BodyWorkspace)->statement(
                 return BodyError.OutsideSlice
             }
             if value == null {
-                return try w->declare_once(mut out, source, input, scope, l, mut diagnostics)
+                return try w->declare_once(mut out, source, mut input, scope, l, mut diagnostics)
             }
             let init: ast::Expr = arena.expr(value.strip_parens(arena))
             match init.kind {
@@ -1832,7 +1837,7 @@ fn (w: mut BodyWorkspace)->statement(
                 let spelled: String = written.text(source)
                 var ty: ?checked::Type = input.type_parameter(spelled)
                 if ty == null {
-                    ty = try input.local_named(spelled)
+                    ty = try input->written_local_name(source, spelled)
                 }
                 if ty == null && !l.mutable {
                     ty = try input.written_scalar_result(source, spelled)
@@ -1870,8 +1875,8 @@ fn (w: mut BodyWorkspace)->statement(
                 if (
                     ty == null
                     || (
-                        !input.local_type(ty)
-                        && !input.array_run_type(ty)
+                        !input.local_value_type(ty)
+                        && ty != checked::STRING
                         && !input.types.scalar_list(ty)
                         && (
                             l.mutable
@@ -1884,7 +1889,11 @@ fn (w: mut BodyWorkspace)->statement(
                         )
                     )
                 ) {
-                    w.refused = "a local of a type other than an integer, a `bool`, a record of plain data or a raw pointer to one the table has"
+                    if ty == null {
+                        w.refused = unresolved_local_type(spelled)
+                    } else {
+                        w.refused = "a written local type without a checked binding"
+                    }
                     return BodyError.OutsideSlice
                 }
                 declared = ty
@@ -1932,10 +1941,6 @@ fn (w: mut BodyWorkspace)->statement(
                     },
                 )
             } else {
-                if declared != null && input.array_run_type(declared) {
-                    w.refused = "a local array initialized by something other than a literal"
-                    return BodyError.OutsideSlice
-                }
                 match arena.expr(tree).kind {
                     ast::ExprKind.Slice => {
                         if l.mutable || short != null || operand != value {
@@ -2081,7 +2086,7 @@ fn (w: mut BodyWorkspace)->statement(
                         _ => {}
                     }
                 }
-            } else if input.plain_type(local.type) {
+            } else if local.once_scope == null && input.plain_type(local.type) {
                 if op == null {
                     w.refused = "`=` to a local of a record of plain data"
                     return BodyError.OutsideSlice
@@ -2110,6 +2115,7 @@ fn (w: mut BodyWorkspace)->statement(
             if (
                 local.type != checked::ERR
                 && !input.local_type(local.type)
+                && !(local.once_scope != null && local.type.is_float())
                 && !held_array
                 && !string_growth
                 && !byte_add
@@ -2234,6 +2240,19 @@ fn (w: mut BodyWorkspace)->resume(
     match frame {
         CheckFrame.Done, CheckFrame.Unary, CheckFrame.Convert, CheckFrame.Binary => {
             value.* = try w->give(mut out, source, arena, mut input, frame, v, mut diagnostics)
+        }
+        CheckFrame.DefaultValue => {
+            if out.expr(frame.optional).type == checked::ERR || out.expr(v).type == checked::ERR {
+                value.* = w->err(mut out)
+            } else {
+                value.* = out->add_expr(
+                    checked::Expr{
+                        type: frame.item,
+                        kind: checked::ExprKind.Default{ optional: frame.optional, alt: v },
+                        ..
+                    },
+                )
+            }
         }
         CheckFrame.ArrayFill => {
             let filled: checked::ExprId = try w->finish_array_fill(
@@ -2862,13 +2881,7 @@ fn (w: mut BodyWorkspace)->resume(
                 )
                 return
             }
-            if ty != checked::ERR && !input.local_type(ty) {
-                // Keep a written literal's own diagnostic even when the
-                // rejected item run produced an error expression.
-                let literal_array: bool = (
-                    input.array_run_type(ty)
-                    && (is_array_lit(arena, past_own(arena, written)) || filled_array(out.expr(v)))
-                )
+            if ty != checked::ERR && !input.local_value_type(ty) {
                 let fresh_list: bool = out.expr(v).type == ty && input.types.fresh_list(out.expr(v))
                 let text_seed: bool = (
                     ty == checked::STRING
@@ -2878,8 +2891,7 @@ fn (w: mut BodyWorkspace)->resume(
                 if text_seed {
                     w->note_fact_gap("a local text buffer")
                 } else if (
-                    !literal_array
-                    && !fresh_list
+                    !fresh_list
                     && (
                         l.mutable
                         || !(
@@ -2888,7 +2900,7 @@ fn (w: mut BodyWorkspace)->resume(
                         )
                     )
                 ) {
-                    w.refused = "a local of a type outside the slice"
+                    w.refused = "a local initializer requiring unported storage or ownership"
                     return BodyError.OutsideSlice
                 }
             }

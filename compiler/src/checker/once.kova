@@ -28,7 +28,7 @@ fn (u: Unset).same_site(other: Unset) bool {
 fn (w: mut BodyWorkspace)->declare_once(
     out: mut checked::Bodies,
     source: diag::Source,
-    input: BodyInput,
+    input: mut BodyInput,
     scope: ScopeState,
     l: ast::Local,
     diagnostics: mut diag::DiagnosticList,
@@ -38,9 +38,15 @@ fn (w: mut BodyWorkspace)->declare_once(
         w.refused = "a declaration without a value other than a typed `let`"
         return BodyError.OutsideSlice
     }
-    let ty: ?checked::Type = checked::Type.from_name(written.text(source))
-    if ty == null || !scalar(ty) {
-        w.refused = "a `let` without a value of a type other than an integer or `bool`"
+    let text: String = written.text(source)
+    let ty: ?checked::Type = try input->written_local_name(source, text)
+    if (
+        ty == null
+        || !(
+            scalar(ty) || ty.is_float() || input.plain_type(ty) || input.enum_row(ty, true) != null
+        )
+    ) {
+        w.refused = "a deferred `let` without a supported plain type"
         return BodyError.OutsideSlice
     }
     let i: usize = w.decls.len()
@@ -52,6 +58,7 @@ fn (w: mut BodyWorkspace)->declare_once(
     row.once = true
     out->set_local(local, row)
     w.decls[i].once_scope = scope.block.start
+    w.decls[i].once_type = written.spelling
     w.decls[i].declared = LocalSpan{
         start: l.start,
         end: written.start + u32(written.text(source).len()),
@@ -60,6 +67,14 @@ fn (w: mut BodyWorkspace)->declare_once(
     w.moves.flows[i].unset = Unset{ kind: UnsetKind.Declared, at: l.name.start, .. }
     w.frames->push(CheckFrame.Scope{ scope: scope })
     w.pending->push(checked::Stmt.Local{ local: local.index - w.locals_base, value: null })
+}
+
+fn once_type_text(source: diag::Source, l: LocalDecl) String {
+    let spelling: ?diag::Spelling = l.once_type
+    if spelling == null {
+        panic("a deferred local has no written type")
+    }
+    return source.spelling(spelling).clone()
 }
 
 fn (w: mut BodyWorkspace)->once_read(
@@ -91,7 +106,7 @@ fn (w: mut BodyWorkspace)->report_unset(
     let fix: String
     match why.kind {
         UnsetKind.Declared => {
-            let name: String = typed(x, l.type, number_name(l.type))
+            let name: String = typed(x, l.type, once_type_text(source, l))
             message = "`${x}` has no value here: it is declared on line ${line} without one, and nothing assigns it before this line"
             fix = "assign it on each path before this line, as in `${x} = …` in each block of an `if` or each arm of a `match`; or give it its value where it is declared: `let ${name} = …`"
             w.decls[i].once_read = diagnostics.items.len()
@@ -126,7 +141,7 @@ fn (l: LocalDecl).never_assigned(source: diag::Source, diagnostics: mut diag::Di
     let at: ?usize = l.once_read
     if at != null && l.writes == 0 {
         let x: String = local_name(source, l)
-        let name: String = typed(x, l.type, number_name(l.type))
+        let name: String = typed(x, l.type, once_type_text(source, l))
         diagnostics.items[at].message = "`${x}` has no value here: it is declared on line ${l.line} without one, and nothing assigns it"
         diagnostics.items[at].fix = "give it its value where it is declared: `let ${name} = …`"
     }
@@ -154,7 +169,7 @@ fn (w: mut BodyWorkspace)->assign_once(
         return false
     }
     let x: String = local_name(source, l)
-    let ty: String = number_name(l.type)
+    let ty: String = once_type_text(source, l)
     let name: String = typed(x, l.type, ty)
     let as_var: String = "declare it with `var` and a starting value: `var ${name} = …`"
     let loop: ?LoopRows
@@ -256,8 +271,8 @@ fn (w: mut BodyWorkspace)->finish_once_store(
         return
     }
     if actual != l.type {
-        if !scalar(actual) {
-            w.refused = "a non-scalar assignment to a `let` declared without a value"
+        if !scalar(actual) || !scalar(l.type) {
+            w.refused = "a non-scalar mismatch in a deferred `let` assignment"
             return BodyError.OutsideSlice
         }
         scalar_store_mismatch(source, arena, input, a, l.type, actual, mut diagnostics)
