@@ -24,17 +24,22 @@ struct PlannedClosure {
     // A refused lexical prototype still has a body to scan for demands.
     shape: ?u32,
     lexical: ?LexicalClosure,
+    prototype: ?CallablePlan,
+    ordinal: ?u32 = null,
     named: ?NamedAdapter = null,
 }
 
 struct CallablePlan {
     scoped: u32,
+    bare: u32,
+    home: bool,
     result: checked::ValueType,
     formals: Run<checked::ValueType>,
 }
 
 struct ClosurePlans {
     rows: List<PlannedClosure> = List<PlannedClosure>.new(),
+    admitted: List<u32> = List<u32>.new(),
     lexical: Map<LexicalSite, u32> = Map<LexicalSite, u32>.new(),
     dynamic: Map<u64, u32> = Map<u64, u32>.new(),
     named: Map<NamedSite, NamedAddress> = Map<NamedSite, NamedAddress>.new(),
@@ -46,6 +51,7 @@ struct ClosurePlans {
 
 fn (book: mut ClosurePlans)->clear() {
     book.rows->clear()
+    book.admitted->clear()
     book.lexical->clear()
     book.dynamic->clear()
     book.named->clear()
@@ -114,8 +120,13 @@ fn (p: mut Plan)->callable_shape(
     } else {
         out = layout.lane_for()
     }
+    let home: bool = layout.is_home()
+    let scoped: u32 = p->finish_shape(start, out)
+    let bare: u32 = p->bare_callable_shape(scoped, home)
     return CallablePlan{
-        scoped: p->finish_shape(start, out),
+        scoped: scoped,
+        bare: bare,
+        home: home,
         result: result,
         formals: Run<checked::ValueType>{ start: first, count: f.params.count },
     }
@@ -309,7 +320,7 @@ fn (p: mut Plan)->lexical_entry(
     }
     p.discovery->push("closure:${path}")
     let entry = u32(p.closures.rows.len())
-    p.closures.rows->push(
+    p.closures->add(
         PlannedClosure{
             name: own name,
             shape: shape,
@@ -320,6 +331,7 @@ fn (p: mut Plan)->lexical_entry(
                 occurrence: id,
                 path: own path,
             },
+            prototype: proto,
             ..
         },
     )
@@ -433,6 +445,85 @@ fn (p: mut Plan)->intern_dynamic(
     p.discovery->push("dynamic callback:${key}")
     var name: String = "d"
     p.spell_type(m, mut name, source)
-    p.closures.rows->push(PlannedClosure{ name: own name, shape: proto.scoped, lexical: null, .. })
+    p.closures->add(
+        PlannedClosure{ name: own name, shape: proto.scoped, lexical: null, prototype: proto, .. },
+    )
     return entry
+}
+
+/// Slot of a lexical closure's written owner (adapters have no body key).
+pub fn (p: Plan).closure_owner(ordinal: u32) ?u32 {
+    let lexical: ?LexicalClosure = (
+        p.closures.rows[usize(p.closures.admitted[usize(ordinal)])].lexical
+    )
+    if lexical == null {
+        return null
+    }
+    return lexical.site.function
+}
+
+/// The lexical body's source identity, derived without graph receipt rows.
+pub fn (p: Plan).closure_key(m: checked::Module, ordinal: u32) ?String {
+    let owner: ?u32 = p.closure_owner(ordinal)
+    if owner == null {
+        return null
+    }
+    let f: checked::Function!PlanFault = p.function_row(m, owner)
+    if f.error != null {
+        return null
+    }
+    let root: ?checked::BodyKey = f.key
+    if root == null {
+        return null
+    }
+    var key: String = String.over(m.text(root.text)).clone()
+    var chain = List<u32>.new()
+    var entry: ?u32 = p.closures.admitted[usize(ordinal)]
+    for entry != null {
+        chain->push(entry)
+        let lexical: ?LexicalClosure = p.closures.rows[usize(entry)].lexical
+        if lexical == null {
+            return null
+        }
+        entry = lexical.site.parent
+    }
+    var parent: checked::BodyId = f.body
+    for chain.len() != 0 {
+        let n: u32 = chain[chain.len() - 1]
+        chain->pop()
+        let lexical: ?LexicalClosure = p.closures.rows[usize(n)].lexical
+        if lexical == null {
+            return null
+        }
+        let span: checked::Span = lexical.anon.span
+        let siblings: []checked::Anon = m.bodies.anon_run(m.bodies.body(parent).anons)
+        var sibling: u32 = 0
+        for i in 0..<lexical.site.index {
+            if siblings[usize(i)].span == span {
+                sibling += 1
+            }
+        }
+        let next: ?String = nested_closure_key(key, span, sibling)
+        if next == null {
+            return null
+        }
+        key = own next
+        parent = lexical.anon.body
+    }
+    return key
+}
+
+fn nested_closure_key(parent: String, span: checked::Span, sibling: u32) ?String {
+    var cols = List<String>.new()
+    for part in parent.split("\t") {
+        cols->push(part.clone())
+    }
+    if cols.len() != 6 {
+        return null
+    }
+    var role: String = "closure/${cols[4]}/${cols[2]}:${cols[3]}"
+    if sibling != 0 {
+        role->append("/${sibling}")
+    }
+    return "${cols[0]}\t${cols[1]}\t${span.start}\t${span.end}\t${role}\t${cols[5]}"
 }

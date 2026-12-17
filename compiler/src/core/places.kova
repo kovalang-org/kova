@@ -113,14 +113,28 @@ fn (w: mut BodyLowering)->reserve_cells(
         w.cells->push(cell)
     }
     try w->reserve_drop_flags(m, body, plan)
+    var input: usize = w.first_formal(plan)
     for k in 0..<body.formals.len {
         let binding: u32 = body.formals.start + k
         let cell: Cell = w.cells[usize(binding)]
-        let input: usize = usize(k) + plan.first_formal()
         let incoming = ValueId{ index: u32(input) }
         let address: ?ValueId = cell.address
+        if cell.layout == Layout.Callback {
+            if (
+                address == null
+                || plan.inputs[input] != Lane.Ptr
+                || plan.inputs[input + 1] != Lane.Ptr
+            ) {
+                return LowerFault.BadPlan
+            }
+            w->write_callable(address, incoming, ValueId{ index: u32(input + 1) })
+            input += 2
+            try w->actions_at(m, body, checked::ROOT, checked::PointRole.Entry, binding, plan, null)
+            continue
+        }
         let lane: ?Lane = cell.layout.entry_lane()
-        if lane == null || lane != plan.inputs[input] {
+        input += 1
+        if lane == null || lane != plan.inputs[input - 1] {
             return LowerFault.BadPlan
         }
         // A read-only formal's bytes don't change during the call.
@@ -573,6 +587,7 @@ fn (w: mut BodyLowering)->snapshot(
 ) Repr!LowerFault {
     match layout {
         Layout.Unit => return Repr.Unit
+        Layout.Callback => return w->read_callable(source)
         Layout.Lane => return Repr.Lane{ value: w->read(layout.lane, source) }
         Layout.Address => return Repr.Place{ address: w->read(Lane.Ptr, source) }
         Layout.Object => {
@@ -1143,6 +1158,12 @@ fn (w: mut BodyLowering)->install_with_padding(
 ) !LowerFault {
     match layout {
         Layout.Unit => {}
+        Layout.Callback => {
+            match v {
+                Repr.Callable => w->write_callable(home, v.code, v.context)
+                _ => return LowerFault.BadFacts
+            }
+        }
         Layout.Lane => {
             match v {
                 Repr.Lane => w->write(home, v.value)

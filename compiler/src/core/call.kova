@@ -23,7 +23,12 @@ fn (w: mut BodyLowering)->call(
 ) !LowerFault {
     let b: checked::Bodies = m.bodies
     let site: checked::OccId = try cursor->take(b, body, checked::Role.Call)
-    if c.through != null || c.reversed {
+    let through: ?checked::ExprId = c.through
+    if through != null && !c.reversed {
+        try w->start_indirect(m, body, mut cursor, value, site, c, through)
+        return
+    }
+    if c.reversed {
         return Form.Call.unsupported()
     }
     let target: ?CallTarget = targets.get(c.func)
@@ -66,6 +71,7 @@ fn (w: mut BodyLowering)->call(
         args: c.args,
         loc: c.loc,
         home: home,
+        ..
     }
     w.frames->push(LowerFrame.Call{ call: turn, next: 0, base: base, address: false })
 }
@@ -108,6 +114,13 @@ fn (w: mut BodyLowering)->call_turn(
         w.frames->push(LowerFrame.Expr{ expr: args[usize(next)], place: place })
         return null
     }
+    let through: ?IndirectTurn = c.through
+    if through != null {
+        if cursor.next != through.callee_start {
+            return LowerFault.BadFacts
+        }
+        cursor.next = through.callee_end
+    }
     try w->actions(m, body, c.site, checked::PointRole.CallInvoke, plan, null)
     try cursor->finish(b, body, c.site)
     let operands: []ValueId = w.operands[usize(base)..<w.operands.len()]
@@ -119,6 +132,19 @@ fn (w: mut BodyLowering)->call_turn(
         }
         out = Repr.Lane{ value: w.graph->emit(result, Op.FloatSqrt{ value: operands[0] }) }
     } else {
+        let code: ?ValueId
+        let prototype: ?u32
+        if through != null {
+            code = through.code
+            prototype = through.prototype
+            let params: []Lane = w.prototypes.param_lanes(w.prototypes.shape(through.prototype))
+            if !w.graph.call_lanes_fit(params, operands) {
+                return LowerFault.BadPlan
+            }
+        } else {
+            code = null
+            prototype = null
+        }
         let values: Run<ValueId> = w.payloads->add_values(operands)
         let loc: ?checked::LocId = c.loc
         let site: ?SiteId
@@ -127,14 +153,7 @@ fn (w: mut BodyLowering)->call_turn(
         } else {
             site = null
         }
-        let call: CallId = w.payloads->add_call(
-            CallRow{ callee: c.target.entry, args: values, site: site, .. },
-        )
-        if result != null {
-            out = Repr.Lane{ value: w.graph->emit(result, Op.Call{ call: call }) }
-        } else {
-            w.graph->effect(Op.Call{ call: call })
-        }
+        out = w->emit_callable_call(c.target.entry, values, site, code, prototype, result, out)
     }
     w.operands->keep_first(usize(base))
     try w->actions(m, body, c.site, checked::PointRole.CallReturn, plan, null)
@@ -177,7 +196,7 @@ fn (w: mut BodyLowering)->address_argument(
 
 /// A plain by-value operand travels in a lane or in the caller's copy. A
 /// detached read already made that copy; literals and call results did not.
-fn (w: mut BodyLowering)->call_operand(
+fn (w: mut BodyLowering)->push_call_operand(
     m: checked::Module,
     body: Lowered,
     site: checked::OccId,
@@ -185,7 +204,7 @@ fn (w: mut BodyLowering)->call_operand(
     v: Repr,
     plan: BodyPlan,
     address: bool,
-) ValueId!LowerFault {
+) !LowerFault {
     let rows: []checked::Boundary = m.bodies.fact_rows().boundaries_at(body.facts, site)
     let row: checked::Boundary = rows[usize(ordinal)]
     let dest: checked::Destination = row.destination
@@ -197,18 +216,44 @@ fn (w: mut BodyLowering)->call_operand(
     }
     if address {
         match v {
-            Repr.Place => return v.address
+            Repr.Place => w.operands->push(v.address)
             _ => return LowerFault.BadFacts
         }
+        return
     }
+    if mode == checked::Mode.Callback {
+        try w->push_callback(input.source, row.adjustment, v)
+        return
+    }
+    let operand: ValueId = try w->plain_call_operand(m, row, input.source, mode, v, plan)
+    w.operands->push(operand)
+}
+
+fn (w: mut BodyLowering)->plain_call_operand(
+    m: checked::Module,
+    row: checked::Boundary,
+    source: checked::Type,
+    mode: checked::Mode,
+    v: Repr,
+    plan: BodyPlan,
+) ValueId!LowerFault {
+    let decl: ?checked::TypeDecl = declaration(m, source)
+    // Taking a bare function value only copies its code lane.
+    let take_code: bool = (
+        row.adjustment == checked::Adjustment.Take
+        && decl != null
+        && decl.func != null
+        && mode == checked::Mode.Value
+    )
     if (
-        row.adjustment != checked::Adjustment.Pass
+        !take_code
+        && row.adjustment != checked::Adjustment.Pass
         && row.adjustment != checked::Adjustment.Copy
         && !(row.adjustment == checked::Adjustment.Borrow && mode == checked::Mode.ReadView)
     ) {
         return Form.CallOperand.unsupported()
     }
-    let ty = checked::ValueType{ source: input.source, mode: mode }
+    let ty = checked::ValueType{ source: source, mode: mode }
     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
     if layout == null {
         return Form.Layout.unsupported()

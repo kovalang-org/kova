@@ -355,12 +355,36 @@ fn one(
     for row in m.prefix_function_rows() {
         add_function(m, row.function, row.slot, plan, mut by_key, mut targets, mut types)
     }
+    let closures: ClosureReceipt = closure_index(plan, m)
     let book: Book = planned_book(plan)
     let owners: List<core::EmptyOwnerLayout> = held_owners(m, plan.cleanup, book.runner)
     for frame in frames {
         tally.frames += 1
         let key: ?String = frame.key
         let what: String = frame.label(dir)
+        if (
+            (frame.closure && frame.variant == "base")
+            || (key == null && frame.scope == core::CLOSURE_SCOPE)
+        ) {
+            try one_closure(
+                mut lower,
+                mut physical,
+                m,
+                mut plan,
+                closures,
+                targets,
+                options,
+                owners[0..],
+                rows,
+                frame,
+                receipt,
+                mut required,
+                mut tally,
+                what,
+                io,
+            )
+            continue
+        }
         if key == null && frame.scope == core::CLEANUP_SCOPE {
             try one_cleanup(
                 mut cleanup,
@@ -412,10 +436,6 @@ fn one(
         }
         if frame.variant != "base" {
             try tally->skip(what, "variants of a body", io)
-            continue
-        }
-        if frame.closure {
-            try tally->skip(what, "lexical closure entries (lowering not ported)", io)
             continue
         }
         let slot: ?u32 = by_key.get(key)
@@ -481,7 +501,16 @@ fn one(
                 try tally->skip(what, "result home needs an unported type or place convention", io)
                 continue
             }
-            let body: core::BodyPlan = body_plan(m, f, options, owners, own entry, home)
+            var body: core::BodyPlan = body_settings(options, owners)
+            body.function = slot
+            body.inputs = own entry.inputs
+            body.result = entry.result
+            body.result_home = home
+            if options.trace {
+                body.trace_name = core::written_trace_name(m, f)
+            }
+            body.entry_loc = f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. }
+            body.own_lines = !f.in_std || f.own_lines
             sig = core::Signature{ inputs: u32(body.inputs.len()), result: body.result }
             lowered = lower->lower_with_plan(m, f.body, body, targets, mut plan)
         }
@@ -821,26 +850,11 @@ fn plan_recipe_entry(p: core::Plan, id: u32) core::RecipeEntry {
     return core::RecipeEntry{ inputs: p.shapes.entry_inputs(shape), result: shape.result }
 }
 
-/// The lowering settings and the same ABI the caller uses.
-fn body_plan(
-    m: checked::Module,
-    f: checked::Function,
-    options: seam::OptionsRow,
-    owners: []core::EmptyOwnerLayout,
-    entry: own core::RecipeEntry,
-    home: ?checked::ValueType,
-) core::BodyPlan {
-    let result: ?core::Lane = entry.result
-    let name: ?String
-    if options.trace {
-        name = core::written_trace_name(m, f)
-    } else {
-        name = null
-    }
+/// Build settings shared by written bodies and lexical closures.
+fn body_settings(options: seam::OptionsRow, owners: []core::EmptyOwnerLayout) core::BodyPlan {
     return core::BodyPlan{
-        inputs: own entry.inputs,
-        result: result,
-        result_home: home,
+        inputs: List<core::Lane>.new(),
+        result: null,
         empty_owners: owners.clone(),
         // Inline pass allows specialised cleanup in an untraced release.
         plain_table_drops: options.release
@@ -857,15 +871,13 @@ fn body_plan(
         && options.sanitizer == 0,
         sanitizer: options.sanitizer,
         trace: options.trace,
-        trace_name: own name,
-        entry_loc: f.loc ?? checked::Loc{ file: f.file, line: 1, col: 1, .. },
-        own_lines: !f.in_std || f.own_lines,
         tagged_return_home: (options.settings & (1 << seam::TAGGED_RETURN_HOME)) != 0,
         raw_access_lines: options.checked_heap && options.passes == 0,
         literal_switches: (options.settings & 2) != 0,
         // simplify with its places rule; hoist-invariants
         input_views: (options.passes & 1) != 0 && (options.settings & 0x80) != 0,
         hoist_invariants: (options.passes & 0x1000) != 0,
+        ..
     }
 }
 

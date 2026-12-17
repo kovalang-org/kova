@@ -1,0 +1,106 @@
+//! Compare lexical bodies by their checked source identity and generated
+//! adapters by their planned symbol, never by their position on the tape.
+
+import std
+import std::stdout
+import kova_selfhost::checked
+import kova_selfhost::core
+import kova_selfhost::seam
+
+struct ClosureReceipt {
+    lexical: Map<String, u32> = Map<String, u32>.new(),
+    generated: Map<String, u32> = Map<String, u32>.new(),
+}
+
+fn closure_index(plan: core::Plan, m: checked::Module) ClosureReceipt {
+    var out = ClosureReceipt{ .. }
+    for ordinal in 0..<plan.closure_count() {
+        let key: ?String = plan.closure_key(m, ordinal)
+        if key != null {
+            out.lexical->put(own key, ordinal)
+        } else {
+            out.generated->put(String.over(plan.closure_name(ordinal)).clone(), ordinal)
+        }
+    }
+    return out
+}
+
+fn one_closure(
+    lower: mut core::BodyLowering,
+    physical: mut TransportReceipt,
+    m: checked::Module,
+    plan: mut core::Plan,
+    closures: ClosureReceipt,
+    targets: core::CallTargets,
+    options: seam::OptionsRow,
+    owners: []core::EmptyOwnerLayout,
+    rows: String,
+    frame: Frame,
+    receipt: bool,
+    required: mut Map<String, u32>,
+    tally: mut Tally,
+    what: String,
+    io: std::Io,
+) !std::IoError {
+    let key: ?String = frame.key
+    let ordinal: ?u32
+    if key != null {
+        ordinal = closures.lexical.get(key)
+    } else {
+        ordinal = closures.generated.get(frame.name)
+    }
+    if ordinal == null {
+        tally.unmatched += 1
+        try stdout::print("${what}: closure has no binding in the admitted image plan\n", io)
+        return
+    }
+    let shape: core::Shape = plan.shapes.shape(plan.closure_shape(ordinal))
+    let lowered: !core::LowerFault = lower->lower_closure(
+        m,
+        ordinal,
+        body_settings(options, owners),
+        targets,
+        mut plan,
+    )
+    if lowered.error != null {
+        match lowered.error {
+            core::LowerFault.Unsupported => {
+                try tally->skip(what, "closure with ${lowered.error.form.text()}", io)
+            }
+            _ => {
+                tally.failed += 1
+                try stdout::print("${what} FAILED: ${lowered.error}\n", io)
+            }
+        }
+        return
+    }
+    if !lower.has_graph() {
+        tally.failed += 1
+        try stdout::print("${what} FAILED: closure has no graph\n", io)
+        return
+    }
+    let sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+    if (
+        receipt
+        && try compare_body(
+            mut lower,
+            mut physical,
+            plan,
+            null,
+            sig,
+            rows,
+            frame.ordinal,
+            mut tally,
+            what,
+            io,
+        )
+    ) {
+        let owner: ?u32 = plan.closure_owner(ordinal)
+        if owner != null {
+            let f: checked::Function = function_at(m, image_prefix(m), owner)
+            matched(mut required, "closure/${String.over(m.text(f.name))}")
+        } else {
+            matched(mut required, "${frame.scope}/${frame.name}")
+        }
+    }
+}

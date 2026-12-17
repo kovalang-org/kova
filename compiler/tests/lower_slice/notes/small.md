@@ -21,3 +21,15 @@ done
 ```
 
 `input/slices.kova` requires graph matches for `List<u16>` slices with dynamic inclusive bounds, an omitted start and an omitted end, each followed by a checked item read. `python3 compiler/tests/lower_slice/slice_runtime.py CAPTURE/plain/product-0 ...` exercises the Zig-built fixtures: the three item values, a reversed range, an inclusive end at the length, and the out-of-range panic winning when both checks would fail.
+
+`input/callables.kova` requires the code-and-context ABI for anonymous and forwarded callbacks, bare and scoped indirect calls, scalar captures, and the generated dynamic and named adapters. `bare` loads its callee before evaluating a direct call that returns a record in lanes in release; both call forms must survive the same transport rewrite. Written closure bodies are matched by their source identity. `closure/captured`, for instance, names the lexical body inside `captured`, not the body that creates it. Run the paired deletion controls on both captures:
+
+```sh
+source=compiler/tests/lower_slice/input/callables.kova
+for name in main increment apply forward lexical captured named bare dynamic adapted pair closure/lexical closure/captured; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" CALLABLES_DEV_ONE CALLABLES_RELEASE_ONE
+done
+for symbol in 'd26:F1:R6:borrow2:B3:u32B3:u32' 'a57:F2:R3:own6:borrow3:F1:R6:borrow2:B3:u32B3:u32B3:u32B3:u32.FA0:N5:apply'; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - "core closure/$symbol" CALLABLES_DEV_ONE CALLABLES_RELEASE_ONE
+done
+```

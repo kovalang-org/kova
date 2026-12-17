@@ -25,6 +25,8 @@ pub struct BodyPlan {
     pub inputs: List<Lane>,
     pub result: ?Lane,
     pub result_home: ?checked::ValueType = null,
+    /// The checked function slot of an enclosing body with lexical closures.
+    pub function: ?u32 = null,
     pub empty_owners: List<EmptyOwnerLayout>,
     /// Release may keep plain table cleanup in the caller and skip an empty run.
     pub plain_table_drops: bool = false,
@@ -52,11 +54,15 @@ pub struct BodyPlan {
     pub hoist_invariants: bool = false,
 }
 
-fn (p: BodyPlan).first_formal() usize {
+fn (w: BodyLowering).first_formal(p: BodyPlan) usize {
+    var first: usize = 0
     if p.result_home != null {
-        return 1
+        first += 1
     }
-    return 0
+    if w.lexical != null {
+        first += 1
+    }
+    return first
 }
 
 pub enum LowerFault implements std::Error {
@@ -149,6 +155,7 @@ struct Lowered {
     end: ?checked::Loc,
     /// The template's occurrence count.
     occurrences: u32,
+    anons: checked::Run<checked::Anon>,
 }
 
 /// A binding's home and what it holds.
@@ -239,6 +246,7 @@ struct CallTurn {
     /// The call occurrence its boundaries name.
     site: checked::OccId,
     target: CallTarget,
+    through: ?IndirectTurn = null,
     args: checked::ExprRun,
     loc: ?checked::LocId,
     home: ?Repr,
@@ -249,6 +257,10 @@ enum LowerFrame {
         text: PanicText,
         next: u32,
         lane: Lane,
+    },
+    Callee {
+        turn: CallTurn,
+        operands: Cursor,
     },
     /// The statements of `run` from `next`.
     Stmts {
@@ -483,6 +495,7 @@ pub struct BodyLowering {
     graph: Graph,
     payloads: Payloads,
     index: Index,
+    prototypes: Prototypes = Prototypes{ .. },
     /// One home per binding, indexed by binding.
     cells: List<Cell> = List<Cell>.new(),
     frames: work::Work<LowerFrame>,
@@ -499,6 +512,7 @@ pub struct BodyLowering {
     matches: List<MatchState> = List<MatchState>.new(),
     types: Types,
     image_planned: bool = false,
+    lexical: ?u32 = null,
     ownership: BodyOwnership = BodyOwnership{ .. },
     /// An assignment destination's steps, leaf first.
     path: List<StoreStep> = List<StoreStep>.new(),
@@ -571,6 +585,16 @@ pub fn (w: mut BodyLowering)->lower_with_plan(
     image: mut Plan,
 ) !LowerFault {
     w->clear_job()
+    try w->lower_planned_job(m, id, plan, targets, mut image)
+}
+
+fn (w: mut BodyLowering)->lower_planned_job(
+    m: checked::Module,
+    id: ?checked::BodyId,
+    plan: BodyPlan,
+    targets: CallTargets,
+    image: mut Plan,
+) !LowerFault {
     w.image_planned = true
     mem::swap(mut w.types.plan, mut image)
     let result: !LowerFault = w->lower_prepared(m, id, plan, targets)
@@ -601,7 +625,7 @@ fn (w: mut BodyLowering)->lower_prepared(
     if template.signature.in_formal != null {
         return Form.InFormal.unsupported()
     }
-    if row.anons.count != 0 {
+    if row.anons.count != 0 && (!w.image_planned || plan.function == null) {
         return Form.Anonymous.unsupported()
     }
     if (
@@ -620,6 +644,7 @@ fn (w: mut BodyLowering)->lower_prepared(
         facts_id: at,
         end: row.end,
         occurrences: template.occurrences.count,
+        anons: row.anons,
     }
     let base: usize = w.frames.len()
     let lowered: !LowerFault = w->lower_body(m, body, plan, targets)
@@ -634,7 +659,9 @@ fn (w: mut BodyLowering)->lower_prepared(
 /// Forget the last job: its graph, payloads and walk state.
 fn (w: mut BodyLowering)->clear_job() {
     w.verified = false
+    w.lexical = null
     w.payloads->reset()
+    w.prototypes->clear()
     w.index->reset()
     w.frames->reset(FRAME_BYTES, KEEP_BYTES)
     if w.cells.len() > KEEP_BYTES / CELL_BYTES {
@@ -669,6 +696,7 @@ fn (w: mut BodyLowering)->lower_body(
     plan: BodyPlan,
     targets: CallTargets,
 ) !LowerFault {
+    var site: usize = w.first_formal(plan)
     for k in 0..<body.formals.len {
         let formal: checked::ValueRow = try value_of(
             m.bodies,
@@ -676,10 +704,10 @@ fn (w: mut BodyLowering)->lower_body(
             checked::OccId{ index: body.formals.start + k + 1 },
         )
         if formal.mode == checked::Mode.Callback {
-            return Form.Callback.unsupported()
+            site += 1
         }
+        site += 1
     }
-    let site: usize = plan.first_formal() + usize(body.formals.len)
     if (
         plan.inputs.len() != site + 1
         || plan.inputs[site] != Lane.Ptr
@@ -705,7 +733,12 @@ fn (w: mut BodyLowering)->lower_body(
     }
     w.types.plan.settings.trace = plan.trace
     try w->reserve_cells(m, body, plan)
+    let lexical: ?u32 = w.lexical
+    if lexical != null {
+        try w->bind_captures(m, body, plan, lexical)
+    }
     var cursor = Cursor{ next: body.bindings + 1 }
+    try skip_capture_operands(m.bodies, body, mut cursor)
     let base: usize = w.frames.len()
     w.frames->push(LowerFrame.Stmts{ run: body.stmts, next: 0 })
     // The value of the expression that just finished, for the frame below it.
@@ -732,7 +765,10 @@ fn (w: mut BodyLowering)->lower_body(
         try w->actions(m, body, checked::ROOT, checked::PointRole.ScopeEnd, plan, body.end)
         w.graph->end(Term.Ret{ value: null })
     }
-    let sig = Signature{ inputs: u32(plan.inputs.len()), result: plan.result }
+    try w->verify_callable_graph(Signature{ inputs: u32(plan.inputs.len()), result: plan.result })
+}
+
+fn (w: mut BodyLowering)->verify_callable_graph(sig: Signature) !LowerFault {
     let verification: !Fault = w.graph.verify_local(w.payloads, sig, [], mut w.index)
     if verification.error != null {
         return LowerFault.InvalidGraph{ fault: verification.error }
@@ -1025,8 +1061,11 @@ fn (w: mut BodyLowering)->resume(
                 Repr.Lane{ value: out },
             )
         }
+        LowerFrame.Callee => {
+            return try w->resume_callee(m, body, mut cursor, frame.turn, frame.operands, v, plan)
+        }
         LowerFrame.Call => {
-            let operand: ValueId = try w->call_operand(
+            try w->push_call_operand(
                 m,
                 body,
                 frame.call.site,
@@ -1035,7 +1074,6 @@ fn (w: mut BodyLowering)->resume(
                 plan,
                 frame.address,
             )
-            w.operands->push(operand)
             return try w->call_turn(m, body, mut cursor, frame.call, frame.next, frame.base, plan)
         }
         LowerFrame.Discard => {}
@@ -1160,6 +1198,10 @@ fn (w: mut BodyLowering)->expression(
                 node.kind.count,
             )
             return null
+        }
+        checked::ExprKind.Func, checked::ExprKind.Anon => {
+            let v: Repr = try w->callable_value(m, plan, fact, node, targets)
+            return try w->finish_expression(m, body, mut cursor, at, plan, v)
         }
         checked::ExprKind.PtrNull,
         checked::ExprKind.PtrAdd,

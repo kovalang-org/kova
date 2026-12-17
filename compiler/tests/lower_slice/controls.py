@@ -8,6 +8,7 @@ To check a witness without recorded Plan rows, then delete it on both sides:
     controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
 
 For a generated entry, pass `-` as SOURCE and `SCOPE/NAME` as NAME.
+For a written function with one lexical closure, use `closure/FUNCTION`.
 """
 
 from pathlib import Path
@@ -48,18 +49,22 @@ def refused(capture, witness):
 def witness_row(tape, source, witness):
     rows = [(line, line.split("\t")) for line in tape.splitlines(keepends=True)
             if line.startswith("graph\t0\t")]
-    if "/" in witness:
+    if "/" in witness and not witness.startswith("closure/"):
         generated = ":".join(part.encode().hex() for part in witness.split("/", 1))
         (row,) = [line for line, cols in rows if cols[7] == "generated" and cols[9:11] == [generated, "pre-opt"]]
     else:
         if source is None:
             raise SystemExit("a written witness needs its source file")
-        pattern = rb"\bfn (?:\([^\n]*\)(?:\.|->))?" + re.escape(witness.encode()) + rb"\("
+        lexical = witness.startswith("closure/")
+        name = witness.removeprefix("closure/")
+        pattern = rb"\bfn (?:\([^\n]*\)(?:\.|->))?" + re.escape(name.encode()) + rb"\("
         spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
         file_name = source.name.encode()
         (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]
-                  and cols[4] != "-" and cols[5] in spans
-                  and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file_name]
+                  and cols[4] != "-"
+                  and bytes.fromhex(cols[4]).rsplit(b"/", 1)[-1] == file_name
+                  and (cols[7].startswith("closure/function/") and cols[7].split("/")[2].split(":")[0] in spans
+                       if lexical else cols[5] in spans)]
     return row
 
 
