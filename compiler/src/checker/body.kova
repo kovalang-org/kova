@@ -393,6 +393,9 @@ enum BinaryTurn {
 }
 
 enum CheckFrame {
+    Closure {
+        closure: PendingClosure,
+    },
     DefaultValue {
         optional: checked::ExprId,
         item: checked::Type,
@@ -718,6 +721,7 @@ const STMT_BYTES: usize = 128
 const CHECK_KEEP_BYTES: usize = 16384
 
 pub struct BodyWorkspace {
+    closures: ClosureBody = ClosureBody{ .. },
     decls: List<LocalDecl> = List<LocalDecl>.new(),
     frames: work::Work<CheckFrame>,
     // The arms of the open `if` and `match` statements, innermost last.
@@ -871,6 +875,7 @@ pub fn (w: BodyWorkspace).peak_resume_rows() [4]usize {
 }
 
 fn (w: mut BodyWorkspace)->reset() {
+    w.closures = ClosureBody{ .. }
     if w.decls.len() > CHECK_KEEP_BYTES / DECL_BYTES {
         w.decls = List<LocalDecl>.new()
     } else {
@@ -1037,6 +1042,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         }
     }
     let materialized: ast::Decl = file.decls[decl]
+    var enclosing = List<EnclosingBody>.new()
     let walked: checked::Block!BodyError = w->walk(
         mut out,
         source,
@@ -1044,11 +1050,13 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
         materialized,
         mut input,
         block,
+        mut enclosing,
         mut diagnostics,
         io,
     )
     let prefix_damaged: bool = input.types.prefix_status().error != null
     if walked.error != null || prefix_damaged {
+        unwind_closures(mut enclosing, mut w, mut input)
         input->abort_body_types(types)
         w->abandon(mut out, mark, first_diag, mut diagnostics)
         if prefix_damaged {
@@ -1071,7 +1079,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     }
     input.types->publish(types)
     input.qualified_added->clear()
-    let locals: checked::Run<checked::Local> = out.locals_since(mark)
+    let locals: checked::Run<checked::Local> = w.body_locals(out)
     let formals = u32(input.params.len())
     let erred: bool = diagnostics.items.len() != first_diag || input.poisoned_signature()
     // An error in a body may be what hides a use, so a body with one gets
@@ -1087,7 +1095,7 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     let root: checked::Block = walked
     let facts: ?checked::FactsId
     let gap: ?String = w.fact_gap
-    if erred || gap != null {
+    if erred || gap != null || w.closures.children.len() != 0 {
         facts = null
     } else {
         w.modes->clear()
@@ -1128,8 +1136,8 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
     }
     let formats: checked::Run<checked::Type> = out->add_types(w.formats)
     let gap_text: ?checked::Text
-    if !erred && gap != null {
-        gap_text = out->intern(gap)
+    if !erred && (gap != null || w.closures.children.len() != 0) {
+        gap_text = out->intern(gap ?? CLOSURE_FACT_GAP)
     } else {
         gap_text = null
     }
@@ -1141,10 +1149,10 @@ pub fn (w: mut BodyWorkspace)->check_deferred(
             stmts: root.stmts,
             end: root.end,
             formats: formats,
+            anons: w.closures.publish(mut out),
             calls_c: w.calls_c,
             foreign_call: foreign_call,
             erred: erred,
-            ..
         },
     )
     // The caller will validate and use these edits instead of reporting a
@@ -1209,6 +1217,7 @@ fn (w: mut BodyWorkspace)->walk(
     decl: ast::Decl,
     input: mut BodyInput,
     block: ast::Block,
+    enclosing: mut List<EnclosingBody>,
     diagnostics: mut diag::DiagnosticList,
     io: std::Io,
 ) checked::Block!BodyError {
@@ -1403,6 +1412,18 @@ fn (w: mut BodyWorkspace)->walk(
             continue
         }
         match frame {
+            CheckFrame.Closure => {
+                try begin_closure(
+                    mut enclosing,
+                    mut w,
+                    mut out,
+                    source,
+                    arena,
+                    mut input,
+                    frame.closure,
+                    mut diagnostics,
+                )
+            }
             CheckFrame.Expr, CheckFrame.CallbackRead => {
                 value = try w->start(mut out, source, arena, mut input, frame, mut diagnostics)
             }
@@ -1520,6 +1541,20 @@ fn (w: mut BodyWorkspace)->walk(
                         mut diagnostics,
                     )
                     if finished != null {
+                        if enclosing.len() != 0 {
+                            value = try end_closure(
+                                mut enclosing,
+                                mut w,
+                                mut out,
+                                source,
+                                arena,
+                                decl,
+                                mut input,
+                                finished,
+                                mut diagnostics,
+                            )
+                            continue
+                        }
                         return finished
                     }
                     continue
@@ -3206,6 +3241,9 @@ fn (w: mut BodyWorkspace)->resume(
                 lock_read(source, a.target, l, "change", mut diagnostics)
                 return
             }
+            if w.capture_change(source, usize(a.decl), a.target, "change", mut diagnostics) {
+                return
+            }
             if l.param == ParamMode.Borrow {
                 let t: String
                 let copy: String
@@ -4090,7 +4128,7 @@ fn (w: mut BodyWorkspace)->warn_unused(
     diagnostics: mut diag::DiagnosticList,
 ) !BodyError {
     let receiver: ?diag::Spelling = w.receiver_method
-    for i in 0..<w.decls.len() {
+    for i in w.closures.first_param..<w.decls.len() {
         let l: LocalDecl = w.decls[i]
         if l.name == null {
             continue
@@ -4137,6 +4175,9 @@ fn (w: mut BodyWorkspace)->warn_unused(
         }
         // Dropping an owner uses it even if the parameter is never read.
         if l.param == ParamMode.Own {
+            continue
+        }
+        if w.closures.active && l.param == ParamMode.Mut {
             continue
         }
         if l.param == ParamMode.Mut && (l.writes > 0 || l.reads > 0) {
@@ -4309,7 +4350,9 @@ fn (w: mut BodyWorkspace)->warn_unused(
                 continue
             }
             let fix: String
-            if l.type == checked::ERR {
+            if w.closures.active {
+                fix = w.closure_unused(source, input, i)
+            } else if l.type == checked::ERR {
                 fix = "remove it, or name it `_` if the signature is fixed from outside"
             } else {
                 fix = "remove it, or name it `_` if the signature is fixed from outside: `_: ${input.type_text(l.type)}`"

@@ -64,6 +64,7 @@ fn (c: mut CaptureWalk)->capture_stmt(
             c->note(a.local, checked::Uses{ read: a.op != null, write: true, .. })
             c->expression(a.value, false)
         }
+        checked::Stmt.Call => return c->capture_call(out, stmt.call)
         checked::Stmt.Ret => c->expression(stmt.value, false)
         checked::Stmt.Yield => c->expression(stmt.value, false)
         checked::Stmt.If => {
@@ -106,10 +107,41 @@ fn (c: mut CaptureWalk)->capture_stmt(
     return true
 }
 
-fn (c: mut CaptureWalk)->capture_expr(expr: checked::ExprKind, borrow: bool) bool {
+// Follow the environment of a callback passed with scalar copies. Other
+// calls still need the parameter modes and borrowed-result origins here.
+fn (c: mut CaptureWalk)->capture_call(out: checked::Bodies, call: checked::Call) bool {
+    var callback: bool = false
+    c->expression(call.through, false)
+    for arg in out.item_run(call.args) {
+        let value: checked::Expr = out.expr(arg)
+        match value.kind {
+            checked::ExprKind.Anon => callback = true
+            _ => {
+                if !scalar(value.type) {
+                    return false
+                }
+            }
+        }
+        c->expression(arg, false)
+    }
+    return callback
+}
+
+fn (c: mut CaptureWalk)->capture_expr(
+    out: checked::Bodies,
+    children: []checked::Anon,
+    expr: checked::ExprKind,
+    borrow: bool,
+) bool {
     match expr {
         checked::ExprKind.Local => {
             c->note(expr.local, checked::Uses{ read: true, borrow: borrow, .. })
+        }
+        checked::ExprKind.Call => return c->capture_call(out, expr.call)
+        checked::ExprKind.Anon => {
+            for capture in out.anon_capture_run(children[usize(expr.anon)].captures) {
+                c->note(capture.local, checked::Uses{ read: true, borrow: true, .. })
+            }
         }
         checked::ExprKind.Field => c->expression(expr.object, borrow)
         checked::ExprKind.ListIndex => {
@@ -134,6 +166,7 @@ fn (c: mut CaptureWalk)->capture_expr(expr: checked::ExprKind, borrow: bool) boo
 fn iterator_captures(
     out: checked::Bodies,
     decls: []LocalDecl,
+    children: []checked::Anon,
     first: u32,
     body: checked::Run<checked::Stmt>,
 ) ?List<checked::IterCapture> {
@@ -154,7 +187,7 @@ fn iterator_captures(
                 }
             }
             CaptureTurn.Expr => {
-                if !walk->capture_expr(out.expr(turn.id).kind, turn.borrow) {
+                if !walk->capture_expr(out, children, out.expr(turn.id).kind, turn.borrow) {
                     return null
                 }
             }

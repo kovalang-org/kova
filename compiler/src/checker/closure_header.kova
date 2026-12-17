@@ -1,0 +1,425 @@
+// Anonymous functions are expressions only as borrowed call arguments; a
+// destination type alone does not grant permission to store one.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+struct PendingClosure {
+    node: ast::ExprRef,
+    call: PendingCall,
+    type: checked::Type,
+    row: u32,
+}
+
+fn (w: mut BodyWorkspace)->anonymous(
+    out: mut checked::Bodies,
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    node: ast::ExprRef,
+    diags: mut diag::DiagnosticList,
+) ?checked::ExprId!BodyError {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Anon => {
+            let a: ast::Anon = kind.value
+            let call: ?PendingCall = w.direct_call_arg(arena, node)
+            if call == null {
+                w.anonymous_place(src, arena, node, a, mut diags)
+                return w->err(mut out)
+            }
+            let k: usize = usize(call.next)
+            let arg: ast::ExprRef = call_args(arena, call.node)[k]
+            if arg.strip_parens(arena) != node || call.missing != null || w.is_task(call.node) {
+                w.refused = "an anonymous argument without a resolved callback parameter"
+                return BodyError.OutsideSlice
+            }
+            let p: Formal = input.formal(
+                src,
+                arena,
+                call.node,
+                call.target,
+                k + call.target.skipped(),
+            )
+            if p.type == checked::ERR {
+                return w->err(mut out)
+            }
+            if input.types.is_open(p.type) && call.bindings.len != 0 {
+                w.refused = "an anonymous argument whose function type needs substitution"
+                return BodyError.OutsideSlice
+            }
+            let row: ?u32 = input.function_type(p.type)
+            if row == null || p.writable || p.owned {
+                reject_callback(src, arena, input, call, a, p, row, mut diags)
+                return w->err(mut out)
+            }
+            if a.reported != null {
+                w.refused = "a recovered anonymous function needing a contextual parser fix"
+                return BodyError.OutsideSlice
+            }
+            let target: TypeRow = input.types.row(row)
+            let params: List<checked::Type> = target.args.clone()
+            let shape: FuncShape = target.shape().clone()
+            if (
+                !try w->closure_header(
+                    src,
+                    arena,
+                    mut input,
+                    call,
+                    p.type,
+                    a,
+                    params,
+                    shape,
+                    mut diags,
+                )
+            ) {
+                return w->err(mut out)
+            }
+            w.frames->push(
+                CheckFrame.Closure{
+                    closure: PendingClosure{ node: node, call: call, type: p.type, row: row },
+                },
+            )
+            return null
+        }
+        _ => panic("anonymous function frame without an anonymous function")
+    }
+}
+
+fn (w: BodyWorkspace).anonymous_place(
+    src: diag::Source,
+    arena: ast::Arena,
+    node: ast::ExprRef,
+    a: ast::Anon,
+    diags: mut diag::DiagnosticList,
+) {
+    if a.reported != null {
+        return
+    }
+    var walk = OuterRead{ .. }
+    ast::walk(a.body, arena, mut walk)
+    var params = Set<String>.new()
+    for p in arena.anon_params.get(a.params) {
+        params->add(p.name.text(src).clone())
+    }
+    var first: ?String = null
+    for word in walk.names {
+        let name: String = src.spelling(word)
+        if !params.contains(name) && w.find_local(src, name) != null {
+            first = name.clone()
+            break
+        }
+    }
+    let fix: String
+    if first != null {
+        fix = "it reads `${first}` of the body around it, which only an argument may: write it as the argument itself, where the function is passed; a declared function, a value that can be stored, reads only its parameters"
+    } else {
+        fix = "declare it at the top level, as `${named_closure(src, arena, a)} { … }`, and use its name, a value that can be stored"
+    }
+    diags->add(
+        src,
+        arena.expr(node).start,
+        "anonymous-place",
+        "an anonymous function is only an argument for a parameter of a function type: it borrows the locals it reads for that call, so it can't be bound to a local, stored or returned",
+        own fix,
+    )
+}
+
+// An AST walk is only used to word the placement error. The admitted
+// closure's captures come from checking its body, not from spelling.
+struct OuterRead implements ast::Visitor {
+    names: List<diag::Spelling> = List<diag::Spelling>.new(),
+}
+
+fn (w: mut OuterRead)->expr(node: ast::ExprRef, arena: ast::Arena) ast::Walked {
+    let kind: ast::ExprKind = arena.expr(node).kind
+    match kind {
+        ast::ExprKind.Name => w.names->push(kind.text)
+        ast::ExprKind.Call => w.names->push(kind.callee.spelling)
+        _ => {}
+    }
+    return ast::Walked.Descend
+}
+
+fn closure_mode(word: ?ast::Mode) ParamMode {
+    if word == null {
+        return ParamMode.Borrow
+    }
+    if word.kind == ast::ModeKind.Mut {
+        return ParamMode.Mut
+    }
+    return ParamMode.Own
+}
+
+fn (mode: ParamMode).closure_mode_word() String {
+    match mode {
+        ParamMode.Borrow => return ""
+        ParamMode.Mut => return "mut "
+        ParamMode.Own => return "own "
+    }
+}
+
+fn (mode: ParamMode).closure_mode_said() String {
+    match mode {
+        ParamMode.Borrow => return "read-only"
+        ParamMode.Mut => return "with `mut`"
+        ParamMode.Own => return "with `own`"
+    }
+}
+
+fn named_closure(src: diag::Source, arena: ast::Arena, a: ast::Anon) String {
+    var header: String = "fn name("
+    for i, p in arena.anon_params.get(a.params) {
+        if i != 0 {
+            header->append(", ")
+        }
+        let written: String = p.type_name.text(src)
+        let t: String
+        if written.len() == 0 {
+            t = "T"
+        } else {
+            t = written.clone()
+        }
+        header->append("${p.name.text(src)}: ${closure_mode(p.mode).closure_mode_word()}${t}")
+    }
+    let ret: ?ast::Name = a.ret
+    if ret != null {
+        return "${header}) ${ret.text(src)}"
+    }
+    return "${header})"
+}
+
+fn reject_callback(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    call: PendingCall,
+    a: ast::Anon,
+    p: Formal,
+    row: ?u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let arg: ast::ExprRef = call_args(arena, call.node)[usize(call.next)]
+    let at: u32 = arena.expr(arg).start
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let param: String = input.param_text(src, arena, call, usize(call.next) + call.target.skipped())
+    let header: String = named_closure(src, arena, a)
+    var fix: String = "declare a function at the top level, as `${header} { … }`, and pass its name"
+    let message: String
+    if row != null && p.writable {
+        message = "`${name}` borrows ${param} with `mut`, a place it may give a new function, and an anonymous function is only an argument for a parameter of a function type, which it reads for the call"
+        fix = "declare a function at the top level, as `${header} { … }`, and pass a `var` that holds it: `var f = name`, then `mut f`"
+    } else if row != null && p.owned {
+        message = "`${name}` takes ${param} with `own`, so it may keep the function, and an anonymous function can't be kept: it borrows the locals it reads for the call alone"
+    } else {
+        message = "`${name}` takes ${diag::an(input.type_text(p.type))} for ${param}, and an anonymous function is only an argument for a parameter of a function type"
+        if p.type.is_optional() && input.function_type(p.type.item()) != null {
+            fix = "an optional function holds one named by its declaration: ${fix}"
+        }
+    }
+    diags->add(src, at, "anonymous-place", own message, own fix)
+}
+
+fn (w: mut BodyWorkspace)->closure_header(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: mut BodyInput,
+    call: PendingCall,
+    want: checked::Type,
+    a: ast::Anon,
+    types: []checked::Type,
+    shape: FuncShape,
+    diags: mut diag::DiagnosticList,
+) bool!BodyError {
+    let ps: []ast::Param = arena.anon_params.get(a.params)
+    let name: String = input.call_name(src, arena, call.node, call.target)
+    let param: String = input.param_text(src, arena, call, usize(call.next) + call.target.skipped())
+    let takes: String = "`${name}` takes `${input.type_text(want)}` for ${param}"
+    let n: usize = shape.modes.len()
+    var at: u32 = a.body.start
+    let reason: String
+    if ps.len() != n {
+        if ps.len() > n {
+            at = ps[n].name.start
+        }
+        let plural: String
+        if n == 1 {
+            plural = ""
+        } else {
+            plural = "s"
+        }
+        reason = "a function of ${n} value${plural}, and this anonymous function takes ${ps.len()}"
+    } else {
+        for k, p in ps {
+            let t: checked::Type = try w->closure_written_type(src, mut input, p.type_name)
+            if t != types[k] {
+                closure_header_error(
+                    src,
+                    p.type_name.start,
+                    input,
+                    a,
+                    arena,
+                    types,
+                    shape,
+                    takes,
+                    "whose parameter ${k + 1} is ${diag::an(input.type_text(types[k]))}, and this anonymous function's `${p.name.text(src)}` is ${diag::an(input.type_text(t))}",
+                    mut diags,
+                )
+                return false
+            }
+            let mode: ParamMode = closure_mode(p.mode)
+            if mode != shape.modes[k] {
+                let word: ?ast::Mode = p.mode
+                if word != null {
+                    at = word.start
+                } else {
+                    at = p.type_name.start
+                }
+                closure_header_error(
+                    src,
+                    at,
+                    input,
+                    a,
+                    arena,
+                    types,
+                    shape,
+                    takes,
+                    "which takes its parameter ${k + 1} ${shape.modes[k].closure_mode_said()}, and this anonymous function takes `${p.name.text(src)}` ${mode.closure_mode_said()}",
+                    mut diags,
+                )
+                return false
+            }
+        }
+        let ret: ?ast::Name = a.ret
+        let written: ?checked::Type
+        if ret == null {
+            written = null
+        } else {
+            at = ret.start
+            written = try w->closure_written_type(src, mut input, ret)
+        }
+        let want_ret: ?checked::Type = closure_result(types, shape)
+        if written == want_ret {
+            return true
+        }
+        reason = "which ${input.closure_returns(want_ret)}, and this anonymous function ${input.closure_returns(written)}"
+    }
+    closure_header_error(src, at, input, a, arena, types, shape, takes, reason, mut diags)
+    return false
+}
+
+fn (w: mut BodyWorkspace)->closure_written_type(
+    src: diag::Source,
+    input: mut BodyInput,
+    written: ast::Name,
+) checked::Type!BodyError {
+    let text: String = written.text(src)
+    let bare: checked::Type = (
+        checked::Type.from_name(text) ?? (input.type_parameters.get(text) ?? checked::ERR)
+    )
+    if bare != checked::ERR {
+        return bare
+    }
+    let resolved: ?checked::Type = try input->call_written_type(src, text, written.start)
+    if resolved == null {
+        w.refused = "an unresolved written anonymous function type"
+        return BodyError.OutsideSlice
+    }
+    return resolved
+}
+
+fn closure_result(types: []checked::Type, shape: FuncShape) ?checked::Type {
+    if shape.ret {
+        return types[shape.modes.len()]
+    }
+    return null
+}
+
+fn (input: BodyInput).closure_returns(result: ?checked::Type) String {
+    if result != null {
+        return "returns ${diag::an(input.type_text(result))}"
+    }
+    return "returns nothing"
+}
+
+fn closure_header_error(
+    src: diag::Source,
+    at: u32,
+    input: BodyInput,
+    a: ast::Anon,
+    arena: ast::Arena,
+    types: []checked::Type,
+    shape: FuncShape,
+    takes: String,
+    reason: String,
+    diags: mut diag::DiagnosticList,
+) {
+    let params: []ast::Param = arena.anon_params.get(a.params)
+    var header: String = "fn("
+    var names = Set<String>.new()
+    for p in params {
+        names->add(p.name.text(src).clone())
+    }
+    let letters: String = "abcdefghijklmnopqrstuvwxyz"
+    var next: usize = 0
+    for k, mode in shape.modes {
+        let name: String
+        if k < params.len() {
+            name = params[k].name.text(src).clone()
+        } else {
+            for next < letters.len() && names.contains(letters[next..<(next + 1)]) {
+                next += 1
+            }
+            if next < letters.len() {
+                name = letters[next..<(next + 1)].clone()
+                next += 1
+            } else {
+                name = "arg${k + 1}"
+            }
+        }
+        if k != 0 {
+            header->append(", ")
+        }
+        header->append("${name}: ${mode.closure_mode_word()}${input.type_text(types[k])}")
+    }
+    header = "${header})"
+    let ret: ?checked::Type = closure_result(types, shape)
+    if ret != null {
+        header = "${header} ${input.type_text(ret)}"
+    }
+    diags->add(src, at, "anonymous-header", "${takes}, ${reason}", "write `${header} { … }`")
+}
+
+fn (_: mut OuterRead)->assign(_: ast::Assign, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut OuterRead)->ret(_: ast::Return, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+fn (_: mut OuterRead)->loop(_: ast::For, _: ast::Arena) ast::Walked {
+    return ast::Walked.Descend
+}
+
+// Passing an existing callback keeps its lifetime only if the receiving
+// parameter borrows the same function type, rather than storing it as T.
+fn (w: BodyWorkspace).borrowed_callback_arg(
+    src: diag::Source,
+    arena: ast::Arena,
+    input: BodyInput,
+    node: ast::ExprRef,
+    type: checked::Type,
+) bool {
+    let call: ?PendingCall = w.direct_call_arg(arena, node)
+    if call == null || w.is_task(call.node) {
+        return false
+    }
+    let k: usize = usize(call.next)
+    if call_args(arena, call.node)[k].strip_parens(arena) != node {
+        return false
+    }
+    let p: Formal = input.formal(src, arena, call.node, call.target, k + call.target.skipped())
+    return p.type == type && !p.owned && !p.writable
+}
