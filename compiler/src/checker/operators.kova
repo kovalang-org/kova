@@ -333,11 +333,9 @@ fn (w: mut BodyWorkspace)->operator(
     }
     if (
         lt == checked::STRING
-        && !w.seal.checked_text_compare(out, left, right)
-        && !(equality && w.run_text_eq(out, input, left, right))
+        && try w->equality_rewrite(out, src, arena, input, b, left, right, mut diags)
     ) {
-        w.refused = "a string comparison with unported operand lifetimes or rewrite checks"
-        return BodyError.OutsideSlice
+        return w->err(mut out)
     }
     if lt.is_float() && op.is_comparison() && !plain_float_compare(out, left, right) {
         w.refused = "a float comparison with unported NaN checks"
@@ -353,6 +351,10 @@ fn (w: mut BodyWorkspace)->operator(
         if try w->fixed_comparison(out, src, arena, b, left, right, mut diags) {
             return w->err(mut out)
         }
+    }
+    if lt == checked::STRING && !w.text_operands_read(out, left, right) {
+        w.refused = "a string comparison whose right side may change or move what its left side reads"
+        return BodyError.OutsideSlice
     }
     let result: checked::Type
     if op.is_arithmetic() {
@@ -494,30 +496,6 @@ fn primitive_operand_error(
     }
     diags->add(src, at, "operand-type", "`${symbol}` needs ${numbers}, not a `bool`", own fix)
     return true
-}
-
-// Restrict byte comparisons to values with no prefix or path rewrite and
-// no evaluation that could invalidate the other operand's borrowed place.
-fn plain_text_compare(out: checked::Bodies, left: checked::ExprId, right: checked::ExprId) bool {
-    let lhs: checked::ExprKind = out.expr(left).kind
-    let rhs: checked::ExprKind = out.expr(right).kind
-    match rhs {
-        checked::ExprKind.Local, checked::ExprKind.String => {
-            match lhs {
-                checked::ExprKind.Local, checked::ExprKind.String, checked::ExprKind.Interp => {
-                    return true
-                }
-                _ => return false
-            }
-        }
-        checked::ExprKind.Interp => {
-            match lhs {
-                checked::ExprKind.String, checked::ExprKind.Interp => return true
-                _ => return false
-            }
-        }
-        _ => return false
-    }
 }
 
 // The NaN advice for comparing a place with itself or a named NaN must
@@ -697,6 +675,9 @@ fn (w: mut BodyWorkspace)->equality(
         w.refused = "equality without a checked conformance or its diagnostic"
         return BodyError.OutsideSlice
     }
+    if try w->equality_rewrite(out, src, arena, input, b, left, right, mut diags) {
+        return w->err(mut out)
+    }
     let ty: checked::Type = t.base()
     let row: ?TypeRow = input.types.at(ty)
     if row != null && row.own_eq && input.types.equality_run_item(ty) == null {
@@ -714,9 +695,10 @@ fn (w: mut BodyWorkspace)->equality(
     return w.make_binary(mut out, src, b, l, r, checked::BOOL)
 }
 
-// A structured comparison reads the left value after evaluating the right.
-// Cover RHS trees without a write, or a call with only literal arguments:
-// such a call cannot take or mutate the left value through an argument.
+// A structured comparison reads the left value after evaluating the right,
+// so the right side may not borrow a place with `mut` (a `Ref`) or move
+// one. A kind not listed, as one with statements, a C call or a value
+// built for a later write, counts as a change.
 fn comparison_read_only(out: checked::Bodies, e: checked::ExprId) bool {
     var pending = List<checked::ExprId>.from([e])
     for {
@@ -724,48 +706,123 @@ fn comparison_read_only(out: checked::Bodies, e: checked::ExprId) bool {
         if id == null {
             return true
         }
-        let k: checked::ExprKind = out.expr(id).kind
+        let v: checked::Expr = out.expr(id)
+        if v.intent.take || v.intent.write_back {
+            return false
+        }
+        let k: checked::ExprKind = v.kind
         match k {
             checked::ExprKind.Local,
             checked::ExprKind.Int,
             checked::ExprKind.Float,
+            checked::ExprKind.ParamFloat,
+            checked::ExprKind.TypeConstant,
             checked::ExprKind.Bool,
             checked::ExprKind.String,
             checked::ExprKind.Null,
             checked::ExprKind.ZeroRecord,
+            checked::ExprKind.Prototype,
+            checked::ExprKind.Func,
             checked::ExprKind.PtrNull => {}
-            checked::ExprKind.Field => pending->push(k.object)
-            checked::ExprKind.ArrayLit => pending->append(out.item_run(k.items))
-            checked::ExprKind.Variant => pending->append(out.item_run(k.fields))
-            checked::ExprKind.StructLit => pending->append(out.item_run(k.fields))
-            checked::ExprKind.Wrap => pending->push(k.operand)
-            checked::ExprKind.Convert => pending->push(k.operand)
-            checked::ExprKind.Neg => pending->push(k.operand)
-            checked::ExprKind.ArrayFilled => pending->push(k.value)
-            checked::ExprKind.Call => {
-                if k.call.through != null {
+            checked::ExprKind.Interp => {
+                if k.out != null {
                     return false
                 }
-                for arg in out.item_run(k.call.args) {
-                    let value: checked::ExprKind = out.expr(arg).kind
-                    match value {
-                        checked::ExprKind.Int,
-                        checked::ExprKind.Float,
-                        checked::ExprKind.Bool,
-                        checked::ExprKind.String => {}
-                        checked::ExprKind.ArrayLit => pending->push(arg)
-                        checked::ExprKind.OwnItems => {
-                            match out.expr(value.operand).kind {
-                                checked::ExprKind.ArrayLit => pending->push(value.operand)
-                                _ => return false
+                for piece in out.piece_run(k.pieces) {
+                    match piece {
+                        checked::Piece.Value => {
+                            pending->push(piece.expr)
+                            if piece.width != null {
+                                pending->push(piece.width)
+                            }
+                            if piece.places != null {
+                                pending->push(piece.places)
                             }
                         }
-                        _ => return false
+                        _ => {}
                     }
                 }
             }
+            checked::ExprKind.ListIndex => {
+                pending->push(k.object)
+                pending->push(k.at.index)
+            }
+            checked::ExprKind.StrSlice => push_slicing(mut pending, k.slice)
+            checked::ExprKind.ListSlice => push_slicing(mut pending, k.slice)
+            checked::ExprKind.Field => pending->push(k.object)
+            checked::ExprKind.ArrayLit => pending->append(out.item_run(k.items))
+            checked::ExprKind.BorrowedItems => pending->append(out.item_run(k.items))
+            checked::ExprKind.Variant => pending->append(out.item_run(k.fields))
+            checked::ExprKind.StructLit => pending->append(out.item_run(k.fields))
+            checked::ExprKind.ArrayFilled => pending->push(k.value)
+            checked::ExprKind.Binary => {
+                pending->push(k.lhs)
+                pending->push(k.rhs)
+            }
+            checked::ExprKind.Select => {
+                pending->push(k.mask)
+                pending->push(k.a)
+                pending->push(k.b)
+            }
+            checked::ExprKind.Default => {
+                pending->push(k.optional)
+                pending->push(k.alt)
+            }
+            checked::ExprKind.Ok => {
+                if k.operand != null {
+                    pending->push(k.operand)
+                }
+            }
+            checked::ExprKind.ListStr => pending->push(k.operand)
+            checked::ExprKind.StrLen => pending->push(k.operand)
+            checked::ExprKind.AsSlice => pending->push(k.operand)
+            checked::ExprKind.ArraySlice => pending->push(k.operand)
+            checked::ExprKind.StrBytes => pending->push(k.operand)
+            checked::ExprKind.BytesStr => pending->push(k.operand)
+            checked::ExprKind.BorrowedSlice => pending->push(k.operand)
+            checked::ExprKind.Parse => pending->push(k.operand)
+            checked::ExprKind.CheckedConvert => pending->push(k.operand)
+            checked::ExprKind.WrapConvert => pending->push(k.operand)
+            checked::ExprKind.BitsConvert => pending->push(k.operand)
+            checked::ExprKind.Neg => pending->push(k.operand)
+            checked::ExprKind.Not => pending->push(k.operand)
+            checked::ExprKind.BitNot => pending->push(k.operand)
+            checked::ExprKind.Convert => pending->push(k.operand)
+            checked::ExprKind.Clone => pending->push(k.operand)
+            checked::ExprKind.Wrap => pending->push(k.operand)
+            checked::ExprKind.Payload => pending->push(k.operand)
+            checked::ExprKind.ErrorOf => pending->push(k.operand)
+            checked::ExprKind.Fail => pending->push(k.operand)
+            checked::ExprKind.Try => pending->push(k.operand)
+            checked::ExprKind.Hash => pending->push(k.operand)
+            checked::ExprKind.AsVoid => pending->push(k.operand)
+            checked::ExprKind.Dyn => pending->push(k.operand)
+            checked::ExprKind.Upcast => pending->push(k.operand)
+            // An array literal given away is a fresh value, not a place.
+            checked::ExprKind.OwnItems => {
+                match out.expr(k.operand).kind {
+                    checked::ExprKind.ArrayLit => pending->push(k.operand)
+                    _ => return false
+                }
+            }
+            checked::ExprKind.Call => {
+                if k.call.through != null {
+                    pending->push(k.call.through)
+                }
+                pending->append(out.item_run(k.call.args))
+            }
             _ => return false
         }
+    }
+}
+
+fn push_slicing(pending: mut List<checked::ExprId>, s: checked::Slicing) {
+    pending->push(s.object)
+    if s.start != null {
+        pending->push(s.start)
+    }
+    if s.end != null {
+        pending->push(s.end)
     }
 }
 
