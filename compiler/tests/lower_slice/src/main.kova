@@ -411,6 +411,8 @@ fn one(
     var targets = core::CallTargets.new()
     var types = core::Types.new()
     let transport: bool = plan_settings(options).transport
+    var physical = TransportReceipt.new()
+    physical->prepare(entries.plan, entries.admitted && transport)
     for i, f in m.function_rows() {
         add_function(
             m,
@@ -475,6 +477,7 @@ fn one(
         if key == null && frame.scope == core::DISPLAY_SCOPE {
             try one_display(
                 mut lower,
+                mut physical,
                 m,
                 entries,
                 targets,
@@ -539,8 +542,8 @@ fn one(
             )
             continue
         }
-        if shape != null && entries.plan.transports(shape) {
-            try tally->skip(what, "entry's Plan prototype carries a home in lanes", io)
+        if !entries.admitted && shape != null && entries.plan.transports(shape) {
+            try tally->skip(what, "lane transport needs complete Plan entry bindings", io)
             continue
         }
         if f.iterator_ {
@@ -622,27 +625,20 @@ fn one(
         if !receipt {
             continue
         }
-        let graph: core::Graph = lower.verified_graph()
-        let provenance: Provenance
-        if entries.admitted {
-            provenance = Provenance.Plan
-        } else if graph.references_entries() {
-            provenance = Provenance.Recorded
-        } else {
-            provenance = Provenance.Fallback
-        }
-        let compared: core::FrameComparison = core::compare_lowered_graph(
-            rows,
-            0,
-            frame.ordinal,
-            graph,
+        let provenance: Provenance = entries.provenance(lower.verified_graph())
+        if try compare_body(
+            mut lower,
+            mut physical,
+            entries.plan,
+            entries.plan.entry_of(slot),
             sig,
-            lower.payload_rows(),
-            lower.verified_index(),
-            core::Prototypes.new(),
-            provenance == Provenance.Recorded,
-        )
-        if try tally->compared(compared, what, provenance, io) {
+            rows,
+            frame.ordinal,
+            provenance,
+            mut tally,
+            what,
+            io,
+        ) {
             matched(mut required, String.over(m.text(f.name)))
         }
     }
@@ -697,6 +693,7 @@ fn summary_keys(path: String, warm: bool, io: std::Io) Set<String>!std::IoError 
 /// that later declines the image can have discovered this explicit recipe.
 fn one_display(
     lower: mut core::BodyLowering,
+    physical: mut TransportReceipt,
     m: checked::Module,
     entries: EntryInputs,
     targets: core::CallTargets,
@@ -733,27 +730,20 @@ fn one_display(
             return
         }
         if receipt {
-            let graph: core::Graph = lower.verified_graph()
-            let provenance: Provenance
-            if entries.admitted {
-                provenance = Provenance.Plan
-            } else if graph.references_entries() {
-                provenance = Provenance.Recorded
-            } else {
-                provenance = Provenance.Fallback
-            }
-            let compared: core::FrameComparison = core::compare_lowered_graph(
-                rows,
-                0,
-                frame.ordinal,
-                graph,
+            let provenance: Provenance = entries.provenance(lower.verified_graph())
+            if try compare_body(
+                mut lower,
+                mut physical,
+                entries.plan,
+                null,
                 core::display_signature(),
-                lower.payload_rows(),
-                lower.verified_index(),
-                core::Prototypes.new(),
-                provenance == Provenance.Recorded,
-            )
-            if try tally->compared(compared, what, provenance, io) {
+                rows,
+                frame.ordinal,
+                provenance,
+                mut tally,
+                what,
+                io,
+            ) {
                 matched(mut required, "${frame.scope}/${frame.name}")
             }
         }
@@ -768,6 +758,16 @@ enum Provenance implements std::Equality {
     Plan,
     Fallback,
     Recorded,
+}
+
+fn (e: EntryInputs).provenance(graph: core::Graph) Provenance {
+    if e.admitted {
+        return Provenance.Plan
+    }
+    if graph.references_entries() {
+        return Provenance.Recorded
+    }
+    return Provenance.Fallback
 }
 
 /// Count a compared frame, naming it as `what` where it isn't equal.
@@ -1083,7 +1083,9 @@ fn add_function(
             return
         }
         lane = entries.plan.shapes.shape(shape).result
-        transported = entries.plan.transports(shape)
+        // With a complete Plan, lower calls against their logical ABI;
+        // transport will convert the operands before the graph is compared.
+        transported = !entries.admitted && entries.plan.transports(shape)
     } else {
         let recipe: ?core::EntryRecipe = core::entry_recipe(m, f)
         if recipe == null {

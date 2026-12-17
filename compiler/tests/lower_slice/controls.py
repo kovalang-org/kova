@@ -6,6 +6,8 @@ development capture directories (each ending in /one). To run the paired
 row deletion control on another fixture:
 
     controls.py LOWER_SLICE --delete-witness SOURCE NAME CAPTURE [CAPTURE ...]
+
+For a generated witness, pass `SCOPE/NAME` as NAME. SOURCE is not read.
 """
 
 from pathlib import Path
@@ -39,16 +41,17 @@ def refused(capture, witness):
 
 
 def witness_row(tape, source, witness):
+    rows = [(line, line.split("\t")) for line in tape.splitlines(keepends=True)
+            if line.startswith("graph\t0\t")]
     if "/" in witness:
-        scope, name = witness.split("/", 1)
-        key = scope.encode().hex() + ":" + name.encode().hex()
-        (row,) = [line for line in tape.splitlines(keepends=True)
-                  if line.startswith("graph\t0\t") and f"\t{key}\tpre-opt\t" in line]
+        generated = ":".join(part.encode().hex() for part in witness.split("/", 1))
+        (row,) = [line for line, cols in rows if cols[9:11] == [generated, "pre-opt"]]
     else:
-        start = source.read_bytes().index(f"fn {witness}(".encode())
-        (row,) = [line for line in tape.splitlines(keepends=True)
-                  if line.startswith("graph\t0\t") and "\tbase\tpre-opt\t" in line
-                  and line.split("\t")[5] == str(start)]
+        pattern = rb"\bfn (?:\([^\n]*\)\.)?" + re.escape(witness.encode()) + rb"\("
+        spans = {str(match.start()) for match in re.finditer(pattern, source.read_bytes())}
+        file_key = source.name.encode().hex()
+        (row,) = [line for line, cols in rows if cols[9:11] == ["base", "pre-opt"]
+                  and cols[4] == file_key and cols[5] in spans]
     return row
 
 

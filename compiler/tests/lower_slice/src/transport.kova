@@ -1,0 +1,132 @@
+//! The reference pre-opt boundary follows lane transport. Reuse the
+//! translation's payloads, but verify the rewritten graph with its own
+//! index and the physical prototypes Plan binds to its calls.
+
+import std
+import std::stdout
+import kova_selfhost::core
+
+struct TransportReceipt {
+    graph: core::Graph,
+    index: core::Index,
+    inputs: core::VerifyInputs,
+    enabled: bool = false,
+}
+
+fn TransportReceipt.new() TransportReceipt {
+    return TransportReceipt{
+        graph: core::Graph.new(),
+        index: core::Index.new(),
+        inputs: core::VerifyInputs.new(),
+        ..
+    }
+}
+
+fn (r: mut TransportReceipt)->prepare(plan: core::Plan, enabled: bool) {
+    r.enabled = enabled
+    r.inputs->reset()
+    if !enabled {
+        return
+    }
+    let jobs: []core::PlanEntry = plan.entry_rows()
+    r.inputs.entry_count = u32(jobs.len())
+    for k, job in jobs {
+        let logical: ?u32 = job.shape
+        if logical != null {
+            let id: u32 = r.inputs.shapes->copy_shape(plan.shapes, plan.physical_shape(logical))
+            r.inputs.entries->put(u32(k), id)
+        }
+    }
+    r.inputs->bind_value_runtime()
+}
+
+/// Null means the logical graph already is the pre-opt graph. Never
+/// consult the tape to decide whether to rewrite or which shape to verify.
+fn (r: mut TransportReceipt)->compare(
+    lower: mut core::BodyLowering,
+    plan: core::Plan,
+    entry: ?u32,
+    unchanged_sig: core::Signature,
+    rows: String,
+    ordinal: u32,
+) ?core::FrameComparison!core::Fault {
+    if !r.enabled || !lower->transport_to(plan, entry, mut r.graph) {
+        return null
+    }
+    let sig: core::Signature
+    let results: []core::Lane
+    if entry == null {
+        sig = unchanged_sig
+        results = []
+        r.inputs.rules.after_pass = false
+    } else {
+        let logical: ?u32 = plan.entry_rows()[usize(entry)].shape
+        if logical == null {
+            panic("transported body has no planned prototype")
+        }
+        let shape: core::Shape = plan.shapes.shape(plan.physical_shape(logical))
+        sig = core::Signature{ inputs: u32(shape.inputs()), result: shape.result }
+        results = plan.shapes.result_lanes(shape)
+        r.inputs.rules.after_pass = plan.transports(logical)
+    }
+    let payloads: core::Payloads = lower.payload_rows()
+    try r.graph.verify(payloads, sig, results, r.inputs, core::NoLayouts{}, mut r.index)
+    return core::compare_transported_graph(
+        rows,
+        0,
+        ordinal,
+        r.graph,
+        sig,
+        results,
+        payloads,
+        r.index,
+    )
+}
+
+fn compare_body(
+    lower: mut core::BodyLowering,
+    physical: mut TransportReceipt,
+    plan: core::Plan,
+    entry: ?u32,
+    sig: core::Signature,
+    rows: String,
+    ordinal: u32,
+    provenance: Provenance,
+    tally: mut Tally,
+    what: String,
+    io: std::Io,
+) bool!std::IoError {
+    let rewritten: ?core::FrameComparison!core::Fault = physical->compare(
+        mut lower,
+        plan,
+        entry,
+        sig,
+        rows,
+        ordinal,
+    )
+    if rewritten.error != null {
+        tally.failed += 1
+        let why: String = rewritten.error.describe(
+            physical.graph,
+            lower.payload_rows(),
+            physical.inputs.rules,
+        )
+        try stdout::print("${what} FAILED: ${why} in transported graph\n", io)
+        return false
+    }
+    if rewritten != null {
+        return try tally->compared(rewritten, what, provenance, io)
+    }
+    let compared: core::FrameComparison = core::compare_lowered_graph(
+        rows,
+        0,
+        ordinal,
+        lower.verified_graph(),
+        sig,
+        lower.payload_rows(),
+        lower.verified_index(),
+        core::Prototypes.new(),
+        provenance == Provenance.Recorded,
+    )
+    return try tally->compared(compared, what, provenance, io)
+}
