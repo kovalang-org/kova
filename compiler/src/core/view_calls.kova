@@ -5,13 +5,23 @@
 
 import kova_selfhost::checked
 
-// A `String` or slice view returned through a result home.
+// A view returned through a result home: a `String` or slice view, or the
+// copy of a record whose view is copied (Zig's `.copy_view` shape), which
+// keeps no address of what it was read from.
 fn view_result(m: checked::Module, source: checked::Type) bool {
     if source == checked::STRING {
         return true
     }
     let decl: ?checked::TypeDecl = declaration(m, source.base())
-    return decl != null && decl.slice != null
+    if decl == null {
+        return false
+    }
+    return decl.slice != null || (source == source.base() && copied_record_view(decl))
+}
+
+// A record or a plain enum copied as its view.
+fn copied_record_view(decl: checked::TypeDecl) bool {
+    return decl.copies_view && decl.array == null && (decl.variants == null || !decl.needs_drop)
 }
 
 // A result home an argument may lend to: an origin-tagged scalar optional
@@ -24,4 +34,113 @@ fn borrowing_result_home(m: checked::Module, home: ?checked::ValueType) bool {
         return true
     }
     return home.mode == checked::Mode.ReadView && view_result(m, home.source)
+}
+
+// A record read through a view that is not copied: its value is the address
+// of where it lies (Zig's `.address` shape), a pointer lane in a call's ABI.
+fn (w: mut BodyLowering)->record_view(
+    m: checked::Module,
+    plan: BodyPlan,
+    ty: checked::ValueType,
+) bool {
+    return (
+        ty.mode == checked::Mode.ReadView
+        && w->value_layout(m, plan, ty.source, ty.mode) == Layout.Address{ stored: ty.source }
+    )
+}
+
+// The body of `facts` returns a record view: the address of the place it
+// read, as it lies in the argument named by `in`. The entry's declaration
+// names the concrete result of a specialized body.
+fn (w: mut BodyLowering)->returns_record_view(
+    m: checked::Module,
+    plan: BodyPlan,
+    facts: checked::FactsId,
+) bool {
+    let function: ?u32 = plan.function
+    if function == null || plan.result != Lane.Ptr || plan.result_home != null {
+        return false
+    }
+    let f: checked::Function!PlanFault = w.types.plan.function_row(m, function)
+    if f.error != null || f.ret == null || m.bodies.body(f.body).facts != facts {
+        return false
+    }
+    let rows: checked::FactRows = m.bodies.fact_rows()
+    let sig: checked::Signature = rows.template(rows.facts(facts).template).signature
+    if sig.in_formal == null {
+        return false
+    }
+    return w->record_view(m, plan, checked::ValueType{ source: f.ret, mode: sig.result.mode })
+}
+
+// A result an `in` formal's argument may lend to, as the callee lowers it.
+fn (w: mut BodyLowering)->borrowing_result(
+    m: checked::Module,
+    plan: BodyPlan,
+    facts: checked::FactsId,
+) bool {
+    return borrowing_result_home(m, plan.result_home) || w->returns_record_view(m, plan, facts)
+}
+
+// The lane a return statement hands back: a record view's address, or the
+// value's own lane.
+fn (w: mut BodyLowering)->returned_lane(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    lane: Lane,
+    v: Repr,
+) ValueId!LowerFault {
+    if !w->returns_record_view(m, plan, body.facts_id) {
+        return try w->lane_of(lane, v)
+    }
+    match v {
+        Repr.Place => return v.address
+        _ => return Form.InFormal.unsupported()
+    }
+}
+
+// A direct call whose result is a record view reads it as the place it
+// names: the pointer lane the callee returned.
+fn (w: mut BodyLowering)->call_record_view(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    c: CallTurn,
+) bool {
+    // A call statement's discarded result has no value row to read.
+    let at: ?checked::OccId = c.value
+    if (
+        at == null
+        || c.through != null
+        || c.target.result != Lane.Ptr
+        || c.target.result_home != null
+    ) {
+        return false
+    }
+    let value: ?checked::ValueRow = m.bodies.fact_rows().value(body.facts, at)
+    if value == null {
+        return false
+    }
+    return w->record_view(m, plan, checked::ValueType{ source: value.source, mode: value.mode })
+}
+
+// A call an argument may lend its result to.
+fn (w: mut BodyLowering)->call_borrows(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    c: CallTurn,
+) bool {
+    return borrowing_result_home(m, c.target.result_home) || w->call_record_view(m, body, plan, c)
+}
+
+// A value read as a record view is its backing address already, a call's
+// result included: an addressed formal takes it with no copy to borrow.
+fn (w: mut BodyLowering)->backing_view(
+    m: checked::Module,
+    plan: BodyPlan,
+    input: checked::ValueRow,
+) bool {
+    return w->record_view(m, plan, checked::ValueType{ source: input.source, mode: input.mode })
 }
