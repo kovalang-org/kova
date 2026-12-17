@@ -244,6 +244,12 @@ struct OptionalTest {
     equal: bool,
     right: checked::ExprId,
     left: ?Repr = null,
+    // Two whole values of a type without a primitive comparison, not two
+    // optionals (`key_bodies.kova`).
+    whole: bool = false,
+    // How present payloads (or whole values) compare, where not by lane.
+    key: ?KeyApply = null,
+    loc: ?checked::Loc = null,
 }
 
 fn (w: mut BodyLowering)->optional_test(
@@ -261,7 +267,7 @@ fn (w: mut BodyLowering)->optional_test(
             Repr.Place => {
                 // A later operand may write through the same optional place.
                 // Scalar payloads are copied now; a String is not primitive.
-                if scalar_lane(turn.type.source.item()) != null {
+                if turn.copied_at_turn(m) {
                     let ty: checked::ValueType = value_mode(turn.type)
                     let layout: ?Layout = w->value_layout(m, plan, ty.source, ty.mode)
                     if layout == null {
@@ -278,6 +284,29 @@ fn (w: mut BodyLowering)->optional_test(
         w.frames->push(LowerFrame.Expr{ expr: turn.right, place: false })
         return null
     }
+    let key: ?KeyApply = turn.key
+    if turn.whole {
+        if key == null {
+            return LowerFault.BadPlan
+        }
+        let same: ValueId = try w->equal_key_values(
+            m,
+            plan,
+            key,
+            previous,
+            value,
+            turn.equal,
+            turn.loc,
+        )
+        return try w->finish_expression(
+            m,
+            body,
+            mut cursor,
+            turn.at,
+            plan,
+            Repr.Lane{ value: same },
+        )
+    }
     let l: ValueId = try w->optional_present(m, turn.type.source, turn.type.mode, previous)
     let r: ValueId = try w->optional_present(m, turn.type.source, turn.type.mode, value)
     let cmp: Comparison
@@ -292,7 +321,7 @@ fn (w: mut BodyLowering)->optional_test(
         let lane: ?Lane = scalar_lane(turn.type.source.item())
         let a: ?ValueId = previous.address()
         let b: ?ValueId = value.address()
-        if lane == null || a == null || b == null {
+        if (lane == null && key == null) || a == null || b == null {
             return Form.Expression.unsupported()
         }
         let right_present: BlockId = w.graph->block([])
@@ -305,9 +334,25 @@ fn (w: mut BodyLowering)->optional_test(
         w.graph->begin(absent)
         w->jump_with(done, presence)
         w.graph->begin(compare)
-        let left: ValueId = w->read(lane, a)
-        let right: ValueId = w->read(lane, b)
-        let same: ValueId = w->equal_lanes([left, right], turn.equal)
+        let same: ValueId
+        if lane == null {
+            // The payload lies at the optional's address.
+            let first: Repr = try w->active_payload(m, plan, key, turn.type, a)
+            let second: Repr = try w->active_payload(m, plan, key, turn.type, b)
+            same = try w->equal_key_values(
+                m,
+                plan,
+                key ?? KeyApply.Unit,
+                first,
+                second,
+                turn.equal,
+                turn.loc,
+            )
+        } else {
+            let left: ValueId = w->read(lane, a)
+            let right: ValueId = w->read(lane, b)
+            same = w->equal_lanes([left, right], turn.equal)
+        }
         w->jump_with(done, same)
         w.graph->begin(done)
         result = ValueId{ index: w.graph.basic(done).params.start }

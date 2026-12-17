@@ -129,6 +129,14 @@ pub enum Form implements std::Equality {
     // A task record with a propagated error, an owner it drops, a home
     // argument, or a deferred write with saved operands or part flags.
     Task,
+    // A generated equality or hash recipe that runs on a walk.
+    Key,
+    // A written equality hook on an optional's payload, which Zig reads in
+    // place when the operand has a semantic home.
+    KeyHome,
+    // Two optionals of a tag-only enum, which Zig reads at the operator's
+    // turn (`V.atTurn`, a narrowed result's wide tag place).
+    KeyTag,
 }
 
 pub fn (f: Form).text() String {
@@ -155,6 +163,15 @@ pub fn (f: Form).text() String {
         Form.Callback => return "a function value as a formal"
         Form.Display => return "a display recipe not lowered here"
         Form.TextLoop => return "fresh interpolation with loop text reuse enabled"
+        Form.Key => {
+            return "a recursive equality or hash recipe (needs the key walk runner and visits)"
+        }
+        Form.KeyTag => {
+            return "an optional enum compared by tag (needs Zig's operand-at-turn reads of a narrowed result's tag place)"
+        }
+        Form.KeyHome => {
+            return "a written equality hook reading an optional's payload in place (needs the operand's semantic-home fact)"
+        }
         Form.CopyViewInstall => return "an owning record installed into a detached read view"
         Form.Task => return "a task record form not lowered here"
     }
@@ -416,6 +433,8 @@ enum LowerFrame {
         callee: u32,
         lane: ?Lane,
         loc: checked::Loc,
+        // A generated entry or written hook instead of a std builtin.
+        apply: ?KeyApply,
     },
     // A binary operator: its left operand, then its right.
     Binary {
@@ -1319,6 +1338,11 @@ fn (w: mut BodyLowering)->resume(
             )
         }
         LowerFrame.BuiltinHash => {
+            let apply: ?KeyApply = frame.apply
+            if apply != null {
+                let hashed: Repr = try w->hash_key_value(m, plan, apply, frame.loc, v)
+                return try w->finish_expression(m, body, mut cursor, frame.occurrence, plan, hashed)
+            }
             let lane: ?Lane = frame.lane
             let address: ?ValueId = v.address()
             let arg: ValueId
@@ -1488,7 +1512,23 @@ fn (w: mut BodyLowering)->expression(
                 input.source != checked::STRING
                 && (lane == null || (!input.source.is_int() && input.source != checked::BOOL))
             ) {
-                return Form.Expression.unsupported()
+                let apply: KeyApply = try w.types.plan.key_apply(
+                    m,
+                    KeyOp.Hash,
+                    input.source,
+                    targets,
+                )
+                w.frames->push(
+                    LowerFrame.BuiltinHash{
+                        occurrence: at,
+                        callee: 0,
+                        lane: null,
+                        loc: node.kind.loc,
+                        apply: apply,
+                    },
+                )
+                w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
+                return null
             }
             let image: ?checked::Image = m.image
             if image == null {
@@ -1514,6 +1554,7 @@ fn (w: mut BodyLowering)->expression(
                     callee: target.entry,
                     lane: lane,
                     loc: node.kind.loc,
+                    apply: null,
                 },
             )
             w.frames->push(LowerFrame.Expr{ expr: node.kind.operand, place: false })
@@ -2003,18 +2044,17 @@ fn (w: mut BodyLowering)->expression(
                     w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
                     return null
                 }
-                if child.source.is_optional() && (kind == Comparison.Eq || kind == Comparison.Ne) {
-                    w.frames->push(
-                        LowerFrame.OptionalTest{
-                            turn: OptionalTest{
-                                at: at,
-                                type: checked::ValueType{ source: child.source, mode: child.mode },
-                                equal: node.kind.op == ast::BinOp.Eq,
-                                right: node.kind.rhs,
-                                ..
-                            },
-                        },
-                    )
+                let key: ?OptionalTest = w.types.plan.key_test(
+                    m,
+                    at,
+                    child,
+                    node.kind.op,
+                    node.kind.rhs,
+                    node.kind.loc,
+                    targets,
+                )
+                if key != null {
+                    w.frames->push(LowerFrame.OptionalTest{ turn: key })
                     w.frames->push(LowerFrame.Expr{ expr: node.kind.lhs, place: false })
                     return null
                 }

@@ -1,0 +1,1017 @@
+//! The generated equality and hash entries Plan books (`plan_key.kova`),
+//! and the calls that apply a key operation to two values or one. An
+//! entry borrows typed storage: `equal.T` takes two addresses and gives a
+//! bool, `hash.T` takes one and gives a word. A member's operation is a
+//! lane comparison, a byte run comparison, a builtin or written hook, or
+//! another generated entry. Recursive recipes (a walk) are not lowered.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+
+pub const KEY_SCOPE: String = "core key"
+
+// Two values (one for a hash) and the private caller's site.
+const KEY_INPUTS: [3]Lane = [Lane.Ptr, Lane.Ptr, Lane.Ptr]
+// What an absent optional hashes to.
+const ABSENT_HASH: u64 = 0x9e3779b97f4a7c15
+
+// How lowering applies one key operation.
+enum KeyApply {
+    Unit,
+    Lane {
+        lane: Lane,
+    },
+    Bytes,
+    // A std hash function: of a word, or of a String descriptor (no lane).
+    HashBuiltin {
+        entry: u32,
+        lane: ?Lane,
+    },
+    Generated {
+        entry: u32,
+    },
+    Written {
+        entry: u32,
+        formal: checked::ValueType,
+    },
+}
+
+// Key entries follow the written entries and cleanup.
+pub fn (p: Plan).key_base() u32 {
+    return u32(p.entries.len() + p.cleanup.entry_count())
+}
+
+pub fn (p: Plan).key_count() usize {
+    return p.keys.recipes.len()
+}
+
+pub fn (p: Plan).key_name(k: usize) String in p {
+    return p.keys.recipes[k].name
+}
+
+fn (op: KeyOp).key_signature() Signature {
+    if op == KeyOp.Hash {
+        return Signature{ inputs: 2, result: WORD }
+    }
+    return Signature{ inputs: 3, result: Lane.Bool }
+}
+
+// Name every key entry and bind its prototype. Lowering refuses a
+// recursive recipe; its ordinal still exists.
+pub fn (v: mut VerifyInputs)->bind_keys(p: Plan, names: mut Bindings) {
+    let base: u32 = p.key_base()
+    for _ in names.count(BindingSpace.Private)..<usize(base) {
+        names->add(BindingSpace.Private, "", "")
+    }
+    for k, recipe in p.keys.recipes {
+        names->add(BindingSpace.Private, KEY_SCOPE, recipe.name)
+        let sig: Signature = recipe.op.key_signature()
+        let id: u32 = v.shapes->scalar_prototype(
+            KEY_INPUTS[0..<usize(sig.inputs - 1)],
+            sig.result,
+            false,
+        )
+        v.entries->put(base + u32(k), id)
+        v.entry_count = base + u32(k) + 1
+    }
+}
+
+// The operation a body applies for `op` on `type`, as Plan settled it.
+fn (p: Plan).key_apply(
+    m: checked::Module,
+    op: KeyOp,
+    type: checked::Type,
+    targets: CallTargets,
+) KeyApply!LowerFault {
+    if op == KeyOp.Equal {
+        if type == checked::STRING {
+            return KeyApply.Bytes
+        }
+        let lane: ?Lane = scalar_lane(type)
+        if lane != null {
+            return KeyApply.Lane{ lane: lane }
+        }
+    }
+    let known: ?KeyPlan = p.keys.known.get(op.key_id(type))
+    if known == null {
+        return LowerFault.BadPlan
+    }
+    match known {
+        KeyPlan.Generated => {
+            for k, recipe in p.keys.recipes {
+                if recipe.node == known.node {
+                    return KeyApply.Generated{ entry: p.key_base() + u32(k) }
+                }
+            }
+            return LowerFault.BadPlan
+        }
+        KeyPlan.Written => {
+            let decl: ?checked::TypeDecl = p.key_decl(m, type)
+            if decl == null {
+                return LowerFault.BadPlan
+            }
+            let slot: ?u32
+            if op == KeyOp.Hash {
+                slot = decl.hash
+            } else {
+                slot = decl.eq
+            }
+            if slot == null {
+                return LowerFault.BadPlan
+            }
+            let target: ?CallTarget = targets.get(slot)
+            if target == null || target.result_home != null {
+                return Form.Call.unsupported()
+            }
+            if target.transported {
+                return Form.Transport.unsupported()
+            }
+            return KeyApply.Written{ entry: target.entry, formal: known.formal }
+        }
+        KeyPlan.Missing => return LowerFault.BadPlan
+        KeyPlan.Direct => {}
+    }
+    if op == KeyOp.Hash {
+        let image: ?checked::Image = m.image
+        if image == null {
+            return LowerFault.BadPlan
+        }
+        let hashing: ?checked::Hashing = image.hashing
+        if hashing == null {
+            return LowerFault.BadPlan
+        }
+        let slot: u32
+        let lane: ?Lane
+        if type == checked::STRING {
+            slot = hashing.string
+            lane = null
+        } else {
+            slot = hashing.int
+            lane = scalar_lane(type)
+            if lane == null {
+                return LowerFault.BadPlan
+            }
+        }
+        let target: ?CallTarget = targets.get(slot)
+        if target == null || target.result != WORD || target.result_home != null {
+            return Form.Call.unsupported()
+        }
+        return KeyApply.HashBuiltin{ entry: target.entry, lane: lane }
+    }
+    if type == checked::VOID {
+        return KeyApply.Unit
+    }
+    let decl: ?checked::TypeDecl = p.key_decl(m, type)
+    if decl == null {
+        return LowerFault.BadPlan
+    }
+    if decl.pointee != null || decl.c_signature != null || decl.export_fn != null {
+        return KeyApply.Lane{ lane: Lane.Ptr }
+    }
+    if decl.variants != null {
+        // A derived enum without fields stores only its tag, at offset zero.
+        return KeyApply.Lane{ lane: ENUM_TAG }
+    }
+    // A byte slice or byte list compares its bytes.
+    return KeyApply.Bytes
+}
+
+// Lower key entry `k` of a completed Plan.
+pub fn (w: mut BodyLowering)->lower_key(
+    m: checked::Module,
+    plan: Plan,
+    k: usize,
+    targets: CallTargets,
+    sanitizer: u8,
+) Signature!LowerFault {
+    w->clear_job()
+    if sanitizer != 0 {
+        return Form.Sanitizer.unsupported()
+    }
+    let recipe: KeyRecipe = plan.keys.recipes[k]
+    if plan.recipe_walk.nodes[usize(recipe.node)].recursive {
+        return Form.Key.unsupported()
+    }
+    let sig: Signature = recipe.op.key_signature()
+    w.graph->start(KEY_INPUTS[0..<usize(sig.inputs)])
+    let right: ?ValueId
+    if recipe.op == KeyOp.Equal {
+        right = entry_input(1)
+    } else {
+        right = null
+    }
+    try w->key_body(m, plan, recipe, targets, entry_input(0), right)
+    try w->verify_recipe(sig)
+    return sig
+}
+
+fn (w: mut BodyLowering)->key_body(
+    m: checked::Module,
+    plan: Plan,
+    recipe: KeyRecipe,
+    targets: CallTargets,
+    left: ValueId,
+    right: ?ValueId,
+) !LowerFault {
+    let type: checked::Type = recipe.type
+    let op: KeyOp = recipe.op
+    let stored = checked::ValueType{ source: type, .. }
+    if type.is_optional() {
+        let payload: checked::Type = type.item()
+        let child: KeyApply = try plan.key_apply(m, op, payload, targets)
+        let has: ValueId = try w->key_present(plan, m, stored, left)
+        if right != null {
+            let miss: BlockId = w.graph->block([])
+            let other: ValueId = try w->key_present(plan, m, stored, right)
+            w->require_equal(w->equal_key_lanes(has, other), miss)
+            let none: BlockId = w.graph->block([])
+            w->require_equal(has, none)
+            let same: ValueId = try w->walked_at(m, plan, child, payload, left, right, 0)
+            w.graph->end(Term.Ret{ value: same })
+            w->return_bool(none, true)
+            w->return_bool(miss, false)
+        } else {
+            let none: BlockId = w.graph->block([])
+            w->require_equal(has, none)
+            let hashed: ValueId = try w->walked_at(m, plan, child, payload, left, null, 0)
+            w.graph->end(Term.Ret{ value: hashed })
+            w.graph->begin(none)
+            w.graph->end(Term.Ret{ value: w.graph->emit(WORD, Op.Iconst{ bits: ABSENT_HASH }) })
+        }
+        return
+    }
+    if type.is_union() {
+        if right == null {
+            return LowerFault.BadPlan
+        }
+        let ok_type: checked::Type = type.union_value()
+        let err_type: checked::Type = type.union_error()
+        let ok_op: KeyApply = try plan.key_apply(m, KeyOp.Equal, ok_type, targets)
+        let err_op: KeyApply = try plan.key_apply(m, KeyOp.Equal, err_type, targets)
+        let fail: ValueId = try w->key_tag(plan, m, stored, left, Lane.Bool)
+        let miss: BlockId = w.graph->block([])
+        let other: ValueId = try w->key_tag(plan, m, stored, right, Lane.Bool)
+        w->require_equal(w->equal_key_lanes(fail, other), miss)
+        let ok: BlockId = w.graph->block([])
+        w->require_equal(fail, ok)
+        let failed: ValueId = try w->walked_at(m, plan, err_op, err_type, left, right, 0)
+        w.graph->end(Term.Ret{ value: failed })
+        w.graph->begin(ok)
+        let succeeded: ValueId = try w->walked_at(m, plan, ok_op, ok_type, left, right, 0)
+        w.graph->end(Term.Ret{ value: succeeded })
+        w->return_bool(miss, false)
+        return
+    }
+    let decl: ?checked::TypeDecl = plan.key_decl(m, type)
+    if decl == null {
+        return LowerFault.BadPlan
+    }
+    let item: ?checked::Type = try plan.key_list_item(m, decl)
+    if decl.array != null || decl.slice != null || item != null {
+        if decl.array == 0 {
+            try w->key_fields(m, plan, op, targets, type, null, [], left, right, null, null)
+            return
+        }
+        try w->key_run(m, plan, op, targets, decl, stored, left, right)
+        return
+    }
+    let variants: ?checked::Run<checked::Variant> = decl.variants
+    if variants == null {
+        let fields: []checked::Field = m.field_run(decl.fields)
+        try w->key_fields(m, plan, op, targets, type, null, fields, left, right, null, null)
+        return
+    }
+    let tag: ValueId = try w->key_tag(plan, m, stored, left, ENUM_TAG)
+    let miss: ?BlockId
+    if right != null {
+        let block: BlockId = w.graph->block([])
+        miss = block
+        let other: ValueId = try w->key_tag(plan, m, stored, right, ENUM_TAG)
+        w->require_equal(w->equal_key_lanes(tag, other), block)
+    } else {
+        miss = null
+    }
+    let arms: []checked::Variant = m.variant_run(variants)
+    for n, variant in arms {
+        let next: ?BlockId
+        if n + 1 < arms.len() {
+            let block: BlockId = w.graph->block([])
+            next = block
+            let choice: ValueId = w.graph->emit(ENUM_TAG, Op.Iconst{ bits: u64(n) })
+            w->require_equal(w->equal_key_lanes(tag, choice), block)
+        } else {
+            next = null
+        }
+        let fields: []checked::Field = m.field_run(variant.fields)
+        try w->key_fields(m, plan, op, targets, type, u32(n), fields, left, right, u32(n), miss)
+        if next != null {
+            w.graph->begin(next)
+        }
+    }
+    if miss != null {
+        w->return_bool(miss, false)
+    }
+}
+
+// A record's or an arm's members, each compared or mixed in turn. A hash
+// of an arm starts from its tag's hash.
+fn (w: mut BodyLowering)->key_fields(
+    m: checked::Module,
+    plan: Plan,
+    op: KeyOp,
+    targets: CallTargets,
+    type: checked::Type,
+    arm: ?u32,
+    fields: []checked::Field,
+    left: ValueId,
+    right: ?ValueId,
+    tag: ?u32,
+    variant_miss: ?BlockId,
+) !LowerFault {
+    let own_miss: ?BlockId
+    if right != null && fields.len() != 0 && variant_miss == null {
+        own_miss = w.graph->block([])
+    } else {
+        own_miss = null
+    }
+    let mix: ?u32 = try BodyLowering.hash_helper(m, op, targets, fields.len() != 0, false)
+    var acc: ?ValueId = null
+    if op == KeyOp.Hash {
+        let start: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(tag ?? 0) })
+        if tag == null {
+            acc = start
+        } else {
+            let int: ?u32 = try BodyLowering.hash_helper(m, op, targets, true, true)
+            acc = w->key_call(int ?? 0, [start], WORD)
+        }
+    }
+    var end: u64 = 0
+    for field in fields {
+        let extent: ?checked::Layout = try plan.key_field_extent(m, field)
+        if extent == null {
+            return LowerFault.BadPlan
+        }
+        let offset: u64 = align_to(end, extent.align)
+        end = offset + extent.size
+        let child: KeyApply = try plan.key_apply(m, op, field.type, targets)
+        let l: ValueId = w->member_at(left, u32(offset), field.indirect_)
+        if right != null {
+            let r: ValueId = w->member_at(right, u32(offset), field.indirect_)
+            let same: ValueId = try w->walked_at(m, plan, child, field.type, l, r, 0)
+            w->require_equal(same, variant_miss ?? (own_miss ?? BlockId{ index: 0 }))
+        } else {
+            let h: ValueId = try w->key_at_storage(m, plan, child, field.type, l, null)
+            acc = w->key_call(mix ?? 0, [acc ?? h, h], WORD)
+        }
+    }
+    let result: ValueId
+    if right != null {
+        result = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+    } else {
+        result = acc ?? w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    }
+    w.graph->end(Term.Ret{ value: result })
+    if own_miss != null {
+        w->return_bool(own_miss, false)
+    }
+}
+
+// The entry of std's `hash_int` (`int`) or `hash_mix` a hash body calls.
+fn BodyLowering.hash_helper(
+    m: checked::Module,
+    op: KeyOp,
+    targets: CallTargets,
+    needed: bool,
+    int: bool,
+) ?u32!LowerFault {
+    if op != KeyOp.Hash || !needed {
+        return null
+    }
+    let image: ?checked::Image = m.image
+    if image == null {
+        return LowerFault.BadPlan
+    }
+    let hashing: ?checked::Hashing = image.hashing
+    if hashing == null {
+        return LowerFault.BadPlan
+    }
+    let slot: u32
+    if int {
+        slot = hashing.int
+    } else {
+        slot = hashing.mix
+    }
+    let target: ?CallTarget = targets.get(slot)
+    if target == null || target.result != WORD || target.result_home != null {
+        return Form.Call.unsupported()
+    }
+    return target.entry
+}
+
+// An array's items, or a slice's or list's run after its counts agree.
+fn (w: mut BodyLowering)->key_run(
+    m: checked::Module,
+    plan: Plan,
+    op: KeyOp,
+    targets: CallTargets,
+    decl: checked::TypeDecl,
+    stored: checked::ValueType,
+    left: ValueId,
+    right: ?ValueId,
+) !LowerFault {
+    let run: ?RunLayout = try plan.key_run_layout(m, stored)
+    if run == null {
+        return LowerFault.BadPlan
+    }
+    let stride: ?u32 = run.stride
+    if stride == null {
+        return LowerFault.BadPlan
+    }
+    let fixed: bool = run.inline_count != null
+    if op == KeyOp.Hash && fixed && try plan.key_packed(m, stored.source) {
+        // An array of numbers hashes its bytes as one String view.
+        let whole: ?Layout = w.types->layout(m, stored.source, checked::Mode.Value)
+        if whole == null {
+            return LowerFault.BadPlan
+        }
+        let view: ValueId = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
+        w->zero_bytes(view, STRING_EXTENT)
+        w->write(view, left)
+        let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(whole.extent().size) })
+        w->write(w->item_address(view, 8), size)
+        let string: KeyApply = try plan.key_apply(m, KeyOp.Hash, checked::STRING, targets)
+        let hashed: ValueId = try w->key_at_storage(m, plan, string, checked::STRING, view, null)
+        w.graph->end(Term.Ret{ value: hashed })
+        return
+    }
+    // An item's comparison runs under `[]T == []T`, and under
+    // `List<T> == List<T>` too for a List, in development.
+    let hidden: u32
+    if fixed || !plan.settings.trace {
+        hidden = 0
+    } else if decl.slice != null {
+        hidden = 1
+    } else {
+        hidden = 2
+    }
+    let child: KeyApply = try plan.key_apply(m, op, run.item.source, targets)
+    let mix: ?u32 = try BodyLowering.hash_helper(m, op, targets, true, false)
+    let miss: ?BlockId
+    if right != null {
+        miss = w.graph->block([])
+    } else {
+        miss = null
+    }
+    let acc: ?ValueId
+    if right == null {
+        let cell: ValueId = w.graph->storage(8, 8)
+        w->write(cell, w.graph->emit(WORD, Op.Iconst{ bits: 0 }))
+        acc = cell
+    } else {
+        acc = null
+    }
+    var lbase: ValueId = left
+    var rbase: ?ValueId = right
+    let count: ValueId
+    let n: ?u64 = run.inline_count
+    if n != null {
+        count = w.graph->emit(WORD, Op.Iconst{ bits: n })
+    } else {
+        lbase = w->read(Lane.Ptr, w->item_address(left, run.items_offset))
+        let length: ValueId = w->read(WORD, w->item_address(left, run.count_offset))
+        if right != null {
+            rbase = w->read(Lane.Ptr, w->item_address(right, run.items_offset))
+            let other: ValueId = w->read(WORD, w->item_address(right, run.count_offset))
+            w->require_equal(w->equal_key_lanes(length, other), miss ?? BlockId{ index: 0 })
+        }
+        count = length
+    }
+    let head: BlockId = w.graph->block([WORD])
+    let body: BlockId = w.graph->block([])
+    let done: BlockId = w.graph->block([])
+    w->jump_with(head, w.graph->emit(WORD, Op.Iconst{ bits: 0 }))
+    w.graph->begin(head)
+    let i = ValueId{ index: w.graph.basic(head).params.start }
+    let more: ValueId = w.graph->emit(
+        Lane.Bool,
+        Op.Compare{ kind: Comparison.Lt, pair: [i, count] },
+    )
+    w.graph->end(Term.Branch{ cond: more, yes: body, no: done })
+    w.graph->begin(body)
+    let size: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(stride) })
+    let offset: ValueId = w.graph->emit(
+        WORD,
+        Op.Arithmetic{ kind: Arithmetic.Mul, pair: [i, size], checked_at: null, overflow_at: null },
+    )
+    let l: ValueId = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [lbase, offset] })
+    let r: ?ValueId
+    if rbase != null {
+        r = w.graph->emit(Lane.Ptr, Op.PtrAdd{ pair: [rbase, offset] })
+    } else {
+        r = null
+    }
+    let result: ValueId = try w->walked_at(m, plan, child, run.item.source, l, r, hidden)
+    if miss != null {
+        w->require_equal(result, miss)
+    } else {
+        let cell: ValueId = acc ?? left
+        let mixed: ValueId = w->key_call(mix ?? 0, [w->read(WORD, cell), result], WORD)
+        w->write(cell, mixed)
+    }
+    let one: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 1 })
+    let next: ValueId = w.graph->emit(
+        WORD,
+        Op.Arithmetic{ kind: Arithmetic.Add, pair: [i, one], checked_at: null, overflow_at: null },
+    )
+    w->jump_with(head, next)
+    w.graph->begin(done)
+    let out: ValueId
+    if acc != null {
+        out = w->read(WORD, acc)
+    } else {
+        out = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+    }
+    w.graph->end(Term.Ret{ value: out })
+    if miss != null {
+        w->return_bool(miss, false)
+    }
+}
+
+// A member compared (`right`) or hashed outside a walk. A hash first makes
+// the hash-so-far a walk would carry. A call to a hook or generated entry
+// in a std run counts the run's hidden frames.
+fn (w: mut BodyLowering)->walked_at(
+    m: checked::Module,
+    plan: Plan,
+    op: KeyApply,
+    stored: checked::Type,
+    left: ValueId,
+    right: ?ValueId,
+    hidden: u32,
+) ValueId!LowerFault {
+    if right == null {
+        w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+        return try w->key_at_storage(m, plan, op, stored, left, null)
+    }
+    var link: ?ValueId = null
+    if hidden != 0 {
+        match op {
+            KeyApply.Written, KeyApply.Generated => {
+                let at: ValueId = w.graph->storage(TRACE_RUN_BYTES, 8)
+                let count: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: u64(hidden) })
+                if w->runtime_value(null, runtime("trace_enter_run"), [at, count]) != null {
+                    return LowerFault.BadPlan
+                }
+                link = at
+            }
+            _ => {}
+        }
+    }
+    let result: ValueId = try w->key_at_storage(m, plan, op, stored, left, right)
+    if link != null {
+        if w->runtime_value(null, runtime("trace_leave"), [link]) != null {
+            return LowerFault.BadPlan
+        }
+    }
+    return result
+}
+
+// `op` on the values stored at `left` (and `right`).
+fn (w: mut BodyLowering)->key_at_storage(
+    m: checked::Module,
+    plan: Plan,
+    op: KeyApply,
+    stored: checked::Type,
+    left: ValueId,
+    right: ?ValueId,
+) ValueId!LowerFault {
+    match op {
+        KeyApply.Unit => return w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+        KeyApply.Written => {
+            let ty = checked::ValueType{ source: stored, .. }
+            let l: ValueId = try w->written_key_operand(m, plan, op.formal, ty, left)
+            if right == null {
+                return w->key_call(op.entry, [l], WORD)
+            }
+            let r: ValueId = try w->written_key_operand(m, plan, op.formal, ty, right)
+            return w->key_call(op.entry, [l, r], Lane.Bool)
+        }
+        KeyApply.Lane => {
+            let l: ValueId = w->read(op.lane, left)
+            let r: ValueId = w->read(op.lane, right ?? left)
+            return w->equal_key_lanes(l, r)
+        }
+        KeyApply.HashBuiltin => {
+            let lane: ?Lane = op.lane
+            if lane == null {
+                let home: ValueId = w.graph->storage(STRING_EXTENT.size, STRING_EXTENT.alignment)
+                w->copy_bytes(home, left, STRING_EXTENT)
+                return w->key_call(op.entry, [home], WORD)
+            }
+            let bits: ValueId = w->read(lane, left)
+            let arg: ValueId = w.graph->emit(WORD, Op.Convert{ value: bits })
+            return w->key_call(op.entry, [arg], WORD)
+        }
+        KeyApply.Bytes => return w->equal_key_bytes(left, right ?? left)
+        KeyApply.Generated => {
+            if right == null {
+                return w->key_call(op.entry, [left], WORD)
+            }
+            return w->key_call(op.entry, [left, right], Lane.Bool)
+        }
+    }
+}
+
+// A written hook's operand read from storage: its address for an
+// addressed formal, else its lane.
+fn (w: mut BodyLowering)->written_key_operand(
+    m: checked::Module,
+    plan: Plan,
+    formal: checked::ValueType,
+    stored: checked::ValueType,
+    at: ValueId,
+) ValueId!LowerFault {
+    // Plan admitted the hook for this storage (`read_argument_covered`).
+    let layout: ?Layout = w.types->layout(m, formal.source, formal.mode)
+    match layout {
+        Layout.Address => return at
+        Layout.Lane => {
+            if try plan.key_layout(m, stored) == null {
+                return LowerFault.BadPlan
+            }
+            return w->read(layout.lane, at)
+        }
+        Layout.Object => {
+            // The hook takes its own copy of the member.
+            let home: ValueId = w->reserve(formal, layout)
+            try w->install(m, formal, layout, home, Repr.Place{ address: at })
+            return home
+        }
+        null, _ => return LowerFault.BadPlan
+    }
+}
+
+fn (w: mut BodyLowering)->key_call(entry: u32, args: []ValueId, result: Lane) ValueId {
+    let call: CallId = w.payloads->add_call(
+        CallRow{ callee: entry, args: w.payloads->add_values(args), .. },
+    )
+    return w.graph->emit(result, Op.Call{ call: call })
+}
+
+fn (w: mut BodyLowering)->equal_key_lanes(l: ValueId, r: ValueId) ValueId {
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: [l, r] })
+}
+
+// Two byte runs (String or byte slice descriptors): counts, then bytes.
+fn (w: mut BodyLowering)->equal_key_bytes(left: ValueId, right: ValueId) ValueId {
+    let len: ValueId = w->read(WORD, w->item_address(left, 8))
+    let len2: ValueId = w->read(WORD, w->item_address(right, 8))
+    let done: BlockId = w.graph->block([Lane.Bool])
+    let differ: BlockId = w.graph->block([])
+    w->require_equal(w->equal_key_lanes(len, len2), differ)
+    let same: ValueId = w->equal_byte_runs(w->read(Lane.Ptr, left), w->read(Lane.Ptr, right), len)
+    w->jump_with(done, same)
+    w.graph->begin(differ)
+    w->jump_with(done, w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 }))
+    w.graph->begin(done)
+    return ValueId{ index: w.graph.basic(done).params.start }
+}
+
+// Continue where `cond` holds; otherwise go to `miss`.
+fn (w: mut BodyLowering)->require_equal(cond: ValueId, miss: BlockId) {
+    let hit: BlockId = w.graph->block([])
+    w.graph->end(Term.Branch{ cond: cond, yes: hit, no: miss })
+    w.graph->begin(hit)
+}
+
+fn (w: mut BodyLowering)->return_bool(block: BlockId, value: bool) {
+    w.graph->begin(block)
+    w.graph->end(Term.Ret{ value: w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(value) }) })
+}
+
+// A member's address: its cell, or the box an indirect member's cell holds.
+fn (w: mut BodyLowering)->member_at(base: ValueId, offset: u32, boxed: bool) ValueId {
+    let cell: ValueId = w->item_address(base, offset)
+    if boxed {
+        return w->read(Lane.Ptr, cell)
+    }
+    return cell
+}
+
+// Plan's answers, as lowering faults.
+fn (w: mut BodyLowering)->key_present(
+    plan: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    at: ValueId,
+) ValueId!LowerFault {
+    let has: ValueId!PlanFault = w.graph->display_present(plan, m, ty, at)
+    if has.error != null {
+        return LowerFault.BadPlan
+    }
+    return has
+}
+
+fn (w: mut BodyLowering)->key_tag(
+    plan: Plan,
+    m: checked::Module,
+    ty: checked::ValueType,
+    at: ValueId,
+    lane: Lane,
+) ValueId!LowerFault {
+    let tag: ValueId!PlanFault = w.graph->sum_tag(plan, m, ty, at)
+    if tag.error != null {
+        return LowerFault.BadPlan
+    }
+    return w->read(lane, tag)
+}
+
+fn (p: Plan).key_list_item(m: checked::Module, decl: checked::TypeDecl) ?checked::Type!LowerFault {
+    let item: ?checked::Type!PlanFault = p.list_item(m, decl)
+    if item.error != null {
+        return LowerFault.BadPlan
+    }
+    return item
+}
+
+fn (p: Plan).key_field_extent(m: checked::Module, f: checked::Field) ?checked::Layout!LowerFault {
+    let extent: ?checked::Layout!PlanFault = p.field_extent(m, f)
+    if extent.error != null {
+        return LowerFault.BadPlan
+    }
+    return extent
+}
+
+fn (p: Plan).key_run_layout(m: checked::Module, ty: checked::ValueType) ?RunLayout!LowerFault {
+    let run: ?RunLayout!PlanFault = p.run_layout(m, ty)
+    if run.error != null {
+        return LowerFault.BadPlan
+    }
+    return run
+}
+
+fn (p: Plan).key_packed(m: checked::Module, ty: checked::Type) bool!LowerFault {
+    let whole: bool!PlanFault = p.packed_hash_array(m, ty)
+    if whole.error != null {
+        return LowerFault.BadPlan
+    }
+    return whole
+}
+
+fn (p: Plan).key_layout(m: checked::Module, ty: checked::ValueType) ?ValueLayout!LowerFault {
+    let layout: ?ValueLayout!PlanFault = p.value_layout(m, ty)
+    if layout.error != null {
+        return LowerFault.BadPlan
+    }
+    return layout
+}
+
+// The turn of `==` or `!=` on two optionals, or on two values of a type
+// whose comparison is a generated entry, a written hook or a byte run.
+// Null where the binary operator's lane comparison applies. A payload
+// comparison Plan did not settle (a null test) refuses only if reached.
+fn (p: Plan).key_test(
+    m: checked::Module,
+    at: checked::OccId,
+    left: checked::ValueRow,
+    op: ast::BinOp,
+    right: checked::ExprId,
+    loc: checked::Loc,
+    targets: CallTargets,
+) ?OptionalTest {
+    if op != ast::BinOp.Eq && op != ast::BinOp.Ne {
+        return null
+    }
+    let ty = checked::ValueType{ source: left.source, mode: left.mode }
+    var turn = OptionalTest{
+        at: at,
+        type: ty,
+        equal: op == ast::BinOp.Eq,
+        right: right,
+        loc: loc,
+        ..
+    }
+    if left.source.is_optional() {
+        let payload: checked::Type = left.source.item()
+        if scalar_lane(payload) != null {
+            return turn
+        }
+        let key: KeyApply!LowerFault = p.key_apply(m, KeyOp.Equal, payload, targets)
+        if key.error != null {
+            return turn
+        }
+        turn.key = key
+        return turn
+    }
+    if left.source == checked::STRING || scalar_lane(left.source) != null {
+        return null
+    }
+    let key: KeyApply!LowerFault = p.key_apply(m, KeyOp.Equal, left.source, targets)
+    if key.error != null {
+        return null
+    }
+    match key {
+        KeyApply.Lane => return null
+        _ => {
+            turn.whole = true
+            turn.key = key
+            return turn
+        }
+    }
+}
+
+// `x.hash()` of a type std's builtins don't hash: its generated entry or
+// written hook, called with the operand's storage or lane.
+fn (w: mut BodyLowering)->hash_key_value(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    loc: checked::Loc,
+    v: Repr,
+) Repr!LowerFault {
+    let arg: ValueId = try w->key_operand(m, plan, op, v)
+    let entry: u32
+    match op {
+        KeyApply.Generated => entry = op.entry
+        KeyApply.Written => entry = op.entry
+        _ => return LowerFault.BadPlan
+    }
+    let args: Run<ValueId> = w.payloads->add_values([arg])
+    let site: SiteId = w->site(m.bodies, loc)
+    let out: ?Repr = w->emit_callable_call(entry, args, site, null, null, WORD, null)
+    return out ?? Repr.Unit
+}
+
+// `left == right` (or `!=`) as the key operation compares them: present
+// payloads of two optionals, or whole values of a type with no primitive
+// comparison. A call names the operator's site.
+fn (w: mut BodyLowering)->equal_key_values(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    left: Repr,
+    right: Repr,
+    equal: bool,
+    loc: ?checked::Loc,
+) ValueId!LowerFault {
+    let same: ValueId
+    match op {
+        KeyApply.Unit => same = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 1 })
+        KeyApply.Lane => {
+            let l: ValueId = try w->lane_of(op.lane, left)
+            let r: ValueId = try w->lane_of(op.lane, right)
+            if !equal && op.lane.is_float() {
+                return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Ne, pair: [l, r] })
+            }
+            same = w->equal_key_lanes(l, r)
+        }
+        KeyApply.Bytes => {
+            let l: ?ValueId = left.address()
+            let r: ?ValueId = right.address()
+            if l == null || r == null {
+                return LowerFault.BadFacts
+            }
+            same = w->equal_key_bytes(l, r)
+        }
+        KeyApply.Generated, KeyApply.Written => {
+            let entry: u32 = op.key_entry()
+            let l: ValueId = try w->key_operand(m, plan, op, left)
+            let r: ValueId = try w->key_operand(m, plan, op, right)
+            if loc == null {
+                return LowerFault.BadFacts
+            }
+            let args: Run<ValueId> = w.payloads->add_values([l, r])
+            let site: SiteId = w->site(m.bodies, loc)
+            let out: ?Repr = w->emit_callable_call(entry, args, site, null, null, Lane.Bool, null)
+            if out == null {
+                return LowerFault.BadPlan
+            }
+            same = try out.lane()
+        }
+        KeyApply.HashBuiltin => return LowerFault.BadPlan
+    }
+    if equal {
+        return same
+    }
+    let no: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: 0 })
+    return w.graph->emit(Lane.Bool, Op.Compare{ kind: Comparison.Eq, pair: [same, no] })
+}
+
+// A generated entry borrows the value's storage; a written hook takes an
+// addressed formal the same way, or a lane.
+fn (w: mut BodyLowering)->key_operand(
+    m: checked::Module,
+    plan: BodyPlan,
+    op: KeyApply,
+    v: Repr,
+) ValueId!LowerFault {
+    match op {
+        KeyApply.Written => {
+            let formal: checked::ValueType = op.formal
+            let layout: ?Layout = w.types->layout(m, formal.source, formal.mode)
+            match layout {
+                Layout.Lane => return try w->lane_of(layout.lane, v)
+                Layout.Address => {}
+                Layout.Object => {
+                    // A by-value formal takes its own copy, unless the
+                    // operand already is a detached plain snapshot.
+                    match v {
+                        Repr.Object => {
+                            if v.snapshot && plain_object(m, plan, formal, layout) {
+                                return v.address
+                            }
+                        }
+                        _ => {}
+                    }
+                    let home: ValueId = w->reserve(formal, layout)
+                    try w->install(m, formal, layout, home, v)
+                    return home
+                }
+                null, _ => return LowerFault.BadPlan
+            }
+        }
+        _ => {}
+    }
+    // A generated entry's operand is always stored.
+    let at: ?ValueId = v.address()
+    if at == null {
+        return LowerFault.BadFacts
+    }
+    return at
+}
+
+// The entry a generated or written operation calls.
+fn (op: KeyApply).key_entry() u32 {
+    match op {
+        KeyApply.Generated => return op.entry
+        KeyApply.Written => return op.entry
+        KeyApply.HashBuiltin => return op.entry
+        _ => panic("a key operation without an entry")
+    }
+}
+
+// A left operand read through a place that the right operand may change is
+// copied first where it is primitive: a scalar payload, or a whole value
+// the checker calls primitive (an array of numbers).
+fn (turn: OptionalTest).copied_at_turn(m: checked::Module) bool {
+    if !turn.whole {
+        if !turn.type.source.is_optional() {
+            return false
+        }
+        return scalar_lane(turn.type.source.item()) != null
+    }
+    let decl: ?checked::TypeDecl = m.declaration(turn.type.source)
+    return decl != null && decl.primitive
+}
+
+// A named type's declaration, the image's own or a std prefix row.
+fn (p: Plan).key_decl(m: checked::Module, type: checked::Type) ?checked::TypeDecl {
+    let named: ?u32 = type.named_index()
+    if named == null {
+        return null
+    }
+    let decl: checked::TypeDecl!PlanFault = p.type_row(m, named)
+    if decl.error != null {
+        return null
+    }
+    return decl
+}
+
+// A present optional's payload as its comparison reads it: a snapshot of
+// the stored payload. A written hook with an addressed formal can read the
+// payload in place instead, which is not lowered here.
+fn (w: mut BodyLowering)->active_payload(
+    m: checked::Module,
+    plan: BodyPlan,
+    key: ?KeyApply,
+    ty: checked::ValueType,
+    at: ValueId,
+) Repr!LowerFault {
+    let optional: checked::Type = ty.source
+    // A nullable place is the payload's own address.
+    if w.types->layout(m, optional, ty.mode) == Layout.Address{ stored: optional.item() } {
+        return Repr.Place{ address: at }
+    }
+    if key == null {
+        // Plan settles a payload comparison wherever both sides can be present.
+        return LowerFault.BadPlan
+    }
+    match key {
+        KeyApply.Lane => return Form.KeyTag.unsupported()
+        KeyApply.Written => {
+            let formal: checked::ValueType = key.formal
+            let addressed: ?Layout = w.types->layout(m, formal.source, formal.mode)
+            match addressed {
+                Layout.Address => return Form.KeyHome.unsupported()
+                null, _ => {}
+            }
+        }
+        _ => {}
+    }
+    let payload = checked::ValueType{ source: optional.item(), mode: checked::Mode.Value }
+    let layout: ?Layout = w->value_layout(m, plan, payload.source, payload.mode)
+    if layout == null {
+        return Form.Layout.unsupported()
+    }
+    return try w->snapshot(m, plan, payload, layout, at, false)
+}
