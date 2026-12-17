@@ -112,28 +112,6 @@ fn one(
     let receipt: bool = exclusions != null
     let fixture: String = path::basename(path::dirname(dir))
     var front: seam::Recorded = try common::read_front(dir, check, io)
-    let decls_path: String = "${dir}/front-${check}.ksd"
-    let decls_bytes: String = try common::load(decls_path, io)
-    var table: checker::TypeStore = installed.type_store(decls_bytes.clone())
-    let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own decls_bytes)
-    if read_decls.error != null {
-        panic("invalid seam fixture ${decls_path}")
-    }
-    let decls: seam::Declarations = own read_decls
-    // The signatures' types are rows declaration collection read, as the
-    // check's table holds them.
-    for sig in decls.signatures {
-        for param in sig.params {
-            table->demand_type(param.type)
-        }
-        if sig.result != null {
-            table->demand_type(sig.result)
-        }
-    }
-    if table.damaged() != null {
-        stderr::print("${dir}: damaged prefix type row ${table.damaged()}\n", io)
-        return 1
-    }
     // Replay one body-bearing file. In a refused package, other modules
     // can provide record declarations for member lookup.
     let file_index: u32 = try body_source(front.units, io)
@@ -154,6 +132,42 @@ fn one(
         panic("invalid declaration snapshot")
     }
     var file: ast::File = own read
+    let parse_diagnostics: usize = diagnostics.items.len()
+    let source_signatures: bool = infer::specialization_fixture(fixture)
+    let prepared: checker::TypeStore
+    let decls: seam::Declarations
+    if source_signatures {
+        if front.units.len() != 1 || file_index != 0 {
+            panic("the scalar specialization needs one source file")
+        }
+        var types = checker::TypeStore.new(installed.open_prefix())
+        decls = infer::scalar_declarations(file, src, mut types, mut diagnostics)
+        prepared = own types
+    } else {
+        let decls_path: String = "${dir}/front-${check}.ksd"
+        let bytes: String = try common::load(decls_path, io)
+        var types: checker::TypeStore = installed.type_store(bytes.clone())
+        let read_decls: seam::Declarations!seam::WireError = seam::read_declarations(own bytes)
+        if read_decls.error != null {
+            panic("invalid seam fixture ${decls_path}")
+        }
+        decls = own read_decls
+        // Demand the prefix types the recorded signatures name.
+        for sig in decls.signatures {
+            for param in sig.params {
+                types->demand_type(param.type)
+            }
+            if sig.result != null {
+                types->demand_type(sig.result)
+            }
+        }
+        prepared = own types
+    }
+    let table: checker::TypeStore = own prepared
+    if table.damaged() != null {
+        stderr::print("${dir}: damaged prefix type row ${table.damaged()}\n", io)
+        return 1
+    }
     let prefix: ?checker::Prefix = table.installed()
     // The bindings of the file's checked scope, including the name
     // its `std::ptr` calls use.
@@ -196,7 +210,7 @@ fn one(
     var callees = Map<String, checker::Callee>.new()
     var operators = List<checker::DeclaredOperator>.new()
     // A function's slot follows the installed prefix's functions, in the
-    // order declaration collection recorded the package's signatures.
+    // order of the package's signatures.
     let prefix_functions: u32
     if prefix != null {
         let count: usize!checker::RowError = prefix.count(std_assets::PrefixSection.Signatures)
@@ -210,7 +224,9 @@ fn one(
     for at, sig in decls.signatures {
         let op: ?ast::Operator = sig.operator
         if (
-            op != null && sig.in_file && !sig.written
+            op != null
+            && sig.in_file
+            && !sig.written
             && checker::SignatureKind.of_tag(sig.kind) == checker::SignatureKind.Declared
             && (sig.file == file_index || op.is_comparison())
         ) {
@@ -300,8 +316,7 @@ fn one(
     for sig in decls.signatures {
         signatures->push(common::published_signature(sig))
     }
-    // Recoverable parser diagnostics precede the checker rows, but do not stop body checking.
-    let parse_diagnostics: usize = diagnostics.items.len()
+    // Recoverable parser diagnostics do not stop declaration conformance.
     let conformed: checker::Conformance = table.conformance(signatures, src, file, mut diagnostics)
     let declarations_erred: bool = diagnostics.items.len() != parse_diagnostics
     try stdout::print(
@@ -751,8 +766,16 @@ fn one(
                 infer::require_context_edit(diagnostics.items, expected)
             }
             if fixture == "operators-compare-reject" {
-                calls::check_comparison_diagnostics(mut diagnostics.items, expected, kept.skipped, last)
-                try stdout::print("${dir} check ${check}: changed comparison diagnostics refused\n", io)
+                calls::check_comparison_diagnostics(
+                    mut diagnostics.items,
+                    expected,
+                    kept.skipped,
+                    last,
+                )
+                try stdout::print(
+                    "${dir} check ${check}: changed comparison diagnostics refused\n",
+                    io,
+                )
             }
             ownership::check_projected_diagnostics(fixture, mut diagnostics.items, expected, last)
             if fixture == "projected-ownership-reject" && last {
@@ -762,7 +785,8 @@ fn one(
                 panic("a writable-run diagnostic receipt with skipped bodies")
             }
             if (
-                fixture == "record-views-reject" || fixture == "record-view-lifetimes"
+                fixture == "record-views-reject"
+                || fixture == "record-view-lifetimes"
                 || fixture == "for-writable-runs-refused"
             ) {
                 ownership::check_view_diagnostics(mut diagnostics.items, expected, kept.skipped)
@@ -994,23 +1018,7 @@ fn one(
             io,
         )
     }
-    failures += try lowering::graphs(
-        module,
-        mut lower,
-        checked_fns,
-        input.types,
-        src,
-        options,
-        assisted,
-        instance_keys,
-        walk,
-        roots.len() != 0,
-        expect.source_graph_gaps,
-        dir,
-        receipt,
-        io,
-    )
-    if receipt && infer::specialization_fixture(fixture) {
+    if receipt && source_signatures {
         if assisted || !expect.independent {
             panic("specialization must use independently checked bodies")
         }
@@ -1026,6 +1034,23 @@ fn one(
             core_rows,
             fixture,
             dir,
+            io,
+        )
+    } else {
+        failures += try lowering::graphs(
+            module,
+            mut lower,
+            checked_fns,
+            input.types,
+            src,
+            options,
+            assisted,
+            instance_keys,
+            walk,
+            roots.len() != 0,
+            expect.source_graph_gaps,
+            dir,
+            receipt,
             io,
         )
     }

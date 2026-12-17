@@ -1,0 +1,276 @@
+//! Verified cold graphs, matched by checked body and variant. The verdicts
+//! exist before either reference graph file is opened.
+
+import std
+import std::hex
+import std::stdout
+import kova_selfhost
+import kova_selfhost::checker
+import kova_selfhost::core
+import kova_selfhost::image
+import body_slice::common
+import body_slice::lowering
+
+fn image_decisions(
+    fault: ?kova_selfhost::NativeFault,
+    fragments: usize,
+    p: core::Plan,
+    events: []kova_selfhost::NativeEvent,
+    root: u32,
+    root_key: String,
+    refused: Map<String, checker::InstanceGap>,
+) Map<String, String> {
+    var skipped = Map<String, String>.new()
+    if fault == null {
+        if (
+            refused.len() != 0
+            || p.entry_rows().len() != 5
+            || events.len() != 6
+            || fragments != events.len()
+        ) {
+            panic("expected the whole written image: startup, main and four concrete bodies")
+        }
+        return skipped
+    }
+    match fault {
+        kova_selfhost::NativeFault.Gap => {
+            if (
+                refused.len() == 0
+                || fault.gap.function != root
+                || fault.gap.reason != core::GapReason.BodyFactsAbsent
+                || p.gap_rows().len() != 1
+                || p.entry_rows().len() != 1
+                || events.len() != 0
+            ) {
+                panic("the refused root must not scan its calls or emit any graph")
+            }
+        }
+        _ => panic("unexpected cold image failure: ${fault}")
+    }
+    for entry in refused.entries() {
+        skipped->put("${entry.key}\tbase", entry.value.text().clone())
+    }
+    skipped->put(
+        "${root_key}\tbase",
+        "root has no sealed facts after its concrete call was refused",
+    )
+    let scope: String = hex::encode(core::WRITTEN_MAIN_SCOPE)
+    let name: String = hex::encode(core::WRITTEN_MAIN_NAME)
+    skipped->put(
+        "-\t-\t0\t0\tgenerated\tordinary\t${scope}:${name}",
+        "startup withheld because the executable root has no sealed facts",
+    )
+    return skipped
+}
+
+fn specialization_graphs(
+    events: []kova_selfhost::NativeEvent,
+    skipped: Map<String, String>,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    let text: String = try common::load("${dir}/graphs.tsv", io)
+    let binary: String = try common::load("${dir}/graphs.rows", io)
+    let issue: ?String = graph_difference(events, skipped, text, binary)
+    if issue != null {
+        try stdout::print("${dir}: executable graph receipt differs: ${issue}\n", io)
+        return 1
+    }
+    for line in text.lines() {
+        let row: ?lowering::Frame = lowering::pre_opt_frame(line)
+        if row == null {
+            continue
+        }
+        let reason: ?String = skipped.get(row.key)
+        if reason != null {
+            try stdout::print("${dir}: executable graph [${row.key}] skipped: ${reason}\n", io)
+        }
+        // Removing both halves must not be accepted as fewer witnesses.
+        let paired: List<u8> = changed_frame(binary, row.ordinal, true)
+        if graph_difference(events, skipped, without_line(text, line), paired) == null {
+            panic("accepted paired deletion of graph [${row.key}]")
+        }
+        if reason == null {
+            let edited: List<u8> = changed_frame(binary, row.ordinal, false)
+            if graph_difference(events, skipped, text, edited) == null {
+                panic("accepted edited bytes of graph [${row.key}]")
+            }
+        }
+    }
+    try stdout::print(
+        "${dir}: executable pre-opt: ${events.len()} fully equal (graph, ABI, verifier inputs and index), ${skipped.len()} keyed skips, 0 recorded-input or fallback matches, 0 unmatched; controls rejected\n",
+        io,
+    )
+    return 0
+}
+
+fn without_line(text: String, line: String) String {
+    let cut: ?std::Cut = text.cut("${line}\n")
+    if cut == null {
+        panic("missing receipt line")
+    }
+    return "${cut.before}${cut.after}"
+}
+
+fn written_fragments(
+    packet: image::Packet<image::Image>,
+    dir: String,
+    io: std::Io,
+) u32!std::IoError {
+    let n: u32 = u32(packet.rows.fragments().len())
+    var bytes: List<u8> = "KFR\x01".bytes().clone()
+    bytes->append(u32.to_little_endian(n))
+    let start: usize = bytes.len()
+    var first_end: usize = start
+    var second_end: usize = start
+    for row in 0..<n {
+        let encoded: List<u8>!image::WireError = image::encode_fragment(packet, row)
+        if encoded.error != null {
+            panic("cannot encode written fragment ${row}: ${encoded.error}")
+        }
+        bytes->append(own encoded)
+        if row == 0 {
+            first_end = bytes.len()
+        } else if row == 1 {
+            second_end = bytes.len()
+        }
+    }
+    let want: String = try common::load("${dir}/fragments-0.kfr", io)
+    let first: ?usize = fragment_difference(bytes, want)
+    if first != null {
+        try stdout::print("${dir}: written fragments differ at byte ${first}\n", io)
+        return 1
+    }
+    if fragment_difference(bytes, want.bytes()[..<(want.len() - 1)]) == null {
+        panic("accepted a truncated fragment run")
+    }
+    let original: []u8 = want
+    var swapped: List<u8> = original[..<start].clone()
+    swapped->append(original[first_end..<second_end])
+    swapped->append(original[start..<first_end])
+    swapped->append(original[second_end..])
+    if fragment_difference(bytes, swapped) == null {
+        panic("accepted a reordered fragment run")
+    }
+    try stdout::print(
+        "${dir}: ${n} written fragments match in order; truncation and swap rejected\n",
+        io,
+    )
+    return 0
+}
+
+fn fragment_difference(got: []u8, want: []u8) ?usize {
+    var at: usize = 0
+    for at < got.len() && at < want.len() && got[at] == want[at] {
+        at += 1
+    }
+    if at == got.len() && at == want.len() {
+        return null
+    }
+    return at
+}
+
+fn graph_difference(
+    events: []kova_selfhost::NativeEvent,
+    skipped: Map<String, String>,
+    text: String,
+    binary: []u8,
+) ?String {
+    var seen = Set<String>.new()
+    var ordinals = Set<u32>.new()
+    for line in text.lines() {
+        let row: ?lowering::Frame = lowering::pre_opt_frame(line)
+        if row == null {
+            continue
+        }
+        let key: String = row.key
+        if (
+            !line.contains("\tpre-opt\tverified\t")
+            || seen.contains(key)
+            || ordinals.contains(row.ordinal)
+            || !core::has_verified_frame(binary, 0, row.ordinal)
+        ) {
+            return "invalid or repeated verified frame [${key}] (${row.ordinal})"
+        }
+        seen->add(key.clone())
+        ordinals->add(row.ordinal)
+        if skipped.get(key) != null {
+            continue
+        }
+        let parts: ?core::VerifiedParts = produced_graph(events, key)
+        if parts == null {
+            return "unmatched reference key [${key}]"
+        }
+        let cmp: core::FrameComparison = core::compare_verified_parts(binary, 0, row.ordinal, parts)
+        if !cmp.found || cmp.first != null {
+            return "[${key}] differs at byte ${cmp.first} of ${cmp.bytes}"
+        }
+    }
+    let actual: List<u32> = core::pre_opt_ordinals(binary, 0)
+    if actual.len() != ordinals.len() {
+        return "binary and text frame counts differ"
+    }
+    for event in events {
+        match event {
+            kova_selfhost::NativeEvent.Verified => {
+                if !seen.contains(event.key) || skipped.get(event.key) != null {
+                    return "unmatched executable graph [${event.key}]"
+                }
+            }
+            _ => return "unexpected pack request in the cold scalar image"
+        }
+    }
+    for entry in skipped.entries() {
+        if !seen.contains(entry.key) {
+            return "unmatched refusal [${entry.key}]"
+        }
+    }
+    if seen.len() != events.len() + skipped.len() || seen.len() == 0 {
+        return "duplicate executable decision or missing graph comparisons"
+    }
+    return null
+}
+
+fn produced_graph(
+    events: []kova_selfhost::NativeEvent,
+    key: String,
+) ?core::VerifiedParts in events {
+    for event in events {
+        match event {
+            kova_selfhost::NativeEvent.Verified => {
+                if event.key == key {
+                    return event.parts
+                }
+            }
+            _ => {}
+        }
+    }
+    return null
+}
+
+/// Edit the graph or remove its entire binary frame for a negative control.
+fn changed_frame(binary: []u8, ordinal: u32, remove: bool) List<u8> {
+    var at: usize = 4  // CGI3 magic
+    for at + 20 <= binary.len() {
+        let len: usize = usize(u32.from_little_endian(binary[at..<(at + 4)]))
+        if len < 16 || len > binary.len() - at - 4 {
+            break
+        }
+        if (
+            u32.from_little_endian(binary[(at + 4)..<(at + 8)]) == 0
+            && u32.from_little_endian(binary[(at + 8)..<(at + 12)]) == ordinal
+            && u32.from_little_endian(binary[(at + 12)..<(at + 16)]) == 0
+        ) {
+            if remove {
+                var out: List<u8> = binary[..<at].clone()
+                out->append(binary[(at + 4 + len)..])
+                return out
+            }
+            var out: List<u8> = binary.clone()
+            out[at + 20] = out[at + 20] ^ 1
+            return out
+        }
+        at += 4 + len
+    }
+    panic("missing binary frame for graph control")
+}

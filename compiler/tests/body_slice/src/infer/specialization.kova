@@ -3,15 +3,104 @@
 import std
 import std::mem
 import std::stdout
+import kova_selfhost
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::checker
 import kova_selfhost::core
 import kova_selfhost::diag
+import kova_selfhost::image
 import kova_selfhost::seam
 import body_slice::common
 
 pub fn specialization_fixture(fixture: String) bool {
     return fixture == "specialize-nested" || fixture == "specialize-refusal"
+}
+
+/// The cold scalar fixtures have no package inputs besides one file of free
+/// functions. Supply the body driver with source-derived declaration rows,
+/// including the type-parameter IDs and the order that assigns call slots.
+pub fn scalar_declarations(
+    file: ast::File,
+    src: diag::Source,
+    store: mut checker::TypeStore,
+    diags: mut diag::DiagnosticList,
+) seam::Declarations {
+    if file.imports.len() != 0 {
+        panic("the scalar specialization has no imports")
+    }
+    var names = checker::Declared.of(checker::Modules.of([], []))
+    var decls = seam::Declarations{ .. }
+    decls.scopes->push(
+        seam::ScopeRow{
+            name: src.name.clone(),
+            module: src.module.clone(),
+            scope: checker::FileScope{ is_test_file: false, .. },
+        },
+    )
+    for decl in file.decls {
+        match decl {
+            ast::Decl.Func => {
+                let f: ast::Fn = decl.value
+                if f.owner != null || f.operator != null || f.iterator_ || f.bodyless {
+                    panic("the scalar specialization needs free function bodies")
+                }
+                for t in f.type_params {
+                    if t.constraints.len() != 0 {
+                        panic("the scalar specialization has no constraints")
+                    }
+                }
+                let scope: List<checker::Scoped> = checker::type_params(
+                    f.type_params,
+                    src,
+                    0,
+                    mut store,
+                )
+                let name: String = f.name.text(src)
+                let is_main: bool = name == "main"
+                let types: checker::SignatureTypes = checker::signature_types(
+                    f,
+                    src,
+                    0,
+                    scope,
+                    mut names,
+                    is_main,
+                    mut store,
+                    mut diags,
+                )
+                var row = seam::SignatureRow{
+                    name: name.clone(),
+                    short: name.clone(),
+                    public: f.public,
+                    is_main: is_main,
+                    file: 0,
+                    name_start: f.name.start,
+                    params: List<seam::ParamRow>.new(),
+                    result: types.ret,
+                    result_at: types.ret_at,
+                    ..
+                }
+                for p in types.params {
+                    row.params->push(
+                        seam::ParamRow{
+                            name: p.name.clone(),
+                            type: p.type,
+                            writable: p.writable,
+                            owned: p.owned,
+                            start: p.start,
+                        },
+                    )
+                }
+                for t in scope {
+                    row.type_params->push(t.type)
+                }
+                decls.signatures->push(own row)
+            }
+            _ => panic("the scalar specialization needs only function declarations")
+        }
+    }
+    store.ready = true
+    return decls
 }
 
 pub fn specialization_receipt(
@@ -75,15 +164,54 @@ pub fn specialization_receipt(
     ) {
         panic("expected four publications and two diagnostic-only instances")
     }
+    // Feed only the checked source bodies and published concrete function
+    // slots to the written pipeline. Its Plan supplies the call bindings.
+    var module = checked::Module.new()
+    mem::swap(mut module.bodies, mut bodies)
+    if roots.len() != 1 {
+        panic("the scalar fixture must have one root")
+    }
+    let root: usize = roots[0]
+    seed_plan(mut module, walk, fns, src, prefix, types.frozen_len(), root)
+    var native = kova_selfhost::NativePipeline.new()
+    let built: image::Packet<image::Image>!kova_selfhost::NativeFault = native->written(
+        module,
+        kova_selfhost::NativeSettings{
+            plan: core::PlanSettings{ trace: true, dev_operators: true, .. },
+            checked_heap: false,
+            literal_switches: false,
+            record_graphs: true,
+            ..
+        },
+        null,
+    )
+    let plan: core::Plan = native.image_plan()
+    let fragments: usize
+    if built.error == null {
+        fragments = built.rows.fragments().len()
+    } else {
+        fragments = 0
+    }
+    let skipped_graphs: Map<String, String> = image_decisions(
+        built.error,
+        fragments,
+        plan,
+        native.event_rows(),
+        prefix + u32(root),
+        seam::ordinary_body_key("root", src.name, fns[root].span, fns[root].role),
+        refusals,
+    )
+    if refusing != (built.error != null) {
+        panic("${dir}: unexpected executable admission: ${built.error}")
+    }
+    var failures: u32 = try specialization_graphs(native.event_rows(), skipped_graphs, dir, io)
+    if built.error == null {
+        failures += try written_fragments(built, dir, io)
+    }
+
     let events: String = try common::load("${dir}/bodies.tsv", io)
     let recorded_discoveries: List<String> = concrete_events(events, "discover", "discovered")
-    var failures: u32 = try same_tape(
-        discovered,
-        recorded_discoveries,
-        "concrete discoveries",
-        dir,
-        io,
-    )
+    failures += try same_tape(discovered, recorded_discoveries, "concrete discoveries", dir, io)
     let recorded_publications: List<String> = concrete_events(events, "publish", "published")
     var comparable = List<String>.new()
     var skipped = Set<String>.new()
@@ -108,34 +236,12 @@ pub fn specialization_receipt(
         panic("a recorded publication has no local key or refusal")
     }
 
-    // The driver reuses the body columns across fixtures, not the function table.
-    var module = checked::Module.new()
-    mem::swap(mut module.bodies, mut bodies)
-    if roots.len() != 1 {
-        panic("the scalar fixture must have one root")
-    }
-    seed_plan(mut module, walk, fns, src, prefix, types.frozen_len(), roots[0])
     let recorded: seam::CheckedImage!seam::WireError = expected.read_checked()
     if recorded.error != null {
         panic("invalid image for the specialization slots")
     }
     check_slots(module, recorded.module, walk, fns, discovered, prefix)
-    var plan = core::Plan.new()
-    let made: !core::PlanFault = plan->program(module, core::PlanSettings{ .. })
-    if made.error != null {
-        panic("cannot plan the scalar specialization fixture: ${made.error}")
-    }
-    if refusing {
-        let gaps: []core::PlanGap = plan.gap_rows()
-        if (
-            gaps.len() != 1
-            || gaps[0].function != prefix + u32(roots[0])
-            || gaps[0].reason != core::GapReason.BodyFactsAbsent
-            || plan.entry_rows().len() != 1
-        ) {
-            panic("the plan scanned a caller whose concrete target was refused")
-        }
-    } else {
+    if !refusing {
         if (
             plan.gap_rows().len() != 0
             || plan.entry_rows().len() != 5

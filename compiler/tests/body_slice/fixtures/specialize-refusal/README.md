@@ -1,1 +1,3 @@
 `select_value<bool>` is checked, but the copier cannot materialize its branch. Its concrete caller `forward<bool>` and the ordinary entry must not expose a sealed call to that slot. Compare the call targets and the refused concrete bodies by key.
+
+As in [the nested specialization fixture](../specialize-nested/), declaration slots come from the source. The cold pipeline must refuse at the ordinary root before emitting startup or discovering either concrete body. The reference build admits all four graphs. Each is accounted for by its local refusal, not a byte comparison; deleting either concrete refusal's graph from both reference files must fail.
