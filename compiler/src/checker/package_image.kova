@@ -16,6 +16,8 @@ pub struct PackageImage {
     prefix_types: u32 = 0,
     pub main: ?u32 = null,
     hashing: ?checked::Hashing = null,
+    // The first published row this image cannot yet name.
+    gap: ?CheckGap = null,
     functions: List<checked::Function> = List<checked::Function>.new(),
 }
 
@@ -30,6 +32,7 @@ pub fn (image: mut PackageImage)->publish(
     input: BodyInput,
     body: checked::BodyId,
     decl: ast::Decl,
+    callee: ?Callee,
 ) {
     match decl {
         ast::Decl.Test => {
@@ -51,24 +54,47 @@ pub fn (image: mut PackageImage)->publish(
         "F${space}${src.module.len()}:${src.module}N${name.len()}:${name}",
     )
     let file: checked::Text = image.module->intern(src.name)
-    image.functions->push(
-        checked::Function{
-            identity: identity,
-            name: spelling,
-            file: file,
-            params: u32(input.params.len()),
-            ret: input.result,
-            body: body,
-            ..
-        },
-    )
+    var row = checked::Function{
+        identity: identity,
+        name: spelling,
+        file: file,
+        params: u32(input.params.len()),
+        ret: input.result,
+        body: body,
+        ..
+    }
+    match decl {
+        ast::Decl.Func => {
+            let gap: ?String = attach_function(
+                mut image.module,
+                mut row,
+                space,
+                src,
+                decl.value,
+                input,
+                callee,
+            )
+            if gap != null && image.gap == null {
+                image.gap = CheckGap.of(src, decl.value.start, gap.clone())
+            }
+        }
+        _ => {}
+    }
+    image.functions->push(row)
 }
 
 // The package suffix is dense, while inherited layouts retain their
 // checker slots and only the rows the checker demanded are published.
-fn (image: mut PackageImage)->publish_types(types: mut TypeStore, units: []Unit) ?CheckGap {
+fn (image: mut PackageImage)->publish_types(
+    types: mut TypeStore,
+    units: []Unit,
+    packages: package::Packages,
+) ?CheckGap {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
+    }
+    if image.gap != null {
+        return image.gap.clone()
     }
     image.prefix_types = types.frozen_len()
     for slot in 0..<image.prefix_types {
@@ -79,7 +105,10 @@ fn (image: mut PackageImage)->publish_types(types: mut TypeStore, units: []Unit)
     for slot in image.prefix_types..<types.published_len() {
         let row: TypeRow = types.row(slot)
         let ty: checked::Type = checked::Type.of_named(slot)
-        let layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
+        var layout: ?checked::TypeDecl = local_image_type(mut image.module, types, row, ty)
+        if layout == null {
+            layout = local_record_type(mut image.module, units, packages, row)
+        }
         if layout == null {
             return CheckGap.of(units[0].src, 0, "executable type layout `${row.name}`")
         }

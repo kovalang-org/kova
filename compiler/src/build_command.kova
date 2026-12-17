@@ -199,8 +199,9 @@ fn build_selected(
     }
 }
 
-// Restrict declarations whose checked image needs more than ordinary bodies
-// and concrete layouts. The planner refuses missing installed bodies.
+// Restrict declarations whose checked image needs more than ordinary bodies,
+// records and enums of scalars, constants, and functions named by owner,
+// operator or iterator. The planner refuses missing installed bodies.
 fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
     for unit in units {
         for imp in unit.file.imports {
@@ -219,20 +220,18 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
             match decl {
                 ast::Decl.Func => {
                     let f: ast::Fn = decl.value
-                    if (
-                        f.owner != null
-                        || f.type_params.len() != 0
-                        || f.exported != null
-                        || f.operator != null
-                        || f.iterator_
-                        || f.view != null
-                        || f.place != null
-                    ) {
+                    if f.type_params.len() != 0 {
                         return checker::CheckGap.of(
                             unit.src,
                             f.start,
-                            "executable function identity",
+                            "executable generic function",
                         )
+                    }
+                    if f.exported != null {
+                        return checker::CheckGap.of(unit.src, f.start, "executable export function")
+                    }
+                    if f.view != null || f.place != null {
+                        return checker::CheckGap.of(unit.src, f.start, "executable view function")
                     }
                 }
                 ast::Decl.Test => {
@@ -242,6 +241,10 @@ fn program_gap(units: []checker::Unit, tests: bool) ?checker::CheckGap {
                             return gap.clone()
                         }
                     }
+                }
+                ast::Decl.Struct, ast::Decl.Enum, ast::Decl.Const, ast::Decl.Alias => {}
+                ast::Decl.Interface => {
+                    return checker::CheckGap.of(unit.src, 0, "executable interface declaration")
                 }
                 _ => return checker::CheckGap.of(unit.src, 0, "executable non-function declaration")
             }
@@ -590,12 +593,21 @@ fn run_temporary(
         stderr::print(report, io)
         return term.program_status()
     }
-    if report != "" || result.stdout.len() != 0 {
-        return print_refusal("hosted runtime output or fault report", site, io)
-    }
     match term {
-        host::Term.Exited => return term.program_status()
-        _ => return print_refusal("hosted runtime fault report", site, io)
+        host::Term.Exited => {
+            // Only written runtime calls reach a launch, and they report no
+            // fault on a normal exit: what they wrote, such as the error
+            // `main` returns and its trace, is the program's output.
+            try stdout::print(String.over(result.stdout), io)
+            stderr::print(report, io)
+            return term.program_status()
+        }
+        _ => {
+            if report != "" || result.stdout.len() != 0 {
+                return print_refusal("hosted runtime output or fault report", site, io)
+            }
+            return print_refusal("hosted runtime fault report", site, io)
+        }
     }
 }
 

@@ -1,0 +1,212 @@
+//! The image rows of a package's own records and enums. The cold executable
+//! admits only closed declarations whose fields are numbers or `bool` (see
+//! `field_form_gap`), so these rows are plain data: no cleanup, clone, hash
+//! or written `==`, and a view of one is a copy.
+
+import kova_selfhost::ast
+import kova_selfhost::checked
+import kova_selfhost::diag
+import kova_selfhost::package
+
+// The row of a declared record or enum, as the existing compiler's
+// `layoutDecls` and `layoutProperties` project it; null for any other shape.
+fn local_record_type(
+    m: mut checked::Module,
+    units: []Unit,
+    packages: package::Packages,
+    row: TypeRow,
+) ?checked::TypeDecl {
+    if (
+        row.open
+        || row.param
+        || row.pointer
+        || row.generic != null
+        || row.args.len() != 0
+        || row.func != null
+        || row.array != null
+        || row.iface != null
+        || row.c_record != null
+        || row.alias != null
+        || row.exported
+        || row.drops
+        || row.own_eq
+        || row.own_hash
+        || (row.std_ifaces | EQUALITY_IFACE) != EQUALITY_IFACE
+        || row.conditions.len() != 0
+    ) {
+        return null
+    }
+    let src: ?diag::Source = record_source(units, row.src)
+    if src == null || !scalar_fields(row.fields) {
+        return null
+    }
+    let variants: ?checked::Run<checked::Variant>
+    let declared: ?List<Variant> = row.variants
+    if declared != null {
+        var rows = List<checked::Variant>.new()
+        for v in declared {
+            if !scalar_fields(v.fields) {
+                return null
+            }
+            rows->push(
+                checked::Variant{
+                    name: m->intern(v.name.text),
+                    fields: image_fields(mut m, v.fields),
+                },
+            )
+        }
+        variants = m->add_variants(rows)
+    } else {
+        variants = null
+    }
+    let identity: String = "N${image_namespace(src, packages)}${identity_part(row.declared_name.clone() ?? row.name.clone())}0:"
+    return checked::TypeDecl{
+        identity: m->intern(identity),
+        name: m->intern(row.name),
+        fields: image_fields(mut m, row.fields),
+        variants: variants,
+        equality: (row.std_ifaces & EQUALITY_IFACE) != 0,
+        copies_view: row.used_up == null,
+        ..
+    }
+}
+
+// A method or declared operator, named as the existing compiler's
+// `body_identity.function` names it; a trace shows a method as
+// `Owner.name`. Null when the row is complete, else what is unported.
+fn attach_function(
+    m: mut checked::Module,
+    row: mut checked::Function,
+    space: String,
+    src: diag::Source,
+    f: ast::Fn,
+    input: BodyInput,
+    callee: ?Callee,
+) ?String {
+    if callee != null && callee.twin {
+        return "executable identity of a function's twin"
+    }
+    row.view = input.view != null
+    row.place = input.place
+    let op: ?ast::Operator = f.operator
+    let owned: bool = callee != null && callee.owner != null
+    if f.iterator_ {
+        if owned || op != null {
+            return "executable identity of an attached iterator"
+        }
+        row.identity = m->intern(
+            "Y${space}${identity_part(src.module)}N${identity_part(input.name)}",
+        )
+        row.iterator_ = true
+        return null
+    }
+    if !owned && op == null {
+        return null
+    }
+    if callee == null || (owned && op != null) {
+        return "executable identity of an attached operator"
+    }
+    var tail = ""
+    if op != null {
+        tail = "NO${identity_part(operator_tag(op))}"
+        for t in input.params {
+            let i: ?u32 = t.named_index()
+            if i != null && !input.types.row(i).param {
+                let nominal: ?String = input.image_nominal(space, i)
+                if nominal == null {
+                    return "executable operator identity on an installed type"
+                }
+                tail->append(nominal)
+            }
+        }
+        tail->append(identity_part(input.name))
+        row.declared_operator = true
+        row.own_lines = true
+    } else {
+        let owner: u32 = callee.owner ?? 0
+        let nominal: ?String = input.image_nominal(space, owner)
+        if nominal == null {
+            return "executable method identity on an installed type"
+        }
+        let short: String = src.spelling(f.name.spelling)
+        tail = "M${nominal}${identity_part(short)}"
+        row.owner = m->intern(input.types.row(owner).name)
+        row.name = m->intern(short)
+        row.on_value = callee.on_value
+    }
+    row.identity = m->intern("F${space}${identity_part(src.module)}${tail}")
+    return null
+}
+
+// A package declaration's namespace and name; null for one of `std`. An
+// executable imports only `std`, so its declarations share one package.
+fn (input: BodyInput).image_nominal(space: String, i: u32) ?String {
+    let decl: TypeRow = input.types.row(input.types.row(i).decl(i))
+    let from: SourceRef = decl.src
+    match from {
+        SourceRef.File => {
+            if usize(from.index) >= input.source_modules.len() {
+                return null
+            }
+            let module: String = input.source_modules[usize(from.index)]
+            return "${space}${identity_part(module)}${identity_part(decl.declared_name.clone() ?? decl.name.clone())}"
+        }
+        _ => return null
+    }
+}
+
+fn operator_tag(op: ast::Operator) String {
+    match op {
+        ast::Operator.Neg => return "neg"
+        ast::Operator.Add => return "add"
+        ast::Operator.Sub => return "sub"
+        ast::Operator.Mul => return "mul"
+        ast::Operator.Div => return "div"
+        ast::Operator.Eq => return "eq"
+        ast::Operator.Lt => return "lt"
+    }
+}
+
+fn record_source(units: []Unit, from: SourceRef) ?diag::Source in units {
+    match from {
+        SourceRef.File => {
+            if usize(from.index) < units.len() {
+                return units[usize(from.index)].src
+            }
+            return null
+        }
+        _ => return null
+    }
+}
+
+fn scalar_fields(fields: []Field) bool {
+    for f in fields {
+        let t: checked::Type = f.type
+        if f.is_indirect || f.c != null || !(t.is_int() || t.is_float() || t == checked::BOOL) {
+            return false
+        }
+    }
+    return true
+}
+
+fn image_fields(m: mut checked::Module, fields: []Field) checked::Run<checked::Field> {
+    var out = List<checked::Field>.new()
+    for f in fields {
+        out->push(checked::Field{ name: m->intern(f.name), type: f.type, .. })
+    }
+    return m->add_fields(out)
+}
+
+// A declaration's namespace in an identity: the anonymous package `A` or a
+// named one, then its module.
+fn image_namespace(src: diag::Source, packages: package::Packages) String {
+    let pkg: ?package::Package = packages.get(src.package)
+    if pkg == null {
+        return "A${identity_part(src.module)}"
+    }
+    return "P${identity_part(pkg.name)}${identity_part(src.module)}"
+}
+
+fn identity_part(s: String) String {
+    return "${s.len()}:${s}"
+}
