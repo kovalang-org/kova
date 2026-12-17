@@ -3,6 +3,157 @@
 import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::diag
+import kova_selfhost::lexer
+
+// Once declarations and bodies have been checked, written qualifiers tell us
+// which imports they name. Code tokens exclude comments and string text but
+// include expressions inside interpolations, even in bodies read late.
+fn used_imports(src: diag::Source, scope: FileScope, modules: Modules, body: u32) Set<u32> {
+    let text: String = src.text[usize(body)..]
+    let tokens: List<lexer::Token> = lexer::code_tokens(text)
+    var used = Set<u32>.new()
+    var prev: lexer::Tag = lexer::Tag.Eof
+    for i, t in tokens {
+        if t.tag == lexer::Tag.Newline {
+            continue
+        }
+        let chained: bool = prev == lexer::Tag.ColonColon
+        prev = t.tag
+        if chained || t.tag != lexer::Tag.Ident {
+            continue
+        }
+        let sep: usize = next_import_token(tokens, i + 1)
+        if tokens[sep].tag != lexer::Tag.ColonColon {
+            continue
+        }
+        let member: usize = next_import_token(tokens, sep + 1)
+        let head: String = text[usize(t.start)..<usize(t.end)]
+        var m: ?u32 = scope.lookup(modules, head)
+        let next: lexer::Token = tokens[member]
+        if next.tag == lexer::Tag.Ident {
+            let name: String = text[usize(next.start)..<usize(next.end)]
+            if tokens[next_import_token(tokens, member + 1)].tag == lexer::Tag.ColonColon {
+                // A whole module path names that module, not an import of
+                // its parent. An unknown prefix can instead be a type path.
+                let path = "${head}::${name}"
+                let full: ?u32 = modules.find(path)
+                if full != null && modules.path(full) == path {
+                    m = full
+                }
+            } else if m == ROOT_MODULE && is_builtin_name(name) {
+                // The bare built-in is what the error's fix writes.
+                continue
+            }
+        }
+        if m != null && scope.imported(m) {
+            used->add(m)
+        }
+    }
+    return used
+}
+
+fn next_import_token(tokens: []lexer::Token, from: usize) usize {
+    var i: usize = from
+    for tokens[i].tag == lexer::Tag.Newline {
+        i += 1
+    }
+    return i
+}
+
+fn check_import_usage(
+    units: []Unit,
+    files: []FileScope,
+    modules: Modules,
+    diags: mut diag::DiagnosticList,
+) {
+    var warnings = diag::DiagnosticList{ .. }
+    for k, u in units {
+        let scope: FileScope = files[k]
+        let last: ?u32 = scope.last_import
+        if last == null || u.src.in_std {
+            continue
+        }
+        let used: Set<u32> = used_imports(u.src, scope, modules, after_import(u.src.text, last))
+        for i in scope.lone_aliases {
+            let imp: ast::Import = u.file.imports[usize(i)]
+            let m: ?u32 = modules.find(imp.path)
+            let alias: ?ast::Name = imp.alias
+            if (
+                m != null
+                && alias != null
+                && scope.imports[usize(m)] == imp.start
+                && used.contains(m)
+            ) {
+                let short: String = imp.last.text(u.src)
+                diags->add(
+                    u.src,
+                    alias.start,
+                    "import-alias",
+                    "an import takes an alias only where two imports share a last name, and no other import here ends in `${short}`, so `${imp.path}` is called `${short}`",
+                    "remove `as ${alias.text(u.src)}`, and write `${short}::` for `${alias.text(u.src)}::`",
+                )
+            }
+        }
+        if scope.imported(ROOT_MODULE) && !used.contains(ROOT_MODULE) {
+            u.unused_std_fix(scope, mut diags)
+        }
+        if has_check_error(diags.items) {
+            continue
+        }
+        for m, at in scope.imports {
+            let bind: ?String = scope.binds[m]
+            if at == null || bind == null || used.contains(u32(m)) {
+                continue
+            }
+            let span: [2]u32 = import_removal(u.src, at, null, [])
+            warnings->add_edit(
+                u.src,
+                at,
+                "unused-import",
+                "this file imports `${modules.path(u32(m))}`, but never uses `${bind}`",
+                "remove this line",
+                List<diag::Piece>.from([diag::Piece{ start: span[0], end: span[1], text: "", .. }]),
+            )
+            warnings.items[warnings.items.len() - 1].warning = true
+        }
+    }
+    // An error anywhere in the package may hide a use. Alias errors also
+    // cancel warnings accumulated for earlier files.
+    if !has_check_error(diags.items) {
+        diags.items->append(own warnings.items)
+    }
+}
+
+fn (u: Unit).unused_std_fix(scope: FileScope, diags: mut diag::DiagnosticList) {
+    let at: ?u32 = scope.imports[usize(ROOT_MODULE)]
+    let bind: ?String = scope.binds[usize(ROOT_MODULE)]
+    if at == null || bind == null {
+        return
+    }
+    let prefix = "${bind}::"
+    var import_line = "import std"
+    for imp in u.file.imports {
+        if imp.start == at && imp.alias != null {
+            import_line = "import std as ${bind}"
+            break
+        }
+    }
+    for d in mut diags.items {
+        let fix: ?String = d.fix
+        if d.file != u.src.name || fix == null {
+            continue
+        }
+        match d.name {
+            "builtin-path", "string-call", "not-built", "foreign-attach" => {}
+            _ => continue
+        }
+        let line: String = u.src.line_text(d.line)
+        let col: usize = usize(d.col - 1)
+        if col <= line.len() && line[col..].starts_with(prefix) {
+            d.fix = "${fix}, and remove `${import_line}`: nothing else in this file uses `${bind}`"
+        }
+    }
+}
 
 // Cross-body edges establish that a private declaration is used. The full
 // usage pass must also account for stand-alone function values and recursion.
