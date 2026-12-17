@@ -76,6 +76,7 @@ pub enum NativeEvent {
         parts: core::VerifiedParts,
     },
     Packed {
+        scope: String,
         spelling: String,
     },
 }
@@ -95,6 +96,7 @@ struct NativeBackend {
 struct ImageBuild {
     out: image::Packet<image::Image>,
     pool: mir::Constants,
+    pack_link: std_assets::PackLink,
     release: bool,
 }
 
@@ -185,7 +187,7 @@ pub fn (w: mut NativePipeline)->written_cleanup(
     let targets: core::CallTargets = w.native->bind_private_targets(w.plan, m)
     w.native->name_cleanups(w.plan)
     var out: ImageBuild = new_image(false)
-    try w.native->emit_cleanups(w.plan, m, targets, step, mut out)
+    try w.native->emit_cleanups(w.plan, m, targets, step, null, mut out)
     return out.out
 }
 
@@ -218,9 +220,6 @@ pub fn (w: mut NativePipeline)->written(
     }
     w.transported->clear()
     w.native->begin_image(settings.record_graphs)
-    if pack != null && w.plan.cleanup_runner() != null {
-        return NativeFault.Refused{ row: STARTUP, reason: "late cleanup with a written pack" }
-    }
     let displays: u32 = u32(w.plan.display.entry_rows().len())
     if pack != null && displays != 0 {
         return NativeFault.Refused{ row: STARTUP, reason: "generated display with a written pack" }
@@ -240,19 +239,11 @@ pub fn (w: mut NativePipeline)->written(
     for i in 0..<displays {
         try w->compile_display(m, settings, targets, i, mut result)
     }
-    var pack_link = std_assets::PackLink.new()
     for row in 0..<count {
         let job: core::PlanEntry = w.plan.entry_rows()[usize(row)]
         let f: checked::Function = planned_function(w.plan, m, job.function)
         if pack != null {
-            let symbol: core::BindingName = w.native.bindings.name(core::BindingSpace.Private, row)
-            let spelling: []u8 = w.native.bindings.text_of(symbol.spelling)
-            let hit: bool = pack_link->request(
-                pack,
-                "kova",
-                spelling,
-                image::spelling_hash(spelling),
-            )
+            let hit: bool = w.native->request_pack(pack, row, mut result.pack_link)
             if hit != (f.pack_flags != null) {
                 return NativeFault.Refused{
                     row: row,
@@ -260,21 +251,16 @@ pub fn (w: mut NativePipeline)->written(
                 }
             }
             if hit {
-                if settings.record_graphs {
-                    w.native.events->push(
-                        NativeEvent.Packed{ spelling: String.over(spelling).clone() },
-                    )
-                }
                 continue
             }
         }
         try w->compile_private(m, settings, targets, row, job, f, mut result)
     }
-    try w.native->emit_cleanups(w.plan, m, targets, null, mut result)
+    try w.native->emit_cleanups(w.plan, m, targets, null, pack, mut result)
     let constants_start: usize = result.out.rows.fragments().len()
     result.pool.fragments(mut result.out)
     if pack != null {
-        let finished: !image::WireError = pack_link->finish_packet(
+        let finished: !image::WireError = result.pack_link->finish_packet(
             pack,
             constants_start,
             mut result.out,
@@ -445,6 +431,7 @@ fn new_image(release: bool) ImageBuild {
     return ImageBuild{
         out: image::Packet<image::Image>.new(image::Image.new()),
         pool: mir::Constants.new(abi::X86Fixup.Abs64.tag()),
+        pack_link: std_assets::PackLink.new(),
         release: release,
     }
 }
@@ -516,6 +503,28 @@ fn (b: mut NativeBackend)->bind_private(p: core::Plan, name: []u8, shape: u32, r
     let id: u32 = b.inputs.shapes->copy_shape(p.shapes, physical)
     b.inputs.entries->put(row, id)
     b.bindings->add(core::BindingSpace.Private, "kova", name)
+}
+
+/// A hit queues the definition and lets the pack supply its relocation
+/// closure. Record the same qualified name whether it is a body or a recipe.
+fn (b: mut NativeBackend)->request_pack(
+    pack: std_assets::Pack,
+    row: u32,
+    link: mut std_assets::PackLink,
+) bool {
+    let name: core::BindingName = b.bindings.name(core::BindingSpace.Private, row)
+    let scope: []u8 = b.bindings.text_of(name.scope)
+    let spelling: []u8 = b.bindings.text_of(name.spelling)
+    let hit: bool = link->request(pack, scope, spelling, image::spelling_hash(spelling))
+    if hit && b.record_graphs {
+        b.events->push(
+            NativeEvent.Packed{
+                scope: String.over(scope).clone(),
+                spelling: String.over(spelling).clone(),
+            },
+        )
+    }
+    return hit
 }
 
 fn (b: mut NativeBackend)->emit_startup(

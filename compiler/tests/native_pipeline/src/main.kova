@@ -75,7 +75,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         start = 2
     }
     if args.len() <= start || (args[1] != "receipt" && args[1] != "build") {
-        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, blockers:[STEP=]DIR, witness:NAME=DIR, recipes:DIR, list-memory:DIR, cleanup:STEP=DIR, transport:DIR or refuse:REASON:DIR)")
+        panic("usage: native_pipeline (receipt|build) [--pack PACK STD_DIR] CAPTURE_DIR... (receipt also accepts startup:DIR, blockers:[STEP=]DIR, witness:NAME=DIR, recipes:DIR, list-memory:DIR, cleanup:STEP=DIR, pack-cleanup:DIR, transport:DIR or refuse:REASON:DIR)")
     }
     let receipt: bool = args[1] == "receipt"
     let installed: ?std_assets::Pack
@@ -91,6 +91,7 @@ fn run(args: []String, io: std::Io) !std::IoError {
         let witness: bool = receipt && arg.starts_with("witness:")
         let recipes: bool = receipt && arg.starts_with("recipes:")
         let list_memory: bool = receipt && arg.starts_with("list-memory:")
+        let pack_cleanup: bool = receipt && arg.starts_with("pack-cleanup:")
         let blockers: bool = witness || (receipt && arg.starts_with("blockers:"))
         let census: ?std::Cut
         if witness {
@@ -130,6 +131,8 @@ fn run(args: []String, io: std::Io) !std::IoError {
             dir = census.after
         } else if blockers {
             dir = arg["blockers:".len()..]
+        } else if pack_cleanup {
+            dir = arg["pack-cleanup:".len()..]
         } else if recipes {
             dir = arg["recipes:".len()..]
         } else if list_memory {
@@ -175,6 +178,9 @@ fn run(args: []String, io: std::Io) !std::IoError {
             panic("${dir}: expected no pack or only a written pack")
         }
         let pack_open: bool = forms == std_assets::Opened.Written
+        if pack_cleanup && !pack_open {
+            panic("pack-cleanup requires a capture with the written pack")
+        }
         if pack_open && cleanup != null {
             panic("${dir}: cleanup projection needs a capture without a pack")
         }
@@ -319,7 +325,15 @@ fn run(args: []String, io: std::Io) !std::IoError {
             )
             continue
         }
-        let requests: usize = try audit(dir, w, module, settings.plan.dev_operators, pack_open, io)
+        let requests: usize = try audit(
+            dir,
+            w,
+            module,
+            settings.plan.dev_operators,
+            pack_open,
+            pack_cleanup,
+            io,
+        )
         let expected: String = try load("${dir}/fragments-0.kfr", io)
         let first: ?usize = difference(got, expected)
         if first != null || n == 0 {
@@ -329,16 +343,36 @@ fn run(args: []String, io: std::Io) !std::IoError {
             panic("${dir}: the order witness must compare at least two fragments")
         }
         if (
-            difference(got, altered(got, n, 0)) != 0
+            difference(got, altered(got, null, 0)) != 0
             || difference(got, altered(got, n - 1, null)) != n - 1
         ) {
             panic("${dir}: receipt accepted a reordered or deleted fragment")
         }
+        let copied: usize
         if pack_open {
-            try pack_order(dir, got, requests, io)
+            copied = try pack_order(dir, got, requests, io)
+        } else {
+            copied = 0
+        }
+        if pack_cleanup {
+            try check_cleanup_fragments(dir, got, io)
+            var unrecorded: kova_selfhost::NativeSettings = settings
+            unrecorded.record_graphs = false
+            let silent: image::Packet<image::Image>!kova_selfhost::NativeFault = w->written(
+                module,
+                unrecorded,
+                installed,
+            )
+            if silent.error != null {
+                panic("${dir}: image without graph recording refused: ${silent.error}")
+            }
+            if w.event_rows().len() != 0 || difference(silent, expected) != null {
+                panic("${dir}: disabling graph recording changed the image or left events")
+            }
+            try stdout::print("${dir}: same ordered KFR with graph recording disabled\n", io)
         }
         try stdout::print(
-            "${dir}: ${n} expected, 0 equal, ${n} matched with recorded checked inputs, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
+            "${dir}: ${n} expected, 0 equal, ${n - copied} Kova-emitted matches with recorded checked inputs, ${copied} pack copy matches, 0 skipped, 0 unmatched; reorder/delete controls rejected\n",
             io,
         )
     }
@@ -404,7 +438,7 @@ fn pack_order(
     got: image::Packet<image::Image>,
     requests: usize,
     io: std::Io,
-) !std::IoError {
+) usize!std::IoError {
     let fragments: []image::Fragment = got.rows.fragments()
     var first: usize = 0
     for first < fragments.len() && !fragments[first].from_pack {
@@ -412,6 +446,11 @@ fn pack_order(
     }
     if first == 0 || fragments.len() - first <= requests {
         panic("${dir}: expected emitted constants and transitive packed fragments")
+    }
+    for f in fragments[first..] {
+        if !f.from_pack {
+            panic("${dir}: a locally emitted fragment follows a pack copy")
+        }
     }
     let constant: image::Linkage = got.rows.symbols(fragments[first - 1])[0].linkage
     match constant {
@@ -423,8 +462,8 @@ fn pack_order(
         _ => panic("${dir}: no constant before the packed tail")
     }
     if (
-        difference(got, altered(got, fragments.len(), first - 1)) != first - 1
-        || difference(got, altered(got, fragments.len(), first)) != first
+        difference(got, altered(got, null, first - 1)) != first - 1
+        || difference(got, altered(got, null, first)) != first
     ) {
         panic("${dir}: accepted a swap across the constant/pack boundary or within the packed run")
     }
@@ -432,6 +471,7 @@ fn pack_order(
         "${dir}: ${fragments.len() - first} packed fragments after emitted constants; boundary and pack swaps rejected\n",
         io,
     )
+    return fragments.len() - first
 }
 
 /// Compare each row as bytes in image order, including imports, fixups, and
@@ -440,21 +480,21 @@ fn difference(got: image::Packet<image::Image>, file: []u8) ?usize {
     if file.len() < 8 || file[0..<4] != KFR_MAGIC.bytes() {
         return 0
     }
-    let opened: image::Packet<image::Image>!image::WireError = image::decode_fragment_run(
-        file.clone(),
-        4,
-    )
-    if opened.error != null {
-        return 0
-    }
-    let want: image::Packet<image::Image> = own opened
-    for i in 0..<want.rows.fragments().len() {
-        if i >= got.rows.fragments().len() || encoded(got, i) != encoded(want, i) {
+    let count: usize = usize(u32.from_little_endian(file[4..<8]))
+    let n: usize = got.rows.fragments().len()
+    var at: usize = 8
+    for i in 0..<count {
+        if i >= n {
             return i
         }
+        let row: List<u8> = encoded(got, i)
+        if row.len() > file.len() - at || file[at..<(at + row.len())] != row {
+            return i
+        }
+        at += row.len()
     }
-    if want.rows.fragments().len() != got.rows.fragments().len() {
-        return want.rows.fragments().len()
+    if count != n || at != file.len() {
+        return count
     }
     return null
 }
@@ -467,10 +507,18 @@ fn encoded(packet: image::Packet<image::Image>, row: usize) List<u8> {
     return written
 }
 
-fn altered(packet: image::Packet<image::Image>, n: usize, swap: ?usize) List<u8> {
+fn altered(packet: image::Packet<image::Image>, omit: ?usize, swap: ?usize) List<u8> {
+    let n: usize = packet.rows.fragments().len()
     var bytes: List<u8> = KFR_MAGIC.bytes().clone()
-    bytes->append(u32.to_little_endian(u32(n)))
+    var count: usize = n
+    if omit != null {
+        count -= 1
+    }
+    bytes->append(u32.to_little_endian(u32(count)))
     for i in 0..<n {
+        if i == omit {
+            continue
+        }
         var row: usize = i
         if swap != null {
             if i == swap {

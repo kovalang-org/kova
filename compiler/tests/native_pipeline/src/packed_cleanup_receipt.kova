@@ -1,0 +1,152 @@
+//! Require both sources of cleanup in the same image: two local steps and
+//! two packed definitions. Neither origin can stand in for the other.
+
+import std
+import std::hex
+import std::stdout
+import kova_selfhost::core
+import kova_selfhost::image
+
+const LOCAL_STEPS: [2]String = ["drop.value.12:NA0:4:Pair0:", "drop.value.15:NA0:7:Counter0:"]
+const PACKED_STEPS: [2]String = ["run", "push"]
+
+fn check_cleanup_tape(
+    dir: String,
+    actual: AuditTape,
+    text: String,
+    binary: []u8,
+    io: std::Io,
+) !std::IoError {
+    for name in LOCAL_STEPS {
+        let key: String = "\t${hex::encode(core::CLEANUP_SCOPE)}:${hex::encode(name)}\t"
+        var first: ?usize = null
+        var count: usize = 0
+        for i, row in actual.lines {
+            if row.graph && row.text.contains(key) {
+                if first == null {
+                    first = i
+                } else if i != first + count {
+                    panic("${dir}: noncontiguous graph stages for ${name}")
+                }
+                count += 1
+            }
+        }
+        if first == null {
+            panic("${dir}: ${name} did not produce a cleanup graph")
+        }
+        if !actual.rejects_deletion(text, binary, first, first + count) {
+            panic("${dir}: accepted paired TSV/CGI3 deletion of ${name}")
+        }
+    }
+    for name in PACKED_STEPS {
+        let suffix: String = "(${core::quoted(core::CLEANUP_SCOPE)},${core::quoted(name)})"
+        var found: ?usize = null
+        for i, row in actual.lines {
+            if row.text.starts_with("packed\t") && row.text.ends_with(suffix) {
+                if found != null {
+                    panic("${dir}: duplicate pack request for ${name}")
+                }
+                found = i
+            }
+        }
+        if found == null || !actual.rejects_deletion(text, binary, found, found + 1) {
+            panic("${dir}: missing or deletable pack request for ${name}")
+        }
+    }
+    try stdout::print(
+        "${dir}: local cleanup TSV/CGI3 deletions and packed request deletions rejected\n",
+        io,
+    )
+}
+
+/// The full tape already matched. Delete the same ordinal interval in both
+/// files, renumbering the rest so the control does not just test framing.
+fn (actual: AuditTape).rejects_deletion(
+    text: String,
+    binary: []u8,
+    start: usize,
+    stop: usize,
+) bool {
+    let removed: usize = stop - start
+    var edited: String = ""
+    for i, line in text.lines() {
+        if i < start + 2 || line == "end\t1" {
+            edited->append("${line}\n")
+        } else if i < stop + 2 {
+            continue
+        } else if line.starts_with("end-lane\t") {
+            edited->append("end-lane\t0\t${actual.lines.len() - removed}\n")
+        } else {
+            let kind: ?std::Cut = line.cut("\t0\t")
+            if kind == null {
+                panic("missing audit row lane")
+            }
+            let row: ?std::Cut = kind.after.cut("\t")
+            if row == null {
+                panic("missing audit row columns")
+            }
+            edited->append("${kind.before}\t0\t${i - 2 - removed}\t${row.after}\n")
+        }
+    }
+    let head: usize = 8 + usize(u32.from_little_endian(binary[4..<8]))
+    var frames: List<u8> = binary[..<head].clone()
+    var at: usize = head
+    for at < binary.len() - 4 {
+        let end: usize = at + 4 + usize(u32.from_little_endian(binary[at..<(at + 4)]))
+        let row: usize = usize(u32.from_little_endian(binary[(at + 8)..<(at + 12)]))
+        if row < start {
+            frames->append(binary[at..<end])
+        } else if row >= stop {
+            frames->append(binary[at..<(at + 8)])
+            frames->append(u32.to_little_endian(u32(row - removed)))
+            frames->append(binary[(at + 12)..<end])
+        }
+        at = end
+    }
+    frames->append(binary[at..])
+    return actual.compare(edited, frames) != null
+}
+
+fn check_cleanup_fragments(
+    dir: String,
+    got: image::Packet<image::Image>,
+    io: std::Io,
+) !std::IoError {
+    for name in LOCAL_STEPS {
+        try require_cleanup_fragment(dir, got, name, false, io)
+    }
+    for name in PACKED_STEPS {
+        try require_cleanup_fragment(dir, got, name, true, io)
+    }
+}
+
+fn require_cleanup_fragment(
+    dir: String,
+    got: image::Packet<image::Image>,
+    name: String,
+    from_pack: bool,
+    io: std::Io,
+) !std::IoError {
+    let key: String = "${core::CLEANUP_SCOPE}\t${name}"
+    var found: ?usize = null
+    for i, fragment in got.rows.fragments() {
+        if definition(got.rows, fragment, got.pool()) == key {
+            if found != null || fragment.from_pack != from_pack {
+                panic("${dir}: duplicate or wrong origin for ${key}")
+            }
+            found = i
+        }
+    }
+    // The ordered KFR already matched; re-encoding it with one row omitted
+    // deletes that reference fragment and fixes the header's row count.
+    if found == null || difference(got, altered(got, found, null)) != found {
+        panic("${dir}: missing or deletable fragment ${key}")
+    }
+    let origin: String
+    if from_pack {
+        origin = "pack copy"
+    } else {
+        origin = "Kova-emitted"
+    }
+    try stdout::print("${dir}: ${key}: ${origin} byte match; KFR deletion rejected\n", io)
+}
