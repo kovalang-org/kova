@@ -84,3 +84,14 @@ for name in rebuild_key closure/rebuild_key signed_key visit; do
   controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" HASH_DEV_ONE HASH_RELEASE_ONE
 done
 ```
+
+`input/callable_views.kova` requires fresh record view homes for a direct and an indirect call from `call_view`. The record contains a nested String owner, an optional String descriptor, a tagged scalar and an aligned plain record. `call_item` binds an indexed item as a detached view before passing it on, so both the binding and the argument must use field-wise installation. The named adapter borrows the offered record into a separate home, clearing the capacities of its nonoptional String fields. It drops the offered record after the call, not the view. `bare_owner` and `call_owner` check the bare and scoped paths that deliver the original owner. The required rows compare without recorded Plan rows and refuse paired deletion in both modes:
+
+```sh
+source=compiler/tests/lower_slice/input/callable_views.kova
+for name in call_view call_item call_owner bare_owner; do
+  controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness "$source" "$name" VIEWS_DEV_ONE VIEWS_RELEASE_ONE
+done
+controls.py LOWER_SLICE STD_PREFIX STD_DIR --delete-witness - \
+  'core closure/a34:F1:R3:own2:NA0:7:Message0:B5:usize.FA0:MA0:7:Message7:inspect' VIEWS_DEV_ONE VIEWS_RELEASE_ONE
+```

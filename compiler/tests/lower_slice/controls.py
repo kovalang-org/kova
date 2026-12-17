@@ -59,7 +59,7 @@ def witness_row(tape, source, witness):
         lexical = witness.startswith("closure/")
         name = witness.removeprefix("closure/")
         receiver = rb"(?:\([^\n]*\)(?:\.|->)|[A-Za-z_]\w*(?:<[^\n]+>)?\.)?"
-        pattern = rb"\bfn " + receiver + re.escape(name.encode()) + rb"\("
+        pattern = rb"\bfn " + receiver + re.escape(name.encode()) + rb"(?:<[^>\n]+>)?\("
         text = source.read_bytes()
         spans = {str(match.start()) for match in re.finditer(pattern, text)}
         test_pattern = rb'\btest "' + re.escape(name.encode()) + rb'"'

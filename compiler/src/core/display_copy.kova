@@ -1,5 +1,5 @@
-//! A written formatter either borrows the displayed address or takes its
-//! own receiver. Copy views of owning records install each field as a view.
+//! A copy view has its own home but no ownership duty. Formatters and
+//! callable operands use the same typed installation for it.
 
 import kova_selfhost::checked
 
@@ -32,54 +32,59 @@ fn (w: mut BodyLowering)->display_operand(
                 return Form.Display.unsupported()
             }
             // The incoming address belongs to the caller, not to the formal.
-            let extent: Extent = layout.display_extent()
+            let extent: Extent = layout.as_extent()
             let dest = Layout.Object{ extent: extent }
             let home: ValueId = w->reserve(formal, dest)
-            let copy = DisplayCopy{ dest: home, source: source }
-            try w->install_display_view(m, plan, formal, layout, copy)
+            let copy = ViewCopy{ dest: home, source: source }
+            try w->install_copy_view(m, formal, layout, copy)
             return home
         }
         _ => return Form.Display.unsupported()
     }
 }
 
-struct DisplayCopy {
+struct ViewCopy {
     dest: ValueId,
     source: ValueId,
 }
 
-struct DisplayCopyFields {
-    copy: DisplayCopy,
+struct ViewCopyFields {
+    copy: ViewCopy,
     fields: checked::Run<checked::Field>,
     end: u64 = 0,
 }
 
 /// Descend only into copy views whose owners need normalization. Plain
 /// records, slice descriptors and enum payloads keep their typed copy.
-fn (w: mut BodyLowering)->install_display_view(
+fn (w: mut BodyLowering)->install_copy_view(
     m: checked::Module,
-    plan: Plan,
     ty: checked::ValueType,
     layout: ValueLayout,
-    copy: DisplayCopy,
+    copy: ViewCopy,
 ) !LowerFault {
-    var pending = List<DisplayCopyFields>.new()
-    try w->display_view_member(m, plan, ty, layout, copy, mut pending)
+    // A written body already has the image extents. Standalone display
+    // entries realise just the type they install.
+    let named: ?u32 = ty.source.base().named_index()
+    if named != null {
+        w.types.plan->realize(m, named)
+    }
+    var pending = List<ViewCopyFields>.new()
+    try w->install_view_member(m, ty, layout, copy, mut pending)
     for let head = pending->pop() {
         let field: checked::Field = m.field_run(head.fields)[0]
-        let extent: ?checked::Layout!PlanFault = plan.field_extent(m, field)
+        let extent: ?checked::Layout!PlanFault = w.types.plan.field_extent(m, field)
         let view = checked::ValueType{ source: field.type, mode: checked::Mode.ReadView }
-        let held: ?ValueLayout!PlanFault = plan.value_layout(m, view)
+        let held: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, view)
         if extent.error != null || held.error != null || extent == null || held == null {
             return LowerFault.BadPlan
         }
         if field.indirect_ || extent != held.extent() {
-            return Form.Display.unsupported()
+            return Form.CopyViewInstall.unsupported()
         }
         let offset: u64 = align_to(head.end, extent.align)
         if head.fields.count > 1 {
             pending->push(
-                DisplayCopyFields{
+                ViewCopyFields{
                     copy: head.copy,
                     fields: checked::Run<checked::Field>{
                         start: head.fields.start + 1,
@@ -91,69 +96,76 @@ fn (w: mut BodyLowering)->install_display_view(
         }
         let from: ValueId = w->item_address(head.copy.source, u32(offset))
         let to: ValueId = w->item_address(head.copy.dest, u32(offset))
-        try w->display_view_member(
-            m,
-            plan,
-            view,
-            held,
-            DisplayCopy{ dest: to, source: from },
-            mut pending,
-        )
+        try w->install_view_member(m, view, held, ViewCopy{ dest: to, source: from }, mut pending)
     }
 }
 
-fn (w: mut BodyLowering)->display_view_member(
+fn (w: mut BodyLowering)->install_view_member(
     m: checked::Module,
-    plan: Plan,
     ty: checked::ValueType,
     layout: ValueLayout,
-    copy: DisplayCopy,
-    pending: mut List<DisplayCopyFields>,
+    copy: ViewCopy,
+    pending: mut List<ViewCopyFields>,
 ) !LowerFault {
-    let shape: ValueShape!PlanFault = plan.value_shape(m, ty)
-    if shape.error != null {
-        return LowerFault.BadPlan
-    }
-    match shape {
-        ValueShape.CopyView => {
-            let decl: ?checked::TypeDecl = declaration(m, ty.source)
-            if decl == null {
-                return LowerFault.BadPlan
-            }
-            if decl.variants == null && decl.needs_drop {
-                if decl.fields.count != 0 {
-                    pending->push(DisplayCopyFields{ copy: copy, fields: decl.fields, .. })
-                }
-                return
-            }
+    let fields: ?checked::Run<checked::Field> = owner_view_fields(m, ty)
+    if fields != null {
+        if fields.count != 0 {
+            pending->push(ViewCopyFields{ copy: copy, fields: fields, .. })
         }
-        ValueShape.String => {
-            let dest = Layout.Object{ extent: layout.display_extent() }
-            try w->install(m, ty, dest, copy.dest, Repr.Place{ address: copy.source })
-            return
-        }
-        _ => {}
+        return
     }
-    try w->copy_display_storage(m, plan, ty, layout, copy)
+    if ty.source == checked::STRING {
+        if ty.mode == checked::Mode.Value {
+            w->copy_bytes(copy.dest, copy.source, layout.as_extent())
+        } else {
+            w->install_string_view(copy.dest, copy.source)
+        }
+        return
+    }
+    try w->copy_view_storage(m, ty, layout, copy)
+}
+
+/// Owner-bearing records that the checker represents by a detached view.
+/// An addressed record or a wrapper is not a field-wise view install.
+fn owner_view_fields(m: checked::Module, ty: checked::ValueType) ?checked::Run<checked::Field> {
+    if ty.mode != checked::Mode.ReadView && ty.mode != checked::Mode.WriteView {
+        return null
+    }
+    if ty.source.is_optional() || ty.source.is_union() {
+        return null
+    }
+    let decl: ?checked::TypeDecl = declaration(m, ty.source)
+    if decl == null || !decl.copies_view || !decl.needs_drop || decl.variants != null {
+        return null
+    }
+    return decl.fields
+}
+
+/// The non-plain, by-copy operands this installation supports. Optional
+/// conversions and addressed operands use their own transfer rules.
+fn copy_view_operand(m: checked::Module, ty: checked::ValueType) bool {
+    return (
+        ty.mode == checked::Mode.ReadView
+        && (ty.source == checked::STRING || owner_view_fields(m, ty) != null)
+    )
 }
 
 /// Copy payload bytes before their presence tags, without testing the tags.
 /// Optional storage uses the stored layout of its payload, not another
 /// field-by-field view installation (even for an optional String).
-fn (w: mut BodyLowering)->copy_display_storage(
+fn (w: mut BodyLowering)->copy_view_storage(
     m: checked::Module,
-    plan: Plan,
     ty: checked::ValueType,
     layout: ValueLayout,
-    copy: DisplayCopy,
+    copy: ViewCopy,
 ) !LowerFault {
     var at: checked::ValueType = ty
     var held: ValueLayout = layout
     var tags = List<u32>.new()
     for at.source.is_optional() && held.extent().size <= u64(INLINE_BYTES) {
         let payload = checked::ValueType{ source: at.source.item(), mode: at.mode }
-        let niche: Niche!PlanFault = plan.niche(m, payload)
-        let item: ?ValueLayout!PlanFault = plan.value_layout(m, payload)
+        let niche: Niche!PlanFault = w.types.plan.niche(m, payload)
+        let item: ?ValueLayout!PlanFault = w.types.plan.value_layout(m, payload)
         if niche.error != null || item.error != null || item == null {
             return LowerFault.BadPlan
         }
@@ -166,7 +178,7 @@ fn (w: mut BodyLowering)->copy_display_storage(
         at = payload
         held = item
     }
-    let extent: Extent = held.display_extent()
+    let extent: Extent = held.as_extent()
     match held {
         ValueLayout.Unit => {}
         ValueLayout.Lane => w->copy_lane(copy.dest, copy.source, 0, held.lane)
@@ -177,14 +189,22 @@ fn (w: mut BodyLowering)->copy_display_storage(
                 try w->copy_object(m, copy.dest, copy.source, at.source, extent)
             }
         }
-        _ => return Form.Display.unsupported()
+        _ => return Form.CopyViewInstall.unsupported()
     }
     for let offset = tags->pop() {
         w->copy_lane(copy.dest, copy.source, offset, Lane.Bool)
     }
 }
 
-fn (layout: ValueLayout).display_extent() Extent {
+/// A String view borrows the bytes, not their allocation.
+fn (w: mut BodyLowering)->install_string_view(dest: ValueId, source: ValueId) {
+    w->copy_bytes(dest, source, Extent{ size: STRING_CAP_OFFSET, alignment: 8 })
+    let zero: ValueId = w.graph->emit(WORD, Op.Iconst{ bits: 0 })
+    let capacity: ValueId = w->item_address(dest, STRING_CAP_OFFSET)
+    w->write(capacity, zero)
+}
+
+fn (layout: ValueLayout).as_extent() Extent {
     let bytes: checked::Layout = layout.extent()
     return Extent{ size: u32(bytes.size), alignment: u32(bytes.align) }
 }
