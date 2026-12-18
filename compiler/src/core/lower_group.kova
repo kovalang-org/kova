@@ -1,5 +1,5 @@
 // A group opens before its body and uses the checked edge actions to join
-// or cancel it. Task outlines and fallible joins are not lowered here.
+// or cancel it. Fallible joins are not lowered here.
 
 import kova_selfhost::checked
 
@@ -13,13 +13,14 @@ fn (w: mut BodyLowering)->open_group(
     limit: ValueId,
     plan: BodyPlan,
 ) !LowerFault {
+    let backing: ValueId = w->group_backing(cap)
     let home: ValueId = try w.group_home(group.local)
     let is_io: ValueId = w.graph->emit(Lane.Bool, Op.Iconst{ bits: u64(!group.cpu) })
     let site: ValueId = w->pointer_site(m.bodies, plan, group.loc)
     let handle: ?ValueId = w->runtime_value(
         Lane.Ptr,
         runtime("cpu_group_open"),
-        [cap, limit, is_io, site],
+        [backing, limit, is_io, site],
     )
     if handle == null {
         return LowerFault.BadPlan
@@ -70,30 +71,10 @@ fn (w: mut BodyLowering)->group_cleanup(action: checked::Action) !LowerFault {
     }
 }
 
-// The group-open runtime takes the capability's record, not its witness
-// table. Plan still scans the whole erasure, as Zig does, so the table's
-// entries are planned; the cold route refuses them until witness tables are
-// emitted (`cold_image_gap`). Zig also builds the pair and reads its
-// data word; this lowering passes the record directly, so its pre-opt
-// graph differs until interface pairs are lowered here.
-fn group_capability(m: checked::Module, group: checked::Group) ?checked::ExprId {
-    let cap: checked::Expr = m.bodies.expr(group.cap)
-    match cap.kind {
-        checked::ExprKind.Dyn => {
-            let operand: checked::ExprId = cap.kind.operand
-            let row: ?checked::TypeDecl = m.declaration(m.bodies.expr(operand).type)
-            if row == null || row.fields.count != 2 {
-                return null
-            }
-            let name: []u8 = m.text(row.name)
-            if (
-                (group.cpu && name == "std::Cpu".bytes())
-                || (!group.cpu && name == "std::Io".bytes())
-            ) {
-                return operand
-            }
-        }
-        _ => {}
-    }
-    return null
+// The group-open runtime takes the capability's record: the data word of
+// its interface pair, read after the limit (Zig `group`).
+fn (w: mut BodyLowering)->group_backing(pair: ValueId) ValueId {
+    let backing: ValueId = w->read(Lane.Ptr, pair)
+    w.graph->expose(backing)
+    return backing
 }

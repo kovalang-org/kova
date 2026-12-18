@@ -13,6 +13,9 @@ struct PlanTasks {
     arguments: List<PlanTaskArgument> = List<PlanTaskArgument>.new(),
     bindings: List<PlanTaskBinding> = List<PlanTaskBinding>.new(),
     slots: List<u32> = List<u32>.new(),
+    // Interface receivers of a spawn's call held as a detached copy, which
+    // the next pass may reuse: each record keeps a copy of its own.
+    detached: List<TaskSite> = List<TaskSite>.new(),
 }
 
 fn (t: mut PlanTasks)->clear() {
@@ -20,6 +23,29 @@ fn (t: mut PlanTasks)->clear() {
     t.arguments->clear()
     t.bindings->clear()
     t.slots->clear()
+    t.detached->clear()
+}
+
+struct TaskSite implements std::Equality {
+    function: u32,
+    lexical: ?u32,
+    site: checked::OccId,
+}
+
+fn task_detached(sites: []TaskSite, site: TaskSite) bool {
+    for row in sites {
+        if row == site {
+            return true
+        }
+    }
+    return false
+}
+
+// The record's own copy of a detached interface receiver: its type and
+// offset (Zig `Transport.receiver`).
+struct TaskReceiver {
+    type: checked::ValueType,
+    offset: u32,
 }
 
 struct PlannedTask {
@@ -46,6 +72,7 @@ struct PlanTaskArgument {
     stored: checked::ValueType,
     offset: u32,
     discard: bool,
+    receiver: ?TaskReceiver = null,
 }
 
 struct PlanTaskBinding {
@@ -259,6 +286,7 @@ fn (p: mut Plan)->plan_task(
         }
         let arg: PlanTaskArgument = try p.task_value(
             m,
+            s,
             formal,
             captures[usize(k)],
             k,
@@ -309,6 +337,7 @@ fn (p: mut Plan)->plan_task(
 
 fn (p: Plan).task_value(
     m: checked::Module,
+    s: Scanned,
     formal: checked::ValueType,
     cap: checked::Capture,
     ordinal: u32,
@@ -335,13 +364,10 @@ fn (p: Plan).task_value(
     var stored: checked::ValueType = formal
     var discard: bool = false
     match cap.action {
+        // The checker narrows only a capability, which the record holds as
+        // its address (Zig `capability.implementor`).
         checked::CaptureAction.Narrow => {
-            let named: ?u32 = formal.source.named_index()
-            if repr != ValueLayout.Address || named == null {
-                return p.unported(PlanForm.Task)
-            }
-            let name: []u8 = m.text((try p.type_row(m, named)).name)
-            if name != "std::Io".bytes() && name != "std::Cpu".bytes() {
+            if repr != ValueLayout.Address {
                 return p.unported(PlanForm.Task)
             }
         }
@@ -373,12 +399,41 @@ fn (p: Plan).task_value(
         return p.unported(PlanForm.Task)
     }
     let offset: u32 = layout->field(held.extent())
+    let receiver: ?TaskReceiver
+    let site = TaskSite{ function: s.function, lexical: s.lexical, site: operand }
+    if task_detached(p.tasks.detached[0..], site) {
+        let action: checked::CaptureAction = cap.action
+        if (
+            (action != checked::CaptureAction.Forward && action != checked::CaptureAction.Snapshot)
+            || !try p.interface_pair(m, formal)
+        ) {
+            return p.unported(PlanForm.Task)
+        }
+        let rows: checked::FactRows = m.bodies.fact_rows()
+        let data: ?checked::ValueType = at_type(
+            rows,
+            s.facts,
+            checked::OccId{ index: operand.index + 1 },
+        )
+        if data == null {
+            return p.bad()
+        }
+        let copy = checked::ValueType{ source: data.source, .. }
+        let bytes: ?ValueLayout = try p.value_layout(m, copy)
+        if bytes == null {
+            return p.unported(PlanForm.Task)
+        }
+        receiver = TaskReceiver{ type: copy, offset: layout->field(bytes.extent()) }
+    } else {
+        receiver = null
+    }
     return PlanTaskArgument{
         capture: cap,
         formal: formal,
         stored: stored,
         offset: offset,
         discard: discard,
+        receiver: receiver,
     }
 }
 
