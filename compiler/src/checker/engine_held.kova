@@ -3,8 +3,73 @@ import kova_selfhost::ast
 import kova_selfhost::checked
 
 // zig: held.zig:holdStmt
-pub fn (c: mut Engine)->engine_hold_stmt(_: ast::Hold) ?checked::Stmt!BodyError {
-    return c->unported("zig:held.zig:holdStmt")
+pub fn (c: mut Engine)->engine_hold_stmt(h: ast::Hold) ?checked::Stmt!BodyError {
+    let value: ?checked::ExprId = try c->engine_hold_value(h)
+    let t: checked::Type
+    if value != null {
+        t = c.out.expr(value).type
+    } else {
+        t = checked::ERR
+    }
+    if h.body.stmts.count == 0 {
+        let fix: String = try c->engine_empty_fix(h, t)
+        c->engine_report(
+            h.start,
+            "hold-empty",
+            "this `hold` has an empty block, so it lets go of its value as soon as it holds it",
+            own fix,
+        )
+    }
+    let outer: usize = c.ctx.block_start
+    c.ctx.block_start = c.rows.locals.rows.len()
+    let result: ?checked::Stmt!BodyError = c->engine_hold_scoped(h, value, t)
+    c.ctx.block_start = outer
+    if result.error != null {
+        return result.error
+    }
+    return result
+}
+
+fn (c: mut Engine)->engine_hold_scoped(
+    h: ast::Hold,
+    value: ?checked::ExprId,
+    t: checked::Type,
+) ?checked::Stmt!BodyError {
+    let scope: usize = c.ctx.block_start
+    let notes: usize = c.rows.notes.rows.len()
+    let i = u32(scope)
+    let name: diag::Spelling = c.src->synthesize_spelling("${i}hold")
+    let held: checked::Text = c.out->intern(c.engine_source(h.value))
+    try c->engine_append_local(
+        EngineLocal{
+            local: c.out.next_local(),
+            name: name,
+            type: t,
+            start: h.start,
+            line: c.src.line_col(h.start).line,
+            in_unreachable_code: c.ctx.unreachable_code,
+            reads: 1,
+            hidden: true,
+            block_start: scope,
+            hold_: held,
+            open: true,
+            ..
+        },
+    )
+    var out = List<checked::Stmt>.new()
+    out->push(checked::Stmt.Local{ local: i, value: value })
+    try c->engine_statements(h.body.stmts, mut out)
+    try c->engine_unfinished(scope, h.body.end, EngineWriterExit.End)
+    try c->engine_close_scope(scope)
+    var local: EngineLocal = c.rows.locals.rows[scope]
+    local.open = false
+    c.rows.locals->put(i, local)
+    c.rows.notes.rows->keep_first(notes)
+    if value == null {
+        return null
+    }
+    let rows: checked::Run<checked::Stmt> = c.out->add_stmts(out)
+    return checked::Stmt.Block{ stmts: rows, end: c.engine_loc(h.body.end) }
 }
 
 // zig: held.zig:emptyFix
@@ -13,8 +78,79 @@ pub fn (c: mut Engine)->engine_empty_fix(_: ast::Hold, _: checked::Type) String!
 }
 
 // zig: held.zig:holdValue
-pub fn (c: mut Engine)->engine_hold_value(_: ast::Hold) ?checked::ExprId!BodyError {
-    return c->unported("zig:held.zig:holdValue")
+pub fn (c: mut Engine)->engine_hold_value(h: ast::Hold) ?checked::ExprId!BodyError {
+    let x: ast::ExprRef = h.value.strip_parens(c.file.arena)
+    let k: ast::ExprKind = c.file.arena.expr(x).kind
+    match k {
+        ast::ExprKind.Name => {
+            let i: ?u32 = c.engine_find_local(c.src.spelling(k.text))
+            if i != null {
+                return try c->engine_held_local(h, i)
+            }
+        }
+        ast::ExprKind.Try => {
+            let inner: ast::ExprRef = k.value.strip_parens(c.file.arena)
+            let kind: ast::ExprKind = c.file.arena.expr(inner).kind
+            match kind {
+                ast::ExprKind.Name => {
+                    let i: ?u32 = c.engine_find_local(c.src.spelling(kind.text))
+                    if i != null {
+                        let l: EngineLocal = c.rows.locals.rows[usize(i)]
+                        if (
+                            l.param == null
+                            && l.type != checked::ERR
+                            && l.type.is_union()
+                            && try c->engine_holds_held_only(l.type.union_value())
+                        ) {
+                            return try c->engine_held_local(h, i)
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    let start: u32 = c.file.arena.expr(h.value).start
+    let end: u32 = c.file.arena.expr(h.value).end
+    let sink = EngineSink{
+        into: c.out->intern("into the `hold`"),
+        span: checked::Span{ start: h.start, end: end },
+        to: EngineDestination.Let,
+        ..
+    }
+    let v: checked::ExprId = try c->engine_move_result(h.value, null, sink)
+    let t: checked::Type = c.out.expr(v).type
+    if t == checked::ERR {
+        return null
+    }
+    if t.is_union() {
+        let said = "`${c.engine_source(x)}` is ${diag::an(c.engine_tn(t))}, a value or an error, and a `hold` holds a value: it would hold the error too, and hold nothing"
+        if !try c->engine_holds_held_only(t.union_value()) {
+            let fix = "bind it with `let` and test its error; a `hold` is for a value held only for its drop, as an `fs::Lock`, and ${diag::an(c.engine_tn(t.union_value()))} is no such value"
+            c->engine_report(start, "hold-type", own said, own fix)
+        } else if try c->engine_may_try(t) {
+            let edit = EngineEdit{
+                start: start,
+                end: end,
+                text: "try ${c.engine_source(h.value)}",
+                fails: true,
+                lead: "pass its error up: ",
+                ..
+            }
+            let fix: EngineFix = try c->fix_of(own edit)
+            c->engine_report_fix(start, "hold-type", own said, own fix)
+        } else {
+            let fix: String = try c->engine_tested_hold(c.engine_source(x), t)
+            c->engine_report(start, "hold-type", own said, own fix)
+        }
+        return null
+    }
+    if !try c->engine_holds_held_only(t) {
+        try c->engine_not_held(h.value, t)
+        return null
+    }
+    return v
 }
 
 // zig: held.zig:heldLocal

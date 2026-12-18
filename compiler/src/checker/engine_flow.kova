@@ -1,3 +1,4 @@
+import kova_selfhost::diag
 import kova_selfhost::ast
 import kova_selfhost::parser
 import kova_selfhost::checked
@@ -282,8 +283,8 @@ pub fn (c: mut Engine)->engine_guard_join(
 }
 
 // zig: flow.zig:Unset.eql
-pub fn (c: mut Engine)->engine_unset_eql(_: Unset, _: Unset) bool!BodyError {
-    return c->unported("zig:flow.zig:Unset.eql")
+pub fn (a: Unset).engine_unset_eql(b: Unset) bool {
+    return a.same_site(b)
 }
 
 // zig: flow.zig:Path.narrowable
@@ -668,12 +669,22 @@ pub fn (c: mut Engine)->engine_narrow(
 }
 
 // zig: flow.zig:narrowPlace
-pub fn (c: mut Engine)->engine_narrow_place(
-    _: EnginePath,
-    _: checked::Type,
-    _: mut List<checked::PathStep>,
+pub fn (c: Engine).engine_narrow_place(
+    p: EnginePath,
+    t: checked::Type,
+    steps: mut List<checked::PathStep>,
 ) checked::Type!BodyError {
-    return c->unported("zig:flow.zig:narrowPlace")
+    var out: checked::Type = t
+    let count: u32 = try c.engine_narrowings(p)
+    for _ in 0..<count {
+        let next: ?checked::Type = engine_narrowed(out)
+        if next == null {
+            break
+        }
+        out = next
+        steps->push(checked::PathStep.Payload)
+    }
+    return out
 }
 
 // zig: flow.zig:narrowedBy
@@ -1300,8 +1311,289 @@ pub fn (c: mut Engine)->engine_read_again_names_expr(
 }
 
 // zig: flow.zig:notNarrowed
-pub fn (c: mut Engine)->engine_not_narrowed(_: ast::ExprRef, _: checked::Type) bool!BodyError {
-    return c->unported("zig:flow.zig:notNarrowed")
+pub fn (c: mut Engine)->engine_not_narrowed(e: ast::ExprRef, t: checked::Type) bool!BodyError {
+    let result: bool = t.is_union()
+    if c.rows.notes.rows.len() == 0 || !(t.is_optional() || result) {
+        return false
+    }
+    let path: EnginePath = try c->engine_path_of(e)
+    let p: EnginePath = try c.engine_path_narrowable(path)
+    var i: usize = c.rows.notes.rows.len()
+    var note: ?EngineNote = null
+    for i > 0 {
+        i -= 1
+        let n: EngineNote = c.rows.notes.rows[i]
+        if !c.engine_path_eql(n.path, p) {
+            continue
+        }
+        if n.kind == EngineNoteKind.Narrowed && n.ended == null {
+            return false
+        }
+        if n.kind == EngineNoteKind.NullHere && n.ended != null {
+            continue
+        }
+        note = n
+        break
+    }
+    if note == null {
+        return false
+    }
+    let x = String.over(c.out.text(p.text)).clone()
+    let ty: String = c.engine_tn(t)
+    let test_: String = c.engine_source(note.test_)
+    let line: u32 = c.engine_line_of(c.file.arena.expr(note.test_).start)
+    let y: String = try c->engine_fresh_name()
+    let bind: checked::Type
+    if result {
+        bind = t.union_value()
+    } else {
+        bind = t
+    }
+    let value: String = try c->engine_bind_text(p, e, bind, c.ctx.depth > 0)
+    let w: EngineWords = try c->engine_words_for(x, t)
+    let guard = String.over(c.out.text(w.guard)).clone()
+    let may = String.over(c.out.text(w.may)).clone()
+    let maybe = String.over(c.out.text(w.maybe)).clone()
+    let elsewhere: String
+    if result {
+        elsewhere = "test it where it is used, as in `if ${x}.error == null { … }`, or leave first: `${guard}`, then use `${x}`"
+    } else {
+        elsewhere = "test it where it is used, as in `if ${x} != null { … }`, or leave first: `${guard}`, then use `${x}`"
+    }
+    let k: ast::ExprKind = c.file.arena.expr(note.test_).kind
+    let is_eq: bool
+    match k {
+        ast::ExprKind.Binary => is_eq = (k.op == ast::BinOp.Eq) != result
+        _ => is_eq = result
+    }
+    let truth: String
+    if is_eq {
+        truth = "holds"
+    } else {
+        truth = "fails"
+    }
+    let at: u32 = c.file.arena.expr(e).start
+    match note.kind {
+        EngineNoteKind.Variant => panic("variant note on a narrowable path")
+        EngineNoteKind.Narrowed => {
+            let end: ?EngineEnd = note.ended
+            if end == null {
+                panic("live narrowing already handled")
+            }
+            let m: u32 = c.engine_line_of(end.at)
+            let span: ?[2]u32 = end.loop_span
+            if span != null && at >= span[0] && at < span[1] {
+                let via: ?EngineVia = end.via
+                if via == null {
+                    panic("missing path back to loop head")
+                }
+                try c->engine_ended_in_loop(e, note, EngineInLoop{ span: span, via: via }, w)
+                return true
+            }
+            let before: String
+            if span != null {
+                before = "the loop on line ${c.engine_line_of(span[0])}"
+            } else {
+                before = "line ${m}"
+            }
+            let change: String = try c->engine_end_text(end)
+            let narrowing: String = try c->engine_narrowing_text(note)
+            let payload: checked::Type
+            if result {
+                payload = t.union_value()
+            } else {
+                payload = t.item()
+            }
+            let name: String = try c->engine_typed_name(y, payload, value, at)
+            c->engine_report(
+                at,
+                "narrowing-ended",
+                "`${x}` may ${may} again here: ${change} ended ${narrowing}",
+                "test it here, as in `${guard}`, then use `${x}`; or, to use its value from before ${before}, bind it on an earlier line, while it is narrowed: `let ${name} = ${value}`",
+            )
+        }
+        EngineNoteKind.Partial => {
+            let a: ?EngineAfter = note.after
+            if a == null {
+                panic("missing partial narrowing origin")
+            }
+            let word: String = c.engine_after_word(a)
+            let fix: String
+            if note.by == NoteBy.Assigned {
+                fix = "test it here, as in `${guard}`, then use `${x}`; or give it a value on every path through that ${word} that doesn't leave"
+            } else {
+                fix = "test it here, as in `${guard}`, then use `${x}`; or make every path through that ${word} that doesn't leave narrow it"
+            }
+            c->engine_report(
+                at,
+                own maybe,
+                "`${x}` may ${may} here: some paths through the ${word} on line ${c.engine_line_of(a.at)} narrow it, but not every path that reaches this line",
+                own fix,
+            )
+        }
+        EngineNoteKind.LoopExit => {
+            let arrival: ?u32 = note.exit
+            let after: ?EngineAfter = note.after
+            if arrival == null || after == null {
+                panic("missing loop exit origin")
+            }
+            let exit: ?EngineExit = c.rows.arrivals[usize(arrival)].exit
+            if exit == null {
+                panic("missing loop exit")
+            }
+            let loop: u32 = c.engine_line_of(after.at)
+            let way: EngineExitWay = exit.way
+            let how: String
+            match way {
+                EngineExitWay.Condition => {
+                    how = "the loop on line ${loop} ends where `${c.engine_source(way.expr)}` fails"
+                }
+                EngineExitWay.Break => {
+                    how = "the `break` on line ${c.engine_line_of(way.at)} leaves the loop on line ${loop}"
+                }
+                EngineExitWay.Zero => how = "the loop on line ${loop} may run no passes"
+                EngineExitWay.Last => {
+                    let pos: ?u32 = way.at
+                    if pos != null {
+                        how = "the `continue` on line ${c.engine_line_of(pos)} ends the last pass of the loop on line ${loop}"
+                    } else {
+                        how = "the loop on line ${loop} ends after its last pass"
+                    }
+                }
+            }
+            let there: String
+            let end: ?EngineEnd = note.ended
+            if exit.null_there {
+                there = "`${x}` ${String.over(c.out.text(w.is))} there"
+            } else if end != null {
+                let change: String = try c->engine_end_text(end)
+                there = "${change} ended its narrowing"
+            } else {
+                match way {
+                    EngineExitWay.Zero => there = "`${x}` isn't narrowed before it"
+                    EngineExitWay.Last => {
+                        if way.at == null {
+                            there = "`${x}` isn't narrowed at the end of its body"
+                        } else {
+                            there = "`${x}` isn't narrowed there"
+                        }
+                    }
+                    _ => there = "`${x}` isn't narrowed there"
+                }
+            }
+            let other: String
+            match way {
+                EngineExitWay.Zero => other = "narrow it before the loop too"
+                _ => other = "make every path out of that loop narrow it"
+            }
+            c->engine_report(
+                at,
+                own maybe,
+                "`${x}` may ${may} here: ${how}, and ${there}",
+                "test it here, as in `${guard}`, then use `${x}`; or ${other}",
+            )
+        }
+        EngineNoteKind.AfterBlock => {
+            c->engine_report(
+                at,
+                "narrowing-scope",
+                "`${x}` is ${diag::an(ty)} here: `${test_}` on line ${line} narrows it only inside its `if`",
+                "use it inside that `if`, or test it here: `${guard}`, then use `${x}`",
+            )
+        }
+        EngineNoteKind.AfterOperand => {
+            let op: String
+            if is_eq {
+                op = "||"
+            } else {
+                op = "&&"
+            }
+            c->engine_report(
+                at,
+                "narrowing-scope",
+                "`${x}` is ${diag::an(ty)} here: `${test_}` on line ${line} narrows it only to the right of its `${op}`",
+                own elsewhere,
+            )
+        }
+        EngineNoteKind.NullHere => {
+            if note.by == NoteBy.Matched && result {
+                c->engine_report(
+                    at,
+                    "error-here",
+                    "`${x}` holds an error here: this arm of the `match` on line ${line} takes `${x}.error` only where it isn't null",
+                    "use its value in the `null` arm, or where a test shows it holds one, as inside `if ${x}.error == null { … }`",
+                )
+            } else if note.by == NoteBy.Matched {
+                c->engine_report(
+                    at,
+                    "null-here",
+                    "`${x}` is null here: this is the `null` arm of the `match` on line ${line}",
+                    "use it in an arm that takes its values, or where a test shows it isn't null, as inside `if ${x} != null { … }`",
+                )
+            } else if result {
+                c->engine_report(
+                    at,
+                    "error-here",
+                    "`${x}` holds an error here: this code runs only where `${test_}` on line ${line} ${truth}",
+                    "use its value where a test shows it holds one: inside `if ${x}.error == null { … }`, or in the `else` of `if ${x}.error != null { … }`",
+                )
+            } else {
+                c->engine_report(
+                    at,
+                    "null-here",
+                    "`${x}` is null here: this code runs only where `${test_}` on line ${line} ${truth}",
+                    "use it where a test shows it isn't null: inside `if ${x} != null { … }`, or to the right of `${x} != null &&`",
+                )
+            }
+        }
+        EngineNoteKind.MaybeNull => {
+            c->engine_report(
+                at,
+                own maybe,
+                "`${x}` may ${may} here: this code also runs where `${test_}` on line ${line} ${truth}",
+                own elsewhere,
+            )
+        }
+        EngineNoteKind.NotPath => {
+            if note.by == NoteBy.Matched {
+                let suffix: String
+                if result {
+                    suffix = ".error"
+                } else {
+                    suffix = ""
+                }
+                c->engine_report(
+                    at,
+                    "not-a-path",
+                    "`${x}` is matched on line ${line}, but an arm narrows only a local, a parameter or a field reached from one, and `${x}` is worked out again here",
+                    "bind it first, as in `let ${y} = ${x}`, then write `match ${y}${suffix} {` and use `${y}`",
+                )
+            } else if result {
+                c->engine_report(
+                    at,
+                    "not-a-path",
+                    "`${x}` is tested on line ${line}, but a call has no name to narrow, so the test only asks, and `${x}` is called again here",
+                    "bind it first, as in `let ${y} = ${x}`, then test `${y}.error != null` and use `${y}`",
+                )
+            } else {
+                c->engine_report(
+                    at,
+                    "not-a-path",
+                    "`${x}` is tested on line ${line}, but a test narrows only a local, a parameter or a field reached from one, and `${x}` is worked out again here",
+                    "bind it first, as in `let ${y} = ${x}`, then test `${y} != null` and use `${y}`",
+                )
+            }
+        }
+        EngineNoteKind.AfterLoop => {
+            c->engine_report(
+                at,
+                "narrowing-scope",
+                "`${x}` is ${diag::an(ty)} here: `${test_}` on line ${line} narrows it only inside its loop",
+                "test it here, as in `${guard}`, then use `${x}`",
+            )
+        }
+    }
+    return true
 }
 
 // zig: flow.zig:wordsFor

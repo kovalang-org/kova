@@ -1,0 +1,58 @@
+import std::testing
+import kova_selfhost::checked
+import kova_selfhost::diag
+
+test "an assignment on a skipped right side explains the first read only" {
+    for op in ["&&", "||", "??"] {
+        var c: Engine = trial_engine()
+        c.src = diag::Source.init("body.kova", "x\na ${op} b\nx")
+        let declared = Unset{ kind: UnsetKind.Declared, at: 0, .. }
+        c.rows.flows->push(EngineFlow{ unset: declared, .. })
+        var local = EngineLocal{
+            local: checked::LocalId.of(0),
+            name: diag::Spelling.span(0, 1),
+            type: checked::TYPE_U8,
+            start: 0,
+            line: 1,
+            once: true,
+            ..
+        }
+        c.rows.locals.rows->push(local)
+        let before: EngineState = try c->engine_save()
+        let why = Unset{ kind: UnsetKind.RightSide, at: 4, .. }
+        try c->engine_skippable(before, why)
+        let unchanged: EngineFlow = c.rows.flows[usize(c.rows.locals.rows[0].flow.index)]
+        let unset: ?Unset = unchanged.unset
+        testing::expect(unset != null && unset.kind == UnsetKind.Declared)
+        local.flow = checked::Id<EngineFlow>.of(u32(c.rows.flows.len()))
+        c.rows.flows->push(EngineFlow{ set: 7, .. })
+        c.rows.locals->put(0, local)
+        try c->engine_skippable(before, why)
+        let mark: EngineSnapshot = c->snapshot()
+        for _ in 0..<2 {
+            try c->engine_use_part(0, 9, checked::Run<checked::Text>{ .. }, false)
+        }
+        let left: String
+        match op {
+            "&&" => left = "true"
+            "||" => left = "false"
+            _ => left = "null"
+        }
+        testing::expect(c.diags.items.len() == 1)
+        testing::expect(
+            c.diags.items[0].message
+            == "`x` has no value here: it is assigned only on the right of `${op}` on line 2, which runs only when the left side is ${left}",
+        )
+        testing::expect(
+            c.rows.locals.rows[0].unset_error == 0 && c.rows.locals.rows[0].read_error == null,
+        )
+        let fix: ?String = c.diags.items[0].fix
+        testing::expect(
+            fix != null
+            && fix
+                == "assign it on a line of its own, on every path that reaches this line, as in `x = …` in each block of an `if`",
+        )
+        try c->rollback(mark)
+        testing::expect(c.diags.items.len() == 0 && !c.rows.locals.rows[0].once_failed)
+    }
+}

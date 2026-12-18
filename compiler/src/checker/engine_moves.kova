@@ -694,8 +694,54 @@ pub fn (c: mut Engine)->engine_move_key(_: u32, _: u32) u64!BodyError {
 }
 
 // zig: moves.zig:reportUnset
-pub fn (c: mut Engine)->engine_report_unset(_: u32, _: u32, _: Unset) !BodyError {
-    return c->unported("zig:moves.zig:reportUnset")
+pub fn (c: mut Engine)->engine_report_unset(i: u32, at: u32, why: Unset) !BodyError {
+    var l: EngineLocal = c.rows.locals.rows[usize(i)]
+    l.once_failed = true
+    let x: String = c.engine_local_name(l)
+    let line: u32 = c.engine_line_of(why.at)
+    let message: String
+    let fix: String
+    match why.kind {
+        UnsetKind.Declared => {
+            let name: String = engine_typed(x, l.type, c.engine_tn(l.type))
+            message = "`${x}` has no value here: it is declared on line ${line} without one, and nothing assigns it before this line"
+            fix = "assign it on each path before this line, as in `${x} = …` in each block of an `if` or each arm of a `match`; or give it its value where it is declared: `let ${name} = …`"
+            l.read_error = c.diags.items.len()
+        }
+        UnsetKind.NoElse => {
+            let fails: String
+            if why.multiple {
+                fails = "every condition fails"
+            } else {
+                fails = "its condition fails"
+            }
+            message = "`${x}` has no value here: the `if` on line ${line} has no `else`, so it is not assigned where ${fails}"
+            fix = "add an `else` to that `if` that assigns it, as in `${x} = …`, or that leaves"
+        }
+        UnsetKind.Block => {
+            message = "`${x}` has no value here: the block on line ${line} doesn't assign it"
+            fix = "assign it in that block too, as in `${x} = …`, or end that block with `return` or another statement that leaves"
+        }
+        UnsetKind.Arm => {
+            let pattern: String = c.src.text[usize(why.at)..<usize(why.end)]
+            message = "`${x}` has no value here: the arm `${pattern}` on line ${line} doesn't assign it"
+            fix = "assign it in the `${pattern} =>` arm too, as `${x} = …`; or end that arm with `return` or another statement that leaves"
+        }
+        UnsetKind.RightSide => {
+            let op: String = c.src.text[usize(why.at)..<(usize(why.at) + 2)]
+            let left: String
+            match c.src.text[usize(why.at)] {
+                '&' => left = "true"
+                '|' => left = "false"
+                _ => left = "null"
+            }
+            message = "`${x}` has no value here: it is assigned only on the right of `${op}` on line ${line}, which runs only when the left side is ${left}"
+            fix = "assign it on a line of its own, on every path that reaches this line, as in `${x} = …` in each block of an `if`"
+        }
+    }
+    l.unset_error = c.diags.items.len()
+    c.rows.locals->put(i, l)
+    c->engine_report(at, "unassigned", own message, own fix)
 }
 
 // zig: moves.zig:outlivesFixes
@@ -750,7 +796,7 @@ pub fn (c: mut Engine)->engine_arrive(
             let u: ?Unset = c.flow_at(i, before.flows).unset
             var f: EngineFlow = c.flow_at(i, here.flows)
             let v: ?Unset = f.unset
-            if u == null || v == null || !(try c->engine_unset_eql(v, u)) {
+            if u == null || v == null || !v.engine_unset_eql(u) {
                 continue
             }
             if changed == null {
@@ -805,8 +851,12 @@ pub fn (c: mut Engine)->engine_settle(
 }
 
 // zig: moves.zig:skippable
-pub fn (c: mut Engine)->engine_skippable(_: EngineState, _: Unset) !BodyError {
-    return c->unported("zig:moves.zig:skippable")
+pub fn (c: mut Engine)->engine_skippable(before: EngineState, why: Unset) !BodyError {
+    let here: EngineState = try c->engine_save()
+    let ran: EngineState = try c->engine_arrive(null, before, here, null)
+    let joined: EngineState = try c->engine_arrive(ran, before, before, why)
+    let settled: EngineState = try c->engine_settle(before, joined)
+    try c->engine_restore(settled)
 }
 
 // zig: moves.zig:moveValue
@@ -1158,7 +1208,7 @@ pub fn (c: mut Engine)->engine_move(
         try c->engine_refuse(e, sink, held, "move-locked", message, fix)
         return
     }
-    if l.param == ParamMode.Mut {
+    if c.engine_mut_param(l) {
         let fix: String = try c->engine_replace_or_copy(e, sink, l.type)
         let held: checked::Type = try c->engine_held_type(e, row.type)
         let message = "`${String.over(c.out.text(name))}` is a `mut` parameter, whose value the caller still owns and sees after the call, so it can't be moved ${String.over(c.out.text(sink.into))}: something must stay behind"
