@@ -1,0 +1,52 @@
+import std::testing
+import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "if let recovery edits survive only committed trials" {
+    var c: Engine = trial_engine()
+    let ref: ast::Ref<ast::IfLet> = c.file.arena.if_lets->add(ast::IfLet{ at: 0, indent: 0, .. })
+    var edit = List<diag::Piece>.new()
+    edit->push(diag::Piece{ start: 0, end: 1, text: "original", file: "other.kova" })
+    c->patch_if_let(ref, own edit)
+    testing::expect(c.rows.changes.len() == 0)
+    let outer: EngineSnapshot = c->snapshot()
+    c->patch_if_let(ref, List<diag::Piece>.new())
+    let inner: EngineSnapshot = c->snapshot()
+    var next = List<diag::Piece>.new()
+    next->push(diag::Piece{ start: 0, end: 1, text: "inner", .. })
+    c->patch_if_let(ref, own next)
+    c->commit_trial(inner)
+    testing::expect(c.file.arena.if_lets.get(ref).edit[0].text == "inner")
+    try c->rollback(outer)
+    let prior: diag::Piece = c.file.arena.if_lets.get(ref).edit[0]
+    testing::expect(prior.text == "original" && prior.file == "other.kova")
+    let keep: EngineSnapshot = c->snapshot()
+    c->patch_if_let(ref, List<diag::Piece>.new())
+    c->commit_trial(keep)
+    testing::expect(c.file.arena.if_lets.get(ref).edit.len() == 0 && c.rows.changes.len() == 0)
+}
+
+test "counter recovery restores spelling and fit together" {
+    var c: Engine = trial_engine()
+    let e: ast::ExprRef = c.file.arena->add_expr(
+        ast::Expr{ start: 0, end: 1, kind: ast::ExprKind.Bad },
+    )
+    c.file.counters->push(
+        ast::Counter{ at: 0, loop: 0, bound: e, start: e, init: "i: i32 = 0", .. },
+    )
+    let outer: EngineSnapshot = c->snapshot()
+    c->patch_counter(0, "i: u8 = 0", true)
+    let inner: EngineSnapshot = c->snapshot()
+    c->patch_counter(0, "i: u16 = 0", false)
+    c->commit_trial(inner)
+    testing::expect(c.file.counters[0].written == "i: u16 = 0" && !c.file.counters[0].fits)
+    try c->rollback(outer)
+    testing::expect(c.file.counters[0].written == null && c.file.counters[0].fits)
+    let keep: EngineSnapshot = c->snapshot()
+    c->patch_counter(0, "i: u8 = 0", false)
+    c->commit_trial(keep)
+    let replace: EngineSnapshot = c->snapshot()
+    c->patch_counter(0, "i: u32 = 0", true)
+    try c->rollback(replace)
+    testing::expect(c.file.counters[0].written == "i: u8 = 0" && !c.file.counters[0].fits)
+}

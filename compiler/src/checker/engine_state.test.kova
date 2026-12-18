@@ -24,16 +24,34 @@ test "recursive trials rewind syntax, yield context and distinct group errors" {
             ..
         },
     )
+    c.file.decls->push(
+        ast::Decl.Func{
+            value: ast::Fn{
+                start: 0,
+                iterator_: true,
+                name: ast::Name.span(0, 1),
+                params: List<ast::Param>.new(),
+                ret: ast::Name.span(1, 2),
+                body: ast::Stmts{ .. },
+                end: 2,
+                ..
+            },
+        },
+    )
     let first: checked::Type = checked::Type.of_named(0)
     let second: checked::Type = checked::Type.of_named(1)
     c.input.result = checked::BOOL.error_union(first)
-    testing::expect(c.engine_current_result() == c.input.result)
-    c.ctx.iter_sig = EngineSignature.Current
-    testing::expect(c.engine_current_result() == null)
+    let signature: EngineSignature = EngineSignature.Current
+    let normal: EngineResultType = try c->signature_result(signature)
+    testing::expect(normal.ret == c.input.result)
+    c.ctx.iter_sig = signature
+    let body: EngineResultType = try c->signature_result(signature)
+    testing::expect(body.ret == null)
     c->engine_group_error(0, first)
     let outer: EngineSnapshot = c->snapshot()
     c.ctx.yielding = true
-    testing::expect(c.engine_current_result() == checked::BOOL)
+    let item: EngineResultType = try c->signature_result(signature)
+    testing::expect(item.ret == checked::BOOL && item.ret_at == 1)
     c->patch_ast_expr(e, ast::Expr{ start: 1, end: 2, kind: ast::ExprKind.Bool{ value: true } })
     let inner: EngineSnapshot = c->snapshot()
     c->patch_ast_expr(e, ast::Expr{ start: 2, end: 3, kind: ast::ExprKind.Bad })
@@ -46,7 +64,8 @@ test "recursive trials rewind syntax, yield context and distinct group errors" {
     )
     testing::expect(c.file.arena.expr(e).start == 2)
     try c->rollback(outer)
-    testing::expect(!c.ctx.yielding && c.engine_current_result() == null)
+    let restored_body: EngineResultType = try c->signature_result(signature)
+    testing::expect(!c.ctx.yielding && restored_body.ret == null)
     testing::expect(c.file.arena.expr(e).start == 0)
     let restored: ?EngineGroup = c.rows.locals.rows[0].group
     testing::expect(
@@ -54,4 +73,34 @@ test "recursive trials rewind syntax, yield context and distinct group errors" {
         && restored.errors.count == 1
         && c.out.type_run(restored.errors)[0] == first,
     )
+}
+
+test "borrow paths keep checked indices and rewind with their rows" {
+    var c: Engine = trial_engine()
+    let before: EngineSnapshot = c->snapshot()
+    let subscript: checked::ExprId = c->engine_err_expr()
+    let loc = checked::Loc{ file: checked::EMPTY_TEXT, line: 1, col: 1, .. }
+    let path: checked::Run<checked::PathStep> = c.out->add_steps([
+        checked::PathStep.Item{
+            at: checked::Index{ index: subscript, of: checked::IndexOf.Array, loc: loc },
+        },
+    ])
+    c.rows.borrows->push(
+        EngineBorrow{
+            path: EnginePath{ .. },
+            at: 0,
+            keep: 0,
+            end: EngineEnd{ at: 0, .. },
+            steps: path,
+        },
+    )
+    let item: checked::PathStep = c.out.step_run(c.rows.borrows[0].steps)[0]
+    match item {
+        checked::PathStep.Item => testing::expect(item.at.index == subscript)
+        _ => panic("expected an index step")
+    }
+    try c->rollback(before)
+    testing::expect(c.rows.borrows.len() == 0 && c.out.expr_count() == 0)
+    let reused: checked::Run<checked::PathStep> = c.out->add_steps([checked::PathStep.Payload])
+    testing::expect(reused.start == path.start)
 }
