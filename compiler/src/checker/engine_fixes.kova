@@ -28,6 +28,21 @@ fn (m: Modules).engine_module_last(i: u32) String in m {
     return engine_path_last(m.paths[usize(i)])
 }
 
+// The binding decision already rendered the line with its optional alias.
+// zig: tables.zig:FixModule.importLine
+fn (b: FixModule).engine_import_line() ?String in b {
+    return b.import_line
+}
+
+// zig: tables.zig:FixModule.hint
+fn (b: FixModule).engine_hint() String {
+    let line: ?String = b.engine_import_line()
+    if line == null {
+        return ""
+    }
+    return ", with `${line}` at the top of the file"
+}
+
 // zig: tables.zig:importAlias
 fn engine_import_alias(path: String) String {
     let last: String = engine_path_last(path)
@@ -505,41 +520,89 @@ fn engine_bitwise_beside(before: String, after: String) bool {
     )
 }
 
-// zig: tables.zig:leftUnused
+// No optional use cache on the file scope. The scan emits offsets in order.
+// zig: tables.zig:FileScope.usesOfModule
+fn (c: Engine).engine_uses_of_module(bind: String) List<usize> {
+    return engine_import_uses(c.src.text, bind)
+}
+
+struct EngineRemovedImport {
+    piece: diag::Piece,
+    line: String,
+}
+
+// zig: tables.zig:FileScope.removeImport
+fn (c: Engine).engine_remove_import(at: u32, pieces: []diag::Piece) EngineRemovedImport {
+    let file: String = c.src.text
+    let span: [2]u32 = c.src.line_span(at)
+    var start: u32 = span[0]
+    var end: u32 = span[1]
+    let text: String = file[usize(start)..<usize(end)]
+    let line: String = text[..<(text.index_of("\n") ?? text.len())]
+    let alone: bool = start == 0 || (start >= 2 && file[usize(start - 2)] == '\n')
+    if usize(end) < file.len() && file[usize(end)] == '\n' {
+        if !alone {
+            start -= 1
+            end -= 1
+        } else {
+            var shared = false
+            for p in pieces {
+                if p.file == null && p.start == end {
+                    shared = true
+                    break
+                }
+            }
+            if !shared {
+                end += 1
+            }
+        }
+    }
+    return EngineRemovedImport{
+        piece: diag::Piece{ start: start, end: end, text: "", .. },
+        line: line.clone(),
+    }
+}
+
+// zig: tables.zig:FileScope.leftUnused
 fn (c: Engine).engine_left_unused(pieces: mut List<diag::Piece>) String {
     for m, at in c.input.scope.imports {
-        let bind: ?String = c.input.scope.binds[m]
-        if at == null || u32(m) == ROOT_MODULE || bind == null {
+        if at == null || u32(m) == ROOT_MODULE {
             continue
         }
-        let uses: List<usize> = engine_import_uses(c.src.text, bind)
+        let bind: ?String = c.input.scope.binds[m]
+        if bind == null {
+            continue
+        }
+        let uses: List<usize> = c.engine_uses_of_module(bind)
         if uses.len() == 0 {
             continue
         }
         var gone: usize = 0
-        var written: bool = false
         for p in pieces {
-            if p.file != null {
-                continue
-            }
-            for k in uses {
-                if usize(p.start) <= k && k < usize(p.end) {
-                    gone += 1
+            if p.file == null {
+                for k in uses {
+                    if usize(p.start) <= k && k < usize(p.end) {
+                        gone += 1
+                    }
                 }
             }
-            if only_import_uses(p.text, bind, 0, p.text.len()) {
-                written = true
-            }
         }
-        if gone < uses.len() || written {
+        if gone < uses.len() {
             continue
         }
-        let original: [2]u32 = c.src.line_span(at)
-        let line: String = c.src.text[usize(original[0])..<usize(original[1])]
-        let import_line: String = line[..<(line.index_of("\n") ?? line.len())]
-        let span: [2]u32 = import_removal(c.src, at, null, pieces)
-        pieces->push(diag::Piece{ start: span[0], end: span[1], text: "", .. })
-        return ", and remove `${import_line}`: nothing else in this file uses `${bind}`"
+        var written = false
+        for p in pieces {
+            if p.file == null && engine_import_uses(p.text, bind).len() > 0 {
+                written = true
+                break
+            }
+        }
+        if written {
+            continue
+        }
+        let removal: EngineRemovedImport = c.engine_remove_import(at, pieces)
+        pieces->push(own removal.piece)
+        return ", and remove `${removal.line}`: nothing else in this file uses `${bind}`"
     }
     return ""
 }

@@ -1,6 +1,67 @@
 import std::testing
 import kova_selfhost::checked
 import kova_selfhost::ast
+import kova_selfhost::diag
+
+test "a function value projects its own modes, name and result without a table slot" {
+    var c: Engine = trial_engine()
+    c.input.scope.is_test_file = true
+    let t: checked::Type = c.input.types->append(
+        TypeRow{
+            name: "Callback",
+            src: SourceRef.Std{ index: 0 },
+            args: List<checked::Type>.from([checked::BOOL, checked::STRING, checked::BOOL]),
+            func: FuncShape{
+                modes: List<ParamMode>.from([ParamMode.Mut, ParamMode.Own]),
+                ret: true,
+            },
+            ..
+        },
+    )
+    let f: ?EngineTypesFuncOf = c.engine_types_func_of(t)
+    if f == null {
+        panic("missing function type")
+    }
+    let before: EngineSnapshot = c->snapshot()
+    let callee: Callee = c.engine_function_signature("apply", f)
+    c.rows.function_signatures->push(own callee)
+    let sig = EngineSignature.ProjectedFunction{ projection: 0, type: t }
+    let read: ?Callee = c.signature_callee(sig)
+    if read == null {
+        panic("missing function signature")
+    }
+    testing::expect(read.access.src == c.input.source_ref && read.access.in_test_file)
+    testing::expect(read.type_params.len() == 0 && read.types.params.len() == 2)
+    let a: ParamType = read.types.params[0]
+    let b: ParamType = read.types.params[1]
+    testing::expect(a.name == "_" && a.type == checked::BOOL && a.writable && !a.owned)
+    testing::expect(b.name == "_" && b.type == checked::STRING && !b.writable && b.owned)
+    testing::expect(try c->engine_named(sig) == "apply")
+    testing::expect(!try c->signature_misdeclared(sig))
+    testing::expect(try c->signature_single_type_params(sig) == 0)
+    let result: EngineResultType = try c->signature_result(sig)
+    testing::expect(result.ret == checked::BOOL && result.ret_at == null)
+    try c->rollback(before)
+    testing::expect(c.rows.function_signatures.len() == 0)
+}
+
+test "private declarations are visible in the same module and named std internals only" {
+    var c: Engine = trial_engine()
+    let file = ast::File{ imports: List<ast::Import>.new(), decls: List<ast::Decl>.new(), .. }
+    c.src.module = "same"
+    c.input.units->push(Unit{ src: c.src.clone(), file: own file, .. })
+    let src = SourceRef.File{ index: 0 }
+    testing::expect(try c->engine_sees_own(src))
+    c.input.units[0].src.in_std = true
+    testing::expect(!try c->engine_same_module(src))
+    testing::expect(!try c->engine_sees_own(src))
+    c.src.internals->push("other")
+    c.src.internals->push("same")
+    testing::expect(try c->engine_sees_own(src))
+    c.input.units[0].src.in_std = false
+    c.input.units[0].src.module = "other"
+    testing::expect(!try c->engine_sees_own(src))
+}
 
 test "an edit belongs to a local declaration outside std" {
     var c: Engine = trial_engine()
@@ -35,6 +96,38 @@ fn dispatch_row(slot: u32, owner: u32, short: String, kind: SignatureKind, line:
         line: line,
         ..
     }
+}
+
+test "interface reachability uses all ancestors, not only the direct parents" {
+    var c: Engine = trial_engine()
+    let i: u32 = c.input.types.len()
+    c.input.types->append(
+        TypeRow{
+            name: "Child",
+            src: SourceRef.File{ index: 0 },
+            iface: ObjectRef{ id: 0 },
+            implemented: List<u32>.from([i + 1, i + 2]),
+            ..
+        },
+    )
+    testing::expect(try c->engine_iface_reaches(i, i))
+    testing::expect(try c->engine_iface_reaches(i, i + 2))
+    testing::expect(!try c->engine_iface_reaches(i, i + 3))
+
+    var row = Out{ form: RefForm.Image, .. }
+    row->word(0)
+    row->flag(true)
+    row->name(Name{ text: "Child", start: 0 })
+    row->word(0)  // paths
+    row->word(0)  // declarations
+    row->word(10)  // end
+    row->word(0)  // own slots
+    row->words(List<u32>.from([7]))
+    row->words(List<u32>.from([7, 5]))
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    let ids: List<u32> = try reader->frozen_iface_ancestors(row.bytes, mut src)
+    testing::expect(ids.len() == 2 && ids[0] == 7 && ids[1] == 5)
 }
 
 test "interface method count keeps written format and inherited instance slots" {

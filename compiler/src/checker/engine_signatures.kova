@@ -16,6 +16,9 @@ struct EngineResultType {
 
 pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
     match sig {
+        EngineSignature.ProjectedFunction => {
+            return c.rows.function_signatures[usize(sig.projection)]
+        }
         EngineSignature.Candidate => return c.input.methods.candidates.get(sig.slot)
         EngineSignature.Named => return c.input.callees.get(String.over(c.out.text(sig.name)))
         EngineSignature.Attached => return c.input.attached[usize(sig.slot)]
@@ -27,6 +30,41 @@ pub fn (c: Engine).signature_callee(sig: EngineSignature) ?Callee in c {
         }
         EngineSignature.Qualified => return c.input.qualified.get(sig.key)
         _ => return null
+    }
+}
+
+// The call expression supplies the name offset. The anonymous formals have
+// no written offsets and a function value has no entry in the function table.
+// storage: Function type arguments and modes, written callee and current file.
+pub fn (c: Engine).engine_function_signature(name: String, f: EngineTypesFuncOf) Callee {
+    let row: TypeRow = c.input.types.row(f.index)
+    let shape: ?FuncShape = row.func
+    if shape == null {
+        panic("expected a function type")
+    }
+    var types = SignatureTypes{ ret: f.ret, .. }
+    for i in 0..<f.count {
+        let mode: ParamMode = shape.modes[i]
+        types.params->push(
+            ParamType{
+                name: "_",
+                type: row.args[i],
+                writable: mode == ParamMode.Mut,
+                owned: mode == ParamMode.Own,
+                start: 0,
+            },
+        )
+    }
+    return Callee{
+        slot: u32.MAX,
+        types: own types,
+        short: name.clone(),
+        access: MemberAccess{
+            src: c.input.source_ref,
+            public: false,
+            in_test_file: c.input.scope.is_test_file,
+        },
+        ..
     }
 }
 
@@ -104,7 +142,9 @@ fn (c: mut Engine)->unbound_attachment(slot: u32) Callee!BodyError {
 // storage: Kind of missing signature row, for propagating a failed projection.
 pub fn (c: mut Engine)->missing_callee(sig: EngineSignature) BodyError {
     match sig {
-        EngineSignature.Function => return c->unported("zig:calls.zig:callThrough")
+        EngineSignature.Function, EngineSignature.ProjectedFunction => {
+            return c->unported("zig:calls.zig:callThrough")
+        }
         _ => return c->unported("zig:tables.zig:Table.sigAt")
     }
 }
@@ -301,6 +341,10 @@ pub fn (c: mut Engine)->signature_std_name(slot: u32) String!BodyError {
 // The single-type-parameter diagnostics on a declaration are not in Callee.
 // storage: Count of single-use diagnostics stored on the declaration.
 pub fn (c: mut Engine)->signature_single_type_params(sig: EngineSignature) usize!BodyError {
+    match sig {
+        EngineSignature.ProjectedFunction => return 0
+        _ => {}
+    }
     let slot: u32 = try c->signature_slot(sig)
     if slot >= c.input.written.start {
         // The package collector does not yet retain these diagnostics.
@@ -311,6 +355,56 @@ pub fn (c: mut Engine)->signature_single_type_params(sig: EngineSignature) usize
         return BodyError.PrefixDamage
     }
     return row.single_type_params.len()
+}
+
+// storage: Standard-library bit on the declaring source, including package units built as std.
+fn (c: Engine).engine_source_in_std(src: SourceRef) bool {
+    match src {
+        SourceRef.File => return c.input.units[usize(src.index)].src.in_std
+        SourceRef.Std, SourceRef.Object => return true
+    }
+}
+
+// storage: Module spelling on the source unit or installed file. Standalone fixture objects lack a reader.
+pub fn (c: Engine).engine_source_module(src: SourceRef) ?String in c {
+    match src {
+        SourceRef.File => return c.input.units[usize(src.index)].src.module
+        SourceRef.Std => {
+            let prefix: ?Prefix = c.input.types.installed()
+            if prefix == null || usize(src.index) >= prefix.std_files().len() {
+                return null
+            }
+            return prefix.std_files().at(usize(src.index)).module
+        }
+        SourceRef.Object => return null
+    }
+}
+
+// zig: tables.zig:sameModule
+pub fn (c: mut Engine)->engine_same_module(of: SourceRef) bool!BodyError {
+    if c.src.in_std != c.engine_source_in_std(of) {
+        return false
+    }
+    let module: ?String = c.engine_source_module(of)
+    if module == null {
+        return c->unported("zig:tables.zig:sameModule")
+    }
+    return c.src.module == module
+}
+
+// zig: tables.zig:seesOwn
+pub fn (c: mut Engine)->engine_sees_own(of: SourceRef) bool!BodyError {
+    if try c->engine_same_module(of) {
+        return true
+    }
+    if !c.engine_source_in_std(of) || c.src.internals.len() == 0 {
+        return false
+    }
+    let module: ?String = c.engine_source_module(of)
+    if module == null {
+        return c->unported("zig:tables.zig:seesOwn")
+    }
+    return c.src.internals.contains(module)
 }
 
 // zig: tables.zig:ofDep
@@ -566,6 +660,10 @@ pub fn (c: Engine).engine_is_rejected(receiver: String, name: String) bool {
 // The admission flag belongs to the declaration, not the bound callee.
 // storage: Admission flag on the unbound declaration.
 pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyError {
+    match sig {
+        EngineSignature.ProjectedFunction => return false
+        _ => {}
+    }
     let slot: u32 = try c->signature_slot(sig)
     if slot < c.input.written.start {
         let read: SignatureRow!RowError = c.input.sig_at(slot)
@@ -582,6 +680,7 @@ pub fn (c: mut Engine)->signature_misdeclared(sig: EngineSignature) bool!BodyErr
 fn (c: mut Engine)->signature_slot(sig: EngineSignature) u32!BodyError {
     match sig {
         EngineSignature.Installed => return sig.slot
+        EngineSignature.ProjectedFunction => return c->missing_callee(sig)
         EngineSignature.Current => {
             if c.input.fact_key.test_ {
                 return c->missing_callee(sig)
@@ -700,6 +799,38 @@ fn (row: SignatureRow).std_runtime_body(module: String, installed: bool) ?checke
     return null
 }
 
+// zig: tables.zig:Iface.reaches
+pub fn (c: mut Engine)->engine_iface_reaches(k: u32, to: u32) bool!BodyError {
+    if k == to {
+        return true
+    }
+    if c.input.types->demand(k) == null {
+        return BodyError.PrefixDamage
+    }
+    if k >= c.input.types.frozen_len() {
+        // Flattening stores the transitive ancestors here on package interfaces.
+        return c.input.types.row(k).implemented.contains(to)
+    }
+    let object: ?ObjectRef = c.input.types.row(k).iface
+    let prefix: ?Prefix = c.input.types.installed()
+    if object == null || prefix == null {
+        return BodyError.PrefixDamage
+    }
+    let ancestors: List<u32>!RowError = prefix.installed_iface_ancestors(object)
+    if ancestors.error != null {
+        return BodyError.PrefixDamage
+    }
+    return ancestors.contains(to)
+}
+
+fn (p: Prefix).installed_iface_ancestors(object: ObjectRef) List<u32>!RowError {
+    let objects: []u8 = p.section(std_assets::PrefixSection.Objects)
+    let row: []u8 = try object_at(objects, [], object.id, row_kind("checker.tables.Iface"))
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    return try reader->frozen_iface_ancestors(row, mut src)
+}
+
 // zig: tables.zig:Iface.statics
 pub fn (c: mut Engine)->engine_required_type_header(iface: u32, name: String) ?String!BodyError {
     if c.input.types->demand(iface) == null {
@@ -743,9 +874,8 @@ fn (p: Prefix).required_type_header(object: ObjectRef, name: String) ?String!Row
     return try frozen_required_type_header(row, name)
 }
 
-fn frozen_required_type_header(row: []u8, name: String) ?String!RowError {
-    var reader = In{ form: RefForm.Image, .. }
-    var src: diag::Source = diag::Source.init("", "")
+// Leave the reader at the flattened dispatch slots for header lookups.
+fn (reader: mut In)->frozen_iface_ancestors(row: []u8, src: mut diag::Source) List<u32>!RowError {
     // The interface's written declaration precedes its table of slots.
     try reader->word(row)  // start
     try reader->flag(row)  // public
@@ -756,11 +886,16 @@ fn frozen_required_type_header(row: []u8, name: String) ?String!RowError {
     }
     try reader->word(row)  // end
     try reader->skip_frozen_iface_slots(row, mut src)  // own
-    for _ in 0..<2 {  // extends and ancestors
-        for _ in 0..<try reader->count(row) {
-            try reader->word(row)
-        }
+    for _ in 0..<try reader->count(row) {  // extends
+        try reader->word(row)
     }
+    return try reader->words(row)
+}
+
+fn frozen_required_type_header(row: []u8, name: String) ?String!RowError {
+    var reader = In{ form: RefForm.Image, .. }
+    var src: diag::Source = diag::Source.init("", "")
+    try reader->frozen_iface_ancestors(row, mut src)
     try reader->skip_frozen_iface_slots(row, mut src)  // dispatch slots
     for _ in 0..<try reader->count(row) {
         try reader->word(row)  // sig
