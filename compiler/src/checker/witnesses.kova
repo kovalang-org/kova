@@ -44,6 +44,10 @@ enum WitnessDemand {
     Held {
         type: checked::Type,
     },
+    // A body formats a value of the type.
+    Format {
+        type: checked::Type,
+    },
     Borrow {
         iface: u32,
         impl: checked::Type,
@@ -125,6 +129,8 @@ pub struct WitnessReplay {
     resolved_calls: List<ResolvedWitnessCall> = List<ResolvedWitnessCall>.new(),
     held: Set<u32> = Set<u32>.new(),
     pending_types: List<u32> = List<u32>.new(),
+    // The types a reached body formats, in the order found (type_functions).
+    formats: List<checked::Type> = List<checked::Type>.new(),
     frames: work::Work<WitnessFrame>,
     // The declarations' rows; std templates' rows follow them (std_instances).
     declared: usize = 0,
@@ -607,6 +613,11 @@ fn (w: mut WitnessReplay)->visit_demands(
                     w->hold_type(d.type)
                 }
             }
+            WitnessDemand.Format => {
+                if live {
+                    w->add_format(d.type)
+                }
+            }
             WitnessDemand.Borrow => {
                 let table: u32 = w->table_for(types, sigs, d.iface, d.impl, live)
                 let site: ?checked::ExprId = d.site
@@ -621,6 +632,17 @@ fn (w: mut WitnessReplay)->visit_demands(
             }
         }
     }
+}
+
+fn (w: mut WitnessReplay)->add_format(t: checked::Type) {
+    if !w.formats.contains(t) {
+        w.formats->push(t)
+    }
+}
+
+// Whether nothing reached waits to be visited or held.
+fn (w: WitnessReplay).drained() bool {
+    return w.later.len() == 0 && w.pending_types.len() == 0 && w.pending.len() == 0
 }
 
 fn (w: mut WitnessReplay)->hold_type(t: checked::Type) {
@@ -844,6 +866,16 @@ fn (w: mut WitnessReplay)->visit_instances(
                             w.arguments(f.type_args),
                         )
                         w->hold_type(concrete)
+                    }
+                }
+                WitnessDemand.Format => {
+                    if f.reached {
+                        let concrete: checked::Type = types->subst(
+                            d.type,
+                            sig.type_params,
+                            w.arguments(f.type_args),
+                        )
+                        w->add_format(concrete)
                     }
                 }
             }
@@ -1229,6 +1261,8 @@ fn (w: mut WitnessReplay)->table_for(
     if !live {
         return 0
     }
+    // Every table holds what writes the type's literal form, and its text.
+    w->add_format(impl)
     let owner: ?u32 = impl.named_index()
     var methods = List<?u32>.new()
     var bases = List<u32>.new()
@@ -1424,6 +1458,9 @@ fn (w: mut WitnessReplay)->body_edges(bodies: checked::Bodies, id: checked::Body
     let body: checked::Body = bodies.body(id)
     for l in bodies.local_run(body.locals) {
         w->held_edge(l.type)
+    }
+    for t in bodies.type_run(body.formats) {
+        w.demands->push(WitnessDemand.Format{ type: t })
     }
     w->stmts_edge(body.stmts)
     let anons: []checked::Anon = bodies.anon_run(body.anons)

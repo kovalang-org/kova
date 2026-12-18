@@ -1,8 +1,9 @@
-//! The functions a type's values are compared, ordered, hashed, dropped
-//! and cloned with, as the existing compiler's `instantiate` makes them
-//! for each type a compiled body holds (`TypeFns`).
+//! The functions a type's values are compared, ordered, hashed, dropped,
+//! cloned and formatted with, as the existing compiler's `instantiate`
+//! makes them for each type a compiled body holds or formats (`TypeFns`).
 
 import std
+import kova_selfhost::ast
 import kova_selfhost::checked
 import kova_selfhost::std_assets
 
@@ -13,6 +14,8 @@ pub struct TypeFunctions {
     pub hash: ?u32 = null,
     pub drop: ?u32 = null,
     pub clone: ?u32 = null,
+    pub format: ?u32 = null,
+    pub format_literal: bool = false,
 }
 
 // The operators a comparison of `std` calls, by their tags.
@@ -20,13 +23,15 @@ const EQ_OPERATOR: u8 = 5
 const LT_OPERATOR: u8 = 6
 
 // After the walk drains what `main` or the tests reach, as Zig's
-// `instantiate` does after its drain: each type a compiled body holds, in
-// slot order, gets the `==`, `<`, `hash`, `cleanup` and `clone` its values
-// need, each instance drained before the next. That is every held type of
-// the installed `std` (the prefix lays its types out before any program
-// holds them, so their rows name no functions until a program does), and
-// each type the package made from a generic declaration of `std`. One made
-// may hold more types, so they are read again until none is left. A type
+// `instantiate` does after its drain: each type a compiled body formats
+// gets its own `format`, and each type it holds, in slot order, the `==`,
+// `<`, `hash`, `cleanup` and `clone` its values need, each drained before
+// the next: every held type of the installed `std` (the prefix lays its
+// types out before any program holds them, so their rows name no
+// functions until a program does), each type the package made from a
+// generic declaration of `std`, and each declaration of the package. One
+// made may format or hold more types, so they are read again until none
+// is left. A type
 // whose functions this port can't find is recorded in `type_gaps` and
 // refused by its layout. An instance only these functions reach is `lazy`:
 // one that can't be copied stays a template, which core refuses to call,
@@ -36,6 +41,7 @@ fn (image: mut PackageImage)->type_functions(
     reach: mut WitnessReplay,
     types: mut TypeStore,
     templates: mut StdTemplates,
+    operators: []DeclaredOperator,
 ) {
     var eager = Set<usize>.new()
     for i, f in reach.instance_rows() {
@@ -43,7 +49,7 @@ fn (image: mut PackageImage)->type_functions(
             eager->add(i)
         }
     }
-    image->make_all_type_functions(mut reach, mut types, mut templates)
+    image->make_all_type_functions(mut reach, mut types, mut templates, operators)
     for i, f in reach.instance_rows() {
         if f.reached && !eager.contains(i) {
             image.lazy->add(i)
@@ -55,55 +61,185 @@ fn (image: mut PackageImage)->make_all_type_functions(
     reach: mut WitnessReplay,
     types: mut TypeStore,
     templates: mut StdTemplates,
+    operators: []DeclaredOperator,
 ) {
     var done = Set<u32>.new()
+    var n: usize = 0
     for {
-        var made: bool = false
-        var k: u32 = 0
-        for k < types.published_len() {
-            if reach.held.contains(k) && !done.contains(k) {
-                done->add(k)
-                made = true
-                // A held row of the prefix the walk hasn't read yet, as a
-                // field of one it has: read it, and hold what it holds,
-                // as Zig's `holdAll` does.
-                if !types.holds(k) {
-                    if types->demand(k) == null {
-                        continue
-                    }
-                    reach.pending_types->push(k)
-                    reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
-                }
-                image->make_type_functions(mut reach, mut types, mut templates, k)
-            }
-            k += 1
+        reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+        // As Zig's loop: the types formatted, then the functions of the
+        // types held, then again while either made more.
+        for n < reach.formats.len() {
+            let t: checked::Type = reach.formats[n]
+            n += 1
+            image->format_type(mut reach, mut types, mut templates, operators, t)
         }
-        if !made {
+        for {
+            reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+            var made: bool = false
+            var k: u32 = 0
+            for k < types.published_len() {
+                if reach.held.contains(k) && !done.contains(k) {
+                    done->add(k)
+                    made = true
+                    // A held row of the prefix the walk hasn't read yet, as a
+                    // field of one it has: read it, and hold what it holds,
+                    // as Zig's `holdAll` does.
+                    if !types.holds(k) {
+                        if types->demand(k) == null {
+                            continue
+                        }
+                        reach.pending_types->push(k)
+                        reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+                    }
+                    image->make_type_functions(mut reach, mut types, mut templates, operators, k)
+                }
+                k += 1
+            }
+            if !made {
+                break
+            }
+        }
+        if !reach.drained() || n < reach.formats.len() {
+            continue
+        }
+        return
+    }
+}
+
+// What formatting `t` needs, as Zig's loop over `formats`: an optional's
+// item, a result's value and error, and of a struct or an enum, its own
+// `format` where its declaration implements `std::Format` and writes one,
+// then what it holds, unless that `format` names what it writes (see
+// `format_is_literal`). A row of the installed prefix has its own.
+fn (image: mut PackageImage)->format_type(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+    operators: []DeclaredOperator,
+    t: checked::Type,
+) {
+    if t == checked::ERR {
+        return
+    }
+    if t.is_optional() {
+        reach->add_format(t.item())
+        return
+    }
+    if t.is_union() {
+        reach->add_format(t.union_value())
+        reach->add_format(t.union_error())
+        return
+    }
+    let k: ?u32 = t.named_index()
+    if k == null || k < types.frozen_len() || !types.holds(k) {
+        return
+    }
+    let row: TypeRow = types.row(k).clone()
+    if row.pointer || row.iface != null || row.open || row.param {
+        return
+    }
+    let decl: TypeRow = types.row(row.decl(k)).clone()
+    var written: bool = false
+    if decl.formats_itself() {
+        let made: ?u32!FunctionGap = image->implementation(
+            mut reach,
+            mut types,
+            mut templates,
+            operators,
+            k,
+            Wanted.Attached{ name: "format" },
+        )
+        if made.error != null {
+            image->type_gap(k, made.error.text())
             return
+        }
+        let f: ?u32 = made
+        if f != null {
+            written = true
+            var fns: TypeFunctions = image.type_fns.get(k) ?? TypeFunctions{ .. }
+            fns.format = f
+            fns.format_literal = decl.format_is_literal()
+            image.type_fns->put(k, fns)
+        }
+    }
+    if written && decl.format_is_literal() {
+        return
+    }
+    let list: ?checked::ListFields = types.list_fields(row, false)
+    if list != null {
+        let items: checked::Type = row.fields[usize(list.items)].type
+        let item: ?checked::Type = types.pointee(items)
+        if item != null {
+            reach->add_format(item)
+        }
+        return
+    }
+    for j in 0..<row.lists() {
+        for f in row.list(j) {
+            reach->add_format(f.type)
         }
     }
 }
 
+// Whether declaration `decl` writes its own `format`: it implements
+// `std::Format`, as a line of the package names it or `std`'s row has it.
+fn (decl: TypeRow).formats_itself() bool {
+    if (decl.std_ifaces & std_bit(FORMAT_TAG)) != 0 {
+        return true
+    }
+    for p in decl.written_implements {
+        if p.text == "std::Format" {
+            return true
+        }
+    }
+    return false
+}
+
+// Zig's `Table.formatIsLiteral`: a type of `std`, other than an error,
+// whose own `format` writes even its literal form, unless it is a struct
+// whose fields are all public.
+fn (decl: TypeRow).format_is_literal() bool {
+    if decl.variants == null && decl.fields.len() != 0 {
+        var open: bool = true
+        for f in decl.fields {
+            if !f.public {
+                open = false
+            }
+        }
+        if open {
+            return false
+        }
+    }
+    return decl.src.in_std() && !decl.is_error
+}
+
+// The functions a held type's values are compared, ordered, hashed,
+// dropped and cloned with, as Zig's `instantiate` makes them: of each
+// interface of `std` its declaration implements, the one it declares or
+// writes (a function of the package, or an instance of `std`'s for an
+// instance of a generic declaration of `std`), reached and drained.
 fn (image: mut PackageImage)->make_type_functions(
     reach: mut WitnessReplay,
     types: mut TypeStore,
     templates: mut StdTemplates,
+    operators: []DeclaredOperator,
     k: u32,
 ) {
     let row: TypeRow = types.row(k).clone()
     if row.open || row.param || row.iface != null {
         return
     }
-    // The package's own declarations: this port finds functions only in
-    // the installed `std`, and the layout of a local type that writes one
-    // is refused.
-    if k >= types.frozen_len() && (!row.is_instance(k) || !row.src.in_std()) {
+    let decl: TypeRow = types.row(row.decl(k)).clone()
+    if k >= types.frozen_len() && row.is_instance(k) != decl.src.in_std() {
+        // Neither an instance of `std`'s nor a declaration of the
+        // package's: an array, a pointer or a function type, whose
+        // functions core derives, or an instance of a generic declaration
+        // of the package's, which an executable refuses.
         return
     }
-    let owner: u32 = row.decl(k)
-    let decl: TypeRow = types.row(owner).clone()
     let t: checked::Type = checked::Type.of_named(k)
-    var fns = TypeFunctions{ .. }
+    var fns: TypeFunctions = image.type_fns.get(k) ?? TypeFunctions{ .. }
     if (decl.std_ifaces & std_bit(EQ_TAG)) != 0 {
         let has: Has = types.equality_of(t)
         if has == Has.Unknown {
@@ -111,10 +247,11 @@ fn (image: mut PackageImage)->make_type_functions(
             return
         }
         if has == Has.Yes {
-            let made: ?u32!FunctionGap = image->implement(
+            let made: ?u32!FunctionGap = image->implementation(
                 mut reach,
                 mut types,
                 mut templates,
+                operators,
                 k,
                 Wanted.Operator{ tag: EQ_OPERATOR },
             )
@@ -132,10 +269,11 @@ fn (image: mut PackageImage)->make_type_functions(
             return
         }
         if has == Has.Yes {
-            let made: ?u32!FunctionGap = image->implement(
+            let made: ?u32!FunctionGap = image->implementation(
                 mut reach,
                 mut types,
                 mut templates,
+                operators,
                 k,
                 Wanted.Operator{ tag: LT_OPERATOR },
             )
@@ -153,10 +291,11 @@ fn (image: mut PackageImage)->make_type_functions(
             return
         }
         if has == Has.Yes {
-            let made: ?u32!FunctionGap = image->implement(
+            let made: ?u32!FunctionGap = image->implementation(
                 mut reach,
                 mut types,
                 mut templates,
+                operators,
                 k,
                 Wanted.Attached{ name: "hash" },
             )
@@ -168,10 +307,11 @@ fn (image: mut PackageImage)->make_type_functions(
         }
     }
     if decl.drops {
-        let cleanup: ?u32!FunctionGap = image->implement(
+        let cleanup: ?u32!FunctionGap = image->implementation(
             mut reach,
             mut types,
             mut templates,
+            operators,
             k,
             Wanted.Attached{ name: "cleanup" },
         )
@@ -187,10 +327,11 @@ fn (image: mut PackageImage)->make_type_functions(
             return
         }
         if has == Has.Yes {
-            let clone: ?u32!FunctionGap = image->implement(
+            let clone: ?u32!FunctionGap = image->implementation(
                 mut reach,
                 mut types,
                 mut templates,
+                operators,
                 k,
                 Wanted.Attached{ name: "clone" },
             )
@@ -234,6 +375,60 @@ enum Wanted {
     Attached {
         name: String,
     },
+}
+
+// The function of `k` that `wanted` names, reached and drained, as Zig's
+// `implementation`: for a declaration of the package, the operator it
+// declares or the function it writes; for an instance of a generic
+// declaration of `std`, the instance of what `std` declares with `k`'s
+// type arguments. Null where there is none. The error says what this
+// port can't find or make.
+fn (image: mut PackageImage)->implementation(
+    reach: mut WitnessReplay,
+    types: mut TypeStore,
+    templates: mut StdTemplates,
+    operators: []DeclaredOperator,
+    k: u32,
+    wanted: Wanted,
+) ?u32!FunctionGap {
+    if types.row(types.row(k).decl(k)).src.in_std() {
+        return try image->implement(mut reach, mut types, mut templates, k, wanted)
+    }
+    let local: ?usize
+    match wanted {
+        Wanted.Operator => {
+            let t: checked::Type = checked::Type.of_named(k)
+            let op: ast::Operator
+            if wanted.tag == EQ_OPERATOR {
+                op = ast::Operator.Eq
+            } else {
+                op = ast::Operator.Lt
+            }
+            let at: ?usize = types.find_operator(operators, op, t, t)
+            if at == null {
+                local = null
+            } else {
+                local = reach.local_slot(operators[at].callee.slot)
+                if local == null {
+                    return FunctionGap.NoInstance
+                }
+            }
+        }
+        Wanted.Attached => {
+            let found: ?u32 = method(image.sigs[0..], k, wanted.name)
+            if found == null {
+                local = null
+            } else {
+                local = usize(found)
+            }
+        }
+    }
+    if local == null {
+        return null
+    }
+    reach->reach(local)
+    reach->drain(mut image.module.bodies, mut types, image.sigs[0..])
+    return image.prefix + u32(local)
 }
 
 // The instance of what std declares for instance `k`'s declaration, made

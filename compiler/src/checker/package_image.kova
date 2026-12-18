@@ -139,6 +139,7 @@ fn (image: mut PackageImage)->publish_types(
     units: []Unit,
     packages: package::Packages,
     templates: mut StdTemplates,
+    operators: []DeclaredOperator,
 ) ?CheckGap {
     if !image.keep || (image.main == null && image.module.test_rows().len() == 0) {
         return null
@@ -147,7 +148,13 @@ fn (image: mut PackageImage)->publish_types(
         return image.gap.clone()
     }
     // Instances may make types, so they are made before the layouts.
-    let walk: WitnessReplay = image->instantiate(mut types, mut templates, units, packages)
+    let walk: WitnessReplay = image->instantiate(
+        mut types,
+        mut templates,
+        units,
+        packages,
+        operators,
+    )
     for i, instance in walk.instance_rows() {
         let gap: ?InstanceGap = instance.gap
         // A function only a type's values need (type_functions) that
@@ -209,6 +216,15 @@ fn (image: mut PackageImage)->publish_types(
             }
             layout = named
         }
+        if layout == null && image.derives_hash(types, slot) {
+            // Zig's row says whether the image hashes (`m.hashes`), a fact
+            // this port doesn't publish yet.
+            return CheckGap.of(
+                units[0].src,
+                0,
+                "executable type layout `${row.name}`: a derived `hash` without the image's hashing fact",
+            )
+        }
         if layout == null {
             layout = local_record_type(mut image.module, units, packages, types, slot)
         }
@@ -242,6 +258,8 @@ fn (image: mut PackageImage)->publish_types(
             decl.hash = fns.hash
             decl.drop = fns.drop
             decl.clone = fns.clone
+            decl.format = fns.format
+            decl.format_literal = fns.format_literal
         } else if walk.held.contains(slot) && types.has_functions(slot) {
             // A held type whose functions weren't made has none to name.
             return CheckGap.of(
@@ -303,6 +321,7 @@ fn (image: mut PackageImage)->instantiate(
     templates: mut StdTemplates,
     units: []Unit,
     packages: package::Packages,
+    operators: []DeclaredOperator,
 ) WitnessReplay {
     var reach = WitnessReplay.new(image.prefix, image.functions.len())
     for unit in units {
@@ -334,11 +353,22 @@ fn (image: mut PackageImage)->instantiate(
     // bodies hold get their functions either way.
     reach.std_pack = mem::replace(mut image.pack, null)
     reach->resolve_reached(mut image.module.bodies, mut types, image.sigs, roots)
-    image->type_functions(mut reach, mut types, mut templates)
+    image->type_functions(mut reach, mut types, mut templates, operators)
     reach->resolve_rest(mut image.module.bodies, mut types, image.sigs)
     image.pack = mem::replace(mut reach.std_pack, null)
     reach->keep_implementing(image.implementing[0..])
     return reach
+}
+
+// Whether `slot`, a declaration of the package, implements `std::Hash`
+// with the compiler's `hash` of its fields.
+fn (image: PackageImage).derives_hash(types: TypeStore, slot: u32) bool {
+    let row: TypeRow = types.row(slot)
+    if row.is_instance(slot) || row.src.in_std() || (row.std_ifaces & HASH_BOUND) == 0 {
+        return false
+    }
+    let t: checked::Type = checked::Type.of_named(slot)
+    return method(image.sigs[0..], slot, "hash") == null && types.hashed_of(t) != Has.No
 }
 
 // The functions made for type `slot`, which a compiled body holds.
