@@ -241,7 +241,8 @@ fn (w: mut BodyLowering)->result_turn(
         return LowerFault.BadFacts
     }
     if failed && plan.trace {
-        turn.loc = error_operand_loc(b, operand)
+        // Both drops and returns use the checked expression's own location.
+        turn.loc = expression_drop_site(b, operand)
     }
     if (
         target != null
@@ -284,36 +285,12 @@ fn (w: BodyLowering).result_arm_target(at: checked::OccId) ?ValueId {
     return null
 }
 
-fn error_operand_loc(b: checked::Bodies, id: checked::ExprId) ?checked::Loc {
-    let expr: checked::Expr = b.expr(id)
-    let kind: checked::ExprKind = expr.kind
-    let origin: ?checked::LocId = expr.origin
-    match kind {
-        checked::ExprKind.Variant => {
-            if kind.loc != null {
-                return kind.loc
-            }
-        }
-        checked::ExprKind.StructLit => return kind.loc
-        checked::ExprKind.Call => {
-            let loc: ?checked::LocId = kind.call.loc
-            if loc != null {
-                return b.loc(loc)
-            }
-        }
-        _ => {}
-    }
-    if origin != null {
-        return b.loc(origin)
-    }
-    return null
-}
-
-fn (w: mut BodyLowering)->result_trace(
+// zig: translate.zig:errorTraceSite
+fn (w: mut BodyLowering)->error_trace_site(
     b: checked::Bodies,
     plan: BodyPlan,
     loc: ?checked::Loc,
-    previous: ?ValueId,
+    label: String,
 ) ValueId!LowerFault {
     var at: ?checked::Loc = loc
     if at == null {
@@ -325,17 +302,32 @@ fn (w: mut BodyLowering)->result_trace(
     }
     let path: String = trace_escape(b.text(at.file))
     let symbol: String = trace_escape(name)
-    let label: String
-    if previous != null {
-        label = "try"
-    } else {
-        label = "returned"
-    }
     let bytes: Run<u8> = w.payloads->add_data(
         "  ${path}:${at.line}:${at.col} in ${symbol} (${label})\n",
     )
-    let site: ValueId = w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: bytes })
-    let from: ValueId = previous ?? w.graph->emit(ENUM_TAG, Op.Iconst{ bits: 0 })
+    return w.graph->emit(Lane.Ptr, Op.DataAddr{ bytes: bytes })
+}
+
+// zig: translate.zig:errorTraceStep
+fn (w: mut BodyLowering)->result_trace(
+    b: checked::Bodies,
+    plan: BodyPlan,
+    loc: ?checked::Loc,
+    previous: ?ValueId,
+    label: String,
+) ValueId!LowerFault {
+    var site: ValueId = try w->error_trace_site(b, plan, loc, label)
+    let from: ValueId
+    if label == "wrapped" {
+        // An absent optional cause starts a trace at this return.
+        let zero: ValueId = w.graph->constant(ENUM_TAG, 0)
+        from = previous ?? zero
+        let cond: ValueId = w.graph->compare(Comparison.Ne, from, zero)
+        let returned: ValueId = try w->error_trace_site(b, plan, loc, "returned")
+        site = w.graph->emit(Lane.Ptr, Op.Select{ cond: cond, yes: site, no: returned })
+    } else {
+        from = previous ?? w.graph->constant(ENUM_TAG, 0)
+    }
     let step: ?ValueId = w->runtime_value(ENUM_TAG, runtime("error_trace_step"), [from, site])
     if step == null {
         return LowerFault.BadPlan
@@ -691,7 +683,7 @@ fn (w: mut BodyLowering)->try_finish(
         if turn.group {
             trace = try w->group_trace(m.bodies, plan, turn.loc, previous)
         } else {
-            trace = try w->result_trace(m.bodies, plan, turn.loc, previous)
+            trace = try w->result_trace(m.bodies, plan, turn.loc, previous, "try")
         }
     } else {
         trace = null
