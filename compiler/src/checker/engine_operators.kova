@@ -2328,11 +2328,72 @@ pub fn (c: mut Engine)->engine_prefix_of(l: ast::ExprRef, r: ast::ExprRef) ?Engi
 
 // zig: operators.zig:lengthTest
 pub fn (c: mut Engine)->engine_length_test(
-    _: ast::BinOp,
-    _: ast::ExprRef,
-    _: ast::ExprRef,
+    op: ast::BinOp,
+    l: ast::ExprRef,
+    r: ast::ExprRef,
 ) ?u32!BodyError {
-    return c->unported("zig:operators.zig:lengthTest")
+    let is_and: bool = op == ast::BinOp.And
+    let cmp: ast::ExprKind = c.file.arena.expr(r.strip_parens(c.file.arena)).kind
+    let prefix: ?EnginePrefix
+    match cmp {
+        ast::ExprKind.Binary => {
+            if (is_and && cmp.op != ast::BinOp.Eq) || (!is_and && cmp.op != ast::BinOp.Ne) {
+                return null
+            }
+            prefix = try c->engine_prefix_of(cmp.lhs, cmp.rhs)
+        }
+        _ => return null
+    }
+    if prefix == null {
+        return null
+    }
+    var test_ref: ast::ExprRef = l.strip_parens(c.file.arena)
+    let left: ast::ExprKind = c.file.arena.expr(test_ref).kind
+    match left {
+        ast::ExprKind.Binary => {
+            if left.op == op {
+                test_ref = left.rhs.strip_parens(c.file.arena)
+            }
+        }
+        _ => return null
+    }
+    let node: ast::Expr = c.file.arena.expr(test_ref)
+    match node.kind {
+        ast::ExprKind.Binary => {
+            if (
+                (is_and && node.kind.op != ast::BinOp.Ge)
+                || (!is_and && node.kind.op != ast::BinOp.Lt)
+            ) {
+                return null
+            }
+            let call: ast::ExprKind = (
+                c.file.arena.expr(node.kind.lhs.strip_parens(c.file.arena)).kind
+            )
+            match call {
+                ast::ExprKind.MethodCall => {
+                    if call.name.text(c.src) != "len" || call.args.len() != 0 {
+                        return null
+                    }
+                    if c.engine_source(call.object) != prefix.object {
+                        return null
+                    }
+                }
+                _ => return null
+            }
+            let lit: ast::ExprKind = c.file.arena.expr(prefix.literal).kind
+            match lit {
+                ast::ExprKind.String => {
+                    let length = checked::Int128.of_u64(u64(c.src.spelling(lit.bytes).len()))
+                    if (try c->engine_literal_value(node.kind.rhs)) != length {
+                        return null
+                    }
+                }
+                _ => panic("expected string prefix")
+            }
+            return node.start
+        }
+        _ => return null
+    }
 }
 
 // zig: operators.zig:prefixCompare
@@ -3031,11 +3092,21 @@ pub fn (c: mut Engine)->engine_time_literal_context(
 
 // zig: operators.zig:compoundOperandType
 pub fn (c: mut Engine)->engine_compound_operand_type(
-    _: ast::BinOp,
-    _: checked::Type,
-    _: ast::ExprRef,
+    op: ast::BinOp,
+    t: checked::Type,
+    value: ast::ExprRef,
 ) checked::Type!BodyError {
-    return c->unported("zig:operators.zig:compoundOperandType")
+    var hint: ?checked::Type = try c->engine_time_literal_context(op, t, value, false)
+    if hint == null {
+        hint = try c->engine_scalar_context(op, t, false)
+    }
+    if hint != null {
+        return hint
+    }
+    if try c.engine_is_std_type(t, "std::Duration") || try c.engine_is_point(t) {
+        return checked::TYPE_I64
+    }
+    return t
 }
 
 // zig: operators.zig:nanosOf

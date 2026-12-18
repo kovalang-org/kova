@@ -1,3 +1,4 @@
+import std::math
 import kova_selfhost::host
 import kova_selfhost::parser
 import kova_selfhost::ast
@@ -185,11 +186,42 @@ pub fn (c: mut Engine)->engine_scan_operand(
 
 // zig: floats.zig:Check.failure
 pub fn (c: mut Engine)->engine_check_failure(
-    _: EngineCheck,
-    _: checked::Type,
-    _: mut EngineWidths,
+    probe: EngineCheck,
+    target: checked::Type,
+    widths: mut EngineWidths,
 ) ?EngineFailure!BodyError {
-    return c->unported("zig:floats.zig:Check.failure")
+    let to: checked::Type = try c->engine_widths_resolve(mut widths, target)
+    let o: ?EngineFloatValue = try c->engine_floats_value(probe.source, probe.checked, mut widths)
+    if o == null {
+        return null
+    }
+    let f: f64
+    match o {
+        EngineFloatValue.Float => f = o.value
+        _ => return null
+    }
+    if math::is_finite(f) {
+        if (
+            probe.kind == EngineFloatCheckKind.Convert
+            && to == checked::TYPE_F32
+            && math::is_inf(f32(f))
+        ) {
+            return EngineFailure.Range{ value: f }
+        }
+        return null
+    }
+    let neg: bool = probe.kind == EngineFloatCheckKind.Neg
+    if (
+        probe.kind != EngineFloatCheckKind.Binary
+        && (try c->engine_floats_named(probe.source, f))
+        && (!neg || !math::is_nan(f))
+    ) {
+        return null
+    }
+    if neg {
+        return EngineFailure.NonFinite{ value: -f }
+    }
+    return EngineFailure.NonFinite{ value: f }
 }
 
 // zig: floats.zig:Check.report
@@ -462,8 +494,59 @@ pub fn (c: mut Engine)->engine_nan_test(
 }
 
 // zig: floats.zig:samePlace
-pub fn (c: mut Engine)->engine_same_place(_: ast::ExprRef, _: ast::ExprRef) bool!BodyError {
-    return c->unported("zig:floats.zig:samePlace")
+pub fn (c: mut Engine)->engine_same_place(a: ast::ExprRef, b: ast::ExprRef) bool!BodyError {
+    var left: ast::ExprRef = a
+    var right: ast::ExprRef = b
+    for {
+        let x: ast::ExprKind = c.file.arena.expr(left.strip_parens(c.file.arena)).kind
+        let y: ast::ExprKind = c.file.arena.expr(right.strip_parens(c.file.arena)).kind
+        match x {
+            ast::ExprKind.Name => {
+                match y {
+                    ast::ExprKind.Name => return c.src.spelling(x.text) == c.src.spelling(y.text)
+                    _ => return false
+                }
+            }
+            ast::ExprKind.Field => {
+                match y {
+                    ast::ExprKind.Field => {
+                        let object: ast::ExprKind = c.file.arena.expr(x.object).kind
+                        match object {
+                            ast::ExprKind.Name => {
+                                if checked::Type.from_name(c.src.spelling(object.text)) != null {
+                                    return false
+                                }
+                            }
+                            _ => {}
+                        }
+                        if (
+                            x.name.text(c.src) != y.name.text(c.src)
+                            || x.colons != y.colons
+                            || (x.arrow == null) != (y.arrow == null)
+                        ) {
+                            return false
+                        }
+                        left = x.object
+                        right = y.object
+                    }
+                    _ => return false
+                }
+            }
+            ast::ExprKind.Index => {
+                match y {
+                    ast::ExprKind.Index => {
+                        if !try c->engine_same_index(x.index, y.index) {
+                            return false
+                        }
+                        left = x.object
+                        right = y.object
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
 }
 
 // zig: floats.zig:sameIndex
