@@ -1019,13 +1019,13 @@ fn slice_member(m: checked::Module, source: checked::Type, index: u32) ?Member {
     let words: checked::ListFields = decl.list
     let word: u32 = u32(WORD.bytes())
     if index == words.count {
-        return Member{ type: checked::USIZE, offset: word, end: 2 * word, boxed: false }
+        return Member{ type: checked::USIZE, offset: word, end: 2 * word, boxed: false, .. }
     }
     if index != words.items || index >= decl.fields.count {
         return null
     }
     let field: checked::Field = m.field_run(decl.fields)[usize(index)]
-    return Member{ type: field.type, offset: 0, end: word, boxed: false }
+    return Member{ type: field.type, offset: 0, end: word, boxed: false, .. }
 }
 
 // The type a member's storage holds: a copy view's members are views too
@@ -1087,7 +1087,39 @@ fn (w: mut BodyLowering)->field_location(
     return Written{ cell: cell, source: member.type, boxed: member.boxed, store: store }
 }
 
+// zig: values.zig:bindingFieldRead
+fn binding_field_read(
+    rows: checked::FactRows,
+    facts: checked::Facts,
+    fact: checked::ValueRow,
+) bool {
+    if fact.backing != checked::Backing.Place {
+        return false
+    }
+    var id: checked::PlaceId = fact.place
+    for _ in 0..<16 {
+        let place: checked::Place = rows.place(facts, id)
+        match place {
+            checked::Place.Binding, checked::Place.Selection => return true
+            checked::Place.Synthetic => return false
+            checked::Place.Projected => {
+                let p: checked::Projection = place.projection
+                match p.step {
+                    checked::Step.Field => {}
+                    _ => return false
+                }
+                match p.base {
+                    checked::ProjectionBase.Place => id = p.base.place
+                    checked::ProjectionBase.Operand => return false
+                }
+            }
+        }
+    }
+    return false
+}
+
 // A field read, once its record or descriptor is lowered.
+// zig: translate.zig:exprWithOutput (field)
 fn (w: mut BodyLowering)->field_read(
     m: checked::Module,
     body: Lowered,
@@ -1119,11 +1151,19 @@ fn (w: mut BodyLowering)->field_read(
     if layout == null {
         return LowerFault.BadPlan
     }
-    let nullable: bool = nullable_layout(ty, layout)
-    // A view of the field is its projected place; a nullable one tests the
-    // stored presence first.
+    // Only an address layout projects the field itself. A payload read
+    // requesting read_place_leaf borrows the optional's contents instead:
+    // its parent reads the presence and payload from the stored bytes.
+    var projected: bool = place || (layout.is_address() && !nullable_layout(ty, layout))
+    if place && w.frames.len() != 0 {
+        let parent: LowerFrame = w.frames.top()
+        match parent {
+            LowerFrame.OptionalPayload => projected = parent.origin == null
+            _ => {}
+        }
+    }
     let cell: ValueId
-    if place || (layout.is_address() && !nullable) {
+    if projected {
         cell = w->field_address(base, member.offset, index, arm)
     } else {
         cell = w->item_address(base, member.offset)
@@ -1138,11 +1178,14 @@ fn (w: mut BodyLowering)->field_read(
     // a copy of the same bytes to snapshot forwarding, as the binding's
     // own read does.
     let stored: checked::ValueType = member_stored(m, record, member.type)
+    if member.foreign && layout == Layout.Lane{ lane: Lane.Bool } {
+        let read = Repr.Lane{ value: w->read_c_bool(at) }
+        return try w->finish_expression(m, body, mut cursor, id, plan, read)
+    }
     let forward: bool = (
-        arm == null
-        && !member.boxed
-        && fact.backing == checked::Backing.Place
-        && inline_place(m.bodies.fact_rows(), body.facts, fact.place)
+        !member.boxed
+        && !member.foreign
+        && binding_field_read(m.bodies.fact_rows(), body.facts, fact)
     )
     let v: Repr
     let output: ?ValueId = w.result_arm_target(id)

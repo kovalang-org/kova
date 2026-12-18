@@ -166,10 +166,9 @@ fn (w: mut BodyLowering)->foreign_child(
     plan: BodyPlan,
     targets: CallTargets,
     expr: checked::ExprId,
-    place: bool,
 ) Repr!LowerFault {
     let base: usize = w.frames.len()
-    w.frames->push(LowerFrame.Expr{ expr: expr, place: place })
+    w.frames->push(LowerFrame.Expr{ expr: expr, place: false })
     var value: ?Repr = null
     for w.frames.len() > base {
         let frame: LowerFrame = w.frames->pop(base)
@@ -225,15 +224,7 @@ fn (w: mut BodyLowering)->foreign_expression(
             )
         }
         checked::ExprKind.PointerCall => {
-            let through: Repr = try w->foreign_child(
-                m,
-                body,
-                mut cursor,
-                plan,
-                targets,
-                k.through,
-                false,
-            )
+            let through: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.through)
             let code: Id<ValueKey> = try through.lane()
             let id: ?u32!PlanFault = w.types.plan->pointer_prototype(
                 m,
@@ -284,15 +275,7 @@ fn (w: mut BodyLowering)->foreign_expression(
             return Repr.Object{ address: home, reusable: reusable, snapshot: false }
         }
         checked::ExprKind.PtrReadString => {
-            let input: Repr = try w->foreign_child(
-                m,
-                body,
-                mut cursor,
-                plan,
-                targets,
-                k.operand,
-                false,
-            )
+            let input: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.operand)
             let pointer: Id<ValueKey> = try w->c_pointer_lane(input)
             let extent: Extent = try w->pointer_extent(m, ty)
             let home: ValueId = w.graph->storage(extent.size, extent.alignment)
@@ -300,9 +283,9 @@ fn (w: mut BodyLowering)->foreign_expression(
             return Repr.Object{ address: home, reusable: false, snapshot: false }
         }
         checked::ExprKind.PtrReadBytes => {
-            let input: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.ptr, false)
+            let input: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.ptr)
             let pointer: Id<ValueKey> = try w->c_pointer_lane(input)
-            let n: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.count, false)
+            let n: Repr = try w->foreign_child(m, body, mut cursor, plan, targets, k.count)
             let count: Id<ValueKey> = try w->lane_of(WORD, n)
             let extent: Extent = try w->pointer_extent(m, ty)
             let home: ValueId = w.graph->storage(extent.size, extent.alignment)
@@ -477,9 +460,33 @@ struct ForeignRun {
     item: checked::ValueType,
 }
 
+// A context or inline array still evaluates as a value. C receives the
+// original place, not the snapshot that evaluation may have produced.
+fn (w: mut BodyLowering)->foreign_backing(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    input: Repr,
+) ValueId!LowerFault {
+    match input {
+        Repr.Place => return input.address
+        _ => {}
+    }
+    let value: checked::ValueRow = try value_of(m.bodies, body, site)
+    if value.backing != checked::Backing.Place {
+        return try input.pair_address()
+    }
+    let point = DropPoint{ site: site, role: checked::PointRole.Acquisition, .. }
+    return try w->place_address(m, body, plan, point, value.place)
+}
+
 // zig: translate.zig:runOf
 fn (w: mut BodyLowering)->foreign_run(
     m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
     ty: checked::ValueType,
     input: Repr,
 ) ForeignRun!LowerFault {
@@ -487,9 +494,12 @@ fn (w: mut BodyLowering)->foreign_run(
     if run.error != null || run == null {
         return LowerFault.BadPlan
     }
-    let base: Id<ValueKey> = try input.pair_address()
+    let base: ValueId
     if run.inline_count != null {
+        base = try w->foreign_backing(m, body, plan, site, input)
         w.graph->expose(base)
+    } else {
+        base = try input.pair_address()
     }
     let items: ValueId = w->run_items(run, base)
     let count: ValueId = w->run_count(run, base)
@@ -534,21 +544,10 @@ fn (w: mut BodyLowering)->foreign_arguments(
         } else {
             let value: checked::ValueRow = try value_of(m.bodies, body, row.input)
             ty = checked::ValueType{ source: value.source, mode: value.mode }
-            var place: bool = false
-            if value.backing == checked::Backing.Place {
-                match arg {
-                    checked::ForeignArg.Context => place = true
-                    checked::ForeignArg.Items, checked::ForeignArg.Counted => {
-                        let decl: ?checked::TypeDecl = declaration(m, value.source)
-                        place = decl != null && decl.array != null
-                    }
-                    _ => {}
-                }
-            }
-            input = try w->foreign_child(m, body, mut cursor, plan, targets, expr, place)
+            input = try w->foreign_child(m, body, mut cursor, plan, targets, expr)
             match arg {
                 checked::ForeignArg.Counted => {
-                    let run: ForeignRun = try w->foreign_run(m, ty, input)
+                    let run: ForeignRun = try w->foreign_run(m, body, plan, row.input, ty, input)
                     args->push(run.items)
                     args->push(run.count)
                     continue
@@ -565,7 +564,7 @@ fn (w: mut BodyLowering)->foreign_arguments(
             args->push(try w->record_operand(m, record, ty, input))
             continue
         }
-        var lane: Id<ValueKey> = try w->foreign_argument(m, row, ty, input, mut copies)
+        var lane: Id<ValueKey> = try w->foreign_argument(m, body, plan, row, ty, input, mut copies)
         if at >= usize(shape.params.count) {
             lane = w->promote(lane)
         } else {
@@ -598,6 +597,8 @@ fn (w: mut BodyLowering)->record_operand(
 // zig: translate.zig:foreignArgument
 fn (w: mut BodyLowering)->foreign_argument(
     m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
     row: checked::Boundary,
     ty: checked::ValueType,
     input: ?Repr,
@@ -646,10 +647,12 @@ fn (w: mut BodyLowering)->foreign_argument(
             copies->push(ForeignCopy{ place: place, copy: copy, extent: extent })
             return copy
         }
-        checked::ForeignOperand.CallbackContext => return try input.pair_address()
+        checked::ForeignOperand.CallbackContext => {
+            return try w->foreign_backing(m, body, plan, row.input, input)
+        }
         checked::ForeignOperand.String => return w->read(Lane.Ptr, try input.pair_address())
         checked::ForeignOperand.Items => {
-            let run: ForeignRun = try w->foreign_run(m, ty, input)
+            let run: ForeignRun = try w->foreign_run(m, body, plan, row.input, ty, input)
             let nil: ValueId = w.graph->emit(Lane.Ptr, Op.Pnull)
             let present: ValueId = w.graph->emit(
                 Lane.Bool,
