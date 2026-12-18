@@ -6,6 +6,140 @@ import kova_selfhost::ast
 import kova_selfhost::parser
 import kova_selfhost::checked
 
+// The installed portion of Types.lines and Types.type_spellings. The line's
+// ordinal identifies it even when the optional argument varies between uses.
+pub struct EngineTypeIndexes {
+    lines: List<EngineBuiltinLine> = List<EngineBuiltinLine>.new(),
+    spellings: List<EngineInstalledSpelling> = List<EngineInstalledSpelling>.new(),
+}
+
+struct EngineInstalledSpelling {
+    site: EngineTypeSite,
+    spelling: EngineAliasSpelling,
+}
+
+struct EngineBuiltinLine {
+    of: checked::Type,
+    param: ?checked::Type = null,
+    src: SourceRef,
+    at: u32,
+    name: String,
+    implemented: List<u32>,
+    implements_at: List<Path>,
+    std_ifaces: u8,
+    std_at: [6]u32 = [0, 0, 0, 0, 0, 0],
+    conditions: List<Condition> = List<Condition>.new(),
+}
+
+pub struct EngineLineOf {
+    line: u32,
+    arg: ?checked::Type,
+}
+
+// zig: types.zig:Types.lineOf
+pub fn (indexes: EngineTypeIndexes).line_of(t: checked::Type) ?EngineLineOf {
+    if t == checked::ERR {
+        return null
+    }
+    for i, line in indexes.lines {
+        if line.param != null {
+            if t.is_optional() {
+                return EngineLineOf{ line: u32(i), arg: t.item() }
+            }
+        } else if line.of == t {
+            return EngineLineOf{ line: u32(i), arg: null }
+        }
+    }
+    return null
+}
+
+// Read the two runs from std_prefix_rows.Indexes in wire order. A source
+// in the installed image is a std file ordinal, not a package file index.
+pub fn (p: Prefix).engine_type_indexes() EngineTypeIndexes!RowError {
+    let row: []u8 = try p.index_bytes()
+    var r = In{ form: RefForm.Image, .. }
+    for _ in 0..<6 {
+        try r->word(row)  // written and nominal
+    }
+    for _ in 0..<try r->count(row) {
+        try r->word(row)  // builtins
+    }
+    if try r->flag(row) {
+        for _ in 0..<5 {
+            try r->word(row)  // hashing
+        }
+    }
+    try r->maybe_word(row)  // format_iface
+    if try r->flag(row) {
+        try r->type(row)  // static_self
+    }
+    var out = EngineTypeIndexes{ .. }
+    for _ in 0..<try r->count(row) {
+        out.lines->push(try r->engine_builtin_line(row))
+    }
+    try r->maybe_word(row)  // std_origin
+    for _ in 0..<try r->count(row) {
+        try r->bytes(row)  // std_decls
+        try r->word(row)
+    }
+    for _ in 0..<try r->count(row) {
+        let site = EngineTypeSite{ src: try r->source(row), start: try r->word(row) }
+        var spelling = EngineAliasSpelling{
+            text: try r->text(row),
+            declaration: try r->maybe_word(row),
+            ..
+        }
+        for _ in 0..<try r->count(row) {
+            spelling.references->push(
+                EngineAliasReference{
+                    text: try r->text(row),
+                    index: try r->word(row),
+                    constant: try r->flag(row),
+                },
+            )
+        }
+        spelling.repeatable = try r->flag(row)
+        out.spellings->push(EngineInstalledSpelling{ site: site, spelling: own spelling })
+    }
+    return out
+}
+
+fn (r: mut In)->engine_builtin_line(row: []u8) EngineBuiltinLine!RowError {
+    let of: checked::Type = try r->type(row)
+    let param: ?checked::Type
+    if try r->flag(row) {
+        param = try r->type(row)
+    } else {
+        param = null
+    }
+    var line = EngineBuiltinLine{
+        of: of,
+        param: param,
+        src: try r->source(row),
+        at: try r->word(row),
+        name: try r->text(row),
+        implemented: try r->words(row),
+        implements_at: try r->paths(row),
+        std_ifaces: try r->byte(row),
+        ..
+    }
+    for i in 0..<STD_IFACES {
+        line.std_at[i] = try r->word(row)
+    }
+    for _ in 0..<try r->count(row) {
+        line.conditions->push(
+            Condition{
+                on: try r->target(row),
+                parameter: try r->word(row),
+                bound: try r->target(row),
+                at: try r->word(row),
+                part: ObjectRef{ id: try r->word(row) },
+            },
+        )
+    }
+    return line
+}
+
 // zig: written_types.zig:moduleName
 pub fn engine_module_name(src: diag::Source) String {
     if src.module.len() == 0 {
@@ -24,6 +158,28 @@ fn (cap: EngineCapability).public_method(name: String) bool {
         EngineCapability.Io => return name == "within" || name == "until" || name == "cpu"
         EngineCapability.Cpu => return name == "until" || name == "parallelism"
         EngineCapability.Capability => return false
+    }
+}
+
+// zig: helpers.zig:ownMark
+pub fn (c: Engine).engine_own_mark(e: ast::ExprRef) ?ast::ExprRef {
+    let x: ast::ExprRef = e.strip_parens(c.file.arena)
+    match c.file.arena.expr(x).kind {
+        ast::ExprKind.Give => return x
+        _ => return null
+    }
+}
+
+// zig: helpers.zig:pastOwn
+pub fn (c: Engine).engine_past_own(e: ast::ExprRef) ast::ExprRef {
+    let mark: ?ast::ExprRef = c.engine_own_mark(e)
+    if mark == null {
+        return e
+    }
+    let kind: ast::ExprKind = c.file.arena.expr(mark).kind
+    match kind {
+        ast::ExprKind.Give => return kind.value
+        _ => panic("an own mark is a give expression")
     }
 }
 
