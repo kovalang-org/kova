@@ -18,6 +18,10 @@ pub struct OperatorParam {
     pub interfaces: List<u32> = List<u32>.new(),
     pub is_error: bool = false,
     pub unresolved: bool = false,
+    start: u32 = 0,
+    written: List<Path> = List<Path>.new(),
+    inherited: u32 = 0,
+    constraint_error: bool = false,
 }
 
 struct OperatorScopeOrigin {
@@ -25,6 +29,7 @@ struct OperatorScopeOrigin {
     parameters: List<usize>,
 }
 
+// zig: src/checker/declared_operators.zig:scopeOf
 pub fn (types: TypeStore).operator_scope(
     src: diag::Source,
     f: ast::Fn,
@@ -44,7 +49,12 @@ pub fn (types: TypeStore).operator_scope(
             continue
         }
         let i: ?u32 = try names.type_index(types.installed(), modules, src, scope, base)
-        if i == null || types.row(i).generic != i || !types.operator_home(units, src, i) {
+        if (
+            i == null
+            || !types.holds(i)
+            || types.row(i).generic != i
+            || !types.operator_home(units, src, i)
+        ) {
             if written.contains(": ") {
                 diags->add(
                     src,
@@ -69,117 +79,291 @@ pub fn (types: TypeStore).operator_scope(
             continue
         }
         var origin = OperatorScopeOrigin{ declaration: i, parameters: List<usize>.new() }
-        for written_param in listed.split(", ") {
-            let colon: usize = written_param.index_of(": ") ?? written_param.len()
-            let name: String = written_param[..<colon]
-            var k: ?usize = by_name.get(name)
-            if k == null {
-                k = params.len()
-                by_name->put(name.clone(), k)
-                params->push(OperatorParam{ name: name.clone(), .. })
+        let written_params: List<OperatorParam> = operand_type_params(
+            src,
+            p.type_name.start,
+            listed,
+        )
+        for param in written_params {
+            let slot: ?usize = by_name.get(param.name)
+            if slot == null {
+                origin.parameters->push(params.len())
+                by_name->put(param.name.clone(), params.len())
+                params->push(param.clone())
+                continue
             }
-            origin.parameters->push(k)
-            if colon != written_param.len() {
-                for bound in written_param[(colon + 2)..].split(" & ") {
-                    let head: ?usize = bound.last_index_of("::")
-                    if head != null && !src.in_std {
-                        let imported: ?u32 = scope.lookup(modules, bound[..<head])
-                        if scope.binding(imported) == null {
-                            params[k].unresolved = true
-                        }
+            origin.parameters->push(slot)
+            for path in param.written {
+                var seen = false
+                for earlier in params[slot].written {
+                    if earlier.text == path.text {
+                        seen = true
+                        break
                     }
-                    let n: u8 = numeric_constraint(bound)
-                    if n != 0 {
-                        params[k].numeric |= n
-                        params[k].std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
-                        if n == INTEGER_BOUND {
-                            params[k].std_ifaces |= HASH_BOUND
-                        }
-                    } else if bound == "std::Error" {
-                        params[k].is_error = true
-                    } else {
-                        let bit: u8 = compiler_interface_bound(bound)
-                        let iface: ?u32 = try names.type_index(
-                            types.installed(),
-                            modules,
-                            src,
-                            scope,
-                            bound,
-                        )
-                        params[k].std_ifaces |= bit
-                        if (
-                            bit == 0
-                            && iface != null
-                            && types.holds(iface)
-                            && types.row(iface).iface != null
-                        ) {
-                            params[k].std_ifaces |= types.row(iface).std_ifaces & ANY_THREAD
-                            if !params[k].interfaces.contains(iface) {
-                                params[k].interfaces->push(iface)
-                            }
-                        } else if bit == 0 {
-                            params[k].unresolved = true
-                        }
-                    }
+                }
+                if !seen {
+                    params[slot].written->push(path.clone())
                 }
             }
         }
-        // A second operand of the same type contributes written bounds, but
-        // inherits the declaration only once.
+        // At most two operands; each declaration contributes bounds once.
         if origins.len() == 0 || origins[0].declaration != i {
             origins->push(own origin)
         }
     }
-    // Zig checks contradictions between written bounds before inheritance.
     for k in 0..<params.len() {
-        let p: OperatorParam = params[k]
-        let numeric: u8 = p.numeric
-        if (
-            numeric != 0
-            && (
-                (numeric & (INTEGER_BOUND | FLOAT_BOUND)) == (INTEGER_BOUND | FLOAT_BOUND)
-                || p.is_error
-                || p.interfaces.len() != 0
-                || ((numeric & FLOAT_BOUND) != 0 && (p.std_ifaces & HASH_BOUND) != 0)
-            )
-        ) {
-            params[k].unresolved = true
-        }
+        try types.constrain_operator(src, modules, names, scope, mut params[k], mut diags)
     }
     for origin in origins {
         for j, t in types.row(origin.declaration).args {
-            let inherited: TypeRow = types.row(t.named_index() ?? 0)
-            let k: usize = origin.parameters[j]
-            params[k].numeric |= inherited.numeric
-            params[k].std_ifaces |= inherited.std_ifaces
-            params[k].is_error = params[k].is_error || inherited.is_error
-            if inherited.lanes != null || inherited.constraint_error {
-                params[k].unresolved = true
-            }
-            if inherited.constraints.len() != 0 {
-                var combined: List<u32> = inherited.constraints.clone()
-                for iface in params[k].interfaces {
-                    if !combined.contains(iface) {
-                        combined->push(iface)
-                    }
-                }
-                params[k].interfaces = own combined
-            }
-        }
-    }
-    for p in params {
-        if p.unresolved {
-            diags->add(
-                src,
-                f.name.start,
-                "unported",
-                "checking the declared operator's bounds on `${p.name}` is not supported",
-                "",
-            )
-            break
+            let inherited: TypeRow = types.row(generic_parameter_index(t))
+            params[origin.parameters[j]]->inherit_operator_bounds(inherited)
         }
     }
     return params
+}
+
+// zig: src/checker/generics.zig:nameIn
+fn operator_name_in(text: String, from: u32, name: String) u32 {
+    var i = usize(from)
+    for i < text.len() {
+        let found: ?usize = text[i..].index_of(name)
+        if found == null {
+            break
+        }
+        let k: usize = i + found
+        let end: usize = k + name.len()
+        if (
+            (end == text.len() || !is_name_byte(text[end]))
+            && (k == 0 || !is_name_byte(text[k - 1]))
+        ) {
+            return u32(k)
+        }
+        i = k + 1
+    }
+    return from
+}
+
+// zig: src/checker/generics.zig:operandTypeParams
+fn operand_type_params(src: diag::Source, start: u32, listed: String) List<OperatorParam> {
+    var params = List<OperatorParam>.new()
+    var from: u32 = start
+    for part in listed.split(", ") {
+        let colon: usize = part.index_of(": ") ?? part.len()
+        let name: String = part[..<colon]
+        let at: u32 = operator_name_in(src.text, from, name)
+        from = at + u32(name.len())
+        var p = OperatorParam{ name: name.clone(), start: at, .. }
+        if colon != part.len() {
+            for text in part[(colon + 2)..].split(" & ") {
+                let offset: u32 = operator_name_in(src.text, from, text)
+                from = offset + u32(text.len())
+                p.written->push(
+                    Path{ start: offset, text: text.clone(), segments: u32(text.count("::")) + 1 },
+                )
+            }
+        }
+        params->push(own p)
+    }
+    return params
+}
+
+// An operator inherits with no fresh names, so an overlap with its
+// declaration isn't a repeated constraint.
+// zig: src/checker/generics.zig:inheritConstraints
+fn (p: mut OperatorParam)->inherit_operator_bounds(parent: TypeRow) {
+    p.numeric |= parent.numeric
+    p.std_ifaces |= parent.std_ifaces
+    p.is_error = p.is_error || parent.is_error
+    if parent.constraints.len() == 0 {
+        return
+    }
+    var combined: List<u32> = parent.constraints.clone()
+    for iface in p.interfaces {
+        if !combined.contains(iface) {
+            combined->push(iface)
+        }
+    }
+    p.interfaces = own combined
+    p.inherited = u32(parent.constraints.len())
+}
+
+fn (types: TypeStore).constrain_operator(
+    src: diag::Source,
+    modules: Modules,
+    names: Names,
+    scope: FileScope,
+    p: mut OperatorParam,
+    diags: mut diag::DiagnosticList,
+) !RowError {
+    var first: ?usize = null
+    var hash: ?u32 = null
+    for k in 0..<p.written.len() {
+        let path: Path = p.written[k]
+        let bound: String = path.text
+        let n: u8 = numeric_constraint(bound)
+        let bit: u8 = compiler_interface_bound(bound)
+        if n != 0 || bit != 0 || bound == "std::Error" {
+            if !scope.imported(ROOT_MODULE) {
+                var pieces = List<diag::Piece>.new()
+                pieces->push(src.import_piece(scope.last_import, "import std"))
+                diags->add_edit(
+                    src,
+                    path.start,
+                    "missing-import",
+                    "`std` is not imported in this file",
+                    "add `import std` at the top of the file",
+                    own pieces,
+                )
+            }
+            if n != 0 {
+                if first == null {
+                    first = k
+                }
+                p->operator_numeric(n)
+            } else if bound == "std::Error" {
+                p.is_error = true
+            } else {
+                p.std_ifaces |= bit
+                if bit == HASH_BOUND {
+                    hash = path.start
+                }
+            }
+            continue
+        }
+        let iface: ?u32 = try names.type_index(types.installed(), modules, src, scope, bound)
+        if bound == "std::Copy" || (bound == "Copy" && iface == null) {
+            diags->add(
+                src,
+                path.start,
+                "plain-constraint",
+                "no constraint names plain data, so `${bound}` is no interface: `${p.name}` always moves, whatever type it is given",
+                "remove `${bound}` from `${p.name}`'s constraints; if the body needs a second value, use `std::Clone` and write `x.clone()`, which copies plain data without allocating",
+            )
+        } else if bound == "std::Format" {
+            diags->add(
+                src,
+                path.start,
+                "format-constraint",
+                "every type implements `std::Format`, so `${p.name}` has it already: `\${x}` and `x.format(mut out)` work on a value of any type",
+                "remove `${bound}` from `${p.name}`'s constraints",
+            )
+        } else if bound == "std::Cleanup" {
+            diags->add(
+                src,
+                path.start,
+                "not-built",
+                "`std::Cleanup` in a type parameter's constraint is not built yet: a type implements it, and nothing else names it",
+                "remove `std::Cleanup` there: a value of any type is freed as it goes out of scope already, and its `cleanup` runs then if it has one",
+            )
+            p.constraint_error = true
+        } else if (
+            iface != null
+            && types.holds(iface)
+            && types.row(iface).iface != null
+            && path.segments == 1
+        ) {
+            p.std_ifaces |= types.row(iface).std_ifaces & ANY_THREAD
+            if !p.interfaces.contains(iface) {
+                p.interfaces->push(iface)
+            }
+        } else {
+            // Interface lookup and its fixes must not become a diagnostic
+            // about the compiler itself.
+            p.unresolved = true
+        }
+    }
+    if first != null && !p.constraint_error && !p.unresolved {
+        types.operator_numeric_met(src, mut p, first, hash, mut diags)
+    }
+}
+
+// zig: src/checker/declarations.zig:numericOn
+fn (p: mut OperatorParam)->operator_numeric(n: u8) {
+    p.numeric |= n
+    p.std_ifaces |= EQUALITY_IFACE | ORDER_IFACE
+    if n == INTEGER_BOUND {
+        p.std_ifaces |= HASH_BOUND
+    }
+}
+
+// zig: src/checker/declarations.zig:numericMet
+fn (types: TypeStore).operator_numeric_met(
+    src: diag::Source,
+    p: mut OperatorParam,
+    first: usize,
+    hash: ?u32,
+    diags: mut diag::DiagnosticList,
+) {
+    let at: Path = p.written[first]
+    let both: bool = (p.numeric & (INTEGER_BOUND | FLOAT_BOUND)) == (INTEGER_BOUND | FLOAT_BOUND)
+    let other: ?String
+    if p.is_error {
+        other = "std::Error"
+    } else if p.interfaces.len() != 0 {
+        other = types.row(p.interfaces[0]).own_name()
+    } else {
+        other = null
+    }
+    if !both && other == null && (hash == null || (p.numeric & FLOAT_BOUND) == 0) {
+        return
+    }
+    p.constraint_error = true
+    if !both && other == null && hash != null {
+        diags->add(
+            src,
+            hash,
+            "unmet-constraint",
+            "no type meets both `std::Float` and `std::Hash`: a float has no `std::Hash`, as it isn't equal to itself when it is NaN",
+            "remove `std::Hash`; for a map's key, constrain `${p.name}` by `std::Integer` in place of `std::Float`, which extends it",
+        )
+    } else if other != null {
+        diags->add(
+            src,
+            at.start,
+            "unmet-constraint",
+            "no type meets both `${at.text}` and `${other}`: only the built-in numbers meet `${at.text}`, and a number implements no interface",
+            "remove `${other}` or `${at.text}` from `${p.name}`'s constraints",
+        )
+    } else {
+        diags->add(
+            src,
+            at.start,
+            "unmet-constraint",
+            "no number meets all of `${p.name}`'s constraints: an integer is no float",
+            "keep `std::Integer` or `std::Float`, and remove the other from `${p.name}`'s constraints",
+        )
+    }
+}
+
+fn (types: mut TypeStore)->operator_parameters(
+    params: []OperatorParam,
+    file: u32,
+    src: diag::Source,
+) List<Scoped> {
+    var scope = List<Scoped>.new()
+    for p in params {
+        let t: checked::Type = types->append(
+            TypeRow{
+                name: p.name.clone(),
+                src: SourceRef.File{ index: file },
+                name_start: p.start,
+                line: src.line_col(p.start).line,
+                in_test_file: is_test_file(src.name),
+                is_error: p.is_error,
+                param: true,
+                open: true,
+                constraints: p.interfaces.clone(),
+                inherited_constraints: p.inherited,
+                constraint_error: p.constraint_error,
+                std_ifaces: p.std_ifaces,
+                numeric: p.numeric,
+                ..
+            },
+        )
+        scope->push(Scoped{ name: p.name.clone(), type: t })
+    }
+    return scope
 }
 
 fn compiler_interface_bound(written: String) u8 {

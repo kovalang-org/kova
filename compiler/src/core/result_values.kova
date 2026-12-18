@@ -707,3 +707,240 @@ fn (w: mut BodyLowering)->try_finish(
     let success: Repr = try w->read_result_arm(m, plan, result_leaf(turn.input, false), home, false)
     return try w->finish_expression(m, body, mut cursor, turn.occurrence, plan, success)
 }
+
+// Only a final initialized local, single-field updates and a return can
+// borrow the success arm of the caller's private result home.
+// zig: src/core/translate.zig:tryReturnTail
+fn (w: BodyLowering).try_return_tail(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    cursor: Cursor,
+    tail: []checked::Stmt,
+    targets: CallTargets,
+) bool!LowerFault {
+    let dest: ?checked::ValueType = plan.result_home
+    if (
+        tail.len() < 2
+        || dest == null
+        || dest.mode != checked::Mode.Value
+        || !dest.source.is_union()
+        || w.in_pass != null
+        || w.producer != null
+        || w.loop_text_open()
+    ) {
+        return false
+    }
+    let local: u32
+    let first: checked::Stmt = tail[0]
+    match first {
+        checked::Stmt.Local => {
+            let init: ?checked::ExprId = first.value
+            if init == null || !forwards_try_call(m.bodies, init, dest, targets) {
+                return false
+            }
+            local = first.local
+        }
+        _ => return false
+    }
+    match tail[tail.len() - 1] {
+        checked::Stmt.Ret => {}
+        _ => return false
+    }
+    for stmt in tail[1..<(tail.len() - 1)] {
+        match stmt {
+            checked::Stmt.Assign => {
+                let a: checked::Assign = stmt.assign
+                if a.local != local || a.bind != null || a.func != null || a.path.count != 1 {
+                    return false
+                }
+                match m.bodies.step_run(a.path)[0] {
+                    checked::PathStep.Field => {}
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return try w.try_binding_target(m, body, plan, site, cursor, local, tail.len() - 2, dest)
+}
+
+// tryBinding falls back to a normal declaration unless tryResult can
+// place a direct call's exact result in the caller's home. Only written
+// callees with a result home have that target in the private call table.
+// zig: src/core/translate.zig:forwardCallOutput
+fn forwards_try_call(
+    b: checked::Bodies,
+    init: checked::ExprId,
+    dest: checked::ValueType,
+    targets: CallTargets,
+) bool {
+    let x: checked::ExprKind = b.expr(init).kind
+    let operand: checked::ExprId
+    match x {
+        checked::ExprKind.Try => {
+            if x.ret != dest.source {
+                return false
+            }
+            operand = x.operand
+        }
+        _ => return false
+    }
+    let value: checked::ExprKind = b.expr(operand).kind
+    match value {
+        checked::ExprKind.Call => {
+            if value.call.through != null {
+                return false
+            }
+            let target: ?CallTarget = targets.get(value.call.func)
+            if target == null || target.sqrt {
+                return false
+            }
+            let home: ?checked::ValueType = target.result_home
+            return home != null && home.source == dest.source && home.mode == dest.mode
+        }
+        _ => return false
+    }
+}
+
+fn failed_try_at(rows: checked::FactRows, facts: checked::Facts, id: checked::OccId) bool {
+    for row in rows.points_at(facts, id) {
+        if row.point.role == checked::PointRole.FailedTry && row.point.ordinal == 0 {
+            return true
+        }
+    }
+    return false
+}
+
+// zig: src/core/translate.zig:tailScalar
+fn tail_scalar(b: checked::Bodies, body: Lowered, rhs: checked::OccId) bool!LowerFault {
+    let rows: checked::FactRows = b.fact_rows()
+    if scalar_lane((try value_of(b, body, rhs)).source) == null {
+        return false
+    }
+    let end: u32 = try end_of(b, body, rhs)
+    for k in rhs.index..<end {
+        let id = checked::OccId{ index: k }
+        let row: ?checked::Occurrence = rows.occurrence(body.facts, id)
+        if row == null {
+            continue
+        }
+        let use_: ?checked::Boundary = boundary_at(rows, body.facts, id, 0)
+        if (
+            row.role != checked::Role.Expression
+            || failed_try_at(rows, body.facts, id)
+            || (use_ != null && use_.role == checked::BoundaryRole.ForeignArgument)
+        ) {
+            return false
+        }
+        let fact: checked::ValueRow = try value_of(b, body, id)
+        if fact.mode == checked::Mode.Value || fact.mode == checked::Mode.Copy {
+            if scalar_lane(fact.source) != null {
+                continue
+            }
+        } else if fact.mode != checked::Mode.ReadView {
+            return false
+        }
+        let parent: ?checked::ValueRow = rows.value(body.facts, row.parent)
+        if (
+            fact.backing != checked::Backing.Place
+            || parent == null
+            || parent.backing != checked::Backing.Place
+        ) {
+            return false
+        }
+        let place: checked::Place = rows.place(body.facts, parent.place)
+        match place {
+            checked::Place.Projected => {
+                match place.projection.step {
+                    checked::Step.Field => {}
+                    _ => return false
+                }
+                let base: checked::ProjectionBase = place.projection.base
+                match base {
+                    checked::ProjectionBase.Place => {
+                        if base.place != fact.place {
+                            return false
+                        }
+                    }
+                    _ => return false
+                }
+            }
+            _ => return false
+        }
+    }
+    return true
+}
+
+// zig: src/core/translate.zig:tryBindingTarget
+fn (w: BodyLowering).try_binding_target(
+    m: checked::Module,
+    body: Lowered,
+    plan: BodyPlan,
+    site: checked::OccId,
+    cursor: Cursor,
+    local: u32,
+    updates: usize,
+    dest: checked::ValueType,
+) bool!LowerFault {
+    let leaf: checked::ValueType = result_leaf(dest, false)
+    let cell: Cell = w.cells[usize(local)]
+    if (
+        cell.address != null
+        || cell.stored.source != leaf.source
+        || cell.stored.mode != leaf.mode
+        || !plain_object(m, plan, leaf, cell.layout)
+        || cell.layout.extent().size < INLINE_BYTES
+        || (try binding_boundary(m, body, site)).select != null
+    ) {
+        return false
+    }
+    let b: checked::Bodies = m.bodies
+    let rows: checked::FactRows = b.fact_rows()
+    var ahead: Cursor = cursor
+    let init: checked::OccId = try ahead->take(b, body, checked::Role.Expression)
+    let value: checked::ValueRow = try value_of(b, body, init)
+    if (
+        value.source != leaf.source
+        || value.mode != leaf.mode
+        || !result_forwardable(b, body, init)
+        || !failed_try_at(rows, body.facts, init)
+        || has_result_work(b, body, init, checked::PointRole.FailedTry)
+    ) {
+        return false
+    }
+    let operand: checked::OccId = try ahead->take(b, body, checked::Role.Expression)
+    let call: checked::ValueRow = try value_of(b, body, operand)
+    if (
+        call.source != dest.source
+        || call.mode != dest.mode
+        || !result_forwardable(b, body, operand)
+    ) {
+        return false
+    }
+    try ahead->finish(b, body, site)
+    for _ in 0..<updates {
+        let update: checked::OccId = try ahead->take(b, body, checked::Role.Statement)
+        if !try tail_scalar(b, body, (try binding_boundary(m, body, update)).input) {
+            return false
+        }
+        try ahead->finish(b, body, update)
+    }
+    let returned: checked::OccId = try ahead->take(b, body, checked::Role.Statement)
+    let result: ?checked::Boundary = boundary_at(rows, body.facts, returned, 0)
+    if result == null {
+        return false
+    }
+    let inject: ?checked::Boundary = boundary_at(rows, body.facts, result.input, 0)
+    if inject == null || inject.adjustment != checked::Adjustment.InjectSuccess {
+        return false
+    }
+    let input: checked::ValueRow = try value_of(b, body, inject.input)
+    return (
+        input.source == leaf.source
+        && input.mode == leaf.mode
+        && try end_of(b, body, inject.input) == inject.input.index + 1
+        && !has_result_work(b, body, returned, checked::PointRole.Returned)
+    )
+}

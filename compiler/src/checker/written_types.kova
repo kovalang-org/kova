@@ -293,14 +293,7 @@ fn (w: mut Written)->resolve(
     if starts(w.text, r, b, "fn(") {
         t = w->func(r, b, src, scope, mut names, mut store, mut diags)
     } else if starts(w.text, r, b, "export fn(") {
-        diags->add(
-            src,
-            w.part_start(src, r, b),
-            "not-built",
-            "a C function pointer's type is not read by this checker yet",
-            null,
-        )
-        return checked::ERR
+        t = w->export_fn(r, b, src, scope, mut names, mut store, mut diags)
     } else if starts(w.text, r, b, "[]") {
         let inner: [2]usize = unparen(w.text, r + 2, b)
         let item: checked::Type = w->resolve(
@@ -1553,4 +1546,374 @@ fn struct_example(name: String, arity: usize) String {
         params->push(u8('A' + u8(k)))
     }
     return "struct ${name}<${params}> { … }"
+}
+
+// zig: src/checker/written_types.zig:exportFn
+fn (w: mut Written)->export_fn(
+    a: usize,
+    b: usize,
+    src: diag::Source,
+    scope: []Scoped,
+    names: mut NameScope,
+    store: mut TypeStore,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let f: checked::Type = w->func(a + 7, b, src, scope, mut names, mut store, mut diags)
+    if f == checked::ERR {
+        return f
+    }
+    return store->written_callback(
+        src,
+        w.file,
+        w.part_start(src, a, b),
+        w.text[a..<b],
+        f,
+        mut diags,
+    )
+}
+
+// A callback's function type already owns its parameter modes, types and
+// result. Keep the ABI decisions beside it in the C record journal, not in
+// the imported header's signature number space.
+struct Callback {
+    func: checked::Type,
+    kinds: List<checked::ExportKind>,
+    ret_kind: checked::ExportRet,
+    primitive_abi: bool,
+}
+
+// zig: src/checker/fn_pointers.zig:written
+fn (s: mut TypeStore)->written_callback(
+    src: diag::Source,
+    file: u32,
+    at: u32,
+    text: String,
+    f: checked::Type,
+    diags: mut diag::DiagnosticList,
+) checked::Type {
+    let slot: u32 = generic_parameter_index(f)
+    let ft: TypeRow = s.row(slot)
+    let shape: FuncShape = ft.shape()
+    var kinds = List<checked::ExportKind>.new()
+    var ok = true
+    var open = false
+    for k, mode in shape.modes {
+        let t: checked::Type = ft.args[k]
+        if !s.callback_allowed(src, at, text, t, mut open, mut diags) {
+            ok = false
+            continue
+        }
+        let kind: ?checked::ExportKind = s.callback_kind(mode, t)
+        if kind == null {
+            ok = false
+            diags->add(
+                src,
+                at,
+                "export-type",
+                "an `export fn` type takes what an `export fn` takes, and C can't pass `${mode.word()}${s.type_name(t)}`, in `${text}`",
+                "take numbers, `bool`, `String`, slices of numbers, an `export struct`, or a struct or an enum of this package, which C holds as a handle; each but `String` may be borrowed with `mut` to change; or a raw pointer, as `?AnyPtr` for a context C hands back",
+            )
+            continue
+        }
+        kinds->push(kind)
+    }
+    var ret = checked::ExportRet.Value
+    if shape.ret {
+        let r: checked::Type = ft.args[shape.modes.len()]
+        if !s.callback_allowed(src, at, text, r, mut open, mut diags) {
+            ok = false
+        } else {
+            let kind: ?checked::ExportRet = s.callback_result(r)
+            if kind != null {
+                ret = kind
+            } else {
+                ok = false
+                diags->add(
+                    src,
+                    at,
+                    "export-type",
+                    "an `export fn` type returns what an `export fn` returns, and C can't be given `${s.type_name(r)}`, in `${text}`",
+                    "return a number, a `bool`, an `export struct`, a struct or an enum of this package, which C gets a handle to, or nothing",
+                )
+            }
+        }
+    }
+    if !ok {
+        return checked::ERR
+    }
+    let key = Made.ExportFn{ func: f }
+    let found: ?u32 = s->found(key)
+    if found != null {
+        return s->pointer(checked::Type.of_named(found))
+    }
+    let shown: String = "export ${s.type_name(f)}"
+    let signature: CallbackType = s.callback_signature(f, kinds, ret)
+    let i: u32 = s.len()
+    s->append(
+        TypeRow{
+            name: own shown,
+            src: SourceRef.File{ index: file },
+            public: true,
+            c_record: ObjectRef{ id: i },
+            ..
+        },
+    )
+    s->intern(own key, i)
+    s->finish_record(
+        i,
+        ForeignLayout{
+            header: 0,
+            spelling: own signature.text,
+            record: null,
+            callback: Callback{
+                func: f,
+                kinds: own kinds,
+                ret_kind: ret,
+                primitive_abi: signature.primitive,
+            },
+            unbuilt: "an `export fn` type points to a C function, which no value of the program is, and reading through one is",
+            ..
+        },
+        List<Field>.new(),
+    )
+    return s->pointer(checked::Type.of_named(i))
+}
+
+// zig: src/checker/fn_pointers.zig:allowed
+fn (s: TypeStore).callback_allowed(
+    src: diag::Source,
+    at: u32,
+    text: String,
+    t: checked::Type,
+    open: mut bool,
+    diags: mut diag::DiagnosticList,
+) bool {
+    if t == checked::ERR {
+        return false
+    }
+    if s.capability_in(t) != null {
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "`${s.type_name(t)}` stands in no `export fn` type, `${text}`: C's call through a pointer gives no `io`, so a function C calls back does no I/O",
+            "remove it; the callback records what it is given in its context, and its caller does the I/O after the `c::` call returns",
+        )
+        return false
+    }
+    let i: ?u32 = t.base().named_index()
+    if i == null || (!s.row(i).open && !s.row(i).param) {
+        return true
+    }
+    if !open {
+        open.* = true
+        diags->add(
+            src,
+            at,
+            "export-type",
+            "an `export fn` type is the type of a C function pointer, whose types C fixes, and `${s.type_name(t)}` holds a type parameter, in `${text}`",
+            "name the type C passes, as `?AnyPtr` for a context it hands back",
+        )
+    }
+    return false
+}
+
+// zig: src/checker/exports.zig:optionalHandle
+fn (s: TypeStore).callback_handle(t: checked::Type) bool {
+    let i: ?u32 = t.base().named_index()
+    if t.depth() > 1 || i == null {
+        return false
+    }
+    let row: TypeRow = s.row(i)
+    return (
+        !row.src.in_std()
+        && row.generic == null
+        && !row.param
+        && row.iface == null
+        && !row.exported
+        && row.c_record == null
+    )
+}
+
+// zig: src/checker/exports.zig:exportStruct
+fn (s: TypeStore).export_struct(t: checked::Type) bool {
+    let i: ?u32 = t.named_index()
+    return i != null && (s.row(i).exported || s.row(i).c_record != null)
+}
+
+// zig: src/checker/fn_pointers.zig:kindOf
+fn (s: TypeStore).callback_kind(mode: ParamMode, t: checked::Type) ?checked::ExportKind {
+    if s.callback_handle(t) {
+        if t.is_optional() && mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Handle
+    }
+    if mode == ParamMode.Own {
+        return null
+    }
+    if t.depth() <= 1 && s.pointee(t.base()) != null {
+        if mode == ParamMode.Mut {
+            return null
+        }
+        return checked::ExportKind.Raw
+    }
+    if export_scalar(t) || s.export_struct(t) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.Pointer
+        }
+        return checked::ExportKind.Value
+    }
+    if t == checked::STRING && mode != ParamMode.Mut {
+        return checked::ExportKind.String
+    }
+    let item: ?checked::Type = s.slice_item(t)
+    if item != null && export_scalar(item) {
+        if mode == ParamMode.Mut {
+            return checked::ExportKind.MutSlice
+        }
+        return checked::ExportKind.Slice
+    }
+    return null
+}
+
+// zig: src/checker/fn_pointers.zig:retKind
+fn (s: TypeStore).callback_result(t: checked::Type) ?checked::ExportRet {
+    if export_scalar(t) || s.export_struct(t) {
+        return checked::ExportRet.Value
+    }
+    if s.callback_handle(t) {
+        if t.is_optional() {
+            return checked::ExportRet.Optional
+        }
+        return checked::ExportRet.Handle
+    }
+    return null
+}
+
+struct CallbackType {
+    text: String,
+    primitive: bool = true,
+}
+
+// zig: src/checker/fn_pointers.zig:signature
+fn (s: TypeStore).callback_signature(
+    f: checked::Type,
+    kinds: []checked::ExportKind,
+    ret: checked::ExportRet,
+) CallbackType {
+    let ft: TypeRow = s.row(generic_parameter_index(f))
+    let shape: FuncShape = ft.shape()
+    var result = CallbackType{ text: "void", .. }
+    if shape.ret {
+        result = s.callback_value(ft.args[kinds.len()].base())
+        if ret != checked::ExportRet.Value {
+            result = result.callback_pointer(false)
+        }
+    }
+    if !result.text.ends_with("*") {
+        result.text->append(" ")
+    }
+    result.text->append("(*)(")
+    for k, kind in kinds {
+        let t: checked::Type = ft.args[k]
+        let arg: CallbackType
+        match kind {
+            checked::ExportKind.Value, checked::ExportKind.Raw => arg = s.callback_value(t.base())
+            checked::ExportKind.Pointer => arg = s.callback_value(t).callback_pointer(false)
+            checked::ExportKind.String => arg = CallbackType{ text: "const char *", .. }
+            checked::ExportKind.Slice, checked::ExportKind.MutSlice => {
+                arg = (
+                    s
+                    .callback_value(s.slice_item(t) ?? checked::ERR)
+                    .callback_pointer(kind == checked::ExportKind.Slice)
+                )
+            }
+            checked::ExportKind.Handle => {
+                arg = (
+                    s
+                    .callback_value(t.base())
+                    .callback_pointer(shape.modes[k] == ParamMode.Borrow)
+                )
+            }
+        }
+        if k != 0 {
+            result.text->append(", ")
+        }
+        result.text->append(arg.text)
+        result.primitive = result.primitive && arg.primitive
+        if (
+            kind == checked::ExportKind.String
+            || kind == checked::ExportKind.Slice
+            || kind == checked::ExportKind.MutSlice
+        ) {
+            result.text->append(", size_t")
+        }
+    }
+    if kinds.len() == 0 {
+        result.text->append("void")
+    }
+    result.text->append(")")
+    return result
+}
+
+// zig: src/checker/fn_pointers.zig:pointerTo
+fn (to: CallbackType).callback_pointer(read_only: bool) CallbackType {
+    var text = ""
+    if read_only {
+        text = "const "
+    }
+    text->append(to.text)
+    if !text.ends_with("*") {
+        text->append(" ")
+    }
+    text->append("*")
+    return CallbackType{ text: own text, primitive: to.primitive }
+}
+
+// zig: src/checker/fn_pointers.zig:valueOf
+fn (s: TypeStore).callback_value(t: checked::Type) CallbackType {
+    if t == checked::VOID || t == checked::BOOL {
+        return CallbackType{ text: s.type_name(t), .. }
+    }
+    if t == checked::TYPE_F32 {
+        return CallbackType{ text: "float", .. }
+    }
+    if t == checked::TYPE_F64 {
+        return CallbackType{ text: "double", .. }
+    }
+    if t.is_int() {
+        return CallbackType{ text: callback_int_text(t), .. }
+    }
+    let to: ?checked::Type = s.pointee(t)
+    if to != null {
+        let record: ?ForeignLayout = s.record_layout(to)
+        if record != null && (record.signature != null || record.callback != null) {
+            let nested: ?Callback = record.callback
+            return CallbackType{
+                text: record.spelling.clone(),
+                primitive: nested != null && nested.primitive_abi,
+            }
+        }
+        return s.callback_value(to.base()).callback_pointer(false)
+    }
+    let row: ?ForeignLayout = s.record_layout(t)
+    if row != null {
+        return CallbackType{ text: row.spelling.clone(), primitive: false }
+    }
+    return CallbackType{ text: last_name(s.type_name(t)).clone(), primitive: false }
+}
+
+// zig: src/checker/fn_pointers.zig:intText
+fn callback_int_text(t: checked::Type) String {
+    if t == checked::USIZE {
+        return "size_t"
+    }
+    if t == checked::ISIZE {
+        return "ptrdiff_t"
+    }
+    if t.is_signed() {
+        return "int${t.bits()}_t"
+    }
+    return "uint${t.bits()}_t"
 }
